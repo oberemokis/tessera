@@ -4,3 +4,4 @@ coverage/
 .vitest/
 *.tsbuildinfo
 .playwright-mcp/
+.handoff/
