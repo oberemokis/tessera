@@ -1,0 +1,38 @@
+{
+  "name": "opencode-session-orchestrator",
+  "private": true,
+  "workspaces": {
+    "packages": [
+      "packages/*"
+    ],
+    "catalog": {
+      "@effect/vitest": "4.1.5",
+      "@opencode/plugin": "2.4.1",
+      "@types/node": "24.19.2",
+      "effect": "4.1.5",
+      "typescript": "7.0.2",
+      "vitest": "5.1.2"
+    }
+  },
+  "type": "module",
+  "scripts": {
+    "typecheck": "bun run --filter '@oso/*' typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "oxlint --deny-warnings && oxfmt --check",
+    "format": "oxfmt",
+    "check": "bun run lint && bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "oxfmt": "0.80.0",
+    "oxlint": "1.95.0",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "packageManager": "bun@1.3.5"
+}
