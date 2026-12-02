@@ -1,12 +1,12 @@
 ---
-name: OpenCode 2.4.1 session API for a runtime
+name: OpenCode 2.4.x session API for a runtime
 description: Shapes and pitfalls of the OpenCode session HTTP API that a runtime driving worker sessions depends on.
 metadata:
   type: reference
-  modified: 2026-11-25
+  modified: 2026-12-02
 ---
 
-## Confirmed fact
+## Historical observations: OpenCode 2.4.1
 
 - `GET /api/session/{id}/message` pages through the history. The previous
   runtime read it forward with `limit=<n>&order=asc` and followed
@@ -24,6 +24,28 @@ metadata:
   API of the running service.
 - With an expired OpenAI login a worker turn ends within seconds with a
   `provider.auth` error, which looks like a stage that ended without a report.
+
+## Confirmed observations: OpenCode 2.4.3
+
+- The live `/openapi.json` exposes ascending/descending message history and
+  optional type filtering. Recheck paging against this version rather than
+  assuming the older cursor behavior above.
+- Explicit `ses_` IDs on session creation and `msg_` IDs on prompt submission
+  support replay. One live repeated create/prompt sequence returned the same
+  session and yielded one user message and one research execution.
+- `POST /api/experimental/session/{id}/wait` returned an empty successful
+  response. Do not require JSON from every successful endpoint.
+- An assistant `provider.auth` failure remained in history while the session
+  summary read `succeeded` after prompt replay and an interrupt request.
+  The cause of the summary transition was not isolated; the summary alone
+  does not establish a successful stage.
+- Native MCP parts use `name: "<server>_<tool>"`. Code Mode parts use
+  `name: "execute"` and retain inner calls in `state.metadata.toolCalls`.
+  A missing-file result had outer status `completed`, metadata `error: true`
+  and inner status `error`; inspect nested results, not just outer completion.
+
+Source: live OpenCode 2.4.3 OpenAPI and session histories on 2026-12-02;
+[PoC evidence and session locators](../../../docs/mcp-poc.md).
 
 ## Why
 

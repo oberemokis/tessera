@@ -16,6 +16,8 @@ validates them, controls execution and verifies results.
    the infrastructure smoke check.
 5. [Project MCP and agent context](mcp.md) — project configuration, research
    stages, context assembly and integration validation.
+6. [MCP proof of concept](mcp-poc.md) — live observations, evidence and remaining
+   integration gates.
 
 ## Status and ownership
 
