@@ -1,7 +1,7 @@
 ---
 name: work
 description: >-
-  Work on a task in the OpenCode Session Orchestrator repository, from scope and
+  Work on a task in the OpenCode Orchestrator repository, from scope and
   context through implementation or validation, correctness review and a commit
   on main, to the full review that gates a push. Use for starting, continuing or
   completing repository work.

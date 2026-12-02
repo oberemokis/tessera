@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-session-orchestrator",
+      "name": "opencode-orchestrator",
       "devDependencies": {
         "@effect/vitest": "catalog:",
         "@types/node": "catalog:",

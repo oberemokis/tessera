@@ -1,1 +1,1 @@
-# OpenCode Session Orchestrator
+# OpenCode Orchestrator

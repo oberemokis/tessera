@@ -1,6 +1,6 @@
-# Agent instructions for OpenCode Session Orchestrator
+# Agent instructions for OpenCode Orchestrator
 
-OpenCode Session Orchestrator is a harness for OpenCode V2. The user leads tasks from the main chat. Each task runs in its own root OpenCode session inside a separate git worktree, and a separate runtime process drives the task route, the questions to the human in the TUI and recovery after failures.
+OpenCode Orchestrator is a harness for OpenCode V2. The user leads tasks from the main chat. Each task runs in its own root OpenCode session inside a separate git worktree, and a separate runtime process drives the task route, the questions to the human in the TUI and recovery after failures.
 
 The implementation is being rewritten from scratch. Earlier implementations live only in Git history: tag `v0.1.0` and commit `b1eae7a` hold the last code, commit `06690fa` the last documents. They are evidence of what was tried and observed, not requirements. Product requirements will live in `docs/` once written.
 

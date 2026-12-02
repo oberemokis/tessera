@@ -4,6 +4,6 @@ import { Plugin } from "@opencode/plugin";
 // worker agent and the stage_report tool will be registered here; the plugin talks to the
 // runtime only through @oso/contract.
 export default Plugin.define({
-  id: "opencode-session-orchestrator",
+  id: "opencode-orchestrator",
   setup: async () => {},
 });
