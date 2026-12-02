@@ -28,7 +28,7 @@ Use [work](.agents/skills/work/SKILL.md) to start, continue and complete a task,
 
 ## Accepted architecture boundaries
 
-The package skeleton has been removed. The boundaries below remain the intended architecture for future implementation.
+The package skeleton has been removed. Root-level layer directories are documentation scaffolding; [README.md](README.md#layers) indexes their planned responsibilities. They do not define packages or processes. The package boundaries below remain the intended architecture for future implementation; mapping the logical layers to packages is still open.
 
 - Six packages with a fixed dependency direction, enforced by `no-restricted-imports` in `.oxlintrc.json`:
 

@@ -1,0 +1,19 @@
+# Memory
+
+Planned home of reusable knowledge and context shared across task sessions.
+
+## Responsibilities
+
+- Store useful findings, summaries and references with their provenance.
+- Retrieve relevant knowledge for a task or stage.
+- Assemble bounded cross-session context for agent input.
+- Track scope and freshness so outdated knowledge can be revised or excluded.
+
+## Collaboration
+
+[Orchestration](../orchestration/README.md) requests context for execution,
+while [state](../state/README.md) remains responsible for authoritative task
+status. OpenCode manages context inside its own sessions.
+
+This directory describes a product layer. Repository-development notes live in
+[`.agents/memory/`](../.agents/memory/project/MEMORY.md).
