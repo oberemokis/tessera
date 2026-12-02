@@ -7,8 +7,8 @@ The implementation is being rewritten from scratch. Earlier implementations live
 ## Sources of truth and precedence
 
 - Explicit instructions from the user in the current conversation define scope and come first.
-- This file is the canonical project instruction; `CLAUDE.md` imports it. Project skills live in `.agents/skills/`, reviewer roles in `.agents/agents/`, shared memory in `.agents/memory/`.
-- In this repository the project instructions, skills and roles take precedence over user-level instructions and skills (`~/.claude/CLAUDE.md`, `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode`). User-level references to skills that are not project skills do not apply here; those skills are denied in `.claude/settings.json` and `.opencode/opencode.json`. The exceptions are `grill` and `humanizer`, which the user invokes manually.
+- This file is the canonical project instruction. Project skills live in `.agents/skills/`, reviewer roles in `.agents/agents/`, shared memory in `.agents/memory/`.
+- In this repository the project instructions, skills and roles take precedence over user-level instructions and skills (`~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode`). User-level references to skills that are not project skills do not apply here; those skills are denied in `.claude/settings.json` and `.opencode/opencode.json`. The exceptions are `grill` and `humanizer`, which the user invokes manually.
 - User-level rules that do not conflict with this file still apply, including tool choice, model choice, privacy and authorization rules.
 
 ## Language

@@ -3,7 +3,7 @@ name: Agent host wiring for this repository
 description: How Claude Code and OpenCode discover this repository's instructions, skills and roles, and what they cannot do.
 metadata:
   type: reference
-  modified: 2026-11-25
+  modified: 2026-12-02
 ---
 
 ## Confirmed fact
@@ -14,8 +14,6 @@ Claude Code (documentation at code.claude.com, read 2026-11-25):
   not under `.agents/skills/`. A per-skill symlink to another directory is
   supported; a symlink of the whole `.claude/skills` directory is not
   documented. This repository links each project skill.
-- `@AGENTS.md` inside `CLAUDE.md` imports the file regardless of the setting
-  that controls automatic reading of `AGENTS.md`.
 - Permission rules are evaluated deny, then ask, then allow; an allow cannot
   carve an exception out of a deny. There is no "deny all user skills except
   project skills" rule: each user-level skill is denied by name with
@@ -51,5 +49,5 @@ fresh session (`/skills` in Claude Code).
 Sources: https://code.claude.com/docs/en/skills.md,
 https://code.claude.com/docs/en/permissions.md,
 https://code.claude.com/docs/en/settings-reference.md,
-https://code.claude.com/docs/en/sub-agents.md, https://code.claude.com/docs/en/memory.md;
+https://code.claude.com/docs/en/sub-agents.md;
 the hook message observed on 2026-11-25.
