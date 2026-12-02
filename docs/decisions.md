@@ -18,6 +18,7 @@ Updated: 2026-12-02.
 | Use PostgreSQL with Effect SQL | `@effect/sql-pg` owns database access; domain schemas and migrations remain to be designed |
 | Use DBOS for durable execution | DBOS runs in the harness process; recovery, retry and cancellation integration still require a PoC |
 | Use Effect tracing with OpenTelemetry | Compatible SDK packages are pinned; telemetry destination and retention remain open |
+| Use OpenCode-owned project MCP for agent research | Native connections stay in `opencode.jsonc`; `orchestrator.jsonc` selects sources and capabilities; research results feed memory context assembly |
 
 These are design decisions, not a list of implemented features.
 
@@ -32,6 +33,7 @@ These are design decisions, not a list of implemented features.
 | What are the exact domain and API schemas? | Responsibilities are agreed, signatures and state machines are pending | Specify run/task/attempt lifecycles, event ordering, transport and compatibility rules |
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
+| How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery against OpenCode 2.4.1 |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).

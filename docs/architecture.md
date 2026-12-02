@@ -35,6 +35,10 @@ OpenCode owns in-session agent execution, tools and context. The harness owns
 cross-session coordination. `runtime` means the execution adapter module;
 it does not contain the entire harness process.
 
+[Project MCP and agent context](mcp.md) defines external information gathering:
+OpenCode owns project MCP connections, research agents collect evidence, and
+memory assembles cross-session context under harness workflow control.
+
 ## Flat modules
 
 Keep the existing directories at the repository root. They are functional

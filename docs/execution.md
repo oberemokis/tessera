@@ -34,6 +34,10 @@ Start with one sequential workflow:
 Worktrees, bounded retries, cancellation and reconciliation belong to the
 initial slice. DAG scheduling and parallel task execution are later extensions.
 
+Workflows that need external information can begin with a research stage.
+[Project MCP and agent context](mcp.md) defines its source requirements,
+evidence checks, persisted artifacts and handoff to subsequent stages.
+
 ## Durable records and transitions
 
 Distinguish a run, its tasks, workflow stages, execution attempts and external

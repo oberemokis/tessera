@@ -14,6 +14,8 @@ validates them, controls execution and verifies results.
    and the evidence needed before implementation.
 4. [Local server stack](development.md) — dependencies, PostgreSQL setup and
    the infrastructure smoke check.
+5. [Project MCP and agent context](mcp.md) — project configuration, research
+   stages, context assembly and integration validation.
 
 ## Status and ownership
 

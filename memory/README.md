@@ -15,5 +15,9 @@ Planned home of reusable knowledge and context shared across task sessions.
 while [state](../state/README.md) remains responsible for authoritative task
 status. OpenCode manages context inside its own sessions.
 
+For [project MCP research](../docs/mcp.md), agents retrieve source material
+through OpenCode; memory assembles the accepted findings into context with
+provenance and freshness rules.
+
 This directory describes a product layer. Repository-development notes live in
 [`.agents/memory/`](../.agents/memory/project/MEMORY.md).
