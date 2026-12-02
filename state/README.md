@@ -15,4 +15,5 @@ Planned home of durable execution records.
 [runtime](../runtime/README.md) supplies the external execution observations.
 Persisted intent alone does not establish whether an external action completed.
 
-Storage implementation and driver selection remain open.
+PostgreSQL with `@effect/sql-pg` is selected; domain schemas, migrations and
+the storage service implementation remain to be designed.

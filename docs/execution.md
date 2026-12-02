@@ -82,7 +82,7 @@ Assign one owner to each retry policy. Distinguish safe transport retries
 from a new task attempt; do not stack adapter, orchestration and durable-engine
 retries without a shared bound.
 
-If DBOS is selected, define its checkpoint, retry and cancellation ownership
+With DBOS selected, define its checkpoint, retry and cancellation ownership
 relative to Effect and domain state before integration. Using the same
 PostgreSQL server does not itself make their transactions atomic.
 

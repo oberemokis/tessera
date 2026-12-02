@@ -14,6 +14,10 @@ Updated: 2026-12-02.
 | Coordinate task sessions and worktrees outside OpenCode | OpenCode owns execution inside its sessions |
 | Establish a sequential workflow first | Recovery and verification are baseline concerns; DAG scheduling comes later |
 | Keep architecture in product documentation | Contributor instructions link here instead of describing the file structure |
+| Install the server stack from design v0.1 locally | Node 24 hosts the harness; Bun remains the package manager and script runner; PostgreSQL runs in Docker Compose |
+| Use PostgreSQL with Effect SQL | `@effect/sql-pg` owns database access; domain schemas and migrations remain to be designed |
+| Use DBOS for durable execution | DBOS runs in the harness process; recovery, retry and cancellation integration still require a PoC |
+| Use Effect tracing with OpenTelemetry | Compatible SDK packages are pinned; telemetry destination and retention remain open |
 
 These are design decisions, not a list of implemented features.
 
@@ -21,17 +25,16 @@ These are design decisions, not a list of implemented features.
 
 | Question | Current position | Evidence or decision needed |
 | --- | --- | --- |
-| Local-first tool or standalone server? | The current integration starts from OpenCode chat; broader deployment remains open | Intended users, installation model, remote access and expected load |
-| Node 24 or Bun for the harness process? | Bun is selected only for development tooling | User choice and compatibility checks for the selected adapters |
-| SQLite/libSQL/PGlite or PostgreSQL? | No storage backend or driver is selected; the former SQLite assumption is not binding | Deployment choice, transaction needs and concurrency requirements |
-| DBOS or custom recovery? | DBOS is a candidate from the external design | PoC of Effect integration, checkpoints, retries, cancellation and ambiguous external outcomes |
+| How will remote deployment work? | The first server deployment is local to the developer's computer | Remote access, repository placement, authentication and expected load |
+| How will DBOS integrate with Effect and domain state? | DBOS is selected; the stack check executes an Effect SQL query inside a DBOS step | PoC of checkpoints, retries, cancellation and ambiguous external outcomes |
+| Where will telemetry be retained? | The smoke check verifies an in-memory trace export | Export destination, retention and operational requirements |
 | What does the OpenCode API guarantee? | Target OpenCode 2.4.x; historical memory is evidence to recheck | Real-service validation of session creation, correlation, observations and cancellation |
 | What are the exact domain and API schemas? | Responsibilities are agreed, signatures and state machines are pending | Specify run/task/attempt lifecycles, event ordering, transport and compatibility rules |
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 
-Do not choose platform packages or database drivers before the platform and
-storage decisions are made.
+The local installation and its verification limits are described in
+[Local server stack](development.md).
 
 ## Relationship to the external design
 
@@ -40,15 +43,17 @@ server MVP, and a `domain/application/ports/adapters/layers` directory layout.
 
 We retain the separation of concerns through the flat modules described in
 [architecture](architecture.md), rather than adopting that directory layout.
-PostgreSQL and DBOS remain conditional proposals. If selected, their adapters
-can live in `state` and `orchestration` respectively.
+The user accepted the server stack on 2026-12-02 after confirming that it
+can run locally. PostgreSQL and DBOS are now selected; their adapters belong
+in `state` and `orchestration` respectively. This choice does not establish
+the recovery guarantees proposed by the document.
 
 Reconciliation and worktree handling are part of the initial vertical slice,
 rather than postponed until after an MVP that already promises recovery.
 
 ## Implementation sequence
 
-1. Decide deployment, harness host and storage/durable-engine candidates.
+1. Install and smoke-check the selected local server stack.
 2. Specify the minimum service contracts and state transitions for one route.
 3. Update tooling for flat source paths and dependency boundaries.
 4. Prove the [execution and recovery scenarios](execution.md) against OpenCode

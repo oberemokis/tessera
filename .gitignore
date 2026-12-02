@@ -5,3 +5,6 @@ coverage/
 *.tsbuildinfo
 .playwright-mcp/
 .handoff/
+.env
+.env.*
+!.env.example

@@ -14,12 +14,35 @@
   },
   "type": "module",
   "scripts": {
+    "stack:setup": "node scripts/setup-stack.ts",
+    "stack:up": "docker compose up -d --wait",
+    "stack:down": "docker compose down",
+    "stack:status": "docker compose ps",
+    "stack:check": "node --env-file=.env scripts/check-stack.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "oxlint --deny-warnings && oxfmt --check",
     "format": "oxfmt",
     "check": "bun run lint && bun run typecheck && bun run test"
+  },
+  "dependencies": {
+    "@dbos-inc/dbos-sdk": "5.7.0",
+    "@effect/opentelemetry": "4.1.5",
+    "@effect/platform-node": "4.1.5",
+    "@effect/sql-pg": "4.1.5",
+    "@opencode/plugin": "catalog:",
+    "@opencode/sdk": "2.4.1",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/api-logs": "0.223.2",
+    "@opentelemetry/resources": "2.12.1",
+    "@opentelemetry/sdk-logs": "0.223.2",
+    "@opentelemetry/sdk-metrics": "2.12.1",
+    "@opentelemetry/sdk-trace-base": "2.12.1",
+    "@opentelemetry/sdk-trace-node": "2.12.1",
+    "@opentelemetry/sdk-trace-web": "2.12.1",
+    "@opentelemetry/semantic-conventions": "1.45.0",
+    "effect": "catalog:"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
@@ -30,7 +53,7 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.11.0"
+    "node": ">=24.11.0 <25"
   },
   "packageManager": "bun@1.3.5"
 }

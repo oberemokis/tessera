@@ -1,6 +1,6 @@
 # Project memory
 
-- [Effect 4 API names and packaging](knowledge_effect4_api.md) — Effect 3 names absent in effect 4.1.5, where the typings live, @effect/vitest needs Vitest 5, @opencode/plugin pins Effect 4.1.0.
+- [Effect 4 API names and packaging](knowledge_effect4_api.md) — Effect 4 API changes, SQL and telemetry packaging, compatible adapter versions, and the OpenCode Effect 4.1.0 boundary.
 - [OpenCode 2.4.x plugin hosting](knowledge_opencode_plugin_host.md) — plugin by directory path, reload rules, one instance per location, the service is a Bun binary without Node on PATH.
 - [OpenCode TUI visibility of plugin output](knowledge_opencode_tui_visibility.md) — synthetic messages show only their description, command layers need mode global, available TUI slots and navigation.
 - [OpenCode 2.4.1 session API for a runtime](knowledge_opencode_session_api.md) — message history paging without a tail cursor, tool parts change status in place, the event stream is lossy.

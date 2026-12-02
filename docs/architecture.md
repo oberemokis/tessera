@@ -26,8 +26,10 @@ User / OpenCode client
 
 The harness is a modular monolith: logical modules are composed into the
 harness process, not deployed as one service per directory. OpenCode remains
-an external execution service. The deployment model and any required storage
-service are still [open decisions](decisions.md).
+an external execution service. The initial deployment runs locally: Node 24
+hosts the harness, and Docker Compose hosts PostgreSQL. DBOS runs inside the
+harness process; it does not require a separate server or cloud account.
+See [local setup](development.md) and [decisions](decisions.md).
 
 OpenCode owns in-session agent execution, tools and context. The harness owns
 cross-session coordination. `runtime` means the execution adapter module;
@@ -68,7 +70,7 @@ runtime/
   opencode.test.ts
 state/
   store.ts            StateStore service contract
-  postgres.ts         only if PostgreSQL is selected
+  postgres.ts         PostgreSQL implementation through Effect SQL
 workspace/
   workspace.ts        Workspace service contract
   git.ts              Git implementation
@@ -131,12 +133,20 @@ An in-process Fiber, Queue, PubSub or Ref is not durable state.
 ## Technology baseline
 
 - Effect 4.1.5; verify APIs against the installed version.
+- Node 24 for the harness process, with `@effect/platform-node` 4.1.5.
 - TypeScript 7.0.2 with `noEmit`, `erasableSyntaxOnly` and `.ts` imports.
 - Bun 1.3.5 for package management and repository scripts.
 - Vitest 5 with `@effect/vitest`; oxlint and oxfmt for lint and formatting.
+- PostgreSQL 18.7 with `@effect/sql-pg` 4.1.5; shared SQL APIs live in
+  `effect/sql`, without a separate `@effect/sql` package.
+- DBOS SDK 5.7.0 for durable execution.
+- OpenCode SDK and plugin 2.4.1; keep their Effect 4.1.0 values behind the
+  integration boundary instead of mixing them with the harness's Effect 4.1.5.
+- Effect tracing through `@effect/opentelemetry` 4.1.5 and compatible
+  OpenTelemetry 2.x packages.
 - Direct TypeScript loading for OpenCode integration, without a package build
   step.
 
-The harness execution platform (Node 24 or Bun), storage implementation,
-drivers and durable execution engine remain undecided. Bun tooling does not
-choose the harness host.
+These dependencies and local infrastructure are installed, but the harness
+and its adapters remain to be implemented. The stack smoke check establishes
+basic interoperability, not crash recovery or remote-session guarantees.

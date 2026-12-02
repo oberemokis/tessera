@@ -3,7 +3,7 @@ name: Effect 4 API names and packaging
 description: Effect 3 names that no longer exist in effect 4.1.5, where the installed typings live, and the version constraints around Effect in this repository.
 metadata:
   type: reference
-  modified: 2026-11-25
+  modified: 2026-12-02
 ---
 
 ## Confirmed fact
@@ -36,8 +36,20 @@ Checked against the installed `effect` 4.1.5 typings on 2026-11-25:
   `node_modules/.bun/effect@4.1.5/node_modules/effect/dist/<Module>.d.ts`, and
   Effect's own examples at `.../effect/ai-docs/`.
 - `@opencode/plugin` 2.4.1 pins `effect` 4.1.0 exactly, so the plugin package
-  holds two copies of Effect next to ours (4.1.5). No `@effect/platform-*`
-  package is a dependency yet.
+  holds two copies of Effect next to ours (4.1.5).
+
+Rechecked with the server-stack dependencies on 2026-12-02:
+
+- `@effect/platform-node`, `@effect/sql-pg` and `@effect/opentelemetry` 4.1.5
+  accept Effect 4.1.5; their 4.2.0 releases require Effect 4.2.0.
+- Shared SQL APIs are included under `effect/sql`; the PostgreSQL adapter is
+  `@effect/sql-pg`. Do not add the separate Effect 3 `@effect/sql` package.
+- Import the telemetry Node layer from `@effect/opentelemetry/NodeSdk`;
+  the package root does not export a `NodeSdk` namespace.
+- OpenTelemetry SDK 2.12.1 and logs 0.223.2 require API below 1.10.0.
+  The root API dependency is therefore pinned to 1.9.0.
+- OpenCode SDK 2.4.1 also depends on Effect 4.1.0; the existing Effect-version
+  boundary still applies after installing the SDK.
 
 ## Why
 
@@ -58,3 +70,7 @@ Sources: `node_modules/.bun/effect@4.1.5/node_modules/effect/dist/*.d.ts`,
 `node_modules/@effect/vitest/dist/index.d.ts` and `utils.d.ts`,
 `npm view @effect/vitest@4.1.5 peerDependencies`, `npm view @opencode/plugin@2.4.1 dependencies`;
 2026-11-25.
+
+Server-stack sources: installed dependency manifests and
+`node_modules/@effect/opentelemetry/dist/index.d.ts`, registry peer metadata
+for adapter versions 4.1.5 and 4.2.0; 2026-12-02.

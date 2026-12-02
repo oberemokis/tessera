@@ -12,12 +12,15 @@ validates them, controls execution and verifies results.
    persistence boundaries, cancellation and verification.
 3. [Decisions and open questions](decisions.md) — accepted choices, proposals
    and the evidence needed before implementation.
+4. [Local server stack](development.md) — dependencies, PostgreSQL setup and
+   the infrastructure smoke check.
 
 ## Status and ownership
 
 The implementation is being rewritten. The module directories currently contain
-documentation only; the repository has development tooling but no working
-harness. These documents describe the intended design, not implemented
+documentation only; the repository has development tooling and a local
+server-stack setup but no working harness. These documents describe the
+intended design, not implemented
 guarantees.
 
 This documentation owns product architecture. Module READMEs give local
@@ -25,5 +28,6 @@ responsibility summaries; [AGENTS.md](../AGENTS.md) owns contributor instruction
 Keep summaries consistent with these documents.
 
 The external *Agent Harness Architecture Design v0.1* dated 2026-12-02 is a
-design input. Its PostgreSQL, DBOS and server-MVP proposals are not accepted
-merely by appearing in that document.
+design input. The user subsequently accepted its server stack for local
+deployment; the flat module organization remains unchanged. Other proposals
+are not accepted merely by appearing in that document.
