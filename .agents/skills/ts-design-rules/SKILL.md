@@ -58,16 +58,17 @@ Do not flag size in tests, schema definitions or declarative tables.
 
 ## C. Boundaries and layering
 
-- **C1. Package boundaries.** The direction in `AGENTS.md` is enforced by
-  oxlint for imports; you check what oxlint cannot: a type from `opencode`
-  leaking into `core` through a re-export, runtime knowledge in `contract`, the
-  plugin learning about runtime internals through the contract's shapes.
+- **C1. Module boundaries.** Follow the direction in
+  [architecture](../../../docs/architecture.md) and inspect actual lint
+  coverage. Check SDK types leaking into `core` through re-exports,
+  orchestration importing concrete adapters, and clients learning about
+  harness internals through transport contracts.
   **high**.
 - **C2. I/O mixed with decisions.** A function that both talks to OpenCode,
-  git or SQLite and decides the task's next step cannot be tested without fakes
-  and cannot be reused. Decisions belong in `core` as pure functions over data;
-  the runtime executes their intents. **high** when the decision is
-  domain-relevant; thin adapters are fine.
+  git or a database and decides the task's next step cannot be tested without
+  fakes and cannot be reused. Decisions belong in `core` as pure functions over
+  data; orchestration coordinates execution of their intents. **high** when the
+  decision is domain-relevant; thin adapters are fine.
 - **C3. Cycles** between modules or packages, and dynamic imports used to dodge
   them. **medium**.
 - **C4. Dependency direction** inside a package: a low-level module importing a

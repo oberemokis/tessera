@@ -22,8 +22,8 @@ explicit instruction.
 - Inspect `git status`, staged and unstaged changes and the last commits on
   `main`. Preserve unrelated work; a dirty tree alone does not require cleanup,
   stashing or another approval.
-- Read the owning sources for the area: `AGENTS.md`, the relevant package and
-  its tests, and the relevant memory index (`.agents/memory/project/MEMORY.md`
+- Read the owning sources for the area: `AGENTS.md`, `docs/`, the relevant
+  module and its tests, and the relevant memory index (`.agents/memory/project/MEMORY.md`
   and, for review, the role's own index). A memory note is a past observation;
   check it against the source before relying on it.
 - Ask the user only when a choice changes scope, contradicts an accepted
@@ -54,9 +54,10 @@ for every edit.
    focus, not permissions or models. Self-review is not independent review.
 2. Deliver the smallest complete result within scope. A possible future need
    alone does not justify another service, layer or abstraction.
-3. Respect the package boundaries in `AGENTS.md`; oxlint enforces imports, the
-   rest is your responsibility (no platform choice before the user decides,
-   Effect Schema instead of zod, no build step).
+3. Respect the module boundaries and technology constraints in
+   [architecture](../../../docs/architecture.md). Check actual lint coverage;
+   do not assume legacy package rules enforce the flat module boundaries.
+   Keep open infrastructure choices open until the user decides.
 4. Run the [validation](references/validation.md) for the change and fix
    in-scope failures. A check that did not run is a stated limitation.
 5. Record a confirmed reusable fact about the repository or its environment in

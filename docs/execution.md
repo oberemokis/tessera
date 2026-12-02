@@ -1,0 +1,114 @@
+# Execution and recovery
+
+Status: intended behavior for implementation and PoC validation; no execution
+or recovery guarantees have been implemented yet.
+
+## Decision ownership
+
+- LLMs propose plans, role selection and revisions.
+- Schema validation checks structure; domain rules check meaning and allowed
+  transitions.
+- Policies constrain permissions, concurrency, retries, time and usage.
+- Orchestration coordinates the next operation.
+- Runtime and workspace adapters perform external actions.
+- Evaluation returns evidence; a pure domain decision determines whether the
+  task may advance or finish.
+- State stores authoritative progress and recovery records.
+
+The harness controls cross-session scheduling. An execution engine may use
+internal agent capabilities, but must not independently compete for ownership
+of the same task route.
+
+## Initial vertical slice
+
+Start with one sequential workflow:
+
+1. Accept and validate a task and its workflow.
+2. Persist the task and the intent for its next external operation.
+3. Create or recover the task's worktree and root OpenCode session.
+4. Execute the stage using the selected agent profile and allowed capabilities.
+5. Observe execution and persist correlated outcomes and artifact references.
+6. Evaluate the stage against its acceptance criteria.
+7. Advance, request a human decision, retry within limits, or finish.
+
+Worktrees, bounded retries, cancellation and reconciliation belong to the
+initial slice. DAG scheduling and parallel task execution are later extensions.
+
+## Durable records and transitions
+
+Distinguish a run, its tasks, workflow stages, execution attempts and external
+sessions. A session is not an attempt identifier. Persist the relationships
+needed to find ongoing execution after a restart.
+
+Model transitions as pure functions over state and events. Persist accepted
+transitions with a version check or equivalent transactional protection.
+Reject stale updates and handle duplicate observations explicitly.
+
+Before implementation, define the exact state machines for each entity,
+event ordering scope, schema versions and approval-resumption rules.
+A single shared status enum is not yet a specified contract.
+
+Live notifications and logs support progress reporting, but do not replace
+durable execution records. Memory stores reusable knowledge, not authoritative
+task status.
+
+## External operations and recovery
+
+Persist an intent and stable operation identifier before dispatching an
+external action. Save the external session identifier and outcome as soon as
+they become known.
+
+This does not make the external call atomic with the database transaction.
+After a crash or lost response, reconcile persisted intent with the execution
+engine and workspace before deciding whether to repeat the operation.
+
+The runtime contract must support starting, locating, observing and cancelling
+execution, as well as recovering its correlation identifiers. A method that
+only returns a final result cannot be the entire recovery interface.
+
+The PoC must establish how to locate a session created before the harness
+saved its identifier. Do not assume the OpenCode API accepts an idempotency
+key or supports lookup by an arbitrary operation identifier. When the result
+cannot be established safely, surface the ambiguity for resolution rather
+than blindly rerunning the action.
+
+## Cancellation and retries
+
+Interrupting a local Fiber or reaching a timeout does not prove a remote
+session has stopped. Request remote cancellation, then observe and confirm
+termination. Unconfirmed cancellation remains an explicit unresolved state.
+
+Assign one owner to each retry policy. Distinguish safe transport retries
+from a new task attempt; do not stack adapter, orchestration and durable-engine
+retries without a shared bound.
+
+If DBOS is selected, define its checkpoint, retry and cancellation ownership
+relative to Effect and domain state before integration. Using the same
+PostgreSQL server does not itself make their transactions atomic.
+
+## Verification and limits
+
+Completion requires the workflow's acceptance evidence, not an agent's
+self-reported success. Record passing, failing and inconclusive evaluations
+and tie them to the artifact revision they checked.
+
+Git worktrees isolate working files, not process privileges. Permissions must
+be enforced at supported tool or execution boundaries. Hard financial limits
+require executor/provider support; usage estimates alone do not enforce them.
+
+Correlate diagnostics with runs, tasks, attempts, sessions and workspaces.
+Do not log credentials or full sensitive prompts.
+
+## PoC acceptance evidence
+
+Verify one end-to-end task, then inject:
+
+- Process failure before dispatch and after dispatch but before outcome save.
+- Lost connection and duplicate or missed observations.
+- Cancellation while work is active.
+- Restart with an existing session and modified worktree.
+- Failed or inconclusive evaluation and retry exhaustion.
+
+Demonstrate that recovery does not blindly duplicate execution, invalid
+transitions are rejected, configured limits are respected at their declared
+boundaries, and completion has inspectable evidence.

@@ -1,8 +1,8 @@
 # Implementer
 
-Input: the brief in the chat, existing code, `AGENTS.md` boundaries and the
-acceptance criteria. Implement the required behavior while preserving other
-changes in the working tree.
+Input: the brief in the chat, existing code, `docs/architecture.md` boundaries
+and the acceptance criteria. Implement the required behavior while preserving
+other changes in the working tree.
 
 Choose implementation details independently within the accepted boundaries.
 Errors and degradation must be observable: failures live in the Effect error

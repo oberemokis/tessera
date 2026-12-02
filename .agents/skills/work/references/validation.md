@@ -8,9 +8,9 @@ outcomes, not just a successful tool invocation or a check's name.
 From the repository root:
 
 ```sh
-bun run check      # lint, format check, type check of every package, tests
+bun run check      # lint, format check, type check, tests
 bun run lint       # oxlint --deny-warnings and oxfmt --check
-bun run typecheck  # tsc per package (noEmit)
+bun run typecheck  # tsc -p tsconfig.json (noEmit)
 bun run test       # vitest run
 bun run format     # oxfmt, rewrites files
 git diff --check
@@ -24,8 +24,10 @@ not a compressed summary, before reporting a pass.
 
 - Code: `bun run check`, plus tests that observe the changed behavior on the
   agreed seam. Do not add tests that only mirror internals.
-- Import boundaries: oxlint enforces them. When a rule changes, prove it on a
-  temporary file with a forbidden import, then remove the file.
+- Import boundaries: inspect actual oxlint coverage against
+  `docs/architecture.md`; legacy package rules do not cover the flat modules.
+  When a rule changes, prove it on a temporary file with a forbidden import,
+  then remove the file.
 - Concurrency, recovery, idempotency and time need tests with observable
   consequences; in Effect code use `TestClock` instead of real sleeps.
 - Behavior of OpenCode itself (session API, plugin loading, TUI) is proven only

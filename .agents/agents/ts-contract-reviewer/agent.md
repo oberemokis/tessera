@@ -30,7 +30,7 @@ concrete unresolved candidate; run it only if the assignment permits.
 ## Passes
 
 1. Inventory the changed exported callables, services, schemas and types, and
-   any change to `@oso/contract` or persisted state. Each gets a **Contract
+   any change to transport contracts or persisted state. Each gets a **Contract
    table** row.
 2. Check `A`, `E` and `R` of each effect, schemas and brands, docs against
    bodies, changed comments, new type invariants and misleading names.

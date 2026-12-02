@@ -65,7 +65,7 @@ value versus a missing field. **medium**; **high** when it changes wire data.
 
 **A9. Breaking changes.** A changed `Effect<A, E, R>` (adding to `E` or `R`
 breaks callers), a renamed or removed export, a changed schema of the RPC
-contract (`@oso/contract`) or of persisted task state, a changed package
+contract or of persisted task state, a changed package
 `exports`. The plugin and the runtime update independently (the plugin reloads
 on file change, the runtime on restart), so a contract change must keep the
 other side working or be called out. **high**; **critical** if a caller outside

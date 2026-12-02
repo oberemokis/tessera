@@ -90,10 +90,10 @@ report the count in the Linters line.
 
 Effects are tested with `it.effect` (it provides `Scope` and `TestClock`);
 `it.live` only when real time or I/O is the point. Shared services come from
-`it.layer`. The fake OpenCode comes from `@oso/testing`; real git and temporary
-directories are fine in runtime tests and must be cleaned up. A test against a
-real OpenCode service is a separate, opt-in kind of evidence and does not run
-by default.
+`it.layer`. Supply fake execution services through the runtime contract; real
+git and temporary directories are fine in workspace integration tests and must
+be cleaned up. A test against a real OpenCode service is a separate, opt-in
+kind of evidence and does not run by default.
 
 ## D. Test strength
 

@@ -2,7 +2,7 @@
 
 OpenCode Orchestrator is a harness for OpenCode V2. The user leads tasks from the main chat. Each task runs in its own root OpenCode session inside a separate git worktree, and a separate runtime process drives the task route, the questions to the human in the TUI and recovery after failures.
 
-The implementation is being rewritten from scratch. Earlier implementations live only in Git history: tag `v0.1.0` and commit `b1eae7a` hold the last code, commit `06690fa` the last documents. They are evidence of what was tried and observed, not requirements. Product requirements will live in `docs/` once written.
+The implementation is being rewritten from scratch. Earlier implementations live only in Git history: tag `v0.1.0` and commit `b1eae7a` hold the last code, commit `06690fa` the last documents. They are evidence of what was tried and observed, not requirements. Product documentation starts at [docs/README.md](docs/README.md).
 
 ## Sources of truth and precedence
 
@@ -26,30 +26,15 @@ Use [work](.agents/skills/work/SKILL.md) to start, continue and complete a task,
 - The task brief and the completion report stay in the chat. A handoff file (`.handoff/HANDOFF.md`, ignored by Git) is written only when work moves to another session.
 - Deliver the assigned result with verifiable evidence. Preserve unrelated changes in the working tree. A planning-only request does not authorize implementation.
 
-## Accepted architecture boundaries
+## Architecture guidance
 
-The package skeleton has been removed. Root-level layer directories are documentation scaffolding; [README.md](README.md#layers) indexes their planned responsibilities. They do not define packages or processes. The package boundaries below remain the intended architecture for future implementation; mapping the logical layers to packages is still open.
+Read [architecture](docs/architecture.md) before implementation and [decisions](docs/decisions.md) before choosing infrastructure. Follow the documented boundaries and technology constraints; proposals and unverified behavior are not accepted guarantees.
 
-- Six packages with a fixed dependency direction, enforced by `no-restricted-imports` in `.oxlintrc.json`:
-
-  | Package | Owns | May depend on |
-  | --- | --- | --- |
-  | `@oso/core` | Pure logic: task state, `decide(state, event)`, workflow schema, stage kinds | `effect` only; no I/O, clocks, processes or platform |
-  | `@oso/contract` | RPC contract between the runtime and the plugin, socket client | `effect` |
-  | `@oso/opencode` | Adapter to the OpenCode service HTTP API and its schemas | `effect`, no `@oso/*` |
-  | `@oso/testing` | Fake OpenCode for tests | `@oso/opencode` |
-  | `@oso/runtime` | The long-lived process: engine, queue, intents, git, SQLite, RPC server, CLI, autostart | `core`, `contract`, `opencode`; `testing` in tests only |
-  | `@oso/plugin` | OpenCode plugin: `server.ts`, later `tui.tsx` | `contract` and `@opencode/plugin` only |
-
-- Effect 4 (`effect` 4.1.5) is the foundation. Schemas use Effect Schema, never zod. Services are `Context.Service` with `Layer`; failures are tagged errors in the error channel. Effect 4 renamed many Effect 3 APIs: verify names against the installed version, not against memory (see `.agents/memory/project/`).
-- Bun 1.3.5 manages packages and runs scripts. TypeScript 7.0.2 only type-checks (`noEmit`, `erasableSyntaxOnly`, `.ts` import extensions). Tests run on Vitest 5 with `@effect/vitest`. oxlint and oxfmt lint and format.
-- Packages export `src/*.ts` without a build step: OpenCode runs on Bun and loads TypeScript directly.
-- The target host is OpenCode 2.4.x in service mode. The plugin is loaded from its directory path in the user's global OpenCode configuration.
-- Open: whether the runtime process runs on Node 24 or on Bun. Do not choose platform packages (`@effect/platform-*`, SQLite drivers) before the user decides.
+Keep file structure and module responsibilities in product documentation, not in this instruction file. Update the owning documentation when an accepted design changes.
 
 ## Validation
 
-Run `bun run check` (lint, format check, type check per package, tests) after code changes and report its actual outcome. Never claim a check that did not run; an unrun check is a stated limitation. Details are in the [validation guide](.agents/skills/work/references/validation.md).
+Run `bun run check` (lint, format check, type check, tests) after code changes and report its actual outcome. Never claim a check that did not run; an unrun check is a stated limitation. Details are in the [validation guide](.agents/skills/work/references/validation.md).
 
 Repository-maintained agent tools are written in TypeScript and run through `bun run <script>`.
 
