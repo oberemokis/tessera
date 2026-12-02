@@ -1,5 +1,0 @@
-{
-  "extends": "../../tsconfig.base.json",
-  // OpenCode loads server.ts (and later tui.tsx) from the plugin directory root.
-  "include": ["${configDir}/*.ts", "${configDir}/src/**/*.ts", "${configDir}/test/**/*.ts"]
-}

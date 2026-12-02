@@ -2,9 +2,7 @@
   "name": "opencode-orchestrator",
   "private": true,
   "workspaces": {
-    "packages": [
-      "packages/*"
-    ],
+    "packages": [],
     "catalog": {
       "@effect/vitest": "4.1.5",
       "@opencode/plugin": "2.4.1",
@@ -16,7 +14,7 @@
   },
   "type": "module",
   "scripts": {
-    "typecheck": "bun run --filter '@oso/*' typecheck",
+    "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "oxlint --deny-warnings && oxfmt --check",

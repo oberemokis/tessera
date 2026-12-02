@@ -28,6 +28,8 @@ Use [work](.agents/skills/work/SKILL.md) to start, continue and complete a task,
 
 ## Accepted architecture boundaries
 
+The package skeleton has been removed. The boundaries below remain the intended architecture for future implementation.
+
 - Six packages with a fixed dependency direction, enforced by `no-restricted-imports` in `.oxlintrc.json`:
 
   | Package | Owns | May depend on |
