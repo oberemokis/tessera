@@ -13,12 +13,12 @@ DBOS is an application library, not another container.
 
 Direct npm dependencies are pinned in [package.json](../package.json), with
 transitive versions in `bun.lock`. Effect, its Node platform, PostgreSQL driver
-and OpenTelemetry bridge use 4.1.5. DBOS uses 5.7.0; the OpenCode SDK and plugin
-use 2.4.1. PostgreSQL uses `postgres:18.7-alpine`.
+and OpenTelemetry bridge use 4.2.1. DBOS uses 5.7.0; the OpenCode SDK and plugin
+use 2.5.1. PostgreSQL uses `postgres:18.7-alpine`.
 
-OpenTelemetry API 1.9.0 is intentional: the installed 2.x SDK peers exclude
-API 1.10.0. Do not independently upgrade one package family member without
-checking its peer requirements.
+OpenTelemetry SDK 3.1.2 uses API 1.10.0 and the unified
+`@opentelemetry/sdk-trace` package. Upgrade the SDK and Effect bridge together.
+The Node type declarations target Node 26, so verify new APIs on Node 24.
 
 ## Setup
 
@@ -80,8 +80,8 @@ the smoke trace remains in memory.
 ## Dependency boundaries
 
 - OpenCode's packages bring their own Effect 4.1.0. Use the Promise/data
-  boundary rather than sharing Effect values with harness Effect 4.1.5.
-- In OpenCode 2.4.1, `@opencode/sdk` exposes embedded execution;
+  boundary rather than sharing Effect values with harness Effect 4.2.1.
+- In OpenCode 2.5.1, `@opencode/sdk` exposes embedded execution;
   `@opencode/client` provides the remote-service client. The adapter will use
   the latter for the external service; SDK import is only a packaging check.
 - Bun reports a TypeScript peer warning from OpenCode's transitive

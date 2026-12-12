@@ -3,10 +3,19 @@ name: Effect 4 API names and packaging
 description: Effect 3 names that no longer exist in effect 4.1.5, where the installed typings live, and the version constraints around Effect in this repository.
 metadata:
   type: reference
-  modified: 2026-12-02
+  modified: 2026-12-13
 ---
 
 ## Confirmed fact
+
+Current packaging (2026-12-13, registry peer metadata, `bun.lock` and
+`scripts/check-stack.ts` verified by `bun run stack:check`):
+
+- `@effect/opentelemetry` 4.2.1 requires OpenTelemetry SDK 3 and API
+  >=1.10.0 <2. Use `@opentelemetry/sdk-trace` and
+  `new SimpleSpanProcessor({ exporter })` with SDK 3.1.2.
+- OpenCode SDK and plugin 2.5.1 still pin Effect 4.1.0; the harness uses 4.2.1.
+  Earlier version-specific observations below are historical.
 
 Checked against the installed `effect` 4.1.5 typings on 2026-11-25:
 

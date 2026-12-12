@@ -124,9 +124,10 @@ MCP write operations are not part of this information-gathering slice.
 The [2026-12-02 proof of concept](mcp-poc.md) verified live research, native and
 Code Mode readers, directory-local configuration behavior, partial failures
 and completed-artifact reattachment on OpenCode 2.4.3. It did not complete all
-shipping gates below; the installed SDK declarations remain at 2.4.1.
+shipping gates below. The SDK has since moved to 2.5.1; service compatibility
+needs revalidation.
 
-The installed OpenCode 2.4.1 declarations expose:
+The OpenCode 2.4.1 declarations inspected during the proof of concept exposed:
 
 - `ConfigMCP.Info.servers` in `@opencode/schema/dist/config/mcp.d.ts`.
 - Directory-scoped `McpListInput` and `McpResourceCatalogInput`.

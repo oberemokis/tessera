@@ -3,7 +3,7 @@ import { DBOS } from "@dbos-inc/dbos-sdk";
 import * as NodeSdk from "@effect/opentelemetry/NodeSdk";
 import { PgClient } from "@effect/sql-pg";
 import { OpenCode } from "@opencode/sdk";
-import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import { Config, Effect, Layer, ManagedRuntime, Redacted } from "effect";
 
 const config = await Effect.runPromise(
@@ -25,7 +25,7 @@ url.pathname = `/${encodeURIComponent(config.database)}`;
 url.searchParams.set("connect_timeout", "5");
 
 const exporter = new InMemorySpanExporter();
-const processor = new SimpleSpanProcessor(exporter);
+const processor = new SimpleSpanProcessor({ exporter });
 const runtime = ManagedRuntime.make(
   PgClient.layer({
     ...config,

@@ -136,18 +136,18 @@ An in-process Fiber, Queue, PubSub or Ref is not durable state.
 
 ## Technology baseline
 
-- Effect 4.1.5; verify APIs against the installed version.
-- Node 24 for the harness process, with `@effect/platform-node` 4.1.5.
+- Effect 4.2.1; verify APIs against the installed version.
+- Node 24 for the harness process, with `@effect/platform-node` 4.2.1.
 - TypeScript 7.0.2 with `noEmit`, `erasableSyntaxOnly` and `.ts` imports.
 - Bun 1.3.5 for package management and repository scripts.
 - Vitest 5 with `@effect/vitest`; oxlint and oxfmt for lint and formatting.
-- PostgreSQL 18.7 with `@effect/sql-pg` 4.1.5; shared SQL APIs live in
+- PostgreSQL 18.7 with `@effect/sql-pg` 4.2.1; shared SQL APIs live in
   `effect/sql`, without a separate `@effect/sql` package.
 - DBOS SDK 5.7.0 for durable execution.
-- OpenCode SDK and plugin 2.4.1; keep their Effect 4.1.0 values behind the
-  integration boundary instead of mixing them with the harness's Effect 4.1.5.
-- Effect tracing through `@effect/opentelemetry` 4.1.5 and compatible
-  OpenTelemetry 2.x packages.
+- OpenCode SDK and plugin 2.5.1; keep their Effect 4.1.0 values behind the
+  integration boundary instead of mixing them with the harness's Effect 4.2.1.
+- Effect tracing through `@effect/opentelemetry` 4.2.1 and compatible
+  OpenTelemetry 3.x packages.
 - Direct TypeScript loading for OpenCode integration, without a package build
   step.
 
