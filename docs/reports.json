@@ -449,5 +449,34 @@
         }
       }
     }
+  },
+  "C-05": {
+    "01": {
+      "title": "Select compatible skill packs on demand",
+      "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1, jsonc-parser 3.3.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 201 passed including 20 skill cases, one optional macOS sandbox skip. Independent review: APPROVE. Approved text snapshots and supplied native bodies; no live runtime discovery tested.",
+      "criteria": {
+        "C-05:AC-01": {
+          "result": "pass",
+          "observations": "A plain SKILL.md and a JSONC sibling resolved in dependency order. Manual, recommended and on-demand entries stayed dormant until selected. Cycles, incompatible pins, conflicting options, disabled requirements and absent tools blocked composition."
+        },
+        "C-05:AC-02": {
+          "result": "pass",
+          "observations": "Matching native Review text was counted but not repeated. A one-byte shortfall blocked output. Stale and unrelated native bodies were rejected. Script references failed schema validation and no executable grants were returned. Selection reasons distinguished required, automatic and dependency entries."
+        },
+        "C-05:AC-03": {
+          "result": "pass",
+          "observations": "The project skill for Effect 4 matched. The personal skill with the same folder name and major 3 was excluded as IncompatibleMajor."
+        },
+        "C-05:AC-04": {
+          "result": "pass",
+          "observations": "Without protocol/SKILL.md selection returned MissingSkill for project:skill/protocol at review rather than emitting partial guidance."
+        },
+        "C-05:AC-05": {
+          "result": "pass",
+          "observations": "The assembled text contained only Shared, Review and Check races in order, excluding design notes, unrelated skills and scripts."
+        }
+      }
+    }
   }
 }

@@ -1577,7 +1577,45 @@
         "docs/specs/skills.json#/verification/2",
         "docs/specs/skills.json#/verification/1"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-05/01",
+      "verified_revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+      "evidence": [
+        {
+          "acceptance_id": "C-05:AC-01",
+          "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+          "result": "pass",
+          "check": "Resolved ordinary and JSONC skills across qualified packs and checked activation and dependency constraints.",
+          "artifact": "docs/reports.json#/C-05/01"
+        },
+        {
+          "acceptance_id": "C-05:AC-02",
+          "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+          "result": "pass",
+          "check": "Verified decision reasons, native deduplication, UTF-8 budget and reference restrictions.",
+          "artifact": "docs/reports.json#/C-05/01"
+        },
+        {
+          "acceptance_id": "C-05:AC-03",
+          "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+          "result": "pass",
+          "check": "Filtered an automatic skill requiring Effect 3 from an Effect 4 review.",
+          "artifact": "docs/reports.json#/C-05/01"
+        },
+        {
+          "acceptance_id": "C-05:AC-04",
+          "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+          "result": "pass",
+          "check": "Removed a required protocol and checked the stage and qualified missing ID.",
+          "artifact": "docs/reports.json#/C-05/01"
+        },
+        {
+          "acceptance_id": "C-05:AC-05",
+          "revision": "89922df5c8b26ef30c6975d158a2b1bb370afe6a",
+          "result": "pass",
+          "check": "Compared the complete correctness reviewer instructions with the expected role subset.",
+          "artifact": "docs/reports.json#/C-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },
