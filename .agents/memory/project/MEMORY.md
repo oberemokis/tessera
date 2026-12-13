@@ -6,4 +6,3 @@
 - [OpenCode 2.4.x session API for a runtime](knowledge_opencode_session_api.md) — versioned paging observations, replay IDs, empty wait responses, nested tool errors and unreliable success summaries.
 - [OpenCode directory-local MCP configuration](knowledge_opencode_mcp_scope.md) — ignored settings do not propagate to worktrees; native and Code Mode catalog filtering needs explicit verification.
 - [Runtime process pitfalls on macOS](knowledge_runtime_process.md) — 104-byte socket path limit, single-owner socket probing, serialized autostart.
-- [Agent host wiring for this repository](knowledge_agent_hosts.md) — how Claude Code and OpenCode find project instructions, skills and roles, and the per-name deny lists.

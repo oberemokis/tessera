@@ -46,8 +46,8 @@ thresholds.
 
 ## Dependencies and configuration
 
-Inspect changed dependencies, lockfiles, scripts and host configuration
-(`.claude/`, `.opencode/`) for the affected boundary. Do not install scanners or
+Inspect changed dependencies, lockfiles, scripts and any host configuration
+for the affected boundary. Do not install scanners or
 update dependencies to complete a review; report unavailable checks.
 
 ## Evidence and report

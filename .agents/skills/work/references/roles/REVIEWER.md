@@ -12,8 +12,8 @@ harms clarity or violates repository rules.
 For documentation, skills and configuration, check consistency with `AGENTS.md`
 and the user's actual decisions, ownership of duplicated rules, links and
 paths, and that proposals are not presented as accepted decisions or observed
-behavior. Check that host configuration (`.claude/`, `.opencode/`) matches the
-skills that actually exist.
+behavior. Check that skill references resolve to the project skills in
+`.agents/skills/`.
 
 A finding names a file or location, a concrete trigger, an observable
 consequence and a way to check it. Distinguish defects, material risks and
