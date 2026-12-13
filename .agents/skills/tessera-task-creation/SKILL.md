@@ -20,6 +20,8 @@ Update an existing contract instead of duplicating it. A planning request stops 
    parent completion graph before publication. Newly discovered gaps, debt and design
    changes are proposals until explicitly promoted. Never add proposal blockers to planned work.
 4. Append to the backlog. Publish using the [issue format](../../../docs/tasks/README.md#issue-format).
+   Include the responsible developer in GitHub Assignees on every issue,
+   including proposals and children. Read back the assignment after publication.
    After an ambiguous response, search by exact marker before any retry; stop on duplicates.
    Link native blocked-by edges using the prerequisite's database ID and attach sub-issues
    to their parent. Never make a child wait for its parent to close.

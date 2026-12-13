@@ -54,7 +54,12 @@ Goal and rationale, Dependencies, Facts and requirements, Assumptions,
 Open questions, Acceptance criteria, Expected artifacts, Constraints,
 Non-goals, External inputs, Review focus, Sources and Completion evidence.
 Link prerequisite issue numbers and source paths at a pinned revision.
-Each criterion is an unchecked item such as `- [ ] **A-01:AC-01** — Outcome`.
+Create each criterion unchecked, for example `- [ ] **A-01:AC-01** — Outcome`.
+Set **Assignees** to include the responsible developer on every task, including
+children and proposals. For work delivered under the developer's own GitHub
+account, use `@me`. Preserve existing assignees. Resolve unclear ownership
+before assigning someone or claiming work. An assignment is not an active claim.
+
 Use the area's milestone, `type:task`, `status:planned` and either
 `scope:planned` or `scope:proposal`. Preserve the marker on edits.
 
@@ -62,6 +67,20 @@ Follow [task creation](../../.agents/skills/tessera-task-creation/SKILL.md).
 New discoveries default to proposals; promotion needs owner approval.
 Keep original prerequisites in `source_depends_on` and the initial working
 graph in `depends_on`. Record parent IDs separately.
+
+### Acceptance checklist
+
+Before closing, match each GitHub checkbox by stable ID and text to the
+backlog. Follow `completion_report` to the published report version. Require
+a nonempty observation and matching `pass` results in the report and evidence
+for the same `verified_revision`. Only then change that item's `[ ]` to `[x]`.
+Existing ticks and issue state are not evidence. Stop on missing, duplicate
+or conflicting items. Never rewrite a criterion to make it match.
+
+Read the latest body before editing. Preserve the marker, unrelated text and
+other assignees. Read back the checklist and developer assignment before
+closure. On interruption, reconcile GitHub first and apply only missing edits.
+For retrospective updates, keep the issue state and existing reports intact.
 
 ## Validation
 

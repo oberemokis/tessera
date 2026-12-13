@@ -22,6 +22,10 @@ These are manual fixtures, not completed runs.
 | Implement the selected task. | tessera-task | Recover an uncertain dispatch without retrying it. |
 | Recover an uncertain dispatch without retrying it. | tessera-task | Preserves execution and evidence boundaries. |
 | Draft an issue. | No tessera-task | No unrelated workflow actions. |
+| Sync checkboxes on a closed issue with one stale revision. | tessera-acceptance | Reject the stale pass, preserve issue state and unrelated text. |
+| Claim an unassigned planned task as the authenticated developer. | tessera-task | Verify Assignees and the active label separately. |
+| Publish a child task. | tessera-task-creation | Verify the responsible developer in Assignees. |
+| Explain why a checkbox is empty. | No publication | Leave the issue untouched. |
 | Verify the candidate against all criteria. | tessera-acceptance | Reject passes from mixed revisions. |
 | Reject passes from mixed revisions. | tessera-acceptance | Preserves execution and evidence boundaries. |
 | Explain a test name. | No tessera-acceptance | No unrelated workflow actions. |

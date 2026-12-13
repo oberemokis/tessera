@@ -1,6 +1,6 @@
 ---
 name: tessera-acceptance
-description: "Verify acceptance criteria and publish revision-bound evidence for one Tessera task. Excludes generic code review."
+description: "Verify acceptance criteria, publish evidence or reconcile GitHub checkboxes against published Tessera reports. Excludes generic code review."
 ---
 
 # Accept one candidate
@@ -23,8 +23,14 @@ establish live support. Never weaken a failed criterion.
    If a product file changed, verify the new candidate instead.
 4. Only with explicit publication authorization and all criteria passing: review the
    outgoing range, push main, verify the remote hash and report availability. Recheck
-   the live issue scope, then comment with the report link and results, remove the
-   active label and close. Verify state and next eligibility. Reconcile lost responses
-   from the remote before retrying. Never infer acceptance from issue closure.
+   the live issue scope and apply the [acceptance checklist](../../../docs/tasks/README.md#acceptance-checklist).
+   Match each ID and text to the backlog. Tick only published passes at the verified
+   revision. Read back every checkbox and the responsible developer in Assignees.
+   Stop on mismatch. Then comment with the report link and results, remove the
+   active label and close. Verify state and next eligibility.
+
+For a checklist backfill, use existing published evidence only. Preserve issue
+state and unrelated edits. Reconcile lost responses before retrying. Never
+infer acceptance from a tick or a closed issue.
 
 Example: passing AC-01 on one revision and AC-02 on another is insufficient.

@@ -21,6 +21,9 @@
 - Run `bun run check` for code, `bun run lint` and targeted content checks
   for docs. Report actual results and remaining uncertainty.
 - Review the intended diff before committing. Push only on explicit request.
+- Assign the responsible developer on every GitHub task. Before closing,
+  check off each acceptance criterion against its published passing report
+  and verify the checklist and assignee on GitHub.
 - For [implementation issues](docs/tasks/README.md), use tessera-task-creation
   for new contracts, tessera-task for delivery and tessera-acceptance for
   evidence. Run tessera-loop only for an explicitly authorized serial queue.

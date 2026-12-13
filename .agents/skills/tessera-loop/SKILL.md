@@ -14,7 +14,9 @@ Before selection, fetch origin, compare local commits with origin/main and
 inspect the active issue. If a reviewed evidence commit is local only,
 verify the implementation hash and report, review the entire outgoing range
 and finish the authorized push before closing. If already published, reconcile
-closure without generating another report. Stop on divergence or unknown edits.
+the [checklist and developer assignment](../../../docs/tasks/README.md#acceptance-checklist)
+before closure without generating another report. Check Assignees on every claim
+and resume. Assignment alone does not mean another writer is active. Stop on divergence or unknown edits.
 
 Run `bun run tasks next`:
 - ready: recheck the selected issue and use [task](../tessera-task/SKILL.md).
