@@ -1,6 +1,25 @@
 # Workspace
 
-Planned home of task workspace isolation and lifecycle management.
+## Private project roots
+
+Configure `/.tessera/local/` in the project's root `.gitignore` and commit
+the rule before setup. [Provisioning](roots.ts) verifies the effective rule
+and rejects tracked local paths. It never edits the index or ignore files.
+
+Call `registerProject` on a trusted canonical main checkout. Keep the
+registration outside private overrides. Pass it to `provision` with the
+current directory. A linked checkout must match the common Git directory,
+worktree list and reverse pointer. Pass the returned paths to children.
+All tasks share `.tessera/local/state/` and allocate sibling trees under
+`.tessera/local/worktrees/`.
+
+The developer must own the checkout and private roots. The checkout and
+`.tessera` may be readable but not writable by others. Local directories
+require owner-only access. macOS extended ACLs fail closed; Linux relies on
+POSIX mode and ACL mask semantics. Use trusted local filesystems and stable
+ancestors. These checks do not sandbox a hostile same-user process racing
+path replacements. Revalidate before reuse; callers must confine individual
+file operations and protect against symlinks below these roots.
 
 ## Responsibilities
 
