@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -80,6 +81,8 @@ function invocation(route: Route, path: string, program: Program): [string, ...s
     "docker",
     "run",
     "--rm",
+    "--name",
+    `tessera-workspace-${randomUUID().slice(-12)}`,
     "--pull=never",
     "--read-only",
     "--network=none",

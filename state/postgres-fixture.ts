@@ -50,6 +50,8 @@ export function postgresSuite(
       container = docker(
         "run",
         "--rm",
+        "--name",
+        `tessera-test-postgres-${randomUUID().slice(-12)}`,
         "-d",
         "-e",
         "POSTGRES_PASSWORD",

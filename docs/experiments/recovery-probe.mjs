@@ -17,6 +17,8 @@ const docker = (...args) =>
 const container = docker(
   "run",
   "--rm",
+  "--name",
+  `tessera-recovery-postgres-${randomUUID().slice(-12)}`,
   "-d",
   "-e",
   "POSTGRES_PASSWORD",

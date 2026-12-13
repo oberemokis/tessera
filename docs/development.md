@@ -36,8 +36,8 @@ bun run check
 permissions, preserving an existing file. [.env.example](../.env.example)
 lists the supported variables. Keep the generated credentials local.
 
-PostgreSQL listens on `127.0.0.1:55432` by default, leaving the usual port 5432
-available for other projects. Change `POSTGRES_PORT` in `.env` if needed.
+The PostgreSQL container is named `tessera`. It listens on `127.0.0.1:55432`
+by default. Change `POSTGRES_PORT` in `.env` if needed.
 New setups use `tessera` for the Compose project, database and user.
 The named volume `tessera_postgres-data` preserves data across
 container recreation. Database initialization variables apply only when the
@@ -45,10 +45,16 @@ volume is empty: changing a password, user or database in `.env` does not
 modify existing database credentials or create a new database.
 
 **Existing installations:** keep the original `.env`. Without
-`COMPOSE_PROJECT_NAME`, Compose retains the `opencode-orchestrator` project
-and its `opencode-orchestrator_postgres-data` volume. Keep the existing
-`orchestrator` database and user. Changing the project name selects a
-different volume and does not migrate data.
+`COMPOSE_PROJECT_NAME`, Compose groups the `tessera` container under
+`opencode-orchestrator` and reuses `opencode-orchestrator_postgres-data`.
+Keep the existing `orchestrator` database and user. Changing the project name
+selects a different volume and does not migrate data.
+
+Temporary containers have unique suffixes so concurrent runs can coexist:
+
+- `tessera-test-postgres-<id>` for PostgreSQL integration tests.
+- `tessera-workspace-<id>` for isolated workspace commands.
+- `tessera-recovery-postgres-<id>` for the [recovery probe](experiments/recovery-probe.mjs).
 
 Useful commands:
 

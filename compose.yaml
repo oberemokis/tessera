@@ -1,9 +1,9 @@
-# New Tessera setups set COMPOSE_PROJECT_NAME. Preserve the existing
-# container and volume for installations created before the rename.
+# Keep the legacy volume namespace when COMPOSE_PROJECT_NAME is absent.
 name: opencode-orchestrator
 
 services:
   postgres:
+    container_name: tessera
     image: postgres:18.7-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-tessera}
