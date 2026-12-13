@@ -5,9 +5,9 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 
-/** Run trusted workspace operations without inherited Git selectors. */
-export async function git(cwd: string, ...args: string[]) {
-  const { stdout } = await execute("git", ["-c", "core.fsmonitor=false", ...args], {
+/** A piped Git child for interactive operations, with the same restricted environment. */
+export function gitCommand(cwd: string, ...args: string[]) {
+  return execute("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd,
     timeout: args.includes("add") ? 30000 : 10000,
     // Ignore inherited repository selectors, alternate indexes and user aliases.
@@ -18,8 +18,11 @@ export async function git(cwd: string, ...args: string[]) {
       GIT_OPTIONAL_LOCKS: "0",
     },
   });
+}
 
-  return stdout;
+/** Run trusted workspace operations without inherited Git selectors. */
+export async function git(cwd: string, ...args: string[]) {
+  return (await gitCommand(cwd, ...args)).stdout;
 }
 
 async function checkout(path: string) {

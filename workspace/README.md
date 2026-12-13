@@ -90,3 +90,39 @@ released generation and unchanged managed tree at a reachable base. Keep
 dirty, external, blocked or uncertain trees. Never force Git removal.
 Quiesce direct filesystem writers throughout inspection and removal.
 Reconcile an uncertain removal against Git before retrying.
+
+## Verified local delivery
+
+[deliveryPlan](delivery-plan.ts) replays the [engineering route](../workflows/engineering.ts)
+against fresh, authenticated receipts and verified evidence. Supply the registered
+project, a dedicated source branch, the target branch, approval ID and the
+configured specification directory with its before and after Git tree IDs
+(`null` for absence). The approval digest binds these inputs, the checked base,
+the exact candidate commit and the acceptance reference.
+
+Pass [integrate](delivery.ts) a trusted authorization function. It must check
+the operator and live policy against the full [approval scope](../policies/approval.ts)
+and return `{ scope, decision }` from the consumed approval's `retry` check.
+Access is required before inspecting a receipt and again before dispatch.
+Both checks must identify the same operation. Keep private state and the
+local reflog intact across restarts.
+
+The [Git adapter](delivery-git.ts) verifies the approved specification trees
+and requires the checked base as the sole parent immediately after the Git
+tree header. Both branches must be direct local refs with simple lowercase
+names. Keep the target out of all checkouts and serialize checkout changes
+during delivery. Git locks the source and target together, checks their tips
+and advances only the target. No index, working file or remote is updated.
+
+An atomic directory rename publishes the complete receipt. A retry can
+reconcile Git even if the original writer stopped midway through the file.
+
+- `integrated` returns the delivered revision. `observed` is the current
+  target, which may have moved since that operation.
+- `blocked` preserves both sides. Resolve conflicts separately, verify the
+  resulting candidate against the new base and obtain a new approval and
+  operation before writing again.
+- `uncertain` keeps the [private intent](delivery-log.ts). A retry never
+  dispatches twice. Without a receipt, recovery requires both the
+  expected tip and the operation's unique reflog marker. If either is missing,
+  reconcile externally before any further write.

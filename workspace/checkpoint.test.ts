@@ -105,6 +105,7 @@ it(
     for (const change of [
       { session: "active" },
       { session: "cancelling" },
+      { session: "cancelled" },
       { blocked: true },
       { retentionExpired: false },
       { action: "retain" },
