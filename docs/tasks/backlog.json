@@ -1191,7 +1191,31 @@
       ],
       "review_focus": "Generate editor JSON Schema from the same model and test a malformed import that still returns a partial object.",
       "verification_refs": ["docs/specs/configuration.json#/verification/3"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-01/01",
+      "verified_revision": "9a4c07ffc53187cc132783a8304b05d7fbb0ac6f",
+      "evidence": [
+        {
+          "acceptance_id": "C-01:AC-01",
+          "revision": "9a4c07ffc53187cc132783a8304b05d7fbb0ac6f",
+          "result": "pass",
+          "check": "Resolved a diamond of relative imports with origins and rejected invalid modules.",
+          "artifact": "docs/reports.json#/C-01/01"
+        },
+        {
+          "acceptance_id": "C-01:AC-02",
+          "revision": "9a4c07ffc53187cc132783a8304b05d7fbb0ac6f",
+          "result": "pass",
+          "check": "Compared the shipped editor schema with strict Effect output and reproduced partial parsing.",
+          "artifact": "docs/reports.json#/C-01/01"
+        },
+        {
+          "acceptance_id": "C-01:AC-03",
+          "revision": "9a4c07ffc53187cc132783a8304b05d7fbb0ac6f",
+          "result": "pass",
+          "check": "Rejected malformed parts/main.jsonc at line 4, column 1 before returning any setup input.",
+          "artifact": "docs/reports.json#/C-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

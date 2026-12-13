@@ -337,5 +337,26 @@
         }
       }
     }
+  },
+  "C-01": {
+    "01": {
+      "title": "Decode modular tessera.jsonc configuration",
+      "revision": "9a4c07ffc53187cc132783a8304b05d7fbb0ac6f",
+      "context": "macOS, Node 24.22.2, jsonc-parser 3.3.1, Effect 4.2.1. Ran check stages separately: bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container tests enabled. 140 passed including 14 configuration cases, one optional macOS sandbox skipped. Independent read-only review: APPROVE. Inputs are pre-authorized in-memory project sources.",
+      "criteria": {
+        "C-01:AC-01": {
+          "result": "pass",
+          "observations": "A shared source appeared once before both importers. Its response length resolved to line 2 column 29 with CRLF. Cycles, missing or escaping imports, escaped duplicate keys, invalid versions, nested unknown settings and invalid response lengths failed closed."
+        },
+        "C-01:AC-02": {
+          "result": "pass",
+          "observations": "The checked-in draft 2020-12 schema matched Schema.toJsonSchemaDocument with strict excess-property handling. The documented project example decoded. Microsoft jsonc-parser returned a partial version object with diagnostics for an unfinished output property."
+        },
+        "C-01:AC-03": {
+          "result": "pass",
+          "observations": "The resolver returned only ValueExpected at parts/main.jsonc:4:1 despite a recoverable version field. No ordered layers were released. Setup is outside this pure snapshot boundary; no external setup process was invoked."
+        }
+      }
+    }
   }
 }
