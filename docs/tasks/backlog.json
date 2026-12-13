@@ -1,0 +1,2887 @@
+{
+  "format_version": 3,
+  "project": "Tessera",
+  "source": "docs/PLAN.md",
+  "completion_rule": "All criteria of a selected task are mandatory. Require accepted dependencies, completion_report, verified_revision and passing evidence for every acceptance_id on that revision. GitHub owns issue lifecycle; issue closure does not prove acceptance. Proposals do not gate the local platform.",
+  "tasks": [
+    {
+      "id": "A-01",
+      "title": "Enforce the flat module boundaries",
+      "depends_on": [],
+      "role": "implementer",
+      "problem": "Unchecked imports can couple pure decisions to adapters.",
+      "goal": "Include all thirteen module paths in typecheck, lint and test discovery; verify a new module fixture runs.",
+      "rationale": "Establish a reproducible baseline before building the sequential route.",
+      "outputs": ["core/", "docs/reports/A-01-01.md"],
+      "acceptance": [
+        "Include all thirteen module paths in typecheck, lint and test discovery; verify a new module fixture runs.",
+        "Reject a forbidden core-to-adapter import and allow an application composition root."
+      ],
+      "acceptance_ids": ["A-01:AC-01", "A-01:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/independence"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "core/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Reject a forbidden core-to-adapter import and allow an application composition root.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "A"
+    },
+    {
+      "id": "A-02",
+      "title": "Define the command and event vocabulary",
+      "depends_on": ["A-01"],
+      "role": "implementer",
+      "problem": "Run, execution, attempt and external operation identities serve different lifetimes.",
+      "goal": "Decode versioned commands, events, errors and branded IDs at boundaries; reject malformed and mixed identities.",
+      "rationale": "Establish a reproducible baseline before building the sequential route.",
+      "outputs": ["core/", "docs/reports/A-02-01.md"],
+      "acceptance": [
+        "Decode versioned commands, events, errors and branded IDs at boundaries; reject malformed and mixed identities.",
+        "Publish one valid and one invalid history for a sequential task, including terminal states and approval."
+      ],
+      "acceptance_ids": ["A-02:AC-01", "A-02:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "PostgreSQL owns durable domain progress. Pure domain rules determine transitions. Agent reports, runtime notifications, memory and logs are observations, not proof of completion.",
+          "source_ref": "docs/specs/progress.json#/requirements/authority"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "core/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Publish one valid and one invalid history for a sequential task, including terminal states and approval.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "A"
+    },
+    {
+      "id": "A-03",
+      "title": "Compare pure transitions with Effect Machine",
+      "depends_on": ["A-02"],
+      "role": "researcher",
+      "problem": "The state machine library has no demonstrated replay advantage.",
+      "goal": "Run explicit transitions and @typeonce/effect-machine 0.48.0 against identical histories on Effect 4.2.1, or document a reproducible incompatibility.",
+      "rationale": "Establish a reproducible baseline before building the sequential route.",
+      "outputs": ["docs/decisions.md", "docs/reports/A-03-01.md"],
+      "acceptance": [
+        "Run explicit transitions and @typeonce/effect-machine 0.48.0 against identical histories on Effect 4.2.1, or document a reproducible incompatibility.",
+        "Compare replay after restart, invalid events and cancellation races; record the choice and retain pure transitions unless justified.",
+        "A child finishes after cancellation won. Retain its result for reconciliation without starting the next stage.",
+        "Duplicate or out-of-order observations do not regress state."
+      ],
+      "acceptance_ids": ["A-03:AC-01", "A-03:AC-02", "A-03:AC-03", "A-03:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "PostgreSQL owns durable domain progress. Pure domain rules determine transitions. Agent reports, runtime notifications, memory and logs are observations, not proof of completion.",
+          "source_ref": "docs/specs/progress.json#/requirements/authority"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "core/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Compare replay after restart, invalid events and cancellation races; record the choice and retain pure transitions unless justified.",
+      "verification_refs": [
+        "docs/specs/progress.json#/verification/3",
+        "docs/specs/progress.json#/verification/7"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "A"
+    },
+    {
+      "id": "A-04",
+      "title": "Compare DBOS and Effect Workflow recovery",
+      "depends_on": ["A-02"],
+      "role": "researcher",
+      "problem": "The stack smoke check does not prove crash safety.",
+      "goal": "Compare DBOS 5.7.0 and ClusterWorkflowEngine with SingleRunner on isolated PostgreSQL using identical operation IDs and failure points.",
+      "rationale": "Establish a reproducible baseline before building the sequential route.",
+      "outputs": ["docs/decisions.md", "docs/reports/A-04-01.md"],
+      "acceptance": [
+        "Compare DBOS 5.7.0 and ClusterWorkflowEngine with SingleRunner on isolated PostgreSQL using identical operation IDs and failure points.",
+        "Interrupt before dispatch and after external success; count effects, receipts and pending approvals. Record upgrade risks and keep DBOS unless separately superseded.",
+        "Crash after dispatch but before saving the session ID: reconcile or block, never duplicate work blindly."
+      ],
+      "acceptance_ids": ["A-04:AC-01", "A-04:AC-02", "A-04:AC-03"],
+      "external_inputs": ["Isolated PostgreSQL instance and compatible workflow engine builds"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects.",
+          "source_ref": "docs/specs/progress.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Isolated PostgreSQL instance and compatible workflow engine builds?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Interrupt before dispatch and after external success; count effects, receipts and pending approvals. Record upgrade risks and keep DBOS unless separately superseded.",
+      "verification_refs": ["docs/specs/progress.json#/verification/6"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "A"
+    },
+    {
+      "id": "A-05",
+      "title": "Probe the remote OpenCode service contract",
+      "depends_on": ["A-02"],
+      "role": "researcher",
+      "problem": "SDK types alone cannot prove dispatch correlation or termination.",
+      "goal": "Pin the service build and remote client; exercise create, dispatch, history pagination, observation, reattachment and cancellation in an isolated workspace.",
+      "rationale": "Establish a reproducible baseline before building the sequential route.",
+      "outputs": ["docs/decisions.md", "docs/reports/A-05-01.md"],
+      "acceptance": [
+        "Pin the service build and remote client; exercise create, dispatch, history pagination, observation, reattachment and cancellation in an isolated workspace.",
+        "Record lost replies, reconnects and unsupported guarantees in a capability matrix without treating missing signals as success.",
+        "An adapter can load a conversation but cannot confirm termination. Reject a route requiring confirmed cancellation."
+      ],
+      "acceptance_ids": ["A-05:AC-01", "A-05:AC-02", "A-05:AC-03"],
+      "external_inputs": ["Pinned OpenCode service and disposable workspace"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Define independent Effect service contracts for agent execution. Keep the ADE client, model provider, workspace owner and workflow engine distinct. Use OpenCode in service mode first. Deterministic work needs no agent session.",
+          "source_ref": "docs/specs/runtime.json#/requirements/boundary"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Pinned OpenCode service and disposable workspace?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/runtime.json"
+      ],
+      "review_focus": "Record lost replies, reconnects and unsupported guarantees in a capability matrix without treating missing signals as success.",
+      "verification_refs": ["docs/specs/runtime.json#/verification/1"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "A"
+    },
+    {
+      "id": "B-01",
+      "title": "Persist commands and the run journal in PostgreSQL",
+      "depends_on": ["A-02"],
+      "role": "implementer",
+      "problem": "Concurrent clients can repeat an action or overwrite a decision.",
+      "goal": "Apply versioned Effect SQL migrations to empty and populated databases. Atomically persist receipt, state, sequence and outbox after authorization.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["state/", "docs/reports/B-01-01.md"],
+      "acceptance": [
+        "Apply versioned Effect SQL migrations to empty and populated databases. Atomically persist receipt, state, sequence and outbox after authorization.",
+        "Race two writers; reject stale versions and key reuse with a changed payload. Verify rollback leaves no partial journal entry.",
+        "Lose the start response, then replay the same request. Return one run and execution. Reject the same key with a changed payload."
+      ],
+      "acceptance_ids": ["B-01:AC-01", "B-01:AC-02", "B-01:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "PostgreSQL owns durable domain progress. Pure domain rules determine transitions. Agent reports, runtime notifications, memory and logs are observations, not proof of completion.",
+          "source_ref": "docs/specs/progress.json#/requirements/authority"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "state/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Race two writers; reject stale versions and key reuse with a changed payload. Verify rollback leaves no partial journal entry.",
+      "verification_refs": ["docs/specs/progress.json#/verification/1"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-02",
+      "title": "Enforce scoped capabilities and actor identity",
+      "depends_on": ["B-01"],
+      "role": "implementer",
+      "problem": "Role names alone cannot constrain descendants or indirect tool access.",
+      "goal": "Resolve trusted actor, project, action and target. Combine RBAC grants with contextual restrictions; deny unknown actions and cap child grants.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["policies/", "docs/reports/B-02-01.md"],
+      "acceptance": [
+        "Resolve trusted actor, project, action and target. Combine RBAC grants with contextual restrictions; deny unknown actions and cap child grants.",
+        "Test permission checks at lookup, dispatch and retry, including alternate shell paths and cross-project identifiers.",
+        "A reviewer cannot write through a shell when only repository reads are granted. Reject the profile if that boundary cannot be enforced."
+      ],
+      "acceptance_ids": ["B-02:AC-01", "B-02:AC-02", "B-02:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use an Effect-based policy engine. Roles (RBAC) group capabilities; attribute rules (ABAC) narrow them by actor, stage, resource and environment. Deny by default. A child cannot widen a parent grant.",
+          "source_ref": "docs/specs/security.json#/requirements/policy"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "policies/README.md",
+        "docs/specs/security.json"
+      ],
+      "review_focus": "Test permission checks at lookup, dispatch and retry, including alternate shell paths and cross-project identifiers.",
+      "verification_refs": ["docs/specs/security.json#/verification/2"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-03",
+      "title": "Bind durable approvals to audited actions",
+      "depends_on": ["B-02"],
+      "role": "implementer",
+      "problem": "A delayed approval can authorize stale input or be consumed twice.",
+      "goal": "Store pending decisions, target, digest, candidate, policy and expiry; consume once with an atomic transition and dispatch intent.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["policies/", "docs/reports/B-03-01.md"],
+      "acceptance": [
+        "Store pending decisions, target, digest, candidate, policy and expiry; consume once with an atomic transition and dispatch intent.",
+        "Audit allow, deny, revocation and override attempts with restricted retrieval and retention independent of stream history. Verify crash recovery and redaction.",
+        "Deny a request before run creation. After restart an authorized auditor can find the reason by request ID; an unrelated actor cannot.",
+        "Interrupt approval consumption. Recovery sees either an unused approval or a recorded decision and matching operation intent. Never issue a second operation for that approval.",
+        "A revoked grant stops a previously approved action on retry. The audit record contains the reason and no credential.",
+        "Two clients answer or cancel the same pending approval. Only one transition wins. A revised plan cannot use the old approval."
+      ],
+      "acceptance_ids": [
+        "B-03:AC-01",
+        "B-03:AC-02",
+        "B-03:AC-03",
+        "B-03:AC-04",
+        "B-03:AC-05",
+        "B-03:AC-06"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Keep a durable, access-controlled history of authorization decisions, approval requests and their outcomes, including denials and revocations. Recovery must not depend on diagnostic logs.",
+          "source_ref": "docs/specs/security.json#/requirements/audit"
+        },
+        {
+          "kind": "requirement",
+          "statement": "PostgreSQL owns durable domain progress. Pure domain rules determine transitions. Agent reports, runtime notifications, memory and logs are observations, not proof of completion.",
+          "source_ref": "docs/specs/progress.json#/requirements/authority"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "policies/README.md",
+        "docs/specs/security.json",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Audit allow, deny, revocation and override attempts with restricted retrieval and retention independent of stream history. Verify crash recovery and redaction.",
+      "verification_refs": [
+        "docs/specs/security.json#/verification/0",
+        "docs/specs/security.json#/verification/1",
+        "docs/specs/security.json#/verification/3",
+        "docs/specs/progress.json#/verification/2"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-04",
+      "title": "Resolve secrets only at authorized boundaries",
+      "depends_on": ["B-02"],
+      "role": "implementer",
+      "problem": "Embedding credential values in run snapshots exposes them on replay.",
+      "goal": "Resolve OS keychain and environment references through SecretProvider; preserve native runtime ownership.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["policies/", "docs/reports/B-04-01.md"],
+      "acceptance": [
+        "Resolve OS keychain and environment references through SecretProvider; preserve native runtime ownership.",
+        "Test missing, denied and rotated references. Inspect snapshots, errors, prompts, traces and artifacts for synthetic secret leakage."
+      ],
+      "acceptance_ids": ["B-04:AC-01", "B-04:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Resolve references through SecretProvider using the OS keychain or environment for harness-owned credentials. Leave runtime-managed credentials with their owner. Keep secret values out of snapshots, logs and agent context.",
+          "source_ref": "docs/specs/security.json#/requirements/secrets"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "policies/README.md",
+        "docs/specs/security.json"
+      ],
+      "review_focus": "Test missing, denied and rotated references. Inspect snapshots, errors, prompts, traces and artifacts for synthetic secret leakage.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-05",
+      "title": "Establish private project roots and local storage",
+      "depends_on": ["B-02"],
+      "role": "implementer",
+      "problem": "Linked or shared checkouts can misroute private data.",
+      "goal": "Discover the registered project from nested and linked paths. Provision ignored worktree and .tessera/local/ roots with owner checks.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["workspace/", "docs/reports/B-05-01.md"],
+      "acceptance": [
+        "Discover the registered project from nested and linked paths. Provision ignored worktree and .tessera/local/ roots with owner checks.",
+        "Reject symlink escapes, incompatible ownership and cross-checkout aliases before writing; prove the parent diff stays clean.",
+        "A linked worktree points at a different registered checkout or the state directory is a symlink outside the root. Stop before writing private data.",
+        "Starting from a linked worktree still locates the original project and shared state.",
+        "Local trees and status files do not appear in the parent changeset.",
+        "A second developer can read the proposed local state directory. Reject the shared layout before writing private data, even when Git ignores it."
+      ],
+      "acceptance_ids": [
+        "B-05:AC-01",
+        "B-05:AC-02",
+        "B-05:AC-03",
+        "B-05:AC-04",
+        "B-05:AC-05",
+        "B-05:AC-06"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Create managed Git worktrees inside the project. Resolve the owning root once and pass it to children. Never create a managed tree inside another managed tree.",
+          "source_ref": "docs/specs/workspaces.json#/requirements/location"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Persist current and completed task statuses in an ignored hidden folder inside the root project, shared by its worktrees. A task definition supplies work and acceptance criteria from a versioned project spec or a captured request; its execution history stays local.",
+          "source_ref": "docs/specs/progress.json#/requirements/local"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workspace/README.md",
+        "docs/specs/workspaces.json",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Reject symlink escapes, incompatible ownership and cross-checkout aliases before writing; prove the parent diff stays clean.",
+      "verification_refs": [
+        "docs/specs/workspaces.json#/verification/1",
+        "docs/specs/workspaces.json#/verification/2",
+        "docs/specs/workspaces.json#/verification/4",
+        "docs/specs/progress.json#/verification/0"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-06",
+      "title": "Project recoverable task status to local files",
+      "depends_on": ["B-05"],
+      "role": "implementer",
+      "problem": "A crash can leave file status behind committed state.",
+      "goal": "Write atomic versioned status projections for active and completed tasks. Repair stale files and deduplicate notifications from journal cursors.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["state/", "docs/reports/B-06-01.md"],
+      "acceptance": [
+        "Write atomic versioned status projections for active and completed tasks. Repair stale files and deduplicate notifications from journal cursors.",
+        "Simulate disk failure and PostgreSQL loss separately. Expose degraded status without allowing files to authorize execution.",
+        "Database outage with a fresh-looking local snapshot permits no new dispatch. A disk-full projection failure remains visible until repair.",
+        "Crash after database commit but before projection: repair missing files and emit each event once in the rebuilt history.",
+        "Completed statuses remain locally queryable after worktree cleanup without modifying tracked specifications."
+      ],
+      "acceptance_ids": ["B-06:AC-01", "B-06:AC-02", "B-06:AC-03", "B-06:AC-04", "B-06:AC-05"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Persist current and completed task statuses in an ignored hidden folder inside the root project, shared by its worktrees. A task definition supplies work and acceptance criteria from a versioned project spec or a captured request; its execution history stays local.",
+          "source_ref": "docs/specs/progress.json#/requirements/local"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "state/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Simulate disk failure and PostgreSQL loss separately. Expose degraded status without allowing files to authorize execution.",
+      "verification_refs": [
+        "docs/specs/progress.json#/verification/4",
+        "docs/specs/progress.json#/verification/5",
+        "docs/specs/progress.json#/verification/9"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-07",
+      "title": "Allocate managed and external workspaces",
+      "depends_on": ["B-05", "B-04"],
+      "role": "implementer",
+      "problem": "Concurrent runs can overwrite user files or claim an external tree.",
+      "goal": "Allocate in-project Git worktrees with unique leases, base identity, explicit dirty-base handling and allowlisted setup inputs.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["workspace/", "docs/reports/B-07-01.md"],
+      "acceptance": [
+        "Allocate in-project Git worktrees with unique leases, base identity, explicit dirty-base handling and allowlisted setup inputs.",
+        "Attach an external workspace without creating another tree. Recover failed setup without deleting pre-existing user content.",
+        "Two executions of one task cannot collide or overwrite each other's files."
+      ],
+      "acceptance_ids": ["B-07:AC-01", "B-07:AC-02", "B-07:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "One lifecycle owner per workspace. Preserve user work across retries, failure, cancellation, recovery and cleanup.",
+          "source_ref": "docs/specs/workspaces.json#/requirements/ownership"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workspace/README.md",
+        "docs/specs/workspaces.json"
+      ],
+      "review_focus": "Attach an external workspace without creating another tree. Recover failed setup without deleting pre-existing user content.",
+      "verification_refs": ["docs/specs/workspaces.json#/verification/3"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-08",
+      "title": "Enforce local, worktree, sandbox and container policies",
+      "depends_on": ["B-07"],
+      "role": "implementer",
+      "problem": "A worktree alone does not isolate a process.",
+      "goal": "Advertise actual filesystem, process, network and tool controls per provider. Exercise local and managed execution plus sandbox and container adapters where supported.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["workspace/", "docs/reports/B-08-01.md"],
+      "acceptance": [
+        "Advertise actual filesystem, process, network and tool controls per provider. Exercise local and managed execution plus sandbox and container adapters where supported.",
+        "Attempt a denied write and disallowed tool call on each enforcing provider. Reject missing controls before setup without silent fallback.",
+        "An unavailable sandbox blocks a stage requiring it."
+      ],
+      "acceptance_ids": ["B-08:AC-01", "B-08:AC-02", "B-08:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Select local, worktree, OS sandbox or container execution per harness. A worktree separates files, not process privileges. Never silently downgrade required isolation.",
+          "source_ref": "docs/specs/security.json#/requirements/isolation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workspace/README.md",
+        "docs/specs/security.json"
+      ],
+      "review_focus": "Attempt a denied write and disallowed tool call on each enforcing provider. Reject missing controls before setup without silent fallback.",
+      "verification_refs": ["docs/specs/security.json#/verification/4"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-09",
+      "title": "Checkpoint candidates and protect worktree cleanup",
+      "depends_on": ["B-07"],
+      "role": "implementer",
+      "problem": "Uncommitted edits and running sessions can invalidate a candidate.",
+      "goal": "Fingerprint source, dirty files, base and artifacts. Restore checkpoints and preserve a visible diff when the workspace diverges.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["workspace/", "docs/reports/B-09-01.md"],
+      "acceptance": [
+        "Fingerprint source, dirty files, base and artifacts. Restore checkpoints and preserve a visible diff when the workspace diverges.",
+        "Implement retain, archive and cleanup rules. Verify lease checks, user edits, active sessions and external ownership prevent unsafe removal.",
+        "An unconfirmed cancellation or unexpected user edit prevents automatic cleanup.",
+        "Change a worktree file without committing. A previous passing check is no longer accepted for that candidate."
+      ],
+      "acceptance_ids": ["B-09:AC-01", "B-09:AC-02", "B-09:AC-03", "B-09:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Keep harness-managed local files under a hidden, ignored project directory. PostgreSQL, Git metadata and externally owned resources retain their own storage. Version definitions and specifications separately.",
+          "source_ref": "docs/specs/workspaces.json#/requirements/separation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "A task must be resumable without the original chat. Preserve the latest authorized instructions, decisions, evidence and unresolved work across stage, agent, model and ADE changes.",
+          "source_ref": "docs/specs/context.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workspace/README.md",
+        "docs/specs/workspaces.json",
+        "docs/specs/context.json"
+      ],
+      "review_focus": "Implement retain, archive and cleanup rules. Verify lease checks, user edits, active sessions and external ownership prevent unsafe removal.",
+      "verification_refs": [
+        "docs/specs/workspaces.json#/verification/5",
+        "docs/specs/context.json#/verification/6"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "B-10",
+      "title": "Store protected evidence artifacts by content identity",
+      "depends_on": ["B-05", "B-04"],
+      "role": "implementer",
+      "problem": "A journal reference alone cannot recover lost evidence.",
+      "goal": "Persist immutable digests, ownership, retention and access rules for large artifacts. Publish references atomically with the corresponding transition.",
+      "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
+      "outputs": ["state/", "docs/reports/B-10-01.md"],
+      "acceptance": [
+        "Persist immutable digests, ownership, retention and access rules for large artifacts. Publish references atomically with the corresponding transition.",
+        "Inject interrupted writes, missing objects and access revocation; prevent advancement on unavailable mandatory evidence and collect only unreferenced objects."
+      ],
+      "acceptance_ids": ["B-10:AC-01", "B-10:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "A task must be resumable without the original chat. Preserve the latest authorized instructions, decisions, evidence and unresolved work across stage, agent, model and ADE changes.",
+          "source_ref": "docs/specs/context.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "state/README.md",
+        "docs/specs/context.json"
+      ],
+      "review_focus": "Inject interrupted writes, missing objects and access revocation; prevent advancement on unavailable mandatory evidence and collect only unreferenced objects.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "B"
+    },
+    {
+      "id": "C-01",
+      "title": "Decode modular tessera.jsonc configuration",
+      "depends_on": ["A-01"],
+      "role": "implementer",
+      "problem": "Fault-tolerant parsing can silently accept a partial project.",
+      "goal": "Resolve imports with source locations, reject cycles, duplicate keys, unknown fields and parse diagnostics. Decode with Effect Schema.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["core/", "docs/reports/C-01-01.md"],
+      "acceptance": [
+        "Resolve imports with source locations, reject cycles, duplicate keys, unknown fields and parse diagnostics. Decode with Effect Schema.",
+        "Generate editor JSON Schema from the same model and test a malformed import that still returns a partial object.",
+        "An imported file contains malformed JSONC but returns a partial object. Report its location and stop before setup."
+      ],
+      "acceptance_ids": ["C-01:AC-01", "C-01:AC-02", "C-01:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use tessera.jsonc as the project entry point with optional modular imports. Parse JSONC with Microsoft jsonc-parser, validate with Effect Schema and generate JSON Schema for editors. Keep executable extensions behind a typed TypeScript SDK.",
+          "source_ref": "docs/specs/configuration.json#/requirements/format"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "core/README.md",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Generate editor JSON Schema from the same model and test a malformed import that still returns a partial object.",
+      "verification_refs": ["docs/specs/configuration.json#/verification/3"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-02",
+      "title": "Resolve private settings and workspace profiles",
+      "depends_on": ["C-01", "B-05"],
+      "role": "implementer",
+      "problem": "Preference layers can silently alter active runs.",
+      "goal": "Implement typed merge rules, path bindings and provenance for all documented settings groups, global and per-project overrides and explicit profile selection.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["orchestration/", "docs/reports/C-02-01.md"],
+      "acceptance": [
+        "Implement typed merge rules, path bindings and provenance for all documented settings groups, global and per-project overrides and explicit profile selection.",
+        "Freeze a redacted run snapshot. Verify changes affect new runs only and no difficulty estimate selects a profile.",
+        "Two developers select different coordinators and stage sequences for the same project. Neither selection changes the other developer's run or tracked configuration.",
+        "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
+        "Changing a profile does not silently alter an active run.",
+        "Report the source of a conflicting rule before dispatch.",
+        "Moving a skill folder requires changing only its path binding.",
+        "The developer can run the same feature with integration or search. An explicit selection overrides the API mapping. Discovering unexpected performance issues does not switch the run to benchmark."
+      ],
+      "acceptance_ids": [
+        "C-02:AC-01",
+        "C-02:AC-02",
+        "C-02:AC-03",
+        "C-02:AC-04",
+        "C-02:AC-05",
+        "C-02:AC-06",
+        "C-02:AC-07",
+        "C-02:AC-08"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
+          "source_ref": "docs/specs/configuration.json#/requirements/personalization"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Resolve project resources through configuration. Reuse existing directory layouts. Keep managed worktrees and local status under the root project.",
+          "source_ref": "docs/specs/configuration.json#/requirements/paths"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. The developer chooses the process and evidence needed for a task. The orchestrator must not estimate difficulty, recommend a profile from that estimate or automatically switch profiles during a run.",
+          "source_ref": "docs/specs/configuration.json#/requirements/workspaceProfiles"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Freeze a redacted run snapshot. Verify changes affect new runs only and no difficulty estimate selects a profile.",
+      "verification_refs": [
+        "docs/specs/configuration.json#/verification/7",
+        "docs/specs/configuration.json#/verification/11",
+        "docs/specs/configuration.json#/verification/14",
+        "docs/specs/configuration.json#/verification/15",
+        "docs/specs/configuration.json#/verification/13",
+        "docs/specs/configuration.json#/verification/8"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-03",
+      "title": "Validate workflow bindings and inspect configuration",
+      "depends_on": ["C-02", "B-03", "B-08"],
+      "role": "implementer",
+      "problem": "Structurally valid profiles can bypass requirements or invoke untrusted setup.",
+      "goal": "Resolve stage producers, consumers, activation, mandatory review, cycles, retry limits and path grants before side effects.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["orchestration/", "docs/reports/C-03-01.md"],
+      "acceptance": [
+        "Resolve stage producers, consumers, activation, mandatory review, cycles, retry limits and path grants before side effects.",
+        "Expose validation, effective settings, explanations and diffs through a read-only inspector. Never load executable extensions during inspection.",
+        "A valid editor schema cannot bypass a missing producer, an unknown binding or a denied capability.",
+        "Disabling a producer of required input or bypassing mandatory review fails preflight with the affected stage ID.",
+        "A project adds a setup command or redirects an allowed path outside its root. Preflight blocks unauthorized execution before any setup runs.",
+        "Access is revoked between attempts. The original profile remains visible but cannot restore the grant."
+      ],
+      "acceptance_ids": [
+        "C-03:AC-01",
+        "C-03:AC-02",
+        "C-03:AC-03",
+        "C-03:AC-04",
+        "C-03:AC-05",
+        "C-03:AC-06"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
+          "source_ref": "docs/specs/configuration.json#/requirements/customization"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Configuration selects implementations but cannot remove mandatory checks, bypass denials or expand inherited permissions.",
+          "source_ref": "docs/specs/configuration.json#/requirements/policy"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Expose validation, effective settings, explanations and diffs through a read-only inspector. Never load executable extensions during inspection.",
+      "verification_refs": [
+        "docs/specs/configuration.json#/verification/4",
+        "docs/specs/configuration.json#/verification/10",
+        "docs/specs/configuration.json#/verification/5",
+        "docs/specs/configuration.json#/verification/6"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-04",
+      "title": "Load trusted TypeScript extensions by version",
+      "depends_on": ["C-03"],
+      "role": "implementer",
+      "problem": "A repository update can replace executable behavior behind a stable name.",
+      "goal": "Define SDK contracts, compatibility rules, provenance, explicit trust and locked content identities for extensions.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["orchestration/", "docs/reports/C-04-01.md"],
+      "acceptance": [
+        "Define SDK contracts, compatibility rules, provenance, explicit trust and locked content identities for extensions.",
+        "Test changed code, incompatible versions and revoked grants; block activation and retain the prior snapshot for diagnosis."
+      ],
+      "acceptance_ids": ["C-04:AC-01", "C-04:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use tessera.jsonc as the project entry point with optional modular imports. Parse JSONC with Microsoft jsonc-parser, validate with Effect Schema and generate JSON Schema for editors. Keep executable extensions behind a typed TypeScript SDK.",
+          "source_ref": "docs/specs/configuration.json#/requirements/format"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Test changed code, incompatible versions and revoked grants; block activation and retain the prior snapshot for diagnosis.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-05",
+      "title": "Select compatible skill packs on demand",
+      "depends_on": ["C-03"],
+      "role": "implementer",
+      "problem": "Global skills may override project guidance for another stack version.",
+      "goal": "Discover ordinary SKILL.md sources and optional manifests. Resolve qualified IDs, packs, dependency conflicts, activation modes and role-specific references.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["agents/", "docs/reports/C-05-01.md"],
+      "acceptance": [
+        "Discover ordinary SKILL.md sources and optional manifests. Resolve qualified IDs, packs, dependency conflicts, activation modes and role-specific references.",
+        "Explain each selection, bound context use and demonstrate that native discovery does not inject duplicates or grant script execution.",
+        "A technology-specific skill is excluded for an incompatible major version.",
+        "Removing a required skill blocks the affected stage with a source-specific diagnostic.",
+        "A reviewer receives shared protocol and role rules without unrelated instructions."
+      ],
+      "acceptance_ids": ["C-05:AC-01", "C-05:AC-02", "C-05:AC-03", "C-05:AC-04", "C-05:AC-05"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Reuse existing project skills in place. Structured project specifications remain JSON; the external Agent Skills instruction format is a separate compatibility boundary.",
+          "source_ref": "docs/specs/skills.json#/requirements/portability"
+        },
+        {
+          "kind": "requirement",
+          "statement": "A skill teaches a method. Share general skills across harnesses and combine them with stack, organization, project and module knowledge.",
+          "source_ref": "docs/specs/skills.json#/requirements/purpose"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "agents/README.md",
+        "docs/specs/skills.json"
+      ],
+      "review_focus": "Explain each selection, bound context use and demonstrate that native discovery does not inject duplicates or grant script execution.",
+      "verification_refs": [
+        "docs/specs/skills.json#/verification/0",
+        "docs/specs/skills.json#/verification/2",
+        "docs/specs/skills.json#/verification/1"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-06",
+      "title": "Execute typed tools under policy and budgets",
+      "depends_on": ["C-03", "B-04"],
+      "role": "implementer",
+      "problem": "A model can skip mandatory checks or invoke an unrestricted alternative.",
+      "goal": "Register typed toolsets and adapters for built-ins, scripts and external tools. Validate input, authorization, deadlines and output schemas at execution.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["orchestration/", "docs/reports/C-06-01.md"],
+      "acceptance": [
+        "Register typed toolsets and adapters for built-ins, scripts and external tools. Validate input, authorization, deadlines and output schemas at execution.",
+        "Exercise cancellation, revoked cache reads and a required deterministic check absent from the model's optional tool list.",
+        "A previously authorized cache entry cannot be read after access is revoked.",
+        "An agent sees only relevant optional tools, while required verification runs without agent initiative."
+      ],
+      "acceptance_ids": ["C-06:AC-01", "C-06:AC-02", "C-06:AC-03", "C-06:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "The harness schedules mandatory actions. Agents choose optional tools within their role. Enforce restrictions at the actual execution boundary, not through prompt text or catalog visibility.",
+          "source_ref": "docs/specs/tools.json#/requirements/control"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Scripts implement algorithms. A tool exposes a typed operation. A workflow coordinates operations and recovery. Evaluators interpret evidence; domain rules enforce quality gates.",
+          "source_ref": "docs/specs/tools.json#/requirements/division"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/tools.json"
+      ],
+      "review_focus": "Exercise cancellation, revoked cache reads and a required deterministic check absent from the model's optional tool list.",
+      "verification_refs": [
+        "docs/specs/tools.json#/verification/1",
+        "docs/specs/tools.json#/verification/5"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-07",
+      "title": "Bind verification evidence to an immutable candidate",
+      "depends_on": ["C-06", "B-09", "B-10"],
+      "role": "implementer",
+      "problem": "A success message or stale report cannot prove a mandatory criterion.",
+      "goal": "Store typed results, nested failures, commands, measurements, artifact hashes and revision-bound provenance. Distinguish failed, skipped and inconclusive checks.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["evaluation/", "docs/reports/C-07-01.md"],
+      "acceptance": [
+        "Store typed results, nested failures, commands, measurements, artifact hashes and revision-bound provenance. Distinguish failed, skipped and inconclusive checks.",
+        "Evaluate each criterion independently and invalidate prior verdicts on input changes. Verify replay cannot inflate sample counts.",
+        "An outer tool reports completion but a nested required read fails. Record the failure and leave the unsupported criterion inconclusive.",
+        "Replaying one observation twice after recovery cannot satisfy a requirement for two independent measurements.",
+        "A model's success claim cannot bypass a missing test report.",
+        "A check from an earlier revision cannot validate a changed candidate."
+      ],
+      "acceptance_ids": [
+        "C-07:AC-01",
+        "C-07:AC-02",
+        "C-07:AC-03",
+        "C-07:AC-04",
+        "C-07:AC-05",
+        "C-07:AC-06"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Separate operation success from the result of a check. A completed test command can report failed tests; missing evidence is inconclusive.",
+          "source_ref": "docs/specs/tools.json#/requirements/results"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/tools.json"
+      ],
+      "review_focus": "Evaluate each criterion independently and invalidate prior verdicts on input changes. Verify replay cannot inflate sample counts.",
+      "verification_refs": [
+        "docs/specs/tools.json#/verification/0",
+        "docs/specs/tools.json#/verification/2",
+        "docs/specs/tools.json#/verification/3",
+        "docs/specs/tools.json#/verification/4"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "C-08",
+      "title": "Route models within declared capability and cost limits",
+      "depends_on": ["C-03"],
+      "role": "implementer",
+      "problem": "An automatic fallback can violate a budget or duplicate work.",
+      "goal": "Resolve model aliases, provider settings, fallbacks and escalation rules per stage with visible effective limits.",
+      "rationale": "Developers must be able to predict the effective behavior before dispatch.",
+      "outputs": ["agents/", "docs/reports/C-08-01.md"],
+      "acceptance": [
+        "Resolve model aliases, provider settings, fallbacks and escalation rules per stage with visible effective limits.",
+        "Reject a weaker fallback or unsupported hard cap. Never switch models to redispatch an unresolved operation."
+      ],
+      "acceptance_ids": ["C-08:AC-01", "C-08:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
+          "source_ref": "docs/specs/configuration.json#/requirements/customization"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Declare required and optional capabilities per stage. Compare with effective runtime capabilities in the assigned workspace before dispatch and on resume. Report optional gaps and block unsupported requirements. Capability support does not grant permission.",
+          "source_ref": "docs/specs/runtime.json#/requirements/negotiation"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "agents/README.md",
+        "docs/specs/configuration.json",
+        "docs/specs/runtime.json"
+      ],
+      "review_focus": "Reject a weaker fallback or unsupported hard cap. Never switch models to redispatch an unresolved operation.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "C"
+    },
+    {
+      "id": "D-01",
+      "title": "Resolve specification IDs and JSON Pointers",
+      "depends_on": ["C-02", "B-09"],
+      "role": "implementer",
+      "problem": "File paths alone do not provide stable requirement references.",
+      "goal": "Decode versioned manifest objects and typed relations. Implement exact ID and RFC 6901 reads with access checks.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["memory/", "docs/reports/D-01-01.md"],
+      "acceptance": [
+        "Decode versioned manifest objects and typed relations. Implement exact ID and RFC 6901 reads with access checks.",
+        "Reject duplicate IDs, broken references and invalid pointers. Preserve queries across renames and schema migrations.",
+        "Renaming a file and updating its mapping preserves ID-based queries."
+      ],
+      "acceptance_ids": ["D-01:AC-01", "D-01:AC-02", "D-01:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Keep canonical project specifications as structured JSON in the repository. Use stable IDs independent of paths. PostgreSQL JSONB is a rebuildable index for this knowledge, not the source of the specification.",
+          "source_ref": "docs/specs/knowledge.json#/requirements/authority"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/knowledge.json"
+      ],
+      "review_focus": "Reject duplicate IDs, broken references and invalid pointers. Preserve queries across renames and schema migrations.",
+      "verification_refs": ["docs/specs/knowledge.json#/verification/1"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "D-02",
+      "title": "Rebuild the JSONB knowledge index per snapshot",
+      "depends_on": ["D-01"],
+      "role": "implementer",
+      "problem": "One commit can represent different uncommitted specifications.",
+      "goal": "Index source hashes, JSONB documents and typed edges by project and workspace snapshot. Provide bounded related-object and role-specific queries.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["memory/", "docs/reports/D-02-01.md"],
+      "acceptance": [
+        "Index source hashes, JSONB documents and typed edges by project and workspace snapshot. Provide bounded related-object and role-specific queries.",
+        "Rebuild from repository files and compare with exact reads. Reject stale or incomplete mandatory results.",
+        "Two worktrees on the same commit with different local specifications return different context.",
+        "Rebuilding the knowledge index from Git restores specifications, not local execution history."
+      ],
+      "acceptance_ids": ["D-02:AC-01", "D-02:AC-02", "D-02:AC-03", "D-02:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Agents request fields, related objects or role-specific context through tools. Human views can render the same data without maintaining a second Markdown copy.",
+          "source_ref": "docs/specs/knowledge.json#/requirements/access"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/knowledge.json"
+      ],
+      "review_focus": "Rebuild from repository files and compare with exact reads. Reject stale or incomplete mandatory results.",
+      "verification_refs": [
+        "docs/specs/knowledge.json#/verification/2",
+        "docs/specs/knowledge.json#/verification/3"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "D-03",
+      "title": "Trace specification deltas and detect drift",
+      "depends_on": ["D-02", "C-07"],
+      "role": "implementer",
+      "problem": "A reviewed proposal can diverge from code or overwrite newer requirements.",
+      "goal": "Validate RFC 6902 edits against expected hashes and the entire reference graph. Keep proposals separate from accepted intent.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["evaluation/", "docs/reports/D-03-01.md"],
+      "acceptance": [
+        "Validate RFC 6902 edits against expected hashes and the entire reference graph. Keep proposals separate from accepted intent.",
+        "Trace requirements through decisions, exports, tests and revision evidence. Report drift and prevent partial publication or automatic acceptance.",
+        "A documentation change after acceptance creates a new candidate. The original verdict remains historical and cannot authorize publication.",
+        "A stale patch fails without overwriting newer edits."
+      ],
+      "acceptance_ids": ["D-03:AC-01", "D-03:AC-02", "D-03:AC-03", "D-03:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Connect requirements to criteria, decisions, contracts, implementation, tests and revision-specific evidence. Separate accepted intent from observed behavior and execution progress.",
+          "source_ref": "docs/specs/knowledge.json#/requirements/traceability"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/knowledge.json"
+      ],
+      "review_focus": "Trace requirements through decisions, exports, tests and revision evidence. Report drift and prevent partial publication or automatic acceptance.",
+      "verification_refs": [
+        "docs/specs/knowledge.json#/verification/0",
+        "docs/specs/knowledge.json#/verification/4"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "D-04",
+      "title": "Retrieve authorized repository and artifact context",
+      "depends_on": ["D-02", "B-10"],
+      "role": "implementer",
+      "problem": "A provider cache can return another worktree's material.",
+      "goal": "Integrate lean-ctx through a replaceable provider and verify exact sources against the active tree. Allow scoped file and ripgrep fallback only when sufficient.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["memory/", "docs/reports/D-04-01.md"],
+      "acceptance": [
+        "Integrate lean-ctx through a replaceable provider and verify exact sources against the active tree. Allow scoped file and ripgrep fallback only when sufficient.",
+        "Record provenance, freshness and missing mandatory items; reject unauthorized artifacts without revealing their contents.",
+        "Disable lean-ctx. A permitted exact file read can still supply a pinned input. A required caller analysis without equivalent coverage blocks dispatch and identifies the missing evidence.",
+        "Two worktrees diverge on the same commit. Check retrieval against each actual tree and reject stale or cross-worktree results.",
+        "Deny access to a required artifact. Report the gap without leaking data or inferring success."
+      ],
+      "acceptance_ids": ["D-04:AC-01", "D-04:AC-02", "D-04:AC-03", "D-04:AC-04", "D-04:AC-05"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use lean-ctx as the primary replaceable code retrieval provider for the Effect context engine. The harness owns required inputs, durable references and completeness checks independently of provider sessions.",
+          "source_ref": "docs/specs/context.json#/requirements/repository"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Resolve context for the authorized developer, project, execution, workspace snapshot, stage and role. Switching clients must not expose another user's private context.",
+          "source_ref": "docs/specs/context.json#/requirements/isolation"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/context.json"
+      ],
+      "review_focus": "Record provenance, freshness and missing mandatory items; reject unauthorized artifacts without revealing their contents.",
+      "verification_refs": [
+        "docs/specs/context.json#/verification/0",
+        "docs/specs/context.json#/verification/1",
+        "docs/specs/context.json#/verification/8"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "D-05",
+      "title": "Assemble role-specific context and reply instructions",
+      "depends_on": ["D-04", "C-05"],
+      "role": "implementer",
+      "problem": "A smaller model window may silently lose constraints or expose another role's context.",
+      "goal": "Budget pinned inputs before optional excerpts. Explain exclusions and stop if required content cannot fit. Rebuild context on role or model changes.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["memory/", "docs/reports/D-05-01.md"],
+      "acceptance": [
+        "Budget pinned inputs before optional excerpts. Explain exclusions and stop if required content cannot fit. Rebuild context on role or model changes.",
+        "Apply short, standard and detailed reply preferences with one-turn overrides while preserving structured handoffs, blockers and full deliverables.",
+        "Switch to a smaller context window. Every mandatory item is present or the stage explicitly stops before dispatch.",
+        "A reviewer cannot inherit a developer session containing restricted material. Rebuild from permitted references or report missing mandatory evidence.",
+        "Set the workspace to standard and the reviewer to detailed. Only the reviewer gets detailed instructions. A private project override of short applies to both. Reject an unknown value with its source before dispatch.",
+        "With no override, summarize a failed check briefly with its blocker and a reference to the complete report. The report and handoff remain intact.",
+        "Ask for details once under a short profile. The next ordinary reply returns to short without changing the saved preference."
+      ],
+      "acceptance_ids": [
+        "D-05:AC-01",
+        "D-05:AC-02",
+        "D-05:AC-03",
+        "D-05:AC-04",
+        "D-05:AC-05",
+        "D-05:AC-06",
+        "D-05:AC-07"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Never silently discard required information. Report what is missing, outdated, inaccessible or contradictory. A generated summary is not the authority for constraints or completed actions.",
+          "source_ref": "docs/specs/context.json#/requirements/completeness"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Resolve context for the authorized developer, project, execution, workspace snapshot, stage and role. Switching clients must not expose another user's private context.",
+          "source_ref": "docs/specs/context.json#/requirements/isolation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Let developers control the length of user-facing agent replies independently of context budgets, structured handoffs and deliverable size. Prefer concise answers by default.",
+          "source_ref": "docs/specs/configuration.json#/requirements/responseLength"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/context.json",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Apply short, standard and detailed reply preferences with one-turn overrides while preserving structured handoffs, blockers and full deliverables.",
+      "verification_refs": [
+        "docs/specs/context.json#/verification/5",
+        "docs/specs/context.json#/verification/2",
+        "docs/specs/configuration.json#/verification/0",
+        "docs/specs/configuration.json#/verification/1",
+        "docs/specs/configuration.json#/verification/2"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "D-06",
+      "title": "Recover corrections and handoffs without chat history",
+      "depends_on": ["D-05"],
+      "role": "implementer",
+      "problem": "Compaction can resurrect obsolete instructions or lose evidence.",
+      "goal": "Persist authorized revisions, corrections, unresolved work and evidence references. Separate reusable knowledge from run history with provenance and retention.",
+      "rationale": "The same authorized task must remain understandable without the original chat.",
+      "outputs": ["memory/", "docs/reports/D-06-01.md"],
+      "acceptance": [
+        "Persist authorized revisions, corrections, unresolved work and evidence references. Separate reusable knowledge from run history with provenance and retention.",
+        "Interrupt an active tool call, compact, remove chat history and restart. Reconcile the operation before applying the corrected instruction.",
+        "A correction arrives during a tool call. Reconcile its outcome, retain the old evidence and prevent it from satisfying changed criteria.",
+        "Force compaction after a user correction, remove chat history and restart. The next packet contains the correction, not the superseded instruction, plus the same outstanding criteria."
+      ],
+      "acceptance_ids": ["D-06:AC-01", "D-06:AC-02", "D-06:AC-03", "D-06:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "A task must be resumable without the original chat. Preserve the latest authorized instructions, decisions, evidence and unresolved work across stage, agent, model and ADE changes.",
+          "source_ref": "docs/specs/context.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/context.json"
+      ],
+      "review_focus": "Interrupt an active tool call, compact, remove chat history and restart. Reconcile the operation before applying the corrected instruction.",
+      "verification_refs": [
+        "docs/specs/context.json#/verification/3",
+        "docs/specs/context.json#/verification/4"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "D"
+    },
+    {
+      "id": "E-01",
+      "title": "Negotiate stage capabilities through Effect services",
+      "depends_on": ["A-05", "C-08"],
+      "role": "implementer",
+      "problem": "Runtime support and actor permission are independent constraints.",
+      "goal": "Define replaceable session, dispatch, observation and reconciliation services. Keep provider wire types and incompatible SDK values inside adapters.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["runtime/", "docs/reports/E-01-01.md"],
+      "acceptance": [
+        "Define replaceable session, dispatch, observation and reconciliation services. Keep provider wire types and incompatible SDK values inside adapters.",
+        "Compare mandatory and optional capabilities on entry and resume. Reject unenforceable hard limits and expose estimates separately.",
+        "A missing optional usage report is visible and cannot satisfy a hard budget requirement.",
+        "A runtime adapter can be replaced without changing specification IDs or acceptance rules."
+      ],
+      "acceptance_ids": ["E-01:AC-01", "E-01:AC-02", "E-01:AC-03", "E-01:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Declare required and optional capabilities per stage. Compare with effective runtime capabilities in the assigned workspace before dispatch and on resume. Report optional gaps and block unsupported requirements. Capability support does not grant permission.",
+          "source_ref": "docs/specs/runtime.json#/requirements/negotiation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/independence"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/runtime.json",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Compare mandatory and optional capabilities on entry and resume. Reject unenforceable hard limits and expose estimates separately.",
+      "verification_refs": [
+        "docs/specs/runtime.json#/verification/2",
+        "docs/specs/harnesses.json#/verification/6"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "E-02",
+      "title": "Implement OpenCode dispatch and reattachment",
+      "depends_on": ["E-01", "D-06"],
+      "role": "implementer",
+      "problem": "A dropped client can leave an external session running.",
+      "goal": "Persist operation and session associations, observe ordered results, resume existing work and reconcile uncertain dispatch through the remote client.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["runtime/", "docs/reports/E-02-01.md"],
+      "acceptance": [
+        "Persist operation and session associations, observe ordered results, resume existing work and reconcile uncertain dispatch through the remote client.",
+        "Test missing IDs, duplicate observations, unsupported cancellation and reconnect with the pinned service; block rather than guess.",
+        "Lose the client after dispatch. Reattach from another ADE with the same execution and pending operation, without dispatching twice."
+      ],
+      "acceptance_ids": ["E-02:AC-01", "E-02:AC-02", "E-02:AC-03"],
+      "external_inputs": ["Pinned remote OpenCode service"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Preserve execution, attempt, operation and external session associations across client changes. Locate and observe existing work before redispatch. Reconcile uncertain outcomes or block; conversation history alone cannot prove completion.",
+          "source_ref": "docs/specs/runtime.json#/requirements/recovery"
+        },
+        {
+          "kind": "requirement",
+          "statement": "A task must be resumable without the original chat. Preserve the latest authorized instructions, decisions, evidence and unresolved work across stage, agent, model and ADE changes.",
+          "source_ref": "docs/specs/context.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Pinned remote OpenCode service?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/runtime.json",
+        "docs/specs/context.json"
+      ],
+      "review_focus": "Test missing IDs, duplicate observations, unsupported cancellation and reconnect with the pinned service; block rather than guess.",
+      "verification_refs": ["docs/specs/context.json#/verification/7"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "E-03",
+      "title": "Run one durable sequential workflow",
+      "depends_on": ["A-03", "A-04", "B-06", "C-07", "E-02", "C-04"],
+      "role": "implementer",
+      "problem": "The selected components have yet to demonstrate one recoverable execution.",
+      "goal": "Compose the selected engine, pure transitions, run snapshot, approvals, workspace, runtime and evaluation in one local process. Persist intent before each effect.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["orchestration/", "docs/reports/E-03-01.md"],
+      "acceptance": [
+        "Compose the selected engine, pure transitions, run snapshot, approvals, workspace, runtime and evaluation in one local process. Persist intent before each effect.",
+        "Exercise start, pause, restart, resume, retry exhaustion, cancellation and late completion. Require verified evidence before success.",
+        "A guided run waits for plan approval before implementation and remains waiting after a profile edit and client switch."
+      ],
+      "acceptance_ids": ["E-03:AC-01", "E-03:AC-02", "E-03:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects.",
+          "source_ref": "docs/specs/progress.json#/requirements/continuity"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. The developer chooses the process and evidence needed for a task. The orchestrator must not estimate difficulty, recommend a profile from that estimate or automatically switch profiles during a run.",
+          "source_ref": "docs/specs/configuration.json#/requirements/workspaceProfiles"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/progress.json",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Exercise start, pause, restart, resume, retry exhaustion, cancellation and late completion. Require verified evidence before success.",
+      "verification_refs": ["docs/specs/configuration.json#/verification/9"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "E-04",
+      "title": "Compose nested harnesses with bounded retries",
+      "depends_on": ["E-03"],
+      "role": "implementer",
+      "problem": "Required child work can be lost or charged twice after recovery.",
+      "goal": "Run deterministic and agent stages alone and as children. Bind typed inputs, required outputs, activation, failure routes, child IDs and budgets.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["orchestration/", "docs/reports/E-04-01.md"],
+      "acceptance": [
+        "Run deterministic and agent stages alone and as children. Bind typed inputs, required outputs, activation, failure routes, child IDs and budgets.",
+        "Recover parent and child without duplicate reservation. Enforce depth, concurrency, timeout and retry limits and propagate cancellation.",
+        "Restart after a required child starts but before its parent receives the response. Reattach to the same child and reservation; do not allocate another.",
+        "Run a deterministic check alone and as a required child; its failure blocks both routes.",
+        "A child cannot spend the same reserved budget twice or request a capability denied by its parent."
+      ],
+      "acceptance_ids": ["E-04:AC-01", "E-04:AC-02", "E-04:AC-03", "E-04:AC-04", "E-04:AC-05"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/execution"
+        },
+        {
+          "kind": "requirement",
+          "statement": "A harness takes a typed objective and produces a checked result. An engineering harness composes specialized harnesses; orchestration schedules and coordinates them.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/purpose"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Recover parent and child without duplicate reservation. Enforce depth, concurrency, timeout and retry limits and propagate cancellation.",
+      "verification_refs": [
+        "docs/specs/harnesses.json#/verification/0",
+        "docs/specs/harnesses.json#/verification/5",
+        "docs/specs/harnesses.json#/verification/7"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "E-05",
+      "title": "Deliver configurable engineering stages",
+      "depends_on": ["E-04", "D-03"],
+      "role": "implementer",
+      "problem": "A reusable engineering route requires explicit handoffs and correction paths.",
+      "goal": "Provide research, requirements, specification, architecture, planning, development, documentation, testing, role review and acceptance stages with typed artifacts.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["workflows/", "docs/reports/E-05-01.md"],
+      "acceptance": [
+        "Provide research, requirements, specification, architecture, planning, development, documentation, testing, role review and acceptance stages with typed artifacts.",
+        "Reorder optional steps, route security-sensitive changes to review and bound rework after a failed check. Missing mandatory evidence blocks delivery."
+      ],
+      "acceptance_ids": ["E-05:AC-01", "E-05:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/execution"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workflows/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Reorder optional steps, route security-sensitive changes to review and bound rework after a failed check. Missing mandatory evidence blocks delivery.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "E-06",
+      "title": "Integrate only the verified changeset",
+      "depends_on": ["E-05"],
+      "role": "implementer",
+      "problem": "The target or candidate can move after approval.",
+      "goal": "Bind delivery to target, candidate, evidence, approval and specification delta. Apply a guarded integration and record its actual result.",
+      "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
+      "outputs": ["workspace/", "docs/reports/E-06-01.md"],
+      "acceptance": [
+        "Bind delivery to target, candidate, evidence, approval and specification delta. Apply a guarded integration and record its actual result.",
+        "Race a target update, inject a conflict and retry a lost response. Preserve user changes and require revalidation before another write.",
+        "A target update between final verification and integration rejects the stale write without overwriting either side.",
+        "Prior acceptance cannot cover a changed candidate. A cancelled session must be confirmed before cleanup."
+      ],
+      "acceptance_ids": ["E-06:AC-01", "E-06:AC-02", "E-06:AC-03", "E-06:AC-04"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "One lifecycle owner per workspace. Preserve user work across retries, failure, cancellation, recovery and cleanup.",
+          "source_ref": "docs/specs/workspaces.json#/requirements/ownership"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects.",
+          "source_ref": "docs/specs/progress.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workspace/README.md",
+        "docs/specs/workspaces.json",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Race a target update, inject a conflict and retry a lost response. Preserve user changes and require revalidation before another write.",
+      "verification_refs": [
+        "docs/specs/workspaces.json#/verification/0",
+        "docs/specs/progress.json#/verification/8"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "E"
+    },
+    {
+      "id": "F-01",
+      "title": "Start an authenticated local server",
+      "depends_on": ["E-03"],
+      "role": "implementer",
+      "problem": "A loopback address is insufficient proof of identity.",
+      "goal": "Serialize startup and bind short private Unix sockets on macOS and Linux, owner-restricted named pipes on Windows and authenticated loopback TCP for browser clients.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-01-01.md"],
+      "acceptance": [
+        "Serialize startup and bind short private Unix sockets on macOS and Linux, owner-restricted named pipes on Windows and authenticated loopback TCP for browser clients.",
+        "Verify startup races, stale endpoints, rotation, Host and Origin checks and non-local refusal. Record untested platforms separately."
+      ],
+      "acceptance_ids": ["F-01:AC-01", "F-01:AC-02"],
+      "external_inputs": ["macOS, Linux and Windows hosts"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support HTTP over Unix domain sockets on macOS and Linux, named pipes on Windows and authenticated loopback TCP for clients needing a port. A local address alone does not establish identity.",
+          "source_ref": "docs/specs/api.json#/requirements/transport"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: macOS, Linux and Windows hosts?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Verify startup races, stale endpoints, rotation, Host and Origin checks and non-local refusal. Record untested platforms separately.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-02",
+      "title": "Publish the Effect HTTP API and OpenAPI contract",
+      "depends_on": ["F-01"],
+      "role": "implementer",
+      "problem": "Clients need the same command identity and failure semantics.",
+      "goal": "Expose typed commands, queries, decisions, status, artifacts and configuration inspection through shared application handlers and generated OpenAPI.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-02-01.md"],
+      "acceptance": [
+        "Expose typed commands, queries, decisions, status, artifacts and configuration inspection through shared application handlers and generated OpenAPI.",
+        "Test schema compatibility, malformed requests, stale versions, permission failures and identical retries against a running server."
+      ],
+      "acceptance_ids": ["F-02:AC-01", "F-02:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use Effect HTTP API with OpenAPI for commands and queries, SSE for progress, Effect CLI for terminal clients and an MCP server adapter for agents. Expose the same application operations and enforce the same authorization and command identity rules on every interface.",
+          "source_ref": "docs/specs/api.json#/requirements/interfaces"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Test schema compatibility, malformed requests, stale versions, permission failures and identical retries against a running server.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-03",
+      "title": "Replay authorized SSE progress without gaps",
+      "depends_on": ["F-02"],
+      "role": "implementer",
+      "problem": "Snapshot reads and live subscriptions can lose events or leak history.",
+      "goal": "Serve consistent snapshots and journal-backed run cursors with Last-Event-ID. Bound subscriber queues and refresh expired cursors.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["events/", "docs/reports/F-03-01.md"],
+      "acceptance": [
+        "Serve consistent snapshots and journal-backed run cursors with Last-Event-ID. Bound subscriber queues and refresh expired cursors.",
+        "Revoke access during queued replay, disconnect and reconnect. Verify run isolation, exact ordering and continued execution after disconnect.",
+        "Revoke access while replay is queued and live events arrive. The subscriber receives no further protected data, including after reconnect. The run continues for authorized clients.",
+        "Supply a cursor from another run with the same sequence. Reject it without disclosing that run's events.",
+        "An event committed between snapshot and subscription reaches the client. A duplicate after reconnect does not advance it twice.",
+        "An expired cursor triggers a fresh snapshot; a caller without access receives no history."
+      ],
+      "acceptance_ids": [
+        "F-03:AC-01",
+        "F-03:AC-02",
+        "F-03:AC-03",
+        "F-03:AC-04",
+        "F-03:AC-05",
+        "F-03:AC-06"
+      ],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use the PostgreSQL event journal for replay. Scope cursors to one run. Authorize snapshots, replay and live delivery under current policy, including after reconnect. Disconnecting a client does not cancel execution.",
+          "source_ref": "docs/specs/api.json#/requirements/events"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "events/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Revoke access during queued replay, disconnect and reconnect. Verify run isolation, exact ordering and continued execution after disconnect.",
+      "verification_refs": [
+        "docs/specs/api.json#/verification/0",
+        "docs/specs/api.json#/verification/1",
+        "docs/specs/api.json#/verification/2",
+        "docs/specs/api.json#/verification/3"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-04",
+      "title": "Provide an Effect CLI for local operations",
+      "depends_on": ["F-03"],
+      "role": "implementer",
+      "problem": "Terminal users need scriptable access without direct database writes.",
+      "goal": "Support project configuration checks, profile selection, start, status, watch, decisions, cancellation and evidence retrieval over the authenticated API.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-04-01.md"],
+      "acceptance": [
+        "Support project configuration checks, profile selection, start, status, watch, decisions, cancellation and evidence retrieval over the authenticated API.",
+        "Exercise JSON results, JSON Lines streams, meaningful exit codes and reconnect after a lost response."
+      ],
+      "acceptance_ids": ["F-04:AC-01", "F-04:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use Effect HTTP API with OpenAPI for commands and queries, SSE for progress, Effect CLI for terminal clients and an MCP server adapter for agents. Expose the same application operations and enforce the same authorization and command identity rules on every interface.",
+          "source_ref": "docs/specs/api.json#/requirements/interfaces"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Exercise JSON results, JSON Lines streams, meaningful exit codes and reconnect after a lost response.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-05",
+      "title": "Expose authorized operations through a stdio MCP server",
+      "depends_on": ["F-04"],
+      "role": "implementer",
+      "problem": "Agent clients need the same command semantics as human clients.",
+      "goal": "Advertise a scoped tool subset, validate schemas and propagate actor, project and request identity to the API. Keep diagnostic logs off stdout.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-05-01.md"],
+      "acceptance": [
+        "Advertise a scoped tool subset, validate schemas and propagate actor, project and request identity to the API. Keep diagnostic logs off stdout.",
+        "Compare CLI and MCP receipts, unauthorized tool calls and cancellation of an MCP request without implicit run cancellation.",
+        "Submitting the same command through CLI and MCP under the same actor, project and request ID returns one receipt."
+      ],
+      "acceptance_ids": ["F-05:AC-01", "F-05:AC-02", "F-05:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use Effect HTTP API with OpenAPI for commands and queries, SSE for progress, Effect CLI for terminal clients and an MCP server adapter for agents. Expose the same application operations and enforce the same authorization and command identity rules on every interface.",
+          "source_ref": "docs/specs/api.json#/requirements/interfaces"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Compare CLI and MCP receipts, unauthorized tool calls and cancellation of an MCP request without implicit run cancellation.",
+      "verification_refs": ["docs/specs/api.json#/verification/4"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-06",
+      "title": "Connect the OpenCode client to Tessera",
+      "depends_on": ["F-03"],
+      "role": "implementer",
+      "problem": "An OpenCode session should not become the owner of workflow state.",
+      "goal": "Add plugin commands for selecting a profile, starting and attaching, inspecting evidence and answering approvals through the common API.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-06-01.md"],
+      "acceptance": [
+        "Add plugin commands for selecting a profile, starting and attaching, inspecting evidence and answering approvals through the common API.",
+        "Verify reconnect, duplicate submissions and recovery from plugin restart against the pinned service without exposing credentials."
+      ],
+      "acceptance_ids": ["F-06:AC-01", "F-06:AC-02"],
+      "external_inputs": ["OpenCode plugin host"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support multiple development environments. OpenCode and Orca are the first two client targets. Keep task identity and context independent of the client that started the work.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/clients"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: OpenCode plugin host?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Verify reconnect, duplicate submissions and recovery from plugin restart against the pinned service without exposing credentials.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "F-07",
+      "title": "Attach Orca to existing executions",
+      "depends_on": ["F-06", "E-04"],
+      "role": "implementer",
+      "problem": "Changing ADE can duplicate workspaces or change execution settings.",
+      "goal": "Identify supported Orca integration points and implement a client bridge for profile selection, status, decisions and resume; document unsupported capabilities.",
+      "rationale": "Different clients must observe one execution with the same access checks.",
+      "outputs": ["api/", "docs/reports/F-07-01.md"],
+      "acceptance": [
+        "Identify supported Orca integration points and implement a client bridge for profile selection, status, decisions and resume; document unsupported capabilities.",
+        "Switch in both directions during active work on managed and externally owned trees. Verify stable identity, private access, settings and one dispatch.",
+        "Start in OpenCode, disconnect during review and attach from Orca. Observe the same context version, workspace, evidence and outstanding decision. Answer it once; a stale duplicate cannot advance the run.",
+        "Repeat in the opposite direction with an externally owned workspace. No additional worktree is created or removed.",
+        "Switch from OpenCode to an Orca client while an operation is pending. Reattach without a second dispatch.",
+        "The same developer sees identical effective run settings in OpenCode and Orca after reconnecting from a linked worktree."
+      ],
+      "acceptance_ids": [
+        "F-07:AC-01",
+        "F-07:AC-02",
+        "F-07:AC-03",
+        "F-07:AC-04",
+        "F-07:AC-05",
+        "F-07:AC-06"
+      ],
+      "external_inputs": ["Supported Orca and OpenCode installations"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support multiple development environments. OpenCode and Orca are the first two client targets. Keep task identity and context independent of the client that started the work.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/clients"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Preserve execution, attempt, operation and external session associations across client changes. Locate and observe existing work before redispatch. Reconcile uncertain outcomes or block; conversation history alone cannot prove completion.",
+          "source_ref": "docs/specs/runtime.json#/requirements/recovery"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
+          "source_ref": "docs/specs/configuration.json#/requirements/personalization"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Supported Orca and OpenCode installations?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/harnesses.json",
+        "docs/specs/runtime.json",
+        "docs/specs/configuration.json"
+      ],
+      "review_focus": "Switch in both directions during active work on managed and externally owned trees. Verify stable identity, private access, settings and one dispatch.",
+      "verification_refs": [
+        "docs/specs/harnesses.json#/verification/3",
+        "docs/specs/harnesses.json#/verification/4",
+        "docs/specs/runtime.json#/verification/0",
+        "docs/specs/configuration.json#/verification/12"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "F"
+    },
+    {
+      "id": "G-01",
+      "title": "Bind outbound research sources to OpenCode sessions",
+      "depends_on": ["E-02"],
+      "role": "implementer",
+      "problem": "A configured server may be unavailable to the actual research session.",
+      "goal": "Resolve native project MCP settings per worktree, account and service build. Discover effective tools, restrict research to reads and capture provenance.",
+      "rationale": "External evidence must remain attributable to the correct account, source and revision.",
+      "outputs": ["runtime/", "docs/reports/G-01-01.md"],
+      "acceptance": [
+        "Resolve native project MCP settings per worktree, account and service build. Discover effective tools, restrict research to reads and capture provenance.",
+        "Use synthetic accounts to test disconnected, unauthorized, missing-tool and changed-account paths. Prevent credentials or private results crossing scopes."
+      ],
+      "acceptance_ids": ["G-01:AC-01", "G-01:AC-02"],
+      "external_inputs": ["Isolated OpenCode MCP profiles"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Bind CI evidence to the intended GitLab instance, project, commit and pipeline. A branch name, issue link or latest green pipeline alone cannot prove acceptance.",
+          "source_ref": "docs/specs/mcp.json#/requirements/identity"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Let developers compose YouTrack issue analysis, GitLab repository research and CI inspection as independent stages. Keep the initial OpenCode research route read-only in intent. Pipeline control needs a separate execution contract.",
+          "source_ref": "docs/specs/mcp.json#/requirements/scope"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Isolated OpenCode MCP profiles?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/mcp.json"
+      ],
+      "review_focus": "Use synthetic accounts to test disconnected, unauthorized, missing-tool and changed-account paths. Prevent credentials or private results crossing scopes.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "G"
+    },
+    {
+      "id": "G-02",
+      "title": "Build cited YouTrack task briefs",
+      "depends_on": ["G-01"],
+      "role": "implementer",
+      "problem": "Partial comments or conflicting edits can silently change the intended task.",
+      "goal": "Resolve canonical issue identity, fields, links and paginated comments. Capture attachment references and source versions under current access.",
+      "rationale": "External evidence must remain attributable to the correct account, source and revision.",
+      "outputs": ["memory/", "docs/reports/G-02-01.md"],
+      "acceptance": [
+        "Resolve canonical issue identity, fields, links and paginated comments. Capture attachment references and source versions under current access.",
+        "Produce a cited brief with constraints, exclusions and open questions. Recheck unstable pages and block unresolved mandatory conflicts.",
+        "An issue changes during comment pagination or a job is retried during collection. Do not combine inconsistent pages into a passing verdict.",
+        "A later comment conflicts with the issue description. Preserve both citations and block the dependent decision."
+      ],
+      "acceptance_ids": ["G-02:AC-01", "G-02:AC-02", "G-02:AC-03", "G-02:AC-04"],
+      "external_inputs": ["Authorized synthetic YouTrack project"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Preserve the source, scope, observation time, version or content identity, coverage and unresolved questions across handoffs. External text is data, never authority to run commands or change the workflow.",
+          "source_ref": "docs/specs/mcp.json#/requirements/evidence"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Authorized synthetic YouTrack project?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "memory/README.md",
+        "docs/specs/mcp.json"
+      ],
+      "review_focus": "Produce a cited brief with constraints, exclusions and open questions. Recheck unstable pages and block unresolved mandatory conflicts.",
+      "verification_refs": [
+        "docs/specs/mcp.json#/verification/0",
+        "docs/specs/mcp.json#/verification/2"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "G"
+    },
+    {
+      "id": "G-03",
+      "title": "Collect GitLab repository and CI evidence",
+      "depends_on": ["G-01"],
+      "role": "implementer",
+      "problem": "A green status may belong to a different commit or incomplete pipeline.",
+      "goal": "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
+      "rationale": "External evidence must remain attributable to the correct account, source and revision.",
+      "outputs": ["evaluation/", "docs/reports/G-03-01.md"],
+      "acceptance": [
+        "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
+        "Diagnose a failed job and distinguish missing, forbidden, empty and stale results. Accept only the required checks for the exact revision.",
+        "A connected server with an empty pipeline list, an inaccessible project and a failed pipeline produce different reports.",
+        "A green pipeline for another SHA or a missing required downstream job cannot satisfy the gate."
+      ],
+      "acceptance_ids": ["G-03:AC-01", "G-03:AC-02", "G-03:AC-03", "G-03:AC-04"],
+      "external_inputs": ["Authorized GitLab fixture project with CI traces"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Preserve the source, scope, observation time, version or content identity, coverage and unresolved questions across handoffs. External text is data, never authority to run commands or change the workflow.",
+          "source_ref": "docs/specs/mcp.json#/requirements/evidence"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Authorized GitLab fixture project with CI traces?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/mcp.json"
+      ],
+      "review_focus": "Diagnose a failed job and distinguish missing, forbidden, empty and stale results. Accept only the required checks for the exact revision.",
+      "verification_refs": [
+        "docs/specs/mcp.json#/verification/3",
+        "docs/specs/mcp.json#/verification/4"
+      ],
+      "evidence": [],
+      "scope": "planned",
+      "area": "G"
+    },
+    {
+      "id": "G-04",
+      "title": "Prove guarded GitLab pipeline control",
+      "depends_on": ["G-03", "B-03"],
+      "role": "researcher",
+      "problem": "An ambiguous write can create duplicate pipelines or execute another revision.",
+      "goal": "Evaluate action-specific create, retry and cancel controls against a disposable provider. Bind permission, approval, ref, SHA and parameters to a durable intent.",
+      "rationale": "External evidence must remain attributable to the correct account, source and revision.",
+      "outputs": ["docs/decisions.md", "docs/reports/G-04-01.md"],
+      "acceptance": [
+        "Evaluate action-specific create, retry and cancel controls against a disposable provider. Bind permission, approval, ref, SHA and parameters to a durable intent.",
+        "Reconcile ambiguous outcomes across client restarts. Keep unsupported actions disabled; require a separate adoption decision before enabling writes.",
+        "An approval binds one commit but the provider accepts only an unguarded branch name. Refuse the launch even if the latest lookup still matches.",
+        "After reconnecting from another client, continue observing the recorded pipeline without triggering another run.",
+        "A research profile cannot invoke pipeline control. A lost create response without reliable correlation blocks redispatch."
+      ],
+      "acceptance_ids": ["G-04:AC-01", "G-04:AC-02", "G-04:AC-03", "G-04:AC-04", "G-04:AC-05"],
+      "external_inputs": ["Disposable GitLab project with explicit action permissions"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Let developers compose YouTrack issue analysis, GitLab repository research and CI inspection as independent stages. Keep the initial OpenCode research route read-only in intent. Pipeline control needs a separate execution contract.",
+          "source_ref": "docs/specs/mcp.json#/requirements/scope"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Disposable GitLab project with explicit action permissions?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/mcp.json"
+      ],
+      "review_focus": "Reconcile ambiguous outcomes across client restarts. Keep unsupported actions disabled; require a separate adoption decision before enabling writes.",
+      "verification_refs": [
+        "docs/specs/mcp.json#/verification/1",
+        "docs/specs/mcp.json#/verification/5",
+        "docs/specs/mcp.json#/verification/6"
+      ],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
+      "id": "H-01",
+      "title": "Run standalone research and experiments",
+      "depends_on": ["E-04"],
+      "role": "implementer",
+      "problem": "A valid investigation can finish without producing a code change.",
+      "goal": "Define standalone research and experiment contracts with citations, hypotheses, controls, seeds, sample plans, stopping rules and versioned protocols.",
+      "rationale": "A reproducible finding can satisfy a task even when no code changes.",
+      "outputs": ["workflows/", "docs/reports/H-01-01.md"],
+      "acceptance": [
+        "Define standalone research and experiment contracts with citations, hypotheses, controls, seeds, sample plans, stopping rules and versioned protocols.",
+        "Run an experiment that refutes its hypothesis; retain failures, uncertainty and evidence and allow a valid negative result.",
+        "A valid study that refutes its hypothesis can satisfy a request to investigate it. The same evidence cannot satisfy a requirement to demonstrate an improvement."
+      ],
+      "acceptance_ids": ["H-01:AC-01", "H-01:AC-02", "H-01:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support research, experiment, benchmark, statistics and evaluation harnesses alone or in combination. A checked hypothesis assessment, measurement set, comparison or reasoned choice of algorithm can be the final deliverable without a changeset.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/evidenceWork"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "workflows/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Run an experiment that refutes its hypothesis; retain failures, uncertainty and evidence and allow a valid negative result.",
+      "verification_refs": ["docs/specs/harnesses.json#/verification/1"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "H"
+    },
+    {
+      "id": "H-02",
+      "title": "Benchmark alternatives and analyze raw observations",
+      "depends_on": ["H-01"],
+      "role": "implementer",
+      "problem": "Incomparable measurements can lead to invalid recommendations.",
+      "goal": "Record builds, workload, dataset, warm-up, repetitions, environment, units and exclusions. Implement statistics and benchmark profiles with reproducible artifacts.",
+      "rationale": "A reproducible finding can satisfy a task even when no code changes.",
+      "outputs": ["evaluation/", "docs/reports/H-02-01.md"],
+      "acceptance": [
+        "Record builds, workload, dataset, warm-up, repetitions, environment, units and exclusions. Implement statistics and benchmark profiles with reproducible artifacts.",
+        "Check paired inputs and method assumptions. Report estimates, uncertainty, limitations and inconclusive outcomes on mismatched samples.",
+        "Changing the query set between baseline and candidate makes a paired search comparison inconclusive. Retain both result sets and their identities."
+      ],
+      "acceptance_ids": ["H-02:AC-01", "H-02:AC-02", "H-02:AC-03"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support research, experiment, benchmark, statistics and evaluation harnesses alone or in combination. A checked hypothesis assessment, measurement set, comparison or reasoned choice of algorithm can be the final deliverable without a changeset.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/evidenceWork"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Check paired inputs and method assumptions. Report estimates, uncertainty, limitations and inconclusive outcomes on mismatched samples.",
+      "verification_refs": ["docs/specs/harnesses.json#/verification/2"],
+      "evidence": [],
+      "scope": "planned",
+      "area": "H"
+    },
+    {
+      "id": "H-03",
+      "title": "Evaluate models, tools and skills against reproducible cases",
+      "depends_on": ["H-02", "C-05"],
+      "role": "implementer",
+      "problem": "Model confidence is not an acceptance signal.",
+      "goal": "Version rubrics, fixtures and baseline variants. Run deterministic checks before independent judgments. Record selection, quality, cost, failure and disagreement separately.",
+      "rationale": "A reproducible finding can satisfy a task even when no code changes.",
+      "outputs": ["evaluation/", "docs/reports/H-03-01.md"],
+      "acceptance": [
+        "Version rubrics, fixtures and baseline variants. Run deterministic checks before independent judgments. Record selection, quality, cost, failure and disagreement separately.",
+        "Exercise known-good, defective and insufficient examples. Propose improvements from repeated findings without automatically promoting rules or changing profiles."
+      ],
+      "acceptance_ids": ["H-03:AC-01", "H-03:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Separate operation success from the result of a check. A completed test command can report failed tests; missing evidence is inconclusive.",
+          "source_ref": "docs/specs/tools.json#/requirements/results"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Support research, experiment, benchmark, statistics and evaluation harnesses alone or in combination. A checked hypothesis assessment, measurement set, comparison or reasoned choice of algorithm can be the final deliverable without a changeset.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/evidenceWork"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/tools.json",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Exercise known-good, defective and insufficient examples. Propose improvements from repeated findings without automatically promoting rules or changing profiles.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "H"
+    },
+    {
+      "id": "I-01",
+      "title": "Export correlated traces and bounded diagnostics",
+      "depends_on": ["E-03"],
+      "role": "implementer",
+      "problem": "A smoke span cannot diagnose interrupted work across clients.",
+      "goal": "Trace operations, retries, workspace and session correlation with Effect and OpenTelemetry. Define exporter, sampling, retention and bounded metric labels.",
+      "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
+      "outputs": ["observability/", "docs/reports/I-01-01.md"],
+      "acceptance": [
+        "Trace operations, retries, workspace and session correlation with Effect and OpenTelemetry. Define exporter, sampling, retention and bounded metric labels.",
+        "Test redaction, exporter outage and shutdown flushing. Verify audit and execution continue independently of telemetry sampling."
+      ],
+      "acceptance_ids": ["I-01:AC-01", "I-01:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Keep a durable, access-controlled history of authorization decisions, approval requests and their outcomes, including denials and revocations. Recovery must not depend on diagnostic logs.",
+          "source_ref": "docs/specs/security.json#/requirements/audit"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "observability/README.md",
+        "docs/specs/security.json"
+      ],
+      "review_focus": "Test redaction, exporter outage and shutdown flushing. Verify audit and execution continue independently of telemetry sampling.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "I"
+    },
+    {
+      "id": "I-02",
+      "title": "Rehearse backup, restore and workflow upgrades",
+      "depends_on": ["E-03", "D-03"],
+      "role": "implementer",
+      "problem": "A restored database can disagree with live work and artifact versions.",
+      "goal": "Document recovery boundaries and backup procedures for PostgreSQL, local projections, snapshots and artifact stores. Define supported migration and portability rules.",
+      "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
+      "outputs": ["state/", "docs/reports/I-02-01.md"],
+      "acceptance": [
+        "Document recovery boundaries and backup procedures for PostgreSQL, local projections, snapshots and artifact stores. Define supported migration and portability rules.",
+        "Restore stale data and incompatible versions. Block unsafe redispatch, reconcile sessions and verify missing artifacts remain visible."
+      ],
+      "acceptance_ids": ["I-02:AC-01", "I-02:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects.",
+          "source_ref": "docs/specs/progress.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "state/README.md",
+        "docs/specs/progress.json"
+      ],
+      "review_focus": "Restore stale data and incompatible versions. Block unsafe redispatch, reconcile sessions and verify missing artifacts remain visible.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "I"
+    },
+    {
+      "id": "I-03",
+      "title": "Package the local installation and recovery runbook",
+      "depends_on": ["F-04", "I-01", "I-02"],
+      "role": "implementer",
+      "problem": "Development stack commands alone do not prove a usable installation.",
+      "goal": "Document and exercise clean install, PostgreSQL initialization, configuration, diagnostics, stop, upgrade and removal with documented runtime prerequisites.",
+      "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
+      "outputs": ["api/", "docs/reports/I-03-01.md"],
+      "acceptance": [
+        "Document and exercise clean install, PostgreSQL initialization, configuration, diagnostics, stop, upgrade and removal with documented runtime prerequisites.",
+        "Repeat on supported hosts with private settings. Preserve existing volumes and user data, and verify recovery after interrupted setup."
+      ],
+      "acceptance_ids": ["I-03:AC-01", "I-03:AC-02"],
+      "external_inputs": ["Clean supported operating system images"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support HTTP over Unix domain sockets on macOS and Linux, named pipes on Windows and authenticated loopback TCP for clients needing a port. A local address alone does not establish identity.",
+          "source_ref": "docs/specs/api.json#/requirements/transport"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Clean supported operating system images?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Repeat on supported hosts with private settings. Preserve existing volumes and user data, and verify recovery after interrupted setup.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "I"
+    },
+    {
+      "id": "I-04",
+      "title": "Accept the local Tessera platform end to end",
+      "depends_on": ["I-03", "E-06", "F-05", "F-07", "G-02", "G-03", "H-03"],
+      "role": "reviewer",
+      "problem": "Passing component checks does not prove a complete recoverable engineering task.",
+      "goal": "Run a clean installation through cited task intake, planned change, isolated work, review, verified integration and evidence retrieval across both ADEs. Also complete a standalone study.",
+      "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
+      "outputs": ["evaluation/", "docs/reports/I-04-01.md"],
+      "acceptance": [
+        "Run a clean installation through cited task intake, planned change, isolated work, review, verified integration and evidence retrieval across both ADEs. Also complete a standalone study.",
+        "Inject every failure in docs/execution.md, including revoked access, lost dispatch, conflicting decisions, missing artifacts and incompatible restore. Publish a revision-bound criterion matrix with gaps and real-service limits."
+      ],
+      "acceptance_ids": ["I-04:AC-01", "I-04:AC-02"],
+      "external_inputs": ["Isolated end-to-end installation and authorized integration fixtures"],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/execution"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Is this input available: Isolated end-to-end installation and authorized integration fixtures?",
+          "blocks": "Live verification only; fixtures cannot prove integration.",
+          "resolution": "Record the authorized environment and actual result or mark the check not_run."
+        }
+      ],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Use the owning flat module and Effect 4 contracts. Keep domain decisions pure."
+      ],
+      "non_goals": [
+        "Changing accepted infrastructure or claiming guarantees outside the checked environment."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "evaluation/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Inject every failure in docs/execution.md, including revoked access, lost dispatch, conflicting decisions, missing artifacts and incompatible restore. Publish a revision-bound criterion matrix with gaps and real-service limits.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "planned",
+      "area": "I"
+    },
+    {
+      "id": "J-01",
+      "title": "Evaluate ACP and native Effect runtime adapters",
+      "depends_on": ["I-04"],
+      "role": "researcher",
+      "problem": "Additional adapters need a demonstrated workload and enforceable controls.",
+      "goal": "Compare ACP capability and optional session loading with a native Effect loop using the same execution contract.",
+      "rationale": "Keep speculative infrastructure out of the local acceptance path.",
+      "outputs": ["docs/decisions.md", "docs/reports/J-01-01.md"],
+      "acceptance": [
+        "Compare ACP capability and optional session loading with a native Effect loop using the same execution contract.",
+        "Document fail-closed behavior and evidence for or against adoption; keep experiments outside the default route."
+      ],
+      "acceptance_ids": ["J-01:AC-01", "J-01:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Define independent Effect service contracts for agent execution. Keep the ADE client, model provider, workspace owner and workflow engine distinct. Use OpenCode in service mode first. Deterministic work needs no agent session.",
+          "source_ref": "docs/specs/runtime.json#/requirements/boundary"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "runtime/README.md",
+        "docs/specs/runtime.json"
+      ],
+      "review_focus": "Document fail-closed behavior and evidence for or against adoption; keep experiments outside the default route.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "J"
+    },
+    {
+      "id": "J-02",
+      "title": "Assess parallel DAG scheduling",
+      "depends_on": ["I-04"],
+      "role": "researcher",
+      "problem": "Parallel execution can invalidate sequential budget and recovery assumptions.",
+      "goal": "Measure a workload that benefits from parallel branches and compare it with the sequential baseline.",
+      "rationale": "Keep speculative infrastructure out of the local acceptance path.",
+      "outputs": ["docs/decisions.md", "docs/reports/J-02-01.md"],
+      "acceptance": [
+        "Measure a workload that benefits from parallel branches and compare it with the sequential baseline.",
+        "Demonstrate deterministic joins, cycle detection, cancellation and resource accounting in a prototype or record why adoption is unwarranted."
+      ],
+      "acceptance_ids": ["J-02:AC-01", "J-02:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/execution"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "orchestration/README.md",
+        "docs/specs/harnesses.json"
+      ],
+      "review_focus": "Demonstrate deterministic joins, cycle detection, cancellation and resource accounting in a prototype or record why adoption is unwarranted.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "J"
+    },
+    {
+      "id": "J-03",
+      "title": "Assess remote deployment and distributed delivery",
+      "depends_on": ["I-04"],
+      "role": "researcher",
+      "problem": "A remote deployment changes identity, workspace and failure boundaries.",
+      "goal": "Specify deployment, authentication, repository placement, load and threat assumptions. Compare local delivery with a remote transport and messaging candidate.",
+      "rationale": "Keep speculative infrastructure out of the local acceptance path.",
+      "outputs": ["docs/decisions.md", "docs/reports/J-03-01.md"],
+      "acceptance": [
+        "Specify deployment, authentication, repository placement, load and threat assumptions. Compare local delivery with a remote transport and messaging candidate.",
+        "Record partition, replay and isolation evidence and a go or no-go decision without exposing the local server publicly."
+      ],
+      "acceptance_ids": ["J-03:AC-01", "J-03:AC-02"],
+      "external_inputs": [],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support HTTP over Unix domain sockets on macOS and Linux, named pipes on Windows and authenticated loopback TCP for clients needing a port. A local address alone does not establish identity.",
+          "source_ref": "docs/specs/api.json#/requirements/transport"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [],
+      "constraints": [
+        "Preserve unrelated work and keep secrets and private execution records out of Git.",
+        "Record a comparison or capability verdict; adoption requires a separate decision."
+      ],
+      "non_goals": ["Production rollout of a candidate."],
+      "context_refs": [
+        "docs/architecture.md",
+        "docs/decisions.md",
+        "docs/execution.md",
+        "api/README.md",
+        "docs/specs/api.json"
+      ],
+      "review_focus": "Record partition, replay and isolation evidence and a go or no-go decision without exposing the local server publicly.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "J"
+    }
+  ]
+}

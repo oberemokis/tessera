@@ -41,6 +41,8 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
    stages, context assembly and integration validation.
 6. [MCP proof of concept](mcp-poc.md) — live observations, evidence and remaining
    integration gates.
+7. [Implementation plan](PLAN.md) — milestones, [task contracts](tasks/README.md)
+   and linked GitHub issues for the local platform and future proposals.
 
 ## Status and ownership
 
