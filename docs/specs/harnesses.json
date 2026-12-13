@@ -3,6 +3,7 @@
   "id": "platform.harnesses",
   "title": "Composable engineering harnesses",
   "requirements": {
+    "evidenceWork": "Support research, experiment, benchmark, statistics and evaluation harnesses alone or in combination. A checked hypothesis assessment, measurement set, comparison or reasoned choice of algorithm can be the final deliverable without a changeset.",
     "clients": "Support multiple development environments. OpenCode and Orca are the first two client targets. Keep task identity and context independent of the client that started the work.",
     "purpose": "A harness takes a typed objective and produces a checked result. An engineering harness composes specialized harnesses; orchestration schedules and coordinates them.",
     "independence": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
@@ -21,11 +22,18 @@
     "contracts": {
       "definition": "Versioned input and output schemas, invariants, required capabilities and acceptance criteria.",
       "configuration": "Bindings, process, context, constraints and quality targets for a particular project.",
-      "profile": "Named parameters for a scenario such as quick, standard or strict review.",
+      "profile": "A workspace profile selects the coordinator and workflow for a run. A stage may also select a component preset such as strict review. See platform.configuration /design/workspaceProfiles.",
       "run": "One execution against a resolved configuration and input snapshot.",
       "workflow": "Stage order, prerequisites, conditions, correction routes and stopping rules. Prove a sequential route before parallel graphs.",
       "agent": "A role with instructions, skills, runtime, model and a bounded set of accessible tools.",
       "artifact": "Typed output with schema version, producer, source revision, content identity and links to inputs and evidence. Pass references instead of entire conversations."
+    },
+    "evidenceHarnesses": {
+      "research": "Turn a question and identified sources into candidate approaches, cited findings, uncertainties and testable hypotheses.",
+      "experiment": "Define the protocol before collecting observations: inputs, controls, metrics, sample plan, relevant seeds and stopping rules. Record the protocol version and trial outcomes, including failures.",
+      "benchmark": "Measure a specified workload under recorded conditions. Identify builds, dataset, environment, warm-up, repetitions and units. Preserve raw samples for each variant and flag incomparable runs.",
+      "statistics": "Check sample quality and method assumptions. Report estimates, uncertainty, exclusions and limitations with references to the original observations.",
+      "evaluation": "Check evidence against the declared question and criteria. Return a verdict per criterion with supporting artifacts. Report insufficient or incomparable evidence as inconclusive."
     },
     "engineeringRoute": [
       {
@@ -80,6 +88,8 @@
     "feedback": "Agree criteria before generation. Return failing evidence for bounded correction. Stop on repeated failures without progress. Use an independent session or evaluator where required."
   },
   "verification": [
+    "A valid study that refutes its hypothesis can satisfy a request to investigate it. The same evidence cannot satisfy a requirement to demonstrate an improvement.",
+    "Changing the query set between baseline and candidate makes a paired search comparison inconclusive. Retain both result sets and their identities.",
     "Start in OpenCode, disconnect during review and attach from Orca. Observe the same context version, workspace, evidence and outstanding decision. Answer it once; a stale duplicate cannot advance the run.",
     "Repeat in the opposite direction with an externally owned workspace. No additional worktree is created or removed.",
     "Run a deterministic check alone and as a required child; its failure blocks both routes.",

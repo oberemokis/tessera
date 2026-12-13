@@ -71,8 +71,9 @@
             "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
             "stages": [
               { "id": "define-relevance-and-query-set", "harness": "research" },
-              { "id": "measure-baseline", "harness": "evaluation" },
+              { "id": "measure-baseline", "harness": "experiment" },
               { "id": "implement-search", "harness": "development" },
+              { "id": "measure-candidate-on-same-queries", "harness": "experiment" },
               { "id": "compare-relevance-on-same-queries", "harness": "evaluation" }
             ]
           },
@@ -81,16 +82,17 @@
             "stages": [
               { "id": "define-estimator-and-assumptions", "harness": "research" },
               { "id": "validate-sample", "harness": "testing" },
-              { "id": "compute-estimate-and-uncertainty", "harness": "analysis" },
-              { "id": "check-against-reference-data", "harness": "testing" }
+              { "id": "compute-estimate-and-uncertainty", "harness": "statistics" },
+              { "id": "check-against-reference-data", "harness": "evaluation" }
             ]
           },
           "benchmark": {
             "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
             "stages": [
-              { "id": "fix-workload-environment-and-metrics", "harness": "planning" },
-              { "id": "repeat-baseline-and-candidate-runs", "harness": "testing" },
-              { "id": "report-variation-and-differences", "harness": "evaluation" }
+              { "id": "define-workload-environment-and-metrics", "harness": "experiment" },
+              { "id": "repeat-baseline-and-candidate-runs", "harness": "benchmark" },
+              { "id": "estimate-variation-and-differences", "harness": "statistics" },
+              { "id": "verify-comparison", "harness": "evaluation" }
             ]
           }
         }

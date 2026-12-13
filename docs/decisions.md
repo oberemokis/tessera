@@ -11,6 +11,13 @@ design alternatives by topic. The following constraints guide the implementation
   restarts and handoffs. Missing mandatory inputs must be visible.
 - Support private developer settings across projects and per project. Target
   OpenCode and Orca first as clients of the same execution and context.
+- Let developers define multiple [workspace profiles](specs/configuration.json)
+  for the same project. They choose the orchestrator, stages and evidence by
+  the nature of the work. The orchestrator neither estimates difficulty nor
+  switches profiles during execution.
+- Support research, experiments, benchmarks, statistics and evaluation as
+  composable harnesses. A verified report, measurement set or comparison
+  can satisfy a task without a code change.
 - Compose standalone and nested engineering harnesses. Keep orchestration,
   model reasoning, deterministic tools and acceptance decisions distinct.
 - Configure component dependencies and resource paths per project. Combine

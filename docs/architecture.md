@@ -9,6 +9,12 @@ behind an API. Keep domain contracts independent of the client, model provider
 and runtime. Configuration, skills, tools and project knowledge are logical
 capabilities within the flat architecture, not new deployment units.
 
+A [workspace profile](specs/configuration.json) selects the coordinator and
+workflow. An [execution workspace](specs/workspaces.json) holds working files.
+Specialized harnesses compose existing module responsibilities: workflows
+describe the procedure, tools collect measurements, evaluation checks evidence
+and domain rules decide whether the result meets the objective.
+
 The first integration targets OpenCode 2.4.x in service mode. In this route a
 user directs work from the main OpenCode chat, while a separate long-lived
 harness process coordinates task sessions, workspaces, human decisions and recovery.

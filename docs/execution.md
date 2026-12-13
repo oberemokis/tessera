@@ -5,7 +5,11 @@ or recovery guarantees have been implemented yet.
 
 ## Decision ownership
 
-- LLMs propose plans, role selection and revisions.
+- The developer selects a [workspace profile](specs/configuration.json)
+  directly or through configured rules and defaults. Show the resolved stages
+  before launch. Persist the profile and evidence requirements with the run;
+  recovery and client changes reuse that snapshot.
+- LLMs propose plans, role selection and revisions within the selected workflow.
 - Schema validation checks structure; domain rules check meaning and allowed
   transitions.
 - Policies constrain permissions, concurrency, retries, time and usage.
@@ -106,6 +110,12 @@ PostgreSQL server does not itself make their transactions atomic.
 Completion requires the workflow's acceptance evidence, not an agent's
 self-reported success. Record passing, failing and inconclusive evaluations
 and tie them to the artifact revision they checked.
+
+For a [measurement workflow](specs/harnesses.json), distinguish the question
+from the desired outcome. A valid comparison showing a slowdown can complete
+“measure the difference” but fails “reduce latency by 10%”. Missing required
+samples make the comparison inconclusive. A report-only task ends at its
+verified artifacts without an integration step.
 
 Git worktrees isolate working files, not process privileges. Permissions must
 be enforced at supported tool or execution boundaries. Hard financial limits

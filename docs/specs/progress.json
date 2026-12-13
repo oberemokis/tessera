@@ -60,7 +60,7 @@
       "dispatch": "Move from pending to ready when prerequisites hold. Queue for resources, prepare the workspace, then run the selected stage.",
       "interruption": "Wait for a specific event or approval, pause on request, block on unresolved dependencies or ambiguity. Record a reason and required resolution. Recheck prerequisites and approval scope before resuming.",
       "correction": "A failed check can start a bounded correction attempt while the task remains running. Record failed, skipped and inconclusive checks separately. Exhaustion follows workflow policy; it cannot produce success.",
-      "completion": "Require evidence for every mandatory criterion on the same candidate revision. A development task can succeed before integration only if its contract ends at a verified candidate. A delivery task must prove integration.",
+      "completion": "Require evidence for every mandatory criterion on the declared result. For code, check the same candidate revision. For studies, bind the report to the protocol, inputs, variants and observations it covers. A verified report can finish without integration. A development task can succeed before integration only if its contract ends at a verified candidate. A delivery task must prove integration.",
       "cancellation": "Enter cancelling, request external termination and observe it. A timeout is not confirmation. Keep cancellation-unconfirmed explicit and retain the workspace until resolved.",
       "terminal": "Succeeded, failed and cancelled executions retain their history. Start a new linked execution for a rerun."
     },

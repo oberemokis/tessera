@@ -30,6 +30,7 @@
       "context": ["context.collect", "context.rank", "context.pack"],
       "development": ["development.apply-patch", "development.format"],
       "testing": ["tests.related", "tests.run", "checks.typecheck"],
+      "measurement": ["experiment.record-trial", "benchmark.run", "statistics.summarize"],
       "review": ["review.prepare-context", "review.verify-locations", "review.aggregate"],
       "knowledge": ["docs.get", "memory.propose", "artifact.validate"],
       "execution": ["workspace.inspect", "task.report-blocker", "task.submit-result"]
@@ -40,6 +41,7 @@
       "For external actions record intent before dispatch. Apply timeouts and retry rules appropriate to the operation.",
       "Decode output, attach evidence and record the outcome. Expose concise results and references to large artifacts."
     ],
+    "measurements": "Give each planned trial a distinct identity. Never count a cache hit, replayed event or retry of the same trial as an independent observation. Preserve failed attempts and link summaries to raw samples.",
     "replay": {
       "pure": "Repeat or cache by exact inputs.",
       "read": "Live reads can change. Identify the inspected revision for snapshot reads.",
@@ -67,6 +69,7 @@
     "evaluation": "Test tools independently. Run repeated fixed scenarios across harness, model, instruction, skill and tool versions. Compare first-attempt success, success on every repetition, false positives and negatives, regressions, intervention, latency and cost per success. Never average away a failed required check."
   },
   "verification": [
+    "Replaying one observation twice after recovery cannot satisfy a requirement for two independent measurements.",
     "A model's success claim cannot bypass a missing test report.",
     "A check from an earlier revision cannot validate a changed candidate.",
     "An agent sees only relevant optional tools, while required verification runs without agent initiative."

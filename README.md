@@ -1,7 +1,8 @@
 # OpenCode Orchestrator
 
 A local platform for composing software engineering harnesses, from project
-specifications through verified changes. OpenCode is the first execution runtime.
+specifications to verified code changes, research reports and measured comparisons.
+OpenCode is the first execution runtime.
 
 ## Documentation
 

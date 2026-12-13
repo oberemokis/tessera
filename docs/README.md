@@ -15,8 +15,8 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
 | ID | Topic |
 | --- | --- |
 | [platform.context](specs/context.json) | Required inputs, context budgets, compaction and handoff without chat history |
-| [platform.harnesses](specs/harnesses.json) | Composition, roles, context, memory and handoffs |
-| [platform.configuration](specs/configuration.json) | Paths, sources, profiles, bindings and precedence |
+| [platform.harnesses](specs/harnesses.json) | Composition, handoffs, research, experiments, benchmarks, statistics and evaluation |
+| [platform.configuration](specs/configuration.json) | Personal workspace profiles, stage sequences, bindings, paths and precedence |
 | [platform.skills](specs/skills.json) | Base, technology and project skills, selection and compatibility |
 | [platform.tools](specs/tools.json) | Scripts, contracts, quality gates and model evaluation |
 | [platform.knowledge](specs/knowledge.json) | Spec-driven development, JSON queries, traceability and drift |
