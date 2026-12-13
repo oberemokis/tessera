@@ -1,0 +1,110 @@
+import { createHash, randomUUID } from "node:crypto";
+import { Data, Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
+import { replaySequential } from "../core/sequential.ts";
+import { Command, DomainEvent, decodeEvent } from "../core/vocabulary.ts";
+
+const Start = Command.members[0];
+type Start = typeof Start.Type;
+const Receipt = Schema.Struct({
+  runId: Start.fields.runId,
+  executionId: Start.fields.executionId,
+  sequence: DomainEvent.members[0].fields.sequence,
+  eventId: DomainEvent.members[0].fields.eventId,
+});
+class Unauthorized extends Data.TaggedError("Unauthorized") {}
+class RequestConflict extends Data.TaggedError("RequestConflict") {}
+class ExecutionConflict extends Data.TaggedError("ExecutionConflict") {}
+
+function digest(command: Start) {
+  // The v1 start command is flat. Ignore JSON property order across clients.
+  return createHash("sha256")
+    .update(JSON.stringify(command, Object.keys(command).sort()))
+    .digest("hex");
+}
+
+const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const {
+    projectId,
+    runId,
+    executionId,
+    actorId,
+    requestId,
+    expectedVersion,
+    schemaVersion,
+    taskId,
+  } = command;
+  yield* sql`insert into tessera_runs values(${projectId},${runId},0) on conflict do nothing`;
+  const [run] = yield* sql<{ version: number }>`select version from tessera_runs
+    where project_id=${projectId} and run_id=${runId} for update`;
+  if (!run) return yield* Effect.die("Missing locked run");
+  if (run.version !== expectedVersion)
+    return yield* Effect.fail({
+      _tag: "VersionConflict" as const,
+      schemaVersion,
+      runId,
+      executionId,
+      expectedVersion,
+      actualVersion: run.version,
+    });
+  const sequence = run.version + 1;
+  const event = yield* Effect.fromResult(
+    decodeEvent({
+      _tag: "ExecutionStarted",
+      schemaVersion,
+      runId,
+      executionId,
+      actorId,
+      taskId,
+      sequence,
+      eventId: `EVENT-${randomUUID()}`,
+      stageId: `STAGE-${randomUUID()}`,
+      attemptId: `ATTEMPT-${randomUUID()}`,
+      operationId: `OP-${randomUUID()}`,
+    }),
+  );
+  const status = yield* Effect.fromResult(replaySequential([event]));
+  const inserted =
+    yield* sql`insert into tessera_executions values(${projectId},${runId},${executionId},${status})
+    on conflict do nothing returning execution_id`;
+  if (!inserted.length) return yield* new ExecutionConflict();
+  yield* sql`update tessera_runs set version=${sequence} where project_id=${projectId} and run_id=${runId}`;
+  const { eventId } = event;
+  const receipt = { runId, executionId, sequence, eventId };
+  yield* sql`insert into tessera_journal(project_id,run_id,execution_id,sequence,event_id,event)
+    values(${projectId},${runId},${executionId},${sequence},${eventId},${JSON.stringify(event)}::jsonb)`;
+  yield* sql`insert into tessera_receipts(project_id,actor_id,request_id,command,digest,receipt,event_id)
+    values(${projectId},${actorId},${requestId},${command._tag},${hash},${JSON.stringify(receipt)}::jsonb,${eventId})`;
+  yield* sql`insert into tessera_outbox(event_id) values(${eventId})`;
+  return receipt;
+});
+
+/** Authorize every start against the authenticated caller, including retries.
+ * The expected version is the run cursor; zero starts a new run.
+ */
+export const startExecution = Effect.fn("Journal.startExecution")(function* (
+  input: unknown,
+  authorize: (command: Start) => Effect.Effect<boolean>,
+) {
+  const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
+  if (!(yield* authorize(command))) return yield* new Unauthorized();
+  const sql = yield* SqlClient.SqlClient;
+  const { projectId, actorId, requestId } = command;
+  const hash = digest(command);
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      // Serialize even the first request, when there is no receipt row to lock.
+      const key = JSON.stringify([projectId, actorId, requestId]);
+      yield* sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+      const [prior] = yield* sql<{
+        digest: string;
+        receipt: unknown;
+      }>`select digest,receipt from tessera_receipts
+      where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}`;
+      if (!prior) return yield* append(command, hash);
+      if (prior.digest !== hash) return yield* new RequestConflict();
+      return yield* Schema.decodeUnknownEffect(Receipt)(prior.receipt);
+    }),
+  );
+});

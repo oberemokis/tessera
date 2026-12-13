@@ -1,6 +1,6 @@
 # State
 
-Planned home of durable execution records.
+PostgreSQL owns durable execution records.
 
 ## Responsibilities
 
@@ -16,5 +16,18 @@ Planned home of durable execution records.
 [runtime](../runtime/README.md) supplies the external execution observations.
 Persisted intent alone does not establish whether an external action completed.
 
-PostgreSQL with `@effect/sql-pg` is selected; domain schemas, migrations and
-the storage service implementation remain to be designed.
+## Starting an execution
+
+Run [migrate](migrations.ts) with the Effect PostgreSQL layer before serving
+commands. [startExecution](postgres.ts) accepts a v1 start command and a
+trusted authorization check. Bind the actor, project and target to the
+authenticated caller on every request, including retries.
+
+Under PostgreSQL READ COMMITTED, a transaction locks the project, actor and
+request key before looking up its receipt. A changed payload fails. A new
+key must match the locked run version (zero for a new run). The next run
+sequence, execution state, event, receipt and outbox reference commit together.
+The outbox records pending delivery; consumers must read committed rows.
+
+Run `TESSERA_TEST_POSTGRES=1 bun run check` with Docker for the live tests.
+They create disposable PostgreSQL databases, one per test.
