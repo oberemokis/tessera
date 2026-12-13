@@ -3,7 +3,7 @@
   "id": "platform.configuration",
   "title": "Configuration and component resolution",
   "requirements": {
-    "workspaceProfiles": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. Support different workflows for the same task type at different complexity levels, with manual selection or personal routing rules.",
+    "workspaceProfiles": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. The developer chooses the process and evidence needed for a task. The orchestrator must not estimate difficulty, recommend a profile from that estimate or automatically switch profiles during a run.",
     "personalization": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
     "customization": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
     "paths": "Resolve project resources through configuration. Reuse existing directory layouts. Keep managed worktrees and local status under the root project.",
@@ -35,20 +35,20 @@
     },
     "workspaceProfiles": {
       "identity": "A named workspace profile describes how a developer works. The execution workspace is where a task runs. Reuse a profile across worktrees; changing the profile does not create, move or delete a worktree.",
-      "classification": "Developers define complexity labels and their meaning. Accept task type and complexity from task metadata or developer input. Show both before launch and allow corrections. Missing complexity is unknown, never implicitly simple.",
-      "selection": "Resolve in order: explicit launch choice, exact task type and complexity pair, task type alone, complexity alone, private project default, shared default. Only match known inputs. Reject duplicate rules for the same key within a layer and unknown profile references. Show the winning rule and stage sequence before launch; ask for a profile if nothing matches.",
+      "classification": "Profiles describe the work and how to verify it. The same feature may involve wiring an API, evaluating search results, validating a statistical method or comparing performance. These are examples developers can combine, not ranked levels.",
+      "selection": "Resolve an explicit developer choice first, then a developer-configured task type mapping, private project default and shared default. Use only declared task types. Show the source and stages before launch. Ask for a profile if none applies; reject unknown references.",
       "orchestrator": "Bind one registered coordinator and configure its planning strategy, delegation, autonomy, concurrency, retry limits and approval points. An optional planning agent may propose steps; the platform validates transitions and retains execution ownership.",
       "stages": "Start from a template or define an ordered workflow. Add, replace, reorder or disable optional stages by stable ID. Bind a harness, agent, tool or human decision to each step. Declare required inputs, outputs, context, activation conditions, completion checks and bounded failure routes.",
       "validation": "Preview the resolved steps and their origins before dispatch. Reject duplicate IDs, missing producers, invalid ordering, unbounded loops and routes that bypass mandatory checks or approvals. A skipped step cannot satisfy a required input.",
       "continuity": "Snapshot the resolved profile, coordinator and stages with the run. Record stage IDs and artifact references at handoff. Resume the same route from either client. Profile edits apply to future runs.",
       "example": {
         "defaultProfile": "guided",
-        "complexityLevels": {
-          "simple": "Localized change with a known cause and a focused regression check.",
-          "complex": "Uncertain cause or a change spanning multiple components."
+        "byTaskType": {
+          "api": "integration",
+          "search": "search",
+          "statistics": "statistics",
+          "benchmark": "benchmark"
         },
-        "byTaskTypeAndComplexity": { "bugfix": { "simple": "fix", "complex": "investigate" } },
-        "byTaskType": { "bugfix": "investigate" },
         "profiles": {
           "guided": {
             "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
@@ -60,25 +60,37 @@
               { "id": "review", "harness": "review" }
             ]
           },
-          "investigate": {
+          "integration": {
             "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
             "stages": [
-              { "id": "reproduce", "harness": "testing", "profile": "reproduce" },
-              { "id": "diagnose", "harness": "research" },
-              { "id": "plan", "harness": "planning", "produces": "plan" },
-              { "id": "approve", "decision": "accept-plan", "requires": ["plan"] },
-              { "id": "implement", "harness": "development" },
-              { "id": "test", "harness": "testing" },
-              { "id": "review", "harness": "review" }
+              { "id": "map-json-and-call-api", "harness": "development" },
+              { "id": "verify-contract", "harness": "testing" }
             ]
           },
-          "fix": {
-            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 3 },
+          "search": {
+            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
             "stages": [
-              { "id": "reproduce", "harness": "testing", "profile": "reproduce" },
-              { "id": "implement", "harness": "development" },
-              { "id": "test", "harness": "testing" },
-              { "id": "review", "harness": "review" }
+              { "id": "define-relevance-and-query-set", "harness": "research" },
+              { "id": "measure-baseline", "harness": "evaluation" },
+              { "id": "implement-search", "harness": "development" },
+              { "id": "compare-relevance-on-same-queries", "harness": "evaluation" }
+            ]
+          },
+          "statistics": {
+            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
+            "stages": [
+              { "id": "define-estimator-and-assumptions", "harness": "research" },
+              { "id": "validate-sample", "harness": "testing" },
+              { "id": "compute-estimate-and-uncertainty", "harness": "analysis" },
+              { "id": "check-against-reference-data", "harness": "testing" }
+            ]
+          },
+          "benchmark": {
+            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
+            "stages": [
+              { "id": "fix-workload-environment-and-metrics", "harness": "planning" },
+              { "id": "repeat-baseline-and-candidate-runs", "harness": "testing" },
+              { "id": "report-variation-and-differences", "harness": "evaluation" }
             ]
           }
         }
@@ -175,7 +187,7 @@
   },
   "verification": [
     "Two developers select different coordinators and stage sequences for the same project. Neither selection changes the other developer's run or tracked configuration.",
-    "With the example settings, a simple bugfix selects fix. A complex bugfix selects investigate. A bugfix without a complexity uses the type-only investigate rule. An explicit guided choice wins in all three cases.",
+    "The developer can run the same feature with integration or search. An explicit selection overrides the API mapping. Discovering unexpected performance issues does not switch the run to benchmark.",
     "A guided run pauses for plan approval before implementation and remains paused after a profile edit and client switch.",
     "Disabling a producer of required input or bypassing mandatory review fails preflight with the affected stage ID.",
     "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
