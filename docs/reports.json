@@ -191,5 +191,38 @@
         }
       }
     }
+  },
+  "B-05": {
+    "01": {
+      "title": "Establish private project roots and local storage",
+      "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+      "context": "macOS, Git 2.55.0, disposable repositories. TESSERA_TEST_POSTGRES=1 bun run check passed 93 tests, including 12 workspace cases. Independent read-only re-review: APPROVE. Assumes stable ancestors and trusted local filesystems. Linux and concurrent path swaps were not exercised.",
+      "criteria": {
+        "B-05:AC-01": {
+          "result": "pass",
+          "observations": "Created state and worktrees under .tessera/local with mode 0700 after checking the project exclusion and index. Missing rules and forced tracked status were refused."
+        },
+        "B-05:AC-02": {
+          "result": "pass",
+          "observations": "Real symlinks at .tessera, local and state were refused. A pure permission test rejected a foreign UID with mode 0700. No second OS account was used."
+        },
+        "B-05:AC-03": {
+          "result": "pass",
+          "observations": "An unrelated Git worktree and a copied .git pointer failed before local setup. Redirecting state outside the project did not create its sibling worktrees directory. A foreign symlink followed by .. failed at both entry points after a red regression test."
+        },
+        "B-05:AC-04": {
+          "result": "pass",
+          "observations": "A registered main checkout resolved identically from src and from a nested directory inside its managed detached worktree."
+        },
+        "B-05:AC-05": {
+          "result": "pass",
+          "observations": "Wrote a status file and an untracked change inside the linked tree. Both git status --porcelain --untracked-files=all and git diff HEAD were empty in the parent."
+        },
+        "B-05:AC-06": {
+          "result": "pass",
+          "observations": "With the root exclusion present, mode 0755 on local or state, or 0777 on the checkout or .tessera, prevented setup. Tests used local macOS permissions, not hostile concurrent path swaps."
+        }
+      }
+    }
   }
 }

@@ -722,7 +722,52 @@
         "docs/specs/workspaces.json#/verification/4",
         "docs/specs/progress.json#/verification/0"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-05/01",
+      "verified_revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+      "evidence": [
+        {
+          "acceptance_id": "B-05:AC-01",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "Nested and linked callers resolved one private root in a registered Git project.",
+          "artifact": "docs/reports.json#/B-05/01"
+        },
+        {
+          "acceptance_id": "B-05:AC-02",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "Rejected unsafe paths, mismatched owners and aliases before provisioning.",
+          "artifact": "docs/reports.json#/B-05/01"
+        },
+        {
+          "acceptance_id": "B-05:AC-03",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "Foreign worktrees, copied pointers and redirected state failed closed.",
+          "artifact": "docs/reports.json#/B-05/01"
+        },
+        {
+          "acceptance_id": "B-05:AC-04",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "A nested linked worktree returned the original main checkout and state paths.",
+          "artifact": "docs/reports.json#/B-05/01"
+        },
+        {
+          "acceptance_id": "B-05:AC-05",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "The parent status and HEAD diff remained empty with task changes and a local status file.",
+          "artifact": "docs/reports.json#/B-05/01"
+        },
+        {
+          "acceptance_id": "B-05:AC-06",
+          "revision": "30dca1d540ee6ffc8c0af70c18bfe8ab95524731",
+          "result": "pass",
+          "check": "Readable local roots and shared writable ancestors were rejected even with the ignore rule.",
+          "artifact": "docs/reports.json#/B-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
