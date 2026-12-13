@@ -99,5 +99,26 @@
         }
       }
     }
+  },
+  "B-01": {
+    "01": {
+      "title": "Persist commands and the run journal in PostgreSQL",
+      "revision": "bc9de8d4f305ea85c067cb0391b7ebedec4c1ec3",
+      "context": "Node 24.22.2 on macOS, Effect SQL and @effect/sql-pg 4.2.1, disposable postgres:18.7-alpine databases at READ COMMITTED. TESSERA_TEST_POSTGRES=1 bun run check passed 57 tests, including three live state/postgres.test.ts cases. Independent read-only review: APPROVE. Start command boundary only; authorization supplied by the caller. No delivery worker or network transport exercised. Concurrent submissions used Promise.all without forcing lock contention.",
+      "criteria": {
+        "B-01:AC-01": {
+          "result": "pass",
+          "observations": "Checked a denied start, then joined the committed run cursor, running execution, ExecutionStarted event, receipt and outbox reference at sequence 1. Adding the pending index preserved the snapshot; a further migration run applied nothing."
+        },
+        "B-01:AC-02": {
+          "result": "pass",
+          "observations": "Two distinct requests at version 1 competed for the same run. One advanced it to 2; the other observed version 2. A forced outbox constraint failure left zero run, execution, journal and receipt rows for the failed start. Reusing the key succeeded at sequence 1."
+        },
+        "B-01:AC-03": {
+          "result": "pass",
+          "observations": "Simulated a lost response by resubmitting the original command after a later write. The original run, execution, sequence and event ID matched. Concurrent identical starts also shared a receipt. Denied replay returned Unauthorized; changing the task under the same key returned RequestConflict. Different actors and projects could reuse the key."
+        }
+      }
+    }
   }
 }

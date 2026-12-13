@@ -391,7 +391,31 @@
       ],
       "review_focus": "Race two writers; reject stale versions and key reuse with a changed payload. Verify rollback leaves no partial journal entry.",
       "verification_refs": ["docs/specs/progress.json#/verification/1"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-01/01",
+      "verified_revision": "bc9de8d4f305ea85c067cb0391b7ebedec4c1ec3",
+      "evidence": [
+        {
+          "acceptance_id": "B-01:AC-01",
+          "revision": "bc9de8d4f305ea85c067cb0391b7ebedec4c1ec3",
+          "result": "pass",
+          "check": "Applied both migrations to an empty database and upgraded a populated v1 journal without data loss.",
+          "artifact": "docs/reports.json#/B-01/01"
+        },
+        {
+          "acceptance_id": "B-01:AC-02",
+          "revision": "bc9de8d4f305ea85c067cb0391b7ebedec4c1ec3",
+          "result": "pass",
+          "check": "Concurrent writers produced one winner and one VersionConflict; an outbox failure rolled back all preceding writes.",
+          "artifact": "docs/reports.json#/B-01/01"
+        },
+        {
+          "acceptance_id": "B-01:AC-03",
+          "revision": "bc9de8d4f305ea85c067cb0391b7ebedec4c1ec3",
+          "result": "pass",
+          "check": "Authorized retries returned one original receipt; changed input failed with RequestConflict.",
+          "artifact": "docs/reports.json#/B-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
