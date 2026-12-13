@@ -210,3 +210,65 @@ and command fields across clients or reconnects to recover one receipt. The
 adapter retries a lost reply once. `notifications/cancelled` interrupts the
 pending request, never the run. A start may already have committed; retry
 the original command to resolve uncertainty. See the [stdio tests](../local-mcp.test.ts).
+
+## OpenCode commands
+
+Use OpenCode 2.5.1 with the [server plugin](opencode/index.ts). Add its
+absolute directory to `plugins` in the user's global
+`~/.config/opencode/opencode.jsonc`:
+
+```json
+{ "plugins": ["/absolute/path/to/tessera/api/opencode"] }
+```
+
+Launch `node /absolute/path/to/tessera/api/opencode-host.ts` from the
+trusted workspace on Node 24. Give the [launcher](opencode-host.ts) the
+[terminal client](#terminal-client) environment, a separate random
+`OPENCODE_PASSWORD` (at least 32 characters) and `TESSERA_OPENCODE_SCOPE`,
+a JSON string such as `{"actorId":"ACTOR-owner","projectId":"PROJECT-a"}`.
+Use the principal of the authenticated local API session.
+
+The launcher checks the installed version and starts `opencode serve --stdio`
+on an ephemeral loopback port. Connect to the printed JSON `url` as `opencode`
+with the OpenCode password. Use a dedicated service with trusted plugins,
+configuration and clients: all of them share the service's authority.
+
+The launcher retains the Tessera bearer and transport settings. It passes
+OpenCode only its own password, path, home and XDG directories and a plugin
+marker. In stdio mode OpenCode removes its password from the environment
+before loading plugins or starting tools. The launcher keeps stdin open for
+the service lifetime and handles plugin requests over a separate private
+process channel. It accepts commands only for its working directory.
+The [API client](opencode-client.ts) binds the actor and project and rechecks
+access through the server on each call.
+
+Pass one JSON object as the command text, up to 64 KiB, without attachments,
+agent mentions or skills. For example:
+
+```text
+/tessera-profile {"taskId":"TASK-a","profile":"guided"}
+/tessera-start {"taskId":"TASK-a","profile":"guided","runId":"RUN-guided","executionId":"EXEC-one","requestId":"REQUEST-first"}
+/tessera-attach {"runId":"RUN-guided","executionId":"EXEC-one"}
+```
+
+- `profile` resolves a task's public settings. Repeat the selected `profile`
+  on `start`; omitting it uses the task default. No session stores the choice.
+- `attach` returns the execution `status` and one run progress `frame`.
+  They are separate reads. Pass the last applied frame ID as `after` to
+  get the next change, a replacement snapshot or `ready` at the head.
+  Keep the previous ID on `ready`. Reattach from another session using the
+  same run and execution IDs. Disconnecting leaves the run in Tessera.
+- `evidence` takes `ownerId` and `digest` from `status.evidence` and returns
+  the authorized bytes as `base64` with their reference.
+- `plan` takes `runId` and `executionId`. In the assigned approver's service,
+  inspect the frozen plan before `/tessera-decide`. Send its ticket's `runId`,
+  `executionId`, `digest` and `cursor` (as `expectedVersion`), a new `requestId`
+  and `action` (`approve` or `reject`).
+
+Read results in the session inbox (`session.inbox.list`, synthetic
+`payload.text`). They can enter a later model context; use only sessions
+trusted for the returned plan or evidence. The command itself requests no
+model turn. Failures return `{"error":"..."}` with the terminal client's
+error names. A dropped response gets one retry. If the result is still
+uncertain, repeat the exact command and `requestId` even after a reload.
+A changed command with that ID conflicts. See the [live service tests](../local-opencode.test.ts).
