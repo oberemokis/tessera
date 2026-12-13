@@ -653,5 +653,42 @@
         }
       }
     }
+  },
+  "D-05": {
+    "01": {
+      "title": "Assemble role-specific context and reply instructions",
+      "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. 275 passed including nine packet cases, one optional macOS sandbox skip. Independent review: APPROVE. Tests used a byte meter and controlled artifact access. The adapter supplies the model meter and the workflow opens a fresh session.",
+      "criteria": {
+        "D-05:AC-01": {
+          "result": "pass",
+          "observations": "Objective, mandatory skill and required report took priority over optional excerpts. The manifest distinguished duplicate and over-budget omissions. A missing required skill blocked assembly."
+        },
+        "D-05:AC-02": {
+          "result": "pass",
+          "observations": "Short, standard and detailed instructions preserved blockers and full handoffs. A turn request affected presentation only."
+        },
+        "D-05:AC-03": {
+          "result": "pass",
+          "observations": "With 256 output and 128 tool bytes reserved, the smaller model retained all mandatory content at exact fit. One byte less returned Budget without a payload."
+        },
+        "D-05:AC-04": {
+          "result": "pass",
+          "observations": "The developer could read restricted notes. The reviewer received a Denied gap for required notes and a fresh packet containing only permitted evidence when the notes were optional."
+        },
+        "D-05:AC-05": {
+          "result": "pass",
+          "observations": "The workspace selected standard and the reviewer selected detailed. A private override selected short for both. An invalid saved value identified private:bad.jsonc even with a valid turn override."
+        },
+        "D-05:AC-06": {
+          "result": "pass",
+          "observations": "The short message named the failed check, database blocker and report:42. The full report and structured handoff matched their inputs."
+        },
+        "D-05:AC-07": {
+          "result": "pass",
+          "observations": "Only the requested reply included detailed trade-off guidance. The next ordinary assembly returned to short."
+        }
+      }
+    }
   }
 }

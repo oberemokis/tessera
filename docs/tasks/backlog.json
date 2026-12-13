@@ -2269,7 +2269,59 @@
         "docs/specs/configuration.json#/verification/1",
         "docs/specs/configuration.json#/verification/2"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-05/01",
+      "verified_revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+      "evidence": [
+        {
+          "acceptance_id": "D-05:AC-01",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Measured mandatory and optional content in the serialized packet.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-02",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Resolved reply instructions independently of complete deliverables.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-03",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Reduced the model window to the mandatory boundary and one byte below.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-04",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Rebuilt the packet after switching from developer to reviewer.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-05",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Checked workspace, reviewer and private overrides and invalid settings.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-06",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Formatted a failed check using the default preference.",
+          "artifact": "docs/reports.json#/D-05/01"
+        },
+        {
+          "acceptance_id": "D-05:AC-07",
+          "revision": "9bab517579129041b8c82acd07a2299c2c4125a2",
+          "result": "pass",
+          "check": "Requested detailed instructions for one turn only.",
+          "artifact": "docs/reports.json#/D-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },
