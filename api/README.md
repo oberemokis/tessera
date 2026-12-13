@@ -168,3 +168,45 @@ Exit code 0 means success. On failure, read the JSON `error` on stderr:
 1 `unavailable` (including a dropped stream after retry), 2 `invalid`,
 3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request` or `version`.
 See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
+
+## Incoming MCP over stdio
+
+Launch `node api/mcp.ts` for one trusted session. Pass the same environment
+as the [terminal client](#terminal-client) and set `TESSERA_MCP_SCOPE` to a
+JSON string with the session's actor, project and explicit tool grants:
+
+```json
+{ "actorId": "ACTOR-owner", "projectId": "PROJECT-a", "tools": ["configuration", "status"] }
+```
+
+The [adapter](mcp.ts) requires a nonempty list of distinct supported names.
+Malformed settings exit with code 2. Negotiate MCP `2025-11-25` with
+`initialize` and `notifications/initialized`. Stdout carries only newline-delimited
+JSON-RPC messages. `tools/list` advertises the granted schemas; `tools/call`
+enforces the same list even without discovery. Only JSON-RPC 2.0 requests
+with a string `method` and a string or integer `id` can invoke tools. A
+`tools/call` notification is ignored without reaching the local API.
+
+Keep each frame within 1 MiB before the newline. The adapter discards
+oversized lines through the next newline. Malformed JSON within the limit
+returns `-32700`; the next frame can still be processed.
+
+- `configuration` reads public settings for `taskId` and optional `profile`.
+- `status` reads the ticket, phase and evidence reference for `runId` and
+  `executionId`.
+- Grant `start` explicitly to request approval for a new run. Supply `taskId`,
+  `runId`, `executionId`, `requestId` and optional `profile`. The host supplies
+  the actor, project and initial version. Approval and run control stay outside
+  this tool set.
+
+The [shared client](client.ts) authenticates every call with the host's bearer.
+The API checks current access, including on replay. A successful call returns
+the API result as `structuredContent` and JSON text. Unknown or ungranted
+names return JSON-RPC error `-32602`. Invalid tool arguments and API failures
+return `isError: true`; API failures use the CLI error names.
+
+The JSON-RPC `id` identifies a single exchange. Keep the same `requestId`
+and command fields across clients or reconnects to recover one receipt. The
+adapter retries a lost reply once. `notifications/cancelled` interrupts the
+pending request, never the run. A start may already have committed; retry
+the original command to resolve uncertainty. See the [stdio tests](../local-mcp.test.ts).

@@ -1,7 +1,8 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Effect, Option } from "effect";
 import { CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
-import { client, input, reply, report, transport, watch } from "./cli-client.ts";
+import { input, reply, report, watch } from "./cli-client.ts";
+import { client, transport } from "./client.ts";
 import { Artifact, Control, Decision, RunTarget, Selection, Start, Target } from "./operations.ts";
 
 const project = { projectId: Flag.String("project") };
