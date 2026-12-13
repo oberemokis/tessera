@@ -183,6 +183,8 @@ export const groups = {
 
 const stage = S.Struct({
   id: text,
+  enabled: optional(flag),
+  maxAttempts: optional(positive),
   requires: optional(names),
   produces: optional(text),
 });

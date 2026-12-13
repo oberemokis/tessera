@@ -50,3 +50,28 @@ file; an `@alias` uses its definition's root. The result names logical project,
 module, user or workspace locations. Filesystem grants, route dependencies,
 durable storage and live policy enforcement belong downstream. A snapshot
 is a launch preview, not authorization.
+
+## Read-only preflight
+
+Pass the frozen result of `resolveRun` to [inspectRun](preflight.ts) with
+current actor-scoped policy and the consumed attempt counts for stages about
+to run. Include the initial attempt in each limit. Omit completed stages from
+the pending counters. Repeat before setup and each dispatch, including retries.
+A non-null `validation` blocks execution. Inspect `snapshot.values`, `origins`
+and `rejected` for explanations. Supplying an earlier snapshot adds the names
+of changed fields. Only the redacted projection participates in comparisons.
+
+The trusted caller supplies inert manifests keyed by `orchestrator:ID`,
+`harness:ID`, `tool:ID`, `agent:ID` or `decision:ID`, including all transitive
+capabilities, implementation `use` for configured harnesses and certified
+checks. Mark every candidate-changing component `mutates`; `write` implies it.
+Checks must follow the final mutation. Human review requires a decision.
+Disabled stages cannot supply inputs, approvals or checks. `enabled` defaults
+to true. One producer owns each output. No reordering or implicit retries.
+
+Supply the intersection of original and current grants. Setup requires the
+`setup` capability and the exact approved command sequence. Logical path
+grants pin canonical destinations under registered canonical roots.
+Inspection resolves symlinks but never imports extensions or runs setup.
+It does not lock the filesystem or grant authority: use stable trusted roots
+and enforce current policy and confinement at the actual operation.
