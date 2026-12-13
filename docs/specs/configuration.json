@@ -3,6 +3,7 @@
   "id": "platform.configuration",
   "title": "Configuration and component resolution",
   "requirements": {
+    "workspaceProfiles": "Each developer can choose and configure the orchestrator and author the task stages for their workspace. Allow multiple personal workflows in the same project without changing shared files.",
     "personalization": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
     "customization": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
     "paths": "Resolve project resources through configuration. Reuse existing directory layouts. Keep managed worktrees and local status under the root project.",
@@ -31,6 +32,39 @@
       "scope": "Use the same settings schema for all 18 groups and harness-specific options, including models, language, skills, context sources, budgets, compaction, approvals, tools and ADE preferences.",
       "resolution": "Apply precedence to preferences only. Mandatory evidence, project restrictions and parent limits remain binding. Show the effective value, origin, rejected overrides and reason without exposing secrets.",
       "continuity": "Resolve settings in the harness, not independently in each client. Persist a private resolved snapshot per run. A changed preference affects new runs; recheck current permissions on resume."
+    },
+    "workspaceProfiles": {
+      "identity": "A named workspace profile describes how a developer works. The execution workspace is where a task runs. Reuse a profile across worktrees; changing the profile does not create, move or delete a worktree.",
+      "selection": "Define reusable profiles in personal settings. Select a private project default, optionally map task types to profiles and allow an explicit launch choice. Resolve in order: launch choice, task mapping, private default, shared default. Report an unknown selection rather than silently falling back.",
+      "orchestrator": "Bind one registered coordinator and configure its planning strategy, delegation, autonomy, concurrency, retry limits and approval points. An optional planning agent may propose steps; the platform validates transitions and retains execution ownership.",
+      "stages": "Start from a template or define an ordered workflow. Add, replace, reorder or disable optional stages by stable ID. Bind a harness, agent, tool or human decision to each step. Declare required inputs, outputs, context, activation conditions, completion checks and bounded failure routes.",
+      "validation": "Preview the resolved steps and their origins before dispatch. Reject duplicate IDs, missing producers, invalid ordering, unbounded loops and routes that bypass mandatory checks or approvals. A skipped step cannot satisfy a required input.",
+      "continuity": "Snapshot the resolved profile, coordinator and stages with the run. Record stage IDs and artifact references at handoff. Resume the same route from either client. Profile edits apply to future runs.",
+      "example": {
+        "defaultProfile": "guided",
+        "byTaskType": { "bugfix": "fix" },
+        "profiles": {
+          "guided": {
+            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 2 },
+            "stages": [
+              { "id": "plan", "harness": "planning", "produces": "plan" },
+              { "id": "approve", "decision": "accept-plan", "requires": ["plan"] },
+              { "id": "implement", "harness": "development" },
+              { "id": "test", "harness": "testing" },
+              { "id": "review", "harness": "review" }
+            ]
+          },
+          "fix": {
+            "orchestrator": { "use": "standard:orchestrator/sequential", "maxAttempts": 3 },
+            "stages": [
+              { "id": "reproduce", "harness": "testing", "profile": "reproduce" },
+              { "id": "implement", "harness": "development" },
+              { "id": "test", "harness": "testing" },
+              { "id": "review", "harness": "review" }
+            ]
+          }
+        }
+      }
     },
     "composition": {
       "imports": "Load other config files relative to their declaring file.",
@@ -122,6 +156,9 @@
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "Two developers select different coordinators and stage sequences for the same project. Neither selection changes the other developer's run or tracked configuration.",
+    "A bugfix selects the fix route unless explicitly overridden. A guided run pauses for plan approval before implementation and remains paused after a profile edit and client switch.",
+    "Disabling a producer of required input or bypassing mandatory review fails preflight with the affected stage ID.",
     "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
     "The same developer sees identical effective run settings in OpenCode and Orca after reconnecting from a linked worktree.",
     "Moving a skill folder requires changing only its path binding.",
