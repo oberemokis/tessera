@@ -158,12 +158,21 @@ Do not log credentials or full sensitive prompts.
 Evaluate the two choices independently. The current stack includes DBOS and
 Effect. Neither experiment has established recovery guarantees.
 
-1. **Domain state machines.** Compare explicit pure transitions with
-   `@typeonce/effect-machine` 0.48.0 on Effect 4.2.1. Replay the same versioned
-   events after restart, including duplicate decisions, invalid transitions
-   and a cancellation racing completion. Require identical outcomes without
-   I/O in core. Keep explicit transitions if compatibility or deterministic
-   replay fails.
+1. **Domain state machines.** The [isolated probe](experiments/transition-replay.mjs)
+   compared explicit transitions with `@typeonce/effect-machine` 0.48.0 on
+   Effect 4.2.1. Both reproduced the same outcomes after process restart,
+   including duplicate decisions, invalid transitions and both orders of
+   cancellation versus completion. Keep explicit transitions: the planner
+   still needs domain checks and unhandled events require interpretation.
+   To reproduce from the repository root in a fresh directory:
+
+   ```sh
+   lab=dist/transition-probe
+   npm install --prefix "$lab" --ignore-scripts --no-save @typeonce/effect-machine@0.48.0 effect@4.2.1
+   cp core/vocabulary.ts core/sequential.ts docs/experiments/transition-replay.mjs "$lab/"
+   (cd "$lab" && node transition-replay.mjs && node transition-replay.mjs restart)
+   ```
+
 2. **Durable execution.** Compare DBOS 5.7.0 with Effect Workflow using
    `ClusterWorkflowEngine` and `SingleRunner` on PostgreSQL. The Effect APIs
    are unstable. Use the same workflow, operation IDs, retry limits and
