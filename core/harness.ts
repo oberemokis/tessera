@@ -69,7 +69,7 @@ export const Verdict = S.Struct({
 export type Verdict = typeof Verdict.Type;
 
 /** A checked reference identifies the producing attempt and the input revision. */
-const Output = S.Struct({
+export const Output = S.Struct({
   schemaVersion: S.Literal(1),
   revision,
   producer: StageId,

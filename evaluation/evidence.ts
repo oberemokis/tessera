@@ -8,7 +8,8 @@ const Artifact = S.Struct({ ownerId: Id, digest: Digest });
 const Failure = S.Struct({ path: S.NonEmptyArray(Id), required: S.Boolean, code: Id });
 const Measurement = S.Struct({ metric: Id, value: S.Finite });
 
-const Criterion = S.Struct({
+/** Tool, trials and optional measurement required for one criterion. */
+export const Criterion = S.Struct({
   id: Id,
   tool: Id,
   trials: S.NonEmptyArray(Id).check(S.isUnique()),
@@ -30,7 +31,8 @@ const Observation = S.Struct({
   report: S.NullOr(Artifact),
 });
 
-const Evaluation = S.Struct({
+/** Trusted plan, harness observations and current verified report identities. */
+export const Evaluation = S.Struct({
   candidate: Candidate,
   criteria: S.NonEmptyArray(Criterion),
   verified: S.Array(Artifact),

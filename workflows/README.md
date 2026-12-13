@@ -34,6 +34,50 @@ The tree permits one active leaf, up to 64 descendants, depth 8 (root at
 zero), 128 units, eight corrections and a one-day deadline.
 These units count work attempts, not provider charges or tokens.
 
+## Engineering stages
+
+[Engineering route](engineering.ts) replays a private, ordered history for
+one run. Freeze the [version 1 plan](artifacts.ts) before work starts.
+`preparation` lists the selected stages in order. Include `requirements`
+once. For example, `["requirements", "architecture", "research"]` asks
+for a design before investigating its assumptions. Specification proposals
+and planning are optional too. Requirements must preserve the agreed check
+IDs and descriptions. Plan tasks can depend only on earlier tasks and must
+cover every check.
+
+A `ready` decision names the next stage, producer ID, input receipt and
+source revision. The host authorizes the stage, binds that ID and revision
+to a [harness](../orchestration/README.md#nested-harnesses) and reconciles
+the original execution on recovery. Append its successful `output` and
+decoded `artifact` together. Use `artifactReference` for the evaluator's
+reference: SHA-256 of compact UTF-8 JSON with recursively sorted object keys.
+For testing, producing a checked report can succeed even when a test fails.
+The [route checks](engineering-checks.ts) decide what that report permits.
+
+- Development records a complete change inventory with trusted sensitivity
+  flags. Bind the project, revision and effective input digest to the actual
+  workspace snapshot, including [proposed changes](../evaluation/changes.ts).
+  When selected, documentation identifies updates already in that snapshot.
+- Testing uses [fresh evidence](../evaluation/README.md#candidate-evidence)
+  for each pinned command, tool and trial. Exact observation replays count
+  once. A correction needs new observation IDs even for the same trial.
+  A failed check sends the failed IDs and report receipt back to development.
+  Require a new candidate, repeat selected documentation and retest.
+  Stop on a repeated candidate, a repeated set of failed checks or
+  `maxRework` (zero to eight corrections).
+- Code review is required. Add security review if `securityReview` is set
+  or any attempt touched a sensitive item. Verify each review's owner and
+  payload digest. A rejection or blocking finding stops the route.
+- Acceptance records verdicts, sample IDs and all input receipts for the
+  current candidate. It grants no permission to integrate or publish.
+
+Supply only authenticated receipts, role assignments and inventories from
+the host. Refresh `current` (null until development) and `verified` from
+authorized reads on every replay. Never take that envelope from a model.
+A malformed or stale chain throws. Missing evidence returns `blocked`;
+replay with restored evidence before requesting more work. See the
+[route tests](engineering.test.ts) for the handoffs and correction paths.
+
 ## Collaboration
 
 Definitions follow contracts in [core](../core/README.md).
