@@ -35,6 +35,29 @@ const pending = Effect.gen(function* () {
   yield* sql`create index tessera_pending on tessera_outbox(event_id) where delivered_at is null`;
 });
 
+const approvals = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create table tessera_approvals(
+ project_id text, approval_id text, request_id text not null,
+ scope jsonb not null, status text not null check(status in ('pending','consumed','cancelled','rejected','revoked')),
+ primary key(project_id,approval_id),unique(project_id,request_id))`;
+
+  yield* sql`create table tessera_intents(
+ project_id text,approval_id text,operation_id text unique not null,
+ primary key(project_id,approval_id),
+ foreign key(project_id,approval_id) references tessera_approvals)`;
+
+  yield* sql`create table tessera_audit(
+ id bigint generated always as identity primary key,
+ recorded_at timestamptz not null default clock_timestamp(),
+ project_id text not null,request_id text not null,approval_id text,
+ actor_id text not null,action text not null,target text not null,policy text not null,
+ event text not null,result text not null,reason text not null,operation_id text)`;
+
+  yield* sql`create index tessera_audit_request on tessera_audit(project_id,request_id,id)`;
+});
+
 const run = Migrator.make({});
 const table = "tessera_migrations";
 const first = { "001_journal": journal };
@@ -45,5 +68,5 @@ export const initialMigration = run({ table, loader: Migrator.fromRecord(first) 
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
-  loader: Migrator.fromRecord({ ...first, "002_pending": pending }),
+  loader: Migrator.fromRecord({ ...first, "002_pending": pending, "003_approvals": approvals }),
 });

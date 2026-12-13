@@ -21,7 +21,11 @@ Persisted intent alone does not establish whether an external action completed.
 Run [migrate](migrations.ts) with the Effect PostgreSQL layer before serving
 commands. [startExecution](postgres.ts) accepts a v1 start command and a
 trusted authorization check. Bind the actor, project and target to the
-authenticated caller on every request, including retries.
+authenticated caller on every request, including retries. Return trusted
+actorId, projectId, target (task ID), policy version and reason (allow,
+identity, grant, profile or invalid). Record this authorization before the
+journal transaction so denied starts remain visible to project auditors.
+An allowed access check does not imply a committed execution.
 
 Under PostgreSQL READ COMMITTED, a transaction locks the project, actor and
 request key before looking up its receipt. A changed payload fails. A new

@@ -1,78 +1,13 @@
-import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { PgClient } from "@effect/sql-pg";
-import { Effect, ManagedRuntime, Redacted, Result } from "effect";
+import { Effect, Result } from "effect";
 import { SqlClient } from "effect/sql";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { expect, test } from "vitest";
 import { migrate, initialMigration } from "./migrations.ts";
 import { startExecution } from "./postgres.ts";
+import { postgresSuite } from "./postgres-fixture.ts";
 
-// Never accept a database URL from the caller: these tests inject destructive faults.
-describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", () => {
-  const password = randomUUID();
+import { auditHistory } from "./postgres-approvals.ts";
 
-  const docker = (...args: string[]) =>
-    execFileSync("docker", args, {
-      encoding: "utf8",
-      timeout: 45000,
-      env: { ...process.env, POSTGRES_PASSWORD: password },
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-
-  const connect = (port: number, database: string) =>
-    ManagedRuntime.make(
-      PgClient.layer({
-        host: "127.0.0.1",
-        port,
-        username: "postgres",
-        database,
-        password: Redacted.make(password),
-      }),
-    );
-
-  let db: ReturnType<typeof connect>;
-  let container: string;
-  let port: number;
-
-  beforeAll(() => {
-    container = docker(
-      "run",
-      "--rm",
-      "-d",
-      "-e",
-      "POSTGRES_PASSWORD",
-      "-p",
-      "127.0.0.1::5432",
-      "postgres:18.7-alpine",
-    );
-
-    const address = docker("port", container, "5432/tcp");
-    expect(address).toMatch(/^127\.0\.0\.1:\d+$/u);
-
-    docker(
-      "exec",
-      container,
-      "sh",
-      "-ec",
-      "until pg_isready -h 127.0.0.1 -U postgres; do sleep 0.1; done",
-    );
-
-    port = Number(address.split(":")[1]);
-  }, 60000);
-
-  beforeEach(() => {
-    const database = "journal_" + randomUUID().replaceAll("-", "");
-    docker("exec", container, "createdb", "-U", "postgres", database);
-
-    db = connect(port, database);
-  });
-
-  afterEach(() => db?.dispose());
-
-  afterAll(() => {
-    if (container) docker("rm", "-f", container);
-  });
-
+postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
   const start = {
     _tag: "StartExecution",
     schemaVersion: 1,
@@ -86,10 +21,20 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
   };
 
   const submit = (input: unknown, allowed = true) =>
-    db.runPromise(startExecution(input, () => Effect.succeed(allowed)).pipe(Effect.result));
+    database().runPromise(
+      startExecution(input, ({ actorId, projectId, taskId }) =>
+        Effect.succeed({
+          actorId,
+          projectId,
+          target: taskId,
+          policy: "v1",
+          reason: allowed ? "allow" : "grant",
+        }),
+      ).pipe(Effect.result),
+    );
 
   const snapshot = () =>
-    db.runPromise(
+    database().runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
 
@@ -101,13 +46,41 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
       }),
     );
 
-  test("deny starts before writing and upgrade a populated journal without data loss", async () => {
-    expect(await db.runPromise(initialMigration)).toHaveLength(1);
+  test("preserve an existing run through the journal upgrade", async () => {
+    expect(await database().runPromise(initialMigration)).toHaveLength(1);
+
+    const sql = await database().runPromise(SqlClient.SqlClient);
+    await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
+
+    expect(await database().runPromise(migrate)).toHaveLength(2);
+    expect(
+      await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
+    ).toEqual([{ version: 3 }]);
+  });
+
+  test("a denied start leaves only an audit record across restarts", async () => {
+    await database().runPromise(migrate);
 
     expect(await submit(start, false)).toMatchObject({
       failure: { _tag: "Unauthorized" },
     });
-    expect(await snapshot()).toEqual([]);
+    await reconnect();
+
+    const sql = await database().runPromise(SqlClient.SqlClient);
+    expect(await database().runPromise(sql`select run_id from tessera_runs`)).toEqual([]);
+
+    const caller = { actorId: "ACTOR-audit", projectId: start.projectId, role: "auditor" };
+    const read = (role: string) =>
+      database().runPromise(auditHistory(start.requestId, Effect.succeed({ ...caller, role })));
+
+    await expect(read("operator")).rejects.toThrow();
+    expect(await read("auditor")).toMatchObject([
+      { reason: "grant", event: "start", result: "denied", actor_id: start.actorId },
+    ]);
+  });
+
+  test("persist a complete start and retain it across repeated migrations", async () => {
+    await database().runPromise(migrate);
 
     const lost = Result.getOrThrow(await submit(start));
     expect(lost).toMatchObject({ runId: "RUN-a", executionId: "EXEC-a", sequence: 1 });
@@ -123,13 +96,12 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
       },
     ]);
 
-    expect(await db.runPromise(migrate)).toHaveLength(1);
-    expect(await db.runPromise(migrate)).toEqual([]);
+    expect(await database().runPromise(migrate)).toEqual([]);
     expect(await snapshot()).toEqual(before);
   });
 
   test("only one writer advances a run at the expected version", async () => {
-    await db.runPromise(migrate);
+    await database().runPromise(migrate);
     Result.getOrThrow(await submit(start));
 
     const race = await Promise.all(
@@ -155,7 +127,7 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
   });
 
   test("replay the original receipt after the run advances and recheck access", async () => {
-    await db.runPromise(migrate);
+    await database().runPromise(migrate);
     const lost = Result.getOrThrow(await submit(start));
 
     Result.getOrThrow(
@@ -181,7 +153,7 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
   });
 
   test("concurrent retries share one result and the request key is scoped to project and actor", async () => {
-    expect(await db.runPromise(migrate)).toHaveLength(2);
+    expect(await database().runPromise(migrate)).toHaveLength(3);
 
     const command = {
       ...start,
@@ -207,7 +179,7 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
   });
 
   test("an outbox failure rolls back every write and leaves the key reusable", async () => {
-    await db.runPromise(migrate);
+    await database().runPromise(migrate);
 
     const command = {
       ...start,
@@ -216,8 +188,8 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
       requestId: "REQUEST-fault",
     };
 
-    const sql = await db.runPromise(SqlClient.SqlClient);
-    await db.runPromise(
+    const sql = await database().runPromise(SqlClient.SqlClient);
+    await database().runPromise(
       sql`alter table tessera_outbox add constraint inject_fault check(false) not valid`,
     );
 
@@ -225,14 +197,14 @@ describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")("PostgreSQL journal", 
       expect(await submit(command)).toMatchObject({ failure: { _tag: "SqlError" } });
 
       expect(
-        await db.runPromise(sql`select
+        await database().runPromise(sql`select
         (select count(*)::int from tessera_runs where run_id='RUN-fault') runs,
         (select count(*)::int from tessera_executions where run_id='RUN-fault') executions,
         (select count(*)::int from tessera_journal where run_id='RUN-fault') events,
         (select count(*)::int from tessera_receipts where request_id='REQUEST-fault') receipts`),
       ).toEqual([{ runs: 0, executions: 0, events: 0, receipts: 0 }]);
     } finally {
-      await db.runPromise(sql`alter table tessera_outbox drop constraint inject_fault`);
+      await database().runPromise(sql`alter table tessera_outbox drop constraint inject_fault`);
     }
 
     expect(Result.getOrThrow(await submit(command)).sequence).toBe(1);

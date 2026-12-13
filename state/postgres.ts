@@ -137,16 +137,53 @@ const replayOrStart = Effect.fn(function* (command: Start) {
   return yield* Schema.decodeUnknownEffect(Receipt)(prior.receipt);
 });
 
+const StartAccess = Schema.Struct({
+  actorId: Start.fields.actorId,
+  projectId: Start.fields.projectId,
+  target: Start.fields.taskId,
+  policy: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/u)),
+  reason: Schema.Literals(["allow", "invalid", "identity", "grant", "profile"]),
+});
+
+type StartAccess = typeof StartAccess.Type;
+
+function startReason(command: Start, access: StartAccess) {
+  if (
+    command.actorId !== access.actorId ||
+    command.projectId !== access.projectId ||
+    command.taskId !== access.target
+  )
+    return "identity";
+
+  return access.reason;
+}
+
+const recordAccess = Effect.fn(function* (command: Start, access: StartAccess) {
+  const sql = yield* SqlClient.SqlClient;
+  const reason = startReason(command, access);
+  const result = reason === "allow" ? "allowed" : "denied";
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${access.projectId},${command.requestId},${access.actorId},'execution.start',${access.target},${access.policy},'start',${result},${reason})`;
+
+  return result;
+});
+
 /** Authorize every start against the authenticated caller, including retries.
  * The expected version is the run cursor; zero starts a new run.
  */
 export const startExecution = Effect.fn("Journal.startExecution")(function* (
   input: unknown,
-  authorize: (command: Start) => Effect.Effect<boolean>,
+  authorize: (command: Start) => Effect.Effect<unknown>,
 ) {
   const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
 
-  if (!(yield* authorize(command))) return yield* new Unauthorized();
+  const access = yield* Schema.decodeUnknownEffect(StartAccess, { onExcessProperty: "error" })(
+    yield* authorize(command),
+  );
+
+  // Record before the journal transaction so a denial or version conflict remains auditable.
+  if ((yield* recordAccess(command, access)) === "denied") return yield* new Unauthorized();
 
   const sql = yield* SqlClient.SqlClient;
 

@@ -18,6 +18,24 @@ Reject routes with unknown coverage, broader targets or unrestricted tools
 such as shells. The adapter must enforce that inventory; policy evaluation
 does not sandbox processes or discover hidden tools.
 
+## Durable approval decisions
+
+[Approval rules](approval.ts) govern the [PostgreSQL ledger](../state/postgres-approvals.ts).
+Supply a trusted, repeatable resolver for the authenticated project role,
+the authoritative plan (including assignee and expiry) and the original
+operator's current access facts. Use opaque IDs and immutable plan revisions.
+Never accept identity, grants or plan facts from a client.
+
+Only the assigned approver can approve or reject. The operator can cancel
+a pending request. Override attempts fail. A successful answer consumes
+the request and records one intent. Revalidate with `retry` before dispatch.
+`valid` identifies the same operation; it does not authorize redispatch
+after an uncertain outcome. Reconcile that outcome first.
+
+The audit trail keeps scoped IDs and stable reason codes independently of
+run events. A project auditor can query by request ID. Keep database access
+private to the adapter. No automatic deletion policy is assumed.
+
 ## Responsibilities
 
 - Decide whether an action is allowed for a task, agent and workspace.
