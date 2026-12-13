@@ -853,5 +853,22 @@
         }
       }
     }
+  },
+  "F-01": {
+    "01": {
+      "title": "Start an authenticated local server",
+      "revision": "8811633e9fb285bc41f4bef203df4fd4cabf0460",
+      "context": "macOS arm64, Node 24.22.2, TypeScript 7.0.2 and Effect 4.2.1. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest 5.1.2 via startVitest with envDir false, maxWorkers 3, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. 393 tests passed in 37 files, including 13 local server tests. One optional macOS sandbox test was skipped. All six api/README.md links resolved. Ran two-process startup and interrupted publication probes with Node using api/local-fixture.ts as a non-root user on macOS and via docker run --network none --read-only --user 1000:1000 on Linux arm64 (node:24-alpine, Node 24.22.3). Independent read-only review: APPROVE after correcting interrupted socket publication and relay shutdown, tree 2d2d165f7fbd418a4ed4d66138e0b2879f35f5ec. Windows live verification: not_run, no authorized host.",
+      "criteria": {
+        "F-01:AC-01": {
+          "result": "pass",
+          "observations": "On both tested systems the exclusive 127.0.0.1 bind admitted one process for a fixed port. The other returned busy. The winner served authenticated HTTP over both loopback TCP and a user-owned 0600 Unix socket under 104 bytes in a private directory. Scope exit removed the socket and permitted restart. Static review of the Windows code: the PowerShell helper requests a single-instance pipe with a protected ACL granting the owner SID and denying network logons, then relays to the authenticated listener. The relay uses a separate rotation signal with a bounded drain and acknowledgement. Pipe creation, ACL enforcement and relay behavior on Windows remain unverified."
+        },
+        "F-01:AC-02": {
+          "result": "pass",
+          "observations": "On both hosts, restart recovered a stale socket after process exit, including a forced exit just after publication left two names for one inode. The recovered IPC endpoint served requests and both names were gone on close. An unrelated hard link survived. After rotation a new IPC request returned 204 even with an 8 MiB response paused. TCP and IPC dropped streams on rotation, rejected the old bearer or a missing credential with 401 and accepted the replacement. Foreign or duplicate Host and Origin fields and absolute targets returned 403. Wildcard, foreign address and hostname binds failed. The macOS suite also preserved live, non-socket and replacement entries, refused unsafe directories and long paths, rejected a duplicate credential after 1,100 fields and denied unauthenticated Expect requests before 100 Continue."
+        }
+      }
+    }
   }
 }

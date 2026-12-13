@@ -2934,7 +2934,24 @@
       ],
       "review_focus": "Verify startup races, stale endpoints, rotation, Host and Origin checks and non-local refusal. Record untested platforms separately.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-01/01",
+      "verified_revision": "8811633e9fb285bc41f4bef203df4fd4cabf0460",
+      "evidence": [
+        {
+          "acceptance_id": "F-01:AC-01",
+          "revision": "8811633e9fb285bc41f4bef203df4fd4cabf0460",
+          "result": "pass",
+          "check": "Race two processes on one port after a crash. Inspect socket ownership, mode and length, use both real listeners and verify cleanup. Inspect Windows pipe creation and record the missing live check.",
+          "artifact": "docs/reports.json#/F-01/01"
+        },
+        {
+          "acceptance_id": "F-01:AC-02",
+          "revision": "8811633e9fb285bc41f4bef203df4fd4cabf0460",
+          "result": "pass",
+          "check": "Interrupt socket publication, preserve unrelated occupants, rotate with active and paused clients, then check revoked credentials, malformed or repeated headers, untrusted origins, request targets and non-local binds.",
+          "artifact": "docs/reports.json#/F-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },
