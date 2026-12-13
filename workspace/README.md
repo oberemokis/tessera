@@ -37,3 +37,33 @@ file operations and protect against symlinks below these roots.
 
 A worktree isolates working files; process and tool permissions require their
 own enforcement.
+
+## Stage execution
+
+[executeStage](execution.ts) takes a trusted harness profile, host configuration,
+a fresh authorization check and a lazy workspace acquisition. Check the stage
+before setup and bind the second check to the actual checkout and current
+lease. The caller owns scoped release, including denial after acquisition.
+Use stable canonical directories and trusted host binaries.
+
+| Route | Filesystem | Processes | Network | Tools |
+| --- | --- | --- | --- | --- |
+| local | Host permissions | Host | Host | `pwd`, `list` |
+| worktree | Managed checkout, host permissions | Host | Host | `pwd`, `list` |
+| sandbox | macOS write denial, host reads | Host | Host | `pwd`, `list` |
+| container | Read-only workspace and root, private runtime mounts | Private PID namespace | Docker `none` (loopback only) | `pwd`, `list` |
+
+`fixed-tools` accepts no caller arguments, shell or additional entry points.
+`read-only` applies to workspace files, not private device or memory mounts.
+`private-pid` and `network-none` require the container. Unsupported controls
+block setup. Isolated routes must run a positive command and observe a denied
+directory creation in a disposable directory before acquisition. A failed
+launch never switches providers.
+
+Enable the macOS adapter only where sandbox-exec is permitted. Docker needs
+a trusted local daemon, absolute trusted PATH entries, a non-root user and a
+trusted local image ID with `/bin/pwd`, `/bin/ls` and `/usr/local/bin/node`.
+The fixed container probe requires PID 1, only the loopback interface and
+EROFS on mkdir in the mounted directory. No pulls.
+Run the optional integrations with `TESSERA_TEST_SANDBOX=1` on permitted hosts
+or `TESSERA_TEST_CONTAINER=1` with a local `node:24-alpine` image.
