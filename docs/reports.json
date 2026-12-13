@@ -958,5 +958,22 @@
         }
       }
     }
+  },
+  "F-06": {
+    "01": {
+      "title": "Connect the OpenCode client to Tessera",
+      "revision": "1a94758f3de0dab5f088bf682b8cab02835c5de3",
+      "context": "macOS, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and PostgreSQL 18.7 in Docker. A dedicated OpenCode 2.5.1 service loaded the directory plugin with isolated home and XDG directories. OpenCode client, plugin and SDK packages: 2.5.1. Ran local-opencode.test.ts (4 passed) as part of the full suite: 42 test files in 12 disjoint groups using startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. 464 passed, 1 optional macOS sandbox test skipped. Each group checked the same tree before and after the run. node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check and tsc -p tsconfig.json passed. Verified 24 local links, the plugin configuration and three command examples. Earlier runs interrupted by the Docker outage and a lost runner report did not count toward acceptance. The initial review found password inheritance, reproduced by a presence-only probe. The launcher now uses serve --stdio. Independent read-only re-review: APPROVE on tree 077b0f5dc6fc84aa3dd19a8e23667aabcecad05e. The dedicated service, installed plugins and authenticated clients share authority. Synthetic inbox results can enter later model context. These tests cover the service API on macOS, excluding model turns, desktop UI and Windows transport.",
+      "criteria": {
+        "F-06:AC-01": {
+          "result": "pass",
+          "observations": "The six commands resolved the guided profile with its checks and attempt limit, started an execution and attached to its waiting status and sequence-2 snapshot. An unknown profile returned missing. The evidence command returned the four stored bytes over a Unix socket. The assigned approver read the frozen plan and approved its digest at the current version. Replaying that decision after reload left the execution ready at cursor 2 with exactly one intent in PostgreSQL. The API rejected a stale version and the operator's approval. Malformed or oversized inputs, a file attachment, caller overrides and a foreign workspace created no command rows."
+        },
+        "F-06:AC-02": {
+          "result": "pass",
+          "observations": "After a relay dropped the committed start reply, the plugin recovered the API receipt. A second SDK connection received ready at sequence 2 and rejected a foreign cursor. After a confirmed location reload, replay returned the original receipt with one PostgreSQL command row. Reusing the request ID with a different execution ID or approval answer produced a conflict. After API cancellation a new session recovered the receipt and read ExecutionCancelled at sequence 3. Revocation denied attachment and replay. Token rotation denied profile lookup. Before and after reload, neither the plugin nor its Node child inherited the Tessera token, transport or scope settings or either OpenCode password variable. The inspected output, configuration, session records, inboxes and message lists contained no generated credentials."
+        }
+      }
+    }
   }
 }

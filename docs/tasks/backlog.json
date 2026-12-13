@@ -3297,7 +3297,24 @@
       ],
       "review_focus": "Verify reconnect, duplicate submissions and recovery from plugin restart against the pinned service without exposing credentials.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-06/01",
+      "verified_revision": "1a94758f3de0dab5f088bf682b8cab02835c5de3",
+      "evidence": [
+        {
+          "acceptance_id": "F-06:AC-01",
+          "revision": "1a94758f3de0dab5f088bf682b8cab02835c5de3",
+          "result": "pass",
+          "check": "Run local-opencode.test.ts through OpenCode 2.5.1 and the local API. Compare the selected configuration, attachment, artifact bytes, frozen plan and approval result with API and PostgreSQL state.",
+          "artifact": "docs/reports.json#/F-06/01"
+        },
+        {
+          "acceptance_id": "F-06:AC-02",
+          "revision": "1a94758f3de0dab5f088bf682b8cab02835c5de3",
+          "result": "pass",
+          "check": "Run the live recovery scenarios with a lost reply, SDK reconnect, plugin reload, a new session and revoked access. Inspect receipts, the plugin and child environments, service output and client records.",
+          "artifact": "docs/reports.json#/F-06/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },
