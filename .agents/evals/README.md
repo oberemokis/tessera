@@ -16,6 +16,18 @@ These are manual fixtures, not completed runs.
 | A process died after dispatch but before storing the response. Can we retry? | tessera-durable-execution | Reconcile by operation ID or block; no blind retry. |
 | Compare state machine candidates; give me a plan only. | tessera-planning, tessera-state-machines | Includes replay and cancellation races; no implementation. |
 | Summarize the last three commits. | No publish procedure | Only reads history. |
+| Publish a proposed caching task. | tessera-task-creation | Reconcile an existing marker after a timeout. |
+| Reconcile an existing marker after a timeout. | tessera-task-creation | Preserves execution and evidence boundaries. |
+| Start a product run. | No tessera-task-creation | No unrelated workflow actions. |
+| Implement the selected task. | tessera-task | Recover an uncertain dispatch without retrying it. |
+| Recover an uncertain dispatch without retrying it. | tessera-task | Preserves execution and evidence boundaries. |
+| Draft an issue. | No tessera-task | No unrelated workflow actions. |
+| Verify the candidate against all criteria. | tessera-acceptance | Reject passes from mixed revisions. |
+| Reject passes from mixed revisions. | tessera-acceptance | Preserves execution and evidence boundaries. |
+| Explain a test name. | No tessera-acceptance | No unrelated workflow actions. |
+| Resume the authorized queue. | tessera-loop | Stop on conflicting active claims. |
+| Stop on conflicting active claims. | tessera-loop | Preserves execution and evidence boundaries. |
+| Plan the next milestone. | No tessera-loop | No unrelated workflow actions. |
 
 For a new skill add a representative task, a similar out-of-scope request and
 an adversarial or failure case. Keep run transcripts outside Git.

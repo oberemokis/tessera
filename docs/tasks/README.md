@@ -37,3 +37,52 @@ target outcomes, not claims that all mechanisms in the design are final.
 Product run statuses, private workspace settings, logs and raw session data
 stay outside the backlog and Git. These issues track development of Tessera,
 not the jobs that Tessera will execute.
+
+## Issue format
+
+Use `[A-01] Outcome` as title and `<!-- tessera-plan:A-01 -->` as the first
+body line. Include ID, area and role. Use these sections in order: Problem,
+Goal and rationale, Dependencies, Facts and requirements, Assumptions,
+Open questions, Acceptance criteria, Expected artifacts, Constraints,
+Non-goals, External inputs, Review focus, Sources and Completion evidence.
+Link prerequisite issue numbers and source paths at a pinned revision.
+Each criterion is an unchecked item such as `- [ ] **A-01:AC-01** — Outcome`.
+Use the area's milestone, `type:task`, `status:planned` and either
+`scope:planned` or `scope:proposal`. Preserve the marker on edits.
+
+Follow [task creation](../../.agents/skills/tessera-task-creation/SKILL.md).
+New discoveries default to proposals; promotion needs owner approval.
+Keep original prerequisites in `source_depends_on` and the initial working
+graph in `depends_on`. Record parent IDs separately.
+
+## Validation
+
+- `bun run tasks draft <path>` decodes one proposed task using Effect Schema.
+- `bun run tasks check` checks both JSON documents, stable mappings, criterion
+  IDs, the source graph, schema freshness and backlog checksum offline.
+- `bun run tasks next` reads GitHub with authenticated `gh`, checks remote
+  evidence references and selects a single task without claiming it.
+- Regenerate the [editor schema](task.schema.json) after changing the contract:
+  `node scripts/tasks.ts schema > docs/tasks/task.schema.json`, then format.
+  The runtime decoder and graph checks are authoritative.
+
+After approved contract changes update `contract_sha256` with `bun run tasks digest`.
+Evidence updates do not affect this value. Preserve `source_backlog_sha256`
+as the original file digest at bba3f19. Keep `source_revision` pinned
+to the original design input, not a future commit containing its own hash.
+
+## Serial execution
+
+The [loop](../../.agents/skills/tessera-loop/SKILL.md) uses one controller,
+one active issue and an external wake-up in the same session. Avoid concurrent
+controllers: labels are recovery markers, not distributed locks. Fetch origin
+before selection. Use backlog order among eligible planned tasks. Read live
+blockers and child completion edges; stop on cycles, missing mappings or
+truncated relations. A closed prerequisite also needs passing evidence on
+one published revision. Check the report and its meaning during review.
+
+Use `status:active` while working. To defer a task, document the blocker and
+replace the active label with `status:blocked`. Restore `status:planned` when
+resolved. Keep attempt notes on the issue. Stop the wake-up on completion,
+a global blocker or user request. Resume only after reconciling the checkout,
+issue, evidence and remote. A skill alone does not schedule another session.

@@ -1,0 +1,95 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { deepStrictEqual } from "node:assert";
+import { Schema as S } from "effect";
+import {
+  Backlog,
+  Issue,
+  IssueMap,
+  Task,
+  nextTask,
+  validate,
+  contractText,
+} from "./task-contract.ts";
+
+const directory = "docs/tasks/";
+const read = (path: string) => readFileSync(directory + path, "utf8");
+const options = { onExcessProperty: "error" } as const;
+const { schema, definitions } = S.toJsonSchemaDocument(Task);
+const document = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  ...schema,
+  additionalProperties: false,
+  $defs: definitions,
+};
+
+function github() {
+  const query = `query($endCursor:String){
+    repository(owner:"oberemokis",name:"tessera"){
+      issues(first:50, after:$endCursor){
+        pageInfo{hasNextPage endCursor}
+        nodes{number state body labels(first:50){nodes{name} pageInfo{hasNextPage}}
+          blockedBy(first:100){nodes{number} pageInfo{hasNextPage}}
+          subIssues(first:100){nodes{number} pageInfo{hasNextPage}}}
+      }
+    }
+  }`;
+  const result = execFileSync(
+    "gh",
+    ["api", "graphql", "--paginate", "--slurp", "-f", `query=${query}`],
+    { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+  );
+  const pages = S.decodeUnknownSync(
+    S.Array(
+      S.Struct({
+        data: S.Struct({
+          repository: S.Struct({
+            issues: S.Struct({ nodes: S.Array(Issue) }),
+          }),
+        }),
+      }),
+    ),
+  )(JSON.parse(result));
+  return pages.flatMap((p) => p.data.repository.issues.nodes);
+}
+
+function main() {
+  const command = process.argv[2] ?? "check";
+  if (command === "schema") return document;
+  if (command === "draft") {
+    const path = process.argv[3];
+    if (!path) throw Error("Expected draft path");
+    return S.decodeUnknownSync(Task, options)(JSON.parse(readFileSync(path, "utf8"))).id;
+  }
+  const raw = read("backlog.json");
+  const source = S.decodeUnknownSync(Backlog, options)(JSON.parse(raw));
+  const { tasks } = source;
+  const digest = createHash("sha256").update(contractText(source)).digest("hex");
+  if (command === "digest") return digest;
+  const map = S.decodeUnknownSync(IssueMap, options)(JSON.parse(read("github-issues.json")));
+  deepStrictEqual(JSON.parse(read("task.schema.json")), document);
+  deepStrictEqual(digest, map.contract_sha256);
+  validate(tasks, map);
+  if (command === "check")
+    return { tasks: tasks.length, criteria: tasks.flatMap((t) => t.acceptance_ids).length };
+  if (command !== "next") throw Error("Expected check, next, draft or schema");
+  const live = github();
+  const next = nextTask(tasks, map, live);
+  for (const task of tasks) {
+    const number = map.issues.find((i) => i.id === task.id)?.number;
+    // An open claim may have a local evidence commit waiting for publication.
+    if (!task.completion_report || !live.some((i) => i.number === number && i.state === "CLOSED"))
+      continue;
+    if (!task.verified_revision || !task.outputs.includes(task.completion_report))
+      throw Error(task.id);
+    execFileSync("git", ["merge-base", "--is-ancestor", task.verified_revision, "origin/main"]);
+    const type = execFileSync("git", ["cat-file", "-t", `origin/main:${task.completion_report}`], {
+      encoding: "utf8",
+    });
+    if (type.trim() !== "blob") throw Error(`Expected published report file for ${task.id}`);
+  }
+  return next;
+}
+
+console.log(JSON.stringify(main(), null, 2));

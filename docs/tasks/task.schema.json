@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Z]+-\\d{2,}(?:\\.\\d+)*$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "area": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["planned", "proposal"]
+    },
+    "depends_on": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Z]+-\\d{2,}(?:\\.\\d+)*$"
+      }
+    },
+    "acceptance_ids": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z]+-\\d{2,}(?:\\.\\d+)*:AC-\\d{2,}$"
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Z]+-\\d{2,}(?:\\.\\d+)*:AC-\\d{2,}$"
+      }
+    },
+    "role": {
+      "type": "string",
+      "minLength": 1
+    },
+    "problem": {
+      "type": "string",
+      "minLength": 1
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outputs": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "acceptance": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "external_inputs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "facts": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1
+            },
+            "statement": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_ref": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": ["kind", "statement", "source_ref"],
+          "additionalProperties": true
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_ref": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": ["kind", "statement", "source_ref"],
+        "additionalProperties": true
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "blocks": {
+            "type": "string",
+            "minLength": 1
+          },
+          "resolution": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": ["question", "blocks", "resolution"],
+        "additionalProperties": true
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "non_goals": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "context_refs": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "review_focus": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verification_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "completion_report": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verified_revision": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "acceptance_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Z]+-\\d{2,}(?:\\.\\d+)*:AC-\\d{2,}$"
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-f0-9]{40}$"
+          },
+          "result": {
+            "type": "string",
+            "enum": ["pass", "fail", "not_run", "inconclusive"]
+          },
+          "check": {
+            "type": "string",
+            "minLength": 1
+          },
+          "artifact": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": ["acceptance_id", "revision", "result", "check", "artifact"],
+        "additionalProperties": true
+      }
+    }
+  },
+  "required": [
+    "id",
+    "title",
+    "area",
+    "scope",
+    "depends_on",
+    "acceptance_ids",
+    "role",
+    "problem",
+    "goal",
+    "rationale",
+    "outputs",
+    "acceptance",
+    "external_inputs",
+    "facts",
+    "assumptions",
+    "unknowns",
+    "constraints",
+    "non_goals",
+    "context_refs",
+    "review_focus",
+    "verification_refs",
+    "evidence"
+  ],
+  "additionalProperties": false,
+  "$defs": {}
+}
