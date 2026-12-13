@@ -322,7 +322,31 @@
       ],
       "review_focus": "Record lost replies, reconnects and unsupported guarantees in a capability matrix without treating missing signals as success.",
       "verification_refs": ["docs/specs/runtime.json#/verification/1"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/A-05/01",
+      "verified_revision": "bf5554aae3813c544aff3aef03e7561bd1d9053a",
+      "evidence": [
+        {
+          "acceptance_id": "A-05:AC-01",
+          "revision": "bf5554aae3813c544aff3aef03e7561bd1d9053a",
+          "result": "pass",
+          "check": "Remote create, dispatch, active lookup, reattachment, paged history and interrupt passed against OpenCode 2.5.1.",
+          "artifact": "docs/reports.json#/A-05/01"
+        },
+        {
+          "acceptance_id": "A-05:AC-02",
+          "revision": "bf5554aae3813c544aff3aef03e7561bd1d9053a",
+          "result": "pass",
+          "check": "The capability matrix distinguishes lost prompt replies and observable interruption from unsupported guarantees.",
+          "artifact": "docs/reports.json#/A-05/01"
+        },
+        {
+          "acceptance_id": "A-05:AC-03",
+          "revision": "bf5554aae3813c544aff3aef03e7561bd1d9053a",
+          "result": "pass",
+          "check": "The history-only fixture rejected a route requiring confirmed cancellation.",
+          "artifact": "docs/reports.json#/A-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "A"
     },

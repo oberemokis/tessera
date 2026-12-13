@@ -78,5 +78,26 @@
         }
       }
     }
+  },
+  "A-05": {
+    "01": {
+      "title": "Probe the remote OpenCode service contract",
+      "revision": "bf5554aae3813c544aff3aef03e7561bd1d9053a",
+      "context": "Node 24.22.2 on macOS, OpenCode and @opencode/client 2.5.1. Run node docs/experiments/opencode-probe.mjs with the installed CLI and dependencies. Independent read-only review: APPROVE. bun run check passed (54 tests).",
+      "criteria": {
+        "A-05:AC-01": {
+          "result": "pass",
+          "observations": "A real loopback server in a temporary workspace sent one request to the local model fixture. A new client found the running session. After interrupt the fixture connection closed, active status cleared and three one-message pages returned user, assistant and idle (interrupted)."
+        },
+        "A-05:AC-02": {
+          "result": "pass",
+          "observations": "The transport dropped the successful prompt acknowledgement. One user message retained execution, attempt and operation metadata. No redispatch was needed. See docs/decisions.md#opencode-remote-capabilities. Lost create responses, server restarts, exactly-once dispatch and external tool termination remain unverified."
+        },
+        "A-05:AC-03": {
+          "result": "pass",
+          "observations": "The policy fixture allowed history loading but rejected confirmed cancellation when the adapter lacked that capability. The live interrupt observation does not establish termination of arbitrary provider work."
+        }
+      }
+    }
   }
 }
