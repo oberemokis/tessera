@@ -141,5 +141,38 @@
         }
       }
     }
+  },
+  "B-03": {
+    "01": {
+      "title": "Bind durable approvals to audited actions",
+      "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+      "context": "Node 24.22.2, macOS, Effect SQL 4.2.1, disposable postgres:18.7-alpine. TESSERA_TEST_POSTGRES=1 bun run check passed 76 tests, including 15 live PostgreSQL tests. Independent review APPROVE after audit corrections. Trusted resolver fixtures; real backend termination and client runtime replacement, not a host crash. Concurrent submissions used Promise.all. Intent only; external delivery was not tested.",
+      "criteria": {
+        "B-03:AC-01": {
+          "result": "pass",
+          "observations": "Migration 003 stores the pending scope, including operator, approver, project, action, stage, environment, digest, candidate, target, policy and expiry. Expired input failed. Consumption committed one decision and a matching intent."
+        },
+        "B-03:AC-02": {
+          "result": "pass",
+          "observations": "Audit rows are independent of run and stream records. Tests observed pending, consumed, forbidden override, invalid input and revoked grant reasons. Only an authenticated project auditor could query the request; no automatic deletion policy was exercised. Forged target and policy values did not enter the audit rows. A cross-project mismatch was denied with foreign metadata redacted."
+        },
+        "B-03:AC-03": {
+          "result": "pass",
+          "observations": "startExecution returned Unauthorized for a denied grant. After rebuilding the Effect runtime there were no runs. The project auditor recovered reason grant by request ID; an operator was denied. A malformed access context containing a synthetic credential was denied before any run. A new Effect runtime recovered reason invalid by request ID. The operator was denied, another project saw no rows and the marker was absent."
+        },
+        "B-03:AC-04": {
+          "result": "pass",
+          "observations": "A PostgreSQL trigger terminated its own backend before intent insertion. A fresh client observed only the pending audit entry and successfully approved. After another reconnect a duplicate answer failed; the consumed audit row joined one intent on its operation ID."
+        },
+        "B-03:AC-05": {
+          "result": "pass",
+          "observations": "Retry returned the original operation ID while authorized. Downgrading the grant to reviewer blocked the write with reason grant, recorded that reason and prevented reuse even after restoration. Only scoped references and reason codes are retained."
+        },
+        "B-03:AC-06": {
+          "result": "pass",
+          "observations": "Concurrent approve and cancel calls yielded one winner and one denial. Another answer failed. Changing candidate, digest, target or policy could not consume the old request; a changed authoritative candidate invalidated it."
+        }
+      }
+    }
   }
 }

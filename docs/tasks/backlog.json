@@ -550,7 +550,52 @@
         "docs/specs/security.json#/verification/3",
         "docs/specs/progress.json#/verification/2"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-03/01",
+      "verified_revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+      "evidence": [
+        {
+          "acceptance_id": "B-03:AC-01",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Verified scope binding, expiry and atomic consumption with a single operation ID.",
+          "artifact": "docs/reports.json#/B-03/01"
+        },
+        {
+          "acceptance_id": "B-03:AC-02",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Verified independent allow, deny, override and revocation history with scoped retrieval.",
+          "artifact": "docs/reports.json#/B-03/01"
+        },
+        {
+          "acceptance_id": "B-03:AC-03",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Recovered a denied pre-run request by ID after replacing the client runtime.",
+          "artifact": "docs/reports.json#/B-03/01"
+        },
+        {
+          "acceptance_id": "B-03:AC-04",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Terminated the backend during intent insertion and replayed after commit.",
+          "artifact": "docs/reports.json#/B-03/01"
+        },
+        {
+          "acceptance_id": "B-03:AC-05",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Rechecked current grants on retry and persisted revocation without raw inputs.",
+          "artifact": "docs/reports.json#/B-03/01"
+        },
+        {
+          "acceptance_id": "B-03:AC-06",
+          "revision": "235d51775ccde3c8478fbb7efc699c3ffd5e00d3",
+          "result": "pass",
+          "check": "Raced approval against cancellation and rejected changed plans.",
+          "artifact": "docs/reports.json#/B-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
