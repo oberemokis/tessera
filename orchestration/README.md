@@ -75,3 +75,30 @@ grants pin canonical destinations under registered canonical roots.
 Inspection resolves symlinks but never imports extensions or runs setup.
 It does not lock the filesystem or grant authority: use stable trusted roots
 and enforce current policy and confinement at the actual operation.
+
+## Trusted extensions
+
+[SDK 1](extensions.ts) accepts a self-contained UTF-8 TypeScript script with
+erasable types, a local `run` binding and no runtime imports. For example:
+
+```ts
+import type { Extension } from "./extensions.ts";
+
+const run: Extension = ({ text }) => text.trim();
+```
+
+Type-check separately. Node 24 strips types using its experimental API.
+Only synchronous string results are supported. This is full host process
+trust, not isolation. Admit only reviewed self-contained code; the digest
+does not cover ambient resources or additional code loaded by the extension.
+
+The trusted resolver supplies the canonical source identifier, component ID,
+exact stable `major.minor.patch` version and numeric SDK version. Decode source
+strictly as UTF-8 without normalization. Persist `lockExtension`'s frozen
+SHA-256 identity with the run. Inspection and locking never execute code.
+
+Before each `runExtension`, obtain an independent explicit current grant
+for that exact identity and actor after preflight. Pass `undefined` on denial
+or revocation. A new approval cannot update an existing run's lock. Only
+SDK 1 executes. Compilation and invocation use the same checked string.
+Failures retain the original lock without source, input or exception text.
