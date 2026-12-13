@@ -139,10 +139,13 @@ orchestration → state/store.ts     ← selected storage adapter
 orchestration → workspace/workspace.ts ← workspace/git.ts
 ```
 
-These are architectural rules, not a claim of current automated enforcement.
-The existing oxlint package overrides still target the removed layout.
-Update import-boundary checks and TypeScript source inclusion when adding
-implementation to the flat modules.
+The root TypeScript project includes all thirteen module directories. Oxlint
+and Vitest discover sources and colocated tests from the repository root.
+Oxlint restricts static imports in production core files to Effect and local
+downward paths. Keep core peers together; parent-relative imports are blocked.
+Orchestration also rejects direct imports of selected SDKs and the example
+concrete adapters above. The composition root can import implementations.
+Review dynamic imports, semantic purity, service boundaries and cycles separately.
 
 ## Effect composition
 

@@ -8,25 +8,28 @@
   "rules": {
     "no-restricted-imports": [
       "error",
-      { "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }] }
+      {
+        "paths": [
+          {
+            "name": "zod",
+            "message": "Use Effect Schema for Tessera contracts."
+          }
+        ]
+      }
     ]
   },
   "overrides": [
     {
-      "files": ["packages/core/**"],
+      "files": ["core/**/*.ts"],
+      "excludeFiles": ["core/**/*.test.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
           {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
             "patterns": [
               {
-                "group": ["node:*", "bun:*", "@effect/platform*", "@effect/sql*"],
-                "message": "core чистый: без ввода-вывода, часов, процессов и платформы."
-              },
-              {
-                "group": ["@oso/*", "@opencode/*"],
-                "message": "core ни от кого не зависит."
+                "group": ["*", "!effect", "!effect/**", "!./**", "**/../**"],
+                "message": "Core depends only on local pure code and Effect."
               }
             ]
           }
@@ -34,101 +37,7 @@
       }
     },
     {
-      "files": ["packages/contract/**"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
-            "patterns": [
-              {
-                "group": ["@oso/*", "@opencode/*"],
-                "message": "contract общий для runtime и плагина, поэтому ни от кого не зависит."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "files": ["packages/opencode/**"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
-            "patterns": [
-              {
-                "group": ["@oso/*"],
-                "message": "opencode это адаптер к службе OpenCode и о логике оркестратора не знает."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "files": ["packages/runtime/src/**"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
-            "patterns": [
-              {
-                "group": ["@oso/plugin", "@oso/plugin/*", "@oso/testing", "@oso/testing/*"],
-                "message": "runtime говорит с плагином только через contract; testing нужен лишь тестам."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "files": ["packages/runtime/test/**"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
-            "patterns": [
-              {
-                "group": ["@oso/plugin", "@oso/plugin/*"],
-                "message": "runtime говорит с плагином только через contract."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "files": ["packages/testing/**"],
-      "rules": {
-        "no-restricted-imports": [
-          "error",
-          {
-            "paths": [{ "name": "zod", "message": "Схемы описываются на effect/Schema." }],
-            "patterns": [
-              {
-                "group": [
-                  "@oso/core",
-                  "@oso/core/*",
-                  "@oso/contract",
-                  "@oso/contract/*",
-                  "@oso/runtime",
-                  "@oso/runtime/*",
-                  "@oso/plugin",
-                  "@oso/plugin/*"
-                ],
-                "message": "testing подделывает только OpenCode и зависит лишь от opencode, иначе тесты runtime дадут цикл."
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "files": ["packages/plugin/**"],
+      "files": ["orchestration/**/*.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
@@ -136,16 +45,15 @@
             "patterns": [
               {
                 "group": [
-                  "@oso/core",
-                  "@oso/core/*",
-                  "@oso/opencode",
-                  "@oso/opencode/*",
-                  "@oso/runtime",
-                  "@oso/runtime/*",
-                  "@oso/testing",
-                  "@oso/testing/*"
+                  "zod",
+                  "@opencode/*",
+                  "@effect/sql*",
+                  "@dbos-inc/*",
+                  "**/runtime/opencode*",
+                  "**/state/postgres*",
+                  "**/workspace/git*"
                 ],
-                "message": "Плагин зависит только от contract: OpenCode грузит его без сборки, и чем меньше он тянет, тем реже нужен перезапуск службы."
+                "message": "Use capability contracts instead of concrete adapters."
               }
             ]
           }

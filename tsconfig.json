@@ -1,4 +1,20 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": ["*.ts", "scripts/**/*.ts"]
+  "include": [
+    "*.ts",
+    "scripts/**/*.ts",
+    "agents/**/*.ts",
+    "api/**/*.ts",
+    "core/**/*.ts",
+    "evaluation/**/*.ts",
+    "events/**/*.ts",
+    "memory/**/*.ts",
+    "observability/**/*.ts",
+    "orchestration/**/*.ts",
+    "policies/**/*.ts",
+    "runtime/**/*.ts",
+    "state/**/*.ts",
+    "workflows/**/*.ts",
+    "workspace/**/*.ts"
+  ]
 }
