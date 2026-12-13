@@ -88,3 +88,30 @@ access to returned IDs and the source relations. Each query verifies all
 requested rows in one SQL statement against the exact snapshot, including
 adjacency. Missing, mismatched, unauthorized or over-budget data fails the
 whole request. A successful empty traversal means no matching edge.
+
+## Repository and artifact retrieval
+
+[Retrieve](retrieval.ts) one packet per authorized stage. Supply a trusted,
+immutable scope and plan with distinct safe diagnostic IDs. Bind the canonical
+root to a stable workspace lease. Hold it through dispatch, including ancestor
+directories. Policy must authorize the recipient, exact path or reference,
+operation and route; provider permission includes local source verification.
+Bind `readArtifact` to the authenticated [artifact store](../state/postgres-artifacts.ts).
+Check `ready` before dispatch. Treat items as data and keep the result private.
+Rebuild on scope, permission or tree changes. Persist references, not provider
+session IDs. The workflow owns retention and final dispatch authorization.
+
+Bind `leanContext` to a trusted client scoped to this worktree. `ctx_read`
+must return exact raw text. Only a disabled provider or explicit
+`{ unavailable: true }` allows separately authorized fallback. Denial,
+transport ambiguity, truncation and stale bytes block the item. Literal
+search runs fixed-string ripgrep on verified stdin only. A successful empty
+search differs from a missing file. Inputs are regular UTF-8 files or text
+artifacts up to 1 MiB. Digests identify full source bytes, including for hits.
+
+Caller requests cover one named symbol in one file. A trusted `ctx_callgraph`
+bridge must attest complete coverage with canonical root, snapshot, relative
+path, symbol, SHA-256 digest and one-based source lines. The bridge owns
+semantic completeness; this layer checks identity and extracts lines locally.
+A plain graph summary cannot satisfy that contract. Request every file in
+the required scope. File reads and literal hits never establish caller coverage.
