@@ -828,5 +828,30 @@
         }
       }
     }
+  },
+  "E-06": {
+    "01": {
+      "title": "Integrate only the verified changeset",
+      "revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+      "context": "Git 2.55.0, Node 24.22.2, TypeScript 7.0.2 and Effect 4.2.1. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest 5.1.2 via startVitest with envDir false, maxWorkers 3, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Vitest ran 36 files in 113.41 s: 380 tests passed, including 20 Git delivery tests, the PostgreSQL delivery approval test and 5 checkpoint tests. One optional macOS sandbox test was skipped. Checked 12 local links in workspace/README.md. Independent read-only review approved tree cdf9e47566ae3bb7b7b30b57a03bfa944e1d3ef6 after fixes for misplaced parent headers, interrupted receipt writes and recovery on large reflogs. Scope: one direct child, local fast-forward to an unused branch. The host supplies the registered checkout, verified engineering inputs, specification location and live authorization, serializes checkout changes and preserves private state and the local reflog.",
+      "criteria": {
+        "E-06:AC-01": {
+          "result": "pass",
+          "observations": "The target advanced to exactly the approved child with the verified source and specification. The PostgreSQL approval operation matched the receipt across reconnect; the reflog showed one advance. A reviewer could not retrieve it. Changing the registration, approval, either branch, candidate, review evidence or declared tree changed the scope. A false tree, a private-path change and revocation at dispatch prevented the write. Git reported no parents for the malformed commit; delivery rejected it and preserved both tips."
+        },
+        "E-06:AC-02": {
+          "result": "pass",
+          "observations": "The conflict preserved both versions. The corrected child required fresh evidence, approval and operation. Recovery matched the tip and exact reflog marker immediately or on the next invocation. Even with the large reflog, replay returned the same receipt and the history showed one advance. A later target change survived replay, which reported the original delivery separately. An identical tip without the marker stayed uncertain even after reset. Interrupted and concurrent receipt writes each recovered with one Git advance."
+        },
+        "E-06:AC-03": {
+          "result": "pass",
+          "observations": "Git refused the stale update in both races. The competing tip and original candidate contents survived, as did the author's HEAD, staged bytes, unstaged edit and untracked note. Resetting the raced ref did not reopen the operation. Under lock the adapter rejected a same-object symbolic replacement and an occupied target, retaining the alias and local edit."
+        },
+        "E-06:AC-04": {
+          "result": "pass",
+          "observations": "Prior evidence no longer produced a valid delivery for the changed revision or missing report. A moved source also defeated dispatch. The managed checkout was retained for active, cancelling and cancelled states. Only a confirmed stop with the released generation, expired retention and no block allowed removal; external checkouts and edited worktrees were retained."
+        }
+      }
+    }
   }
 }

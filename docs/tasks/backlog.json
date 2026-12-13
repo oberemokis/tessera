@@ -2853,7 +2853,38 @@
         "docs/specs/workspaces.json#/verification/0",
         "docs/specs/progress.json#/verification/8"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/E-06/01",
+      "verified_revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+      "evidence": [
+        {
+          "acceptance_id": "E-06:AC-01",
+          "revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+          "result": "pass",
+          "check": "Run the engineering route against a real Git candidate, compare both specification trees and consume an approval through PostgreSQL. Reconnect, replay the operation and change its scope or caller. Supply a root commit whose misplaced parent line Git ignores.",
+          "artifact": "docs/reports.json#/E-06/01"
+        },
+        {
+          "acceptance_id": "E-06:AC-02",
+          "revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+          "result": "pass",
+          "check": "Diverge the branches and try a conflicting commit, then revalidate. Drop Git's reply with and without a failed recovery read and with over 1 MiB of unrelated reflog messages. Move the target before replay. Interrupt receipt publication after one byte and race a replay at that point.",
+          "artifact": "docs/reports.json#/E-06/01"
+        },
+        {
+          "acceptance_id": "E-06:AC-03",
+          "revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+          "result": "pass",
+          "check": "Move each branch after preflight but before the real Git transaction. Substitute a symbolic target at the same revision and attach a worktree during dispatch.",
+          "artifact": "docs/reports.json#/E-06/01"
+        },
+        {
+          "acceptance_id": "E-06:AC-04",
+          "revision": "ba05d580c60f570b450a037acfc8dbb9122f4df1",
+          "result": "pass",
+          "check": "Change the current candidate or withdraw a verified report. Try cleanup with active, cancelling and cancelled sessions before a confirmed stop.",
+          "artifact": "docs/reports.json#/E-06/01"
+        }
+      ],
       "scope": "planned",
       "area": "E"
     },
