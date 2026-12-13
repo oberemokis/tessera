@@ -249,7 +249,31 @@
       ],
       "review_focus": "Interrupt before dispatch and after external success; count effects, receipts and pending approvals. Record upgrade risks and keep DBOS unless separately superseded.",
       "verification_refs": ["docs/specs/progress.json#/verification/6"],
-      "evidence": [],
+      "completion_report": "docs/reports/A-04-01.md",
+      "verified_revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
+      "evidence": [
+        {
+          "acceptance_id": "A-04:AC-01",
+          "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
+          "result": "pass",
+          "check": "DBOS 5.7.0 and Effect 4.2.1 SingleRunner completed both crash cases on isolated PostgreSQL 18.7 using identical IDs.",
+          "artifact": "docs/reports/A-04-01.md"
+        },
+        {
+          "acceptance_id": "A-04:AC-02",
+          "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
+          "result": "pass",
+          "check": "Four restarts each left one intent, two dispatch attempts, one provider effect, one receipt and one pending approval. Retain DBOS.",
+          "artifact": "docs/reports/A-04-01.md"
+        },
+        {
+          "acceptance_id": "A-04:AC-03",
+          "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
+          "result": "pass",
+          "check": "After provider success both engines recovered session 1 by operation ID without another provider insert.",
+          "artifact": "docs/reports/A-04-01.md"
+        }
+      ],
       "scope": "planned",
       "area": "A"
     },
