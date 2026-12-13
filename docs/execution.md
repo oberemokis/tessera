@@ -40,6 +40,17 @@ evidence checks, persisted artifacts and handoff to subsequent stages.
 
 ## Durable records and transitions
 
+The [proposed status model](specs/progress.json) separates a versioned task
+definition from each execution, its attempts and its integration outcome.
+Persist local status for active and completed tasks under the root project,
+outside Git. PostgreSQL owns execution progress; the proposed JSON and JSONL
+projection can lag and must be repairable. This is the reverse of the
+[specification index](specs/knowledge.json), where Git owns the JSON source.
+
+The [workspace lifecycle](specs/workspaces.json) describes in-project worktrees,
+shared root discovery, single-writer ownership and cleanup. Removing a worktree
+must not remove the task's status or the only copy of unintegrated changes.
+
 Distinguish a run, its tasks, workflow stages, execution attempts and external
 sessions. A session is not an attempt identifier. Persist the relationships
 needed to find ongoing execution after a restart.

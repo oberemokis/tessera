@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.workspaces",
+  "title": "Project-local worktrees and integration",
+  "requirements": {
+    "location": "Create managed Git worktrees inside the project. Resolve the owning root once and pass it to children. Never create a managed tree inside another managed tree.",
+    "separation": "Keep all execution-local files under a hidden, ignored project directory. Version definitions and specifications separately.",
+    "ownership": "One lifecycle owner per workspace. Preserve user work across retries, failure, cancellation, recovery and cleanup."
+  },
+  "design": {
+    "layout": {
+      "root": ".harness/local/",
+      "ignoreRule": "/.harness/local/",
+      "worktrees": "worktrees/TASK-001-runtime-a81f32/",
+      "state": "state/",
+      "other": ["checkpoints/", "artifacts/", "sessions/", "logs/", "locks/", "cache/", "tmp/"]
+    },
+    "initialization": "Configure and verify the project-root ignore rule before creating local data. An ignore rule does not untrack existing files. Exclude managed trees from parent scans, builds, watchers and indexing; scope task tools to their assigned tree. These are proposed product defaults, not checkout changes.",
+    "allocation": "Allocate one tree per independently writing task execution, with unique execution suffixes. Share it across sequential stages. Readers inspect a pinned snapshot. Use separate trees for concurrent writers or competing solutions.",
+    "providers": "Start with Git. Existing directories, temporary directories, containers, remote machines and ADE-managed workspaces are candidates. Record managed, user or external ownership. Never remove externally owned resources on release.",
+    "git": "Start from an explicit base revision. Detached HEAD with private snapshot refs is a candidate default. Task or change branches depend on project policy. This repository's contributor workflow commits on main.",
+    "lifecycle": [
+      "requested",
+      "provisioning",
+      "preparing",
+      "ready",
+      "active",
+      "retained",
+      "cleaning",
+      "removed"
+    ],
+    "exceptions": ["recovering", "conflicted", "unavailable", "failed"],
+    "setup": "Record intent, create or locate the tree, verify repository identity and base, resolve configuration, prepare dependencies and approved resources, then check tools and runtime readiness. Ignored files and local MCP settings do not automatically follow Git. Verify effective capabilities per directory.",
+    "concurrency": "One writer per workspace. Use a renewable lease and generation to reject stale mediated writes. Lease expiry cannot stop a process with direct filesystem access. Confirm termination before reassignment or isolate a replacement; enforce process permissions separately.",
+    "checkpoints": "Capture the base, content identity, approved new files, artifact references and next stage without altering the user's index. Private Git refs under refs/harness/ are a candidate for retaining snapshots. Preserve changes outside the snapshot explicitly before cleanup.",
+    "integration": "Consume verified snapshots, not live working directories. Later, dependent tasks may build on predecessor snapshots. Combine results in an integration workspace, resolve conflicts explicitly and verify the final candidate against the current target. If the target advances, recompute and recheck before applying. Push requires separate authorization.",
+    "retention": "Release writer ownership separately from deleting a tree. Keep blocked work until resolved. Clean only managed, inactive workspaces after retention and verification that no unique changes or required recovery objects would be lost."
+  },
+  "verification": [
+    "Starting from a linked worktree still locates the original project and shared state.",
+    "Two executions of one task cannot collide or overwrite each other's files.",
+    "Local trees and status files do not appear in the parent changeset.",
+    "An unconfirmed cancellation or unexpected user edit prevents automatic cleanup."
+  ],
+  "openQuestions": [
+    "Select snapshot and branch defaults, integration policy and retention periods.",
+    "How should uncommitted base changes and ignored resources be included explicitly?"
+  ]
+}

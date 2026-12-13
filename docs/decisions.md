@@ -1,6 +1,24 @@
 # Decisions and open questions
 
-Updated: 2026-12-02.
+Updated: 2026-12-13.
+
+## Product direction
+
+The [platform specifications](specs/manifest.json) record the requirements and
+design alternatives by topic. The following constraints guide the implementation:
+
+- Compose standalone and nested engineering harnesses. Keep orchestration,
+  model reasoning, deterministic tools and acceptance decisions distinct.
+- Configure component dependencies and resource paths per project. Combine
+  shared skills with technology, role and project-specific skills.
+- Store project specifications as versioned JSON in Git and provide keyed
+  access through tools. A JSONB knowledge index must be rebuildable.
+- Place managed worktrees inside the project. Persist execution statuses,
+  including completed tasks, in a hidden project directory excluded through
+  `.gitignore`. Keep execution history out of versioned task definitions.
+
+Exact field names, example paths, profiles and lifecycle states in the JSON
+documents are proposals. They do not change this checkout's working practices.
 
 ## Accepted
 
@@ -26,6 +44,8 @@ These are design decisions, not a list of implemented features.
 
 | Question | Current position | Evidence or decision needed |
 | --- | --- | --- |
+| How portable must project state be? | [Local status files](specs/progress.json) are required; a PostgreSQL-backed read projection is proposed | Decide whether to support rebuilding a new installation from a portable export; prove recovery of snapshots, artifacts and session ownership |
+| How are changes retained and integrated? | [Managed worktrees](specs/workspaces.json) live inside the project | Choose branch, snapshot and cleanup policies; verify preservation of user edits and revalidation on target changes |
 | How will remote deployment work? | The first server deployment is local to the developer's computer | Remote access, repository placement, authentication and expected load |
 | How will DBOS integrate with Effect and domain state? | DBOS is selected; the stack check executes an Effect SQL query inside a DBOS step | PoC of checkpoints, retries, cancellation and ambiguous external outcomes |
 | Where will telemetry be retained? | The smoke check verifies an in-memory trace export | Export destination, retention and operational requirements |

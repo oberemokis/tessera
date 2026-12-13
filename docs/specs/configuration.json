@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.configuration",
+  "title": "Configuration and component resolution",
+  "requirements": {
+    "customization": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
+    "paths": "Resolve project resources through configuration. Reuse existing directory layouts. Keep managed worktrees and local status under the root project.",
+    "policy": "Configuration selects implementations but cannot remove mandatory checks, bypass denials or expand inherited permissions."
+  },
+  "design": {
+    "format": "Declarative JSONC in orchestrator.jsonc. Use Effect Schema at boundaries and JSON Schema for editor support. Keep runtime-native connection definitions such as OpenCode MCP in their own configuration.",
+    "layersLowToHigh": [
+      "platform defaults",
+      "harness defaults",
+      "system",
+      "organization",
+      "user",
+      "project",
+      "module",
+      "harness instance",
+      "selected profile",
+      "parent bindings",
+      "run overrides"
+    ],
+    "composition": {
+      "imports": "Load other config files relative to their declaring file.",
+      "extends": "Inherit a versioned preset of defaults and components.",
+      "sources": "Discover built-ins, local resources and optionally locked Git or package distributions.",
+      "use": "Choose an implementation by source, component kind and ID.",
+      "bindings": "Supply named dependencies required by a harness.",
+      "profiles": "Select scenario defaults. Detect inheritance cycles.",
+      "overrides": "Replace only permitted values explicitly."
+    },
+    "merge": "Override ordinary scalars; combine named components by ID. Require explicit replacement or extension of workflows, lists and instructions. Union mandatory checks and denials, intersect permissions and apply the tightest remaining limits.",
+    "paths": "Resolve each relative path from its declaring config. Distinguish project root, module root, execution workspace and user config. Reject unknown variables, alias cycles and ambiguous IDs. Resolve module-specific rules per affected path, then evaluate cross-module changes.",
+    "settings": {
+      "general": ["enabled", "language", "autonomy", "priority", "tags"],
+      "objectives": ["goals", "nonGoals", "constraints", "acceptanceCriteria", "requiredArtifacts"],
+      "agents": ["roles", "counts", "delegation", "independence", "sessionReuse"],
+      "models": ["aliases", "provider", "variant", "routing", "fallback", "requiredCapabilities"],
+      "runtime": ["adapter", "connection", "isolation", "requiredCapabilities"],
+      "instructions": ["sources", "templates", "variables", "examples"],
+      "skills": ["required", "automatic", "onDemand", "disabled", "options"],
+      "tools": ["toolsets", "required", "agentAccessible", "limits"],
+      "context": ["sources", "ranking", "compression", "tokenBudget", "inheritance"],
+      "memory": ["readScopes", "writeScopes", "retention", "validation"],
+      "workflow": ["strategy", "steps", "conditions", "parallelism", "checkpoints", "termination"],
+      "composition": [
+        "children",
+        "mappings",
+        "maxDepth",
+        "maxChildren",
+        "failurePolicy",
+        "cancellationPolicy"
+      ],
+      "workspace": ["provider", "ownership", "baseRevision", "setup", "retention"],
+      "policies": ["permissions", "approvals", "dataAccess"],
+      "resources": ["cost", "duration", "tokens", "calls", "concurrency", "exhaustion"],
+      "evaluation": ["checks", "thresholds", "evidence", "maxCorrections", "humanReview"],
+      "recovery": ["attempts", "backoff", "timeout", "resume", "ambiguousOutcome"],
+      "output": [
+        "artifacts",
+        "language",
+        "format",
+        "retention",
+        "logs",
+        "metrics",
+        "traces",
+        "redaction"
+      ]
+    },
+    "example": {
+      "version": 1,
+      "aliases": {
+        "@agents": "./.agents"
+      },
+      "paths": {
+        "skills": ["@agents/skills"],
+        "agents": ["@agents/agents"],
+        "specifications": "./docs/specs",
+        "local": "./.harness/local"
+      },
+      "sources": {
+        "project": {
+          "type": "directory",
+          "path": "@agents"
+        }
+      },
+      "harnesses": {
+        "review": {
+          "use": "standard:harness/review",
+          "profile": "strict",
+          "bindings": {
+            "skills": {
+              "protocol": "project:skill/ts-review-protocol",
+              "correctness": "project:skill/ts-correctness-rules"
+            }
+          },
+          "options": {
+            "requireLocation": true,
+            "deduplicateFindings": true
+          }
+        }
+      }
+    },
+    "preflight": [
+      "Decode and resolve imports, presets, aliases and profiles.",
+      "Build a dependency graph separate from workflow order. Resolve versions, contracts, options and runtime capabilities.",
+      "Apply policy and budget constraints. Reject missing requirements, unsupported hard limits and incompatible bindings.",
+      "Expose a preview with the source of each value. Lock external dependencies and snapshot resolved settings, versions and local content identities per run. Keep secrets as references."
+    ],
+    "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
+  },
+  "verification": [
+    "Moving a skill folder requires changing only its path binding.",
+    "Changing a profile does not silently alter an active run.",
+    "Report the source of a conflicting rule before dispatch."
+  ],
+  "openQuestions": [
+    "Finalize syntax, JSONC parser, distribution and lock format.",
+    "Which capabilities and limits can each runtime actually enforce?"
+  ]
+}

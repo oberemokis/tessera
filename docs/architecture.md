@@ -4,9 +4,14 @@ Status: accepted flat module organization; implementation pending.
 
 ## System boundary
 
-The target integration is OpenCode 2.4.x in service mode. A user directs work
-from the main OpenCode chat, while a separate long-lived harness process
-coordinates task sessions, workspaces, human decisions and recovery.
+The [engineering platform](specs/harnesses.json) composes specialized harnesses
+behind an API. Keep domain contracts independent of the client, model provider
+and runtime. Configuration, skills, tools and project knowledge are logical
+capabilities within the flat architecture, not new deployment units.
+
+The first integration targets OpenCode 2.4.x in service mode. In this route a
+user directs work from the main OpenCode chat, while a separate long-lived
+harness process coordinates task sessions, workspaces, human decisions and recovery.
 The OpenCode plugin is loaded by directory path from the user's global
 OpenCode configuration.
 

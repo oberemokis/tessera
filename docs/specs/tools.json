@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.tools",
+  "title": "Deterministic tools and quality gates",
+  "requirements": {
+    "division": "Scripts implement algorithms. A tool exposes a typed operation. A workflow coordinates operations and recovery. Evaluators interpret evidence; domain rules enforce quality gates.",
+    "control": "The harness schedules mandatory actions. Agents choose optional tools within their role. Enforce restrictions at the actual execution boundary, not through prompt text or catalog visibility.",
+    "results": "Separate operation success from the result of a check. A completed test command can report failed tests; missing evidence is inconclusive."
+  },
+  "design": {
+    "contract": {
+      "identity": ["id", "version", "description"],
+      "schemas": ["input", "output", "taggedErrors"],
+      "requirements": ["capabilities", "services", "resourceLimits"],
+      "execution": [
+        "sideEffects",
+        "determinism",
+        "idempotency",
+        "timeout",
+        "retry",
+        "concurrency",
+        "cachePolicy"
+      ],
+      "output": ["structuredSummary", "artifactReferences", "evidence", "revision"]
+    },
+    "implementations": "Prefer in-process TypeScript and Effect for platform operations. Adapt project scripts, external CLI, MCP and HTTP through explicit contracts. Keep SDK values inside adapters.",
+    "toolsets": {
+      "repository": ["repository.detect-stack", "git.diff", "changes.collect"],
+      "code": ["code.references", "code.public-api", "code.impact"],
+      "context": ["context.collect", "context.rank", "context.pack"],
+      "development": ["development.apply-patch", "development.format"],
+      "testing": ["tests.related", "tests.run", "checks.typecheck"],
+      "review": ["review.prepare-context", "review.verify-locations", "review.aggregate"],
+      "knowledge": ["docs.get", "memory.propose", "artifact.validate"],
+      "execution": ["workspace.inspect", "task.report-blocker", "task.submit-result"]
+    },
+    "execution": [
+      "Resolve the tool, decode input, verify permissions and reserve resources.",
+      "Reuse only valid cached results for the same inputs, snapshot, implementation and relevant environment.",
+      "For external actions record intent before dispatch. Apply timeouts and retry rules appropriate to the operation.",
+      "Decode output, attach evidence and record the outcome. Expose concise results and references to large artifacts."
+    ],
+    "replay": {
+      "pure": "Repeat or cache by exact inputs.",
+      "read": "Live reads can change. Identify the inspected revision for snapshot reads.",
+      "write": "Retry only under proven idempotency conditions. Reconcile uncertain external effects before proceeding.",
+      "model": "Record inputs by reference and evaluate output; identical conditions do not promise identical answers."
+    },
+    "reviewExample": {
+      "mandatory": [
+        "Collect the exact changeset and applicable rules.",
+        "Run required checks on the candidate snapshot.",
+        "Validate finding structure, locations and evidence references.",
+        "Deduplicate exact matches and compute the verdict using required checks and severity limits."
+      ],
+      "agent": "Inspect related symbols and reason about behavior. Valid coordinates alone do not prove a finding.",
+      "sampleResult": {
+        "operation": "completed",
+        "check": "failed",
+        "revision": "snapshot-4",
+        "passed": 125,
+        "failed": 2,
+        "skipped": 1,
+        "report": "artifact:test-report-4"
+      }
+    },
+    "evaluation": "Test tools independently. Run repeated fixed scenarios across harness, model, instruction, skill and tool versions. Compare first-attempt success, success on every repetition, false positives and negatives, regressions, intervention, latency and cost per success. Never average away a failed required check."
+  },
+  "verification": [
+    "A model's success claim cannot bypass a missing test report.",
+    "A check from an earlier revision cannot validate a changed candidate.",
+    "An agent sees only relevant optional tools, while required verification runs without agent initiative."
+  ],
+  "openQuestions": [
+    "Which toolsets belong in the first route?",
+    "How should project-provided executables be isolated for each provider?"
+  ]
+}

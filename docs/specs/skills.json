@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.skills",
+  "title": "Reusable and project-specific skills",
+  "requirements": {
+    "purpose": "A skill teaches a method. Share general skills across harnesses and combine them with stack, organization, project and module knowledge.",
+    "portability": "Reuse existing project skills in place. Structured project specifications remain JSON; the external Agent Skills instruction format is a separate compatibility boundary."
+  },
+  "design": {
+    "format": {
+      "standard": "Agent Skills SKILL.md with optional references, assets and scripts.",
+      "extension": "Optional skill.jsonc for version, activation, dependencies, typed options, tools and evaluators. Keep ordinary skills usable without it.",
+      "reference": "https://agentskills.io/specification"
+    },
+    "sources": [
+      "built-in",
+      "personal",
+      "organization",
+      "team",
+      "project",
+      "module",
+      "external package"
+    ],
+    "packs": "A skill pack makes a set available for selection. A broader preset can also supply tools, agents and configuration.",
+    "selection": [
+      "Discover metadata from configured sources and resolve qualified IDs.",
+      "Filter by harness, stage, role, task type, affected paths, imports and resolved dependency versions.",
+      "Resolve required skills and tools. Detect incompatible versions, missing requirements, cycles and conflicting mandatory options.",
+      "Compose role instructions within the context budget. Load relevant references progressively and report why each skill was selected."
+    ],
+    "modes": ["required", "automatic", "recommended", "on-demand", "manual", "disabled"],
+    "example": {
+      "task": "Review a TypeScript change using Effect 4",
+      "shared": ["code-review", "ts-review-protocol"],
+      "byRole": {
+        "correctness": ["ts-correctness-rules", "effect-4-concurrency"],
+        "contracts": ["ts-contract-rules"],
+        "design": ["ts-design-rules"],
+        "tests": ["ts-test-rules"]
+      },
+      "projectContext": "Read current module boundaries and testing rules through documentation tools. Scope additional migration rules to affected SQL paths."
+    },
+    "conflicts": "Specialize recommendations explicitly. Diagnose ambiguous prose; encode enforceable requirements in policies and checks. Discovering a script never grants execution permission.",
+    "improvement": "Use recurring, confirmed findings to propose project skills or deterministic checks. Compare behavior on valid and defective examples before adoption."
+  },
+  "verification": [
+    "A technology-specific skill is excluded for an incompatible major version.",
+    "A reviewer receives shared protocol and role rules without unrelated instructions.",
+    "Removing a required skill blocks the affected stage with a source-specific diagnostic."
+  ],
+  "openQuestions": [
+    "How should adapters avoid duplicate loading when the runtime discovers the same skill natively?"
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.knowledge",
+  "title": "Repository-owned specifications and development by change",
+  "requirements": {
+    "authority": "Keep canonical project specifications as structured JSON in the repository. Use stable IDs independent of paths. PostgreSQL JSONB is a rebuildable index for this knowledge, not the source of the specification.",
+    "access": "Agents request fields, related objects or role-specific context through tools. Human views can render the same data without maintaining a second Markdown copy.",
+    "traceability": "Connect requirements to criteria, decisions, contracts, implementation, tests and revision-specific evidence. Separate accepted intent from observed behavior and execution progress."
+  },
+  "design": {
+    "layout": "Configure the specification root (for example specs/). Prefer one independently editable object per file. A manifest maps stable IDs to paths. This repository's docs/specs/ records product design; its documents are not runtime fixtures.",
+    "kinds": {
+      "product": [
+        "vision",
+        "goal",
+        "scope",
+        "glossary",
+        "feature",
+        "requirement",
+        "use-case",
+        "business-rule",
+        "acceptance-criterion"
+      ],
+      "architecture": ["principle", "module", "boundary", "decision", "technology", "constraint"],
+      "technical": [
+        "contract",
+        "service",
+        "event",
+        "error",
+        "entity",
+        "state-machine",
+        "invariant",
+        "integration"
+      ],
+      "engineering": ["standard", "convention", "test-strategy", "scenario", "runbook"],
+      "change": ["proposal", "delta", "design", "task", "verification-plan"]
+    },
+    "document": "Define a versioned schema per kind with ID, title, summary, decision status and typed references. Allow project schemas. Use JSON Schema for editors and validate external data with Effect Schema. Prefer native JSON contracts such as OpenAPI where applicable.",
+    "example": {
+      "schemaVersion": 1,
+      "id": "REQ-001",
+      "kind": "requirement",
+      "title": "Resume interrupted work",
+      "status": "proposed",
+      "acceptanceCriteria": [
+        {
+          "id": "REQ-001.AC-01",
+          "description": "A lost response does not trigger a second dispatch."
+        }
+      ],
+      "relations": [
+        {
+          "type": "affects",
+          "target": "module.runtime"
+        },
+        {
+          "type": "verified-by",
+          "target": "TEST-001"
+        }
+      ]
+    },
+    "queries": [
+      {
+        "tool": "docs.get",
+        "input": {
+          "id": "REQ-001",
+          "pointer": "/acceptanceCriteria/0/description"
+        },
+        "result": "A lost response does not trigger a second dispatch."
+      },
+      {
+        "tool": "docs.related",
+        "input": {
+          "id": "module.runtime",
+          "direction": "incoming",
+          "type": "affects",
+          "depth": 1
+        }
+      },
+      {
+        "tool": "docs.context-for-task",
+        "input": {
+          "task": "TASK-001",
+          "role": "tester",
+          "select": ["acceptanceCriteria", "relations"],
+          "maxTokens": 4000
+        }
+      }
+    ],
+    "index": "Scope indexes by project, workspace and content snapshot, including uncommitted changes. Store JSONB documents, source hashes and typed edges. Use exact keys first, then filtered search, full text or bounded graph traversal. Reject stale or incomplete context for mandatory checks.",
+    "changeLifecycle": [
+      "Keep proposed deltas, rationale, design, task dependencies and verification plans separate from accepted specifications.",
+      "Agree scope and observable criteria before generating changes. Link the run to the exact input revision.",
+      "Develop, test and review against the proposal. Report passed, failed and unverified criteria separately.",
+      "After acceptance, integrate the approved specification delta with the implementation. Preserve superseded decisions and rationale. Keep transient and completed task statuses out of Git."
+    ],
+    "editing": "Use JSON Pointer (RFC 6901) and JSON Patch (RFC 6902) with an expected content hash. Validate affected schemas and references as a set before publication. Review semantic changes, not only syntax.",
+    "drift": "Check duplicate IDs, broken links, required evidence mappings and declared boundaries. Compare observed exports, imports and state transitions with specifications. Flag differences for a decision: correct the implementation or propose a spec change. Never turn observed behavior into a rule automatically."
+  },
+  "verification": [
+    "Renaming a file and updating its mapping preserves ID-based queries.",
+    "Two worktrees on the same commit with different local specifications return different context.",
+    "Rebuilding the knowledge index from Git restores specifications, not local execution history.",
+    "A stale patch fails without overwriting newer edits."
+  ],
+  "openQuestions": [
+    "Choose the initial document kinds, schema migration rules and atomic publication strategy.",
+    "How should existing narrative architecture references be migrated incrementally?"
+  ]
+}

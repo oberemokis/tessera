@@ -1,8 +1,26 @@
 # Product documentation
 
-OpenCode Orchestrator is a harness for coordinating agent work across OpenCode
-sessions and Git worktrees. LLMs propose plans and actions; deterministic code
-validates them, controls execution and verifies results.
+OpenCode Orchestrator is a local platform for composing software engineering
+harnesses. A harness owns an objective and its acceptance criteria. Orchestration
+coordinates the work; tools perform repeatable operations and evaluators check
+the results. OpenCode is the first runtime.
+
+## Platform design
+
+Start with the [JSON manifest](specs/manifest.json). Each document separates
+requirements from proposed design, verification scenarios and open questions.
+Use the stable ID and a JSON Pointer to discuss a specific choice, for example
+`platform.progress` → `/design/projection/consistency`.
+
+| ID | Topic |
+| --- | --- |
+| [platform.harnesses](specs/harnesses.json) | Composition, roles, context, memory and handoffs |
+| [platform.configuration](specs/configuration.json) | Paths, sources, profiles, bindings and precedence |
+| [platform.skills](specs/skills.json) | Base, technology and project skills, selection and compatibility |
+| [platform.tools](specs/tools.json) | Scripts, contracts, quality gates and model evaluation |
+| [platform.knowledge](specs/knowledge.json) | Spec-driven development, JSON queries, traceability and drift |
+| [platform.workspaces](specs/workspaces.json) | In-project worktrees, ownership, checkpoints and integration |
+| [platform.progress](specs/progress.json) | Local status files, transitions, evidence and recovery |
 
 ## Reading order
 
@@ -24,8 +42,7 @@ validates them, controls execution and verifies results.
 The implementation is being rewritten. The module directories currently contain
 documentation only; the repository has development tooling and a local
 server-stack setup but no working harness. These documents describe the
-intended design, not implemented
-guarantees.
+intended design, not implemented guarantees.
 
 This documentation owns product architecture. Module READMEs give local
 responsibility summaries; [AGENTS.md](../AGENTS.md) owns contributor instructions.

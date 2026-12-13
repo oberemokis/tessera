@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "title": "Engineering harness platform",
+  "scope": "Design documentation, not implemented behavior or a runtime configuration schema.",
+  "sections": {
+    "requirements": "Product constraints and agreed direction. See docs/decisions.md for accepted infrastructure.",
+    "design": "Proposed mechanisms, example data and defaults for discussion.",
+    "verification": "Observable acceptance scenarios, not test results.",
+    "openQuestions": "Unresolved choices or experiments."
+  },
+  "documents": [
+    {
+      "id": "platform.harnesses",
+      "title": "Composable engineering harnesses",
+      "path": "harnesses.json"
+    },
+    {
+      "id": "platform.configuration",
+      "title": "Configuration and component resolution",
+      "path": "configuration.json"
+    },
+    {
+      "id": "platform.skills",
+      "title": "Reusable and project-specific skills",
+      "path": "skills.json"
+    },
+    {
+      "id": "platform.tools",
+      "title": "Deterministic tools and quality gates",
+      "path": "tools.json"
+    },
+    {
+      "id": "platform.knowledge",
+      "title": "Repository-owned specifications and development by change",
+      "path": "knowledge.json"
+    },
+    {
+      "id": "platform.workspaces",
+      "title": "Project-local worktrees and integration",
+      "path": "workspaces.json"
+    },
+    {
+      "id": "platform.progress",
+      "title": "Task status, evidence and recovery",
+      "path": "progress.json"
+    }
+  ]
+}

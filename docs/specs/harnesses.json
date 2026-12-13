@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.harnesses",
+  "title": "Composable engineering harnesses",
+  "requirements": {
+    "purpose": "A harness takes a typed objective and produces a checked result. An engineering harness composes specialized harnesses; orchestration schedules and coordinates them.",
+    "independence": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
+    "execution": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance."
+  },
+  "design": {
+    "deployment": "Local headless modular monolith with an API. Start with OpenCode service mode. CLI, MCP exposure, an ADE such as Orca and a web client are possible consumers. No client owns domain state.",
+    "contracts": {
+      "definition": "Versioned input and output schemas, invariants, required capabilities and acceptance criteria.",
+      "configuration": "Bindings, process, context, constraints and quality targets for a particular project.",
+      "profile": "Named parameters for a scenario such as quick, standard or strict review.",
+      "run": "One execution against a resolved configuration and input snapshot.",
+      "workflow": "Stage order, prerequisites, conditions, correction routes and stopping rules. Prove a sequential route before parallel graphs.",
+      "agent": "A role with instructions, skills, runtime, model and a bounded set of accessible tools.",
+      "artifact": "Typed output with schema version, producer, source revision, content identity and links to inputs and evidence. Pass references instead of entire conversations."
+    },
+    "engineeringRoute": [
+      {
+        "harness": "research",
+        "result": "Sourced observations, uncertainties and missing evidence"
+      },
+      {
+        "harness": "requirements",
+        "result": "Goals, exclusions and testable acceptance criteria"
+      },
+      {
+        "harness": "specification",
+        "result": "Proposed changes to project specifications"
+      },
+      {
+        "harness": "architecture",
+        "result": "Design, compatibility constraints and decision records"
+      },
+      {
+        "harness": "planning",
+        "result": "Tasks with dependencies and verification plans"
+      },
+      {
+        "harness": "development",
+        "result": "Changeset bound to a workspace snapshot"
+      },
+      {
+        "harness": "testing",
+        "result": "Structured outcomes and diagnostic artifacts"
+      },
+      {
+        "harness": "review",
+        "result": "Evidence-backed findings by role; route relevant changes to security review"
+      },
+      {
+        "harness": "acceptance",
+        "result": "Criterion-by-criterion verdict for the candidate"
+      },
+      {
+        "harness": "documentation",
+        "result": "Validated updates to accepted project knowledge"
+      },
+      {
+        "harness": "delivery",
+        "result": "Integration outcome for the target revision under project policy"
+      }
+    ],
+    "composition": "Select only stages needed for the objective. Bind child inputs and outputs explicitly. Declare required and optional children, activation rules, cancellation and failure propagation. A failed required child blocks success.",
+    "bounds": "Cap depth, total children, parallelism, time, cost and corrections across the whole run. Reserve child allocations from the remaining parent budget. Children can only narrow permissions.",
+    "context": "Build a role-specific packet from the request, specifications, changes, references, approved memory and previous artifacts. Rank, deduplicate and fit within the token budget; report missing required material.",
+    "memory": "Keep reusable observations with source, scope and freshness. Admit validated knowledge to project memory explicitly. Current sources outrank old observations; execution progress belongs to state.",
+    "feedback": "Agree criteria before generation. Return failing evidence for bounded correction. Stop on repeated failures without progress. Use an independent session or evaluator where required."
+  },
+  "verification": [
+    "Run a deterministic check alone and as a required child; its failure blocks both routes.",
+    "A runtime adapter can be replaced without changing specification IDs or acceptance rules.",
+    "A child cannot spend the same reserved budget twice or request a capability denied by its parent."
+  ],
+  "openQuestions": [
+    "Which additional runtimes, direct model access and ADE integrations warrant adapters?",
+    "Which stages are required by each built-in workflow?"
+  ]
+}

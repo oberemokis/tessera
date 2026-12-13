@@ -1,11 +1,12 @@
 # OpenCode Orchestrator
 
-A harness for coordinating tasks across OpenCode sessions and isolated Git
-worktrees.
+A local platform for composing software engineering harnesses, from project
+specifications through verified changes. OpenCode is the first execution runtime.
 
 ## Documentation
 
 - [Documentation index](docs/README.md)
+- [Platform design and open questions by topic](docs/specs/manifest.json)
 - [Architecture and flat modules](docs/architecture.md)
 - [Execution and recovery](docs/execution.md)
 - [Decisions and open questions](docs/decisions.md)
