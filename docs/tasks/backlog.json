@@ -169,7 +169,38 @@
         "docs/specs/progress.json#/verification/3",
         "docs/specs/progress.json#/verification/7"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports/A-03-01.md",
+      "verified_revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+      "evidence": [
+        {
+          "acceptance_id": "A-03:AC-01",
+          "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+          "result": "pass",
+          "check": "Both implementations matched expected outcomes on 13 versioned histories using Effect 4.2.1 and Effect Machine 0.48.0.",
+          "artifact": "docs/reports/A-03-01.md"
+        },
+        {
+          "acceptance_id": "A-03:AC-02",
+          "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+          "result": "pass",
+          "check": "Fresh Node replay matched all outcomes, including invalid decisions and both terminal race orders.",
+          "artifact": "docs/reports/A-03-01.md"
+        },
+        {
+          "acceptance_id": "A-03:AC-03",
+          "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+          "result": "pass",
+          "check": "After cancellation, the probe retained artifact-a for OP-1 without a next-stage command.",
+          "artifact": "docs/reports/A-03-01.md"
+        },
+        {
+          "acceptance_id": "A-03:AC-04",
+          "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+          "result": "pass",
+          "check": "Duplicate and older observations preserved sequence 2 and the cancelled state.",
+          "artifact": "docs/reports/A-03-01.md"
+        }
+      ],
       "scope": "planned",
       "area": "A"
     },
