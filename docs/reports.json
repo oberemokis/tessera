@@ -174,5 +174,22 @@
         }
       }
     }
+  },
+  "B-04": {
+    "01": {
+      "title": "Resolve secrets only at authorized boundaries",
+      "revision": "f813c84c350a9a04bfcdf7108de0c679e5f34386",
+      "context": "Node 24.22.2, Effect 4.2.1, macOS. TESSERA_TEST_POSTGRES=1 bun run check passed 81 tests. Independent read-only review: APPROVE. Synthetic environment record and injected runner at the macOS security subprocess boundary; no live Keychain, runtime credential store or external telemetry exporter exercised.",
+      "criteria": {
+        "B-04:AC-01": {
+          "result": "pass",
+          "observations": "The same effects consumed two successive values for each trusted alias. The runner observed service and account arguments. A runtime reference returned unchanged without a lookup or consumer call. No live OS compatibility claim."
+        },
+        "B-04:AC-02": {
+          "result": "pass",
+          "observations": "Missing and empty bindings failed before consumption. Denial blocked lookup; revocation during lookup blocked delivery. Consumer and reader errors carrying markers became stable failure codes. Scans of a reference snapshot, fixture prompt, diagnostic artifact, errors and captured Effect spans found neither marker. Released handles were unreadable. The consumer must not retain plaintext."
+        }
+      }
+    }
   }
 }

@@ -639,7 +639,24 @@
       ],
       "review_focus": "Test missing, denied and rotated references. Inspect snapshots, errors, prompts, traces and artifacts for synthetic secret leakage.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-04/01",
+      "verified_revision": "f813c84c350a9a04bfcdf7108de0c679e5f34386",
+      "evidence": [
+        {
+          "acceptance_id": "B-04:AC-01",
+          "revision": "f813c84c350a9a04bfcdf7108de0c679e5f34386",
+          "result": "pass",
+          "check": "Environment and macOS generic-password bindings resolve on demand; runtime references remain native.",
+          "artifact": "docs/reports.json#/B-04/01"
+        },
+        {
+          "acceptance_id": "B-04:AC-02",
+          "revision": "f813c84c350a9a04bfcdf7108de0c679e5f34386",
+          "result": "pass",
+          "check": "Synthetic rotation, missing values, access denial, revocation and leakage checks passed.",
+          "artifact": "docs/reports.json#/B-04/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
