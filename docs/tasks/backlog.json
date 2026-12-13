@@ -44,7 +44,24 @@
       ],
       "review_focus": "Reject a forbidden core-to-adapter import and allow an application composition root.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports/A-01-01.md",
+      "verified_revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
+      "evidence": [
+        {
+          "acceptance_id": "A-01:AC-01",
+          "revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
+          "result": "pass",
+          "check": "TypeScript and Oxlint included the fixtures; Vitest passed all 13 module tests.",
+          "artifact": "docs/reports/A-01-01.md"
+        },
+        {
+          "acceptance_id": "A-01:AC-02",
+          "revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
+          "result": "pass",
+          "check": "Oxlint allowed root composition and rejected both forbidden imports.",
+          "artifact": "docs/reports/A-01-01.md"
+        }
+      ],
       "scope": "planned",
       "area": "A"
     },
