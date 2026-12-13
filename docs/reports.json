@@ -536,5 +536,22 @@
         }
       }
     }
+  },
+  "C-08": {
+    "01": {
+      "title": "Route models within declared capability and cost limits",
+      "revision": "2dc6929567abc09344522b0acc3622c6631bbb6f",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 233 passed including 10 routing tests, one optional macOS sandbox skip. Independent review: APPROVE. Tested pure selection with trusted catalog and operation facts; no live provider enforcement or dispatch tested.",
+      "criteria": {
+        "C-08:AC-01": {
+          "result": "pass",
+          "observations": "Review followed two aliases to small/local/deep, while plan selected large. Review exposed cost 2, tokens 500, calls 1 and missing optional usage. Confirmed absence and primary unavailability selected medium; a matching escalation selected large. Unavailable escalation did not degrade. Duration, concurrency and zero cost were bounded."
+        },
+        "C-08:AC-02": {
+          "result": "pass",
+          "observations": "A fallback lacking either stage or inherited capabilities failed before selection. Usage reporting without cost enforcement failed for primary, fallback and escalation. Pending, unknown and completed operations returned Reconcile on ordinary, fallback and escalation paths. Ambiguous bindings, alias cycles and provider mismatches were rejected."
+        }
+      }
+    }
   }
 }

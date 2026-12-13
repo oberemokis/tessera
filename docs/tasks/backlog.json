@@ -1855,7 +1855,24 @@
       ],
       "review_focus": "Reject a weaker fallback or unsupported hard cap. Never switch models to redispatch an unresolved operation.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-08/01",
+      "verified_revision": "2dc6929567abc09344522b0acc3622c6631bbb6f",
+      "evidence": [
+        {
+          "acceptance_id": "C-08:AC-01",
+          "revision": "2dc6929567abc09344522b0acc3622c6631bbb6f",
+          "result": "pass",
+          "check": "Resolved merged model preferences and exercised stage routing with effective budgets.",
+          "artifact": "docs/reports.json#/C-08/01"
+        },
+        {
+          "acceptance_id": "C-08:AC-02",
+          "revision": "2dc6929567abc09344522b0acc3622c6631bbb6f",
+          "result": "pass",
+          "check": "Rejected capability and enforcement gaps and blocked unresolved redispatch.",
+          "artifact": "docs/reports.json#/C-08/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },
