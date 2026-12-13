@@ -1,11 +1,13 @@
+# New Tessera setups set COMPOSE_PROJECT_NAME. Preserve the existing
+# container and volume for installations created before the rename.
 name: opencode-orchestrator
 
 services:
   postgres:
     image: postgres:18.7-alpine
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-orchestrator}
-      POSTGRES_DB: ${POSTGRES_DB:-orchestrator}
+      POSTGRES_USER: ${POSTGRES_USER:-tessera}
+      POSTGRES_DB: ${POSTGRES_DB:-tessera}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run bun run stack:setup first}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"

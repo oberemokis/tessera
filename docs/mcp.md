@@ -6,14 +6,14 @@ Pipeline control is a proposal. Product implementation is pending.
 ## Decision
 
 Use OpenCode's project-scoped MCP connections for agent information gathering.
-The harness selects sources, agent capabilities and required evidence; OpenCode
+Tessera selects sources, agent capabilities and required evidence; OpenCode
 owns MCP transports, authentication and tool execution inside sessions.
 
 Begin with a research stage in workflows that need external information.
 Keep the existing flat modules. A harness-owned MCP client, proxy or new
 top-level integration layer is not required for this slice.
 
-The [Harness MCP server adapter](specs/api.json) serves the opposite direction:
+The [Tessera MCP server adapter](specs/api.json) serves the opposite direction:
 agents call authorized harness operations. It does not own OpenCode's outbound
 connections to YouTrack or GitLab.
 
@@ -24,9 +24,9 @@ Two configurations have distinct owners:
 | Configuration | Owns |
 | --- | --- |
 | `opencode.jsonc` | Native `mcp.servers` connection definitions: local commands or remote endpoints, authentication references and transport timeouts |
-| `orchestrator.jsonc` | Harness source aliases, search scope, required sources, agent tool profiles and context limits |
+| `tessera.jsonc` | Harness source aliases, search scope, required sources, agent tool profiles and context limits |
 
-`orchestrator.jsonc` is the selected project configuration file name, not an
+`tessera.jsonc` is the selected project configuration file name, not an
 implemented schema. Define its exact Effect Schema contract before accepting
 project settings.
 Reference OpenCode server names rather than duplicating their connection fields.

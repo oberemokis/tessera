@@ -4,6 +4,9 @@ Updated: 2026-12-13.
 
 ## Product direction
 
+Tessera is the platform. A harness defines a task and its acceptance criteria;
+an orchestrator coordinates execution. OpenCode and Orca are client targets.
+
 The [platform specifications](specs/manifest.json) record the requirements and
 design alternatives by topic. The following constraints guide the implementation:
 
@@ -50,9 +53,9 @@ documents are proposals. They do not change this checkout's working practices.
 | Keep architecture in product documentation | Contributor instructions link here instead of describing the file structure |
 | Install the server stack from design v0.1 locally | Node 24 hosts the harness; Bun remains the package manager and script runner; PostgreSQL runs in Docker Compose |
 | Use PostgreSQL with Effect SQL | `@effect/sql-pg` owns database access; domain schemas and migrations remain to be designed |
-| Use DBOS for durable execution | DBOS runs in the harness process; recovery, retry and cancellation integration still require a PoC |
+| Use DBOS for durable execution | DBOS runs in the Tessera process; recovery, retry and cancellation integration still require a PoC |
 | Use Effect tracing with OpenTelemetry | Compatible SDK packages are pinned; telemetry destination and retention remain open |
-| Use OpenCode-owned project MCP for agent research | Native connections stay in `opencode.jsonc`; `orchestrator.jsonc` selects sources and capabilities; research results feed memory context assembly |
+| Use OpenCode-owned project MCP for agent research | Native connections stay in `opencode.jsonc`; `tessera.jsonc` selects sources and capabilities; research results feed memory context assembly |
 
 These are design decisions, not a list of implemented features.
 

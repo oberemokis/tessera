@@ -9,8 +9,8 @@
   },
   "design": {
     "layout": {
-      "root": ".harness/local/",
-      "ignoreRule": "/.harness/local/",
+      "root": ".tessera/local/",
+      "ignoreRule": "/.tessera/local/",
       "worktrees": "worktrees/TASK-001-runtime-a81f32/",
       "state": "state/",
       "other": ["checkpoints/", "artifacts/", "sessions/", "logs/", "locks/", "cache/", "tmp/"]
@@ -33,7 +33,7 @@
     "exceptions": ["recovering", "conflicted", "unavailable", "failed"],
     "setup": "Record intent, create or locate the tree, verify repository identity and base, verify the frozen configuration, prepare dependencies and approved resources, then check tools and runtime readiness. Ignored files and local MCP settings do not automatically follow Git. Verify effective capabilities per directory.",
     "concurrency": "One writer per workspace. Use a renewable lease and generation to reject stale mediated writes. Lease expiry cannot stop a process with direct filesystem access. Confirm termination before reassignment or isolate a replacement; enforce process permissions separately.",
-    "checkpoints": "Capture the base, content identity, approved new files, artifact references and next stage without altering the user's index. Private Git refs under refs/harness/ are a candidate for retaining snapshots. Preserve changes outside the snapshot explicitly before cleanup.",
+    "checkpoints": "Capture the base, content identity, approved new files, artifact references and next stage without altering the user's index. Private Git refs under refs/tessera/ are a candidate for retaining snapshots. Preserve changes outside the snapshot explicitly before cleanup.",
     "integration": "Consume verified snapshots, not live working directories. Later, dependent tasks may build on predecessor snapshots. Combine results in an integration workspace, resolve conflicts explicitly and verify the final candidate against the current target. Apply only if the target still matches the checked revision using a conditional update that preserves user edits. If the target advances, recompute, recheck and renew affected approvals. After a lost response inspect the target and operation history before retrying. Push requires separate authorization.",
     "retention": "Release writer ownership separately from deleting a tree. Keep blocked work until resolved. Clean only managed, inactive workspaces after retention and verification that no unique changes or required recovery objects would be lost."
   },

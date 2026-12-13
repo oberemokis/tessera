@@ -19,7 +19,7 @@ or recovery guarantees have been implemented yet.
   task may advance or finish.
 - State stores authoritative progress and recovery records.
 
-The harness controls cross-session scheduling. An execution engine may use
+Tessera controls cross-session scheduling. An execution engine may use
 internal agent capabilities, but must not independently compete for ownership
 of the same task route.
 

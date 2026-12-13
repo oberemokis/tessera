@@ -1,8 +1,8 @@
-# OpenCode Orchestrator
+# Tessera
 
-A local platform for composing software engineering harnesses, from project
+Tessera is a local platform for composing engineering harnesses, from project
 specifications to verified code changes, research reports and measured comparisons.
-OpenCode is the first execution runtime.
+OpenCode and Orca are the first client targets. OpenCode is the first execution runtime.
 
 ## Documentation
 

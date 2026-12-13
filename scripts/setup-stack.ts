@@ -2,8 +2,9 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
 const contents = [
-  "POSTGRES_USER=orchestrator",
-  "POSTGRES_DB=orchestrator",
+  "COMPOSE_PROJECT_NAME=tessera",
+  "POSTGRES_USER=tessera",
+  "POSTGRES_DB=tessera",
   "POSTGRES_PORT=55432",
   `POSTGRES_PASSWORD=${randomBytes(32).toString("hex")}`,
   "",

@@ -1,7 +1,7 @@
-# Local server stack
+# Tessera local server stack
 
 The server stack runs on one development computer. PostgreSQL is a Docker
-service; the future harness runs as a local Node process alongside OpenCode.
+service; Tessera will run as a local Node process alongside OpenCode.
 DBOS is an application library, not another container.
 
 ## Prerequisites and versions
@@ -38,12 +38,17 @@ lists the supported variables. Keep the generated credentials local.
 
 PostgreSQL listens on `127.0.0.1:55432` by default, leaving the usual port 5432
 available for other projects. Change `POSTGRES_PORT` in `.env` if needed.
-The database and user are both named `orchestrator`.
-
-The named volume `opencode-orchestrator_postgres-data` preserves data across
+New setups use `tessera` for the Compose project, database and user.
+The named volume `tessera_postgres-data` preserves data across
 container recreation. Database initialization variables apply only when the
 volume is empty: changing a password, user or database in `.env` does not
 modify existing database credentials or create a new database.
+
+**Existing installations:** keep the original `.env`. Without
+`COMPOSE_PROJECT_NAME`, Compose retains the `opencode-orchestrator` project
+and its `opencode-orchestrator_postgres-data` volume. Keep the existing
+`orchestrator` database and user. Changing the project name selects a
+different volume and does not migrate data.
 
 Useful commands:
 

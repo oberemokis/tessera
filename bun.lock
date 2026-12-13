@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-orchestrator",
+      "name": "tessera",
       "dependencies": {
         "@dbos-inc/dbos-sdk": "5.7.0",
         "@effect/opentelemetry": "4.2.1",

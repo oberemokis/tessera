@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "title": "Engineering harness platform",
+  "title": "Tessera engineering harness platform",
   "scope": "Design documentation, not implemented behavior or a runtime configuration schema.",
   "sections": {
     "requirements": "Product constraints and agreed direction. See docs/decisions.md for accepted infrastructure.",

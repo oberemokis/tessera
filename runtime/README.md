@@ -17,5 +17,5 @@ Planned home of adapters to agent execution engines, starting with OpenCode.
 runtime handles the engine interaction for each attempt. A timeout or lost
 connection requires status reconciliation before assuming execution stopped.
 
-This logical layer covers execution adapters; the long-lived harness process
+This logical layer covers execution adapters; the long-lived Tessera process
 composes multiple layers. Additional engine adapters are a future extension.

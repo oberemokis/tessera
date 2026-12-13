@@ -17,7 +17,7 @@ and domain rules decide whether the result meets the objective.
 
 The first agent integration targets OpenCode 2.4.x in service mode. In this route a
 user directs work from the main OpenCode chat, while a separate long-lived
-harness process coordinates task sessions, workspaces, human decisions and recovery.
+Tessera process coordinates task sessions, workspaces, human decisions and recovery.
 The proposed plugin loads by directory path from the user's global OpenCode
 configuration. Orca is another client target for the same API. The diagram
 shows the OpenCode route; deterministic stages need no agent session.
@@ -25,7 +25,7 @@ shows the OpenCode route; deterministic stages need no agent session.
 ```text
 User / OpenCode client
           |
-     Harness API
+     Tessera API
           |
     Orchestration
      /    |     \
@@ -36,17 +36,17 @@ User / OpenCode client
      Task session + Git worktree
 ```
 
-The harness is a modular monolith: logical modules are composed into the
-harness process, not deployed as one service per directory. OpenCode remains
+Tessera is a modular monolith: logical modules are composed into the
+Tessera process, not deployed as one service per directory. OpenCode remains
 an external execution service. The initial deployment runs locally: Node 24
-hosts the harness, and Docker Compose hosts PostgreSQL. DBOS runs inside the
-harness process; it does not require a separate server or cloud account.
+hosts Tessera, and Docker Compose hosts PostgreSQL. DBOS runs inside the
+Tessera process; it does not require a separate server or cloud account.
 See [local setup](development.md) and [decisions](decisions.md).
 
 OpenCode manages its live session, including native tools and compaction.
-The harness owns mandatory inputs, durable context references, checks and
+Tessera owns mandatory inputs, durable context references, checks and
 cross-session coordination. A session transcript cannot replace those records.
-`runtime` means the execution adapter module, not the entire harness process.
+`runtime` means the execution adapter module, not the entire Tessera process.
 
 [Project MCP and agent context](mcp.md) defines external information gathering:
 OpenCode owns project MCP connections, research agents collect evidence, and
@@ -124,7 +124,7 @@ grouping only when actual implementation needs it.
    not call back into orchestration or import other concrete adapters.
 6. `api` validates external input and delegates to application operations.
    The OpenCode client/plugin side uses the transport contract, without
-   importing harness process internals.
+   importing Tessera process internals.
 7. Agent profiles and workflow definitions describe execution; they do not
    start it. Policies return decisions; orchestration applies them and
    adapters enforce supported controls at the execution boundary.
@@ -161,7 +161,7 @@ An in-process Fiber, Queue, PubSub or Ref is not durable state.
 ## Technology baseline
 
 - Effect 4.2.1; verify APIs against the installed version.
-- Node 24 for the harness process, with `@effect/platform-node` 4.2.1.
+- Node 24 for the Tessera process, with `@effect/platform-node` 4.2.1.
 - TypeScript 7.0.2 with `noEmit`, `erasableSyntaxOnly` and `.ts` imports.
 - Bun 1.3.5 for package management and repository scripts.
 - Vitest 5 with `@effect/vitest`; oxlint and oxfmt for lint and formatting.

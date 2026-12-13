@@ -1,6 +1,6 @@
 # API
 
-Planned home of the harness boundary for external clients and human interaction.
+Planned home of Tessera's boundary for external clients and human interaction.
 
 ## Responsibilities
 

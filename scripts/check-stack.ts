@@ -35,7 +35,7 @@ const runtime = ManagedRuntime.make(
   }).pipe(
     Layer.provideMerge(
       NodeSdk.layer(() => ({
-        resource: { serviceName: "opencode-orchestrator-stack-check" },
+        resource: { serviceName: "tessera-stack-check" },
         spanProcessor: processor,
       })),
     ),
@@ -43,7 +43,7 @@ const runtime = ManagedRuntime.make(
 );
 
 DBOS.setConfig({
-  name: "opencode-orchestrator-stack-check",
+  name: "tessera-stack-check",
   systemDatabaseUrl: url.href,
   systemDatabaseSchemaName: "stack_check",
   logLevel: "error",

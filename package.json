@@ -1,5 +1,5 @@
 {
-  "name": "opencode-orchestrator",
+  "name": "tessera",
   "private": true,
   "workspaces": {
     "packages": [],

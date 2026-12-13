@@ -69,7 +69,7 @@
     },
     "transaction": "Check expected version, deduplicate observations and persist the accepted transition, event, evidence references, pending operations and outbox record together. Order events by sequence within a run. Use a separate projection version for aggregates spanning runs; run cursors are not globally comparable. Reject stale writes. Deliver notifications after commit.",
     "projection": {
-      "root": ".harness/local/state/",
+      "root": ".tessera/local/state/",
       "files": {
         "project.json": "Counts and active runs with projection freshness.",
         "changes/<changeId>.json": "Local progress on a proposed change.",

@@ -1,4 +1,4 @@
-# Agent instructions for OpenCode Orchestrator
+# Agent instructions for Tessera
 
 ## Essentials
 

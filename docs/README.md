@@ -1,6 +1,6 @@
 # Product documentation
 
-OpenCode Orchestrator is a local platform for composing software engineering
+Tessera is a local platform for composing software engineering
 harnesses. A harness owns an objective and its acceptance criteria. Orchestration
 coordinates the work; tools perform repeatable operations and evaluators check
 the results. OpenCode is the first runtime.
