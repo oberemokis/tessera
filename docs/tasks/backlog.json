@@ -2070,7 +2070,38 @@
         "docs/specs/knowledge.json#/verification/0",
         "docs/specs/knowledge.json#/verification/4"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-03/01",
+      "verified_revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+      "evidence": [
+        {
+          "acceptance_id": "D-03:AC-01",
+          "revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+          "result": "pass",
+          "check": "Applied all six patch operations and checked hash, graph and preview isolation.",
+          "artifact": "docs/reports.json#/D-03/01"
+        },
+        {
+          "acceptance_id": "D-03:AC-02",
+          "revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+          "result": "pass",
+          "check": "Verified complete trace and rejected missing links, wrong commands, stale inventories and absent approval.",
+          "artifact": "docs/reports.json#/D-03/01"
+        },
+        {
+          "acceptance_id": "D-03:AC-03",
+          "revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+          "result": "pass",
+          "check": "Replayed evidence against a changed documentation snapshot.",
+          "artifact": "docs/reports.json#/D-03/01"
+        },
+        {
+          "acceptance_id": "D-03:AC-04",
+          "revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+          "result": "pass",
+          "check": "Rejected a stale second document without returning any partial update.",
+          "artifact": "docs/reports.json#/D-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },

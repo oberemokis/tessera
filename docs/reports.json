@@ -599,5 +599,30 @@
         }
       }
     }
+  },
+  "D-03": {
+    "01": {
+      "title": "Trace specification deltas and detect drift",
+      "revision": "4bd5916609f67b5688bbd2c1739cc281bd267196",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. Initial concurrent Docker mount failure passed in isolation; a subsequent shell timeout yielded no verdict. Independent review: APPROVE. Pure gate tested with captured inputs. The trusted writer authenticates approvals and observed inventories and owns atomic installation. Final full run: 257 passed including nine specification delta tests, one optional macOS sandbox skip.",
+      "criteria": {
+        "D-03:AC-01": {
+          "result": "pass",
+          "observations": "Escaped pointers, insertion, copy independence, prototype-named members and signed zero passed. Invalid paths, recursive moves and dangling graph references failed before publication. Editing a preview could not change the authorized batch."
+        },
+        "D-03:AC-02": {
+          "result": "pass",
+          "observations": "The accepted batch returned both documents and traced REQ and AC through ADR, runtime.resume and resume.test to run-1. Missing exports, tests, decisions, unmapped criteria, unavailable reports, mismatched commands and absent approval blocked publication."
+        },
+        "D-03:AC-03": {
+          "result": "pass",
+          "observations": "An added newline in an unpatched decision changed candidate identity. Neither old approval nor new approval with historical observations permitted publication. The original snapshot still verified."
+        },
+        "D-03:AC-04": {
+          "result": "pass",
+          "observations": "A newer decision invalidated the second expected SHA-256 after a valid first edit. The original map including the newer decision remained byte-identical."
+        }
+      }
+    }
   }
 }
