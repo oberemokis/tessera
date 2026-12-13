@@ -63,3 +63,28 @@ including any reference IDs it contains. The reader returns a detached copy;
 a missing or denied document returns `Unavailable`. Use exact case-sensitive
 IDs and plain RFC 6901 strings, e.g. `read("REQ-1", "/acceptanceCriteria/0/description")`.
 The empty pointer selects the root. URI fragments are not accepted.
+
+## Snapshot knowledge index
+
+Run [migrateKnowledge](knowledge.ts) once at startup. For each mandatory
+request capture current workspace text, including local edits, and bind
+`knowledge({ project, workspace }, files)` to that trusted snapshot.
+Never reuse the handle to represent a later checkout. Its digest covers
+the manifest and every mapped source in manifest order (SHA-256 over
+concatenated fixed-width SHA-256 hex strings). Unmapped files do not enter
+the index.
+
+Run `rebuild` to replace one snapshot transactionally. A transaction lock
+serializes competing rebuilds of the same key. The table is disposable:
+drop it, rerun the migration and rebuild from source to recover. It contains
+normalized JSONB documents, source hashes and both directions of typed
+edges. Keep database access with the harness. Only the journal owns history.
+
+The harness supplies a trusted role projection (e.g. tester: `/title` and
+`/acceptanceCriteria`) with current authorization and a UTF-8 response cap
+of at most 1 MiB. `context` selects up to 32 pointers. `related` takes one
+typed hop in either direction, at most 100 distinct neighbors. It requires
+access to returned IDs and the source relations. Each query verifies all
+requested rows in one SQL statement against the exact snapshot, including
+adjacency. Missing, mismatched, unauthorized or over-budget data fails the
+whole request. A successful empty traversal means no matching edge.

@@ -31,7 +31,8 @@ const manifest = S.decodeUnknownResult(Manifest, strict);
 const document = S.decodeUnknownResult(S.Union([Legacy, Document]), strict);
 
 type Files = ReadonlyMap<string, string>;
-type Entry = { path: string; value: typeof Document.Type };
+/** Normalized source used internally by trusted snapshot consumers. */
+export type Entry = { path: string; value: typeof Document.Type };
 type Catalog = ReadonlyMap<string, Entry>;
 
 /** Allow only if the caller may receive the entire requested subtree. */
@@ -156,7 +157,8 @@ function member(value: S.Json, key: string): S.Json | undefined {
   return value[key];
 }
 
-function lookup(root: S.Json, pointer: string) {
+/** Resolve a plain pointer in an already validated JSON value. */
+export function lookup(root: S.Json, pointer: string) {
   if (pointer === "") return root;
   if (!pointer.startsWith("/") || /~(?![01])/u.test(pointer)) return undefined;
 
@@ -201,11 +203,16 @@ function reader(entries: Catalog, authorize: Authorize) {
 
 /** Validate a trusted repository snapshot as a set before exposing exact, live-authorized reads. */
 export function openSpecifications(files: Files, authorize: Authorize) {
+  return Result.map(validatedCatalog(files), (entries) => reader(entries, authorize));
+}
+
+/** Internal trusted input for snapshot indexing, before caller-specific projection. */
+export function validatedCatalog(files: Files) {
   return Result.gen(function* () {
     const entries = yield* collect(files);
     const broken = brokenReference(entries);
     if (broken) return yield* Result.fail({ reason: "Reference", ...broken });
 
-    return reader(entries, authorize);
+    return entries;
   });
 }
