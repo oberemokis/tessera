@@ -715,5 +715,30 @@
         }
       }
     }
+  },
+  "E-01": {
+    "01": {
+      "title": "Negotiate stage capabilities through Effect services",
+      "revision": "e2c40508fe329ba8961ed75d7a64acfd36ac4e79",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. 288 passed including seven runtime cases, one optional macOS sandbox skip. Independent review: APPROVE. Two controlled adapters exercised the service boundary. Effective enforcement depends on truthful probes and trusted policy. Live OpenCode dispatch was not tested.",
+      "criteria": {
+        "E-01:AC-01": {
+          "result": "pass",
+          "observations": "Numeric and object handles stayed inside fixture adapters. The same service consumers created and located a session, submitted work, observed running state and reconciled a completed reference. A provider-specific extra report field was rejected."
+        },
+        "E-01:AC-02": {
+          "result": "pass",
+          "observations": "Entry used the tighter call ceiling. Resume reported missing confirmed cancellation, missing optional usage and unsupported calls despite session loading. Wrong workspace, snapshot, attempt and phase failed. Support alone did not enable denied capabilities. A zero cost cap remained zero."
+        },
+        "E-01:AC-03": {
+          "result": "pass",
+          "observations": "With no hard token limit, the route exposed missing usage and a separate token estimate. A required token ceiling blocked entry both without usage and with reporting but no enforcement."
+        },
+        "E-01:AC-04": {
+          "result": "pass",
+          "observations": "Both adapters returned the same completed report:1 reference for the unchanged operation and stage. The test switched only service layers, without adapter branches or changes to specification IDs or acceptance rules."
+        }
+      }
+    }
   }
 }
