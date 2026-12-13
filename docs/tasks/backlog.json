@@ -1917,7 +1917,31 @@
       ],
       "review_focus": "Reject duplicate IDs, broken references and invalid pointers. Preserve queries across renames and schema migrations.",
       "verification_refs": ["docs/specs/knowledge.json#/verification/1"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-01/01",
+      "verified_revision": "fd3b7f448273d303d5d689f3730bd5bc9ce9ef9a",
+      "evidence": [
+        {
+          "acceptance_id": "D-01:AC-01",
+          "revision": "fd3b7f448273d303d5d689f3730bd5bc9ce9ef9a",
+          "result": "pass",
+          "check": "Verified strict decoding, exact ID and RFC 6901 lookup with live access checks.",
+          "artifact": "docs/reports.json#/D-01/01"
+        },
+        {
+          "acceptance_id": "D-01:AC-02",
+          "revision": "fd3b7f448273d303d5d689f3730bd5bc9ce9ef9a",
+          "result": "pass",
+          "check": "Exercised duplicate IDs, broken links, malformed pointers and version migration.",
+          "artifact": "docs/reports.json#/D-01/01"
+        },
+        {
+          "acceptance_id": "D-01:AC-03",
+          "revision": "fd3b7f448273d303d5d689f3730bd5bc9ce9ef9a",
+          "result": "pass",
+          "check": "Reopened a moved specification using its updated manifest mapping.",
+          "artifact": "docs/reports.json#/D-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },

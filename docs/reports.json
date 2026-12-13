@@ -553,5 +553,26 @@
         }
       }
     }
+  },
+  "D-01": {
+    "01": {
+      "title": "Resolve specification IDs and JSON Pointers",
+      "revision": "fd3b7f448273d303d5d689f3730bd5bc9ce9ef9a",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 243 passed including ten specification tests, one optional macOS sandbox skip. Independent review: APPROVE. Checked trusted text snapshots and live callback grants; workspace confinement belongs to the caller.",
+      "criteria": {
+        "D-01:AC-01": {
+          "result": "pass",
+          "observations": "The README example returned Reconcile first. Escaped keys, empty tokens, null and array positions resolved exactly. Revoking the grant denied the next read, indistinguishable from an unknown ID."
+        },
+        "D-01:AC-02": {
+          "result": "pass",
+          "observations": "Invalid document versions, relation types, targets, duplicate keys and criterion IDs failed before reads. Invalid escapes, inherited properties and noncanonical array indices failed. V1 and V2 returned the same normalized object."
+        },
+        "D-01:AC-03": {
+          "result": "pass",
+          "observations": "REQ-001 at /acceptanceCriteria/0/description returned Reconcile first before and after moving requirements/resume.json to archive/moved.json. Neither the file path nor a case variant resolved as the ID."
+        }
+      }
+    }
   }
 }
