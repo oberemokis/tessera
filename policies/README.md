@@ -1,6 +1,22 @@
 # Policies
 
-Planned home of deterministic execution rules and resource limits.
+## Scoped access
+
+Run [authorize](access.ts) before lookup, dispatch and every retry. Supply
+the requested actor, project, action and opaque target ID separately from a
+trusted Effect that resolves current facts. Bind the operation to the returned
+scope. A failure blocks the operation; an earlier success is not a token.
+
+The resolver owns authentication, project selection, resource ownership,
+the actual operation, stage and environment. Supply the complete grant
+lineage from root to child for the authenticated actor. Each grant must
+match the exact context. Reviewers can read a repository; implementers
+can also write and start executions. Every ancestor must allow the action.
+
+Report every reachable tool by its effective capability on this same target.
+Reject routes with unknown coverage, broader targets or unrestricted tools
+such as shells. The adapter must enforce that inventory; policy evaluation
+does not sandbox processes or discover hidden tools.
 
 ## Responsibilities
 
