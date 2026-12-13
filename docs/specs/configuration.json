@@ -3,6 +3,7 @@
   "id": "platform.configuration",
   "title": "Configuration and component resolution",
   "requirements": {
+    "responseLength": "Let developers control the length of user-facing agent replies independently of context budgets, structured handoffs and deliverable size. Prefer concise answers by default.",
     "format": "Use orchestrator.jsonc as the project entry point with optional modular imports. Parse JSONC with Microsoft jsonc-parser, validate with Effect Schema and generate JSON Schema for editors. Keep executable extensions behind a typed TypeScript SDK.",
     "workspaceProfiles": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. The developer chooses the process and evidence needed for a task. The orchestrator must not estimate difficulty, recommend a profile from that estimate or automatically switch profiles during a run.",
     "personalization": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
@@ -146,6 +147,7 @@
       "evaluation": ["checks", "thresholds", "evidence", "maxCorrections", "humanReview"],
       "recovery": ["attempts", "backoff", "timeout", "resume", "ambiguousOutcome"],
       "output": [
+        "responseLength",
         "artifacts",
         "language",
         "format",
@@ -156,8 +158,20 @@
         "redaction"
       ]
     },
+    "responseLength": {
+      "key": "output.responseLength",
+      "default": "short",
+      "values": {
+        "short": "Lead with the result. Aim for one to three sentences or a few bullets. Link to longer reports.",
+        "standard": "Give the result, key reasons and relevant next steps.",
+        "detailed": "Include supporting evidence, trade-offs and examples where useful."
+      },
+      "application": "Resolve the preference through normal configuration layers, including personal settings and agent profiles. Include it in the agent's response instructions. An explicit request for more or less detail applies to that reply only.",
+      "limits": "Treat length as a presentation target, not a token cutoff. Preserve blockers, failed checks, required decisions and requested deliverables. Never truncate a structured result to shorten chat."
+    },
     "example": {
       "version": 1,
+      "output": { "responseLength": "short" },
       "aliases": {
         "@agents": "./.agents"
       },
@@ -200,6 +214,8 @@
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "With no override, summarize a failed check briefly with its blocker and a reference to the complete report. The report and handoff remain intact.",
+    "Ask for details once under a short profile. The next ordinary reply returns to short without changing the saved preference.",
     "An imported file contains malformed JSONC but returns a partial object. Report its location and stop before setup.",
     "A valid editor schema cannot bypass a missing producer, an unknown binding or a denied capability.",
     "A project adds a setup command or redirects an allowed path outside its root. Preflight blocks unauthorized execution before any setup runs.",
