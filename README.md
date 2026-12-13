@@ -16,3 +16,9 @@ OpenCode and Orca are the first client targets. OpenCode is the first execution 
 The implementation is being rewritten. The module directories currently
 contain documentation only. The local server stack uses Node 24, Effect,
 PostgreSQL and DBOS; see the setup guide above for installation and smoke checks.
+
+## License
+
+Copyright (c) 2026 Ilya Oberemok
+
+Tessera is licensed under the [Mozilla Public License 2.0](LICENSE) (MPL-2.0).

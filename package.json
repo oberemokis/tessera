@@ -1,6 +1,7 @@
 {
   "name": "tessera",
   "private": true,
+  "license": "MPL-2.0",
   "workspaces": {
     "packages": [],
     "catalog": {
