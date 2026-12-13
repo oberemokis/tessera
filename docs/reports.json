@@ -782,5 +782,34 @@
         }
       }
     }
+  },
+  "E-04": {
+    "01": {
+      "title": "Compose nested harnesses with bounded retries",
+      "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+      "context": "Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, DBOS 5.7.0, Docker PostgreSQL 18.7 and OpenCode service and client 2.5.1 with a controlled local model. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest 5.1.2 via startVitest with envDir false, maxWorkers 3, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Vitest ran 33 files in 106.94 s: 335 tests passed, including all 31 in harness.test.ts. One optional macOS sandbox test was skipped. Checked 44 local links. Scope: one active leaf in a dedicated authorized execution. Units count attempts, not provider tokens or cost. Expiry prevents further work and acceptance at the database boundary; it cannot guarantee immediate remote termination. Uncertain outcomes require reconciliation. Independent read-only review approved tree efdffe41a3becb4993eff642da959cd39fedcbdb after fixes for revoked admission, cyclic diagnostics and concurrent cursor changes during submission, cancellation and interrupt reconciliation.",
+      "criteria": {
+        "E-04:AC-01": {
+          "result": "pass",
+          "observations": "An optional check failed and the route continued. An unselected sibling spent zero units. A nested check used the earlier required output and returned a versioned result for the requested revision. Invalid bindings and a missing output reference never released a result. A standalone agent completed one prompt but failed its independent evaluation. A nested agent used the diagnostic from its first attempt, then passed in a second session with two units spent."
+        },
+        "E-04:AC-02": {
+          "result": "pass",
+          "observations": "Launch rejected excess depth, children or concurrency. Unit, attempt and shared retry limits stopped correction after one, two and three attempts respectively. A/A stopped at two attempts and A/B/A at three with spare units. DBOS enforced the 15-second deadline without another caller. The child and both parents timed out. The next check spent nothing. Revoked admission still allowed authorized cleanup on expiry or outer cancellation. Cancellation won over a late result. An unconfirmed send kept the same slot through expiry with no model request. When an interrupt was lost before delivery, the DBOS worker exited 1 and preserved the pending reservation at an unchanged cursor. With an explicit re-arm during the probe, it exited 0 and settled every node without another prompt. A lost acknowledgement after delivery needed no second interrupt."
+        },
+        "E-04:AC-03": {
+          "result": "pass",
+          "observations": "The worker exited 74 after OpenCode accepted a required grandchild's prompt but before the adapter returned. The grandchild held one unit and the following check waited. The model finished while the worker was down. Restart of the same DBOS workflow exited 0. The IDs and reservation sizes of all four nodes matched at launch, crash and recovery. The operation, session and submitted row were unchanged. The check consumed the original result. Both parents completed. Total spend: two units. Model requests: one."
+        },
+        "E-04:AC-04": {
+          "result": "pass",
+          "observations": "The same rule rejected a mismatched revision both alone and under a required parent. Each route spent one unit, failed without an output and stayed failed after a database reconnect and replay. No OpenCode operation was recorded."
+        },
+        "E-04:AC-05": {
+          "result": "pass",
+          "observations": "Concurrent starts and advances returned the same ticket and spent one unit. Reconnection preserved the ticket and rejected a larger budget. Racing manual and DBOS submissions produced one prompt and one model request. The workflow resumed from the winning cursor. A check-only parent could not grant an agent permission, even on an inactive branch. Revocation before the prompt claim persisted cancellation with submitted false and no prompt or model request."
+        }
+      }
+    }
   }
 }

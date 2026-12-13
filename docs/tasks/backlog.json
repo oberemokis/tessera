@@ -2699,7 +2699,45 @@
         "docs/specs/harnesses.json#/verification/5",
         "docs/specs/harnesses.json#/verification/7"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/E-04/01",
+      "verified_revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+      "evidence": [
+        {
+          "acceptance_id": "E-04:AC-01",
+          "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+          "result": "pass",
+          "check": "Run standalone and nested agent and deterministic stages. Select one optional failure and bind a previous required output. Reject malformed results; carry feedback into a new agent session.",
+          "artifact": "docs/reports.json#/E-04/01"
+        },
+        {
+          "acceptance_id": "E-04:AC-02",
+          "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+          "result": "pass",
+          "check": "Exercise depth, child count, concurrency, retries and cyclic diagnostics. Expire a running agent without client activity. Revoke admission and race DBOS with cancellation. Drop a send or an interrupt acknowledgement, then reconnect. Re-arm a lost interrupt during reconciliation or leave it blocked.",
+          "artifact": "docs/reports.json#/E-04/01"
+        },
+        {
+          "acceptance_id": "E-04:AC-03",
+          "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+          "result": "pass",
+          "check": "Crash the DBOS worker after OpenCode accepts a required child. Complete the request offline, recover the original workflow and compare identities, attempts, outputs and model requests.",
+          "artifact": "docs/reports.json#/E-04/01"
+        },
+        {
+          "acceptance_id": "E-04:AC-04",
+          "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+          "result": "pass",
+          "check": "Apply the revision check to a mismatched objective as root and as a required child. Reconnect and replay both failures.",
+          "artifact": "docs/reports.json#/E-04/01"
+        },
+        {
+          "acceptance_id": "E-04:AC-05",
+          "revision": "10c522f282804693b51301322a83653f5c1a5fa6",
+          "result": "pass",
+          "check": "Race starts, advances and submissions, including a DBOS driver losing the claim. Try to expand the reservation, exceed parent grants and revoke admission during runtime lookup.",
+          "artifact": "docs/reports.json#/E-04/01"
+        }
+      ],
       "scope": "planned",
       "area": "E"
     },
