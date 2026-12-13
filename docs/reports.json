@@ -920,5 +920,22 @@
         }
       }
     }
+  },
+  "F-04": {
+    "01": {
+      "title": "Provide an Effect CLI for local operations",
+      "revision": "19758886ed51996973c8911f886d9aa6b92d2d7a",
+      "context": "macOS arm64, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and disposable PostgreSQL 18.7 (postgres:18.7-alpine). Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and startVitest with envDir false, maxWorkers 1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Validated 56 tasks and 195 criteria. Types, lint, formatting and all 15 local links in api/README.md passed. All 9 targeted local-cli.test.ts scenarios passed using Node child processes against the live local API. The full suite passed 452 tests in 40 files. One optional macOS sandbox test was skipped. Windows named pipes were not tested. Independent read-only review: APPROVE on tree 361611d3f5972bfdcfadfcd8f12488b9cecaf6ec after one correction cycle for false-valued help and oversized command input.",
+      "criteria": {
+        "F-04:AC-01": {
+          "result": "pass",
+          "observations": "The config command resolved the guided profile over a Unix socket and failed without TCP fallback when the socket was absent. An unknown profile failed both config and start. Status showed waiting and the approver inspected the frozen plan. An unauthorized decision failed; approval advanced the ticket to cursor 2 and a current cancellation to 3, confirmed as cancelled through the API. Rejecting a separate plan produced a failed execution. The authorized evidence reader recovered four bytes as AAH/gA==; another reader received no artifact."
+        },
+        "F-04:AC-02": {
+          "result": "pass",
+          "observations": "After the relay dropped the successful start response, the CLI recovered the original receipt with the same request and the snapshot remained at sequence 2. A repeated approval returned its original receipt and a changed action conflicted. After snapshot 2, watch reconnected with ready and printed cancellation 3; explicit --after at 2 also replayed 3. Foreign and future cursors failed, as did a valid cursor without access. Subprocesses returned a single JSON result or ordered JSON Lines and exit 0 for successful one-shot commands. Failures emitted JSON errors on stderr with codes 1 (unavailable), 2 (invalid), 3 (unauthorized or forbidden), 4 (missing) and 5 (request or version conflict). Explicit help exited 0. Negated and false-valued help and a start body over 64 KiB exited 2 with empty stdout and a JSON error on stderr."
+        }
+      }
+    }
   }
 }

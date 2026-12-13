@@ -3161,7 +3161,24 @@
       ],
       "review_focus": "Exercise JSON results, JSON Lines streams, meaningful exit codes and reconnect after a lost response.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-04/01",
+      "verified_revision": "19758886ed51996973c8911f886d9aa6b92d2d7a",
+      "evidence": [
+        {
+          "acceptance_id": "F-04:AC-01",
+          "revision": "19758886ed51996973c8911f886d9aa6b92d2d7a",
+          "result": "pass",
+          "check": "Exercise the Effect CLI against the authenticated PostgreSQL-backed API over loopback and local IPC, including approvals, cancellation and scoped evidence.",
+          "artifact": "docs/reports.json#/F-04/01"
+        },
+        {
+          "acceptance_id": "F-04:AC-02",
+          "revision": "19758886ed51996973c8911f886d9aa6b92d2d7a",
+          "result": "pass",
+          "check": "Check command and stream output, invalid help flags, oversized payloads and process status. Drop a committed start response and interrupt a watch connection.",
+          "artifact": "docs/reports.json#/F-04/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },
