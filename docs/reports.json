@@ -274,5 +274,26 @@
         }
       }
     }
+  },
+  "B-08": {
+    "01": {
+      "title": "Enforce local, worktree, sandbox and container policies",
+      "revision": "1574d8194b33f74cd3021504a68a40cba0f2a1e5",
+      "context": "macOS, Node 24.22.2, Docker node:24-alpine sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5. TESSERA_TEST_CONTAINER=1 TESSERA_TEST_POSTGRES=1 bun run check: 112 passed, one live sandbox test skipped (host policy disallows sandbox-exec). Independent re-review: APPROVE. Only fixed pwd and list tools covered.",
+      "criteria": {
+        "B-08:AC-01": {
+          "result": "pass",
+          "observations": "Local and managed execution reported only fixed-tools. The managed command ran at the allocated detached checkout. Docker used a pinned local node:24-alpine image, read-only root and workspace, default private PID namespace and network none. The live probe reported PID 1, cwd /workspace and only lo under /sys/class/net."
+        },
+        "B-08:AC-02": {
+          "result": "pass",
+          "observations": "All four routes rejected write and shell requests before the setup marker existed. Docker preflight observed mkdir fail with EROFS in a disposable bind mount. A missing image blocked setup. Revocation after setup and on retry denied local execution."
+        },
+        "B-08:AC-03": {
+          "result": "pass",
+          "observations": "The required sandbox route failed with no host opt-in before a setup effect that would have died. No local fallback. Live macOS sandbox execution was not permitted on this host."
+        }
+      }
+    }
   }
 }

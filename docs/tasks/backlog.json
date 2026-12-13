@@ -975,7 +975,31 @@
       ],
       "review_focus": "Attempt a denied write and disallowed tool call on each enforcing provider. Reject missing controls before setup without silent fallback.",
       "verification_refs": ["docs/specs/security.json#/verification/4"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-08/01",
+      "verified_revision": "1574d8194b33f74cd3021504a68a40cba0f2a1e5",
+      "evidence": [
+        {
+          "acceptance_id": "B-08:AC-01",
+          "revision": "1574d8194b33f74cd3021504a68a40cba0f2a1e5",
+          "result": "pass",
+          "check": "Ran local and managed pwd and listed a real Docker bind mount after isolation preflight.",
+          "artifact": "docs/reports.json#/B-08/01"
+        },
+        {
+          "acceptance_id": "B-08:AC-02",
+          "revision": "1574d8194b33f74cd3021504a68a40cba0f2a1e5",
+          "result": "pass",
+          "check": "Rejected mkdir and shell on all routes, verified a Docker write denial and blocked missing controls before setup.",
+          "artifact": "docs/reports.json#/B-08/01"
+        },
+        {
+          "acceptance_id": "B-08:AC-03",
+          "revision": "1574d8194b33f74cd3021504a68a40cba0f2a1e5",
+          "result": "pass",
+          "check": "A disabled sandbox returned IsolationUnavailable without acquiring a workspace.",
+          "artifact": "docs/reports.json#/B-08/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
