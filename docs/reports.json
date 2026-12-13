@@ -253,5 +253,26 @@
         }
       }
     }
+  },
+  "B-07": {
+    "01": {
+      "title": "Allocate managed and external workspaces",
+      "revision": "115e5f071abd8078b7c3ef6882bb41dbfda2e4bb",
+      "context": "macOS, Node 24.22.2, Git 2.55.0, disposable repositories. TESSERA_TEST_POSTGRES=1 bun run check passed 104 tests including six allocation cases. Independent re-review: APPROVE. External support is limited to linked worktrees outside the registered checkout. Assumes stable local storage and confirmed writer termination before release. Ambiguous creation and abandoned locks require reconciliation.",
+      "criteria": {
+        "B-07:AC-01": {
+          "result": "pass",
+          "observations": "In a disposable repository, reject refused an untracked draft, an incorrect commit and an unapproved input failed before creation, and committed-only checked out the requested detached HEAD without the draft or ignored file. Only requested CI was passed. A new commit in the managed tree allowed renewal while retaining its original base."
+        },
+        "B-07:AC-02": {
+          "result": "pass",
+          "observations": "A missing approved CI value stopped setup. Retrying preserved a note in a linked external worktree, left the Git worktree list unchanged through release, and retained a file added to a failed managed tree before retry. Replacing the pending checkout at the same path and base blocked recovery."
+        },
+        "B-07:AC-03": {
+          "result": "pass",
+          "observations": "Two first-use allocations of TASK-a obtained distinct paths and generation tokens. Both result files retained their own bytes and the parent status stayed clean. A second external claimant and release with a superseded generation failed. Moving a leased tree with git worktree move did not allow a second writer. Releasing the original receipt then allowed reassignment at the new path with a fresh generation."
+        }
+      }
+    }
   }
 }
