@@ -1291,7 +1291,66 @@
         "docs/specs/configuration.json#/verification/13",
         "docs/specs/configuration.json#/verification/8"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-02/01",
+      "verified_revision": "0b9be238b4a1b6523b506d429de3173506517297",
+      "evidence": [
+        {
+          "acceptance_id": "C-02:AC-01",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Decoded global and project-private layers for every documented group and resolved bindings and origins.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-02",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Checked nested freezing, serialized masking and selection inputs.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-03",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Ran two independent private routes over one shared configuration.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-04",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Compared model, budget and mandatory evidence for both developers.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-05",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Replaced a named profile for a subsequent launch.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-06",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Forced conflicting skill and tool requirements across layers.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-07",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Changed the skill folder under a module-relative alias.",
+          "artifact": "docs/reports.json#/C-02/01"
+        },
+        {
+          "acceptance_id": "C-02:AC-08",
+          "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+          "result": "pass",
+          "check": "Compared mapped and explicit routes for the same API task.",
+          "artifact": "docs/reports.json#/C-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

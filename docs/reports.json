@@ -358,5 +358,46 @@
         }
       }
     }
+  },
+  "C-02": {
+    "01": {
+      "title": "Resolve private settings and workspace profiles",
+      "revision": "0b9be238b4a1b6523b506d429de3173506517297",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran check stages separately: bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, PostgreSQL and container enabled. 152 passed including 12 settings tests, optional macOS sandbox skipped. Independent static re-review APPROVE after two corrections. Synthetic decoded layers and immutable in-memory snapshots; filesystem grants, dispatch and persistence not exercised.",
+      "criteria": {
+        "C-02:AC-01": {
+          "result": "pass",
+          "observations": "Resolved a representative setting from each group in the specification through personal and private scopes. Verified scalar, map, harness options, list replacement/extension, minimum limits, permission intersection and provenance, including rejected wider limits. The private coordinator retained project maxAttempts and approvals with project origins; the private request for two attempts was listed as rejected."
+        },
+        "C-02:AC-02": {
+          "result": "pass",
+          "observations": "Serialized snapshots omitted the synthetic runtime connection and variable values. Stage objects and check arrays were frozen. Selection receives a declared task type and optional explicit profile, without a difficulty input."
+        },
+        "C-02:AC-03": {
+          "result": "pass",
+          "observations": "The same shared project decoded once produced alpha/build-alpha and beta/build-beta routes. The serialized shared configuration remained identical."
+        },
+        "C-02:AC-04": {
+          "result": "pass",
+          "observations": "Independent private inputs yielded alpha with a 400-token context and beta with 800. Both retained the shared lint check despite empty private checks. A same-name private route replacement retained profile-level security checks, owner and ship approvals, one attempt and a two-call ceiling."
+        },
+        "C-02:AC-05": {
+          "result": "pass",
+          "observations": "Replacing search with a new coordinator and benchmark stage affected only the next resolution. The earlier snapshot kept define-relevance-and-query-set."
+        },
+        "C-02:AC-06": {
+          "result": "pass",
+          "observations": "Required review versus disabled review returned Denied with both private and parent filenames. Required build versus parent denial also failed before any dispatch. With unrelated requirements in other.jsonc, only need.jsonc and deny.jsonc were cited for review."
+        },
+        "C-02:AC-07": {
+          "result": "pass",
+          "observations": "Only paths.skills changed. @team, declared in config/module.jsonc, resolved to project:shared/old then project:shared/new with the same required review skill. Escapes, cycles and unknown variables failed."
+        },
+        "C-02:AC-08": {
+          "result": "pass",
+          "observations": "API mapped to integration. Explicit search won for the same task and stayed frozen even with a benchmark profile available. No runtime observation channel can switch an existing snapshot."
+        }
+      }
+    }
   }
 }
