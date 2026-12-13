@@ -102,3 +102,29 @@ for that exact identity and actor after preflight. Pass `undefined` on denial
 or revocation. A new approval cannot update an existing run's lock. Only
 SDK 1 executes. Compilation and invocation use the same checked string.
 Failures retain the original lock without source, input or exception text.
+
+## Typed tools
+
+[Register tools](tools.ts) as groups of trusted descriptors bound to a
+built-in Effect, fixed script runner or external AbortSignal adapter.
+Use strict JSON wire schemas. Script stdout is a single JSON value.
+Pass only approved implementations; the agent supplies an ID and JSON
+input, never a command, transport endpoint or permission. The script owner
+must confine execution, bound streams and terminate children on interruption.
+
+Call `startStage` once per actor, project, revision, access scope and
+environment. Supply a resolved role-specific optional list and mandatory
+calls from trusted policy. Mandatory calls run in order before the optional
+interface exists. Keep `results` with the harness; a completed operation
+may report a failed check. Evaluation and dispatch gates consume that
+evidence. Expose only `tools` and `invoke` to the agent.
+
+`authorize` must check current authority over the exact request, including
+the target resource. Denial blocks lookup and delivery. Cache only pure
+optional observations within the stage, keyed by fixed binding and exact
+JSON input. Never mark writes or live observations pure. Each execution
+consumes one slot, including replays and cache hits. `bytes` caps each wire
+payload; `timeoutMs` limits each call to the smaller stage or tool deadline.
+Effect interruption is cooperative. An abort signal does not confirm remote
+termination. Adapters own durable intent and reconciliation for external
+effects; this runner does not retry.
