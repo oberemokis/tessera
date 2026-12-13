@@ -35,3 +35,24 @@ The outbox records pending delivery; consumers must read committed rows.
 
 Run `TESSERA_TEST_POSTGRES=1 bun run check` with Docker for the live tests.
 They create disposable PostgreSQL databases, one per test.
+
+## Local task status
+
+Use [readStatus](postgres-status.ts) and `repairStatus` with an authorized
+project and run ID and the [verified state directory](../workspace/roots.ts).
+Each run has one owner-only JSON file named by a hash of both IDs. It holds
+the schema version, run cursor, ordered history and one task status per
+execution. Completed executions survive worktree removal.
+
+On startup and after committed outbox notifications, call `repairStatus`.
+It locks the run, replays the full retained journal, checks the outbox links
+and replaces a missing or mismatched file by same-directory rename.
+No delivery flags are consumed. Resume `notificationsAfter` from the last
+acknowledged sequence for that run. Consumers persist their own cursors;
+external delivery is not exactly once.
+
+`current` is a point-in-time comparison. `degraded` means repair is needed;
+lag is the number of missing events when measurable. `stale` means the
+database could not be checked. Use `readOffline` if SQL initialization
+itself fails. All views are read-only: dispatch requires a separate authorized
+database operation. The projection is rebuildable, not a backup.

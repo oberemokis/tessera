@@ -13,7 +13,11 @@ type Database = ManagedRuntime.ManagedRuntime<
 
 export function postgresSuite(
   name: string,
-  suite: (fixture: { database: () => Database; reconnect: () => Promise<void> }) => void,
+  suite: (fixture: {
+    database: () => Database;
+    reconnect: () => Promise<void>;
+    disconnectDatabase: () => void;
+  }) => void,
 ) {
   describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")(name, () => {
     const password = randomUUID();
@@ -83,6 +87,22 @@ export function postgresSuite(
 
     suite({
       database: () => db,
+      disconnectDatabase() {
+        docker(
+          "exec",
+          container,
+          "psql",
+          "-U",
+          "postgres",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-c",
+          `alter database ${database} allow_connections false`,
+          "-c",
+          `select pg_terminate_backend(pid) from pg_stat_activity where datname='${database}'`,
+        );
+      },
+
       async reconnect() {
         await db.dispose();
         db = connect(port, database);
