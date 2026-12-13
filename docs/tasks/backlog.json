@@ -818,7 +818,45 @@
         "docs/specs/progress.json#/verification/5",
         "docs/specs/progress.json#/verification/9"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-06/01",
+      "verified_revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+      "evidence": [
+        {
+          "acceptance_id": "B-06:AC-01",
+          "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+          "result": "pass",
+          "check": "Verified atomic replacement, replay and run-scoped notification cursors.",
+          "artifact": "docs/reports.json#/B-06/01"
+        },
+        {
+          "acceptance_id": "B-06:AC-02",
+          "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+          "result": "pass",
+          "check": "Isolated write failure from PostgreSQL connection loss; both views deny dispatch.",
+          "artifact": "docs/reports.json#/B-06/01"
+        },
+        {
+          "acceptance_id": "B-06:AC-03",
+          "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+          "result": "pass",
+          "check": "An exact snapshot became stale on outage. Failed writes retained one event of lag until repaired.",
+          "artifact": "docs/reports.json#/B-06/01"
+        },
+        {
+          "acceptance_id": "B-06:AC-04",
+          "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+          "result": "pass",
+          "check": "Reconnected after commit, rebuilt missing and torn snapshots, and checked unique ordered history.",
+          "artifact": "docs/reports.json#/B-06/01"
+        },
+        {
+          "acceptance_id": "B-06:AC-05",
+          "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+          "result": "pass",
+          "check": "Read terminal task status offline after removing a detached worktree with a clean parent.",
+          "artifact": "docs/reports.json#/B-06/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },

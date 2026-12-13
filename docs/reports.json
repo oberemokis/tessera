@@ -224,5 +224,34 @@
         }
       }
     }
+  },
+  "B-06": {
+    "01": {
+      "title": "Project recoverable task status to local files",
+      "revision": "e11288bc4e33ae78d7e1e8fc563752f4a77e4905",
+      "context": "macOS, Node 24.22.2, PostgreSQL 18.7 in Docker. TESSERA_TEST_POSTGRES=1 bun run check passed 98 tests including five projection cases. Independent re-review: APPROVE. Recovery simulated by reconnect and file damage, not host power loss. Subscribers retain their own cursors.",
+      "criteria": {
+        "B-06:AC-01": {
+          "result": "pass",
+          "observations": "Projected running and cancelled executions from committed journal and outbox pairs. A missing journal sequence and a redirected file were rejected. A same-directory temporary file is synced and renamed. During interrupted publication a competing SELECT FOR UPDATE SKIP LOCKED could not acquire the run until the delayed write finished."
+        },
+        "B-06:AC-02": {
+          "result": "pass",
+          "observations": "Injected ENOSPC at the temporary file writer. Separately disabled connections to a disposable database and terminated existing backends. The stale snapshot remained readable; the projection exposes no dispatch capability."
+        },
+        "B-06:AC-03": {
+          "result": "pass",
+          "observations": "After the write fault the original bytes were unchanged and a separate read remained degraded at lag 1. Repair returned current at lag 0. Both read and repair returned stale with dispatch false during database loss."
+        },
+        "B-06:AC-04": {
+          "result": "pass",
+          "observations": "Simulated interruption by reconnecting after a committed start without a file. After a second event, truncated JSON and ran two repairs. History contained sequences 1 and 2 once each; cursor 1 yielded only EVENT-end and cursor 2 yielded nothing."
+        },
+        "B-06:AC-05": {
+          "result": "pass",
+          "observations": "Seeded a committed cancellation in a fixture transaction. Removed the Git worktree after repair and read TASK-a as cancelled without SQL. Parent git status including untracked files was empty."
+        }
+      }
+    }
   }
 }
