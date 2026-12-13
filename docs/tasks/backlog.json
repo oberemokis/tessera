@@ -2995,7 +2995,24 @@
       ],
       "review_focus": "Test schema compatibility, malformed requests, stale versions, permission failures and identical retries against a running server.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-02/01",
+      "verified_revision": "ff14da7829ebaf38230022c34f2f7ea4531baa2e",
+      "evidence": [
+        {
+          "acceptance_id": "F-02:AC-01",
+          "revision": "ff14da7829ebaf38230022c34f2f7ea4531baa2e",
+          "result": "pass",
+          "check": "Request /openapi.json on TCP and IPC. Compare all seven v1 routes with the public schema and exercise the generated Effect client and shared Operations on a running server.",
+          "artifact": "docs/reports.json#/F-02/01"
+        },
+        {
+          "acceptance_id": "F-02:AC-02",
+          "revision": "ff14da7829ebaf38230022c34f2f7ea4531baa2e",
+          "result": "pass",
+          "check": "Send malformed, concurrent and stale commands. Revoke the task grant during preparation, approval lookup and a run lock wait. Change role, approval and profile access. Reconnect to PostgreSQL to inspect denials, receipts and audit history. Force receipt and audit failures.",
+          "artifact": "docs/reports.json#/F-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },

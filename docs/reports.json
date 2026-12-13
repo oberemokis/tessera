@@ -870,5 +870,22 @@
         }
       }
     }
+  },
+  "F-02": {
+    "01": {
+      "title": "Publish the Effect HTTP API and OpenAPI contract",
+      "revision": "ff14da7829ebaf38230022c34f2f7ea4531baa2e",
+      "context": "macOS arm64, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and disposable PostgreSQL 18.7 (postgres:18.7-alpine). Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and startVitest with envDir false, maxWorkers 1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Type checking, lint and formatting passed. Verified 56 tasks and 195 criteria. All 69 targeted tests passed in local-api.test.ts, guided.test.ts, state/postgres.test.ts and state/postgres-approvals.test.ts. The full run passed 434 tests in 38 files, including 40 running-server API cases. Windows named pipes were not tested. One optional macOS sandbox test was skipped. All 21 links in the API and state READMEs resolved. Independent read-only review of the implementation and tests: APPROVE, tree 937b52cd04a46033cda1d65f687d64bd09cd92b4.",
+      "criteria": {
+        "F-02:AC-01": {
+          "result": "pass",
+          "observations": "Authenticated GET /openapi.json returned 200 on loopback TCP and the Unix socket. A request without a credential returned 401. The TCP document matched OpenAPI 3.1.0, bearer authentication, seven v1 routes, required inputs, action choices, conflicts and binary responses. The Effect client started an execution, read its plan, status and public settings, approved or rejected plans, paused, resumed, cancelled and retrieved the exact artifact bytes. A direct Operations retry returned the same start receipt as HTTP."
+        },
+        "F-02:AC-02": {
+          "result": "pass",
+          "observations": "Malformed JSON, extra properties, incompatible schema versions and invalid IDs returned 400. Oversized bodies returned 413 and unsupported media returned 415. Status and plan accepted 128-character IDs. Competing decisions at one cursor produced one success and one 409 version conflict. Reusing a key with changed input returned 409. Two operators used the same key independently. The migration preserved a pending approval. After concurrent starts, cancellation at cursor 5 and reconnect, retries returned the original results with one execution, five receipts and one intent. Committed denials stayed denied. A refusal without a transition left its key free. Revoking only the task grant returned 403 for an unknown profile, a new start during approval lookup, a receipt replay, conflicts on either task and a version conflict after a row lock wait. The denial survived reconnect with the affected task and policy. Removing write capability during approval lookup also returned 403. These denied starts left no execution, approval or receipt and the key worked after recovery. Role loss hid existing and absent targets, stale versions, receipts and journal-only conflicts. Hidden artifacts returned 404. Denials identified the authenticated actor and project. A stale launch denial kept its submitted request ID. A former approver received 403 on current and stale decisions, retries and key conflicts. The assigned approver could reject without write access. Changing the live approval ID kept the revocation linked to the consumed approval and operation. Decisions and controls had their own audit entries before replay. When PostgreSQL rejected the approval audit, the server returned 503. The plan stayed pending with no new intent or receipt. Retrying succeeded once. Replay audit failure withheld the ticket, and a failed receipt insert rolled back the start."
+        }
+      }
+    }
   }
 }
