@@ -36,6 +36,25 @@ The audit trail keeps scoped IDs and stable reason codes independently of
 run events. A project auditor can query by request ID. Keep database access
 private to the adapter. No automatic deletion policy is assumed.
 
+## Credential boundaries
+
+Persist only a validated [reference](secrets.ts), for example
+`{"owner":"harness","id":"build"}`. Use opaque aliases assigned by trusted
+configuration. Never build aliases from credentials or accept storage paths
+from a task. A runtime reference stays with its native credential manager.
+
+At composition time bind [localSecrets](local-secrets.ts) to one authenticated
+operation, its allowed aliases, an environment record and a trusted consumer.
+The authorization callback checks current policy for that actor, operation,
+target and alias before lookup and again before use. Bound callbacks must
+finish promptly. Use `macKeychain()` for macOS generic passwords. Other
+platforms must supply their own reader; there is no fallback to another source.
+
+Read the redacted value only inside the consumer. Honor cancellation, keep
+plaintext out of telemetry and return no private result. The handle is revoked
+on exit; this cannot erase copies retained by the consumer. A failed operation
+may already have taken effect. Reconcile before any retry.
+
 ## Responsibilities
 
 - Decide whether an action is allowed for a task, agent and workspace.
