@@ -105,7 +105,24 @@
       ],
       "review_focus": "Publish one valid and one invalid history for a sequential task, including terminal states and approval.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports/A-02-01.md",
+      "verified_revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
+      "evidence": [
+        {
+          "acceptance_id": "A-02:AC-01",
+          "revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
+          "result": "pass",
+          "check": "Strict wire decoding rejected mixed identities and malformed payloads.",
+          "artifact": "docs/reports/A-02-01.md"
+        },
+        {
+          "acceptance_id": "A-02:AC-02",
+          "revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
+          "result": "pass",
+          "check": "Sequential histories preserved terminal outcomes and rejected invalid approval reuse.",
+          "artifact": "docs/reports/A-02-01.md"
+        }
+      ],
       "scope": "planned",
       "area": "A"
     },
