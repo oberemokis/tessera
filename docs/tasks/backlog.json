@@ -1129,7 +1129,24 @@
       ],
       "review_focus": "Inject interrupted writes, missing objects and access revocation; prevent advancement on unavailable mandatory evidence and collect only unreferenced objects.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-10/01",
+      "verified_revision": "800b32fb0e9b5aa87000f081ac27d2a61a09d9d0",
+      "evidence": [
+        {
+          "acceptance_id": "B-10:AC-01",
+          "revision": "800b32fb0e9b5aa87000f081ac27d2a61a09d9d0",
+          "result": "pass",
+          "check": "Verified owner-scoped SHA-256 storage, byte recovery, retention and atomic journal pins.",
+          "artifact": "docs/reports.json#/B-10/01"
+        },
+        {
+          "acceptance_id": "B-10:AC-02",
+          "revision": "800b32fb0e9b5aa87000f081ac27d2a61a09d9d0",
+          "result": "pass",
+          "check": "Tested interrupted upload, missing and corrupt evidence, revocation and concurrent collection.",
+          "artifact": "docs/reports.json#/B-10/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },

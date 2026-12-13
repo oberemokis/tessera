@@ -320,5 +320,22 @@
         }
       }
     }
+  },
+  "B-10": {
+    "01": {
+      "title": "Store protected evidence artifacts by content identity",
+      "revision": "800b32fb0e9b5aa87000f081ac27d2a61a09d9d0",
+      "context": "macOS, Node 24.22.2, PostgreSQL 18.7 in Docker. TESSERA_TEST_CONTAINER=1 TESSERA_TEST_POSTGRES=1 bun run check passed 126 tests including nine evidence tests; optional live macOS sandbox skipped. Independent re-review: APPROVE. Tested in-memory bytea uploads and transaction interruption, not host power loss or streaming.",
+      "criteria": {
+        "B-10:AC-01": {
+          "result": "pass",
+          "observations": "Read back a 1 MiB object byte-for-byte after reconnect. A different project and an ungranted reader could not read it. Re-upload did not shorten retention. An injected pin constraint failure rolled back the start; the same request succeeded after removing the fault. Replaying a changed reference list failed."
+        },
+        "B-10:AC-02": {
+          "result": "pass",
+          "observations": "Interrupted a transaction after upload and found no object. A missing second input prevented publication and left the first collectible. Damaged bytes blocked reads and further starts. Revocation blocked reads, replay and the next start. Expired pinned objects survived collection, including after revocation. A concurrent start and sweep left no dangling reference. With a publication transaction held open, collection skipped the object and a concurrent revocation failed under lock timeout; revocation succeeded after commit. A single sweep removed 65,536 expired objects and a second removed none."
+        }
+      }
+    }
   }
 }
