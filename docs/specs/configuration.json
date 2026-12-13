@@ -31,12 +31,12 @@
       "project": "Proposed private file: .harness/local/config.jsonc under the owning project root. Resolve the same file from every linked worktree. Keep shared defaults in orchestrator.jsonc.",
       "scope": "Use the same settings schema for all 18 groups and harness-specific options, including models, language, skills, context sources, budgets, compaction, approvals, tools and ADE preferences.",
       "resolution": "Apply precedence to preferences only. Mandatory evidence, project restrictions and parent limits remain binding. Show the effective value, origin, rejected overrides and reason without exposing secrets.",
-      "continuity": "Resolve settings in the harness, not independently in each client. Persist a private resolved snapshot per run. A changed preference affects new runs; recheck current permissions on resume."
+      "continuity": "Resolve settings in the harness, not independently in each client. Persist a private resolved snapshot per run. A changed preference affects new runs. Recheck current mandatory controls on resume and before dispatch. Apply stricter restrictions immediately; block if the frozen route cannot meet them. Relaxation cannot widen an active grant."
     },
     "workspaceProfiles": {
       "identity": "A named workspace profile describes how a developer works. The execution workspace is where a task runs. Reuse a profile across worktrees; changing the profile does not create, move or delete a worktree.",
       "classification": "Profiles describe the work and how to verify it. The same feature may involve wiring an API, evaluating search results, validating a statistical method or comparing performance. These are examples developers can combine, not ranked levels.",
-      "selection": "Resolve an explicit developer choice first, then a developer-configured task type mapping, private project default and shared default. Use only declared task types. Show the source and stages before launch. Ask for a profile if none applies; reject unknown references.",
+      "selection": "Before applying the selected profile, resolve an explicit developer choice, then a developer-configured task type mapping, then the effective default (private project, explicit personal, shared project, user default in descending priority). A profile cannot select itself or redirect selection. Use only declared task types. Show the source and stages before launch. Ask for a profile if none applies; reject unknown references.",
       "orchestrator": "Bind one registered coordinator and configure its planning strategy, delegation, autonomy, concurrency, retry limits and approval points. An optional planning agent may propose steps; the platform validates transitions and retains execution ownership.",
       "stages": "Start from a template or define an ordered workflow. Add, replace, reorder or disable optional stages by stable ID. Bind a harness, agent, tool or human decision to each step. Declare required inputs, outputs, context, activation conditions, completion checks and bounded failure routes.",
       "validation": "Preview the resolved steps and their origins before dispatch. Reject duplicate IDs, missing producers, invalid ordering, unbounded loops and routes that bypass mandatory checks or approvals. A skipped step cannot satisfy a required input.",
@@ -107,6 +107,7 @@
       "profiles": "Select scenario defaults. Detect inheritance cycles.",
       "overrides": "Replace only permitted values explicitly."
     },
+    "trust": "Read declarative metadata without running project code. Resolve executable bindings, imports and symlinks against trusted roots and explicit grants before setup. A checkout cannot authorize its own scripts, native connections or policy changes.",
     "merge": "Override ordinary scalars; combine named components by ID. Require explicit replacement or extension of workflows, lists and instructions. Union mandatory checks and denials, intersect permissions and apply the tightest remaining limits.",
     "paths": "Resolve each relative path from its declaring config. Distinguish project root, module root, execution workspace and user config. Reject unknown variables, alias cycles and ambiguous IDs. Resolve module-specific rules per affected path, then evaluate cross-module changes.",
     "settings": {
@@ -116,7 +117,15 @@
       "models": ["aliases", "provider", "variant", "routing", "fallback", "requiredCapabilities"],
       "runtime": ["adapter", "connection", "isolation", "requiredCapabilities"],
       "instructions": ["sources", "templates", "variables", "examples"],
-      "skills": ["required", "automatic", "onDemand", "disabled", "options"],
+      "skills": [
+        "required",
+        "automatic",
+        "recommended",
+        "onDemand",
+        "manual",
+        "disabled",
+        "options"
+      ],
       "tools": ["toolsets", "required", "agentAccessible", "limits"],
       "context": ["sources", "ranking", "compression", "tokenBudget", "inheritance"],
       "memory": ["readScopes", "writeScopes", "retention", "validation"],
@@ -185,12 +194,15 @@
       "Apply policy and budget constraints. Reject missing requirements, unsupported hard limits and incompatible bindings.",
       "Expose a preview with the source of each value. Lock external dependencies and snapshot resolved settings, versions and local content identities per run. Keep secrets as references."
     ],
+    "retryAccounting": "In the examples maxAttempts includes the initial attempt per stage. Restart, reconnection and replay preserve counters. Correction loops and child runs also consume shared run limits.",
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "A project adds a setup command or redirects an allowed path outside its root. Preflight blocks unauthorized execution before any setup runs.",
+    "Access is revoked between attempts. The original profile remains visible but cannot restore the grant.",
     "Two developers select different coordinators and stage sequences for the same project. Neither selection changes the other developer's run or tracked configuration.",
     "The developer can run the same feature with integration or search. An explicit selection overrides the API mapping. Discovering unexpected performance issues does not switch the run to benchmark.",
-    "A guided run pauses for plan approval before implementation and remains paused after a profile edit and client switch.",
+    "A guided run waits for plan approval before implementation and remains waiting after a profile edit and client switch.",
     "Disabling a producer of required input or bypassing mandatory review fails preflight with the affected stage ID.",
     "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
     "The same developer sees identical effective run settings in OpenCode and Orca after reconnecting from a linked worktree.",

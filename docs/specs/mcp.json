@@ -27,22 +27,24 @@
     "youtrack": {
       "read": "Resolve an issue key or URL against the configured instance and project. A search returning multiple candidates requires explicit disambiguation. Read description, relevant custom fields, paginated comments and required linked issues within scope and budget.",
       "analysis": "Produce a task brief with cited requirements, acceptance examples, dependencies, contradictions and missing decisions. Separate proposed criteria from source statements. A comment cannot silently replace a requirement.",
-      "handoff": "Link claims to issue and comment IDs when available, otherwise to retained content hashes. Recheck source freshness before dependent decisions. Preserve the prior brief and surface material changes for resolution."
+      "handoff": "Link claims to issue and comment IDs when available, otherwise to retained content hashes. Check for edits across pages and recheck source freshness before dependent decisions. If a consistent required view cannot be established, report the gap. Preserve the prior brief and surface material changes for resolution."
     },
     "gitlab": {
       "repository": "Resolve a project and merge request or ref to an exact commit. Read relevant files, diffs and tests at that revision. Report coverage gaps, including truncated responses. A linked repository must match an allowed project.",
       "pipeline": "Resolve an explicit pipeline ID or inspect project or merge request pipelines. Match the expected SHA, source and ref or merge request context. Distinguish merge-result commits from branch heads. Surface ambiguous matches. Local unpushed edits are not covered by remote CI.",
-      "jobs": "Read all required job pages and authorized downstream pipelines. Preserve pipeline and job IDs, attempts, stage, status and allowed failures. Attach only bounded, redacted diagnostic excerpts. Separate observed failure from inferred cause.",
+      "jobs": "Read all required job pages and authorized downstream pipelines. Recheck pipeline identity, status and job attempts after pagination. If retries change the observed set, refresh within budget or report inconsistent evidence. Preserve pipeline and job IDs, attempts, stage, status and allowed failures. Attach only bounded, redacted diagnostic excerpts. Separate observed failure from inferred cause.",
       "outcome": "Observe by stable ID with bounded polling and a deadline. Record pending, running, manual, skipped, canceled and failed states distinctly. Require successful completion and the configured job evidence for a passing CI gate. Missing or inaccessible evidence is inconclusive; a diagnosis may succeed by explaining a failed build."
     },
     "pipelineControlProposal": {
       "actions": ["run", "retry", "cancel"],
       "authority": "Expose separate typed actions to the workflow, never a generic write tool to a research agent. Enforce action, project, ref, inputs and any required approval at dispatch. If the adapter cannot enforce these constraints, refuse dispatch.",
-      "dispatch": "Persist the operation ID, action, sanitized input identity, expected revision and target before dispatch. Run targets a branch or tag; retry and cancel require an existing pipeline ID. Check the returned project, pipeline ID and SHA. A moved ref can start a different build; never count it as evidence for the intended revision.",
+      "dispatch": "Persist the operation ID, action, sanitized input identity, expected revision and target before dispatch. Run targets a branch or tag; retry and cancel require an existing pipeline ID. Check the returned project, pipeline ID and SHA. If authorization requires an exact SHA, refuse a ref-only operation unless the provider can enforce that condition. For authorized moving refs record the actual SHA; a mismatched build cannot validate the intended revision.",
       "recovery": "Persist observed IDs and resume observation after restart. On an ambiguous response reconcile with provider evidence; if attribution is uncertain, block rather than repeat the action. Confirm cancellation remotely. Stopping observation does not cancel shared CI."
     }
   },
   "verification": [
+    "An issue changes during comment pagination or a job is retried during collection. Do not combine inconsistent pages into a passing verdict.",
+    "An approval binds one commit but the provider accepts only an unguarded branch name. Refuse the launch even if the latest lookup still matches.",
     "A later comment conflicts with the issue description. Preserve both citations and block the dependent decision.",
     "A connected server with an empty pipeline list, an inaccessible project and a failed pipeline produce different reports.",
     "A green pipeline for another SHA or a missing required downstream job cannot satisfy the gate.",

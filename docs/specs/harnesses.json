@@ -13,7 +13,7 @@
     "deployment": "Local headless modular monolith with an API. OpenCode service mode is the first execution runtime. No client owns domain state.",
     "clientContract": {
       "commands": "Start with a request ID, attach by execution ID, inspect context gaps and evidence, submit a versioned decision, pause, resume and cancel. Deduplicate commands and reject stale decisions.",
-      "progress": "Read a snapshot and last event sequence, then replay events after that cursor. Refresh the snapshot on a gap. Disconnecting a client does not cancel the run.",
+      "progress": "Read a consistent snapshot and its per-run event cursor, then replay events after that cursor. Refresh the snapshot on a gap. Disconnecting a client does not cancel the run.",
       "openCode": "Adapt the chat or plugin to the common API. Keep client identity separate from the OpenCode service session that performs a stage.",
       "orca": "First test a harness CLI in an Orca terminal against the same local API. Evaluate Orca CLI worktree discovery for attachment. Bind an existing workspace to one owner; do not start a competing Orca coordinator.",
       "capabilities": "Negotiate workspace ownership, decision prompts, event delivery and cancellation. Report unsupported operations explicitly. Keep product execution IDs separate from ADE terminal, worktree and session IDs.",
@@ -61,6 +61,10 @@
         "result": "Changeset bound to a workspace snapshot"
       },
       {
+        "harness": "documentation",
+        "result": "Proposed documentation and specification updates included in the candidate"
+      },
+      {
         "harness": "testing",
         "result": "Structured outcomes and diagnostic artifacts"
       },
@@ -73,21 +77,18 @@
         "result": "Criterion-by-criterion verdict for the candidate"
       },
       {
-        "harness": "documentation",
-        "result": "Validated updates to accepted project knowledge"
-      },
-      {
         "harness": "delivery",
         "result": "Integration outcome for the target revision under project policy"
       }
     ],
-    "composition": "Select only stages needed for the objective. Bind child inputs and outputs explicitly. Declare required and optional children, activation rules, cancellation and failure propagation. A failed required child blocks success.",
+    "composition": "Select only stages needed for the objective. Bind child inputs and outputs explicitly. Declare required and optional children, activation rules, cancellation and failure propagation. A failed required child blocks success. Link each child run to the parent execution and stage. Reuse that link on recovery. Settle reserved resources once, only after outstanding effects are reconciled.",
     "bounds": "Cap depth, total children, parallelism, time, cost and corrections across the whole run. Reserve child allocations from the remaining parent budget. Children can only narrow permissions.",
     "context": "Build a role-specific packet from the request, specifications, changes, references, approved memory and previous artifacts. Rank, deduplicate and fit within the token budget; report missing required material.",
     "memory": "Keep reusable observations with source, scope and freshness. Admit validated knowledge to project memory explicitly. Current sources outrank old observations; execution progress belongs to state.",
     "feedback": "Agree criteria before generation. Return failing evidence for bounded correction. Stop on repeated failures without progress. Use an independent session or evaluator where required."
   },
   "verification": [
+    "Restart after a required child starts but before its parent receives the response. Reattach to the same child and reservation; do not allocate another.",
     "A valid study that refutes its hypothesis can satisfy a request to investigate it. The same evidence cannot satisfy a requirement to demonstrate an improvement.",
     "Changing the query set between baseline and candidate makes a paired search comparison inconclusive. Retain both result sets and their identities.",
     "Start in OpenCode, disconnect during review and attach from Orca. Observe the same context version, workspace, evidence and outstanding decision. Answer it once; a stale duplicate cannot advance the run.",

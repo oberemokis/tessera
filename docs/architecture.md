@@ -15,11 +15,12 @@ Specialized harnesses compose existing module responsibilities: workflows
 describe the procedure, tools collect measurements, evaluation checks evidence
 and domain rules decide whether the result meets the objective.
 
-The first integration targets OpenCode 2.4.x in service mode. In this route a
+The first agent integration targets OpenCode 2.4.x in service mode. In this route a
 user directs work from the main OpenCode chat, while a separate long-lived
 harness process coordinates task sessions, workspaces, human decisions and recovery.
-The OpenCode plugin is loaded by directory path from the user's global
-OpenCode configuration.
+The proposed plugin loads by directory path from the user's global OpenCode
+configuration. Orca is another client target for the same API. The diagram
+shows the OpenCode route; deterministic stages need no agent session.
 
 ```text
 User / OpenCode client
@@ -42,9 +43,10 @@ hosts the harness, and Docker Compose hosts PostgreSQL. DBOS runs inside the
 harness process; it does not require a separate server or cloud account.
 See [local setup](development.md) and [decisions](decisions.md).
 
-OpenCode owns in-session agent execution, tools and context. The harness owns
-cross-session coordination. `runtime` means the execution adapter module;
-it does not contain the entire harness process.
+OpenCode manages its live session, including native tools and compaction.
+The harness owns mandatory inputs, durable context references, checks and
+cross-session coordination. A session transcript cannot replace those records.
+`runtime` means the execution adapter module, not the entire harness process.
 
 [Project MCP and agent context](mcp.md) defines external information gathering:
 OpenCode owns project MCP connections, research agents collect evidence, and

@@ -48,10 +48,11 @@ credentials, not an MCP connection.
 ## Projects and worktrees
 
 Bind a task to its registered project and repository; a worktree is an execution
-location, not a new configuration owner. At attempt creation, record a sanitized
-configuration snapshot and revision together with the selected source and tool
-profiles. Do not silently adopt configuration changes midway through an attempt.
-Revoked credentials or access still take effect; a snapshot grants no access.
+location, not a new configuration owner. Freeze sanitized settings, source
+bindings and tool profiles with the run. Each attempt references that snapshot
+and records the effective account, capabilities and configuration revision.
+Check for drift and revoked access before dispatch, including retries. Block
+incompatible changes; a snapshot grants no access.
 
 The workspace adapter prepares the execution directory; the runtime adapter
 checks the effective OpenCode connections and permissions for that directory.
@@ -147,8 +148,9 @@ MCP write operations are not part of this information-gathering slice.
 The [2026-12-02 proof of concept](mcp-poc.md) verified live research, native and
 Code Mode readers, directory-local configuration behavior, partial failures
 and completed-artifact reattachment on OpenCode 2.4.3. It did not complete all
-shipping gates below. The SDK has since moved to 2.5.1; service compatibility
-needs revalidation.
+shipping gates below. The SDK and plugin have since moved to 2.5.1. Verify the
+remote `@opencode/client` against the actual service; importing the embedded
+SDK does not exercise that boundary.
 
 The OpenCode 2.4.1 declarations inspected during the proof of concept exposed:
 
@@ -163,7 +165,7 @@ These sources establish available interfaces, not tested isolation guarantees.
 Dynamic connection mutation APIs are experimental; do not make them a baseline
 dependency before proving their semantics and lifecycle.
 
-Before shipping this path, demonstrate on the pinned OpenCode service:
+Before shipping, pin a service build and demonstrate with the remote client:
 
 1. Two projects and their worktrees use the intended connections and accounts,
    including existing global settings and ignored local configuration.

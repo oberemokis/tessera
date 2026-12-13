@@ -91,13 +91,14 @@
     "changeLifecycle": [
       "Keep proposed deltas, rationale, design, task dependencies and verification plans separate from accepted specifications.",
       "Agree scope and observable criteria before generating changes. Link the run to the exact input revision.",
-      "Develop, test and review against the proposal. Report passed, failed and unverified criteria separately.",
-      "After acceptance, integrate the approved specification delta with the implementation. Preserve superseded decisions and rationale. Keep transient and completed task statuses out of Git."
+      "Develop, test and review against the proposal. Report passed, failed and inconclusive criteria separately. Record skipped or unrun checks as coverage gaps.",
+      "For delivery, integrate the verified specification delta and implementation together. Any subsequent edit creates a new candidate requiring verification. Preserve superseded decisions and rationale. Keep transient and completed task statuses out of Git."
     ],
     "editing": "Use JSON Pointer (RFC 6901) and JSON Patch (RFC 6902) with an expected content hash. Validate affected schemas and references as a set before publication. Review semantic changes, not only syntax.",
     "drift": "Check duplicate IDs, broken links, required evidence mappings and declared boundaries. Compare observed exports, imports and state transitions with specifications. Flag differences for a decision: correct the implementation or propose a spec change. Never turn observed behavior into a rule automatically."
   },
   "verification": [
+    "A documentation change after acceptance creates a new candidate. The original verdict remains historical and cannot authorize publication.",
     "Renaming a file and updating its mapping preserves ID-based queries.",
     "Two worktrees on the same commit with different local specifications return different context.",
     "Rebuilding the knowledge index from Git restores specifications, not local execution history.",

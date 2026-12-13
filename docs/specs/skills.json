@@ -28,7 +28,7 @@
       "Resolve required skills and tools. Detect incompatible versions, missing requirements, cycles and conflicting mandatory options.",
       "Compose role instructions within the context budget. Load relevant references progressively and report why each skill was selected."
     ],
-    "modes": ["required", "automatic", "recommended", "on-demand", "manual", "disabled"],
+    "modes": ["required", "automatic", "recommended", "onDemand", "manual", "disabled"],
     "example": {
       "task": "Review a TypeScript change using Effect 4",
       "shared": ["code-review", "ts-review-protocol"],
@@ -40,7 +40,7 @@
       },
       "projectContext": "Read current module boundaries and testing rules through documentation tools. Scope additional migration rules to affected SQL paths."
     },
-    "conflicts": "Specialize recommendations explicitly. Diagnose ambiguous prose; encode enforceable requirements in policies and checks. Discovering a script never grants execution permission.",
+    "conflicts": "Specialize recommendations explicitly. Diagnose ambiguous prose; encode enforceable requirements in policies and checks. Discovering a script never grants execution permission. A disabled required skill is a configuration conflict, not a reason to omit its instructions.",
     "improvement": "Use recurring, confirmed findings to propose project skills or deterministic checks. Compare behavior on valid and defective examples before adoption."
   },
   "verification": [

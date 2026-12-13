@@ -3,7 +3,7 @@
   "id": "platform.progress",
   "title": "Task status, evidence and recovery",
   "requirements": {
-    "local": "Persist current and completed task statuses in an ignored hidden folder inside the root project, shared by its worktrees. A committed task defines work and acceptance criteria; its execution history stays local.",
+    "local": "Persist current and completed task statuses in an ignored hidden folder inside the root project, shared by its worktrees. A task definition supplies work and acceptance criteria from a versioned project spec or a captured request; its execution history stays local.",
     "authority": "PostgreSQL owns durable domain progress. Pure domain rules determine transitions. Agent reports, runtime notifications, memory and logs are observations, not proof of completion.",
     "continuity": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects."
   },
@@ -11,12 +11,14 @@
     "identity": {
       "change": "Proposed specification delta with planned tasks and dependencies.",
       "run": "Invocation of a versioned harness and resolved configuration.",
-      "execution": "One execution of a planned task in a run. Repeating the task creates a distinct execution.",
+      "execution": "One execution of a versioned task in a run. Repeating the task creates a distinct execution.",
       "stage": "Workflow step such as implementation or review, independent of execution status.",
       "attempt": "One try at a stage. Preserve prior outcomes.",
       "session": "External runtime conversation. Record associations to attempts and workspaces, never use a session ID as an attempt ID.",
       "operation": "Stable ID for an intended external effect and its eventual outcome."
     },
+    "commands": "Authorize before lookup or replay. Scope request IDs to actor and project. Store the command identity, payload digest and result with the transition. An identical retry returns the original receipt even after the version advances. Reject key reuse with different input. Distinct commands compete on expected version.",
+    "approval": "Bind a decision to one pending request, authorized actor, action, input digest, candidate or plan, target and applicable policy. Consume once. Recheck validity at dispatch; changed scope, expiry or revocation requires a new decision.",
     "candidateStates": {
       "execution": [
         "pending",
@@ -45,6 +47,7 @@
       ],
       "evaluation": ["passed", "failed", "inconclusive"],
       "integration": [
+        "not-applicable",
         "pending",
         "ready",
         "integrating",
@@ -59,12 +62,12 @@
     "transitions": {
       "dispatch": "Move from pending to ready when prerequisites hold. Queue for resources, prepare the workspace, then run the selected stage.",
       "interruption": "Wait for a specific event or approval, pause on request, block on unresolved dependencies or ambiguity. Record a reason and required resolution. Recheck prerequisites and approval scope before resuming.",
-      "correction": "A failed check can start a bounded correction attempt while the task remains running. Record failed, skipped and inconclusive checks separately. Exhaustion follows workflow policy; it cannot produce success.",
+      "correction": "A failed check can start a bounded correction attempt while the task remains running. Record the attempt outcome before retrying; mark the stage failed only when its recovery routes end. Record failed, skipped and inconclusive checks separately. Exhaustion follows workflow policy; it cannot produce success.",
       "completion": "Require evidence for every mandatory criterion on the declared result. For code, check the same candidate revision. For studies, bind the report to the protocol, inputs, variants and observations it covers. A verified report can finish without integration. A development task can succeed before integration only if its contract ends at a verified candidate. A delivery task must prove integration.",
-      "cancellation": "Enter cancelling, request external termination and observe it. A timeout is not confirmation. Keep cancellation-unconfirmed explicit and retain the workspace until resolved.",
+      "cancellation": "If cancellation wins the version check, stop new work, propagate to owned children and request termination of owned operations. Stay cancelling with reason cancellation-unconfirmed while termination is uncertain. Record late effects without advancing to success. Preserve applied effects and the workspace for reconciliation. A prior terminal result wins over a late cancel.",
       "terminal": "Succeeded, failed and cancelled executions retain their history. Start a new linked execution for a rerun."
     },
-    "transaction": "Check expected version, deduplicate observations and persist the accepted transition, event, evidence references, pending operations and outbox record together. Order events by sequence within a run. Reject stale writes. Deliver notifications after commit.",
+    "transaction": "Check expected version, deduplicate observations and persist the accepted transition, event, evidence references, pending operations and outbox record together. Order events by sequence within a run. Use a separate projection version for aggregates spanning runs; run cursors are not globally comparable. Reject stale writes. Deliver notifications after commit.",
     "projection": {
       "root": ".harness/local/state/",
       "files": {
@@ -76,7 +79,7 @@
         "runs/<runId>/events.jsonl": "Ordered events with ID, sequence, timestamp, actor and correlation IDs.",
         "workspaces/<workspaceId>.json": "Ownership, path, base revision, lease generation and lifecycle."
       },
-      "consistency": "Project committed outbox records to files. Atomically replace each JSON snapshot; do not assume atomicity across files. Track event sequence and entity version. Detect gaps, duplicates and partial JSONL tails. Replay or rebuild from PostgreSQL after interruption. Expose lag and read authoritative state before acting.",
+      "consistency": "Project committed outbox records to files. Atomically replace each JSON snapshot; do not assume atomicity across files. Track event sequence and entity version. Detect gaps, duplicates and partial JSONL tails. Replay or rebuild from PostgreSQL after interruption. Expose lag and read authoritative state before acting. If the database is unavailable, label local reads stale and suspend new dispatch. If projection writes fail, expose degraded status and rebuild after repair.",
       "example": {
         "taskId": "TASK-001",
         "executionId": "EXEC-001",
@@ -105,15 +108,19 @@
     ]
   },
   "verification": [
+    "Lose the start response, then replay the same request. Return one run and execution. Reject the same key with a changed payload.",
+    "Two clients answer or cancel the same pending approval. Only one transition wins. A revised plan cannot use the old approval.",
+    "A child finishes after cancellation won. Retain its result for reconciliation without starting the next stage.",
+    "Database outage with a fresh-looking local snapshot permits no new dispatch. A disk-full projection failure remains visible until repair.",
     "Crash after database commit but before projection: repair missing files and emit each event once in the rebuilt history.",
     "Crash after dispatch but before saving the session ID: reconcile or block, never duplicate work blindly.",
     "Duplicate or out-of-order observations do not regress state.",
-    "A changed revision invalidates prior acceptance. A cancelled session must be confirmed before cleanup.",
+    "Prior acceptance cannot cover a changed candidate. A cancelled session must be confirmed before cleanup.",
     "Completed statuses remain locally queryable after worktree cleanup without modifying tracked specifications."
   ],
   "openQuestions": [
     "Are local files read projections only or must an export support migration to a fresh database and machine? A projection alone cannot recover Git objects, DBOS history or external sessions.",
-    "Finalize transitions for runs, attempts and sessions, event ordering, approval invalidation and retention.",
+    "Finalize run aggregation, attempt and session transitions, event retention, approval expiry and replay windows.",
     "Prove real-service correlation, cancellation and restart with modified worktrees."
   ]
 }

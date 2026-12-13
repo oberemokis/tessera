@@ -25,7 +25,7 @@ of the same task route.
 
 ## Initial vertical slice
 
-Start with one sequential workflow:
+Start with one sequential development workflow:
 
 1. Accept and validate a task and its workflow.
 2. Persist the task and the intent for its next external operation.
@@ -34,6 +34,11 @@ Start with one sequential workflow:
 5. Observe execution and persist correlated outcomes and artifact references.
 6. Evaluate the stage against its acceptance criteria.
 7. Advance, request a human decision, retry within limits, or finish.
+
+This route exercises both Git and OpenCode. In other profiles provision only
+required resources: a deterministic check can run without a session and a
+report may use an existing authorized workspace. A task may originate from a
+captured request such as a YouTrack brief without a committed task file.
 
 Worktrees, bounded retries, cancellation and reconciliation belong to the
 initial slice. DAG scheduling and parallel task execution are later extensions.
@@ -55,8 +60,9 @@ The [workspace lifecycle](specs/workspaces.json) describes in-project worktrees,
 shared root discovery, single-writer ownership and cleanup. Removing a worktree
 must not remove the task's status or the only copy of unintegrated changes.
 
-Distinguish a run, its tasks, workflow stages, execution attempts and external
-sessions. A session is not an attempt identifier. Persist the relationships
+A run fixes the profile and configuration. Each task execution in that run
+has stages; each stage can have several attempts and external operations.
+A session is not an attempt identifier. Persist the relationships
 needed to find ongoing execution after a restart.
 
 Model transitions as pure functions over state and events. Persist accepted
@@ -70,6 +76,24 @@ A single shared status enum is not yet a specified contract.
 Live notifications and logs support progress reporting, but do not replace
 durable execution records. Memory stores reusable knowledge, not authoritative
 task status.
+
+## Proposed recovery boundaries
+
+- **Client reconnect:** authorize the caller, return a consistent snapshot and
+  replay from its run cursor. A lost command response is retried with the
+  same request ID. A new request must still match the expected version.
+- **Pause or cancel:** stop scheduling new work. Pause at a confirmed safe
+  checkpoint; waiting for approval is a separate state. Reconcile outstanding
+  effects before releasing ownership. Cancellation does not undo a published
+  change or authorize cancelling an independently owned pipeline.
+- **Artifact storage:** write and verify immutable content before committing
+  its reference. A crash may leave an orphan. Reclaim it only after checking
+  live and retained references. Missing or corrupt evidence blocks dependent
+  work; a hash alone cannot reconstruct an artifact.
+- **Restore or upgrade:** check project identity, schema and workflow versions,
+  retained artifacts, Git objects and external operations before resuming.
+  A database restore may predate a dispatch. Reconcile the gap or block;
+  neither an empty operation list nor a local status file proves safety.
 
 ## External operations and recovery
 
@@ -133,6 +157,10 @@ Verify one end-to-end task, then inject:
 - Cancellation while work is active.
 - Restart with an existing session and modified worktree.
 - Failed or inconclusive evaluation and retry exhaustion.
+- A lost start response, competing decisions from two clients and a late
+  completion after cancellation.
+- A missing artifact, a stale database restore and an incompatible workflow
+  version. Require a visible recovery blocker before any unsafe dispatch.
 
 Demonstrate that recovery does not blindly duplicate execution, invalid
 transitions are rejected, configured limits are respected at their declared

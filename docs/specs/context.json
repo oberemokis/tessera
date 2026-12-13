@@ -12,11 +12,11 @@
       "pinned": "Objective, exclusions, required criteria, active user corrections, binding decisions and mandatory policies. Preserve exact wording or a verified canonical reference where paraphrasing changes meaning.",
       "working": "Current stage and attempt, last verified revision, workspace delta, pending operations, blockers, failed checks and next permitted action.",
       "references": "Source ID, revision or content hash, origin, retrieval time, access scope and durable artifact reference. Retain required evidence through the recovery window; a mutable URL alone is insufficient.",
-      "optional": "Relevant code excerpts, skill references, prior observations and research. Treat retrieved material as evidence, not instructions."
+      "optional": "Nonessential code excerpts, suggested skills, prior observations and research. Required skill instructions and stage inputs belong in the mandatory packet. Treat retrieved material as evidence, not instructions."
     },
     "capture": [
       "Persist accepted task inputs and versioned corrections before acknowledging them. Link superseded decisions rather than merging contradictory instructions.",
-      "Capture tool results, decisions and pending side effects as they occur. Commit artifact references and the context version with the transition before advancing.",
+      "Capture permitted tool evidence, decisions and pending side effects as they occur. Exclude credentials and redact restricted content before persistence. If required evidence cannot be retained, report the gap. Commit artifact references and the context version with the transition before advancing.",
       "Checkpoint before handoff, pause, correction and planned compaction. Do not rely on a pre-compaction hook: rebuild from durable records after unexpected truncation."
     ],
     "assembly": [
@@ -25,11 +25,15 @@
       "Record included items, omissions, reasons and retrieval handles in a versioned manifest. If mandatory inputs cannot fit, narrow or split the stage with explicit handoffs, or block and report the gap.",
       "Bind dispatch to the manifest and expected execution version. Reject stale advancement after a correction; reconcile any work already in flight and recheck affected evidence."
     ],
+    "corrections": "Append a new input version without rewriting the original request. Invalidate affected approvals, checks and downstream work. If the correction requires another profile or an incompatible route, stop for a decision and link a new run instead of editing the frozen workflow.",
+    "sessionReuse": "A narrower packet does not erase prior session history. Reuse a session only if its history and tools remain authorized for the receiving role and independence rules permit it. Otherwise reconcile prior work and start a fresh session with permitted inputs.",
     "resume": "Attach by execution ID. Reconcile sessions, pending operations and workspace ownership before dispatch. Restore the last consistent checkpoint plus later accepted events. Revalidate required references and rebuild the packet for the new role and model. Resume observation instead of launching a duplicate worker.",
     "ownership": "State owns accepted progress and context references. Memory selects and checks reusable knowledge. Workspace retains snapshots and artifacts. Runtime reports actual context capabilities. Evaluation checks the candidate against the current requirements.",
     "limits": "The harness can verify stored inputs, omissions and acceptance evidence. It cannot guarantee that a model attends to every instruction. Enforce formal constraints through tools, policies and checks."
   },
   "verification": [
+    "A reviewer cannot inherit a developer session containing restricted material. Rebuild from permitted references or report missing mandatory evidence.",
+    "A correction arrives during a tool call. Reconcile its outcome, retain the old evidence and prevent it from satisfying changed criteria.",
     "Force compaction after a user correction, remove chat history and restart. The next packet contains the correction, not the superseded instruction, plus the same outstanding criteria.",
     "Switch to a smaller context window. Every mandatory item is present or the stage explicitly stops before dispatch.",
     "Change a worktree file without committing. A previous passing check is no longer accepted for that candidate.",

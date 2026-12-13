@@ -37,9 +37,9 @@
     },
     "execution": [
       "Resolve the tool, decode input, verify permissions and reserve resources.",
-      "Reuse only valid cached results for the same inputs, snapshot, implementation and relevant environment.",
+      "Authorize access before cache lookup. Match project, access scope, inputs, snapshot, implementation, freshness and relevant environment. Never substitute a cached response for a required fresh observation or a write.",
       "For external actions record intent before dispatch. Apply timeouts and retry rules appropriate to the operation.",
-      "Decode output, attach evidence and record the outcome. Expose concise results and references to large artifacts."
+      "Inspect nested errors and incomplete output even when the outer operation succeeded. Decode output, attach evidence and record the outcome. Expose concise results and references to large artifacts."
     ],
     "measurements": "Give each planned trial a distinct identity. Never count a cache hit, replayed event or retry of the same trial as an independent observation. Preserve failed attempts and link summaries to raw samples.",
     "replay": {
@@ -69,6 +69,8 @@
     "evaluation": "Test tools independently. Run repeated fixed scenarios across harness, model, instruction, skill and tool versions. Compare first-attempt success, success on every repetition, false positives and negatives, regressions, intervention, latency and cost per success. Never average away a failed required check."
   },
   "verification": [
+    "An outer tool reports completion but a nested required read fails. Record the failure and leave the unsupported criterion inconclusive.",
+    "A previously authorized cache entry cannot be read after access is revoked.",
     "Replaying one observation twice after recovery cannot satisfy a requirement for two independent measurements.",
     "A model's success claim cannot bypass a missing test report.",
     "A check from an earlier revision cannot validate a changed candidate.",
