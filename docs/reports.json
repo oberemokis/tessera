@@ -574,5 +574,30 @@
         }
       }
     }
+  },
+  "D-02": {
+    "01": {
+      "title": "Rebuild the JSONB knowledge index per snapshot",
+      "revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+      "context": "macOS, Node 24.22.2, Effect and sql-pg 4.2.1, PostgreSQL 18.7. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 248 passed including five knowledge tests, one optional macOS sandbox skip. Independent review: APPROVE. Caller supplies fresh trusted workspace text and role policy.",
+      "criteria": {
+        "D-02:AC-01": {
+          "result": "pass",
+          "observations": "Title-only projections returned Retry via outgoing verified-by and Resume via the inverse. Unrelated edges were absent. Denied fields, missing pointers, byte overflow and two neighbors under a limit of one failed closed. EXPLAIN on 10,000 synthetic rows selected the composite primary key for two IDs."
+        },
+        "D-02:AC-02": {
+          "result": "pass",
+          "observations": "Changed project, workspace or source snapshot failed. Deleted targets and altered documents, edges or hashes failed. A constraint failure after a partial replacement left the old graph readable. Concurrent rebuilds of the same snapshot succeeded."
+        },
+        "D-02:AC-03": {
+          "result": "pass",
+          "observations": "Two independent checkouts with equal HEAD returned Left and Right after local edits. Changing one file invalidated a mandatory read even of another unchanged file in that workspace."
+        },
+        "D-02:AC-04": {
+          "result": "pass",
+          "observations": "Rebuilding from git show HEAD restored the exact REQ title and only the three mapped documents. The extra local status file was absent and no journal table was created."
+        }
+      }
+    }
   }
 }

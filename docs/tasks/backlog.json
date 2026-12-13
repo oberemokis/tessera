@@ -1990,7 +1990,38 @@
         "docs/specs/knowledge.json#/verification/2",
         "docs/specs/knowledge.json#/verification/3"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-02/01",
+      "verified_revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+      "evidence": [
+        {
+          "acceptance_id": "D-02:AC-01",
+          "revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+          "result": "pass",
+          "check": "Verified PostgreSQL snapshot identity, typed neighbors, role projections and hard limits.",
+          "artifact": "docs/reports.json#/D-02/01"
+        },
+        {
+          "acceptance_id": "D-02:AC-02",
+          "revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+          "result": "pass",
+          "check": "Compared exact reads and injected missing rows, stale scope, corruption and rebuild failure.",
+          "artifact": "docs/reports.json#/D-02/01"
+        },
+        {
+          "acceptance_id": "D-02:AC-03",
+          "revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+          "result": "pass",
+          "check": "Read different uncommitted documents in two Git working trees at the same commit.",
+          "artifact": "docs/reports.json#/D-02/01"
+        },
+        {
+          "acceptance_id": "D-02:AC-04",
+          "revision": "8c3bbf7d73ab5313cbb157ff3d24aaabca2f220e",
+          "result": "pass",
+          "check": "Truncated the index and rebuilt from Git without execution history.",
+          "artifact": "docs/reports.json#/D-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },
