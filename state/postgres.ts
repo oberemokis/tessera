@@ -4,6 +4,13 @@ import { SqlClient } from "effect/sql";
 import { replaySequential } from "../core/sequential.ts";
 import { Command, DomainEvent, decodeEvent } from "../core/vocabulary.ts";
 
+import {
+  decodeEvidence,
+  pinEvidence,
+  requireEvidence,
+  type Reference,
+} from "./postgres-artifacts.ts";
+
 const Start = Command.members[0];
 type Start = typeof Start.Type;
 
@@ -107,19 +114,32 @@ const recordStart = Effect.fn(function* (
   return receipt;
 });
 
-const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash: string) {
+const append = Effect.fn("Journal.appendStart")(function* (
+  command: Start,
+  hash: string,
+  required: readonly Reference[],
+) {
   const sequence = yield* nextSequence(command);
+  yield* requireEvidence(command, required);
+
   const event = yield* startEvent(command, sequence);
 
   yield* saveExecution(command.projectId, event);
 
-  return yield* recordStart(command, hash, event);
+  const receipt = yield* recordStart(command, hash, event);
+  yield* pinEvidence(command, sequence, required);
+
+  return receipt;
 });
 
-const replayOrStart = Effect.fn(function* (command: Start) {
+const replayOrStart = Effect.fn(function* (command: Start, required: readonly Reference[]) {
   const sql = yield* SqlClient.SqlClient;
   const { projectId, actorId, requestId } = command;
-  const hash = digest(command);
+  const hash = required.length
+    ? createHash("sha256")
+        .update(JSON.stringify([digest(command), required.map((r) => [r.ownerId, r.digest])]))
+        .digest("hex")
+    : digest(command);
 
   // Serialize even the first request, when there is no receipt row to lock.
   const key = JSON.stringify([projectId, actorId, requestId]);
@@ -131,8 +151,10 @@ const replayOrStart = Effect.fn(function* (command: Start) {
   }>`select digest,receipt from tessera_receipts
       where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}`;
 
-  if (!prior) return yield* append(command, hash);
+  if (!prior) return yield* append(command, hash, required);
   if (prior.digest !== hash) return yield* new RequestConflict();
+
+  yield* requireEvidence(command, required);
 
   return yield* Schema.decodeUnknownEffect(Receipt)(prior.receipt);
 });
@@ -170,11 +192,13 @@ const recordAccess = Effect.fn(function* (command: Start, access: StartAccess) {
 });
 
 /** Authorize every start against the authenticated caller, including retries.
+ * Trusted workflow inputs identify required evidence in this project.
  * The expected version is the run cursor; zero starts a new run.
  */
 export const startExecution = Effect.fn("Journal.startExecution")(function* (
   input: unknown,
   authorize: (command: Start) => Effect.Effect<unknown>,
+  mandatory: readonly Reference[] = [],
 ) {
   const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
 
@@ -187,5 +211,7 @@ export const startExecution = Effect.fn("Journal.startExecution")(function* (
 
   const sql = yield* SqlClient.SqlClient;
 
-  return yield* sql.withTransaction(replayOrStart(command));
+  const required = yield* decodeEvidence(mandatory);
+
+  return yield* sql.withTransaction(replayOrStart(command, required));
 });

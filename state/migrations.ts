@@ -58,6 +58,29 @@ const approvals = Effect.gen(function* () {
   yield* sql`create index tessera_audit_request on tessera_audit(project_id,request_id,id)`;
 });
 
+const artifacts = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create table tessera_artifacts(
+ project_id text, owner_id text, digest text, content bytea not null,
+ retain_until timestamptz not null,
+ primary key(project_id,owner_id,digest),
+ constraint artifact_integrity check(digest=encode(sha256(content),'hex')))`;
+
+  yield* sql`create table tessera_readers(
+ project_id text,owner_id text,digest text,actor_id text,
+ primary key(project_id,owner_id,digest,actor_id),
+ foreign key(project_id,owner_id,digest) references tessera_artifacts on delete cascade)`;
+
+  yield* sql`create table tessera_evidence(
+ project_id text,run_id text,sequence integer,owner_id text,digest text,
+ primary key(project_id,run_id,sequence,owner_id,digest),
+ foreign key(project_id,run_id,sequence) references tessera_journal,
+ foreign key(project_id,owner_id,digest) references tessera_artifacts)`;
+
+  yield* sql`create index tessera_pins on tessera_evidence(project_id,owner_id,digest)`;
+});
+
 const run = Migrator.make({});
 const table = "tessera_migrations";
 const first = { "001_journal": journal };
@@ -68,5 +91,10 @@ export const initialMigration = run({ table, loader: Migrator.fromRecord(first) 
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
-  loader: Migrator.fromRecord({ ...first, "002_pending": pending, "003_approvals": approvals }),
+  loader: Migrator.fromRecord({
+    ...first,
+    "002_pending": pending,
+    "003_approvals": approvals,
+    "004_artifacts": artifacts,
+  }),
 });

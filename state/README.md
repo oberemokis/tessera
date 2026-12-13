@@ -56,3 +56,23 @@ lag is the number of missing events when measurable. `stale` means the
 database could not be checked. Use `readOffline` if SQL initialization
 itself fails. All views are read-only: dispatch requires a separate authorized
 database operation. The projection is rebuildable, not a backup.
+
+## Protected evidence
+
+[Artifact storage](postgres-artifacts.ts) accepts an authenticated project
+and actor from a trusted adapter. Authorize the operation and redact sensitive
+data before upload. Migration 004 stores bounded, in-memory uploads as PostgreSQL
+`bytea` outside the journal. Back up these rows with the journal. The key is
+project, owner and SHA-256. A repeated upload can extend minimum retention.
+Only the owner and explicitly granted readers can retrieve the bytes.
+
+Pass the ordered mandatory references from the trusted workflow as the third
+argument to `startExecution`. They form part of request identity. Every start
+and replay checks current access and content integrity for the supplied
+objects and earlier pins in that run. `EvidenceUnavailable` blocks progress.
+The journal transaction pins each object by project, run and sequence. A pin
+survives grant revocation and expiry for the lifetime of the journal row.
+
+Collect expired uploads per owner at READ COMMITTED. Collection skips locked
+objects and rechecks pins after locking. No automatic purge of journal history
+or streaming of objects larger than memory is provided.

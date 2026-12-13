@@ -52,7 +52,7 @@ postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
     const sql = await database().runPromise(SqlClient.SqlClient);
     await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
 
-    expect(await database().runPromise(migrate)).toHaveLength(2);
+    expect(await database().runPromise(migrate)).toHaveLength(3);
     expect(
       await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
     ).toEqual([{ version: 3 }]);
@@ -153,7 +153,7 @@ postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
   });
 
   test("concurrent retries share one result and the request key is scoped to project and actor", async () => {
-    expect(await database().runPromise(migrate)).toHaveLength(3);
+    expect(await database().runPromise(migrate)).toHaveLength(4);
 
     const command = {
       ...start,
