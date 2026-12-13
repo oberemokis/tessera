@@ -47,3 +47,30 @@ or permissions change. On resume, locate existing work and reconcile by
 operation ID. A missing session or a cancellation request does not establish
 termination. Unknown outcomes block repeat submission. Observations do not
 replace acceptance checks.
+
+## OpenCode service
+
+Run [migrateOperations](operations.ts) after the state migrations. Provide
+[openCode](opencode.ts) with the pinned 2.5.1 service origin, credentials
+in headers only, canonical directory and model. The trusted `allow` callback
+checks the current actor, assigned target, workspace lease and action. Bind a
+client per assignment, with exclusive control of its single-prompt session.
+Use a non-retrying transport. No tools or model ceilings are enforced here.
+
+Persist workflow intent before calling `Sessions.create` outside a transaction.
+The adapter reserves the operation, records the returned session, then fences
+submission in a separate committed update before sending the prompt. After
+uncertainty, call `locate` and `reconcile` with the original target. A lost
+creation response or a crash between the fence and submission can leave a
+permanent blocker. Neither permits automatic resubmission.
+
+Observation reads ascending pages (up to 256 messages), collapses identical
+adjacent duplicates and checks prompt correlation, active state and session
+outcome. Ambiguity blocks progress. Completion references identify remote
+idle events, not acceptance evidence. `requestCancellation` acknowledges an
+interrupt. A cancelled session does not prove external tool termination;
+`confirmCancellation` is unsupported.
+
+The PostgreSQL suite starts an isolated authenticated OpenCode CLI service
+with a local model fixture. It discards the prompt acknowledgement and
+reconnects through a new client and database runtime.
