@@ -1,19 +1,35 @@
 # Events
 
-Planned home of event delivery between harness components.
+[Run progress](progress.ts) exposes committed journal positions to
+[local HTTP clients](../api/README.md#run-progress). A position identifies
+one project, run and sequence across all executions. It is independent of
+the guided ticket cursor. A pause or resume without a journal fact does
+not move it.
 
-## Responsibilities
+## Replay and live delivery
 
-- Publish and subscribe to domain and execution notifications.
-- Correlate notifications with tasks, stages, attempts and sessions.
-- Define delivery, ordering and subscriber-lifecycle behavior explicitly.
-- Surface delivery failures so consumers can recover.
-- Check [stream access](../docs/specs/api.json) during replay and live delivery.
+[Subscriptions](subscription.ts) use the same [PostgreSQL reader](../state/postgres-progress.ts)
+for replay and live updates. The initial snapshot reads the run version
+and execution statuses in one statement. The reader resumes strictly after
+the last position, including commits made before the stream attached.
+At the head it checks for a new version every 250 ms.
 
-## Collaboration
+Each subscriber pulls at most eight journal entries at a time and releases
+one frame per pull. A slow writer delays the next pull. A cursor more than
+32 events behind the head at attachment, or a gap in a page, triggers a
+fresh snapshot. An attached reader drains larger bursts in order across
+multiple pages. The replay window does not delete journal history.
+Closing the stream stops its reader without cancelling any execution.
 
-Event contracts belong to [core](../core/README.md).
-[Runtime](../runtime/README.md) produces execution observations, and
-[orchestration](../orchestration/README.md) consumes them to drive progress.
-[State](../state/README.md) provides durable recovery records when live
-notifications are missed; a live event stream alone is insufficient for recovery.
+## Access
+
+[Session grants](../local-api.ts) cover the run and every execution in
+the view. A partial view would reveal hidden activity through sequence
+numbers. The [access check](../local-progress.ts) runs before lookup, on
+idle polls and before releasing each frame, including queued replay.
+A grant must still hold after its audit write. Loss of access or failed
+verification ends delivery and drops pending frames. Reconnecting requires
+a new authorized read.
+
+See the [stream requirements](../docs/specs/api.json) and
+[live database and HTTP scenarios](../local-progress.test.ts).

@@ -4,7 +4,10 @@ import { SqlClient } from "effect/sql";
 import type { Artifact, Failure, Selection } from "./api/operations.ts";
 import { Control, Decision, Operations, Plan, Start } from "./api/operations.ts";
 import { Blocked, type Key, LaunchInput, type Run, type Ticket } from "./core/guided.ts";
+import type { RunKey, Snapshot } from "./events/progress.ts";
+import { snapshot, subscribe } from "./events/subscription.ts";
 import { actGuided, type GuidedHost, readGuided, startGuided } from "./guided.ts";
+import { progressSource } from "./local-progress.ts";
 import { permitted } from "./orchestration/guided.ts";
 import { decodeAuthority } from "./policies/approval.ts";
 import { scopeFor } from "./state/guided-journal.ts";
@@ -25,6 +28,7 @@ const decodeCommand = S.decodeUnknownEffect(Command, { onExcessProperty: "error"
 type Command = typeof Command.Type;
 type Resource =
   | { operation: "command"; input: Command }
+  | { operation: "progress"; input: RunKey }
   | { operation: "plan" | "status"; input: Key }
   | { operation: "artifact"; input: typeof Artifact.Type }
   | { operation: "configuration"; input: typeof Selection.Type };
@@ -151,7 +155,7 @@ function readFailure(error: { _tag: string; reason?: unknown }): Failure {
   return error.reason === "Stale" || error.reason === "Invalid" ? missing : unavailable;
 }
 
-type Query = Exclude<Resource, { operation: "command" }>;
+type Query = Exclude<Resource, { operation: "command" | "progress" }>;
 
 function readTarget({ input }: Query) {
   if ("taskId" in input) return input.taskId;
@@ -176,6 +180,16 @@ function canRead(session: ClientSession, query: Query) {
     return session.guided.allow(query.input, "read") === true;
 
   return true;
+}
+
+function canFollow(session: ClientSession, run: RunKey, view?: Snapshot) {
+  if (!allowed(session, { operation: "progress", input: run })) return false;
+  if (!view) return true;
+
+  // A run-wide position must not reveal that a hidden execution advanced.
+  return view.executions.every(({ executionId }) =>
+    canRead(session, { operation: "status", input: { ...run, executionId } }),
+  );
 }
 
 const guardedRead = Effect.fn(function* <A>(
@@ -469,10 +483,14 @@ export function localOperations(session: ClientSession) {
       const sql = yield* SqlClient.SqlClient;
       const provide = Effect.provideService(SqlClient.SqlClient, sql);
       const command = (input: Command) => provide(submit(session, input));
+      const progress = (run: RunKey) =>
+        progressSource(sql, session, run, (view) => canFollow(session, run, view));
 
       return Operations.of({
         start: command,
         decide: command,
+        snapshot: (run) => snapshot(progress(run)),
+        events: (run, id) => subscribe(progress(run), id),
         control: command,
         status: (key) => provide(inspect(session, "status", key).pipe(Effect.map(status))),
         plan: (key) => provide(inspect(session, "plan", key).pipe(Effect.map(plan))),

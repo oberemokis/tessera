@@ -104,3 +104,26 @@ types return 415. Internal failures return 500 or 503.
 
 See the [running-server tests](../local-api.test.ts) and
 [client interface requirements](../docs/specs/api.json).
+
+## Run progress
+
+Use `GET /v1/projects/{projectId}/runs/{runId}/snapshot` for the committed
+execution statuses, journal sequence and cursor. Open `GET` on the same
+run's `/events` path with `Last-Event-ID` set to that cursor. Authenticate
+both requests, including on reconnect. A run requires the `progress`
+permission and read access to every execution in its snapshot.
+
+The [SSE stream](../events/README.md) sends JSON data:
+
+- `snapshot` replaces the view and cursor. It starts streams without a
+  cursor and recovers expired positions or missing history.
+- `progress` identifies the next committed event by project, run, sequence,
+  execution and kind. Apply each position once and persist the SSE `id`
+  with the updated view. Request a new snapshot on a gap.
+- `ready` confirms attachment at the head without changing the cursor.
+
+A cursor such as `PROJECT-a:RUN-guided:2` resumes after sequence 2.
+Sequence zero requests replay from the beginning within the replay window.
+Malformed, future or foreign cursors return 400. A closed stream is not
+a terminal execution result. Reconnect with the last applied ID and
+current credentials. Stop on denied access.

@@ -9,6 +9,7 @@ import {
   HttpApiSecurity,
   OpenApi,
 } from "effect/http-api";
+import { ProgressFrame, Snapshot } from "../events/progress.ts";
 import {
   Artifact,
   Configuration,
@@ -17,6 +18,7 @@ import {
   Decision,
   Plan,
   Receipt,
+  RunTarget,
   Selection,
   Start,
   Status,
@@ -62,6 +64,15 @@ const operations = HttpApiGroup.make("operations").add(
   Endpoint.post("start", "/v1/start", { ...command, payload: Start }),
   Endpoint.post("control", "/v1/control", { ...command, payload: Control }),
   Endpoint.post("decide", "/v1/decisions", { ...command, payload: Decision }),
+  Endpoint.get("snapshot", `${project}/runs/:runId/snapshot`, {
+    params: RunTarget,
+    success: Snapshot,
+  }),
+  Endpoint.get("events", `${project}/runs/:runId/events`, {
+    params: RunTarget,
+    headers: { "last-event-id": S.optionalKey(S.NonEmptyString) },
+    success: HttpApiSchema.StreamSse({ events: ProgressFrame }),
+  }),
   Endpoint.get("status", `${execution}/status`, { params: Target, success: Status }),
   Endpoint.get("plan", `${execution}/plan`, { params: Target, success: Plan }),
   Endpoint.get("configuration", `${project}/tasks/:taskId/configuration`, {

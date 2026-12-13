@@ -1,76 +1,32 @@
-import { execFileSync } from "node:child_process";
-import { Effect, Fiber, Schedule, Schema as S, type Scope, Struct } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
-import { HttpApiClient } from "effect/http-api";
+import { Effect, Fiber, Schema as S, type Scope, Struct } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import { ClientApi } from "./api/contract.ts";
-import { serveApi } from "./api/http.ts";
-import { bearer, fixture, status } from "./api/local-fixture.ts";
+import { bearer, status } from "./api/local-fixture.ts";
 import type { LocalServer } from "./api/local-server.ts";
-import { Control, Decision, Operations, Start } from "./api/operations.ts";
+import { Decision, Operations, Start } from "./api/operations.ts";
 import type { Ticket } from "./core/guided.ts";
-import { client, launch } from "./guided-fixture.ts";
+import {
+  answer,
+  control,
+  initial,
+  listen,
+  owner,
+  session,
+  setup,
+  start,
+  waitForQuery,
+} from "./local-api-fixture.ts";
 import { type ClientSession, localOperations } from "./local-api.ts";
 import { decodeAuthority } from "./policies/approval.ts";
-import { migrate } from "./state/migrations.ts";
 import { startExecution } from "./state/postgres.ts";
 import { auditHistory } from "./state/postgres-approvals.ts";
 import { setReader, storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
-import { migrateGuided } from "./state/postgres-guided.ts";
 
-const initial = launch("a".repeat(40));
-const start = S.decodeUnknownSync(Start)(initial.command);
 const key = Struct.pick(start, ["projectId", "runId", "executionId"]);
 const selection = Struct.pick(start, ["projectId", "taskId"]);
-const owner = Struct.pick(start, ["projectId", "actorId"]);
 const path = "/v1/projects/PROJECT-a/runs/RUN-guided/executions/EXEC-one";
 const config = "/v1/projects/PROJECT-a/tasks/TASK-a/configuration";
-
-const temporary = Effect.acquireRelease(Effect.promise(fixture), (place) =>
-  Effect.sync(place.remove),
-);
-
-const session = Effect.fn(function* (approver = false) {
-  const { directory } = yield* temporary;
-  execFileSync("git", ["init", "-q"], { cwd: directory, env: { PATH: process.env.PATH } });
-
-  const guided = yield* Effect.promise(() =>
-    client(
-      {
-        directory,
-        workspace: "workspace",
-        baseUrl: "http://127.0.0.1:1",
-        headers: {},
-        model: { id: "local", providerID: "test" },
-        allow: () => false,
-      },
-      approver,
-    ),
-  );
-
-  return {
-    ...owner,
-    actorId: approver ? initial.approverId : owner.actorId,
-    guided,
-    allow: () => true,
-    prepare: ({ taskId }) =>
-      Effect.succeed(taskId === start.taskId ? Struct.omit(initial, ["command"]) : undefined),
-  } satisfies ClientSession;
-});
-
-const listen = Effect.fn(function* (binding: ClientSession) {
-  const { settings } = yield* temporary;
-  const server = yield* serveApi(settings).pipe(Effect.provide(localOperations(binding)));
-
-  const api = yield* HttpApiClient.make(ClientApi, {
-    baseUrl: server.origin,
-    transformClient: HttpClient.mapRequest(HttpClientRequest.bearerToken(server.token)),
-  }).pipe(Effect.provide(FetchHttpClient.layer));
-
-  return { server, ...api.operations };
-});
 
 function raw(server: LocalServer, target: string, body?: string, type = "application/json") {
   return Effect.promise(async () => {
@@ -84,28 +40,6 @@ function raw(server: LocalServer, target: string, body?: string, type = "applica
 
 function post(server: LocalServer, target: string, input: unknown) {
   return raw(server, target, JSON.stringify(input));
-}
-
-function change(ticket: Ticket, requestId: string) {
-  const { cursor, ...input } = ticket;
-
-  return { ...input, requestId, schemaVersion: 1, expectedVersion: cursor };
-}
-
-function answer(ticket: Ticket, action: "approve" | "reject") {
-  return S.decodeUnknownSync(Decision)({
-    ...change(ticket, "REQUEST-answer"),
-    action,
-    actorId: initial.approverId,
-  });
-}
-
-function control(ticket: Ticket, action: "pause" | "resume" | "cancel") {
-  return S.decodeUnknownSync(Control)({
-    ...change(ticket, "REQUEST-" + action),
-    action,
-    actorId: owner.actorId,
-  });
 }
 
 const counts = Effect.gen(function* () {
@@ -143,13 +77,6 @@ function changeAuthority(binding: ClientSession, change: AuthorityChange): Clien
 }
 
 const forbidden = { status: 403, text: "" };
-
-const setup = Effect.gen(function* () {
-  yield* migrate;
-  yield* migrateGuided;
-
-  return yield* session();
-});
 
 type Api = Effect.Success<ReturnType<typeof listen>>;
 
@@ -221,6 +148,25 @@ function artifactContract() {
   };
 }
 
+function streamContract() {
+  const parameters = [
+    ...pathParameters("projectId", "runId"),
+    { name: "last-event-id", in: "header", required: false },
+  ];
+
+  return {
+    security: [{ localBearer: [] }],
+    parameters: expectedParameters(parameters),
+    responses: {
+      200: { content: { "text/event-stream": { schema: {} } } },
+      400: {},
+      403: {},
+      404: {},
+      503: {},
+    },
+  };
+}
+
 function apiPaths() {
   const project = "/v1/projects/{projectId}";
   const execution = `${project}/runs/{runId}/executions/{executionId}`;
@@ -254,6 +200,14 @@ function apiPaths() {
     "/v1/control": { post: actionContract(["cancel", "pause", "resume"]) },
     "/v1/decisions": { post: actionContract(["approve", "reject"]) },
     [`${project}/tasks/{taskId}/configuration`]: { get: configuration },
+    [`${project}/runs/{runId}/snapshot`]: {
+      get: queryContract(pathParameters("projectId", "runId"), [
+        "cursor",
+        "sequence",
+        "executions",
+      ]),
+    },
+    [`${project}/runs/{runId}/events`]: { get: streamContract() },
     [`${execution}/plan`]: { get: plan },
     [`${execution}/status`]: { get: queryContract(target, ["ticket", "phase", "evidence"]) },
     [`${project}/artifacts/{ownerId}/{digest}`]: { get: artifactContract() },
@@ -1068,23 +1022,6 @@ const secondExecution = {
   expectedVersion: 2,
 };
 
-const waitForBlockedWriter = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-
-  // Revoke only after the server reaches the locked run, not after a guessed delay.
-  const [row] = yield* sql<{ waiting: boolean }>`select exists (
-    select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))
-  ) as waiting`.pipe(
-    Effect.repeat({
-      while: ([state]) => !state?.waiting,
-      schedule: Schedule.spaced(10),
-      times: 200,
-    }),
-  );
-
-  expect(row?.waiting).toBe(true);
-});
-
 const denyBlockedConflict = Effect.gen(function* () {
   const binding = yield* setup;
   let revoked = false;
@@ -1098,7 +1035,7 @@ const denyBlockedConflict = Effect.gen(function* () {
       yield* sql`select version from tessera_runs where project_id=${key.projectId} and run_id=${key.runId} for update`;
       const request = yield* Effect.forkScoped(post(api.server, "/v1/start", staleStart));
 
-      yield* waitForBlockedWriter;
+      yield* waitForQuery("blocked");
       revoked = true;
 
       return request;

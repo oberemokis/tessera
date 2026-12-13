@@ -1,6 +1,7 @@
-import { Context, type Effect, Schema as S } from "effect";
+import { Context, type Effect, Schema as S, type Stream } from "effect";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { Command } from "../core/vocabulary.ts";
+import type { ProgressFrame, RunKey, Snapshot } from "../events/progress.ts";
 
 const start = Command.members[0].fields;
 const { schemaVersion } = start;
@@ -14,10 +15,12 @@ const requestId = start.requestId.check(limit);
 const projectId = start.projectId.check(limit);
 const taskId = start.taskId.check(limit);
 
+/** A stream spans all executions in exactly one project and run. */
+export const RunTarget = S.Struct({ projectId, runId: start.runId.check(limit) });
+
 /** Execution coordinates shared by reads, commands and approval decisions. */
 export const Target = S.Struct({
-  projectId,
-  runId: start.runId.check(limit),
+  ...RunTarget.fields,
   executionId: start.executionId.check(limit),
 });
 
@@ -96,6 +99,11 @@ export class Operations extends Context.Service<
     start: Operation<typeof Start.Type, typeof Receipt.Type, CommandFailure>;
     control: Operation<typeof Control.Type, typeof Receipt.Type, CommandFailure>;
     decide: Operation<typeof Decision.Type, typeof Receipt.Type, CommandFailure>;
+    snapshot: Operation<RunKey, Snapshot>;
+    events: (
+      run: RunKey,
+      lastEventId?: string,
+    ) => Effect.Effect<Stream.Stream<ProgressFrame>, Failure | { readonly _tag: "InvalidCursor" }>;
     status: Operation<Key, typeof Status.Type>;
     plan: Operation<Key, typeof Plan.Type>;
     configuration: Operation<typeof Selection.Type, typeof Configuration.Type>;

@@ -40,6 +40,18 @@ const handlers = HttpApiBuilder.group(ClientApi, "operations", (group) =>
       .handle("decide", ({ payload }) =>
         operations.decide(payload).pipe(Effect.mapError(commandResponse)),
       )
+      .handle("snapshot", ({ params }) =>
+        operations.snapshot(params).pipe(Effect.mapError(response)),
+      )
+      .handle("events", ({ params, headers }) =>
+        operations
+          .events(params, headers["last-event-id"])
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "InvalidCursor" ? new HttpApiError.BadRequest() : response(error),
+            ),
+          ),
+      )
       .handle("status", ({ params }) => operations.status(params).pipe(Effect.mapError(response)))
       .handle("plan", ({ params }) => operations.plan(params).pipe(Effect.mapError(response)))
       .handle("configuration", ({ params, query }) =>

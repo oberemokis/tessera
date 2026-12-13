@@ -87,6 +87,19 @@ under the session's project and actor before returning data. A hidden
 artifact and a missing one both record an unavailable read with a
 redacted target.
 
+## Progress reads
+
+[progressHead](postgres-progress.ts) reads the run version and the execution
+projection in one PostgreSQL snapshot. Writers update both with the journal
+in the same transaction. An unchanged version lets the reader reuse its
+view. `progressPage` reads an ordered run range, checking journal identities
+and outbox membership without consuming delivery flags. The
+[subscriber](../events/README.md) detects gaps before advancing.
+
+Each `read.progress` release has an audit entry under the session actor.
+An allowed decision can be followed by a denial if the grant changes
+during the write. An audit entry alone does not confirm client delivery.
+
 ## Local task status
 
 Use [readStatus](postgres-status.ts) and `repairStatus` with an authorized

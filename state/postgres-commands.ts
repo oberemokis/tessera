@@ -71,7 +71,7 @@ export const auditCommandGrant = Effect.fn(function* (
 /** Reads have no command key. Give each decision an independent, project-scoped audit ID. */
 export const auditRead = Effect.fn(function* (
   caller: { projectId: string; actorId: string },
-  operation: "status" | "plan" | "configuration" | "artifact",
+  operation: "status" | "plan" | "configuration" | "artifact" | "progress",
   target: string,
   reason: "allow" | "forbidden" | "unavailable",
 ) {
