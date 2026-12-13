@@ -23,7 +23,8 @@
       "project",
       "module",
       "harness instance",
-      "selected profile",
+      "selected workspace profile",
+      "selected agent profile (agent settings only)",
       "personal overrides",
       "private project overrides",
       "parent bindings",
@@ -31,7 +32,7 @@
     ],
     "personalSettings": {
       "global": "Proposed user file: ~/.config/tessera/config.jsonc. Separate defaults that projects may change from explicit personal overrides.",
-      "project": "Proposed private file: .tessera/local/config.jsonc under the owning project root. Resolve the same file from every linked worktree. Keep shared defaults in tessera.jsonc.",
+      "project": "Resolve config.jsonc under the verified local root (platform.workspaces /design/privacy), by default .tessera/local/config.jsonc. Resolve the same file from every linked worktree. Keep shared defaults in tessera.jsonc.",
       "scope": "Use the same settings schema for all 18 groups and harness-specific options, including models, language, skills, context sources, budgets, compaction, approvals, tools and ADE preferences.",
       "resolution": "Apply precedence to preferences only. Mandatory evidence, project restrictions and parent limits remain binding. Show the effective value, origin, rejected overrides and reason without exposing secrets.",
       "continuity": "Resolve settings in the harness, not independently in each client. Persist a private resolved snapshot per run. A changed preference affects new runs. Recheck current mandatory controls on resume and before dispatch. Apply stricter restrictions immediately; block if the frozen route cannot meet them. Relaxation cannot widen an active grant."
@@ -166,7 +167,7 @@
         "standard": "Give the result, key reasons and relevant next steps.",
         "detailed": "Include supporting evidence, trade-offs and examples where useful."
       },
-      "application": "Resolve the preference through normal configuration layers, including personal settings and agent profiles. Include it in the agent's response instructions. An explicit request for more or less detail applies to that reply only.",
+      "application": "Resolve output.responseLength for the responding agent using layersLowToHigh. An agent profile overrides the workspace preference for that agent only. Personal, private project, parent and run overrides follow in that order. Snapshot the result and include it in response instructions. A direct user request for more or less detail takes precedence for one reply only.",
       "limits": "Treat length as a presentation target, not a token cutoff. Preserve blockers, failed checks, required decisions and requested deliverables. Never truncate a structured result to shorten chat."
     },
     "example": {
@@ -214,6 +215,7 @@
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "Set the workspace to standard and the reviewer to detailed. Only the reviewer gets detailed instructions. A private project override of short applies to both. Reject an unknown value with its source before dispatch.",
     "With no override, summarize a failed check briefly with its blocker and a reference to the complete report. The report and handoff remain intact.",
     "Ask for details once under a short profile. The next ordinary reply returns to short without changing the saved preference.",
     "An imported file contains malformed JSONC but returns a partial object. Report its location and stop before setup.",

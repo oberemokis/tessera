@@ -6,6 +6,8 @@ Planned home of reusable knowledge and context shared across task sessions.
 
 - Store useful findings, summaries and references with their provenance.
 - Retrieve relevant knowledge for a task or stage.
+- Retrieve [repository context](../docs/specs/context.json) through lean-ctx
+  or an authorized alternative with sufficient coverage.
 - Assemble bounded cross-session context for agent input.
 - Track scope and freshness so outdated knowledge can be revised or excluded.
 

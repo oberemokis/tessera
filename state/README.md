@@ -6,6 +6,7 @@ Planned home of durable execution records.
 
 - Persist tasks, stages, attempts, session references and their current status.
 - Record pending actions, acknowledged outcomes and human decisions.
+- Persist the run journal and [security audit history](../docs/specs/security.json).
 - Provide consistent updates and queries for task progression.
 - Retain recovery information that can be reconciled with external executions.
 

@@ -69,9 +69,13 @@ Model transitions as pure functions over state and events. Persist accepted
 transitions with a version check or equivalent transactional protection.
 Reject stale updates and handle duplicate observations explicitly.
 
-Before implementation, define the exact state machines for each entity,
-event ordering scope, schema versions and approval-resumption rules.
-A single shared status enum is not yet a specified contract.
+The proposed journal orders events within a run. Do not compare sequences
+across runs. Define entity-specific transitions, schema versions and the
+exact rules for resuming approvals before implementation.
+
+Keep [authorization and approval history](specs/security.json) independently
+of log sampling and event replay retention. A recorded approval applies
+only to its original scope. Recheck current policy before acting.
 
 Live notifications and logs support progress reporting, but do not replace
 durable execution records. Memory stores reusable knowledge, not authoritative
@@ -80,7 +84,8 @@ task status.
 ## Proposed recovery boundaries
 
 - **Client reconnect:** authorize the caller, return a consistent snapshot and
-  replay from its run cursor. A lost command response is retried with the
+  replay from its run cursor. Enforce [stream access](specs/api.json) during
+  replay and live delivery. A lost command response is retried with the
   same request ID. A new request must still match the expected version.
 - **Pause or cancel:** stop scheduling new work. Pause at a confirmed safe
   checkpoint; waiting for approval is a separate state. Reconcile outstanding
@@ -147,6 +152,25 @@ require executor/provider support; usage estimates alone do not enforce them.
 
 Correlate diagnostics with runs, tasks, attempts, sessions and workspaces.
 Do not log credentials or full sensitive prompts.
+
+## Infrastructure experiments
+
+Evaluate the two choices independently. The current stack includes DBOS and
+Effect. Neither experiment has established recovery guarantees.
+
+1. **Domain state machines.** Compare explicit pure transitions with
+   `@typeonce/effect-machine` 0.48.0 on Effect 4.2.1. Replay the same versioned
+   events after restart, including duplicate decisions, invalid transitions
+   and a cancellation racing completion. Require identical outcomes without
+   I/O in core. Keep explicit transitions if compatibility or deterministic
+   replay fails.
+2. **Durable execution.** Compare DBOS 5.7.0 with Effect Workflow using
+   `ClusterWorkflowEngine` and `SingleRunner` on PostgreSQL. The Effect APIs
+   are unstable. Use the same workflow, operation IDs, retry limits and
+   failure points below on isolated data. Compare committed transitions,
+   actual external effects, pending approvals and recovery blockers. Record
+   migration and upgrade risks. DBOS remains selected unless a separate
+   decision accepts a replacement based on the results.
 
 ## PoC acceptance evidence
 

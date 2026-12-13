@@ -8,6 +8,7 @@
     "ownership": "One lifecycle owner per workspace. Preserve user work across retries, failure, cancellation, recovery and cleanup."
   },
   "design": {
+    "privacy": "Verify private access to the entire local root before reading or writing settings, status or artifacts. Refuse shared checkout layouts that cannot isolate developers. Resolve the local root from trusted settings before reading private overrides; an override cannot redirect its own discovery path.",
     "layout": {
       "root": ".tessera/local/",
       "ignoreRule": "/.tessera/local/",

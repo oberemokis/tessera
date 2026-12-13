@@ -69,6 +69,7 @@
     },
     "transaction": "Check expected version, deduplicate observations and persist the accepted transition, event, evidence references, pending operations and outbox record together. Order events by sequence within a run. Use a separate projection version for aggregates spanning runs; run cursors are not globally comparable. Reject stale writes. Deliver notifications after commit.",
     "projection": {
+      "access": "Share the projection across one developer's linked worktrees under the verified local root (platform.workspaces /design/privacy). Resolve state/ relative to that root; the path below illustrates the default.",
       "root": ".tessera/local/state/",
       "files": {
         "project.json": "Counts and active runs with projection freshness.",
@@ -108,6 +109,7 @@
     ]
   },
   "verification": [
+    "A second developer can read the proposed local state directory. Reject the shared layout before writing private data, even when Git ignores it.",
     "Lose the start response, then replay the same request. Return one run and execution. Reject the same key with a changed payload.",
     "Two clients answer or cancel the same pending approval. Only one transition wins. A revised plan cannot use the old approval.",
     "A child finishes after cancellation won. Retain its result for reconciliation without starting the next stage.",

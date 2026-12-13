@@ -9,7 +9,7 @@
     "isolation": "Resolve context for the authorized developer, project, execution, workspace snapshot, stage and role. Switching clients must not expose another user's private context."
   },
   "design": {
-    "retrieval": "Collect required material before dispatch. Agents may request additional context through authorized tools. Check compressed excerpts against exact source when precision matters. Fall back to scoped filesystem reads and ripgrep only when permitted and sufficient.",
+    "retrieval": "Collect required material before dispatch. Agents may request additional context through authorized tools. Check compressed excerpts against exact source when precision matters. If lean-ctx is unavailable, use scoped filesystem reads and ripgrep only when independently authorized and sufficient for the required coverage. Record the provider, scope and gaps. Never treat denied access as provider failure or incomplete retrieval as an empty result.",
     "record": {
       "pinned": "Objective, exclusions, required criteria, active user corrections, binding decisions and mandatory policies. Preserve exact wording or a verified canonical reference where paraphrasing changes meaning.",
       "working": "Current stage and attempt, last verified revision, workspace delta, pending operations, blockers, failed checks and next permitted action.",
@@ -34,6 +34,7 @@
     "limits": "The harness can verify stored inputs, omissions and acceptance evidence. It cannot guarantee that a model attends to every instruction. Enforce formal constraints through tools, policies and checks."
   },
   "verification": [
+    "Disable lean-ctx. A permitted exact file read can still supply a pinned input. A required caller analysis without equivalent coverage blocks dispatch and identifies the missing evidence.",
     "Two worktrees diverge on the same commit. Check retrieval against each actual tree and reject stale or cross-worktree results.",
     "A reviewer cannot inherit a developer session containing restricted material. Rebuild from permitted references or report missing mandatory evidence.",
     "A correction arrives during a tool call. Reconcile its outcome, retain the old evidence and prevent it from satisfying changed criteria.",

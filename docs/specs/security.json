@@ -3,21 +3,26 @@
   "id": "platform.security",
   "title": "Permissions, isolation and secrets",
   "requirements": {
+    "audit": "Keep a durable, access-controlled history of authorization decisions, approval requests and their outcomes, including denials and revocations. Recovery must not depend on diagnostic logs.",
     "policy": "Use an Effect-based policy engine. Roles (RBAC) group capabilities; attribute rules (ABAC) narrow them by actor, stage, resource and environment. Deny by default. A child cannot widen a parent grant.",
     "enforcement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
     "isolation": "Select local, worktree, OS sandbox or container execution per harness. A worktree separates files, not process privileges. Never silently downgrade required isolation.",
     "secrets": "Resolve references through SecretProvider using the OS keychain or environment for harness-owned credentials. Leave runtime-managed credentials with their owner. Keep secret values out of snapshots, logs and agent context."
   },
   "design": {
+    "history": "State appends the actor, action, scoped target, policy version, decision, reason, time and available request, approval and operation IDs in PostgreSQL. Record denials even when no run exists. Commit approval consumption and its audit entry with the operation intent before dispatch. If required recording fails, block dispatch. Store sanitized identifiers, never credentials or raw payloads.",
     "decision": "Policies return allow, deny or a request for approval with reasons. Orchestration persists pending decisions as described in platform.progress. Adapters check the actual target and effective grant before acting.",
     "scope": "Bind permission to an action and target, such as reading a project or retrying one pipeline. Treat an unrestricted shell as an alternative execution path when assessing whether a restriction holds."
   },
   "verification": [
+    "Deny a request before run creation. After restart an authorized auditor can find the reason by request ID; an unrelated actor cannot.",
+    "Interrupt approval consumption. Recovery sees either an unused approval or a recorded decision and matching operation intent. Never issue a second operation for that approval.",
     "A reviewer cannot write through a shell when only repository reads are granted. Reject the profile if that boundary cannot be enforced.",
     "A revoked grant stops a previously approved action on retry. The audit record contains the reason and no credential.",
     "An unavailable sandbox blocks a stage requiring it."
   ],
   "openQuestions": [
+    "Which roles may inspect audit history, and what retention and deletion rules apply?",
     "Which actions require approval and which isolation providers can enforce each policy on the supported operating systems?"
   ]
 }

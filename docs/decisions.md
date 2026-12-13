@@ -43,7 +43,7 @@ documents are proposals. They do not change this checkout's working practices.
 | Separate pure domain decisions from I/O | Core remains pure; orchestration coordinates capabilities |
 | Use TypeScript and Effect | Schema, Context.Service and Layer are the common modeling and composition tools |
 | Use [lean-ctx for repository context](specs/context.json) | The Effect context engine owns completeness and recovery; retrieval providers are replaceable |
-| Enforce [capability-based access](specs/security.json) | An Effect policy engine combines role grants and contextual restrictions. Deny by default, enforce at dispatch and resolve secrets by reference |
+| Enforce [capability-based access](specs/security.json) | An Effect policy engine combines role grants and contextual restrictions. Deny by default, check each operation, retain approval and audit history and resolve secrets by reference |
 | Use [modular JSONC configuration](specs/configuration.json) | Parse with jsonc-parser, validate with Effect Schema, generate JSON Schema and expose a TypeScript SDK for trusted extensions |
 | Negotiate [runtime capabilities](specs/runtime.json) | Bind independent agent adapters by stage. Verify required controls before execution; ACP and native execution are later candidates |
 | Expose a [common client API](specs/api.json) | Effect HTTP API and OpenAPI, SSE with PostgreSQL replay, Effect CLI and an MCP server adapter share application operations |
@@ -68,7 +68,8 @@ These are design decisions, not a list of implemented features.
 | How portable must project state be? | [Local status files](specs/progress.json) are required; a PostgreSQL-backed read projection is proposed | Decide whether to support rebuilding a new installation from a portable export; prove recovery of snapshots, artifacts and session ownership |
 | How are changes retained and integrated? | [Managed worktrees](specs/workspaces.json) live inside the project | Choose branch, snapshot and cleanup policies; verify preservation of user edits and revalidation on target changes |
 | How will remote deployment work? | The first server deployment is local to the developer's computer | Remote access, repository placement, authentication and expected load |
-| How will DBOS integrate with Effect and domain state? | DBOS is selected; the stack check executes an Effect SQL query inside a DBOS step | PoC of checkpoints, retries, cancellation and ambiguous external outcomes |
+| How should domain transitions be expressed? | Pure rules are required; no state machine library is selected | Compare explicit transitions with the [state machine candidate](execution.md#infrastructure-experiments) |
+| How will DBOS integrate with Effect and domain state? | DBOS remains selected; the stack check executes an Effect SQL query inside a DBOS step | Compare [recovery behavior](execution.md#infrastructure-experiments) with Effect Workflow before considering a replacement |
 | Where will telemetry be retained? | The smoke check verifies an in-memory trace export | Export destination, retention and operational requirements |
 | What does the OpenCode API guarantee? | Target OpenCode 2.4.x; historical memory is evidence to recheck | Real-service validation of session creation, correlation, observations and cancellation |
 | What are the exact domain and API schemas? | Interfaces and local transport options are selected | Specify lifecycles, wire schemas, authentication, cursor retention and compatibility rules |

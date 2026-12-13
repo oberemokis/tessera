@@ -8,6 +8,7 @@ Planned home of event delivery between harness components.
 - Correlate notifications with tasks, stages, attempts and sessions.
 - Define delivery, ordering and subscriber-lifecycle behavior explicitly.
 - Surface delivery failures so consumers can recover.
+- Check [stream access](../docs/specs/api.json) during replay and live delivery.
 
 ## Collaboration
 
