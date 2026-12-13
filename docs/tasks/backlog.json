@@ -1504,7 +1504,24 @@
       ],
       "review_focus": "Test changed code, incompatible versions and revoked grants; block activation and retain the prior snapshot for diagnosis.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-04/01",
+      "verified_revision": "7467948664452de34065e3ca04909e172925e687",
+      "evidence": [
+        {
+          "acceptance_id": "C-04:AC-01",
+          "revision": "7467948664452de34065e3ca04909e172925e687",
+          "result": "pass",
+          "check": "Executed a locked SDK 1 TypeScript transform with a separately matched grant.",
+          "artifact": "docs/reports.json#/C-04/01"
+        },
+        {
+          "acceptance_id": "C-04:AC-02",
+          "revision": "7467948664452de34065e3ca04909e172925e687",
+          "result": "pass",
+          "check": "Checked changed content, incompatible SDK and revoked access before initialization.",
+          "artifact": "docs/reports.json#/C-04/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

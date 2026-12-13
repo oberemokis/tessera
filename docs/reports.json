@@ -432,5 +432,22 @@
         }
       }
     }
+  },
+  "C-04": {
+    "01": {
+      "title": "Load trusted TypeScript extensions by version",
+      "revision": "7467948664452de34065e3ca04909e172925e687",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 181 passed including 13 extension tests, one optional macOS sandbox skip. Independent review: APPROVE. Experimental Node type stripping, synchronous single-file SDK, full host trust. Grants come from a trusted current actor adapter.",
+      "criteria": {
+        "C-04:AC-01": {
+          "result": "pass",
+          "observations": "A script with a type-only SDK import transformed ready to READY. The frozen identity bound component, exact version, origin, SDK and SHA-256. Changed ID, version or origin failed with unchanged bytes. Floating versions and malformed Unicode were rejected."
+        },
+        "C-04:AC-02": {
+          "result": "pass",
+          "observations": "A temporary activation marker stayed absent on denied, mismatched and incompatible calls. One authorized call wrote it once and revocation prevented another write. Fresh approval of changed code could not replace the prior snapshot. Diagnostic failures retained the original identity."
+        }
+      }
+    }
   }
 }
