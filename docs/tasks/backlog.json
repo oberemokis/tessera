@@ -1760,7 +1760,52 @@
         "docs/specs/tools.json#/verification/3",
         "docs/specs/tools.json#/verification/4"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-07/01",
+      "verified_revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+      "evidence": [
+        {
+          "acceptance_id": "C-07:AC-01",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Decoded structured records and distinguished operation and check status.",
+          "artifact": "docs/reports.json#/C-07/01"
+        },
+        {
+          "acceptance_id": "C-07:AC-02",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Recomputed independent verdicts for the pinned project, inputs and tool.",
+          "artifact": "docs/reports.json#/C-07/01"
+        },
+        {
+          "acceptance_id": "C-07:AC-03",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Retained a nested required read failure after outer completion.",
+          "artifact": "docs/reports.json#/C-07/01"
+        },
+        {
+          "acceptance_id": "C-07:AC-04",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Replayed JSON records with a duplicate, retry and cache hit.",
+          "artifact": "docs/reports.json#/C-07/01"
+        },
+        {
+          "acceptance_id": "C-07:AC-05",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Evaluated model claims and absent or unverified report references.",
+          "artifact": "docs/reports.json#/C-07/01"
+        },
+        {
+          "acceptance_id": "C-07:AC-06",
+          "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+          "result": "pass",
+          "check": "Changed the candidate revision while retaining earlier evidence.",
+          "artifact": "docs/reports.json#/C-07/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

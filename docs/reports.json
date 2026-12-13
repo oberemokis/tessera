@@ -503,5 +503,38 @@
         }
       }
     }
+  },
+  "C-07": {
+    "01": {
+      "title": "Bind verification evidence to an immutable candidate",
+      "revision": "c02d713c8e64866f576f03bd84c8a630c0ce0d18",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 223 passed including 13 evaluation cases, one optional macOS sandbox skip. Independent review: APPROVE. Tested JSON recovery and supplied verified references; the trusted harness owns storage, input hashes and live artifact authorization.",
+      "criteria": {
+        "C-07:AC-01": {
+          "result": "pass",
+          "observations": "Frozen records retained command arguments, nested paths, report hashes, measurements and candidate identity. Completed checks reported failed, skipped or inconclusive separately. Invalid digests and non-finite samples were rejected."
+        },
+        "C-07:AC-02": {
+          "result": "pass",
+          "observations": "A passing lint result remained independent of unsupported tests. Changed input digest, project or tool excluded observations. A passing retry did not erase a verified failure."
+        },
+        "C-07:AC-03": {
+          "result": "pass",
+          "observations": "The completed tool retained Unavailable at collect/read. The affected criterion was inconclusive despite its reported pass."
+        },
+        "C-07:AC-04": {
+          "result": "pass",
+          "observations": "One recovered run replayed twice, a retry of its trial and a cached second trial produced one sample and an inconclusive verdict. A fresh second trial passed with two linked samples. Conflicting identities were rejected."
+        },
+        "C-07:AC-05": {
+          "result": "pass",
+          "observations": "A model claim with an otherwise valid report did not count. Missing reports and mismatched verified owners or digests left the criterion inconclusive."
+        },
+        "C-07:AC-06": {
+          "result": "pass",
+          "observations": "A direct Node run with the same observation passed on snapshot-4 and returned inconclusive with zero samples on snapshot-5. Mutating incoming revision and command data left the frozen record intact."
+        }
+      }
+    }
   }
 }
