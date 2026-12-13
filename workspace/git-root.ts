@@ -5,10 +5,11 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 
-async function git(cwd: string, ...args: string[]) {
+/** Run trusted workspace operations without inherited Git selectors. */
+export async function git(cwd: string, ...args: string[]) {
   const { stdout } = await execute("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd,
-    timeout: 10000,
+    timeout: args.includes("add") ? 30000 : 10000,
     // Ignore inherited repository selectors, alternate indexes and user aliases.
     env: {
       PATH: process.env.PATH,
@@ -94,6 +95,8 @@ export async function verifyCheckout(project: Registration, start: string) {
   if (common !== project.common) throw Error("Foreign checkout");
 
   if (top !== project.root) await verifyLinked(project, top, admin);
+
+  return admin;
 }
 
 /** Require a root-level exclusion and an index free of local files. */
