@@ -3,12 +3,21 @@
   "id": "platform.harnesses",
   "title": "Composable engineering harnesses",
   "requirements": {
+    "clients": "Support multiple development environments. OpenCode and Orca are the first two client targets. Keep task identity and context independent of the client that started the work.",
     "purpose": "A harness takes a typed objective and produces a checked result. An engineering harness composes specialized harnesses; orchestration schedules and coordinates them.",
     "independence": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
     "execution": "Use deterministic operations for repeatable work. Models propose solutions and interpret ambiguous evidence. Domain rules decide whether work can advance."
   },
   "design": {
-    "deployment": "Local headless modular monolith with an API. Start with OpenCode service mode. CLI, MCP exposure, an ADE such as Orca and a web client are possible consumers. No client owns domain state.",
+    "deployment": "Local headless modular monolith with an API. OpenCode service mode is the first execution runtime. No client owns domain state.",
+    "clientContract": {
+      "commands": "Start with a request ID, attach by execution ID, inspect context gaps and evidence, submit a versioned decision, pause, resume and cancel. Deduplicate commands and reject stale decisions.",
+      "progress": "Read a snapshot and last event sequence, then replay events after that cursor. Refresh the snapshot on a gap. Disconnecting a client does not cancel the run.",
+      "openCode": "Adapt the chat or plugin to the common API. Keep client identity separate from the OpenCode service session that performs a stage.",
+      "orca": "First test a harness CLI in an Orca terminal against the same local API. Evaluate Orca CLI worktree discovery for attachment. Bind an existing workspace to one owner; do not start a competing Orca coordinator.",
+      "capabilities": "Negotiate workspace ownership, decision prompts, event delivery and cancellation. Report unsupported operations explicitly. Keep product execution IDs separate from ADE terminal, worktree and session IDs.",
+      "reference": "https://orca.dev/docs/cli/reference"
+    },
     "contracts": {
       "definition": "Versioned input and output schemas, invariants, required capabilities and acceptance criteria.",
       "configuration": "Bindings, process, context, constraints and quality targets for a particular project.",
@@ -71,12 +80,15 @@
     "feedback": "Agree criteria before generation. Return failing evidence for bounded correction. Stop on repeated failures without progress. Use an independent session or evaluator where required."
   },
   "verification": [
+    "Start in OpenCode, disconnect during review and attach from Orca. Observe the same context version, workspace, evidence and outstanding decision. Answer it once; a stale duplicate cannot advance the run.",
+    "Repeat in the opposite direction with an externally owned workspace. No additional worktree is created or removed.",
     "Run a deterministic check alone and as a required child; its failure blocks both routes.",
     "A runtime adapter can be replaced without changing specification IDs or acceptance rules.",
     "A child cannot spend the same reserved budget twice or request a capability denied by its parent."
   ],
   "openQuestions": [
-    "Which additional runtimes, direct model access and ADE integrations warrant adapters?",
+    "Which Orca capabilities require a native bridge beyond a terminal client? Validate against a real installation.",
+    "Which additional runtimes and direct model access warrant adapters?",
     "Which stages are required by each built-in workflow?"
   ]
 }

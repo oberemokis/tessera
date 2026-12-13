@@ -3,6 +3,7 @@
   "id": "platform.configuration",
   "title": "Configuration and component resolution",
   "requirements": {
+    "personalization": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
     "customization": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
     "paths": "Resolve project resources through configuration. Reuse existing directory layouts. Keep managed worktrees and local status under the root project.",
     "policy": "Configuration selects implementations but cannot remove mandatory checks, bypass denials or expand inherited permissions."
@@ -14,14 +15,23 @@
       "harness defaults",
       "system",
       "organization",
-      "user",
+      "user defaults",
       "project",
       "module",
       "harness instance",
       "selected profile",
+      "personal overrides",
+      "private project overrides",
       "parent bindings",
       "run overrides"
     ],
+    "personalSettings": {
+      "global": "Proposed user file: ~/.config/harness/config.jsonc. Separate defaults that projects may change from explicit personal overrides.",
+      "project": "Proposed private file: .harness/local/config.jsonc under the owning project root. Resolve the same file from every linked worktree. Keep shared defaults in orchestrator.jsonc.",
+      "scope": "Use the same settings schema for all 18 groups and harness-specific options, including models, language, skills, context sources, budgets, compaction, approvals, tools and ADE preferences.",
+      "resolution": "Apply precedence to preferences only. Mandatory evidence, project restrictions and parent limits remain binding. Show the effective value, origin, rejected overrides and reason without exposing secrets.",
+      "continuity": "Resolve settings in the harness, not independently in each client. Persist a private resolved snapshot per run. A changed preference affects new runs; recheck current permissions on resume."
+    },
     "composition": {
       "imports": "Load other config files relative to their declaring file.",
       "extends": "Inherit a versioned preset of defaults and components.",
@@ -112,6 +122,8 @@
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
+    "The same developer sees identical effective run settings in OpenCode and Orca after reconnecting from a linked worktree.",
     "Moving a skill folder requires changing only its path binding.",
     "Changing a profile does not silently alter an active run.",
     "Report the source of a conflicting rule before dispatch."

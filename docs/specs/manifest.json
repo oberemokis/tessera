@@ -10,6 +10,11 @@
   },
   "documents": [
     {
+      "id": "platform.context",
+      "title": "Task context across compaction, restarts and client changes",
+      "path": "context.json"
+    },
+    {
       "id": "platform.harnesses",
       "title": "Composable engineering harnesses",
       "path": "harnesses.json"

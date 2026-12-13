@@ -7,6 +7,10 @@ Updated: 2026-12-13.
 The [platform specifications](specs/manifest.json) record the requirements and
 design alternatives by topic. The following constraints guide the implementation:
 
+- Prioritize [context continuity](specs/context.json) across compaction,
+  restarts and handoffs. Missing mandatory inputs must be visible.
+- Support private developer settings across projects and per project. Target
+  OpenCode and Orca first as clients of the same execution and context.
 - Compose standalone and nested engineering harnesses. Keep orchestration,
   model reasoning, deterministic tools and acceptance decisions distinct.
 - Configure component dependencies and resource paths per project. Combine
@@ -28,7 +32,7 @@ documents are proposals. They do not change this checkout's working practices.
 | Compose the harness as a modular monolith | A folder is not a process or deployment unit |
 | Separate pure domain decisions from I/O | Core remains pure; orchestration coordinates capabilities |
 | Use TypeScript and Effect | Schema, Context.Service and Layer are the common modeling and composition tools |
-| Start with OpenCode | Other execution engines are future extensions, not an immediate abstraction exercise |
+| Start with OpenCode as the execution runtime | OpenCode and Orca are the first client targets; supporting both does not require two execution engines |
 | Coordinate task sessions and worktrees outside OpenCode | OpenCode owns execution inside its sessions |
 | Establish a sequential workflow first | Recovery and verification are baseline concerns; DAG scheduling comes later |
 | Keep architecture in product documentation | Contributor instructions link here instead of describing the file structure |
