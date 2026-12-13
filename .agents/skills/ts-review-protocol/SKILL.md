@@ -29,21 +29,20 @@ Your final message is the report. Memory prose is English.
 ## 2. Orientation
 
 Confirm the supplied checkout with a read-only `git -C <checkout> rev-parse
---show-toplevel`. Read `package.json`, the package's `package.json` and
+--show-toplevel`. Read `package.json`, any affected workspace manifest and
 `tsconfig.json` with `tsconfig.base.json`, and `.oxlintrc.json`.
 
 - The compiler is TypeScript 7.0.2 with `strict`, `noUncheckedIndexedAccess`,
   `exactOptionalPropertyTypes`, `erasableSyntaxOnly`, `verbatimModuleSyntax`
   and `noEmit`. Distinguish a compiler error from a runtime path the checker
   cannot see.
-- The foundation is `effect` 4.1.5. Effect 4 renamed many Effect 3 APIs; never
+- Use the root catalog for the harness Effect version. Effect 4 renamed many Effect 3 APIs; never
   recommend an API from memory. Check its existence in
-  `node_modules/.bun/effect@4.1.5/node_modules/effect/dist/<Module>.d.ts` and
+  `node_modules/effect/dist/<Module>.d.ts` and
   in `.agents/memory/project/`. `Effect.catchAll`, `Effect.either`,
   `Effect.forkDaemon`, `Effect.Service` and `it.scoped` do not exist in v4.
-- Packages export `src/*.ts` without a build; Bun manages packages; the
-  runtime platform (Node or Bun) is not decided, so do not recommend
-  `@effect/platform-*` APIs as if they were installed.
+- Node 24 hosts the harness; Bun manages packages and runs scripts.
+  Verify platform APIs against the installed `@effect/platform-node` package.
 - Read the coordinator's check output (`bun run check`); request a focused
   extra check for a concrete candidate. Missing tools mean manual review and a
   stated limitation, never installation.

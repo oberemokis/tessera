@@ -12,7 +12,7 @@ description: >-
 Each rule: what to look for, why it is a bug, what correct looks like, when not
 to flag. Severities are defaults; adjust with evidence per the
 [review protocol](../ts-review-protocol/SKILL.md). API names refer to the
-installed `effect` 4.1.5; verify any other name in its `dist/*.d.ts` first.
+installed harness `effect`; verify names in `node_modules/effect/dist/*.d.ts` first.
 
 ## A. Effects, fibers and concurrency
 
