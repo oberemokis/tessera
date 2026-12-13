@@ -139,3 +139,36 @@ The workflow owns the final scope check, persistence and session creation.
 request as `turn` on that assembly only. Keep the saved snapshot unchanged.
 Use `failedReply` with a safe summary and durable report reference. Deliver
 its full report and structured handoff through their authorized channels.
+
+## Recovery without chat
+
+Run [migrateContinuity](continuity.ts) after the state migrations. This
+additive PostgreSQL stream extends a registered execution. It records
+context, not task status. Keep its private rows for the execution lifetime.
+Each row records actor, role, stage, workspace snapshot, time and sequence.
+Retain the stream on rollback. Replaying all rows restores the checkpoint
+even if the client discarded its transcript without a compaction hook.
+
+Bind a trusted authenticated scope and policy. Authorize the complete
+history for controller reads and each redacted event for writes. Reject
+incompatible profile changes upstream. Append with the expected context
+version before acknowledging a correction or starting a tool. An input
+replaces the full instruction, decisions, criteria and unresolved work.
+Carry forward every still-binding item. Its sequence supersedes all prior
+inputs and invalidates their results, even for unchanged criterion names.
+
+Allow one active operation. On interruption [recover](recover.ts) returns
+its ID instead of a dispatch packet. Consult the authoritative tool by ID.
+Only an authorized reconciler may settle, with a unique protected receipt
+identifying the operation and outcome. Require proof even for absence.
+Leave uncertainty pending. The transaction verifies and pins the reference
+to the execution's start row. A late observation belongs to the revision
+that started it. Restore after conflicts or ambiguous acknowledgments.
+
+Rebuild a fresh packet with current grants, model and role. Reconcile
+workspace and session ownership separately. Fence dispatch with the returned
+version. Never send private replay state to the agent. The controller owns
+artifact retention through run archival. No history is automatically reused:
+[remember](finding.ts) accepts separately approved findings with source
+and revision, stored under owner grants with an independent minimum lifetime.
+Use the protected artifact reader and collector for these references.
