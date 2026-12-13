@@ -18,6 +18,7 @@ type Scope = Approval["scope"];
 type Decision = {
   result: "pending" | "cancelled" | "rejected" | "consumed" | "valid" | "denied";
   reason?: string;
+  revoked?: boolean;
   operationId?: string | undefined;
 };
 
@@ -44,23 +45,32 @@ const lookup = Effect.fn(function* (scope: Scope) {
   return row;
 });
 
-const audit = Effect.fn(function* (input: Approval, facts: Facts, decision: Decision) {
+function auditScope(scope: Scope, { caller, live }: Facts, prior: Stored | undefined) {
+  if (scope.projectId !== caller.projectId || live.projectId !== caller.projectId) return undefined;
+
+  // A matching locked row identifies the approval we changed, even if live authority drifted.
+  if (prior?.matches) return scope;
+
+  if (live.approvalId !== scope.approvalId || live.requestId !== scope.requestId) return undefined;
+
+  return live;
+}
+
+const audit = Effect.fn(function* (
+  input: Approval,
+  facts: Facts,
+  prior: Stored | undefined,
+  decision: Decision,
+) {
   const sql = yield* SqlClient.SqlClient;
-  const { projectId } = facts.caller;
-  const local = facts.live.projectId === projectId && input.scope.projectId === projectId;
-  const { requestId, approvalId, action, target, policy } = local
-    ? facts.live
-    : {
-        requestId: input.scope.requestId,
-        approvalId: null,
-        action: "approval",
-        target: "redacted",
-        policy: "redacted",
-      };
+  const { projectId, actorId } = facts.caller;
+  const { requestId } = input.scope;
+  const scope = auditScope(input.scope, facts, prior);
 
   yield* sql`insert into tessera_audit(project_id,request_id,approval_id,actor_id,action,target,policy,event,result,reason,operation_id)
- values(${projectId},${requestId},${approvalId},${facts.caller.actorId},${action},${target},${policy},
- ${input.event},${decision.result},${decision.reason ?? decision.result},${decision.operationId ?? null})`;
+ values(${projectId},${requestId},${scope?.approvalId ?? null},${actorId},${scope?.action ?? "approval"},
+ ${scope?.target ?? "redacted"},${scope?.policy ?? "redacted"},${input.event},${decision.result},
+ ${decision.reason ?? decision.result},${decision.operationId ?? null})`;
 });
 
 const open = Effect.fn(function* (scope: Scope) {
@@ -114,27 +124,56 @@ const apply = Effect.fn(function* (input: Approval, prior: Stored | undefined) {
   return { result } as const;
 });
 
-const evaluate = Effect.fn(function* (input: Approval, facts: Facts, prior: Stored | undefined) {
-  const rejected = guard(input, facts, prior);
-  if (rejected) return { result: "denied", reason: rejected } as const;
-
+const invalidReason = Effect.fn(function* (input: Approval, facts: Facts) {
   const sql = yield* SqlClient.SqlClient;
   const [clock] = yield* sql<{
     expired: boolean;
   }>`select extract(epoch from clock_timestamp())*1000>=${input.scope.expiresAt} as expired`;
-  const reason = yield* invalidation(input, facts, clock?.expired ?? true);
+
+  return yield* invalidation(input, facts, clock?.expired ?? true);
+});
+
+/** Return a denial reason without consuming or revoking the gate again on replay. */
+export const replayDenial = Effect.fn(function* <E>(
+  input: Approval,
+  resolve: Effect.Effect<unknown, E>,
+) {
+  yield* lock(input.scope);
+
+  const facts = yield* decodeAuthority(yield* resolve).pipe(Effect.option);
+  if (facts._tag === "None" || !permitted(input, facts.value)) return "forbidden";
+
+  // A stop or refusal does not require repository write access.
+  if (input.event === "cancel" || input.event === "reject") return undefined;
+
+  const prior = yield* lookup(input.scope);
+  if (!prior?.matches) return "mismatch";
+  if (prior.status === "revoked") return "revoked";
+
+  return yield* invalidReason(input, facts.value);
+});
+
+const evaluate = Effect.fn(function* (input: Approval, facts: Facts, prior: Stored | undefined) {
+  const rejected = guard(input, facts, prior);
+  if (rejected) return { result: "denied", reason: rejected } as const;
+
+  const reason = yield* invalidReason(input, facts);
 
   if (!reason) return yield* apply(input, prior);
 
   if (prior) yield* transition(input.scope, "revoked");
 
-  return { result: "denied", reason, operationId: prior?.operation_id ?? undefined } as const;
+  return {
+    result: "denied",
+    reason,
+    revoked: prior !== undefined,
+    operationId: prior?.operation_id ?? undefined,
+  } as const;
 });
 
-/** Resolve identity and the current plan under lock. Denials commit their own audit entry. */
-export const decideApproval = Effect.fn("Approval.decide")(function* (
+const recordDecision = Effect.fn("Approval.decide")(function* <E>(
   raw: unknown,
-  resolve: Effect.Effect<unknown>,
+  resolve: Effect.Effect<unknown, E>,
 ) {
   const input = yield* decodeApproval(raw);
   const sql = yield* SqlClient.SqlClient;
@@ -147,14 +186,37 @@ export const decideApproval = Effect.fn("Approval.decide")(function* (
       const prior = permitted(input, facts) ? yield* lookup(input.scope) : undefined;
 
       const decision: Decision = yield* evaluate(input, facts, prior);
-      yield* audit(input, facts, decision);
-
-      if (decision.result === "denied")
-        return { result: "denied", reason: decision.reason, operationId: undefined } as const;
+      yield* audit(input, facts, prior, decision);
 
       return decision;
     }),
   );
+});
+
+/** Resolve identity and the current plan under lock. Denials commit their own audit entry. */
+export const decideApproval = Effect.fn(function* <E>(
+  raw: unknown,
+  resolve: Effect.Effect<unknown, E>,
+) {
+  const decision = yield* recordDecision(raw, resolve);
+  if (decision.result !== "denied") return decision;
+
+  // A denial must not disclose a previously consumed operation.
+  return { result: "denied", reason: decision.reason, operationId: undefined } as const;
+});
+
+/** Distinguish a new revocation from observing a gate that was already closed. */
+export const verifyGrant = Effect.fn(function* <E>(
+  scope: Scope,
+  grant: string,
+  resolve: Effect.Effect<unknown, E>,
+) {
+  const decision = yield* recordDecision({ scope, event: "retry" }, resolve);
+  if (decision.revoked) return "revoked" as const;
+
+  return decision.result === "valid" && decision.operationId === grant
+    ? ("valid" as const)
+    : ("denied" as const);
 });
 
 /** Audit access is project-scoped and independent of journal retention. */

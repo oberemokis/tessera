@@ -36,6 +36,57 @@ The outbox records pending delivery; consumers must read committed rows.
 Run `TESSERA_TEST_POSTGRES=1 bun run check` with Docker for the live tests.
 They create disposable PostgreSQL databases, one per test.
 
+## Client command receipts
+
+Migration `005_client_commands` scopes approval request keys to
+the project and the operator in the stored scope. It builds the replacement
+unique index before dropping the project-wide constraint. Apply it before
+serving clients. Once operators share a request ID, roll forward: the old
+constraint would reject those rows.
+
+The journal sequence alone cannot identify a pause or resume.
+[submitOnce](postgres-commands.ts) serializes [public commands](../api/README.md#guided-http-api)
+on the same project, actor and request key as `startExecution`. It stores
+the decoded v1 command, SHA-256 digest (sorted JSON keys), guided ticket
+and outcome in `tessera_client_commands` with the transition. A failed
+receipt insert rolls back the transition.
+
+An identical retry returns the original outcome even after the execution
+advances. Before disclosing a ticket or key conflict, recheck access to
+the original action and plan, including the current role and applicable
+grants. For a changed task, check the submitted task as well after the
+approval lookup. A retry never consumes approval again. A journal start without
+a public receipt cannot be adopted as a new client command.
+
+The approval ledger keeps the launch request ID. Each successful decision
+or control also records authorization under its own request ID, in the same
+transaction as the transition and receipt. A replay needs a fresh audit
+entry before returning the original ticket. These entries refer to the
+consumed approval intent when present, otherwise to the start operation.
+An audit failure rolls back the command and withholds the ticket.
+
+The initial start grant precedes the journal and guided savepoint. Before
+committing, check the task grant and frozen profile again. A late denial
+rolls back the journal and approval together. Record the denial outside
+the savepoint so it survives without reserving the request key.
+
+A version conflict retains the initial grant. Recheck access after the
+lock wait before disclosing the conflict. Disclosure of an existing key
+or stale ticket also requires a durable authorization.
+Conflicts never reserve a new key. A stale approval snapshot cannot move
+the denial to a different request ID. A revocation identifies the locked
+approval and its operation, even if the live approval ID has changed.
+
+A denied command that ends a run or revokes a gate keeps its denial on
+retry. A denial before any transition leaves the key free. Project auditors
+can look up denials by the command request ID and authenticated actor.
+Unverified targets and policy references are redacted.
+
+Each client read gets a separate audit request ID. Record the decision
+under the session's project and actor before returning data. A hidden
+artifact and a missing one both record an unavailable read with a
+redacted target.
+
 ## Local task status
 
 Use [readStatus](postgres-status.ts) and `repairStatus` with an authorized

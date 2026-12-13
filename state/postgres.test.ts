@@ -1,7 +1,7 @@
 import { Effect, Result } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import { migrate, initialMigration } from "./migrations.ts";
+import { beforeClientCommands, migrate, initialMigration } from "./migrations.ts";
 import { startExecution } from "./postgres.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 
@@ -52,10 +52,38 @@ postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
     const sql = await database().runPromise(SqlClient.SqlClient);
     await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
 
-    expect(await database().runPromise(migrate)).toHaveLength(3);
+    expect(await database().runPromise(migrate)).toHaveLength(4);
     expect(
       await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
     ).toEqual([{ version: 3 }]);
+  });
+
+  test("preserve outstanding approvals while scoping their request keys to the actor", async () => {
+    await database().runPromise(beforeClientCommands);
+
+    const sql = await database().runPromise(SqlClient.SqlClient);
+    const open = (id: string, actorId: string) =>
+      database().runPromise(
+        sql`insert into tessera_approvals(project_id,approval_id,request_id,scope,status)
+          values('PROJECT-a',${id},'REQUEST-shared',${JSON.stringify({ actorId })}::jsonb,'pending')
+          on conflict do nothing returning approval_id`,
+      );
+
+    expect(await open("APPROVAL-old", "ACTOR-first")).toHaveLength(1);
+    expect(await open("APPROVAL-new", "ACTOR-second")).toHaveLength(0);
+
+    expect(await database().runPromise(migrate)).toHaveLength(1);
+
+    expect(await open("APPROVAL-new", "ACTOR-second")).toHaveLength(1);
+    expect(await open("APPROVAL-copy", "ACTOR-first")).toHaveLength(0);
+
+    const rows = await database().runPromise(
+      sql`select approval_id,status from tessera_approvals order by approval_id`,
+    );
+    expect(rows).toEqual([
+      { approval_id: "APPROVAL-new", status: "pending" },
+      { approval_id: "APPROVAL-old", status: "pending" },
+    ]);
   });
 
   test("a denied start leaves only an audit record across restarts", async () => {
@@ -153,7 +181,7 @@ postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
   });
 
   test("concurrent retries share one result and the request key is scoped to project and actor", async () => {
-    expect(await database().runPromise(migrate)).toHaveLength(4);
+    expect(await database().runPromise(migrate)).toHaveLength(5);
 
     const command = {
       ...start,

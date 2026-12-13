@@ -49,14 +49,18 @@ export type Stored = {
   operation_id: string | null;
 };
 
-/** Only an assigned approver can answer; the requester owns cancellation and retry. */
+/** Answers require both the frozen assignment and the current one. */
 export function permitted({ event, scope }: Approval, { caller, live }: Facts) {
   if (live.projectId !== caller.projectId) return false;
 
   if (caller.projectId !== scope.projectId || event === "override") return false;
 
   if (event === "approve" || event === "reject") {
-    return caller.role === "approver" && caller.actorId === scope.approverId;
+    return (
+      caller.role === "approver" &&
+      caller.actorId === scope.approverId &&
+      caller.actorId === live.approverId
+    );
   }
 
   return caller.role === "operator" && caller.actorId === scope.actorId;

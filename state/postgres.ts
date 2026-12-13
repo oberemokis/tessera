@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Data, Effect, Schema } from "effect";
 import { SqlClient } from "effect/sql";
+import { checkClientKey, lockRequest, RequestConflict } from "./postgres-commands.ts";
 import { replaySequential } from "../core/sequential.ts";
 import { Command, DomainEvent, decodeEvent } from "../core/vocabulary.ts";
 
@@ -21,8 +22,12 @@ const Receipt = Schema.Struct({
   eventId: DomainEvent.members[0].fields.eventId,
 });
 
+/** Identity of the committed or replayed journal start. */
+export type StartReceipt = typeof Receipt.Type;
+
+type Authorize = (command: Start) => Effect.Effect<unknown>;
+
 class Unauthorized extends Data.TaggedError("Unauthorized") {}
-class RequestConflict extends Data.TaggedError("RequestConflict") {}
 class ExecutionConflict extends Data.TaggedError("ExecutionConflict") {}
 
 function digest(command: Start) {
@@ -141,9 +146,7 @@ const replayOrStart = Effect.fn(function* (command: Start, required: readonly Re
         .digest("hex")
     : digest(command);
 
-  // Serialize even the first request, when there is no receipt row to lock.
-  const key = JSON.stringify([projectId, actorId, requestId]);
-  yield* sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+  yield* lockRequest(command);
 
   const [prior] = yield* sql<{
     digest: string;
@@ -151,7 +154,12 @@ const replayOrStart = Effect.fn(function* (command: Start, required: readonly Re
   }>`select digest,receipt from tessera_receipts
       where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}`;
 
-  if (!prior) return yield* append(command, hash, required);
+  if (!prior) {
+    yield* checkClientKey(command);
+
+    return yield* append(command, hash, required);
+  }
+
   if (prior.digest !== hash) return yield* new RequestConflict();
 
   yield* requireEvidence(command, required);
@@ -184,34 +192,111 @@ const recordAccess = Effect.fn(function* (command: Start, access: StartAccess) {
   const sql = yield* SqlClient.SqlClient;
   const reason = startReason(command, access);
   const result = reason === "allow" ? "allowed" : "denied";
+  const target = reason === "identity" ? "redacted" : access.target;
+  const policy = reason === "identity" ? "redacted" : access.policy;
 
   yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
- values(${access.projectId},${command.requestId},${access.actorId},'execution.start',${access.target},${access.policy},'start',${result},${reason})`;
+ values(${access.projectId},${command.requestId},${access.actorId},'execution.start',${target},${policy},'start',${result},${reason})`;
 
   return result;
+});
+
+const resolveStartAccess = Effect.fn(function* (command: Start, authorize: Authorize) {
+  return yield* Schema.decodeUnknownEffect(StartAccess, { onExcessProperty: "error" })(
+    yield* authorize(command),
+  );
+});
+
+/** Discard mismatched host facts before they can select the actor or project of a denial. */
+export function bindStartAccess(
+  caller: { actorId: string; projectId: string },
+  authorize: Authorize,
+) {
+  return Effect.fn(function* (command: Start) {
+    const access = yield* resolveStartAccess(command, authorize).pipe(Effect.option);
+    const { actorId, projectId } = caller;
+
+    if (
+      access._tag === "Some" &&
+      access.value.actorId === actorId &&
+      access.value.projectId === projectId &&
+      access.value.target === command.taskId
+    )
+      return access.value;
+
+    return { actorId, projectId, target: command.taskId, policy: "redacted", reason: "identity" };
+  });
+}
+
+/** Recheck start authority before a public receipt lookup, including after a lock wait. */
+export const checkStartAccess = Effect.fn(function* (
+  command: Start,
+  authorize: Authorize,
+  purpose: "preflight" | "journalConflict",
+) {
+  const access = yield* resolveStartAccess(command, authorize);
+
+  // A journal-only conflict has no guided plan to supply a later disclosure audit.
+  if (purpose === "preflight" && startReason(command, access) === "allow") return true;
+
+  return (yield* recordAccess(command, access)) === "allowed";
+});
+
+class RevokedStart extends Data.TaggedError("RevokedStart")<{
+  readonly access: StartAccess;
+}> {}
+
+const confirmStart = Effect.fn(function* (command: Start, authorize: Authorize) {
+  const access = yield* resolveStartAccess(command, authorize);
+
+  // The approval lookup or a lock wait may have outlived the original grant.
+  if (startReason(command, access) !== "allow") return yield* new RevokedStart({ access });
+});
+
+const rejectStart = Effect.fn(function* (command: Start, error: RevokedStart) {
+  // The savepoint has rolled back. Preserve the exact decision that stopped the launch.
+  yield* recordAccess(command, error.access);
+
+  return yield* new Unauthorized();
+});
+
+/** Audit access first, then commit the journal and its dependent state as one unit. */
+export const commitStart = Effect.fn("Journal.startExecution")(function* <A, E, R>(
+  input: unknown,
+  authorize: Authorize,
+  complete: (receipt: StartReceipt) => Effect.Effect<A, E, R>,
+  mandatory: readonly Reference[] = [],
+) {
+  const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
+
+  const access = yield* resolveStartAccess(command, authorize);
+
+  // Record before the journal transaction so a denial or version conflict remains auditable.
+  if ((yield* recordAccess(command, access)) === "denied") return yield* new Unauthorized();
+
+  const sql = yield* SqlClient.SqlClient;
+  const required = yield* decodeEvidence(mandatory);
+  const launch = replayOrStart(command, required).pipe(
+    Effect.flatMap(complete),
+    Effect.tap(() => confirmStart(command, authorize)),
+  );
+
+  return yield* sql.withTransaction(launch).pipe(
+    Effect.catchIf(
+      (error) => error instanceof RevokedStart,
+      (error) => rejectStart(command, error),
+    ),
+  );
 });
 
 /** Authorize every start against the authenticated caller, including retries.
  * Trusted workflow inputs identify required evidence in this project.
  * The expected version is the run cursor; zero starts a new run.
  */
-export const startExecution = Effect.fn("Journal.startExecution")(function* (
+export function startExecution(
   input: unknown,
-  authorize: (command: Start) => Effect.Effect<unknown>,
+  authorize: Authorize,
   mandatory: readonly Reference[] = [],
 ) {
-  const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
-
-  const access = yield* Schema.decodeUnknownEffect(StartAccess, { onExcessProperty: "error" })(
-    yield* authorize(command),
-  );
-
-  // Record before the journal transaction so a denial or version conflict remains auditable.
-  if ((yield* recordAccess(command, access)) === "denied") return yield* new Unauthorized();
-
-  const sql = yield* SqlClient.SqlClient;
-
-  const required = yield* decodeEvidence(mandatory);
-
-  return yield* sql.withTransaction(replayOrStart(command, required));
-});
+  return commitStart(input, authorize, (receipt) => Effect.succeed(receipt), mandatory);
+}

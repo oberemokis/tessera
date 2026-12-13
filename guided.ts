@@ -36,7 +36,7 @@ import {
 import { allocate, withCheckout, type Lease, type Project } from "./workspace/allocation.ts";
 import { checkpoint } from "./workspace/checkpoint.ts";
 
-const Control = S.Literals(["approve", "cancel", "pause", "resume"]);
+const Control = S.Literals(["approve", "reject", "cancel", "pause", "resume"]);
 type Action = "read" | "start" | "advance" | typeof Control.Type;
 
 /** Trusted host bindings. Re-resolve the actor and policy for every command and step. */

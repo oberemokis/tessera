@@ -12,8 +12,8 @@ import {
 } from "../core/guided.ts";
 import { OperationId } from "../core/vocabulary.ts";
 import { decodeAuthority, permitted, type Approval } from "../policies/approval.ts";
-import { startExecution } from "./postgres.ts";
-import { decideApproval } from "./postgres-approvals.ts";
+import { commitStart, type StartReceipt } from "./postgres.ts";
+import { decideApproval, replayDenial, verifyGrant } from "./postgres-approvals.ts";
 import { pinEvidence, requireEvidence, storeArtifact } from "./postgres-artifacts.ts";
 import { lockRun, publish, scopeFor } from "./guided-journal.ts";
 
@@ -21,11 +21,11 @@ const strict = { onExcessProperty: "error" } as const;
 const stale = new Blocked({ reason: "Stale" });
 const denied = new Blocked({ reason: "Denied" });
 
-/** Resolve authenticated principals and live access under the approval lock. */
+/** Resolve current principals under the approval lock. Fail with Denied on an identity mismatch. */
 export type Authority = (
   scope: Approval["scope"],
   event: Approval["event"],
-) => Effect.Effect<unknown>;
+) => Effect.Effect<unknown, Blocked>;
 
 /** Install after the journal. Keep the exact approved JSON bytes, including key order. */
 export const migrateGuided = Effect.gen(function* () {
@@ -69,10 +69,13 @@ const loadLocked = Effect.fn(function* (key: Key) {
   return { ticket, definition, start, progress } satisfies Run;
 });
 
+function matches(ticket: Ticket, run: Run) {
+  return run.ticket.cursor === ticket.cursor && run.ticket.digest === ticket.digest;
+}
+
 const current = Effect.fn(function* (ticket: Ticket) {
   const run = yield* loadLocked(ticket);
-  if (run.ticket.cursor !== ticket.cursor || run.ticket.digest !== ticket.digest)
-    return yield* stale;
+  if (!matches(ticket, run)) return yield* stale;
 
   return run;
 });
@@ -112,19 +115,32 @@ const append = Effect.fn(function* (run: Run, next: Progress, report?: Uint8Arra
   return updated;
 });
 
-type Authorize = Parameters<typeof startExecution>[1];
+/** The denial is already audited. Only a committed transition also needs a public receipt. */
+export class RecordedDenial extends Blocked {
+  readonly ticket: Ticket | undefined;
+
+  constructor(ticket?: Ticket) {
+    super({ reason: "Denied" });
+
+    this.ticket = ticket;
+  }
+}
+
+const failApproval = Effect.fn(function* (run: Run) {
+  const failed = yield* append(run, { _tag: "failed", reason: "approval" });
+
+  return new RecordedDenial(failed.ticket);
+});
+
+type Authorize = Parameters<typeof commitStart>[1];
 
 const initialize = Effect.fn(function* (
   definition: Launch,
-  authorize: Authorize,
+  receipt: StartReceipt,
   resolve: Authority,
 ) {
   const { command } = definition;
   const { projectId, runId, executionId } = command;
-  const receipt = yield* startExecution(command, authorize).pipe(
-    Effect.catchTag("Unauthorized", () => Effect.succeed(undefined)),
-  );
-  if (!receipt) return undefined;
 
   const { start } = yield* lockRun(command);
   if (receipt.sequence !== 1 || receipt.eventId !== start.eventId) return yield* stale;
@@ -148,19 +164,24 @@ const initialize = Effect.fn(function* (
   if (decision.result === "pending") return yield* append(run, run.progress);
 
   // Start was authorized, but a rejected gate cannot leave an orphaned execution.
-  yield* append(run, { _tag: "failed", reason: "approval" });
-
-  return undefined;
+  return yield* failApproval(run);
 });
 
-const commitDecision = Effect.fn(function* <E, R>(decision: Effect.Effect<Run | undefined, E, R>) {
+// Commit a denial audit and any terminal state before notifying the caller.
+const acceptedRun = Effect.fn(function* (result: Run | RecordedDenial | undefined) {
+  if (!result) return yield* denied;
+  if (result instanceof RecordedDenial) return yield* result;
+
+  return result;
+});
+
+const commitDecision = Effect.fn(function* <E, R>(
+  decision: Effect.Effect<Run | RecordedDenial | undefined, E, R>,
+) {
   const sql = yield* SqlClient.SqlClient;
   const result = yield* sql.withTransaction(decision);
 
-  // Commit a denial audit and any terminal state before notifying the caller.
-  if (!result) return yield* denied;
-
-  return result;
+  return yield* acceptedRun(result);
 });
 
 /** Start, freeze the selected plan and open its approval in one commit. */
@@ -169,17 +190,19 @@ export const beginGuided = Effect.fn(function* (
   authorize: Authorize,
   resolve: Authority,
 ) {
-  return yield* commitDecision(initialize(definition, authorize, resolve));
+  const result = yield* commitStart(definition.command, authorize, (receipt) =>
+    initialize(definition, receipt, resolve),
+  ).pipe(Effect.catchTag("Unauthorized", () => Effect.succeed(new RecordedDenial())));
+
+  return yield* acceptedRun(result);
 });
 
 const checkGrant = Effect.fn(function* (run: Run, resolve: Authority) {
-  const decision = yield* approval(run, "retry", resolve);
+  if (!("grant" in run.progress)) return "denied" as const;
 
-  return (
-    "grant" in run.progress &&
-    decision.result === "valid" &&
-    decision.operationId === run.progress.grant
-  );
+  const scope = yield* scopeFor(run);
+
+  return yield* verifyGrant(scope, run.progress.grant, resolve(scope, "retry"));
 });
 
 /** Run inside the adapter's claim transaction, after remote checks and before prompt I/O. */
@@ -192,7 +215,7 @@ export const claimGuided = Effect.fn(function* (
   if (run.progress._tag !== "send") return yield* stale;
 
   // Return a decision so rejection commits revocation and its audit without a submission.
-  if (!(yield* checkGrant(run, resolve))) return false;
+  if ((yield* checkGrant(run, resolve)) !== "valid") return false;
   if (!allowsSubmission()) return false;
 
   yield* append(run, { ...run.progress, _tag: "observe" });
@@ -229,10 +252,43 @@ const revokedPlan = Effect.fn(function* (run: Run) {
   return rows.length === 1;
 });
 
-const approvePlan = Effect.fn(function* (run: Run, resolve: Authority) {
+type Action = "approve" | "reject" | "cancel" | "pause" | "resume";
+
+function approvalEvent(action: Action | "start") {
+  if (action === "start") return "request";
+  if (action === "pause" || action === "resume") return "retry";
+
+  return action;
+}
+
+/** Check disclosure rights without consuming or revoking the approval on a stale request. */
+export const disclosure = Effect.fn(function* (
+  run: Run,
+  action: Action | "start",
+  resolve: Authority,
+) {
+  const scope = yield* scopeFor(run);
+  const event = approvalEvent(action);
+  const reason = yield* replayDenial({ scope, event }, resolve(scope, event)).pipe(
+    Effect.catchTag("GuidedBlocked", (error) =>
+      error.reason === "Denied" ? Effect.succeed("forbidden") : Effect.fail(error),
+    ),
+  );
+
+  return { scope, reason };
+});
+
+const answerPlan = Effect.fn(function* (
+  run: Run,
+  answer: "approve" | "reject",
+  resolve: Authority,
+) {
   if (run.progress._tag !== "waiting") return yield* stale;
 
-  const decision = yield* approval(run, "approve", resolve);
+  const decision = yield* approval(run, answer, resolve);
+  if (decision.result === "rejected")
+    return yield* append(run, { _tag: "failed", reason: "rejected" });
+
   if (decision.result === "consumed") {
     const grant = yield* S.decodeUnknownEffect(OperationId)(decision.operationId);
 
@@ -240,20 +296,15 @@ const approvePlan = Effect.fn(function* (run: Run, resolve: Authority) {
   }
 
   // A forbidden answer cannot affect the run. A revoked gate can never be answered.
-  if (decision.reason !== "forbidden" && (yield* revokedPlan(run))) {
-    yield* append(run, { _tag: "failed", reason: "approval" });
-  }
+  if (decision.reason !== "forbidden" && (yield* revokedPlan(run))) return yield* failApproval(run);
 
   return undefined;
 });
 
-const decide = Effect.fn(function* (
-  ticket: Ticket,
-  action: "approve" | "cancel" | "pause" | "resume",
-  resolve: Authority,
-) {
+const decide = Effect.fn(function* (ticket: Ticket, action: Action, resolve: Authority) {
   const run = yield* current(ticket);
-  if (action === "approve") return yield* approvePlan(run, resolve);
+
+  if (action === "approve" || action === "reject") return yield* answerPlan(run, action, resolve);
 
   const next = control(run.progress, action);
   if (!next) return yield* stale;
@@ -263,7 +314,11 @@ const decide = Effect.fn(function* (
     if (decision.result !== "cancelled") return undefined;
   } else if (action === "cancel") {
     if (!(yield* authorizeStop(run, resolve))) return undefined;
-  } else if (!(yield* checkGrant(run, resolve))) return undefined;
+  } else {
+    const status = yield* checkGrant(run, resolve);
+    if (status === "revoked") return new RecordedDenial(run.ticket);
+    if (status === "denied") return undefined;
+  }
 
   return yield* append(run, next);
 });
@@ -271,7 +326,7 @@ const decide = Effect.fn(function* (
 /** A stale ticket cannot approve a replacement plan or change a later state. */
 export const controlGuided = Effect.fn(function* (
   ticket: Ticket,
-  action: "approve" | "cancel" | "pause" | "resume",
+  action: Action,
   resolve: Authority,
 ) {
   return yield* commitDecision(decide(ticket, action, resolve));
@@ -279,7 +334,7 @@ export const controlGuided = Effect.fn(function* (
 
 /** Revalidate the consumed grant before scheduling work, including corrections. */
 export const recheckGuided = Effect.fn(function* (run: Run, resolve: Authority) {
-  if (!(yield* checkGrant(run, resolve))) return yield* denied;
+  if ((yield* checkGrant(run, resolve)) !== "valid") return yield* denied;
 });
 
 /** A returned check must either commit its report or record a confirmed loss of authority. */
@@ -292,7 +347,7 @@ export const finishGuidedReview = Effect.fn(function* (
   const run = yield* current(ticket);
   if (run.progress._tag !== "checking") return yield* stale;
 
-  if (!(yield* checkGrant(run, resolve))) {
+  if ((yield* checkGrant(run, resolve)) !== "valid") {
     if (yield* revokedPlan(run)) yield* append(run, { _tag: "failed", reason: "approval" });
 
     return undefined;

@@ -81,6 +81,25 @@ const artifacts = Effect.gen(function* () {
   yield* sql`create index tessera_pins on tessera_evidence(project_id,owner_id,digest)`;
 });
 
+const clientCommands = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  // Existing approval scopes already identify the operator who opened the gate.
+  yield* sql`create unique index tessera_approval_request
+    on tessera_approvals(project_id,(scope->>'actorId'),request_id)`;
+
+  yield* sql`alter table tessera_approvals
+    drop constraint tessera_approvals_project_id_request_id_key`;
+
+  // A pause or resume advances the guided cursor without emitting a journal event.
+  yield* sql`create table tessera_client_commands(
+    project_id text, actor_id text, request_id text, digest text not null,
+    run_id text not null, execution_id text not null,
+    command jsonb not null, ticket jsonb not null, denied boolean not null,
+    primary key(project_id,actor_id,request_id),
+    foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+});
+
 const run = Migrator.make({});
 const table = "tessera_migrations";
 const first = { "001_journal": journal };
@@ -88,13 +107,18 @@ const first = { "001_journal": journal };
 /** Bootstrap the original schema for upgrade verification. */
 export const initialMigration = run({ table, loader: Migrator.fromRecord(first) });
 
+const previous = {
+  ...first,
+  "002_pending": pending,
+  "003_approvals": approvals,
+  "004_artifacts": artifacts,
+};
+
+/** Restore the last schema with project-wide approval request keys for upgrade tests. */
+export const beforeClientCommands = run({ table, loader: Migrator.fromRecord(previous) });
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
-  loader: Migrator.fromRecord({
-    ...first,
-    "002_pending": pending,
-    "003_approvals": approvals,
-    "004_artifacts": artifacts,
-  }),
+  loader: Migrator.fromRecord({ ...previous, "005_client_commands": clientCommands }),
 });

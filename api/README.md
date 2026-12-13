@@ -43,20 +43,64 @@ or origin get 403, missing or invalid credentials get 401. The adapter
 consumes the bearer before dispatch. The handler must still validate input
 and authorize each operation and event.
 
-## Planned operations
+## Guided HTTP API
 
-- Accept task submissions and control commands such as cancellation.
-- Expose task status, results and progress notifications.
-- Present requests for human input and accept correlated responses.
-- Validate incoming data and translate internal outcomes into client contracts.
+Run [migrate](../state/migrations.ts) and then
+[migrateGuided](../state/postgres-guided.ts) on the same PostgreSQL database.
+Provide [localOperations(session)](../local-api.ts) to [serveApi](http.ts)
+in a scope with the PostgreSQL layer. Each server binds one bearer to one
+trusted actor and project. The host checks current permissions through
+`session.allow` and the guided host, including on retries. Its `prepare`
+callback resolves a task and optional profile to the plan, base, policy,
+approver, expiry and configuration snapshot. Return `undefined` for an
+unknown selection. Keep the resolver read-only. The server rechecks the
+task grant after preparation, even for an unknown profile. It checks the
+grant and frozen profile again after resolving approval authority. If
+access expires while a start waits for a lock, a 403 hides the conflict.
+Reusing a key for another task requires access to both tasks.
 
-## Collaboration
+Fetch `GET /openapi.json` with the same credentials or use
+`HttpApiClient.make(ClientApi, ...)`. Both use [ClientApi](contract.ts).
+Each route calls [Operations](operations.ts). Other adapters must decode
+the same schemas and bind the same authenticated session.
 
-Clients, including the OpenCode plugin, interact with
-[orchestration](../orchestration/README.md) through this boundary.
-[State](../state/README.md) supplies persisted status and
-[events](../events/README.md) supplies live notifications.
+- `POST /v1/start` takes a v1 `StartExecution` with `expectedVersion: 0`
+  for a new run. The server freezes the selected plan and opens approval.
+- `POST /v1/decisions` lets the assigned approver `approve` or `reject`.
+  The caller must match both the frozen plan and the current assignment,
+  including on retry. Rejection ends the execution without granting work.
+- `POST /v1/control` lets the operator `pause`, `resume` or `cancel`.
 
-The [client API contract](../docs/specs/api.json) selects Effect HTTP API,
-OpenAPI, SSE replay, Effect CLI and an MCP server adapter. Public schemas
-and transport compatibility checks are pending.
+Send JSON with `schemaVersion: 1` and a fresh `requestId` for each command.
+Keys are scoped to one actor and project. All v1 identifiers, including
+the host's approver ID, are limited to 128 characters.
+The response contains the request ID and a ticket. For decisions and
+controls, send the ticket's project, run, execution and digest, with its
+`cursor` as `expectedVersion`. This cursor counts guided steps, including
+pauses, independently of the journal sequence. Retry an uncertain response
+with the same payload and request ID to recover the original
+[receipt](../state/README.md#client-command-receipts). A committed denial
+returns 403 again. Losing access to the original action also returns 403,
+even when the retry changes the payload. Project auditors can look up
+each decision or control by its own request ID before any retry.
+
+Under `/v1/projects/{projectId}` the following `GET` routes expose:
+
+- `/runs/{runId}/executions/{executionId}/status`: ticket, phase and optional
+  evidence reference. Use `/plan` in place of `/status` for the frozen plan,
+  base revision, checks, approver, expiry and ticket.
+- `/tasks/{taskId}/configuration`: public settings for the optional `profile`
+  query parameter, without source paths or rejected inputs.
+- `/artifacts/{ownerId}/{digest}`: authorized bytes as `application/octet-stream`.
+
+Invalid input returns 400, invalid credentials 401, denied access 403 and
+missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
+has reason `request` for key reuse with changed input or `version` for a
+stale ticket, wrong digest or invalid transition. The server checks the
+current role before reporting a stale ticket. A decision or control with
+no verifiable execution returns 403, just like a role denial. Refresh
+status before a new action. Command bodies over 64 KiB return 413 and unsupported media
+types return 415. Internal failures return 500 or 503.
+
+See the [running-server tests](../local-api.test.ts) and
+[client interface requirements](../docs/specs/api.json).
