@@ -68,7 +68,9 @@ and remote access are separate deployment work.
 `stack:check` runs on Node, loads the OpenCode SDK, starts DBOS, and runs an
 Effect SQL query inside a durable step. It checks the workflow's result and
 persisted success status, and verifies that the Effect span reaches an
-in-memory OpenTelemetry exporter. It closes the runtime and DBOS afterward.
+in-memory OpenTelemetry exporter. The SQL step times out after 10 seconds
+and does not retry. The check reports success only after DBOS shuts down
+and the runtime is disposed. Multiple failures are reported together.
 The command has a 60-second process deadline, including cleanup; if database
 retries or shutdown stall, it terminates with a nonzero exit code.
 

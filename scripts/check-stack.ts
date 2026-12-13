@@ -4,7 +4,8 @@ import * as NodeSdk from "@effect/opentelemetry/NodeSdk";
 import { PgClient } from "@effect/sql-pg";
 import { OpenCode } from "@opencode/sdk";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
-import { Config, Effect, Layer, ManagedRuntime, Redacted } from "effect";
+import { Config, ConfigProvider, Effect, Layer, ManagedRuntime, Redacted } from "effect";
+import { checkQuery, runStackCheck } from "./stack-check.ts";
 
 const config = await Effect.runPromise(
   Config.all({
@@ -12,7 +13,7 @@ const config = await Effect.runPromise(
     database: Config.String("POSTGRES_DB"),
     port: Config.Port("POSTGRES_PORT"),
     password: Config.Redacted("POSTGRES_PASSWORD"),
-  }),
+  }).parse(ConfigProvider.fromEnvRecord(process.env)),
 );
 assert.notEqual(Redacted.value(config.password), "", "POSTGRES_PASSWORD must not be empty");
 assert.equal(typeof OpenCode.create, "function", "OpenCode SDK failed to load");
@@ -55,43 +56,31 @@ const workflow = DBOS.registerWorkflow(
     DBOS.runStep(
       () =>
         runtime.runPromise(
-          Effect.gen(function* () {
-            const sql = yield* PgClient.PgClient;
-            const rows = yield* sql<{ value: number }>`SELECT 1::integer AS value`;
-            assert.equal(rows[0]?.value, 1, "PostgreSQL returned an unexpected result");
-            return rows[0].value;
-          }).pipe(Effect.withSpan("stack-check.sql"), Effect.timeout("10 seconds")),
+          checkQuery(
+            Effect.gen(function* () {
+              const sql = yield* PgClient.PgClient;
+              return yield* sql<{ value: number }>`SELECT 1::integer AS value`;
+            }),
+          ),
         ),
       { name: "effect-sql-query", retriesAllowed: false },
     ),
   { name: "stack-check" },
 );
 
-// DBOS may retry persistence indefinitely; this CLI must also bound shutdown.
-const deadline = setTimeout(() => {
-  console.error("Stack check exceeded its 60-second deadline; terminating the check process.");
-  process.exit(1);
-}, 60_000);
-
-try {
-  await DBOS.launch();
-  const handle = await DBOS.startWorkflow(workflow)();
-  assert.equal(await handle.getResult(), 1);
-  assert.equal((await handle.getStatus())?.status, "SUCCESS");
-  await processor.forceFlush();
-  assert.ok(
-    exporter.getFinishedSpans().some((span) => span.name === "stack-check.sql"),
-    "Effect did not export the expected OpenTelemetry span",
-  );
-  console.log("Passed: Node SDK import, Effect SQL query, DBOS workflow, OpenTelemetry span.");
-} finally {
-  try {
-    try {
-      await DBOS.shutdown();
-    } finally {
-      await runtime.dispose();
-    }
-  } finally {
-    clearTimeout(deadline);
-  }
-}
+await runStackCheck({
+  check: async () => {
+    await DBOS.launch();
+    const handle = await DBOS.startWorkflow(workflow)();
+    assert.equal(await handle.getResult(), 1);
+    assert.equal((await handle.getStatus())?.status, "SUCCESS");
+    await processor.forceFlush();
+    assert.ok(
+      exporter.getFinishedSpans().some((span) => span.name === "stack-check.sql"),
+      "Effect did not export the expected OpenTelemetry span",
+    );
+  },
+  shutdown: () => DBOS.shutdown(),
+  dispose: () => runtime.dispose(),
+});
+console.log("Passed: Node SDK import, Effect SQL query, DBOS workflow, OpenTelemetry span.");
