@@ -295,5 +295,30 @@
         }
       }
     }
+  },
+  "B-09": {
+    "01": {
+      "title": "Checkpoint candidates and protect worktree cleanup",
+      "revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+      "context": "macOS, Git 2.55.0, disposable repositories. TESSERA_TEST_CONTAINER=1 TESSERA_TEST_POSTGRES=1 bun run check: 117 passed including five checkpoint cases, one unrelated live sandbox skip. Independent re-review: APPROVE. Assumes quiescent direct writers and trusted lifecycle facts. Restore creates a private source copy, not a replacement Git checkout.",
+      "criteria": {
+        "B-09:AC-01": {
+          "result": "pass",
+          "observations": "The SHA-256 archive includes base, HEAD, index entries, bytes, modes, next stage and artifact IDs. Changing only an artifact digest rejected the match. Restored source and an approved new file to a fresh directory, preserving the user edit and index listing. With identical working bytes, staging source also produced a changed path and invalidated the match. Restore returned the original index listing without changing staged content."
+        },
+        "B-09:AC-02": {
+          "result": "pass",
+          "observations": "An active lease, stale generation, active session, blocked task, unexpired retention and external checkout all prevented removal. Archive kept the tree. A released, unchanged managed checkout was removed without force and the snapshot remained restorable."
+        },
+        "B-09:AC-03": {
+          "result": "pass",
+          "observations": "A cancelling session failed the stopped-session gate. An ignored file survived cleanup. After its removal, an assume-unchanged edit with empty Git status also caused retention."
+        },
+        "B-09:AC-04": {
+          "result": "pass",
+          "observations": "The saved candidate matched before editing source. Rewriting it without a commit produced matches false and changed path source. Cleanup preserved the divergent file."
+        }
+      }
+    }
   }
 }

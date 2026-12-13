@@ -1054,7 +1054,38 @@
         "docs/specs/workspaces.json#/verification/5",
         "docs/specs/context.json#/verification/6"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-09/01",
+      "verified_revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+      "evidence": [
+        {
+          "acceptance_id": "B-09:AC-01",
+          "revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+          "result": "pass",
+          "check": "Verified content identity, artifact drift, separate restoration and a visible changed path.",
+          "artifact": "docs/reports.json#/B-09/01"
+        },
+        {
+          "acceptance_id": "B-09:AC-02",
+          "revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+          "result": "pass",
+          "check": "Exercised release generations, retention, archive, removal and external ownership.",
+          "artifact": "docs/reports.json#/B-09/01"
+        },
+        {
+          "acceptance_id": "B-09:AC-03",
+          "revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+          "result": "pass",
+          "check": "Retained trees during cancellation, after ignored additions and after an edit hidden from Git status.",
+          "artifact": "docs/reports.json#/B-09/01"
+        },
+        {
+          "acceptance_id": "B-09:AC-04",
+          "revision": "52d13704d8f6ebfdccd6dc95a5ecd34c10553f9f",
+          "result": "pass",
+          "check": "An uncommitted source edit invalidated the previous candidate match.",
+          "artifact": "docs/reports.json#/B-09/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },
