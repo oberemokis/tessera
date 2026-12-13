@@ -811,5 +811,22 @@
         }
       }
     }
+  },
+  "E-05": {
+    "01": {
+      "title": "Deliver configurable engineering stages",
+      "revision": "5b3dd881e7a1220c77257e5b2da8c1b2afefc444",
+      "context": "Node 24.22.2, TypeScript 7.0.2 and Effect 4.2.1. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest 5.1.2 via startVitest with envDir false, maxWorkers 3, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Vitest ran 34 files in 106.73 s: 359 tests passed, including all 24 in workflows/engineering.test.ts and 31 in harness.test.ts. One optional macOS sandbox test was skipped. Checked 14 local links. Independent read-only review approved tree 3043ecc1fed61faf4c168e531c44e7ad3559cf4e after separate tests for owner and digest substitution were added. Scope: a pure decision over authenticated harness outputs, trusted change inventories and role assignments, current workspace identity and verified report reads. The host owns authorization and recovery of external operations. Acceptance does not integrate or publish changes.",
+      "criteria": {
+        "E-05:AC-01": {
+          "result": "pass",
+          "observations": "The full route consumed research, requirements, specification, architecture, planning, development, documentation, testing and separate code and security reviews. Acceptance retained the candidate, all input receipts and passing verdicts with sample IDs for `resume` and `once`. JSON replay produced the same decision. Malformed artifacts, weakened criteria, forward dependencies, changed payloads and receipts from a different plan could not advance."
+        },
+        "E-05:AC-02": {
+          "result": "pass",
+          "observations": "Architecture ran before research. The minimal route still required testing and code review. A failed `once` check returned its ID and receipt to development. The corrected candidate required new documentation, tests and both reviews even after the sensitive change was removed. An ordinary change also required security review when configured. Zero and one correction limits, a repeated candidate and a `once` / `resume` / `once` failure cycle stopped rework. A repeated observation could not replace another trial or be reassigned to the corrected candidate. A different input digest at the same revision, missing reports, partial results, cached or model claims and blocking findings prevented acceptance. Changing only the verified owner or only the digest of the security report turned an accepted replay into a review block."
+        }
+      }
+    }
   }
 }

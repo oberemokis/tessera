@@ -2781,7 +2781,24 @@
       ],
       "review_focus": "Reorder optional steps, route security-sensitive changes to review and bound rework after a failed check. Missing mandatory evidence blocks delivery.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/E-05/01",
+      "verified_revision": "5b3dd881e7a1220c77257e5b2da8c1b2afefc444",
+      "evidence": [
+        {
+          "acceptance_id": "E-05:AC-01",
+          "revision": "5b3dd881e7a1220c77257e5b2da8c1b2afefc444",
+          "result": "pass",
+          "check": "Drive all stages with checked harness outputs. Replay the history after a JSON round trip. Try malformed artifacts, a weaker plan and changed or swapped receipts.",
+          "artifact": "docs/reports.json#/E-05/01"
+        },
+        {
+          "acceptance_id": "E-05:AC-02",
+          "revision": "5b3dd881e7a1220c77257e5b2da8c1b2afefc444",
+          "result": "pass",
+          "check": "Reorder and omit optional stages. Vary sensitivity and required roles. Fail, correct and retest a candidate. Replay conflicting observations and withdraw mandatory evidence. Change the owner and digest of a verified security review independently.",
+          "artifact": "docs/reports.json#/E-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "E"
     },
