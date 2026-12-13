@@ -460,7 +460,31 @@
       ],
       "review_focus": "Test permission checks at lookup, dispatch and retry, including alternate shell paths and cross-project identifiers.",
       "verification_refs": ["docs/specs/security.json#/verification/2"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/B-02/01",
+      "verified_revision": "1d9b8c37e8401762186a9fdcb9fe9b31e75f6a8e",
+      "evidence": [
+        {
+          "acceptance_id": "B-02:AC-01",
+          "revision": "1d9b8c37e8401762186a9fdcb9fe9b31e75f6a8e",
+          "result": "pass",
+          "check": "Verified exact actor, project, operation and resource binding plus contextual and ancestor restrictions.",
+          "artifact": "docs/reports.json#/B-02/01"
+        },
+        {
+          "acceptance_id": "B-02:AC-02",
+          "revision": "1d9b8c37e8401762186a9fdcb9fe9b31e75f6a8e",
+          "result": "pass",
+          "check": "Exercised lookup, dispatch and retry with changing policy, alternate tools and a foreign resource.",
+          "artifact": "docs/reports.json#/B-02/01"
+        },
+        {
+          "acceptance_id": "B-02:AC-03",
+          "revision": "1d9b8c37e8401762186a9fdcb9fe9b31e75f6a8e",
+          "result": "pass",
+          "check": "Rejected read profiles that expose shell, terminal, write or unknown capabilities.",
+          "artifact": "docs/reports.json#/B-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "B"
     },

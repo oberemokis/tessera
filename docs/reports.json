@@ -120,5 +120,26 @@
         }
       }
     }
+  },
+  "B-02": {
+    "01": {
+      "title": "Enforce scoped capabilities and actor identity",
+      "revision": "1d9b8c37e8401762186a9fdcb9fe9b31e75f6a8e",
+      "context": "Node 24.22.2 on macOS, Effect 4.2.1. TESSERA_TEST_POSTGRES=1 bun run check passed 66 tests including five policies/access.test.ts cases. Independent read-only review: APPROVE. Adapters must resolve fresh authenticated facts and enforce complete tool inventories; no end-to-end adapter exercised.",
+      "criteria": {
+        "B-02:AC-01": {
+          "result": "pass",
+          "observations": "A matching reviewer could read and an implementer could write. A changed actor, stage, target, environment or project failed. Unknown actions and injected role fields failed decoding. A reviewer anywhere in the lineage prevented write access."
+        },
+        "B-02:AC-02": {
+          "result": "pass",
+          "observations": "The same Effect resolved new facts on each run. A denied lookup disclosed no history, an unsafe dispatch returned no result and a parent downgrade left the write count at one on retry. A resource owned by a different project failed identity checks."
+        },
+        "B-02:AC-03": {
+          "result": "pass",
+          "observations": "Even a read request failed with profile when the tool inventory also exposed shell, terminal, repository.write or an unknown capability. Direct shell actions were rejected. These are policy tests with supplied inventories, not OS isolation tests."
+        }
+      }
+    }
   }
 }
