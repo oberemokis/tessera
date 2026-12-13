@@ -1669,7 +1669,38 @@
         "docs/specs/tools.json#/verification/1",
         "docs/specs/tools.json#/verification/5"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-06/01",
+      "verified_revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+      "evidence": [
+        {
+          "acceptance_id": "C-06:AC-01",
+          "revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+          "result": "pass",
+          "check": "Executed typed built-in, script and external adapters with strict schemas and limits.",
+          "artifact": "docs/reports.json#/C-06/01"
+        },
+        {
+          "acceptance_id": "C-06:AC-02",
+          "revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+          "result": "pass",
+          "check": "Exercised caller interruption, deadline abort and mandatory fresh execution.",
+          "artifact": "docs/reports.json#/C-06/01"
+        },
+        {
+          "acceptance_id": "C-06:AC-03",
+          "revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+          "result": "pass",
+          "check": "Replayed a cached read after revocation and revoked access during a call.",
+          "artifact": "docs/reports.json#/C-06/01"
+        },
+        {
+          "acceptance_id": "C-06:AC-04",
+          "revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+          "result": "pass",
+          "check": "Checked the role-specific catalog and direct invocation against mandatory scheduling.",
+          "artifact": "docs/reports.json#/C-06/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

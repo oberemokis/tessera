@@ -478,5 +478,30 @@
         }
       }
     }
+  },
+  "C-06": {
+    "01": {
+      "title": "Execute typed tools under policy and budgets",
+      "revision": "693741e35adb7cc70cd75b4acd640bb300212171",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 210 passed including nine tool tests, one optional macOS sandbox skip. Independent review: APPROVE. Trusted policy and adapter boundary; external cancellation tested with a controlled promise, not remote termination.",
+      "criteria": {
+        "C-06:AC-01": {
+          "result": "pass",
+          "observations": "A real fixed Node script returned length 3. Duplicate IDs, unknown input fields, invalid structured output, malformed script JSON, oversized stdout and exhausted calls failed."
+        },
+        "C-06:AC-02": {
+          "result": "pass",
+          "observations": "The external adapter observed AbortSignal cancellation on caller interruption and after 100 ms of virtual time. Repeated mandatory calls produced distinct observations even under a pure descriptor."
+        },
+        "C-06:AC-03": {
+          "result": "pass",
+          "observations": "Two authorized reads returned one underlying observation. Replaying the same Effect after revocation failed Denied. A result denied during delivery was not cached after access returned."
+        },
+        "C-06:AC-04": {
+          "result": "pass",
+          "observations": "The mandatory script ran before any optional invocation. Its completed result retained passed=false. Only summary was visible and direct calls to the mandatory, unrelated and unknown IDs failed. Missing mandatory tools blocked stage creation."
+        }
+      }
+    }
   }
 }
