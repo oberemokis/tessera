@@ -19,6 +19,7 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
 | [platform.configuration](specs/configuration.json) | Personal workspace profiles, stage sequences, bindings, paths and precedence |
 | [platform.skills](specs/skills.json) | Base, technology and project skills, selection and compatibility |
 | [platform.tools](specs/tools.json) | Scripts, contracts, quality gates and model evaluation |
+| [platform.mcp](specs/mcp.json) | YouTrack task briefs, GitLab repository evidence, CI diagnosis and proposed pipeline control |
 | [platform.knowledge](specs/knowledge.json) | Spec-driven development, JSON queries, traceability and drift |
 | [platform.workspaces](specs/workspaces.json) | In-project worktrees, ownership, checkpoints and integration |
 | [platform.progress](specs/progress.json) | Local status files, transitions, evidence and recovery |

@@ -10,6 +10,11 @@
   },
   "documents": [
     {
+      "id": "platform.mcp",
+      "title": "Issue analysis and GitLab pipeline workflows",
+      "path": "mcp.json"
+    },
+    {
       "id": "platform.context",
       "title": "Task context across compaction, restarts and client changes",
       "path": "context.json"

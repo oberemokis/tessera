@@ -1,5 +1,21 @@
 # MCP research proof of concept
 
+## Fixture recheck on 2026-12-13
+
+Direct reads through the current host MCP connections returned OPOC-1 and
+two comments. The issue requests a delay parser; the two tests in
+`retry-policy.test.ts` at the fixture SHA below cover retry scheduling and
+invalid attempt numbers. Neither tests the requested parser. GitLab project
+310 returned an empty pipeline list with no further pages. This supplies no
+CI verdict.
+
+The host catalog also exposed pipeline details, jobs, logs and
+`save_pipeline` (run, retry, cancel). These contracts were inspected only.
+This check did not exercise pipeline control, job diagnostics or a newly
+created OpenCode service session. See the [proposed workflows](specs/mcp.json).
+
+## Original service experiment
+
 Observed on 2026-12-02. **The research path works; the shipping gate remains
 partial.** These are experiments against a live OpenCode service, not an
 implemented harness or a general isolation guarantee.

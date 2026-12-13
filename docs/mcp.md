@@ -1,7 +1,7 @@
 # Project MCP and agent context
 
-Status: accepted design, 2026-12-02; implementation and real-service validation
-are pending.
+Status: research architecture accepted 2026-12-02; partial live validation.
+Pipeline control is a proposal. Product implementation is pending.
 
 ## Decision
 
@@ -91,6 +91,29 @@ Persist the report and bundle as durable artifacts, with authoritative reference
 in state. Memory owns selection, freshness and reuse; it does not own task
 completion. Reuse an existing bundle only when its project, scope and freshness
 meet the new stage's requirements.
+
+## YouTrack and GitLab workflows
+
+The [workflow specification](specs/mcp.json) separates issue analysis, repository
+inspection and CI evidence. A developer can select these stages independently.
+For example, an issue analysis can end with a cited task brief. A CI diagnosis
+can start from a pipeline URL without a YouTrack issue or a code change.
+
+The host catalog exposed the tools below. The [fixture checks](mcp-poc.md)
+exercised a subset. Validate each installation's contracts before dispatch.
+
+| Stage | Example MCP tools | Result |
+| --- | --- | --- |
+| Issue intake | YouTrack `get_issue`, `get_issue_comments` | Requirements, examples, conflicts and open questions |
+| Repository inspection | GitLab `get_merge_request`, `get_merge_request_diffs`, `get_repository_file` | Revision-bound source evidence |
+| Pipeline selection | `list_pipelines`, `get_merge_request_pipelines`, `get_pipeline` | Matching pipeline identity and observed status |
+| Diagnosis | `get_pipeline_jobs`, `get_job_log` | Failed jobs, redacted excerpts and possible causes |
+
+Pipeline control is a separate proposed workflow. The observed GitLab
+`save_pipeline` contract combines run, retry and cancel. A tool-name allowlist
+cannot distinguish these actions. Require an adapter that validates the
+specific action and target before dispatch and records intent for recovery.
+Never infer permission to retry a build from permission to inspect it.
 
 ## Module ownership
 

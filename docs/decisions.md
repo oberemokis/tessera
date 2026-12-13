@@ -64,7 +64,8 @@ These are design decisions, not a list of implemented features.
 | What are the exact domain and API schemas? | Responsibilities are agreed, signatures and state machines are pending | Specify run/task/attempt lifecycles, event ordering, transport and compatibility rules |
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
-| How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery against OpenCode 2.4.1 |
+| How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on the target service with SDK 2.5.1 |
+| How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
