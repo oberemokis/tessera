@@ -9,7 +9,7 @@ DBOS is an application library, not another container.
 - Node 24 (`.node-version` pins the verified 24.22.2 release).
 - Bun 1.3.5 for dependency management and `bun run` commands.
 - Docker with Compose and a running engine.
-- Git for worktrees; OpenCode 2.4.x in service mode for future integration.
+- Git for worktrees; OpenCode 2.5.1 for the [remote probe](decisions.md#opencode-remote-capabilities).
 
 Direct npm dependencies are pinned in [package.json](../package.json), with
 transitive versions in `bun.lock`. Effect, its Node platform, PostgreSQL driver

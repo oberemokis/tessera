@@ -71,7 +71,7 @@ These are design decisions, not a list of implemented features.
 | When would a state machine library help? | Retain explicit pure transitions. The [sequential replay probe](experiments/transition-replay.mjs) matched outcomes with Effect Machine but still needed explicit identity, ordering and approval checks. | Reconsider if nested stages simplify without losing rejection reasons or replay determinism. |
 | How will DBOS integrate with Effect and domain state? | Retain DBOS. Both engines replayed the unfinished step in the [crash probe](execution.md#infrastructure-experiments); application lookup prevented duplicate dispatch. | Prove provider-specific reconciliation and in-flight version compatibility before rollout. |
 | Where will telemetry be retained? | The smoke check verifies an in-memory trace export | Export destination, retention and operational requirements |
-| What does the OpenCode API guarantee? | Target OpenCode 2.4.x; historical memory is evidence to recheck | Real-service validation of session creation, correlation, observations and cancellation |
+| What does the OpenCode API guarantee? | [2.5.1 probe](#opencode-remote-capabilities) supports reattachment with a known session ID | Verify provider termination and recovery after a lost create response |
 | What are the exact domain and API schemas? | Interfaces and local transport options are selected | Specify lifecycles, wire schemas, authentication, cursor retention and compatibility rules |
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
@@ -80,6 +80,21 @@ These are design decisions, not a list of implemented features.
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
+
+## OpenCode remote capabilities
+
+Run `node docs/experiments/opencode-probe.mjs` with Node 24, OpenCode 2.5.1
+and `@opencode/client` 2.5.1. The [probe](experiments/opencode-probe.mjs)
+starts an authenticated loopback server with a temporary home and workspace.
+The model endpoint is a local fixture that holds its HTTP response open.
+
+| Capability | Observed | Limit |
+| --- | --- | --- |
+| Create and dispatch | The server issued a session ID and accepted one prompt. | Losing the create response was not tested. |
+| Lost prompt reply | After HTTP success the transport discarded the response. A fresh client found one user message with execution, attempt and operation metadata. | Persist the session ID first. Metadata aids lookup, not deduplication. Block ambiguous outcomes. |
+| Reconnect and observe | Session lookup and active status showed the same running session. History returned user, assistant and idle on separate pages. | Set order only on the first request. No restart or gap-free event delivery guarantee. |
+| Interrupt | The server acknowledged interruption, the fixture connection closed, running status cleared and the final idle outcome was interrupted. | This does not confirm termination of external tools or remote model work. Missing signals leave the outcome unknown. |
+| History-only adapter | A local capability check accepted loading and rejected a route requiring confirmed cancellation. | Reject before dispatch and recheck on resume. This is a policy fixture, not a second live backend. |
 
 ## Relationship to the external design
 
