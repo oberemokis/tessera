@@ -1,0 +1,82 @@
+{
+  "A-01": {
+    "01": {
+      "title": "Flat module boundaries",
+      "revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
+      "context": "Node 24.22.2, TypeScript 7.0.2, Oxlint 1.97.0,\nVitest 5.1.2 on macOS. Independent read-only review: APPROVE.",
+      "criteria": {
+        "A-01:AC-01": {
+          "result": "pass",
+          "observations": "In a temporary directory, copy the root package manifest, both TypeScript\nconfigs, Oxlint and Vitest configs and link installed dependencies. In each\nof the thirteen directories in the architecture table create fixture.ts\nexporting a constant and fixture.test.ts importing and asserting its value.\nAdd a valid core file importing Effect, effect/Schema and a sibling, and\na root main.ts importing runtime and state fixtures.\n\n- `tsc -p tsconfig.json --listFilesOnly`: all 26 module fixtures present.\n- `tsc -p tsconfig.json`: exit 0.\n- `oxlint --deny-warnings`: 29 files including the Vitest configuration,\n  no warnings or errors.\n- `vitest run`: 13 files, 13 tests passed.\n- Repository `bun run check`: 39 tests passed; typecheck and lint passed."
+        },
+        "A-01:AC-02": {
+          "result": "pass",
+          "observations": "The root imports above passed. Add a core file importing\n`../runtime/fixture.ts` and an orchestration file importing\n`../runtime/opencode.ts`. Repeating `oxlint --deny-warnings` returned exit 1,\nwith exactly two no-restricted-imports errors at those imports.\nThis verifies static import examples, not dynamic loading or semantic purity."
+        }
+      }
+    }
+  },
+  "A-02": {
+    "01": {
+      "title": "Command and event vocabulary",
+      "revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
+      "context": "Node 24.22.2, Effect 4.2.1, macOS.\nIndependent staged review: APPROVE. `bun run check` passed (53 tests,\nincluding 14 in [sequential replay](../core/sequential.test.ts)).",
+      "criteria": {
+        "A-02:AC-01": {
+          "result": "pass",
+          "observations": "The strict version 1 decoders accepted a start command, a version conflict,\njournal events and a replay failure. They rejected unsupported versions,\nunexpected fields, a negative expected version, an empty operation suffix,\na session as an attempt and swapped run/execution identities."
+        },
+        "A-02:AC-02": {
+          "result": "pass",
+          "observations": "- Valid: start → request → grant → success with the same candidate and\n  evidence reference returned succeeded.\n- Invalid: start → request → grant → cancel → late success rejected EVENT-6\n  with InvalidHistory (terminal). The accepted prefix remained cancelled.\n- Failure also terminated execution. Duplicate grants, candidate changes,\n  missing approval and out-of-order events were rejected.\n\nThese are synthetic histories for a single attempt. Replay checks accepted\nfacts, not actor authorization, evidence authenticity or durable storage."
+        }
+      }
+    }
+  },
+  "A-03": {
+    "01": {
+      "title": "Sequential transition replay",
+      "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
+      "context": "Independent read-only review: APPROVE.\nNode 24.22.2 on macOS, Effect 4.2.1, @typeonce/effect-machine 0.48.0.\nRun the [isolated commands](execution.md#infrastructure-experiments)\nfrom this revision with a fresh lab directory. Repository `bun run check`\npassed, including 53 tests. The probe runs separately.",
+      "criteria": {
+        "A-03:AC-01": {
+          "result": "pass",
+          "observations": "The [probe](experiments/transition-replay.mjs) decodes the same v1 events\nfor core replay and the synchronous machine planner. Each matched independent\nexpectations on 13 histories. Four ended approved, succeeded, failed or\ncancelled; nine returned the expected rejection reason."
+        },
+        "A-03:AC-02": {
+          "result": "pass",
+          "observations": "A second Node process read the journal and reproduced all 13 outcomes.\nThe first terminal event won in both orders; a subsequent conflicting event\nwas rejected as terminal. Repeated grants, stale sequences, mismatched\nattempts or candidates and an extra start did not advance execution.\nThe planner left unhandled transitions unchanged. Mapping these to rejection\nreasons and checking identity, ordering and approval scope still needed\nexplicit code. Keep pure transitions for this route (see [decisions](decisions.md))."
+        },
+        "A-03:AC-03": {
+          "result": "pass",
+          "observations": "After cancellation, a separate observation projection retained artifact-a\nfor OP-1. Replay stayed cancelled, with no machine commands or emitted events.\nThe core reducer returns a state or rejection and cannot dispatch work."
+        },
+        "A-03:AC-04": {
+          "result": "pass",
+          "observations": "Replaying the same observation and then an older running observation kept\none result at sequence 2 in both processes. This tests the isolated projection\nand replay from a file, not database recovery or live child execution."
+        }
+      }
+    }
+  },
+  "A-04": {
+    "01": {
+      "title": "Recovery across a lost session response",
+      "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
+      "context": "Independent read-only review: APPROVE.\nNode 24.22.2, pg 8.23.1, Docker postgres:18.7-alpine on macOS.\nRepository `bun run check` passed (53 tests). Run the live experiment separately:\n`node docs/experiments/recovery-probe.mjs`.",
+      "criteria": {
+        "A-04:AC-01": {
+          "result": "pass",
+          "observations": "DBOS 5.7.0 and Effect Workflow 4.2.1 (ClusterWorkflowEngine, SingleRunner,\nSQL storage) used separate fresh databases per case. Both ran the same\nintent and dispatch functions with op-before and op-after. The worker\nexited abruptly with 71 before the provider call or 72 after its commit.\nA fresh process submitted the same key once, without an application retry loop."
+        },
+        "A-04:AC-02": {
+          "result": "pass",
+          "observations": "Observed counts, identical for both engines:\n\n| Point | Intents | Dispatch attempts | Effects | Receipts | Pending approvals |\n| --- | ---: | ---: | ---: | ---: | ---: |\n| Before dispatch, stopped | 1 | 1 | 0 | 0 | 0 |\n| Before dispatch, recovered | 1 | 2 | 1 | 1 | 1 |\n| After success, stopped | 1 | 1 | 1 | 0 | 0 |\n| After success, recovered | 1 | 2 | 1 | 1 | 1 |\n\nThe intent insert rejects duplicates. Each engine reused that completed step\nand repeated the unfinished one. The receipt carries the pending approval flag.\nKeep DBOS: the candidate demonstrated parity here. Changing DBOS step order\nor Effect activity names, codecs or cluster storage can invalidate pending\nruns. [Upgrade checks](execution.md#infrastructure-experiments) remain\nnecessary; this experiment used one build throughout."
+        },
+        "A-04:AC-03": {
+          "result": "pass",
+          "observations": "The simulated provider committed session 1 independently of the workflow.\nIts table allows repeated inserts for one operation. After a lost response\nthe restarted step found session 1 by operation ID and persisted the receipt\nwithout another effect. This depends on authoritative lookup and one writer.\nAn unknown provider outcome must block dispatch. This does not establish\nlive OpenCode semantics, concurrent dispatch safety or database crash recovery."
+        }
+      }
+    }
+  }
+}

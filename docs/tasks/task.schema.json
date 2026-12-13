@@ -215,7 +215,8 @@
     },
     "completion_report": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "pattern": "^docs\\/reports\\.json#\\/[A-Z]+-\\d{2,}(?:\\.\\d+)*\\/(?:0[1-9]|[1-9]\\d+)$"
     },
     "verified_revision": {
       "type": "string",

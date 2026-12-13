@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { Schema } from "effect";
 import { expect, test } from "vitest";
-import { Backlog, IssueMap, nextTask, validate, contractText } from "./task-contract.ts";
+import {
+  Backlog,
+  IssueMap,
+  nextTask,
+  validate,
+  contractText,
+  Reports,
+  resolveReport,
+} from "./task-contract.ts";
 
 const read = (path: string): unknown => JSON.parse(readFileSync(`docs/tasks/${path}.json`, "utf8"));
 const source = Schema.decodeUnknownSync(Backlog)(read("backlog"));
@@ -30,13 +38,13 @@ test("a stale pass or closed issue cannot authorize a dependent task", () => {
   const completed = {
     ...first,
     verified_revision: revision,
-    completion_report: "docs/reports/A-01-01.md",
+    completion_report: "docs/reports.json#/A-01/01",
     evidence: first.acceptance_ids.map((acceptance_id) => ({
       acceptance_id,
       revision,
       result: "pass" as const,
       check: "fixture",
-      artifact: "report",
+      artifact: "docs/reports.json#/A-01/01",
     })),
   };
   expect(nextTask(tasks, map, closed).state).toBe("blocked");
@@ -81,4 +89,26 @@ test("reject a parent completion cycle or mismatched task IDs", () => {
   live[0]?.subIssues.nodes.push({ number: 2 });
   expect(() => nextTask(tasks, map, live)).toThrow(/cycle/);
   expect(() => validate(tasks, { ...map, issues: map.issues.slice(1) })).toThrow(/mapping/);
+});
+
+test("a report must match the selected version, revision and every criterion", () => {
+  const reports = Schema.decodeUnknownSync(Reports)(read("../reports"));
+  const first = source.tasks[0];
+  const original = resolveReport(first, reports);
+  const pointer = "docs/reports.json#/A-01/02";
+  const retry = {
+    ...first,
+    completion_report: pointer,
+    evidence: first.evidence.map((e) => ({ ...e, artifact: pointer })),
+  };
+  expect(() => resolveReport(retry, reports)).toThrow(/report/);
+  const withRetry = (report: typeof original) => ({ "A-01": { "01": original, "02": report } });
+  expect(() => resolveReport(retry, withRetry({ ...original, revision: "b".repeat(40) }))).toThrow(
+    /report/,
+  );
+  expect(() => resolveReport(retry, withRetry({ ...original, criteria: {} }))).toThrow(/report/);
+  expect(() => resolveReport({ ...retry, evidence: first.evidence }, withRetry(original))).toThrow(
+    /report/,
+  );
+  expect(resolveReport(retry, withRetry({ ...original, title: "Retry" })).title).toBe("Retry");
 });

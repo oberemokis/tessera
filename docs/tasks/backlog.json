@@ -12,7 +12,7 @@
       "problem": "Unchecked imports can couple pure decisions to adapters.",
       "goal": "Include all thirteen module paths in typecheck, lint and test discovery; verify a new module fixture runs.",
       "rationale": "Establish a reproducible baseline before building the sequential route.",
-      "outputs": ["core/", "docs/reports/A-01-01.md"],
+      "outputs": ["core/", "docs/reports.json#/A-01"],
       "acceptance": [
         "Include all thirteen module paths in typecheck, lint and test discovery; verify a new module fixture runs.",
         "Reject a forbidden core-to-adapter import and allow an application composition root."
@@ -44,7 +44,7 @@
       ],
       "review_focus": "Reject a forbidden core-to-adapter import and allow an application composition root.",
       "verification_refs": [],
-      "completion_report": "docs/reports/A-01-01.md",
+      "completion_report": "docs/reports.json#/A-01/01",
       "verified_revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
       "evidence": [
         {
@@ -52,14 +52,14 @@
           "revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
           "result": "pass",
           "check": "TypeScript and Oxlint included the fixtures; Vitest passed all 13 module tests.",
-          "artifact": "docs/reports/A-01-01.md"
+          "artifact": "docs/reports.json#/A-01/01"
         },
         {
           "acceptance_id": "A-01:AC-02",
           "revision": "53490f34d9b1d55661ad0882d4e249fbe4677869",
           "result": "pass",
           "check": "Oxlint allowed root composition and rejected both forbidden imports.",
-          "artifact": "docs/reports/A-01-01.md"
+          "artifact": "docs/reports.json#/A-01/01"
         }
       ],
       "scope": "planned",
@@ -73,7 +73,7 @@
       "problem": "Run, execution, attempt and external operation identities serve different lifetimes.",
       "goal": "Decode versioned commands, events, errors and branded IDs at boundaries; reject malformed and mixed identities.",
       "rationale": "Establish a reproducible baseline before building the sequential route.",
-      "outputs": ["core/", "docs/reports/A-02-01.md"],
+      "outputs": ["core/", "docs/reports.json#/A-02"],
       "acceptance": [
         "Decode versioned commands, events, errors and branded IDs at boundaries; reject malformed and mixed identities.",
         "Publish one valid and one invalid history for a sequential task, including terminal states and approval."
@@ -105,7 +105,7 @@
       ],
       "review_focus": "Publish one valid and one invalid history for a sequential task, including terminal states and approval.",
       "verification_refs": [],
-      "completion_report": "docs/reports/A-02-01.md",
+      "completion_report": "docs/reports.json#/A-02/01",
       "verified_revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
       "evidence": [
         {
@@ -113,14 +113,14 @@
           "revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
           "result": "pass",
           "check": "Strict wire decoding rejected mixed identities and malformed payloads.",
-          "artifact": "docs/reports/A-02-01.md"
+          "artifact": "docs/reports.json#/A-02/01"
         },
         {
           "acceptance_id": "A-02:AC-02",
           "revision": "c40b6de2a0f11833365ac6e16674a591db85f7e4",
           "result": "pass",
           "check": "Sequential histories preserved terminal outcomes and rejected invalid approval reuse.",
-          "artifact": "docs/reports/A-02-01.md"
+          "artifact": "docs/reports.json#/A-02/01"
         }
       ],
       "scope": "planned",
@@ -134,7 +134,7 @@
       "problem": "The state machine library has no demonstrated replay advantage.",
       "goal": "Run explicit transitions and @typeonce/effect-machine 0.48.0 against identical histories on Effect 4.2.1, or document a reproducible incompatibility.",
       "rationale": "Establish a reproducible baseline before building the sequential route.",
-      "outputs": ["docs/decisions.md", "docs/reports/A-03-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/A-03"],
       "acceptance": [
         "Run explicit transitions and @typeonce/effect-machine 0.48.0 against identical histories on Effect 4.2.1, or document a reproducible incompatibility.",
         "Compare replay after restart, invalid events and cancellation races; record the choice and retain pure transitions unless justified.",
@@ -169,7 +169,7 @@
         "docs/specs/progress.json#/verification/3",
         "docs/specs/progress.json#/verification/7"
       ],
-      "completion_report": "docs/reports/A-03-01.md",
+      "completion_report": "docs/reports.json#/A-03/01",
       "verified_revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
       "evidence": [
         {
@@ -177,28 +177,28 @@
           "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
           "result": "pass",
           "check": "Both implementations matched expected outcomes on 13 versioned histories using Effect 4.2.1 and Effect Machine 0.48.0.",
-          "artifact": "docs/reports/A-03-01.md"
+          "artifact": "docs/reports.json#/A-03/01"
         },
         {
           "acceptance_id": "A-03:AC-02",
           "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
           "result": "pass",
           "check": "Fresh Node replay matched all outcomes, including invalid decisions and both terminal race orders.",
-          "artifact": "docs/reports/A-03-01.md"
+          "artifact": "docs/reports.json#/A-03/01"
         },
         {
           "acceptance_id": "A-03:AC-03",
           "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
           "result": "pass",
           "check": "After cancellation, the probe retained artifact-a for OP-1 without a next-stage command.",
-          "artifact": "docs/reports/A-03-01.md"
+          "artifact": "docs/reports.json#/A-03/01"
         },
         {
           "acceptance_id": "A-03:AC-04",
           "revision": "5687fa17f801c2820cca80dbdc7013edc3d98c6a",
           "result": "pass",
           "check": "Duplicate and older observations preserved sequence 2 and the cancelled state.",
-          "artifact": "docs/reports/A-03-01.md"
+          "artifact": "docs/reports.json#/A-03/01"
         }
       ],
       "scope": "planned",
@@ -212,7 +212,7 @@
       "problem": "The stack smoke check does not prove crash safety.",
       "goal": "Compare DBOS 5.7.0 and ClusterWorkflowEngine with SingleRunner on isolated PostgreSQL using identical operation IDs and failure points.",
       "rationale": "Establish a reproducible baseline before building the sequential route.",
-      "outputs": ["docs/decisions.md", "docs/reports/A-04-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/A-04"],
       "acceptance": [
         "Compare DBOS 5.7.0 and ClusterWorkflowEngine with SingleRunner on isolated PostgreSQL using identical operation IDs and failure points.",
         "Interrupt before dispatch and after external success; count effects, receipts and pending approvals. Record upgrade risks and keep DBOS unless separately superseded.",
@@ -249,7 +249,7 @@
       ],
       "review_focus": "Interrupt before dispatch and after external success; count effects, receipts and pending approvals. Record upgrade risks and keep DBOS unless separately superseded.",
       "verification_refs": ["docs/specs/progress.json#/verification/6"],
-      "completion_report": "docs/reports/A-04-01.md",
+      "completion_report": "docs/reports.json#/A-04/01",
       "verified_revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
       "evidence": [
         {
@@ -257,21 +257,21 @@
           "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
           "result": "pass",
           "check": "DBOS 5.7.0 and Effect 4.2.1 SingleRunner completed both crash cases on isolated PostgreSQL 18.7 using identical IDs.",
-          "artifact": "docs/reports/A-04-01.md"
+          "artifact": "docs/reports.json#/A-04/01"
         },
         {
           "acceptance_id": "A-04:AC-02",
           "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
           "result": "pass",
           "check": "Four restarts each left one intent, two dispatch attempts, one provider effect, one receipt and one pending approval. Retain DBOS.",
-          "artifact": "docs/reports/A-04-01.md"
+          "artifact": "docs/reports.json#/A-04/01"
         },
         {
           "acceptance_id": "A-04:AC-03",
           "revision": "1eec06b3f31d46d2a629c4710f3eba5da8eec933",
           "result": "pass",
           "check": "After provider success both engines recovered session 1 by operation ID without another provider insert.",
-          "artifact": "docs/reports/A-04-01.md"
+          "artifact": "docs/reports.json#/A-04/01"
         }
       ],
       "scope": "planned",
@@ -285,7 +285,7 @@
       "problem": "SDK types alone cannot prove dispatch correlation or termination.",
       "goal": "Pin the service build and remote client; exercise create, dispatch, history pagination, observation, reattachment and cancellation in an isolated workspace.",
       "rationale": "Establish a reproducible baseline before building the sequential route.",
-      "outputs": ["docs/decisions.md", "docs/reports/A-05-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/A-05"],
       "acceptance": [
         "Pin the service build and remote client; exercise create, dispatch, history pagination, observation, reattachment and cancellation in an isolated workspace.",
         "Record lost replies, reconnects and unsupported guarantees in a capability matrix without treating missing signals as success.",
@@ -334,7 +334,7 @@
       "problem": "Concurrent clients can repeat an action or overwrite a decision.",
       "goal": "Apply versioned Effect SQL migrations to empty and populated databases. Atomically persist receipt, state, sequence and outbox after authorization.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["state/", "docs/reports/B-01-01.md"],
+      "outputs": ["state/", "docs/reports.json#/B-01"],
       "acceptance": [
         "Apply versioned Effect SQL migrations to empty and populated databases. Atomically persist receipt, state, sequence and outbox after authorization.",
         "Race two writers; reject stale versions and key reuse with a changed payload. Verify rollback leaves no partial journal entry.",
@@ -379,7 +379,7 @@
       "problem": "Role names alone cannot constrain descendants or indirect tool access.",
       "goal": "Resolve trusted actor, project, action and target. Combine RBAC grants with contextual restrictions; deny unknown actions and cap child grants.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["policies/", "docs/reports/B-02-01.md"],
+      "outputs": ["policies/", "docs/reports.json#/B-02"],
       "acceptance": [
         "Resolve trusted actor, project, action and target. Combine RBAC grants with contextual restrictions; deny unknown actions and cap child grants.",
         "Test permission checks at lookup, dispatch and retry, including alternate shell paths and cross-project identifiers.",
@@ -424,7 +424,7 @@
       "problem": "A delayed approval can authorize stale input or be consumed twice.",
       "goal": "Store pending decisions, target, digest, candidate, policy and expiry; consume once with an atomic transition and dispatch intent.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["policies/", "docs/reports/B-03-01.md"],
+      "outputs": ["policies/", "docs/reports.json#/B-03"],
       "acceptance": [
         "Store pending decisions, target, digest, candidate, policy and expiry; consume once with an atomic transition and dispatch intent.",
         "Audit allow, deny, revocation and override attempts with restricted retrieval and retention independent of stream history. Verify crash recovery and redaction.",
@@ -490,7 +490,7 @@
       "problem": "Embedding credential values in run snapshots exposes them on replay.",
       "goal": "Resolve OS keychain and environment references through SecretProvider; preserve native runtime ownership.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["policies/", "docs/reports/B-04-01.md"],
+      "outputs": ["policies/", "docs/reports.json#/B-04"],
       "acceptance": [
         "Resolve OS keychain and environment references through SecretProvider; preserve native runtime ownership.",
         "Test missing, denied and rotated references. Inspect snapshots, errors, prompts, traces and artifacts for synthetic secret leakage."
@@ -534,7 +534,7 @@
       "problem": "Linked or shared checkouts can misroute private data.",
       "goal": "Discover the registered project from nested and linked paths. Provision ignored worktree and .tessera/local/ roots with owner checks.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["workspace/", "docs/reports/B-05-01.md"],
+      "outputs": ["workspace/", "docs/reports.json#/B-05"],
       "acceptance": [
         "Discover the registered project from nested and linked paths. Provision ignored worktree and .tessera/local/ roots with owner checks.",
         "Reject symlink escapes, incompatible ownership and cross-checkout aliases before writing; prove the parent diff stays clean.",
@@ -600,7 +600,7 @@
       "problem": "A crash can leave file status behind committed state.",
       "goal": "Write atomic versioned status projections for active and completed tasks. Repair stale files and deduplicate notifications from journal cursors.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["state/", "docs/reports/B-06-01.md"],
+      "outputs": ["state/", "docs/reports.json#/B-06"],
       "acceptance": [
         "Write atomic versioned status projections for active and completed tasks. Repair stale files and deduplicate notifications from journal cursors.",
         "Simulate disk failure and PostgreSQL loss separately. Expose degraded status without allowing files to authorize execution.",
@@ -651,7 +651,7 @@
       "problem": "Concurrent runs can overwrite user files or claim an external tree.",
       "goal": "Allocate in-project Git worktrees with unique leases, base identity, explicit dirty-base handling and allowlisted setup inputs.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["workspace/", "docs/reports/B-07-01.md"],
+      "outputs": ["workspace/", "docs/reports.json#/B-07"],
       "acceptance": [
         "Allocate in-project Git worktrees with unique leases, base identity, explicit dirty-base handling and allowlisted setup inputs.",
         "Attach an external workspace without creating another tree. Recover failed setup without deleting pre-existing user content.",
@@ -696,7 +696,7 @@
       "problem": "A worktree alone does not isolate a process.",
       "goal": "Advertise actual filesystem, process, network and tool controls per provider. Exercise local and managed execution plus sandbox and container adapters where supported.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["workspace/", "docs/reports/B-08-01.md"],
+      "outputs": ["workspace/", "docs/reports.json#/B-08"],
       "acceptance": [
         "Advertise actual filesystem, process, network and tool controls per provider. Exercise local and managed execution plus sandbox and container adapters where supported.",
         "Attempt a denied write and disallowed tool call on each enforcing provider. Reject missing controls before setup without silent fallback.",
@@ -746,7 +746,7 @@
       "problem": "Uncommitted edits and running sessions can invalidate a candidate.",
       "goal": "Fingerprint source, dirty files, base and artifacts. Restore checkpoints and preserve a visible diff when the workspace diverges.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["workspace/", "docs/reports/B-09-01.md"],
+      "outputs": ["workspace/", "docs/reports.json#/B-09"],
       "acceptance": [
         "Fingerprint source, dirty files, base and artifacts. Restore checkpoints and preserve a visible diff when the workspace diverges.",
         "Implement retain, archive and cleanup rules. Verify lease checks, user edits, active sessions and external ownership prevent unsafe removal.",
@@ -801,7 +801,7 @@
       "problem": "A journal reference alone cannot recover lost evidence.",
       "goal": "Persist immutable digests, ownership, retention and access rules for large artifacts. Publish references atomically with the corresponding transition.",
       "rationale": "Recovery must preserve ownership and prior decisions even when a client disappears.",
-      "outputs": ["state/", "docs/reports/B-10-01.md"],
+      "outputs": ["state/", "docs/reports.json#/B-10"],
       "acceptance": [
         "Persist immutable digests, ownership, retention and access rules for large artifacts. Publish references atomically with the corresponding transition.",
         "Inject interrupted writes, missing objects and access revocation; prevent advancement on unavailable mandatory evidence and collect only unreferenced objects."
@@ -845,7 +845,7 @@
       "problem": "Fault-tolerant parsing can silently accept a partial project.",
       "goal": "Resolve imports with source locations, reject cycles, duplicate keys, unknown fields and parse diagnostics. Decode with Effect Schema.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["core/", "docs/reports/C-01-01.md"],
+      "outputs": ["core/", "docs/reports.json#/C-01"],
       "acceptance": [
         "Resolve imports with source locations, reject cycles, duplicate keys, unknown fields and parse diagnostics. Decode with Effect Schema.",
         "Generate editor JSON Schema from the same model and test a malformed import that still returns a partial object.",
@@ -890,7 +890,7 @@
       "problem": "Preference layers can silently alter active runs.",
       "goal": "Implement typed merge rules, path bindings and provenance for all documented settings groups, global and per-project overrides and explicit profile selection.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["orchestration/", "docs/reports/C-02-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/C-02"],
       "acceptance": [
         "Implement typed merge rules, path bindings and provenance for all documented settings groups, global and per-project overrides and explicit profile selection.",
         "Freeze a redacted run snapshot. Verify changes affect new runs only and no difficulty estimate selects a profile.",
@@ -966,7 +966,7 @@
       "problem": "Structurally valid profiles can bypass requirements or invoke untrusted setup.",
       "goal": "Resolve stage producers, consumers, activation, mandatory review, cycles, retry limits and path grants before side effects.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["orchestration/", "docs/reports/C-03-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/C-03"],
       "acceptance": [
         "Resolve stage producers, consumers, activation, mandatory review, cycles, retry limits and path grants before side effects.",
         "Expose validation, effective settings, explanations and diffs through a read-only inspector. Never load executable extensions during inspection.",
@@ -1031,7 +1031,7 @@
       "problem": "A repository update can replace executable behavior behind a stable name.",
       "goal": "Define SDK contracts, compatibility rules, provenance, explicit trust and locked content identities for extensions.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["orchestration/", "docs/reports/C-04-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/C-04"],
       "acceptance": [
         "Define SDK contracts, compatibility rules, provenance, explicit trust and locked content identities for extensions.",
         "Test changed code, incompatible versions and revoked grants; block activation and retain the prior snapshot for diagnosis."
@@ -1075,7 +1075,7 @@
       "problem": "Global skills may override project guidance for another stack version.",
       "goal": "Discover ordinary SKILL.md sources and optional manifests. Resolve qualified IDs, packs, dependency conflicts, activation modes and role-specific references.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["agents/", "docs/reports/C-05-01.md"],
+      "outputs": ["agents/", "docs/reports.json#/C-05"],
       "acceptance": [
         "Discover ordinary SKILL.md sources and optional manifests. Resolve qualified IDs, packs, dependency conflicts, activation modes and role-specific references.",
         "Explain each selection, bound context use and demonstrate that native discovery does not inject duplicates or grant script execution.",
@@ -1131,7 +1131,7 @@
       "problem": "A model can skip mandatory checks or invoke an unrestricted alternative.",
       "goal": "Register typed toolsets and adapters for built-ins, scripts and external tools. Validate input, authorization, deadlines and output schemas at execution.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["orchestration/", "docs/reports/C-06-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/C-06"],
       "acceptance": [
         "Register typed toolsets and adapters for built-ins, scripts and external tools. Validate input, authorization, deadlines and output schemas at execution.",
         "Exercise cancellation, revoked cache reads and a required deterministic check absent from the model's optional tool list.",
@@ -1185,7 +1185,7 @@
       "problem": "A success message or stale report cannot prove a mandatory criterion.",
       "goal": "Store typed results, nested failures, commands, measurements, artifact hashes and revision-bound provenance. Distinguish failed, skipped and inconclusive checks.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["evaluation/", "docs/reports/C-07-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/C-07"],
       "acceptance": [
         "Store typed results, nested failures, commands, measurements, artifact hashes and revision-bound provenance. Distinguish failed, skipped and inconclusive checks.",
         "Evaluate each criterion independently and invalidate prior verdicts on input changes. Verify replay cannot inflate sample counts.",
@@ -1245,7 +1245,7 @@
       "problem": "An automatic fallback can violate a budget or duplicate work.",
       "goal": "Resolve model aliases, provider settings, fallbacks and escalation rules per stage with visible effective limits.",
       "rationale": "Developers must be able to predict the effective behavior before dispatch.",
-      "outputs": ["agents/", "docs/reports/C-08-01.md"],
+      "outputs": ["agents/", "docs/reports.json#/C-08"],
       "acceptance": [
         "Resolve model aliases, provider settings, fallbacks and escalation rules per stage with visible effective limits.",
         "Reject a weaker fallback or unsupported hard cap. Never switch models to redispatch an unresolved operation."
@@ -1295,7 +1295,7 @@
       "problem": "File paths alone do not provide stable requirement references.",
       "goal": "Decode versioned manifest objects and typed relations. Implement exact ID and RFC 6901 reads with access checks.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["memory/", "docs/reports/D-01-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/D-01"],
       "acceptance": [
         "Decode versioned manifest objects and typed relations. Implement exact ID and RFC 6901 reads with access checks.",
         "Reject duplicate IDs, broken references and invalid pointers. Preserve queries across renames and schema migrations.",
@@ -1340,7 +1340,7 @@
       "problem": "One commit can represent different uncommitted specifications.",
       "goal": "Index source hashes, JSONB documents and typed edges by project and workspace snapshot. Provide bounded related-object and role-specific queries.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["memory/", "docs/reports/D-02-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/D-02"],
       "acceptance": [
         "Index source hashes, JSONB documents and typed edges by project and workspace snapshot. Provide bounded related-object and role-specific queries.",
         "Rebuild from repository files and compare with exact reads. Reject stale or incomplete mandatory results.",
@@ -1389,7 +1389,7 @@
       "problem": "A reviewed proposal can diverge from code or overwrite newer requirements.",
       "goal": "Validate RFC 6902 edits against expected hashes and the entire reference graph. Keep proposals separate from accepted intent.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["evaluation/", "docs/reports/D-03-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/D-03"],
       "acceptance": [
         "Validate RFC 6902 edits against expected hashes and the entire reference graph. Keep proposals separate from accepted intent.",
         "Trace requirements through decisions, exports, tests and revision evidence. Report drift and prevent partial publication or automatic acceptance.",
@@ -1438,7 +1438,7 @@
       "problem": "A provider cache can return another worktree's material.",
       "goal": "Integrate lean-ctx through a replaceable provider and verify exact sources against the active tree. Allow scoped file and ripgrep fallback only when sufficient.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["memory/", "docs/reports/D-04-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/D-04"],
       "acceptance": [
         "Integrate lean-ctx through a replaceable provider and verify exact sources against the active tree. Allow scoped file and ripgrep fallback only when sufficient.",
         "Record provenance, freshness and missing mandatory items; reject unauthorized artifacts without revealing their contents.",
@@ -1494,7 +1494,7 @@
       "problem": "A smaller model window may silently lose constraints or expose another role's context.",
       "goal": "Budget pinned inputs before optional excerpts. Explain exclusions and stop if required content cannot fit. Rebuild context on role or model changes.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["memory/", "docs/reports/D-05-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/D-05"],
       "acceptance": [
         "Budget pinned inputs before optional excerpts. Explain exclusions and stop if required content cannot fit. Rebuild context on role or model changes.",
         "Apply short, standard and detailed reply preferences with one-turn overrides while preserving structured handoffs, blockers and full deliverables.",
@@ -1568,7 +1568,7 @@
       "problem": "Compaction can resurrect obsolete instructions or lose evidence.",
       "goal": "Persist authorized revisions, corrections, unresolved work and evidence references. Separate reusable knowledge from run history with provenance and retention.",
       "rationale": "The same authorized task must remain understandable without the original chat.",
-      "outputs": ["memory/", "docs/reports/D-06-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/D-06"],
       "acceptance": [
         "Persist authorized revisions, corrections, unresolved work and evidence references. Separate reusable knowledge from run history with provenance and retention.",
         "Interrupt an active tool call, compact, remove chat history and restart. Reconcile the operation before applying the corrected instruction.",
@@ -1617,7 +1617,7 @@
       "problem": "Runtime support and actor permission are independent constraints.",
       "goal": "Define replaceable session, dispatch, observation and reconciliation services. Keep provider wire types and incompatible SDK values inside adapters.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["runtime/", "docs/reports/E-01-01.md"],
+      "outputs": ["runtime/", "docs/reports.json#/E-01"],
       "acceptance": [
         "Define replaceable session, dispatch, observation and reconciliation services. Keep provider wire types and incompatible SDK values inside adapters.",
         "Compare mandatory and optional capabilities on entry and resume. Reject unenforceable hard limits and expose estimates separately.",
@@ -1672,7 +1672,7 @@
       "problem": "A dropped client can leave an external session running.",
       "goal": "Persist operation and session associations, observe ordered results, resume existing work and reconcile uncertain dispatch through the remote client.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["runtime/", "docs/reports/E-02-01.md"],
+      "outputs": ["runtime/", "docs/reports.json#/E-02"],
       "acceptance": [
         "Persist operation and session associations, observe ordered results, resume existing work and reconcile uncertain dispatch through the remote client.",
         "Test missing IDs, duplicate observations, unsupported cancellation and reconnect with the pinned service; block rather than guess.",
@@ -1729,7 +1729,7 @@
       "problem": "The selected components have yet to demonstrate one recoverable execution.",
       "goal": "Compose the selected engine, pure transitions, run snapshot, approvals, workspace, runtime and evaluation in one local process. Persist intent before each effect.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["orchestration/", "docs/reports/E-03-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/E-03"],
       "acceptance": [
         "Compose the selected engine, pure transitions, run snapshot, approvals, workspace, runtime and evaluation in one local process. Persist intent before each effect.",
         "Exercise start, pause, restart, resume, retry exhaustion, cancellation and late completion. Require verified evidence before success.",
@@ -1780,7 +1780,7 @@
       "problem": "Required child work can be lost or charged twice after recovery.",
       "goal": "Run deterministic and agent stages alone and as children. Bind typed inputs, required outputs, activation, failure routes, child IDs and budgets.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["orchestration/", "docs/reports/E-04-01.md"],
+      "outputs": ["orchestration/", "docs/reports.json#/E-04"],
       "acceptance": [
         "Run deterministic and agent stages alone and as children. Bind typed inputs, required outputs, activation, failure routes, child IDs and budgets.",
         "Recover parent and child without duplicate reservation. Enforce depth, concurrency, timeout and retry limits and propagate cancellation.",
@@ -1836,7 +1836,7 @@
       "problem": "A reusable engineering route requires explicit handoffs and correction paths.",
       "goal": "Provide research, requirements, specification, architecture, planning, development, documentation, testing, role review and acceptance stages with typed artifacts.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["workflows/", "docs/reports/E-05-01.md"],
+      "outputs": ["workflows/", "docs/reports.json#/E-05"],
       "acceptance": [
         "Provide research, requirements, specification, architecture, planning, development, documentation, testing, role review and acceptance stages with typed artifacts.",
         "Reorder optional steps, route security-sensitive changes to review and bound rework after a failed check. Missing mandatory evidence blocks delivery."
@@ -1880,7 +1880,7 @@
       "problem": "The target or candidate can move after approval.",
       "goal": "Bind delivery to target, candidate, evidence, approval and specification delta. Apply a guarded integration and record its actual result.",
       "rationale": "The first delivery route must be safe to resume without repeating an external effect.",
-      "outputs": ["workspace/", "docs/reports/E-06-01.md"],
+      "outputs": ["workspace/", "docs/reports.json#/E-06"],
       "acceptance": [
         "Bind delivery to target, candidate, evidence, approval and specification delta. Apply a guarded integration and record its actual result.",
         "Race a target update, inject a conflict and retry a lost response. Preserve user changes and require revalidation before another write.",
@@ -1935,7 +1935,7 @@
       "problem": "A loopback address is insufficient proof of identity.",
       "goal": "Serialize startup and bind short private Unix sockets on macOS and Linux, owner-restricted named pipes on Windows and authenticated loopback TCP for browser clients.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-01-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-01"],
       "acceptance": [
         "Serialize startup and bind short private Unix sockets on macOS and Linux, owner-restricted named pipes on Windows and authenticated loopback TCP for browser clients.",
         "Verify startup races, stale endpoints, rotation, Host and Origin checks and non-local refusal. Record untested platforms separately."
@@ -1985,7 +1985,7 @@
       "problem": "Clients need the same command identity and failure semantics.",
       "goal": "Expose typed commands, queries, decisions, status, artifacts and configuration inspection through shared application handlers and generated OpenAPI.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-02-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-02"],
       "acceptance": [
         "Expose typed commands, queries, decisions, status, artifacts and configuration inspection through shared application handlers and generated OpenAPI.",
         "Test schema compatibility, malformed requests, stale versions, permission failures and identical retries against a running server."
@@ -2029,7 +2029,7 @@
       "problem": "Snapshot reads and live subscriptions can lose events or leak history.",
       "goal": "Serve consistent snapshots and journal-backed run cursors with Last-Event-ID. Bound subscriber queues and refresh expired cursors.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["events/", "docs/reports/F-03-01.md"],
+      "outputs": ["events/", "docs/reports.json#/F-03"],
       "acceptance": [
         "Serve consistent snapshots and journal-backed run cursors with Last-Event-ID. Bound subscriber queues and refresh expired cursors.",
         "Revoke access during queued replay, disconnect and reconnect. Verify run isolation, exact ordering and continued execution after disconnect.",
@@ -2089,7 +2089,7 @@
       "problem": "Terminal users need scriptable access without direct database writes.",
       "goal": "Support project configuration checks, profile selection, start, status, watch, decisions, cancellation and evidence retrieval over the authenticated API.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-04-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-04"],
       "acceptance": [
         "Support project configuration checks, profile selection, start, status, watch, decisions, cancellation and evidence retrieval over the authenticated API.",
         "Exercise JSON results, JSON Lines streams, meaningful exit codes and reconnect after a lost response."
@@ -2133,7 +2133,7 @@
       "problem": "Agent clients need the same command semantics as human clients.",
       "goal": "Advertise a scoped tool subset, validate schemas and propagate actor, project and request identity to the API. Keep diagnostic logs off stdout.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-05-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-05"],
       "acceptance": [
         "Advertise a scoped tool subset, validate schemas and propagate actor, project and request identity to the API. Keep diagnostic logs off stdout.",
         "Compare CLI and MCP receipts, unauthorized tool calls and cancellation of an MCP request without implicit run cancellation.",
@@ -2178,7 +2178,7 @@
       "problem": "An OpenCode session should not become the owner of workflow state.",
       "goal": "Add plugin commands for selecting a profile, starting and attaching, inspecting evidence and answering approvals through the common API.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-06-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-06"],
       "acceptance": [
         "Add plugin commands for selecting a profile, starting and attaching, inspecting evidence and answering approvals through the common API.",
         "Verify reconnect, duplicate submissions and recovery from plugin restart against the pinned service without exposing credentials."
@@ -2228,7 +2228,7 @@
       "problem": "Changing ADE can duplicate workspaces or change execution settings.",
       "goal": "Identify supported Orca integration points and implement a client bridge for profile selection, status, decisions and resume; document unsupported capabilities.",
       "rationale": "Different clients must observe one execution with the same access checks.",
-      "outputs": ["api/", "docs/reports/F-07-01.md"],
+      "outputs": ["api/", "docs/reports.json#/F-07"],
       "acceptance": [
         "Identify supported Orca integration points and implement a client bridge for profile selection, status, decisions and resume; document unsupported capabilities.",
         "Switch in both directions during active work on managed and externally owned trees. Verify stable identity, private access, settings and one dispatch.",
@@ -2306,7 +2306,7 @@
       "problem": "A configured server may be unavailable to the actual research session.",
       "goal": "Resolve native project MCP settings per worktree, account and service build. Discover effective tools, restrict research to reads and capture provenance.",
       "rationale": "External evidence must remain attributable to the correct account, source and revision.",
-      "outputs": ["runtime/", "docs/reports/G-01-01.md"],
+      "outputs": ["runtime/", "docs/reports.json#/G-01"],
       "acceptance": [
         "Resolve native project MCP settings per worktree, account and service build. Discover effective tools, restrict research to reads and capture provenance.",
         "Use synthetic accounts to test disconnected, unauthorized, missing-tool and changed-account paths. Prevent credentials or private results crossing scopes."
@@ -2361,7 +2361,7 @@
       "problem": "Partial comments or conflicting edits can silently change the intended task.",
       "goal": "Resolve canonical issue identity, fields, links and paginated comments. Capture attachment references and source versions under current access.",
       "rationale": "External evidence must remain attributable to the correct account, source and revision.",
-      "outputs": ["memory/", "docs/reports/G-02-01.md"],
+      "outputs": ["memory/", "docs/reports.json#/G-02"],
       "acceptance": [
         "Resolve canonical issue identity, fields, links and paginated comments. Capture attachment references and source versions under current access.",
         "Produce a cited brief with constraints, exclusions and open questions. Recheck unstable pages and block unresolved mandatory conflicts.",
@@ -2416,7 +2416,7 @@
       "problem": "A green status may belong to a different commit or incomplete pipeline.",
       "goal": "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
       "rationale": "External evidence must remain attributable to the correct account, source and revision.",
-      "outputs": ["evaluation/", "docs/reports/G-03-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/G-03"],
       "acceptance": [
         "Resolve project, revision, merge request, diff, pipelines, jobs, retries, downstream results and bounded redacted traces with stable source links.",
         "Diagnose a failed job and distinguish missing, forbidden, empty and stale results. Accept only the required checks for the exact revision.",
@@ -2471,7 +2471,7 @@
       "problem": "An ambiguous write can create duplicate pipelines or execute another revision.",
       "goal": "Evaluate action-specific create, retry and cancel controls against a disposable provider. Bind permission, approval, ref, SHA and parameters to a durable intent.",
       "rationale": "External evidence must remain attributable to the correct account, source and revision.",
-      "outputs": ["docs/decisions.md", "docs/reports/G-04-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/G-04"],
       "acceptance": [
         "Evaluate action-specific create, retry and cancel controls against a disposable provider. Bind permission, approval, ref, SHA and parameters to a durable intent.",
         "Reconcile ambiguous outcomes across client restarts. Keep unsupported actions disabled; require a separate adoption decision before enabling writes.",
@@ -2526,7 +2526,7 @@
       "problem": "A valid investigation can finish without producing a code change.",
       "goal": "Define standalone research and experiment contracts with citations, hypotheses, controls, seeds, sample plans, stopping rules and versioned protocols.",
       "rationale": "A reproducible finding can satisfy a task even when no code changes.",
-      "outputs": ["workflows/", "docs/reports/H-01-01.md"],
+      "outputs": ["workflows/", "docs/reports.json#/H-01"],
       "acceptance": [
         "Define standalone research and experiment contracts with citations, hypotheses, controls, seeds, sample plans, stopping rules and versioned protocols.",
         "Run an experiment that refutes its hypothesis; retain failures, uncertainty and evidence and allow a valid negative result.",
@@ -2571,7 +2571,7 @@
       "problem": "Incomparable measurements can lead to invalid recommendations.",
       "goal": "Record builds, workload, dataset, warm-up, repetitions, environment, units and exclusions. Implement statistics and benchmark profiles with reproducible artifacts.",
       "rationale": "A reproducible finding can satisfy a task even when no code changes.",
-      "outputs": ["evaluation/", "docs/reports/H-02-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/H-02"],
       "acceptance": [
         "Record builds, workload, dataset, warm-up, repetitions, environment, units and exclusions. Implement statistics and benchmark profiles with reproducible artifacts.",
         "Check paired inputs and method assumptions. Report estimates, uncertainty, limitations and inconclusive outcomes on mismatched samples.",
@@ -2616,7 +2616,7 @@
       "problem": "Model confidence is not an acceptance signal.",
       "goal": "Version rubrics, fixtures and baseline variants. Run deterministic checks before independent judgments. Record selection, quality, cost, failure and disagreement separately.",
       "rationale": "A reproducible finding can satisfy a task even when no code changes.",
-      "outputs": ["evaluation/", "docs/reports/H-03-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/H-03"],
       "acceptance": [
         "Version rubrics, fixtures and baseline variants. Run deterministic checks before independent judgments. Record selection, quality, cost, failure and disagreement separately.",
         "Exercise known-good, defective and insufficient examples. Propose improvements from repeated findings without automatically promoting rules or changing profiles."
@@ -2666,7 +2666,7 @@
       "problem": "A smoke span cannot diagnose interrupted work across clients.",
       "goal": "Trace operations, retries, workspace and session correlation with Effect and OpenTelemetry. Define exporter, sampling, retention and bounded metric labels.",
       "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
-      "outputs": ["observability/", "docs/reports/I-01-01.md"],
+      "outputs": ["observability/", "docs/reports.json#/I-01"],
       "acceptance": [
         "Trace operations, retries, workspace and session correlation with Effect and OpenTelemetry. Define exporter, sampling, retention and bounded metric labels.",
         "Test redaction, exporter outage and shutdown flushing. Verify audit and execution continue independently of telemetry sampling."
@@ -2710,7 +2710,7 @@
       "problem": "A restored database can disagree with live work and artifact versions.",
       "goal": "Document recovery boundaries and backup procedures for PostgreSQL, local projections, snapshots and artifact stores. Define supported migration and portability rules.",
       "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
-      "outputs": ["state/", "docs/reports/I-02-01.md"],
+      "outputs": ["state/", "docs/reports.json#/I-02"],
       "acceptance": [
         "Document recovery boundaries and backup procedures for PostgreSQL, local projections, snapshots and artifact stores. Define supported migration and portability rules.",
         "Restore stale data and incompatible versions. Block unsafe redispatch, reconcile sessions and verify missing artifacts remain visible."
@@ -2754,7 +2754,7 @@
       "problem": "Development stack commands alone do not prove a usable installation.",
       "goal": "Document and exercise clean install, PostgreSQL initialization, configuration, diagnostics, stop, upgrade and removal with documented runtime prerequisites.",
       "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
-      "outputs": ["api/", "docs/reports/I-03-01.md"],
+      "outputs": ["api/", "docs/reports.json#/I-03"],
       "acceptance": [
         "Document and exercise clean install, PostgreSQL initialization, configuration, diagnostics, stop, upgrade and removal with documented runtime prerequisites.",
         "Repeat on supported hosts with private settings. Preserve existing volumes and user data, and verify recovery after interrupted setup."
@@ -2804,7 +2804,7 @@
       "problem": "Passing component checks does not prove a complete recoverable engineering task.",
       "goal": "Run a clean installation through cited task intake, planned change, isolated work, review, verified integration and evidence retrieval across both ADEs. Also complete a standalone study.",
       "rationale": "Operational claims need evidence beyond an isolated development smoke check.",
-      "outputs": ["evaluation/", "docs/reports/I-04-01.md"],
+      "outputs": ["evaluation/", "docs/reports.json#/I-04"],
       "acceptance": [
         "Run a clean installation through cited task intake, planned change, isolated work, review, verified integration and evidence retrieval across both ADEs. Also complete a standalone study.",
         "Inject every failure in docs/execution.md, including revoked access, lost dispatch, conflicting decisions, missing artifacts and incompatible restore. Publish a revision-bound criterion matrix with gaps and real-service limits."
@@ -2854,7 +2854,7 @@
       "problem": "Additional adapters need a demonstrated workload and enforceable controls.",
       "goal": "Compare ACP capability and optional session loading with a native Effect loop using the same execution contract.",
       "rationale": "Keep speculative infrastructure out of the local acceptance path.",
-      "outputs": ["docs/decisions.md", "docs/reports/J-01-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/J-01"],
       "acceptance": [
         "Compare ACP capability and optional session loading with a native Effect loop using the same execution contract.",
         "Document fail-closed behavior and evidence for or against adoption; keep experiments outside the default route."
@@ -2896,7 +2896,7 @@
       "problem": "Parallel execution can invalidate sequential budget and recovery assumptions.",
       "goal": "Measure a workload that benefits from parallel branches and compare it with the sequential baseline.",
       "rationale": "Keep speculative infrastructure out of the local acceptance path.",
-      "outputs": ["docs/decisions.md", "docs/reports/J-02-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/J-02"],
       "acceptance": [
         "Measure a workload that benefits from parallel branches and compare it with the sequential baseline.",
         "Demonstrate deterministic joins, cycle detection, cancellation and resource accounting in a prototype or record why adoption is unwarranted."
@@ -2938,7 +2938,7 @@
       "problem": "A remote deployment changes identity, workspace and failure boundaries.",
       "goal": "Specify deployment, authentication, repository placement, load and threat assumptions. Compare local delivery with a remote transport and messaging candidate.",
       "rationale": "Keep speculative infrastructure out of the local acceptance path.",
-      "outputs": ["docs/decisions.md", "docs/reports/J-03-01.md"],
+      "outputs": ["docs/decisions.md", "docs/reports.json#/J-03"],
       "acceptance": [
         "Specify deployment, authentication, repository placement, load and threat assumptions. Compare local delivery with a remote transport and messaging candidate.",
         "Record partition, replay and isolation evidence and a go or no-go decision without exposing the local server publicly."

@@ -8,6 +8,8 @@ import {
   Issue,
   IssueMap,
   Task,
+  Reports,
+  resolveReport,
   nextTask,
   validate,
   contractText,
@@ -71,23 +73,33 @@ function main() {
   deepStrictEqual(JSON.parse(read("task.schema.json")), document);
   deepStrictEqual(digest, map.contract_sha256);
   validate(tasks, map);
+  const decodeReports = S.decodeUnknownSync(Reports, options);
+  const reports = decodeReports(JSON.parse(readFileSync("docs/reports.json", "utf8")));
+  for (const task of tasks) {
+    if (task.completion_report || task.evidence.length || task.verified_revision)
+      resolveReport(task, reports);
+  }
   if (command === "check")
     return { tasks: tasks.length, criteria: tasks.flatMap((t) => t.acceptance_ids).length };
   if (command !== "next") throw Error("Expected check, next, draft or schema");
   const live = github();
   const next = nextTask(tasks, map, live);
+  const published = decodeReports(
+    JSON.parse(
+      execFileSync("git", ["show", "origin/main:docs/reports.json"], {
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      }),
+    ),
+  );
   for (const task of tasks) {
     const number = map.issues.find((i) => i.id === task.id)?.number;
     // An open claim may have a local evidence commit waiting for publication.
     if (!task.completion_report || !live.some((i) => i.number === number && i.state === "CLOSED"))
       continue;
-    if (!task.verified_revision || !task.outputs.includes(task.completion_report))
-      throw Error(task.id);
+    if (!task.verified_revision) throw Error(task.id);
     execFileSync("git", ["merge-base", "--is-ancestor", task.verified_revision, "origin/main"]);
-    const type = execFileSync("git", ["cat-file", "-t", `origin/main:${task.completion_report}`], {
-      encoding: "utf8",
-    });
-    if (type.trim() !== "blob") throw Error(`Expected published report file for ${task.id}`);
+    deepStrictEqual(resolveReport(task, published), resolveReport(task, reports));
   }
   return next;
 }

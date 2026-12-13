@@ -5,6 +5,24 @@ const id = text.check(S.isPattern(/^[A-Z]+-\d{2,}(?:\.\d+)*$/u));
 const criterion = text.check(S.isPattern(/^[A-Z]+-\d{2,}(?:\.\d+)*:AC-\d{2,}$/u));
 const scope = S.Literals(["planned", "proposal"]);
 const revision = text.check(S.isPattern(/^[a-f0-9]{40}$/u));
+const result = S.Literals(["pass", "fail", "not_run", "inconclusive"]);
+const reportVersion = text.check(S.isPattern(/^(?:0[1-9]|[1-9]\d+)$/u));
+const reportPointer = text.check(
+  S.isPattern(/^docs\/reports\.json#\/[A-Z]+-\d{2,}(?:\.\d+)*\/(?:0[1-9]|[1-9]\d+)$/u),
+);
+/** Reports are addressed by task ID, then by immutable acceptance version. */
+export const Reports = S.Record(
+  id,
+  S.Record(
+    reportVersion,
+    S.Struct({
+      title: text,
+      revision,
+      context: text,
+      criteria: S.Record(criterion, S.Struct({ result, observations: text })),
+    }),
+  ),
+);
 const mapping = {
   id,
   title: text,
@@ -32,7 +50,7 @@ export const Task = S.Struct({
   context_refs: S.NonEmptyArray(text),
   review_focus: text,
   verification_refs: S.Array(text),
-  completion_report: S.optionalKey(text),
+  completion_report: S.optionalKey(reportPointer),
   verified_revision: S.optionalKey(revision),
   evidence: S.Array(
     S.Struct({
@@ -118,6 +136,32 @@ export function hasEvidence(task: Contract) {
   );
 }
 
+/** A shared file is insufficient: resolve the exact evidence for this task. */
+export function resolveReport(task: Contract, reports: typeof Reports.Type) {
+  const pointer = task.completion_report;
+  const version = pointer?.split("/").at(-1);
+  const report = version && reports[task.id]?.[version];
+  if (
+    !report ||
+    pointer !== `docs/reports.json#/${task.id}/${version}` ||
+    report.revision !== task.verified_revision ||
+    Object.keys(report.criteria).length !== task.acceptance_ids.length ||
+    task.evidence.length !== task.acceptance_ids.length ||
+    !task.acceptance_ids.every((key) =>
+      task.evidence.some(
+        (e) =>
+          e.acceptance_id === key &&
+          e.artifact === pointer &&
+          e.revision === report.revision &&
+          e.result === report.criteria[key]?.result,
+      ),
+    )
+  ) {
+    throw Error(`Missing or inconsistent report: ${task.id}`);
+  }
+  return report;
+}
+
 /** Include child completion edges when checking an execution graph. */
 export function validateGraph(graph: ReadonlyMap<string, readonly string[]>) {
   const visiting = new Set<string>();
@@ -140,11 +184,10 @@ export function validate(tasks: readonly Contract[], map: typeof IssueMap.Type) 
   const graph = new Map<string, string[]>();
   const numbers = new Set<number>();
   for (const task of tasks) {
+    const output = `docs/reports.json#/${task.id}`;
     if (
-      task.completion_report &&
-      (!task.outputs.includes(task.completion_report) ||
-        !task.completion_report.startsWith("docs/reports/" + task.id + "-") ||
-        !/^docs\/reports\/[A-Z]+-\d+(?:\.\d+)*-\d+\.md$/u.test(task.completion_report))
+      !task.outputs.includes(output) ||
+      (task.completion_report && !task.completion_report.startsWith(output + "/"))
     ) {
       throw Error(`Invalid completion report: ${task.id}`);
     }

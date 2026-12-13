@@ -24,6 +24,14 @@ Check both blocker and parent completion edges for cycles.
 
 ## Verification
 
+Use [reports.json](../reports.json) as a registry keyed by task ID and version.
+For example, `jq '.["A-04"]["01"]' docs/reports.json` reads one report from the
+repository root. Declare `docs/reports.json#/A-04` in outputs. Use the full
+JSON Pointer `docs/reports.json#/A-04/01` for both completion_report and each
+evidence artifact. Append version `02` for a new candidate; never overwrite
+a published version. Historical issue descriptions may name the former
+Markdown paths. Use the backlog for current output addresses.
+
 Record the revision, environment, commands, observed outcomes and sanitized
 artifact references by criterion in the task's report. Populate `completion_report`,
 `verified_revision` and `evidence` when verified. A failed, inconclusive or

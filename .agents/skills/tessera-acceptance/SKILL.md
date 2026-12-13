@@ -10,7 +10,10 @@ Require accepted dependencies and completed children. Distinguish fail, inconclu
 and not_run. A valid negative study can pass a comparison criterion; a mock cannot
 establish live support. Never weaken a failed criterion.
 
-1. Write the designated report with the commit, environment, commands, observed
+1. Append a version in docs/reports.json under the task ID (01, 02, ...).
+   Use title, revision, context and criteria keyed by acceptance ID with result
+   and observations. Use the same pointer (docs/reports.json#/A-04/01, for
+   example) for completion_report and each artifact. Record environment, commands, observed
    outcomes, review and limitations per ID. Exclude credentials and raw private logs.
 2. Set completion_report and verified_revision on the task. Record one evidence entry
    per criterion with acceptance_id, revision, result, check and artifact. Keep earlier
