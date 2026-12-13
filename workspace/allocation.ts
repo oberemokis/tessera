@@ -6,7 +6,7 @@ import { ExecutionId, TaskId } from "../core/vocabulary.ts";
 import { git, verifyCheckout, type identify } from "./git-root.ts";
 import { provision } from "./roots.ts";
 
-type Project = Awaited<ReturnType<typeof identify>>;
+export type Project = Awaited<ReturnType<typeof identify>>;
 type Roots = Effect.Success<ReturnType<typeof provision>>;
 type Inputs = Readonly<Partial<Record<"CI" | "TZ", string>>>;
 
@@ -208,7 +208,7 @@ function grant(path: string, identity: string, request: Request, approved: Input
   });
 }
 
-type Lease = ReturnType<typeof grant>;
+export type Lease = ReturnType<typeof grant>;
 
 function receipt(lease: Lease) {
   return JSON.stringify([lease.generation, lease.identity, lease.request]);
@@ -279,7 +279,42 @@ export function renew(project: Project, lease: Lease) {
 /** Release only after confirmed writer termination. Retain all working files. */
 export function release(project: Project, lease: Lease) {
   return update(project, lease, async (file) => {
+    if (lease.request.ownership === "managed") await publish(file + ".released", receipt(lease));
+
     await unlink(file);
     await unlink(reservation(file, lease.identity));
   });
 }
+
+/** Serialize checkpoint reads and post-release retention against lease changes. */
+export const withCheckout = Effect.fn(function* <A>(
+  project: Project,
+  lease: Lease,
+  phase: "active" | "released",
+  operation: (roots: Roots) => Promise<A>,
+) {
+  const roots = yield* provision(project, project.root);
+  const path = destination(roots, lease.request);
+  if (path !== lease.path || lease.ownership !== lease.request.ownership)
+    return yield* new LeaseConflict();
+
+  return yield* guarded(() =>
+    exclusive(roots, path, async (file) => {
+      const current = await record(file);
+      const writer = await record(reservation(file, lease.identity));
+      if (phase === "active") {
+        if (current !== receipt(lease) || writer !== file) throw new LeaseConflict();
+      } else if (
+        current !== null ||
+        writer !== null ||
+        (await record(file + ".released")) !== receipt(lease)
+      ) {
+        throw new LeaseConflict();
+      }
+
+      if ((await verifyTree(project, path, lease.request)) !== lease.identity)
+        throw new LeaseConflict();
+      return operation(roots);
+    }),
+  );
+});

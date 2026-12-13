@@ -67,3 +67,26 @@ The fixed container probe requires PID 1, only the loopback interface and
 EROFS on mkdir in the mounted directory. No pulls.
 Run the optional integrations with `TESSERA_TEST_SANDBOX=1` on permitted hosts
 or `TESSERA_TEST_CONTAINER=1` with a local `node:24-alpine` image.
+
+## Candidate checkpoints
+
+Use [checkpoint](checkpoint.ts) on a quiescent leased checkout. Supply approved
+new paths, immutable artifact SHA-256 references and the next stage. The
+private content address covers the checkout identity, original base, HEAD,
+index entries, regular file bytes and modes, and those inputs. Keep the ID
+with authorized evidence. No Git index or branch is written. Use small
+trusted source trees; symlinks, hard links, empty directories, environment
+files and unapproved additions block capture.
+
+`compareCandidate` requires the current lease and artifact digests. Only
+`matches: true` admits previous evidence. Inspect changed paths (including index-only edits) or restore
+to a new private directory to compare bytes. `restore` checks the digest
+and returns source files, the saved index listing and resume metadata. It never writes a Git index.
+
+After confirmed termination, release the writer separately. Pass fresh
+trusted session, block and retention facts to `dispose`. Archive verifies
+the private snapshot and keeps the checkout. Cleanup requires the exact
+released generation and unchanged managed tree at a reachable base. Keep
+dirty, external, blocked or uncertain trees. Never force Git removal.
+Quiesce direct filesystem writers throughout inspection and removal.
+Reconcile an uncertain removal against Git before retrying.
