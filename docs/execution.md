@@ -173,13 +173,24 @@ Effect. Neither experiment has established recovery guarantees.
    (cd "$lab" && node transition-replay.mjs && node transition-replay.mjs restart)
    ```
 
-2. **Durable execution.** Compare DBOS 5.7.0 with Effect Workflow using
-   `ClusterWorkflowEngine` and `SingleRunner` on PostgreSQL. The Effect APIs
-   are unstable. Use the same workflow, operation IDs, retry limits and
-   failure points below on isolated data. Compare committed transitions,
-   actual external effects, pending approvals and recovery blockers. Record
-   migration and upgrade risks. DBOS remains selected unless a separate
-   decision accepts a replacement based on the results.
+2. **Durable execution.** Run `node docs/experiments/recovery-probe.mjs`
+   with installed dependencies and Docker. The [driver](experiments/recovery-probe.mjs)
+   creates a disposable PostgreSQL 18.7 container and one database per engine
+   and failure point. The [worker](experiments/recovery-worker.mjs) runs DBOS
+   5.7.0 or Effect 4.2.1 ClusterWorkflowEngine with SingleRunner. Both reuse
+   a committed intent and re-enter dispatch after process exit, whether it
+   happened before sending or after success but before saving the session ID.
+   One explicit restart, no application retry loop. Both end with one provider
+   effect, one receipt and one pending approval per operation.
+
+   The provider is a separately committed table with no operation uniqueness.
+   Lookup by operation ID is authoritative in this single-writer model. If a
+   real provider cannot establish the outcome, block for reconciliation.
+   Neither engine alone prevents duplicate external work. Keep DBOS pending
+   a separate adoption decision. Preserve DBOS workflow versions and step
+   order; the unstable Effect cluster schemas, activity names and payload
+   codecs may change. Test old pending records against new code in isolation
+   before migration; stop on incompatible state.
 
 ## PoC acceptance evidence
 
