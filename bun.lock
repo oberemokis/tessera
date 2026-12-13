@@ -18,6 +18,7 @@
         "@opentelemetry/sdk-trace": "3.1.2",
         "@opentelemetry/semantic-conventions": "1.45.0",
         "effect": "catalog:",
+        "jsonc-parser": "3.3.1",
       },
       "devDependencies": {
         "@effect/vitest": "catalog:",

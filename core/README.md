@@ -28,3 +28,24 @@ dispatch and reconciliation of late observations belong outside this replay.
 [Orchestration](../orchestration/README.md) applies these decisions, and
 [state](../state/README.md) persists their results. Core stays independent of
 I/O, clocks, processes and platform APIs; its only library dependency is Effect.
+
+## Modular configuration
+
+[Configuration](configuration.ts) defines the v1 project file and its
+[editor schema](tessera.schema.json). Every file declares `version: 1`.
+The initial fields cover `imports` and the [project example](../docs/specs/configuration.json#/design/example).
+Comments and trailing commas are allowed. Regenerate the schema from the repository root:
+
+```sh
+node --input-type=module -e 'import {editorSchema} from "./core/configuration.ts"; console.log(JSON.stringify(editorSchema))' > core/tessera.schema.json
+node_modules/.bin/oxfmt core/tessera.schema.json
+```
+
+Pass [resolveConfiguration](../workspace/configuration.ts) a map of approved
+project-relative file names to text. The caller verifies filesystem identity
+and grants before constructing the map. Starting at `tessera.jsonc`, each
+`imports` array names relative `.jsonc` files. Dependencies precede importers,
+shared files appear once and at most 128 files can be active on a path.
+Each layer retains a `locate` function for value paths (one-based line and
+UTF-16 column). Stop on failure before setup. Successful decoding provides
+ordered layers for later merging and preflight, never execution permission.
