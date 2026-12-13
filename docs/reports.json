@@ -761,5 +761,26 @@
         }
       }
     }
+  },
+  "E-03": {
+    "01": {
+      "title": "Run one durable sequential workflow",
+      "revision": "80574d17b9e7839d6d0b53d712f47aee9a94770b",
+      "context": "Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, DBOS 5.7.0, Docker PostgreSQL 18.7 and OpenCode service and client 2.5.1 with a local model fixture. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest 5.1.2 via startVitest with envDir false, three workers and TESSERA_TEST_CONTAINER=1 TESSERA_TEST_POSTGRES=1. All 32 files passed: 304 tests including all 13 in guided.test.ts; one optional macOS sandbox test skipped. Checked 36 local links. Three additional probes delayed the approver, runtime lookup or trusted check past a 20-second approval deadline without changing the supplied permissions. Late approval and a check returned after expiry each left a durable approval failure. A late lookup prevented submission. Client switches used local clients. The Orca UI was not exercised. A cancellation receipt does not prove that every tool process stopped. Uncertain outcomes still require reconciliation. Independent read-only static review: APPROVE on implementation tree 6649477683e089a1762ef3df17023298d7126e84.",
+      "criteria": {
+        "E-03:AC-01": {
+          "result": "pass",
+          "observations": "The DBOS worker exited 71 before dispatch. The stored cursor was send, the session was attached and model requests were zero. It exited 72 after the prompt response with the cursor at observe on the same session. Replay of that workflow exited 0 with one submission, one model request, a passing trusted file check and a pinned report whose SHA-256 matched the success receipt. Revocation during lookup left a denial audit and the original send ticket. Restoring access did not reactivate the grant: zero submissions, prompts or model requests."
+        },
+        "E-03:AC-02": {
+          "result": "pass",
+          "observations": "Denied start left an audit without an execution. Pause survived reconnection. A cancel command with a stale ticket failed. After resume, stricter checks and model drift both prevented progress. Two failed checks used distinct operations and pinned both reports before exhaustion. Missing measurements produced an inconclusive failure. A lost check reply blocked a second check. After a check returned, revocation and narrowed policy each committed ExecutionFailed without a report. Reconnection showed one check and one model request. The approver could not stop the session. The requester could stop it even after losing write access. Exit 73 before interrupt left an uncertain stop until a new authorized cancellation. Interruption and late completion both produced ExecutionCancelled without success evidence."
+        },
+        "E-03:AC-03": {
+          "result": "pass",
+          "observations": "The first step returned the waiting ticket and self-approval failed. After a client switch and database reconnection, starting the same run with the attempt limit edited from two to one returned Stale. The stored plan, original limit and ticket matched the pending run. The assigned approver released it; the model received no request before approval. In another run a stale policy at approval produced ExecutionFailed and no submission. Reconnection preserved the failure and the approval denial audit."
+        }
+      }
+    }
   }
 }

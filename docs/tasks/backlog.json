@@ -2619,7 +2619,31 @@
       ],
       "review_focus": "Exercise start, pause, restart, resume, retry exhaustion, cancellation and late completion. Require verified evidence before success.",
       "verification_refs": ["docs/specs/configuration.json#/verification/9"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/E-03/01",
+      "verified_revision": "80574d17b9e7839d6d0b53d712f47aee9a94770b",
+      "evidence": [
+        {
+          "acceptance_id": "E-03:AC-01",
+          "revision": "80574d17b9e7839d6d0b53d712f47aee9a94770b",
+          "result": "pass",
+          "check": "Exercise a DBOS workflow across two process crashes with PostgreSQL, a managed Git checkout and authenticated OpenCode. Inspect cursors, submissions, model requests and the report digest. Revoke both policy and authority during lookup, restore them and try to advance.",
+          "artifact": "docs/reports.json#/E-03/01"
+        },
+        {
+          "acceptance_id": "E-03:AC-02",
+          "revision": "80574d17b9e7839d6d0b53d712f47aee9a94770b",
+          "result": "pass",
+          "check": "Exercise pause and restart, retry exhaustion, missing evidence, a lost check reply, late completion and interruption. Revoke access or narrow policy while the check runs. Compare the journal, outbox, submissions and pinned reports after reconnect. Crash before an interrupt.",
+          "artifact": "docs/reports.json#/E-03/01"
+        },
+        {
+          "acceptance_id": "E-03:AC-03",
+          "revision": "80574d17b9e7839d6d0b53d712f47aee9a94770b",
+          "result": "pass",
+          "check": "Change the selected profile, reconnect through a new client and try to replace the run or approve as the requester. Compare the ticket and plan before release. In a separate run, invalidate the pending approval and reconnect.",
+          "artifact": "docs/reports.json#/E-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "E"
     },
