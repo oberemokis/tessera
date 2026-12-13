@@ -13,6 +13,10 @@ Begin with a research stage in workflows that need external information.
 Keep the existing flat modules. A harness-owned MCP client, proxy or new
 top-level integration layer is not required for this slice.
 
+The [Harness MCP server adapter](specs/api.json) serves the opposite direction:
+agents call authorized harness operations. It does not own OpenCode's outbound
+connections to YouTrack or GitLab.
+
 ## Project configuration
 
 Two configurations have distinct owners:

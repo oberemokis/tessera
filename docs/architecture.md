@@ -52,6 +52,17 @@ cross-session coordination. A session transcript cannot replace those records.
 OpenCode owns project MCP connections, research agents collect evidence, and
 memory assembles cross-session context under harness workflow control.
 
+## Integration boundaries
+
+- [Configuration](specs/configuration.json) selects trusted implementations.
+  Orchestration resolves bindings and checks [runtime capabilities](specs/runtime.json).
+  [Policies](specs/security.json) decide what is permitted; adapters enforce it.
+- Memory assembles [context](specs/context.json) from authorized sources,
+  including lean-ctx. State retains the references needed for recovery.
+- The [API](specs/api.json) exposes commands and queries through Effect HTTP
+  API with OpenAPI. Events delivers SSE notifications backed by the state
+  journal. CLI and MCP clients use the same application operations.
+
 ## Flat modules
 
 Keep the existing directories at the repository root. They are functional

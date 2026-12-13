@@ -16,4 +16,6 @@ Clients, including the OpenCode plugin, interact with
 [State](../state/README.md) supplies persisted status and
 [events](../events/README.md) supplies live notifications.
 
-Transport details and public schemas will be defined with the implementation.
+The [client API contract](../docs/specs/api.json) selects Effect HTTP API,
+OpenAPI, SSE replay, Effect CLI and an MCP server adapter. Public schemas
+and transport compatibility checks are pending.

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.runtime",
+  "title": "Agent runtime contracts and capability negotiation",
+  "requirements": {
+    "boundary": "Define independent Effect service contracts for agent execution. Keep the ADE client, model provider, workspace owner and workflow engine distinct. Use OpenCode in service mode first. Deterministic work needs no agent session.",
+    "negotiation": "Declare required and optional capabilities per stage. Compare with effective runtime capabilities in the assigned workspace before dispatch and on resume. Report optional gaps and block unsupported requirements. Capability support does not grant permission.",
+    "recovery": "Preserve execution, attempt, operation and external session associations across client changes. Locate and observe existing work before redispatch. Reconcile uncertain outcomes or block; conversation history alone cannot prove completion."
+  },
+  "design": {
+    "services": "Separate session creation and lookup, dispatch, observation, cancellation and reconciliation from optional context controls, model selection, tool management and usage reporting. Keep provider-specific errors and wire types inside adapters.",
+    "extensions": "Evaluate Agent Client Protocol (ACP) and a native Effect agent loop as later adapters. Negotiate ACP session loading explicitly; it is optional. Rebuild context from harness records when a new authorized session is needed."
+  },
+  "verification": [
+    "Switch from OpenCode to an Orca client while an operation is pending. Reattach without a second dispatch.",
+    "An adapter can load a conversation but cannot confirm termination. Reject a route requiring confirmed cancellation.",
+    "A missing optional usage report is visible and cannot satisfy a hard budget requirement."
+  ],
+  "openQuestions": [
+    "Which guarantees can the remote OpenCode client demonstrate against the selected service build?",
+    "Which workloads justify an ACP or native adapter?"
+  ]
+}

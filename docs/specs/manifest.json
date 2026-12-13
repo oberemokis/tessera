@@ -10,6 +10,21 @@
   },
   "documents": [
     {
+      "id": "platform.security",
+      "title": "Permissions, isolation and secrets",
+      "path": "security.json"
+    },
+    {
+      "id": "platform.runtime",
+      "title": "Agent runtime contracts and capability negotiation",
+      "path": "runtime.json"
+    },
+    {
+      "id": "platform.api",
+      "title": "Client API, local transports and event replay",
+      "path": "api.json"
+    },
+    {
       "id": "platform.mcp",
       "title": "Issue analysis and GitLab pipeline workflows",
       "path": "mcp.json"

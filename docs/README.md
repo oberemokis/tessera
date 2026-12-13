@@ -14,6 +14,9 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
 
 | ID | Topic |
 | --- | --- |
+| [platform.security](specs/security.json) | Permissions, isolation and secrets |
+| [platform.runtime](specs/runtime.json) | Agent runtime contracts and capability negotiation |
+| [platform.api](specs/api.json) | Client API, local transports and event replay |
 | [platform.context](specs/context.json) | Required inputs, context budgets, compaction and handoff without chat history |
 | [platform.harnesses](specs/harnesses.json) | Composition, handoffs, research, experiments, benchmarks, statistics and evaluation |
 | [platform.configuration](specs/configuration.json) | Personal workspace profiles, stage sequences, bindings, paths and precedence |

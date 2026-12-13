@@ -3,6 +3,7 @@
   "id": "platform.configuration",
   "title": "Configuration and component resolution",
   "requirements": {
+    "format": "Use orchestrator.jsonc as the project entry point with optional modular imports. Parse JSONC with Microsoft jsonc-parser, validate with Effect Schema and generate JSON Schema for editors. Keep executable extensions behind a typed TypeScript SDK.",
     "workspaceProfiles": "Each developer can define multiple named workspace profiles in one project, each with its own orchestrator settings and stage sequence. The developer chooses the process and evidence needed for a task. The orchestrator must not estimate difficulty, recommend a profile from that estimate or automatically switch profiles during a run.",
     "personalization": "Every user-configurable parameter must be addressable by a developer across projects and overridable privately per project. Explain enforced constraints and unsupported values before execution.",
     "customization": "Allow users to configure each harness, compose new ones from existing components and extend behavior with typed implementations.",
@@ -10,7 +11,8 @@
     "policy": "Configuration selects implementations but cannot remove mandatory checks, bypass denials or expand inherited permissions."
   },
   "design": {
-    "format": "Declarative JSONC in orchestrator.jsonc. Use Effect Schema at boundaries and JSON Schema for editor support. Keep runtime-native connection definitions such as OpenCode MCP in their own configuration.",
+    "validation": "Reject every parse diagnostic even if the parser returns a partial value. Detect duplicate keys before decoding and reject unknown settings. Validate resolved dependencies, policies and stage order separately from editor schema checks. Keep native MCP connection definitions in OpenCode configuration.",
+    "inspector": "Provide validation, resolved settings, explanations, diffs and diagnostics without exposing secrets or executing extensions.",
     "layersLowToHigh": [
       "platform defaults",
       "harness defaults",
@@ -198,6 +200,8 @@
     "routing": "Bind logical model names to supported provider settings. Escalation or fallback must still satisfy constraints. Never redispatch an unresolved external operation as a fallback."
   },
   "verification": [
+    "An imported file contains malformed JSONC but returns a partial object. Report its location and stop before setup.",
+    "A valid editor schema cannot bypass a missing producer, an unknown binding or a denied capability.",
     "A project adds a setup command or redirects an allowed path outside its root. Preflight blocks unauthorized execution before any setup runs.",
     "Access is revoked between attempts. The original profile remains visible but cannot restore the grant.",
     "Two developers select different coordinators and stage sequences for the same project. Neither selection changes the other developer's run or tracked configuration.",
@@ -211,7 +215,7 @@
     "Report the source of a conflicting rule before dispatch."
   ],
   "openQuestions": [
-    "Finalize syntax, JSONC parser, distribution and lock format.",
+    "Finalize syntax, SDK compatibility, distribution and lock format.",
     "Which capabilities and limits can each runtime actually enforce?"
   ]
 }

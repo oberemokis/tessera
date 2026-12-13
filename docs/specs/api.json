@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.api",
+  "title": "Client API, local transports and event replay",
+  "requirements": {
+    "interfaces": "Use Effect HTTP API with OpenAPI for commands and queries, SSE for progress, Effect CLI for terminal clients and an MCP server adapter for agents. Expose the same application operations and enforce the same authorization and command identity rules on every interface.",
+    "transport": "Support HTTP over Unix domain sockets on macOS and Linux, named pipes on Windows and authenticated loopback TCP for clients needing a port. A local address alone does not establish identity.",
+    "events": "Use the PostgreSQL event journal for replay. Scope cursors to one run. Recheck access on reconnect. Disconnecting a client does not cancel execution."
+  },
+  "design": {
+    "reconnect": "Return a consistent snapshot with its run sequence. Open the stream after that cursor and resume via Last-Event-ID. Deduplicate by run and sequence. Request a fresh snapshot on a gap or expired cursor. Coordinate replay and live delivery so events committed during attachment are not lost.",
+    "local": "Use a short user-private endpoint path, restrict socket or pipe access and serialize server startup. For browser access validate Host and Origin and authenticate requests and streams.",
+    "clients": "Offer JSON command output and JSON Lines for CLI streams. A local stdio MCP bridge can expose selected operations through the same API. This inbound interface is separate from OpenCode-owned outbound research connections."
+  },
+  "verification": [
+    "An event committed between snapshot and subscription reaches the client. A duplicate after reconnect does not advance it twice.",
+    "An expired cursor triggers a fresh snapshot; a caller without access receives no history.",
+    "Submitting the same command through CLI and MCP under the same actor, project and request ID returns one receipt."
+  ],
+  "openQuestions": [
+    "Define endpoint schemas, authentication, API compatibility and cursor retention.",
+    "Verify Unix socket, named pipe and loopback support with each target client."
+  ]
+}

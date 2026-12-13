@@ -3,11 +3,13 @@
   "id": "platform.context",
   "title": "Task context across compaction, restarts and client changes",
   "requirements": {
+    "repository": "Use lean-ctx as the primary replaceable code retrieval provider for the Effect context engine. The harness owns required inputs, durable references and completeness checks independently of provider sessions.",
     "continuity": "A task must be resumable without the original chat. Preserve the latest authorized instructions, decisions, evidence and unresolved work across stage, agent, model and ADE changes.",
     "completeness": "Never silently discard required information. Report what is missing, outdated, inaccessible or contradictory. A generated summary is not the authority for constraints or completed actions.",
     "isolation": "Resolve context for the authorized developer, project, execution, workspace snapshot, stage and role. Switching clients must not expose another user's private context."
   },
   "design": {
+    "retrieval": "Collect required material before dispatch. Agents may request additional context through authorized tools. Check compressed excerpts against exact source when precision matters. Fall back to scoped filesystem reads and ripgrep only when permitted and sufficient.",
     "record": {
       "pinned": "Objective, exclusions, required criteria, active user corrections, binding decisions and mandatory policies. Preserve exact wording or a verified canonical reference where paraphrasing changes meaning.",
       "working": "Current stage and attempt, last verified revision, workspace delta, pending operations, blockers, failed checks and next permitted action.",
@@ -32,6 +34,7 @@
     "limits": "The harness can verify stored inputs, omissions and acceptance evidence. It cannot guarantee that a model attends to every instruction. Enforce formal constraints through tools, policies and checks."
   },
   "verification": [
+    "Two worktrees diverge on the same commit. Check retrieval against each actual tree and reject stale or cross-worktree results.",
     "A reviewer cannot inherit a developer session containing restricted material. Rebuild from permitted references or report missing mandatory evidence.",
     "A correction arrives during a tool call. Reconcile its outcome, retain the old evidence and prevent it from satisfying changed criteria.",
     "Force compaction after a user correction, remove chat history and restart. The next packet contains the correction, not the superseded instruction, plus the same outstanding criteria.",

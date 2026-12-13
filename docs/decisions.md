@@ -39,6 +39,11 @@ documents are proposals. They do not change this checkout's working practices.
 | Compose the harness as a modular monolith | A folder is not a process or deployment unit |
 | Separate pure domain decisions from I/O | Core remains pure; orchestration coordinates capabilities |
 | Use TypeScript and Effect | Schema, Context.Service and Layer are the common modeling and composition tools |
+| Use [lean-ctx for repository context](specs/context.json) | The Effect context engine owns completeness and recovery; retrieval providers are replaceable |
+| Enforce [capability-based access](specs/security.json) | An Effect policy engine combines role grants and contextual restrictions. Deny by default, enforce at dispatch and resolve secrets by reference |
+| Use [modular JSONC configuration](specs/configuration.json) | Parse with jsonc-parser, validate with Effect Schema, generate JSON Schema and expose a TypeScript SDK for trusted extensions |
+| Negotiate [runtime capabilities](specs/runtime.json) | Bind independent agent adapters by stage. Verify required controls before execution; ACP and native execution are later candidates |
+| Expose a [common client API](specs/api.json) | Effect HTTP API and OpenAPI, SSE with PostgreSQL replay, Effect CLI and an MCP server adapter share application operations |
 | Start with OpenCode as the execution runtime | OpenCode and Orca are the first client targets; supporting both does not require two execution engines |
 | Coordinate task sessions and worktrees outside OpenCode | OpenCode owns execution inside its sessions |
 | Establish a sequential workflow first | Recovery and verification are baseline concerns; DAG scheduling comes later |
@@ -63,7 +68,7 @@ These are design decisions, not a list of implemented features.
 | How will DBOS integrate with Effect and domain state? | DBOS is selected; the stack check executes an Effect SQL query inside a DBOS step | PoC of checkpoints, retries, cancellation and ambiguous external outcomes |
 | Where will telemetry be retained? | The smoke check verifies an in-memory trace export | Export destination, retention and operational requirements |
 | What does the OpenCode API guarantee? | Target OpenCode 2.4.x; historical memory is evidence to recheck | Real-service validation of session creation, correlation, observations and cancellation |
-| What are the exact domain and API schemas? | Responsibilities are agreed, signatures and state machines are pending | Specify run/task/attempt lifecycles, event ordering, transport and compatibility rules |
+| What are the exact domain and API schemas? | Interfaces and local transport options are selected | Specify lifecycles, wire schemas, authentication, cursor retention and compatibility rules |
 | What requires approval or sandboxing? | Policy and workspace responsibilities are separated | Threat model, allowed capabilities and required enforcement |
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |

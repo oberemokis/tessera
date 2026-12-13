@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.security",
+  "title": "Permissions, isolation and secrets",
+  "requirements": {
+    "policy": "Use an Effect-based policy engine. Roles (RBAC) group capabilities; attribute rules (ABAC) narrow them by actor, stage, resource and environment. Deny by default. A child cannot widen a parent grant.",
+    "enforcement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+    "isolation": "Select local, worktree, OS sandbox or container execution per harness. A worktree separates files, not process privileges. Never silently downgrade required isolation.",
+    "secrets": "Resolve references through SecretProvider using the OS keychain or environment for harness-owned credentials. Leave runtime-managed credentials with their owner. Keep secret values out of snapshots, logs and agent context."
+  },
+  "design": {
+    "decision": "Policies return allow, deny or a request for approval with reasons. Orchestration persists pending decisions as described in platform.progress. Adapters check the actual target and effective grant before acting.",
+    "scope": "Bind permission to an action and target, such as reading a project or retrying one pipeline. Treat an unrestricted shell as an alternative execution path when assessing whether a restriction holds."
+  },
+  "verification": [
+    "A reviewer cannot write through a shell when only repository reads are granted. Reject the profile if that boundary cannot be enforced.",
+    "A revoked grant stops a previously approved action on retry. The audit record contains the reason and no credential.",
+    "An unavailable sandbox blocks a stage requiring it."
+  ],
+  "openQuestions": [
+    "Which actions require approval and which isolation providers can enforce each policy on the supported operating systems?"
+  ]
+}
