@@ -1,4 +1,5 @@
 import { Schema as S } from "effect";
+import { groups, Profile } from "./settings.ts";
 
 const text = S.NonEmptyString;
 const names = S.Array(text);
@@ -11,7 +12,7 @@ const paths = S.Struct({
 
 const source = S.Struct({ type: S.Literal("directory"), path: text });
 const harness = S.Struct({
-  use: text,
+  use: S.optionalKey(text),
   profile: S.optionalKey(text),
   bindings: S.optionalKey(S.Struct({ skills: S.optionalKey(S.Record(S.String, text)) })),
   options: S.optionalKey(
@@ -26,9 +27,11 @@ const harness = S.Struct({
 export const Configuration = S.Struct({
   version: S.Literal(1),
   imports: S.optionalKey(names),
-  output: S.optionalKey(
-    S.Struct({ responseLength: S.optionalKey(S.Literals(["short", "standard", "detailed"])) }),
-  ),
+  ...groups,
+  defaultProfile: S.optionalKey(text),
+  byTaskType: S.optionalKey(S.Record(text, text)),
+  profiles: S.optionalKey(S.Record(text, Profile)),
+  denials: S.optionalKey(names),
   aliases: S.optionalKey(S.Record(S.String, text)),
   paths: S.optionalKey(paths),
   sources: S.optionalKey(S.Record(S.String, source)),
