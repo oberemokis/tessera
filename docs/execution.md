@@ -1,7 +1,9 @@
 # Execution and recovery
 
-Status: intended behavior for implementation and PoC validation; no execution
-or recovery guarantees have been implemented yet.
+Status: the [guided route](../orchestration/README.md#guided-execution) runs
+locally with DBOS, PostgreSQL, Git and OpenCode. The broader recovery model
+below describes intended behavior. The [integration tests](../guided.test.ts)
+cover process loss around dispatch, including recovery after a lost response.
 
 ## Decision ownership
 

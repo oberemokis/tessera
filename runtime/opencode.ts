@@ -13,7 +13,7 @@ import {
   Target,
 } from "./runtime.ts";
 import { correlation, history } from "./history.ts";
-import { operations, uncertain } from "./operations.ts";
+import { operations, uncertain, type SubmissionGuard } from "./operations.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
 export type Options = {
@@ -66,7 +66,7 @@ async function pages(client: OpenCodeClient, sessionID: string, signal: AbortSig
   throw uncertain;
 }
 
-function adapter(options: Options, sql: SqlClient.SqlClient) {
+function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
   if (new URL(baseUrl).origin !== baseUrl) throw Error("Expected a credential-free service origin");
 
@@ -172,7 +172,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient) {
       const messages = yield* remote((signal) => pages(client, session, signal));
       if (messages.length) return yield* uncertain;
 
-      yield* saved.store.claim(session);
+      yield* saved.store.claim(session, permit);
 
       const receipt = yield* remote((signal) => {
         authorize(target, "dispatch");
@@ -217,7 +217,9 @@ function adapter(options: Options, sql: SqlClient.SqlClient) {
   );
 }
 
-/** Bind the six runtime ports to an authenticated OpenCode 2.5.1 service. */
-export function openCode(options: Options) {
-  return Layer.effectContext(Effect.map(SqlClient.SqlClient, (sql) => adapter(options, sql)));
+/** Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction. */
+export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
+  return Layer.effectContext(
+    Effect.map(SqlClient.SqlClient, (sql) => adapter(options, sql, permit)),
+  );
 }

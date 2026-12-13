@@ -1,0 +1,315 @@
+import { createHash } from "node:crypto";
+import { Effect, Schema as S } from "effect";
+import { SqlClient } from "effect/sql";
+import {
+  Blocked,
+  Launch,
+  Progress,
+  control,
+  type Key,
+  type Ticket,
+  type Run,
+} from "../core/guided.ts";
+import { OperationId } from "../core/vocabulary.ts";
+import { decodeAuthority, permitted, type Approval } from "../policies/approval.ts";
+import { startExecution } from "./postgres.ts";
+import { decideApproval } from "./postgres-approvals.ts";
+import { pinEvidence, requireEvidence, storeArtifact } from "./postgres-artifacts.ts";
+import { lockRun, publish, scopeFor } from "./guided-journal.ts";
+
+const strict = { onExcessProperty: "error" } as const;
+const stale = new Blocked({ reason: "Stale" });
+const denied = new Blocked({ reason: "Denied" });
+
+/** Resolve authenticated principals and live access under the approval lock. */
+export type Authority = (
+  scope: Approval["scope"],
+  event: Approval["event"],
+) => Effect.Effect<unknown>;
+
+/** Install after the journal. Keep the exact approved JSON bytes, including key order. */
+export const migrateGuided = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create table if not exists tessera_guided(
+ project_id text,run_id text,execution_id text not null,
+ definition text not null,digest text not null check(digest=encode(sha256(convert_to(definition,'UTF8')),'hex')),
+ primary key(project_id,run_id),
+ foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+
+  yield* sql`create table if not exists tessera_guided_steps(
+ project_id text,run_id text,cursor integer check(cursor>0),progress jsonb not null,report text,
+ primary key(project_id,run_id,cursor),foreign key(project_id,run_id) references tessera_guided)`;
+});
+
+function hash(bytes: string | Uint8Array) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+const loadLocked = Effect.fn(function* (key: Key) {
+  const { start } = yield* lockRun(key);
+  const sql = yield* SqlClient.SqlClient;
+  const { projectId, runId, executionId } = key;
+  const [row] = yield* sql<{
+    definition: string;
+    digest: string;
+    cursor: number;
+    progress: unknown;
+  }>`
+ select definition,digest,cursor,progress from tessera_guided join tessera_guided_steps using(project_id,run_id)
+ where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}
+ order by cursor desc limit 1`;
+  if (!row || hash(row.definition) !== row.digest) return yield* stale;
+
+  const json = yield* Effect.try(() => JSON.parse(row.definition));
+  const definition = yield* S.decodeUnknownEffect(Launch, strict)(json);
+  const progress = yield* S.decodeUnknownEffect(Progress, strict)(row.progress);
+  const ticket = { projectId, runId, executionId, cursor: row.cursor, digest: row.digest };
+
+  return { ticket, definition, start, progress } satisfies Run;
+});
+
+const current = Effect.fn(function* (ticket: Ticket) {
+  const run = yield* loadLocked(ticket);
+  if (run.ticket.cursor !== ticket.cursor || run.ticket.digest !== ticket.digest)
+    return yield* stale;
+
+  return run;
+});
+
+/** One consistent view. Callers must authorize reads before resolving the key. */
+export const loadGuided = Effect.fn(function* (key: Key) {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql.withTransaction(loadLocked(key));
+});
+
+const approval = Effect.fn(function* (run: Run, event: Approval["event"], resolve: Authority) {
+  const scope = yield* scopeFor(run);
+
+  return yield* decideApproval({ event, scope }, resolve(scope, event));
+});
+
+const append = Effect.fn(function* (run: Run, next: Progress, report?: Uint8Array) {
+  const sql = yield* SqlClient.SqlClient;
+  const progress = yield* S.decodeUnknownEffect(Progress, strict)(next);
+  const { projectId, runId } = run.ticket;
+  const ticket = { ...run.ticket, cursor: run.ticket.cursor + 1 };
+  const updated = { ...run, ticket, progress };
+  const actor = run.definition.command;
+
+  const ref = report ? yield* storeArtifact(actor, report, 0) : undefined;
+  if (progress._tag === "succeeded" && ref?.digest !== progress.evidence)
+    return yield* new Blocked({ reason: "Evidence" });
+  if (ref) yield* requireEvidence(actor, [ref]);
+
+  const sequence = yield* publish(updated, run.progress);
+  if (ref) yield* pinEvidence(actor, sequence, [ref]);
+
+  yield* sql`insert into tessera_guided_steps values(${projectId},${runId},${ticket.cursor},
+ ${JSON.stringify(progress)}::jsonb,${ref?.digest ?? null})`;
+
+  return updated;
+});
+
+type Authorize = Parameters<typeof startExecution>[1];
+
+const initialize = Effect.fn(function* (
+  definition: Launch,
+  authorize: Authorize,
+  resolve: Authority,
+) {
+  const { command } = definition;
+  const { projectId, runId, executionId } = command;
+  const receipt = yield* startExecution(command, authorize).pipe(
+    Effect.catchTag("Unauthorized", () => Effect.succeed(undefined)),
+  );
+  if (!receipt) return undefined;
+
+  const { start } = yield* lockRun(command);
+  if (receipt.sequence !== 1 || receipt.eventId !== start.eventId) return yield* stale;
+
+  const sql = yield* SqlClient.SqlClient;
+  const bytes = JSON.stringify(definition);
+  const digest = hash(bytes);
+  const inserted =
+    yield* sql`insert into tessera_guided values(${projectId},${runId},${executionId},${bytes},${digest})
+ on conflict do nothing returning run_id`;
+  if (!inserted.length) {
+    const prior = yield* loadLocked(command);
+    if (prior.ticket.digest !== digest) return yield* stale;
+
+    return prior;
+  }
+
+  const ticket = { projectId, runId, executionId, digest, cursor: 0 };
+  const run: Run = { ticket, start, definition, progress: { _tag: "waiting" } };
+  const decision = yield* approval(run, "request", resolve);
+  if (decision.result === "pending") return yield* append(run, run.progress);
+
+  // Start was authorized, but a rejected gate cannot leave an orphaned execution.
+  yield* append(run, { _tag: "failed", reason: "approval" });
+
+  return undefined;
+});
+
+const commitDecision = Effect.fn(function* <E, R>(decision: Effect.Effect<Run | undefined, E, R>) {
+  const sql = yield* SqlClient.SqlClient;
+  const result = yield* sql.withTransaction(decision);
+
+  // Commit a denial audit and any terminal state before notifying the caller.
+  if (!result) return yield* denied;
+
+  return result;
+});
+
+/** Start, freeze the selected plan and open its approval in one commit. */
+export const beginGuided = Effect.fn(function* (
+  definition: Launch,
+  authorize: Authorize,
+  resolve: Authority,
+) {
+  return yield* commitDecision(initialize(definition, authorize, resolve));
+});
+
+const checkGrant = Effect.fn(function* (run: Run, resolve: Authority) {
+  const decision = yield* approval(run, "retry", resolve);
+
+  return (
+    "grant" in run.progress &&
+    decision.result === "valid" &&
+    decision.operationId === run.progress.grant
+  );
+});
+
+/** Run inside the adapter's claim transaction, after remote checks and before prompt I/O. */
+export const claimGuided = Effect.fn(function* (
+  ticket: Ticket,
+  resolve: Authority,
+  allowsSubmission: () => boolean,
+) {
+  const run = yield* current(ticket);
+  if (run.progress._tag !== "send") return yield* stale;
+
+  // Return a decision so rejection commits revocation and its audit without a submission.
+  if (!(yield* checkGrant(run, resolve))) return false;
+  if (!allowsSubmission()) return false;
+
+  yield* append(run, { ...run.progress, _tag: "observe" });
+
+  return true;
+});
+
+const authorizeStop = Effect.fn(function* (run: Run, resolve: Authority) {
+  const scope = yield* scopeFor(run);
+  const facts = yield* decodeAuthority(yield* resolve(scope, "cancel"));
+  const allowed = permitted({ scope, event: "cancel" }, facts);
+
+  // The requester may stop their execution even after losing repository write access.
+  const sql = yield* SqlClient.SqlClient;
+  const { caller } = facts;
+  const local = caller.projectId === scope.projectId;
+  const result = allowed ? "allowed" : "denied";
+
+  yield* sql`insert into tessera_audit(project_id,request_id,approval_id,actor_id,action,target,policy,event,result,reason)
+ values(${caller.projectId},${scope.requestId},${local ? scope.approvalId : null},${caller.actorId},
+ 'execution.cancel',${local ? scope.target : "redacted"},${local ? scope.policy : "redacted"},
+ 'cancel',${result},${allowed ? "owner" : "forbidden"})`;
+
+  return allowed;
+});
+
+const revokedPlan = Effect.fn(function* (run: Run) {
+  const { projectId, approvalId } = yield* scopeFor(run);
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql`select 1 from tessera_approvals
+ where project_id=${projectId} and approval_id=${approvalId} and status='revoked'`;
+
+  return rows.length === 1;
+});
+
+const approvePlan = Effect.fn(function* (run: Run, resolve: Authority) {
+  if (run.progress._tag !== "waiting") return yield* stale;
+
+  const decision = yield* approval(run, "approve", resolve);
+  if (decision.result === "consumed") {
+    const grant = yield* S.decodeUnknownEffect(OperationId)(decision.operationId);
+
+    return yield* append(run, { _tag: "ready", grant });
+  }
+
+  // A forbidden answer cannot affect the run. A revoked gate can never be answered.
+  if (decision.reason !== "forbidden" && (yield* revokedPlan(run))) {
+    yield* append(run, { _tag: "failed", reason: "approval" });
+  }
+
+  return undefined;
+});
+
+const decide = Effect.fn(function* (
+  ticket: Ticket,
+  action: "approve" | "cancel" | "pause" | "resume",
+  resolve: Authority,
+) {
+  const run = yield* current(ticket);
+  if (action === "approve") return yield* approvePlan(run, resolve);
+
+  const next = control(run.progress, action);
+  if (!next) return yield* stale;
+
+  if (run.progress._tag === "waiting") {
+    const decision = yield* approval(run, "cancel", resolve);
+    if (decision.result !== "cancelled") return undefined;
+  } else if (action === "cancel") {
+    if (!(yield* authorizeStop(run, resolve))) return undefined;
+  } else if (!(yield* checkGrant(run, resolve))) return undefined;
+
+  return yield* append(run, next);
+});
+
+/** A stale ticket cannot approve a replacement plan or change a later state. */
+export const controlGuided = Effect.fn(function* (
+  ticket: Ticket,
+  action: "approve" | "cancel" | "pause" | "resume",
+  resolve: Authority,
+) {
+  return yield* commitDecision(decide(ticket, action, resolve));
+});
+
+/** Revalidate the consumed grant before scheduling work, including corrections. */
+export const recheckGuided = Effect.fn(function* (run: Run, resolve: Authority) {
+  if (!(yield* checkGrant(run, resolve))) return yield* denied;
+});
+
+/** A returned check must either commit its report or record a confirmed loss of authority. */
+export const finishGuidedReview = Effect.fn(function* (
+  ticket: Ticket,
+  report: { progress: Progress; bytes: Uint8Array },
+  resolve: Authority,
+  allowsReview: () => boolean,
+) {
+  const run = yield* current(ticket);
+  if (run.progress._tag !== "checking") return yield* stale;
+
+  if (!(yield* checkGrant(run, resolve))) {
+    if (yield* revokedPlan(run)) yield* append(run, { _tag: "failed", reason: "approval" });
+
+    return undefined;
+  }
+
+  if (!allowsReview()) {
+    yield* append(run, { _tag: "failed", reason: "policy" });
+
+    return undefined;
+  }
+
+  return yield* append(run, report.progress, report.bytes);
+}, commitDecision);
+
+/** Internal writer: fence each transition on its original cursor. */
+export const saveGuided = Effect.fn(function* (ticket: Ticket, next: Progress) {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql.withTransaction(Effect.flatMap(current(ticket), (run) => append(run, next)));
+});

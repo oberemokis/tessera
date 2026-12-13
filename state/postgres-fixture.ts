@@ -15,6 +15,7 @@ export function postgresSuite(
   name: string,
   suite: (fixture: {
     database: () => Database;
+    connection: () => Redacted.Redacted<string>;
     reconnect: () => Promise<void>;
     disconnectDatabase: () => void;
   }) => void,
@@ -87,6 +88,8 @@ export function postgresSuite(
 
     suite({
       database: () => db,
+      connection: () =>
+        Redacted.make(`postgresql://postgres:${password}@127.0.0.1:${port}/${database}`),
       disconnectDatabase() {
         docker(
           "exec",

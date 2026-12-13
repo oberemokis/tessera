@@ -59,10 +59,15 @@ Use a non-retrying transport. No tools or model ceilings are enforced here.
 
 Persist workflow intent before calling `Sessions.create` outside a transaction.
 The adapter reserves the operation, records the returned session, then fences
-submission in a separate committed update before sending the prompt. After
-uncertainty, call `locate` and `reconcile` with the original target. A lost
-creation response or a crash between the fence and submission can leave a
-permanent blocker. Neither permits automatic resubmission.
+submission in a separate transaction before sending the prompt. To commit
+workflow intent with that claim, pass a [submission guard](operations.ts) as
+the second argument to `openCode`. Use the same SQL client. The guard runs
+after remote checks. Return false to commit any audit records the guard wrote
+without claiming the operation. A failed transaction blocks dispatch.
+
+After uncertainty, call `locate` and `reconcile` with the original target.
+A lost creation response or a crash between the fence and submission can
+leave a permanent blocker. Neither permits automatic resubmission.
 
 Observation reads ascending pages (up to 256 messages), collapses identical
 adjacent duplicates and checks prompt correlation, active state and session

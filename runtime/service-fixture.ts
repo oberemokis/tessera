@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,7 +12,27 @@ import type { Options } from "./opencode.ts";
 
 const version = "2.5.1";
 
+function complete(response: ServerResponse) {
+  const chunk = (delta: object, finish_reason: string | null) => {
+    const choices = [{ index: 0, delta, finish_reason }];
+    const event = {
+      id: "fixture",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "fixture",
+      choices,
+    };
+
+    response.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  chunk({ role: "assistant", content: "Done" }, null);
+  chunk({}, "stop");
+  response.end("data: [DONE]\n\n");
+}
 type Fixture = {
+  finish: () => void;
   options: Options;
   lossy: typeof fetch;
   waitForRequest: () => Promise<void>;
@@ -20,7 +40,10 @@ type Fixture = {
   dropped: () => boolean;
   prompts: () => number;
 };
-export async function fixture(run: (service: Fixture) => Promise<void>) {
+export async function fixture(
+  run: (service: Fixture) => Promise<void>,
+  reply: "hold" | "complete" = "hold",
+) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "tessera-")));
   const cwd = join(home, "workspace");
   const env = {
@@ -35,11 +58,21 @@ export async function fixture(run: (service: Fixture) => Promise<void>) {
   };
 
   let calls = 0;
+  let held: ServerResponse | undefined;
 
-  const provider = createServer((request) => {
+  function finish() {
+    assert(held);
+    complete(held);
+    held = undefined;
+  }
+
+  const provider = createServer((request, response) => {
     assert.equal(request.url, "/v1/chat/completions");
     request.resume();
     calls++;
+
+    if (reply === "complete") complete(response);
+    else held = response;
   });
 
   async function configureWorkspace() {
@@ -144,6 +177,7 @@ export async function fixture(run: (service: Fixture) => Promise<void>) {
     };
     await run({
       options,
+      finish,
       lossy,
       prompts: () => prompts,
       waitForRequest,

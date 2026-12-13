@@ -15,6 +15,9 @@ export const migrateOperations = Effect.gen(function* () {
 
 export const uncertain = new RuntimeFailure({ reason: "UnknownOutcome" });
 
+/** A claim may commit application intent or a denial audit in the submission transaction. */
+export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure>;
+
 /** The creation and submission fences must commit before their network calls. */
 export function operations(sql: SqlClient.SqlClient) {
   const ensureCommitted = Effect.gen(function* () {
@@ -58,17 +61,39 @@ export function operations(sql: SqlClient.SqlClient) {
       lookup,
       reserve: once(reserve),
       attach: (id: string) => once(attach(id)),
-      claim: (id: string) => once(claim(id)),
+      claim: (id: string, permit: SubmissionGuard) => authorizeAndClaim(claim(id), permit),
     };
   }
 
-  function once(statement: Effect.Effect<readonly unknown[], unknown>) {
+  function authorizeAndClaim(
+    statement: Effect.Effect<readonly unknown[], unknown>,
+    permit: SubmissionGuard,
+  ) {
+    const claim = Effect.gen(function* () {
+      if (!(yield* permit)) return false;
+
+      yield* updateOne(statement);
+
+      return true;
+    });
+
     return Effect.gen(function* () {
       yield* ensureCommitted;
 
+      const accepted = yield* sql.withTransaction(claim).pipe(Effect.mapError(() => uncertain));
+      if (!accepted) return yield* new RuntimeFailure({ reason: "Denied" });
+    });
+  }
+
+  function updateOne(statement: Effect.Effect<readonly unknown[], unknown>) {
+    return Effect.gen(function* () {
       const rows = yield* statement.pipe(Effect.mapError(() => uncertain));
       if (rows.length !== 1) return yield* uncertain;
     });
+  }
+
+  function once(statement: Effect.Effect<readonly unknown[], unknown>) {
+    return Effect.andThen(ensureCommitted, updateOne(statement));
   }
 
   return bind;

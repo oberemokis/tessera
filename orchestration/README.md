@@ -19,6 +19,55 @@ Uses [core](../core/README.md) decisions and
 through [runtime](../runtime/README.md). LLM-generated proposals pass
 deterministic validation before changing execution state.
 
+## Guided execution
+
+The [local entry point](../guided.ts) runs one `plan → approve → implement →
+test → review` route. Supply a resolved snapshot, proposed plan, commit ID
+and assigned approver to `startGuided`. The launch digest binds those inputs,
+the project registration, OpenCode origin and model. The authority callback
+must resolve current identities and permissions independently of the request.
+The host owns access to the project, a restricted OpenCode service and trusted
+read-only checks. Keep credentials and live service handles out of the launch.
+
+1. Install the journal migrations, `migrateOperations` and `migrateGuided`.
+   Register `registerGuided` with the local Effect runtime before `DBOS.launch`.
+2. Read the stored proposal with `readGuided`. Only `actGuided` with a current
+   ticket and the assigned approver can release it. Pause and resume use the
+   approved boundary before allocation. Editing a profile does not edit a run.
+   An unauthorized answer leaves the gate open. If the assigned approver
+   encounters an expired or stale grant, the run fails in the same transaction.
+3. Start the registered workflow with the ticket. Recover an interrupted DBOS
+   invocation by ID. After a normal wait, a decision or a new observation can
+   wake a new invocation with the latest ticket. See the [worker](../guided-worker.ts)
+   and [restart test](../guided.test.ts) for the local wiring.
+
+The [journal](../state/guided-journal.ts) records the approval and outcome.
+[PostgreSQL steps](../state/postgres-guided.ts) record each intent before
+allocation, session creation, submission, interruption or testing. A stale
+cursor cannot write. The [runtime coordinator](guided.ts) looks up an existing
+session and reconciles a submitted operation. An ambiguous allocation, missing
+session or lost test result needs reconciliation; the engine cannot resubmit it.
+After runtime lookup, the submission transaction rechecks the approved grant
+and commits the observation cursor with the runtime claim. A denied grant
+leaves an audit record and no submission. Restoring policy and write access
+cannot reactivate a revoked approval.
+
+A completed prompt only permits a checkpoint. The [review](guided-review.ts)
+requires fresh observations for every frozen check on that candidate and
+attempt. The store rechecks the grant and policy in the transaction that
+verifies and pins the report. If the grant was revoked or policy rules out
+the result, the run fails without crediting the check or repeating it.
+A lost reply stays uncertain. A failed check can start a distinct attempt
+within the frozen bound. Missing evidence cannot pass.
+
+The requester can stop an owned session after losing write access. Keep the
+lease and grant observation and interruption until the session stops. Recovery
+from an unacknowledged interrupt (`cancelling`) checks for a terminal result.
+If still running, it reports `Uncertain`. A fresh `cancel` on the latest ticket
+authorizes another interrupt after reconciliation. An acknowledged request
+(`draining`) only needs observation. A late completion retains its reference
+without turning cancellation into success.
+
 ## Private run settings
 
 [resolveRun](settings.ts) takes the ordered files from
