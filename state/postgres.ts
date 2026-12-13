@@ -6,12 +6,14 @@ import { Command, DomainEvent, decodeEvent } from "../core/vocabulary.ts";
 
 const Start = Command.members[0];
 type Start = typeof Start.Type;
+
 const Receipt = Schema.Struct({
   runId: Start.fields.runId,
   executionId: Start.fields.executionId,
   sequence: DomainEvent.members[0].fields.sequence,
   eventId: DomainEvent.members[0].fields.eventId,
 });
+
 class Unauthorized extends Data.TaggedError("Unauthorized") {}
 class RequestConflict extends Data.TaggedError("RequestConflict") {}
 class ExecutionConflict extends Data.TaggedError("ExecutionConflict") {}
@@ -23,22 +25,17 @@ function digest(command: Start) {
     .digest("hex");
 }
 
-const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash: string) {
+const nextSequence = Effect.fn(function* (command: Start) {
   const sql = yield* SqlClient.SqlClient;
-  const {
-    projectId,
-    runId,
-    executionId,
-    actorId,
-    requestId,
-    expectedVersion,
-    schemaVersion,
-    taskId,
-  } = command;
+  const { projectId, runId, executionId, expectedVersion, schemaVersion } = command;
+
   yield* sql`insert into tessera_runs values(${projectId},${runId},0) on conflict do nothing`;
+
   const [run] = yield* sql<{ version: number }>`select version from tessera_runs
     where project_id=${projectId} and run_id=${runId} for update`;
+
   if (!run) return yield* Effect.die("Missing locked run");
+
   if (run.version !== expectedVersion)
     return yield* Effect.fail({
       _tag: "VersionConflict" as const,
@@ -48,8 +45,14 @@ const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash:
       expectedVersion,
       actualVersion: run.version,
     });
-  const sequence = run.version + 1;
-  const event = yield* Effect.fromResult(
+
+  return run.version + 1;
+});
+
+function startEvent(command: Start, sequence: number) {
+  const { schemaVersion, runId, executionId, actorId, taskId } = command;
+
+  return Effect.fromResult(
     decodeEvent({
       _tag: "ExecutionStarted",
       schemaVersion,
@@ -64,20 +67,74 @@ const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash:
       operationId: `OP-${randomUUID()}`,
     }),
   );
+}
+
+const saveExecution = Effect.fn(function* (
+  projectId: Start["projectId"],
+  event: typeof DomainEvent.Type,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const { runId, executionId, sequence } = event;
   const status = yield* Effect.fromResult(replaySequential([event]));
+
   const inserted =
     yield* sql`insert into tessera_executions values(${projectId},${runId},${executionId},${status})
     on conflict do nothing returning execution_id`;
+
   if (!inserted.length) return yield* new ExecutionConflict();
+
   yield* sql`update tessera_runs set version=${sequence} where project_id=${projectId} and run_id=${runId}`;
-  const { eventId } = event;
+});
+
+const recordStart = Effect.fn(function* (
+  command: Start,
+  hash: string,
+  event: typeof DomainEvent.Type,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const { projectId, actorId, requestId } = command;
+  const { runId, executionId, sequence, eventId } = event;
   const receipt = { runId, executionId, sequence, eventId };
+
   yield* sql`insert into tessera_journal(project_id,run_id,execution_id,sequence,event_id,event)
     values(${projectId},${runId},${executionId},${sequence},${eventId},${JSON.stringify(event)}::jsonb)`;
+
   yield* sql`insert into tessera_receipts(project_id,actor_id,request_id,command,digest,receipt,event_id)
     values(${projectId},${actorId},${requestId},${command._tag},${hash},${JSON.stringify(receipt)}::jsonb,${eventId})`;
+
   yield* sql`insert into tessera_outbox(event_id) values(${eventId})`;
+
   return receipt;
+});
+
+const append = Effect.fn("Journal.appendStart")(function* (command: Start, hash: string) {
+  const sequence = yield* nextSequence(command);
+  const event = yield* startEvent(command, sequence);
+
+  yield* saveExecution(command.projectId, event);
+
+  return yield* recordStart(command, hash, event);
+});
+
+const replayOrStart = Effect.fn(function* (command: Start) {
+  const sql = yield* SqlClient.SqlClient;
+  const { projectId, actorId, requestId } = command;
+  const hash = digest(command);
+
+  // Serialize even the first request, when there is no receipt row to lock.
+  const key = JSON.stringify([projectId, actorId, requestId]);
+  yield* sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+
+  const [prior] = yield* sql<{
+    digest: string;
+    receipt: unknown;
+  }>`select digest,receipt from tessera_receipts
+      where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}`;
+
+  if (!prior) return yield* append(command, hash);
+  if (prior.digest !== hash) return yield* new RequestConflict();
+
+  return yield* Schema.decodeUnknownEffect(Receipt)(prior.receipt);
 });
 
 /** Authorize every start against the authenticated caller, including retries.
@@ -88,23 +145,10 @@ export const startExecution = Effect.fn("Journal.startExecution")(function* (
   authorize: (command: Start) => Effect.Effect<boolean>,
 ) {
   const command = yield* Schema.decodeUnknownEffect(Start, { onExcessProperty: "error" })(input);
+
   if (!(yield* authorize(command))) return yield* new Unauthorized();
+
   const sql = yield* SqlClient.SqlClient;
-  const { projectId, actorId, requestId } = command;
-  const hash = digest(command);
-  return yield* sql.withTransaction(
-    Effect.gen(function* () {
-      // Serialize even the first request, when there is no receipt row to lock.
-      const key = JSON.stringify([projectId, actorId, requestId]);
-      yield* sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
-      const [prior] = yield* sql<{
-        digest: string;
-        receipt: unknown;
-      }>`select digest,receipt from tessera_receipts
-      where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}`;
-      if (!prior) return yield* append(command, hash);
-      if (prior.digest !== hash) return yield* new RequestConflict();
-      return yield* Schema.decodeUnknownEffect(Receipt)(prior.receipt);
-    }),
-  );
+
+  return yield* sql.withTransaction(replayOrStart(command));
 });

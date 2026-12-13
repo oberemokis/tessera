@@ -15,6 +15,7 @@ try {
     flag: "wx",
     mode: 0o600,
   });
+
   console.log("Created .env with a random local database password.");
 } catch (error) {
   if (error instanceof Error && "code" in error && error.code === "EEXIST") {

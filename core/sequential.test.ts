@@ -5,6 +5,7 @@ import { replaySequential } from "./sequential.ts";
 
 const target = { schemaVersion: 1, runId: "RUN-1", executionId: "EXEC-2" };
 const actorId = "ACTOR-owner";
+
 const command = {
   ...target,
   actorId,
@@ -14,16 +15,20 @@ const command = {
   _tag: "StartExecution",
   taskId: "TASK-a",
 };
+
 const work = { stageId: "STAGE-build", attemptId: "ATTEMPT-1", operationId: "OP-1" };
+
 const event = (sequence: number) => ({
   ...target,
   actorId,
   sequence,
   eventId: `EVENT-${sequence}`,
 });
+
 const start = { ...event(1), ...work, _tag: "ExecutionStarted", taskId: "TASK-a" };
 const approvalId = "APPROVAL-1";
 const candidate = "revision-a";
+
 const request = {
   ...event(2),
   ...work,
@@ -35,6 +40,7 @@ const request = {
   target: "preview",
   policy: "release-v1",
 };
+
 const grant = { ...event(3), _tag: "ApprovalGranted", approvalId };
 const success = {
   ...event(4),
@@ -44,6 +50,7 @@ const success = {
   candidate,
   evidence: "report-a",
 };
+
 const cancel = { ...event(5), _tag: "ExecutionCancelled", reason: "user request" };
 const failure = { ...event(5), _tag: "ExecutionFailed", reason: "check failed" };
 
@@ -53,8 +60,10 @@ function replay(...events: unknown[]) {
 
 test("commands, events and failures reject mixed identities, unsupported versions and unknown fields", () => {
   const conflict = { ...target, _tag: "VersionConflict", expectedVersion: 0, actualVersion: 1 };
+
   expect(Result.getOrThrow(decodeCommand(command))).toEqual(command);
   expect(Result.getOrThrow(decodeError(conflict))).toEqual(conflict);
+
   for (const result of [
     decodeCommand({ ...command, runId: target.executionId }),
     decodeCommand({ ...command, expectedVersion: -1 }),
@@ -77,13 +86,16 @@ test("valid history: one scoped approval permits a verified terminal result", ()
 
 test("invalid history: a late success cannot replace cancellation", () => {
   const result = replay(start, request, grant, cancel, { ...success, ...event(6) });
+
   if (Result.isSuccess(result)) throw Error("Expected terminal rejection");
+
   expect(Result.getOrThrow(decodeError(result.failure))).toEqual({
     ...target,
     _tag: "InvalidHistory",
     eventId: "EVENT-6",
     reason: "terminal",
   });
+
   expect(Result.getOrThrow(replay(start, request, grant, cancel))).toBe("cancelled");
   expect(Result.getOrThrow(replay(start, failure))).toBe("failed");
 });

@@ -15,6 +15,9 @@
 - Use [short English notes](.agents/skills/tessera-code-documentation/SKILL.md)
   beside non-obvious lines. Document public contracts. Prefer names and
   straightforward control flow over comments that translate syntax.
+- Separate logical steps with blank lines throughout production code, tests
+  and experiments. Decompose aggressively: give each distinct responsibility
+  a small named function and keep orchestration readable at a glance.
 - Run `bun run check` for code, `bun run lint` and targeted content checks
   for docs. Report actual results and remaining uncertainty.
 - Review the intended diff before committing. Push only on explicit request.

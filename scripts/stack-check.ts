@@ -12,6 +12,29 @@ export function checkQuery<E, R>(query: Effect.Effect<readonly { value: number }
   );
 }
 
+function startDeadline() {
+  // DBOS may retry persistence indefinitely; this CLI must also bound shutdown.
+  return setTimeout(() => {
+    console.error("Stack check exceeded its 60-second deadline; terminating the check process.");
+    process.exit(1);
+  }, 60_000);
+}
+
+async function runPhases(phases: readonly (() => Promise<void>)[]) {
+  const failures: unknown[] = [];
+
+  for (const phase of phases) {
+    try {
+      await phase();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Multiple stack check failures");
+}
+
 export async function runStackCheck({
   check,
   shutdown,
@@ -21,24 +44,12 @@ export async function runStackCheck({
   shutdown: () => Promise<void>;
   dispose: () => Promise<void>;
 }): Promise<void> {
-  const failures: unknown[] = [];
-  // DBOS may retry persistence indefinitely; this CLI must also bound shutdown.
-  const deadline = setTimeout(() => {
-    console.error("Stack check exceeded its 60-second deadline; terminating the check process.");
-    process.exit(1);
-  }, 60_000);
+  const deadline = startDeadline();
+
   try {
     // Stop DBOS before releasing the runtime used by its steps.
-    for (const phase of [check, shutdown, dispose]) {
-      try {
-        await phase();
-      } catch (error) {
-        failures.push(error);
-      }
-    }
+    await runPhases([check, shutdown, dispose]);
   } finally {
     clearTimeout(deadline);
   }
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, "Multiple stack check failures");
 }

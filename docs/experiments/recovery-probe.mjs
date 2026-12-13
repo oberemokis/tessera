@@ -7,11 +7,13 @@ import pg from "pg";
 
 const worker = fileURLToPath(new URL("./recovery-worker.mjs", import.meta.url));
 const password = randomUUID();
+
 const docker = (...args) =>
   execFileSync("docker", args, {
     encoding: "utf8",
     env: { ...process.env, POSTGRES_PASSWORD: password },
   }).trim();
+
 const container = docker(
   "run",
   "--rm",
@@ -30,7 +32,9 @@ function run(url, engine, point, mode) {
     timeout: 60000,
     killSignal: "SIGKILL",
   });
+
   const expected = mode === "resume" ? 0 : point === "before" ? 71 : 72;
+
   if (child.status !== expected) {
     console.error((child.stderr + child.stdout).replaceAll(password, "[redacted]").slice(-1600));
     throw Error(
@@ -49,49 +53,72 @@ async function inspect(client, id) {
     (select count(*)::int from receipt where op=$1 and pending) as pending`,
     [id],
   );
+
   return rows[0];
+}
+
+function verifyRecovery(actual, point, mode) {
+  const saved = Number(mode === "resume");
+
+  assert.deepEqual(actual, {
+    intents: 1,
+    attempts: 1 + saved,
+    effects: point === "after" ? 1 : saved,
+    receipts: saved,
+    pending: saved,
+  });
+}
+
+async function createRecoveryTables(client) {
+  await client.query(`create table intent(op text primary key);
+      create table attempts(op text);
+      create table provider(op text,session serial primary key);
+      create table receipt(op text primary key references intent,session integer references provider,pending boolean)`);
 }
 
 async function probe(base, engine, point) {
   const database = `${engine}_${point}`;
+
   docker("exec", container, "createdb", "-U", "postgres", database);
   const url = `${base}/${database}`;
+
   const client = new pg.Client({ connectionString: url });
   await client.connect();
+
   try {
-    await client.query(`create table intent(op text primary key);
-      create table attempts(op text);
-      create table provider(op text,session serial primary key);
-      create table receipt(op text primary key references intent,session integer references provider,pending boolean)`);
+    await createRecoveryTables(client);
+
     for (const mode of ["crash", "resume"]) {
       run(url, engine, point, mode);
+
       const actual = await inspect(client, `op-${point}`);
       console.log(engine, point, mode, JSON.stringify(actual));
-      const saved = Number(mode === "resume");
-      assert.deepEqual(actual, {
-        intents: 1,
-        attempts: 1 + saved,
-        effects: point === "after" ? 1 : saved,
-        receipts: saved,
-        pending: saved,
-      });
+
+      verifyRecovery(actual, point, mode);
     }
   } finally {
     await client.end();
   }
 }
 
-try {
-  const address = docker("port", container, "5432/tcp");
-  assert.match(address, /^127\.0\.0\.1:\d+$/);
+async function waitForDatabase() {
   for (let i = 0; i < 60; i++) {
     if (
       spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"])
         .status === 0
     )
       break;
+
     await delay(250);
   }
+}
+
+try {
+  const address = docker("port", container, "5432/tcp");
+  assert.match(address, /^127\.0\.0\.1:\d+$/);
+
+  await waitForDatabase();
+
   for (const engine of ["dbos", "effect"]) {
     for (const point of ["before", "after"])
       await probe(`postgresql://postgres:${password}@${address}`, engine, point);

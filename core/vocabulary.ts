@@ -19,6 +19,7 @@ const actorId = identity("ACTOR").pipe(S.brand("ACTOR"));
 const approvalId = identity("APPROVAL").pipe(S.brand("APPROVAL"));
 const version = S.Int.check(S.isGreaterThanOrEqualTo(0));
 const reason = S.String.check(S.isPattern(/\S/u));
+
 const command = {
   ...target,
   requestId: identity("REQUEST").pipe(S.brand("REQUEST")),
@@ -44,7 +45,9 @@ const event = {
   sequence: S.Int.check(S.isGreaterThan(0)),
   actorId,
 };
+
 const work = { stageId: StageId, attemptId: AttemptId, operationId: OperationId };
+
 const scope = {
   approvalId,
   action: reason,
@@ -85,6 +88,7 @@ export const DomainError = S.Union([
 ]);
 
 const strict = { onExcessProperty: "error" } as const;
+
 /** Strict wire decoders return a Result with SchemaError on malformed input. */
 export const decodeCommand = S.decodeUnknownResult(Command, strict);
 export const decodeEvent = S.decodeUnknownResult(DomainEvent, strict);

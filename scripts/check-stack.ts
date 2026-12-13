@@ -15,6 +15,7 @@ const config = await Effect.runPromise(
     password: Config.Redacted("POSTGRES_PASSWORD"),
   }).parse(ConfigProvider.fromEnvRecord(process.env)),
 );
+
 assert.notEqual(Redacted.value(config.password), "", "POSTGRES_PASSWORD must not be empty");
 assert.equal(typeof OpenCode.create, "function", "OpenCode SDK failed to load");
 
@@ -27,6 +28,7 @@ url.searchParams.set("connect_timeout", "5");
 
 const exporter = new InMemorySpanExporter();
 const processor = new SimpleSpanProcessor({ exporter });
+
 const runtime = ManagedRuntime.make(
   PgClient.layer({
     ...config,
@@ -51,36 +53,45 @@ DBOS.setConfig({
   enableOTLP: false,
 });
 
+function queryPostgres() {
+  const query = Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient;
+
+    return yield* sql<{ value: number }>`SELECT 1::integer AS value`;
+  });
+
+  return runtime.runPromise(checkQuery(query));
+}
+
 const workflow = DBOS.registerWorkflow(
-  async () =>
-    DBOS.runStep(
-      () =>
-        runtime.runPromise(
-          checkQuery(
-            Effect.gen(function* () {
-              const sql = yield* PgClient.PgClient;
-              return yield* sql<{ value: number }>`SELECT 1::integer AS value`;
-            }),
-          ),
-        ),
-      { name: "effect-sql-query", retriesAllowed: false },
-    ),
+  async () => DBOS.runStep(queryPostgres, { name: "effect-sql-query", retriesAllowed: false }),
   { name: "stack-check" },
 );
 
+async function checkTelemetry() {
+  await processor.forceFlush();
+
+  assert.ok(
+    exporter.getFinishedSpans().some((span) => span.name === "stack-check.sql"),
+    "Effect did not export the expected OpenTelemetry span",
+  );
+}
+
+async function checkWorkflow() {
+  await DBOS.launch();
+
+  const handle = await DBOS.startWorkflow(workflow)();
+
+  assert.equal(await handle.getResult(), 1);
+  assert.equal((await handle.getStatus())?.status, "SUCCESS");
+
+  await checkTelemetry();
+}
+
 await runStackCheck({
-  check: async () => {
-    await DBOS.launch();
-    const handle = await DBOS.startWorkflow(workflow)();
-    assert.equal(await handle.getResult(), 1);
-    assert.equal((await handle.getStatus())?.status, "SUCCESS");
-    await processor.forceFlush();
-    assert.ok(
-      exporter.getFinishedSpans().some((span) => span.name === "stack-check.sql"),
-      "Effect did not export the expected OpenTelemetry span",
-    );
-  },
+  check: checkWorkflow,
   shutdown: () => DBOS.shutdown(),
   dispose: () => runtime.dispose(),
 });
+
 console.log("Passed: Node SDK import, Effect SQL query, DBOS workflow, OpenTelemetry span.");
