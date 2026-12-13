@@ -68,6 +68,45 @@ authorizes another interrupt after reconciliation. An acknowledged request
 (`draining`) only needs observation. A late completion retains its reference
 without turning cancellation into success.
 
+## Nested harnesses
+
+Use the [local harness entry point](../harness.ts) for one
+[ordered tree](../workflows/README.md#ordered-harnesses) inside a dedicated,
+authorized running execution. The caller owns the outer journal and decides
+how to use the result. Install the journal, `migrateOperations` and
+`migrateHarness` in that order. Register `registerHarness` before `DBOS.launch`
+and start the workflow with the ticket from `startHarness`. See the local
+[worker](../harness-worker.ts) and [recovery tests](../harness.test.ts).
+
+The host authorizes each command, admits the plan under current policy and
+supplies a versioned, synchronous, pure evaluator. Use only approved inputs
+and references. For agents, provide a restricted OpenCode service with
+current workspace and operation checks. The snapshot binds the execution,
+plan, evaluator version, service origin, workspace, directory and model.
+Credentials stay in the adapter. A service observation identifies evidence;
+only a checked verdict can release an output.
+
+[PostgreSQL](../state/postgres-harness.ts) stores the frozen tree, deadline
+and attempt ledger together. `readHarness` projects each child ID, reservation,
+spend and result from this snapshot. Each advance locks the execution and
+compares the cursor. The prompt claim and observation intent commit together
+after a fresh policy check. After a crash, resume the same DBOS workflow by ID.
+A replay catches up to the stored cursor. If a concurrent caller commits a
+cancellation or submission first, the driver follows the newer cursor for
+the same plan. It cannot allocate another child or resubmit the attempt.
+
+`cancelHarness` takes a current ticket. Drive the stop with the workflow or
+`stepHarness`. Expiry, an ended outer execution or withdrawn plan admission
+also stops new work at a database transition. Cleanup still requires driver
+and runtime permissions. A live prompt needs an interrupt and a terminal
+observation before its branch settles. A late success cannot release an
+output. DBOS wakes every second while the service confirms a running prompt.
+
+An uncertain session, submission or interrupt blocks automatic progress.
+Reconcile the original operation before continuing with the latest ticket.
+Only an explicit cancellation can re-arm an unacknowledged interrupt.
+The deadline bounds admission and result acceptance, not remote termination.
+
 ## Private run settings
 
 [resolveRun](settings.ts) takes the ordered files from

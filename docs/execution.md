@@ -1,9 +1,11 @@
 # Execution and recovery
 
 Status: the [guided route](../orchestration/README.md#guided-execution) runs
-locally with DBOS, PostgreSQL, Git and OpenCode. The broader recovery model
-below describes intended behavior. The [integration tests](../guided.test.ts)
-cover process loss around dispatch, including recovery after a lost response.
+locally with DBOS, PostgreSQL, Git and OpenCode. The
+[nested runner](../orchestration/README.md#nested-harnesses) composes checks
+and agents within one execution. The [guided](../guided.test.ts) and
+[nested](../harness.test.ts) tests cover recovery after a lost response.
+The broader recovery model below describes intended behavior.
 
 ## Decision ownership
 
