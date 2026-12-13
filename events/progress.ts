@@ -46,10 +46,17 @@ export function cursor(run: RunKey, sequence: number) {
   return `${run.projectId}:${run.runId}:${sequence}`;
 }
 
-/** Reject foreign, future and noncanonical positions before consulting replay history. */
-export function resumeAfter(head: Snapshot, id: string) {
+/** Check canonical form and run identity before sending or accepting a resume header. */
+export function cursorPosition(run: RunKey, id: string) {
   const sequence = Number(id.slice(id.lastIndexOf(":") + 1));
-  if (!Number.isSafeInteger(sequence) || sequence < 0 || sequence > head.sequence) return undefined;
+  if (!Number.isSafeInteger(sequence) || sequence < 0) return undefined;
 
-  return cursor(head, sequence) === id ? sequence : undefined;
+  return cursor(run, sequence) === id ? sequence : undefined;
+}
+
+/** The server also rejects positions beyond its committed head. */
+export function resumeAfter(head: Snapshot, id: string) {
+  const sequence = cursorPosition(head, id);
+
+  return sequence !== undefined && sequence <= head.sequence ? sequence : undefined;
 }

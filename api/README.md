@@ -127,3 +127,44 @@ Sequence zero requests replay from the beginning within the replay window.
 Malformed, future or foreign cursors return 400. A closed stream is not
 a terminal execution result. Reconnect with the last applied ID and
 current credentials. Stop on denied access.
+
+## Terminal client
+
+Run [the Effect CLI](cli.ts) from the repository root with Node 24.
+The trusted host passes the local server's `origin` and current bearer
+in the child process environment as `TESSERA_ORIGIN` and `TESSERA_TOKEN`.
+Use the same server's `path` as `TESSERA_SOCKET` for IPC, or omit it for
+loopback TCP. A failed IPC connection does not switch transports. Keep the
+bearer out of command arguments, shell history and project files.
+
+```sh
+node api/cli.ts --help
+node api/cli.ts config --project PROJECT-a --task TASK-a --profile guided
+node api/cli.ts start --project PROJECT-a --task TASK-a --profile guided \
+  --run RUN-guided --execution EXEC-one --actor ACTOR-owner --request REQUEST-first
+node api/cli.ts watch --project PROJECT-a --run RUN-guided
+```
+
+Use `--help` after a command for its flags. Negated or false-valued help
+flags and oversized request bodies count as invalid input.
+`config` and `start` accept
+an optional `--profile`. Use `status` and `plan` with the project, run and
+execution IDs to inspect the phase and frozen plan. For
+`decide --action approve`, `decide --action reject` or `cancel`, supply those IDs, the
+ticket's `--digest` and `--cursor`, the authenticated `--actor` and a new
+`--request`. On a lost response the [client](cli-client.ts) retries once
+with the same identity. If the result is still uncertain, repeat the exact
+command. `evidence` takes `--project`, `--owner` and `--digest` from the
+project and evidence reference and returns `{ ownerId, digest, base64 }`.
+
+Successful commands print one JSON result to stdout. `watch` instead prints
+one JSON object per line with `event`, `data` and, for snapshots and progress,
+`id`. Resume with `--after PROJECT-a:RUN-guided:2` using the last applied
+ID, not the ticket cursor. The client can reconnect once per invocation,
+resuming after the last printed ID or requesting a snapshot on a gap.
+Interrupting `watch` leaves the execution running.
+
+Exit code 0 means success. On failure, read the JSON `error` on stderr:
+1 `unavailable` (including a dropped stream after retry), 2 `invalid`,
+3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request` or `version`.
+See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
