@@ -3072,7 +3072,52 @@
         "docs/specs/api.json#/verification/2",
         "docs/specs/api.json#/verification/3"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-03/01",
+      "verified_revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+      "evidence": [
+        {
+          "acceptance_id": "F-03:AC-01",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Read a snapshot over HTTP, attach with Last-Event-ID and compare the SSE IDs and payloads against the journal. Check the page bound, replay window, gap recovery and OpenAPI contract.",
+          "artifact": "docs/reports.json#/F-03/01"
+        },
+        {
+          "acceptance_id": "F-03:AC-02",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Block the subscriber query with an exclusive PostgreSQL lock. Abort the HTTP response, approve the waiting plan from a second session and reconnect from position 1. Check isolation, queued revocation and idle polls.",
+          "artifact": "docs/reports.json#/F-03/01"
+        },
+        {
+          "acceptance_id": "F-03:AC-03",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Hold the second release audit with a PostgreSQL advisory lock, revoke the reader, commit another event and unlock. Compare two subscribers, audits and reconnects. Add an execution hidden from a subscriber.",
+          "artifact": "docs/reports.json#/F-03/01"
+        },
+        {
+          "acceptance_id": "F-03:AC-04",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Create two runs at sequence 2. Present one run's cursor to the other, change the project and try malformed and future positions.",
+          "artifact": "docs/reports.json#/F-03/01"
+        },
+        {
+          "acceptance_id": "F-03:AC-05",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Cancel after reading the snapshot but before opening the stream. Reconnect at the cancellation ID, repeat the command and append two journal executions. Attach at 2 before committing 33 starts in a single transaction.",
+          "artifact": "docs/reports.json#/F-03/01"
+        },
+        {
+          "acceptance_id": "F-03:AC-06",
+          "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+          "result": "pass",
+          "check": "Compare the boundary of the retained replay window with a cursor one event older, then request the expired position and snapshot without a grant.",
+          "artifact": "docs/reports.json#/F-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },

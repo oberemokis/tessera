@@ -887,5 +887,38 @@
         }
       }
     }
+  },
+  "F-03": {
+    "01": {
+      "title": "Replay authorized SSE progress without gaps",
+      "revision": "0686caaaf410518470140911e0d73ad0c4ae0108",
+      "context": "macOS arm64, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and disposable PostgreSQL 18.7 (postgres:18.7-alpine). Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and startVitest with envDir false, maxWorkers 1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Validated 56 tasks and 195 criteria. Type checking, lint and formatting passed. All 32 local links in the API, events and state READMEs resolved. All nine SSE scenarios passed in the targeted run. One existing former-approver case timed out in that run and passed separately. The full suite passed 443 tests in 39 files, including all 49 HTTP and SSE cases. One optional macOS sandbox test was skipped. Windows named pipes were not tested. Independent read-only review: APPROVE on tree c2591bd108e1b3615a157be3b74c2d329a86eeda after correcting progress loss during a burst.",
+      "criteria": {
+        "F-03:AC-01": {
+          "result": "pass",
+          "observations": "The snapshot at sequence 2 contained one waiting execution and cursor PROJECT-a:RUN-guided:2. An authorized IPC read returned 200. OpenAPI described both routes, the optional header and text/event-stream. The Effect client decoded a live server's progress frame. The subscriber requests at most eight consecutive journal positions per page under a unique run sequence key and releases one frame per pull. A missing publication at position 2 replaced replay with the snapshot at 2; the next event was 3. At attachment, a lag of 32 replayed all 32 positions, while 33 returned a snapshot."
+        },
+        "F-03:AC-02": {
+          "result": "pass",
+          "observations": "The blocked reader left the database wait queue after disconnect, before the lock was released. The execution remained available for approval. Reconnecting after 1 returned ApprovalRequested at 2 then ApprovalGranted at 3. The snapshot at 3 showed approved. A different run at the same position could not resume this one. Revocation dropped queued replay. A policy exception closed an idle stream and returned an empty 503 on reconnect; another caller still read the snapshot."
+        },
+        "F-03:AC-03": {
+          "result": "pass",
+          "observations": "The revoked reader received position 1 and then EOF, with no queued 2 or new 3. The other subscriber received ExecutionCancelled at 3. The revoked reader's reconnect and snapshot returned empty 403 responses. All three denial records had redacted targets. Restoring access allowed replay of 2 and 3. When a new execution was hidden, an existing stream closed and both reads returned 403; the authorized client received its start at 3."
+        },
+        "F-03:AC-04": {
+          "result": "pass",
+          "observations": "A cursor from RUN-other at 2 returned 400 with an empty body on RUN-guided. A foreign project cursor, a malformed suffix, a bare number and a future sequence also returned empty 400 responses. A cross-project request returned 403, a missing credential returned 401 and an authorized missing run returned 404 with a read audit."
+        },
+        "F-03:AC-05": {
+          "result": "pass",
+          "observations": "The subscriber received ExecutionCancelled at 3 after attaching with snapshot cursor 2. Reconnecting at 3 returned ready. The repeated cancellation returned the original receipt. The next frames were ExecutionStarted at 4 and 5 for EXEC-3 and EXEC-4, with no duplicate cancellation or skipped position. For a subscriber already at the head, the atomic burst delivered all 33 IDs and payloads at positions 3 through 35 in order. The original implementation returned a snapshot at 35 instead of event 3."
+        },
+        "F-03:AC-06": {
+          "result": "pass",
+          "observations": "After 35 committed events, the stream from 3 delivered exactly positions 4 through 35 in order. From 2 the first frame matched a fresh snapshot at 35 with all 34 executions and its new ID. Without access, both the expired-cursor request and the snapshot returned empty 403 responses."
+        }
+      }
+    }
   }
 }
