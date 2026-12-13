@@ -53,3 +53,30 @@ Decisions explain selection or exclusion separately from the instruction
 budget. Tools are prerequisites, never grants. Scripts are neither loaded
 as references nor executed. Native injection is an adapter input, not a
 claim that a particular runtime exposes its loaded bodies.
+
+## Model routing
+
+Pass the resolved run's flat `values` to [routeModel](routing.ts) with the
+current stage, its capability requirements and its authorized catalog for
+this workspace. Rebuild those facts before dispatch and on resume. Each
+catalog entry identifies one exact model, provider and variant. Omitted
+provider or variant settings must still yield one unambiguous binding.
+
+`models.routing.<stage>` names the primary. Resolve it, ordered fallbacks
+and the stage's escalation target through `models.aliases`. All must meet
+the combined stage and model requirements, even when the primary is
+available. Select the first available ordinary route. A trusted workflow
+trigger matching the stage rule selects only the escalation target.
+Missing optional capabilities are visible on the selected route.
+
+`hard` lists adjustable ceilings enforced by the provider or executor.
+For each resource, use the minimum of the configured cap, remaining
+allocation and supported ceiling in the same units. Zero cost permits
+only a zero-charge operation. Usage reports cannot enforce limits.
+The caller owns atomic reservations, permission checks and applying
+the returned limits. A route is a decision, not a reservation.
+
+Only `new` (never dispatched) or `absent` (authoritative lookup by operation
+ID confirms no work) allows selection. An unavailable provider alone cannot
+establish absence. Reattach or reconcile pending and unknown work; consume
+a completed result instead of dispatching it again.
