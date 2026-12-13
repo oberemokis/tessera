@@ -690,5 +690,30 @@
         }
       }
     }
+  },
+  "D-06": {
+    "01": {
+      "title": "Recover corrections and handoffs without chat history",
+      "revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1, PostgreSQL 18.7. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. 281 passed including six recovery cases, one optional macOS sandbox skip. Independent review: APPROVE. Compaction simulated by dropping chat and restarting the database runtime. A local child process supplied a receipt; live ADE reconciliation and authorization remain trusted boundaries.",
+      "criteria": {
+        "D-06:AC-01": {
+          "result": "pass",
+          "observations": "Exactly one competing correction committed. Unauthorized, malformed and stale writes failed. An execution pin survived collection. A separately approved finding preserved source and revision, was reclaimable at zero retention and survived collection under a longer minimum. It did not enter the run packet."
+        },
+        "D-06:AC-02": {
+          "result": "pass",
+          "observations": "The child wrote an operation receipt and remained active during correction. After termination and a new database runtime, recovery returned Reconcile with OP-first and no payload. Only settlement with the matching operation and a verified artifact allowed recovery."
+        },
+        "D-06:AC-03": {
+          "result": "pass",
+          "observations": "A late pass remained attached to revision 1. Both criteria stayed outstanding at input revision 3 and the old evidence stayed out of the packet. Reuse of that receipt was rejected. A correction during assembly discarded the stale packet."
+        },
+        "D-06:AC-04": {
+          "result": "pass",
+          "observations": "After transcript deletion and reconnection the packet contained the replacement instruction, current evidence and the outstanding review criterion. The previous instruction was absent. Denied evidence blocked delivery. The interrupted case also retained decisions and unresolved work."
+        }
+      }
+    }
   }
 }

@@ -2370,7 +2370,38 @@
         "docs/specs/context.json#/verification/3",
         "docs/specs/context.json#/verification/4"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-06/01",
+      "verified_revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+      "evidence": [
+        {
+          "acceptance_id": "D-06:AC-01",
+          "revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+          "result": "pass",
+          "check": "Verified durable version checks, authorization, evidence pins and independent finding retention.",
+          "artifact": "docs/reports.json#/D-06/01"
+        },
+        {
+          "acceptance_id": "D-06:AC-02",
+          "revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+          "result": "pass",
+          "check": "Interrupted a live child process and restored the pending operation without a transcript.",
+          "artifact": "docs/reports.json#/D-06/01"
+        },
+        {
+          "acceptance_id": "D-06:AC-03",
+          "revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+          "result": "pass",
+          "check": "Settled a pre-correction operation and attempted to reuse its receipt.",
+          "artifact": "docs/reports.json#/D-06/01"
+        },
+        {
+          "acceptance_id": "D-06:AC-04",
+          "revision": "205c42026e0ae7ebaec7e51ffefa075a95ee0f89",
+          "result": "pass",
+          "check": "Discarded chat after correction, reconnected and assembled a fresh packet.",
+          "artifact": "docs/reports.json#/D-06/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },
