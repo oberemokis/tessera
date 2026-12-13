@@ -20,6 +20,3 @@ status. OpenCode manages context inside its own sessions.
 For [project MCP research](../docs/mcp.md), agents retrieve source material
 through OpenCode; memory assembles the accepted findings into context with
 provenance and freshness rules.
-
-This directory describes a product layer. Repository-development notes live in
-[`.agents/memory/`](../.agents/memory/project/MEMORY.md).

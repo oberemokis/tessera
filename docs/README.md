@@ -50,7 +50,7 @@ server-stack setup but no working harness. These documents describe the
 intended design, not implemented guarantees.
 
 This documentation owns product architecture. Module READMEs give local
-responsibility summaries; [AGENTS.md](../AGENTS.md) owns contributor instructions.
+responsibility summaries.
 Keep summaries consistent with these documents.
 
 The external *Agent Harness Architecture Design v0.1* dated 2026-12-02 is a
