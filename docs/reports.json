@@ -624,5 +624,34 @@
         }
       }
     }
+  },
+  "D-04": {
+    "01": {
+      "title": "Retrieve authorized repository and artifact context",
+      "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1, ripgrep 15.2.0. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. 266 passed including nine retrieval cases, one optional macOS sandbox skip. Independent review: APPROVE. Real raw read replay and controlled caller attestations; live caller completeness was not tested. Requires a scoped client and stable workspace lease.",
+      "criteria": {
+        "D-04:AC-01": {
+          "result": "pass",
+          "observations": "A real ctx_read response replayed through leanContext matched memory/source.ts SHA-256 7ebeca28921d8703e7ebb4253cbc9ba4ef82c67f74e231e9fe44cee8395b292f. Explicit outage allowed a separately authorized read. Denial, ambiguous transport failure, indirect paths and invalid caller attestations failed closed."
+        },
+        "D-04:AC-02": {
+          "result": "pass",
+          "observations": "Exact UTF-8 bytes retained source digest and origin. Missing optional input allowed dispatch; mandatory gaps blocked it. Revocation and source mutation during provider work prevented delivery."
+        },
+        "D-04:AC-03": {
+          "result": "pass",
+          "observations": "A pinned file and literal matches on lines 1 and 3 were returned. No matches produced an empty result. Missing caller analysis produced a required Coverage gap and ready=false."
+        },
+        "D-04:AC-04": {
+          "result": "pass",
+          "observations": "The original checkout accepted matching provider bytes. The linked checkout rejected the same bytes as Stale after a local edit and returned its own changed content with the provider disabled."
+        },
+        "D-04:AC-05": {
+          "result": "pass",
+          "observations": "A live grant allowed the text read. Revocation produced only a required Unavailable gap with no item or reference. Invalid content and a failing reader did not expose protected text."
+        }
+      }
+    }
   }
 }

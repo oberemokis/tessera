@@ -2157,7 +2157,45 @@
         "docs/specs/context.json#/verification/1",
         "docs/specs/context.json#/verification/8"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/D-04/01",
+      "verified_revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+      "evidence": [
+        {
+          "acceptance_id": "D-04:AC-01",
+          "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+          "result": "pass",
+          "check": "Verified the lean-ctx adapter against real raw source and scoped fallback behavior.",
+          "artifact": "docs/reports.json#/D-04/01"
+        },
+        {
+          "acceptance_id": "D-04:AC-02",
+          "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+          "result": "pass",
+          "check": "Checked provenance, content hashes, safe gap reasons and live authorization.",
+          "artifact": "docs/reports.json#/D-04/01"
+        },
+        {
+          "acceptance_id": "D-04:AC-03",
+          "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+          "result": "pass",
+          "check": "Disabled the provider and compared file, literal and caller coverage.",
+          "artifact": "docs/reports.json#/D-04/01"
+        },
+        {
+          "acceptance_id": "D-04:AC-04",
+          "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+          "result": "pass",
+          "check": "Compared divergent linked Git worktrees at identical HEAD.",
+          "artifact": "docs/reports.json#/D-04/01"
+        },
+        {
+          "acceptance_id": "D-04:AC-05",
+          "revision": "d43fc40eea9f0e5db5782eb6cb3b4712b9dc555d",
+          "result": "pass",
+          "check": "Revoked access to a stored PostgreSQL artifact and replayed the request.",
+          "artifact": "docs/reports.json#/D-04/01"
+        }
+      ],
       "scope": "planned",
       "area": "D"
     },
