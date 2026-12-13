@@ -3223,7 +3223,31 @@
       ],
       "review_focus": "Compare CLI and MCP receipts, unauthorized tool calls and cancellation of an MCP request without implicit run cancellation.",
       "verification_refs": ["docs/specs/api.json#/verification/4"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-05/01",
+      "verified_revision": "d74d5a1719fcfbd14a6cb6faa03c0bc92e3f6503",
+      "evidence": [
+        {
+          "acceptance_id": "F-05:AC-01",
+          "revision": "d74d5a1719fcfbd14a6cb6faa03c0bc92e3f6503",
+          "result": "pass",
+          "check": "Negotiate stdio MCP. Check grants, schemas, malformed and oversized frames, command authorization, stored identities and the child process streams.",
+          "artifact": "docs/reports.json#/F-05/01"
+        },
+        {
+          "acceptance_id": "F-05:AC-02",
+          "revision": "d74d5a1719fcfbd14a6cb6faa03c0bc92e3f6503",
+          "result": "pass",
+          "check": "Compare CLI and MCP receipts, exercise permission changes, then cancel a blocked status call before releasing the PostgreSQL lock.",
+          "artifact": "docs/reports.json#/F-05/01"
+        },
+        {
+          "acceptance_id": "F-05:AC-03",
+          "revision": "d74d5a1719fcfbd14a6cb6faa03c0bc92e3f6503",
+          "result": "pass",
+          "check": "Submit the same start via CLI and MCP, reconnect once, change a field under the same request ID and drop a committed response in a separate case.",
+          "artifact": "docs/reports.json#/F-05/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },

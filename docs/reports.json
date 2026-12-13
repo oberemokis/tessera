@@ -937,5 +937,26 @@
         }
       }
     }
+  },
+  "F-05": {
+    "01": {
+      "title": "Expose authorized operations through a stdio MCP server",
+      "revision": "d74d5a1719fcfbd14a6cb6faa03c0bc92e3f6503",
+      "context": "macOS arm64, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and disposable PostgreSQL 18.7 (postgres:18.7-alpine). Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and startVitest with envDir false, maxWorkers 1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_POSTGRES=1. Validated 56 tasks and 195 criteria. Types, lint, formatting, all 19 local links in api/README.md and the scope example passed. All 8 local-mcp.test.ts and 9 local-cli.test.ts scenarios passed using Node child processes against the live local API. The full suite passed 460 tests in 41 files. One optional macOS sandbox test was skipped. Windows named pipes were not tested. Independent read-only review: APPROVE on tree 0599de1317db522dbd4a543b4918ec172d1fb974 after fixing notification dispatch, rejecting non-string methods, bounding input frames and restoring JSON parse errors. A separate Node stdio probe sent JSON-RPC 1.0 and 2.0 start messages to the same adapter with a disposable HTTP listener.",
+      "criteria": {
+        "F-05:AC-01": {
+          "result": "pass",
+          "observations": "With only configuration granted, discovery listed one read-only tool and the owner read the guided profile over a Unix socket. Direct start before discovery and decide after discovery returned -32602. A second session advertised status and start. The start schema required requestId. Actor, project and version overrides, an invalid profile or run ID and a missing requestId produced tool errors with no private marker in the reply and no stored command. An unsupported grant exited 2 with no output. Start messages with missing, null or fractional IDs or an array method produced no command authorization check or receipt. A valid start then succeeded. After discarding an oversized line sent in parts, the server accepted a 1 MiB read request, returned -32700 for malformed JSON and answered the next request. Responses matched JSON-RPC IDs with no diagnostics or extra stdout frames. In the version probe only the 2.0 request reached the listener."
+        },
+        "F-05:AC-02": {
+          "result": "pass",
+          "observations": "The CLI and MCP returned the same start ticket. A mismatched actor and a replay after permission revocation returned forbidden. A rotated bearer returned unauthorized. notifications/cancelled released the blocked status query while the table lock was still held. The waiting run remained approvable: a separate approver accepted it and the same MCP session read phase ready with the approved ticket. No cancelled reply appeared."
+        },
+        "F-05:AC-03": {
+          "result": "pass",
+          "observations": "The CLI receipt matched the structured result and JSON text from both MCP sessions, using different JSON-RPC IDs. PostgreSQL held one command for the actor and project bound by the host and the request ID supplied to both clients. Changing the execution ID caused a request conflict and the snapshot stayed at sequence 2. When a relay dropped a committed start response, MCP recovered the ticket confirmed by the API with one command row."
+        }
+      }
+    }
   }
 }
