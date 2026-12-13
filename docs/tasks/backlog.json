@@ -1415,7 +1415,52 @@
         "docs/specs/configuration.json#/verification/5",
         "docs/specs/configuration.json#/verification/6"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/C-03/01",
+      "verified_revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+      "evidence": [
+        {
+          "acceptance_id": "C-03:AC-01",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Validated stage ordering, activation, attempt limits and filesystem grants.",
+          "artifact": "docs/reports.json#/C-03/01"
+        },
+        {
+          "acceptance_id": "C-03:AC-02",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Inspected redacted effective values, origins and changed keys without loading code.",
+          "artifact": "docs/reports.json#/C-03/01"
+        },
+        {
+          "acceptance_id": "C-03:AC-03",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Rejected structurally valid but unresolved or denied routes.",
+          "artifact": "docs/reports.json#/C-03/01"
+        },
+        {
+          "acceptance_id": "C-03:AC-04",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Verified stage-specific failures for disabled producers and bypassed review.",
+          "artifact": "docs/reports.json#/C-03/01"
+        },
+        {
+          "acceptance_id": "C-03:AC-05",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Checked command sequence and real symlink redirection before execution.",
+          "artifact": "docs/reports.json#/C-03/01"
+        },
+        {
+          "acceptance_id": "C-03:AC-06",
+          "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+          "result": "pass",
+          "check": "Rechecked current write capability on a second attempt against the original snapshot.",
+          "artifact": "docs/reports.json#/C-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "C"
     },

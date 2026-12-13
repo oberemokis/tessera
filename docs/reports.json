@@ -399,5 +399,38 @@
         }
       }
     }
+  },
+  "C-03": {
+    "01": {
+      "title": "Validate workflow bindings and inspect configuration",
+      "revision": "2afa00dabdf591268481bd9d392db00d9126a5e0",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1. Ran bun --no-env-file run tasks check, lint, typecheck and Vitest with envDir false and PostgreSQL and container suites enabled. 168 passed including 16 preflight tests, one optional macOS sandbox skip. Independent re-review: APPROVE. Assumes trusted component metadata and current actor-scoped grants; operation-time confinement remains the caller's responsibility.",
+      "criteria": {
+        "C-03:AC-01": {
+          "result": "pass",
+          "observations": "Dependency cycles, duplicate outputs, a forward reference, an empty route and exhausted attempts failed. A producer followed by its consumer passed."
+        },
+        "C-03:AC-02": {
+          "result": "pass",
+          "observations": "The inspector returned models.variant, its project origin and the changed key without the private runtime connection. The API accepts inert manifests, not executable loaders."
+        },
+        "C-03:AC-03": {
+          "result": "pass",
+          "observations": "JSONC and Effect decoding succeeded before missing input, unknown harness, substituted implementation, missing tool and denied write failed semantic validation. A direct compile binding with granted write was rejected at build after adding compile to denials; the regression failed before correction."
+        },
+        "C-03:AC-04": {
+          "result": "pass",
+          "observations": "Disabling build blocked review with InactiveProducer. Disabled or stale review failed MandatoryCheck at review. Automated review could not replace a human decision."
+        },
+        "C-03:AC-05": {
+          "result": "pass",
+          "observations": "Only the approved setup sequence passed. A changed command failed UnauthorizedSetup. A real temporary symlink passed inside the grant, then failed when missing and when redirected outside the root."
+        },
+        "C-03:AC-06": {
+          "result": "pass",
+          "observations": "After one attempt the same frozen profile remained inspectable but removing write returned DeniedCapability at build. A count of two independently exhausted the two-attempt limit."
+        }
+      }
+    }
   }
 }
