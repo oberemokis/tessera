@@ -115,3 +115,27 @@ path, symbol, SHA-256 digest and one-based source lines. The bridge owns
 semantic completeness; this layer checks identity and extracts lines locally.
 A plain graph summary cannot satisfy that contract. Request every file in
 the required scope. File reads and literal hits never establish caller coverage.
+
+## Stage packets and replies
+
+[Assemble](packet.ts) a fresh packet for each dispatch, including retries
+on a different model or role. Never attach a previous conversation. Supply
+the trusted stage scope, model and a stable plan. Resolve authorized pins
+for that scope (objective, constraints, corrections and decisions). Resolve
+settings with [resolveRun](../orchestration/settings.ts) for just the
+responding profile. Supply a permitted skill catalog and stage selections.
+This route assumes a clean session without native skill injection.
+
+Use one unit for the window, tool and output reserves and `measure`. The
+adapter measures the entire serialized message including framing for the
+selected model. The skill selector also enforces its own UTF-8 byte limit.
+All selected skill instructions, pins, reply rules and required evidence
+must fit. Order optional needs by priority. The versioned private manifest
+records accepted references and omissions. Dispatch only `payload` when
+`ready` is true. Its `evidence` field contains data, never instructions.
+The workflow owns the final scope check, persistence and session creation.
+
+[Reply length](reply.ts) is a presentation preference. Pass a direct user
+request as `turn` on that assembly only. Keep the saved snapshot unchanged.
+Use `failedReply` with a safe summary and durable report reference. Deliver
+its full report and structured handoff through their authorized channels.
