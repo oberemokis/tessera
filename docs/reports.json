@@ -740,5 +740,26 @@
         }
       }
     }
+  },
+  "E-02": {
+    "01": {
+      "title": "Implement OpenCode dispatch and reattachment",
+      "revision": "427acfb28c14a99b3d87961510216a333a87dbc9",
+      "context": "macOS, Node 24.22.2, Effect 4.2.1, OpenCode service and @opencode/client 2.5.1. Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and Vitest with envDir false, three workers, PostgreSQL and container suites enabled. 291 passed, one optional macOS sandbox skip. Independent review APPROVE after model binding correction. Isolated authenticated service, exclusive session, local model fixture; no service restart or external tool termination guarantee.",
+      "criteria": {
+        "E-02:AC-01": {
+          "result": "pass",
+          "observations": "A committed PostgreSQL association survived reconnection. The new OpenCode client located the assigned session, rejected a different snapshot and observed running work. After interrupt acknowledgement, ascending one-message pages, inactive status and session outcome agreed on cancellation."
+        },
+        "E-02:AC-02": {
+          "result": "pass",
+          "observations": "Identical adjacent observations collapsed. Missing IDs, mismatched metadata, reordered or conflicting records and extra prompts failed closed in parser fixtures. The live adapter reported an optional gap and blocked required confirmed cancellation. An interrupt only returned requested."
+        },
+        "E-02:AC-03": {
+          "result": "pass",
+          "observations": "Two concurrent attempts yielded one successful prompt transport whose response was discarded and one local model request. The replacement client and database runtime recovered the pending operation without chat transfer. A repeat submission was refused. The service stayed running; no Orca UI or external model was used. Reversing model key order reproduced a lookup failure before the fix and succeeded with structured JSONB."
+        }
+      }
+    }
   }
 }

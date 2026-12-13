@@ -2544,7 +2544,31 @@
       ],
       "review_focus": "Test missing IDs, duplicate observations, unsupported cancellation and reconnect with the pinned service; block rather than guess.",
       "verification_refs": ["docs/specs/context.json#/verification/7"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/E-02/01",
+      "verified_revision": "427acfb28c14a99b3d87961510216a333a87dbc9",
+      "evidence": [
+        {
+          "acceptance_id": "E-02:AC-01",
+          "revision": "427acfb28c14a99b3d87961510216a333a87dbc9",
+          "result": "pass",
+          "check": "Correlate the durable operation with ordered remote history and live session state.",
+          "artifact": "docs/reports.json#/E-02/01"
+        },
+        {
+          "acceptance_id": "E-02:AC-02",
+          "revision": "427acfb28c14a99b3d87961510216a333a87dbc9",
+          "result": "pass",
+          "check": "Exercise malformed and repeated observations and negotiate unsupported cancellation on resume.",
+          "artifact": "docs/reports.json#/E-02/01"
+        },
+        {
+          "acceptance_id": "E-02:AC-03",
+          "revision": "427acfb28c14a99b3d87961510216a333a87dbc9",
+          "result": "pass",
+          "check": "Race two submissions, lose the successful HTTP reply and reattach through a fresh client.",
+          "artifact": "docs/reports.json#/E-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "E"
     },
