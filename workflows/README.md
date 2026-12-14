@@ -78,6 +78,40 @@ A malformed or stale chain throws. Missing evidence returns `blocked`;
 replay with restored evidence before requesting more work. See the
 [route tests](engineering.test.ts) for the handoffs and correction paths.
 
+## Standalone studies
+
+A [research](research.ts) or [experiment](experiment.ts) result can finish
+a task without a changeset. Freeze the versioned [study](study.ts), including
+project, run, revision and question, before dispatch. Store the goal separately
+so the same measurements can answer different acceptance criteria.
+
+- `researchRoute` starts with `result: null`. Pin each required source by
+  owner and digest. Return approaches, findings with passage locators,
+  uncertainties and testable hypotheses. The evaluator checks the claims;
+  the route requires citations for every finding and every declared source.
+- `experimentRoute` starts with empty `history`. Version 1 tests strict
+  improvement over the control on **every** planned input. Specify the input
+  recipe, variants, metric, unit and direction. The sample plan is one pair
+  per seed in order (1–128 distinct unsigned 32-bit seeds). Record either the
+  measured pair or a failure reason, plus uncertainty and a report reference.
+  `fixed` consumes the plan. `first-counterexample` stops on the first tie
+  or regression, or at the end of the plan.
+
+Bind each `ready` request to a checked harness as for engineering stages.
+The host authenticates the output and verifies the observation against the
+source or report. Use [fingerprint](artifacts.ts) of the decoded findings or
+trial as the checked reference. Keep the output and artifact together. Refresh
+`verified` from authorized reads on each replay. Missing evidence blocks the
+route. Stale bindings, altered artifacts and post-stop trials throw.
+
+A counterexample refutes the claim even if another trial failed. Without a
+counterexample, any failed trial makes the result `inconclusive`. Only a
+complete set of strict improvements supports the claim. In the
+[encoding experiment](study.test.ts), `0000` shrank from four bytes to two,
+`0101` grew to eight, and seed 16 exceeded the four-bit width. The refutation
+satisfies `investigate` and fails `improve`. Both decisions retain all three
+observations. The comparison makes no estimate for unseen rows.
+
 ## Collaboration
 
 Definitions follow contracts in [core](../core/README.md).

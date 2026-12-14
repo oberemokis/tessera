@@ -1,8 +1,5 @@
 import { createHash } from "node:crypto";
 import { Schema as S } from "effect";
-import { projectHarness } from "../core/composition.ts";
-import { moveHarness } from "../core/harness-moves.ts";
-import { HarnessPlan, type HarnessRun } from "../core/harness.ts";
 import { propose } from "../evaluation/changes.ts";
 import {
   artifactReference,
@@ -12,7 +9,7 @@ import {
   StageArtifact,
 } from "./artifacts.ts";
 import { engineeringRoute } from "./engineering.ts";
-import { validRoute } from "./harness.ts";
+import { checkedOutput } from "./harness-fixture.ts";
 
 const projectId = "PROJECT-journal";
 const runId = "RUN-recovery";
@@ -125,73 +122,13 @@ export function testing(candidate: Candidate, failed?: string) {
   return { _tag: "testing", records };
 }
 
-type Request = Extract<ReturnType<typeof engineeringRoute>, { status: "ready" }>;
-
-function stagePlan(request: Request) {
-  const executionId = `EXEC-${request.producer}`;
-  const leaf = {
-    _tag: "check",
-    id: request.producer,
-    rule: request.stage,
-    grants: ["check"],
-    units: 1,
-    maxAttempts: 1,
-    parent: null,
-    input: null,
-    when: "always",
-    failure: "block",
-  };
-  const plan = S.decodeUnknownSync(HarnessPlan)({
-    schemaVersion: 1,
-    projectId,
-    runId,
-    executionId,
-    objective: { revision: request.revision, brief: request.stage, selected: [] },
-    bounds: { depth: 0, children: 0, concurrency: 1, retries: 0, timeoutMs: 1000 },
-    stages: [leaf],
-  });
-  if (!validRoute(plan)) throw Error("Invalid stage binding");
-
-  return plan;
-}
-
-function harness(request: Request): HarnessRun {
-  const plan = stagePlan(request);
-  const registration = hash("evaluator");
-  const digest = hash(JSON.stringify({ plan, registration }));
-  const ticket = {
-    runId: plan.runId,
-    projectId: plan.projectId,
-    executionId: plan.executionId,
-    digest,
-    cursor: 1,
-  };
-
-  return { ticket, registration, plan, deadline: 1000, progress: { stop: null, attempts: [] } };
-}
-
-function checkedOutput(request: Request, artifact: StageArtifact) {
-  const run = harness(request);
-  const started = moveHarness(run, { type: "tick" }, 0);
-  if (!started) throw Error("Missing reservation");
-
-  const verdict = { status: "passed", reference: artifactReference(artifact) } as const;
-  const finish = { type: "finish", observation: null, verdict } as const;
-  const progress = moveHarness({ ...run, progress: started }, finish, 1);
-  if (!progress) throw Error("Missing verdict");
-
-  const { output } = projectHarness({ ...run, progress });
-  if (!output) throw Error("Missing checked output");
-
-  return output;
-}
-
 function append(snapshot: EngineeringSnapshot, input: unknown): EngineeringSnapshot {
   const request = engineeringRoute(snapshot);
   if (request.status !== "ready") throw Error("No next stage");
 
   const artifact = S.decodeUnknownSync(StageArtifact, { onExcessProperty: "error" })(input);
-  const output = checkedOutput(request, artifact);
+  const { projectId, runId } = snapshot.plan;
+  const output = checkedOutput({ ...request, projectId, runId }, artifactReference(artifact));
   const verified = [...snapshot.verified];
 
   if (artifact._tag === "review") {
