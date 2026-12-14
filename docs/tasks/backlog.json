@@ -4015,7 +4015,24 @@
       ],
       "review_focus": "Restore stale data and incompatible versions. Block unsafe redispatch, reconcile sessions and verify missing artifacts remain visible.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "I-02:AC-01",
+          "revision": "624d015421c6caf575791bb33de5cc08e324d4c6",
+          "result": "pass",
+          "check": "Check state/recovery.md against the pinned worker, migration history and storage boundaries. Validate links and shell syntax; restore a 004 archive and apply 005 twice.",
+          "artifact": "docs/reports.json#/I-02/01"
+        },
+        {
+          "acceptance_id": "I-02:AC-02",
+          "revision": "624d015421c6caf575791bb33de5cc08e324d4c6",
+          "result": "pass",
+          "check": "Run state/restore.test.ts with PostgreSQL, DBOS and installed OpenCode. Restore copies around submission; check version drift, session identity, evidence loss and projection repair.",
+          "artifact": "docs/reports.json#/I-02/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/I-02/01",
+      "verified_revision": "624d015421c6caf575791bb33de5cc08e324d4c6",
       "scope": "planned",
       "area": "I"
     },

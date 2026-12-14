@@ -1126,5 +1126,22 @@
         }
       }
     }
+  },
+  "I-02": {
+    "01": {
+      "title": "Rehearse backup, restore and workflow upgrades",
+      "revision": "624d015421c6caf575791bb33de5cc08e324d4c6",
+      "context": "macOS arm64 (Darwin 27.2.0), Node 24.22.2, TypeScript 7.0.2, Effect and @effect/sql-pg 4.2.1, pg 8.23.1, DBOS 5.7.0, PostgreSQL 18.7 in Docker 29.8.2, installed OpenCode and client 2.5.1 with a controlled model endpoint. Independent read-only review approved tree 1c6443e98ccd5f1d42d921227e8eca8324b1a4ad. Ran node scripts/tasks.ts check and digest, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and git diff --cached --check. Vitest 5.1.2 via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1, TESSERA_TEST_POSTGRES=1 and TESSERA_TEST_ORCA set to the installed CLI: 602 passed across 51 files, one optional macOS sandbox test skipped. Totals combine 50 unchanged test files and all five recovery cases after review fixes. Replayed all five state/restore.test.ts tests at this revision. Scope: authorized inspection of isolated, marked guided copies. No detection of unmarked rollbacks, live cutover, cross-version replay or validation of external backup media.",
+      "criteria": {
+        "I-02:AC-01": {
+          "result": "pass",
+          "observations": "The runbook covers offline capture of PostgreSQL public and dbos schemas, artifact bytes, grants and pins, frozen definitions, Git objects and private checkpoints. It separates rebuildable status from an independent recovery inventory, requires isolation before the hold, and limits portability of registrations, approvals and leases. Verified 23 local links and both shell blocks with sh -n; checked DBOS migration count 136 and the guided v1 registration. pg_dump -Fc and single-transaction pg_restore into fresh databases retained artifact bytes across 004 to 005. The second migration did no work."
+        },
+        "I-02:AC-02": {
+          "result": "pass",
+          "observations": "A held copy of an approved run with zero recorded operations rejected a valid fresh start, a duplicate start and a step with Uncertain. The live worker exited before submission (71), after the response (72) and then succeeded (0). The earlier restore located the same OpenCode session without inferring submission; the later copy reconciled it as completed. Both rejected advancement and reported dispatch false. The model endpoint saw one call across the original run and the two inspections. A detached binding left an unmatched operation and unknown session state; revoked service access also returned unknown. Removing an input pin or losing a report made evidence unavailable, even with status repaired to journal version 4. A foreign registration, a different workflow ticket, a changed application version, DBOS schema 137 and a renamed journal migration all blocked inspection. A separate two-attempt run exhausted its corrections. Its intact copy had both reports. Erasing either the intermediate or the terminal report reference, pin and bytes made evidence unavailable without prompting again. The loss of an inconclusive report was not exercised separately."
+        }
+      }
+    }
   }
 }
