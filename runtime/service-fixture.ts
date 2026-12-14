@@ -12,7 +12,15 @@ import type { Options } from "./opencode.ts";
 
 const version = "2.5.1";
 
-function complete(response: ServerResponse) {
+type ModelCall = { name: string; arguments: string };
+
+/** Customize only the isolated workspace and the local model endpoint. */
+export type Scenario = {
+  setup: (home: string, directory: string, model: object) => string;
+  respond: (body: string) => ModelCall | undefined;
+};
+
+function complete(response: ServerResponse, tool?: ModelCall) {
   const chunk = (delta: object, finish_reason: string | null) => {
     const choices = [{ index: 0, delta, finish_reason }];
     const event = {
@@ -27,8 +35,16 @@ function complete(response: ServerResponse) {
   };
 
   response.writeHead(200, { "content-type": "text/event-stream" });
-  chunk({ role: "assistant", content: "Done" }, null);
-  chunk({}, "stop");
+  if (tool) {
+    const call = { index: 0, type: "function", id: "call_1", function: tool };
+
+    chunk({ role: "assistant", tool_calls: [call] }, null);
+    chunk({}, "tool_calls");
+  } else {
+    chunk({ role: "assistant", content: "Done" }, null);
+    chunk({}, "stop");
+  }
+
   response.end("data: [DONE]\n\n");
 }
 type Fixture = {
@@ -42,7 +58,7 @@ type Fixture = {
 };
 export async function fixture(
   run: (service: Fixture) => Promise<void>,
-  reply: "hold" | "complete" = "hold",
+  reply: "hold" | "complete" | Scenario = "hold",
 ) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "tessera-")));
   const cwd = join(home, "workspace");
@@ -66,10 +82,19 @@ export async function fixture(
     held = undefined;
   }
 
-  const provider = createServer((request, response) => {
+  const provider = createServer(async (request, response) => {
     assert.equal(request.url, "/v1/chat/completions");
-    request.resume();
     calls++;
+
+    if (typeof reply === "object") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+
+      complete(response, reply.respond(body));
+      return;
+    }
+
+    request.resume();
 
     if (reply === "complete") complete(response);
     else held = response;
@@ -88,20 +113,22 @@ export async function fixture(
 
     const address = provider.address();
     assert(address && typeof address !== "string");
-    writeFileSync(
-      join(cwd, "opencode.jsonc"),
-      JSON.stringify({
-        model: "probe/fixture",
-        providers: {
-          probe: {
-            env: ["PROBE_KEY"],
-            package: "@opencode/ai/providers/openai-compatible",
-            settings: { baseURL: `http://127.0.0.1:${address.port}/v1` },
-            models: { fixture: { modelID: "fixture" } },
-          },
+    const config = {
+      model: "probe/fixture",
+      providers: {
+        probe: {
+          env: ["PROBE_KEY"],
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: `http://127.0.0.1:${address.port}/v1` },
+          models: { fixture: { modelID: "fixture" } },
         },
-      }),
-    );
+      },
+    };
+
+    if (typeof reply === "object") return reply.setup(home, cwd, config);
+
+    writeFileSync(join(cwd, "opencode.jsonc"), JSON.stringify(config));
+    return cwd;
   }
 
   async function serviceUrl(server: ChildProcess) {
@@ -157,12 +184,12 @@ export async function fixture(
   let server;
 
   try {
-    await configureWorkspace();
+    const directory = await configureWorkspace();
 
-    server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
+    server = spawn("opencode", ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"], {
       env,
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
+      cwd: directory,
+      stdio: "pipe",
     });
 
     const baseUrl = await serviceUrl(server);
@@ -170,7 +197,7 @@ export async function fixture(
       baseUrl,
       fetch: transport,
       headers,
-      directory: cwd,
+      directory,
       workspace: "left",
       model: { id: "fixture", providerID: "probe" },
       allow: () => true,
@@ -186,8 +213,13 @@ export async function fixture(
     });
   } finally {
     if (server && server.exitCode === null && server.signalCode === null) {
-      server.kill("SIGKILL");
-      await once(server, "exit");
+      const child = server;
+      const closed = once(child, "close");
+      const force = setTimeout(() => child.kill("SIGKILL"), 3000);
+
+      server.stdin.end();
+      await closed;
+      clearTimeout(force);
     }
 
     provider.closeAllConnections();

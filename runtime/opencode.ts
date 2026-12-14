@@ -26,7 +26,7 @@ export type Options = {
   fetch?: typeof fetch;
 };
 const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
-const denied = new RuntimeFailure({ reason: "Denied" });
+export const denied = new RuntimeFailure({ reason: "Denied" });
 const isTarget = S.is(Target);
 
 function valid(target: Target) {
@@ -34,19 +34,28 @@ function valid(target: Target) {
 }
 type Work = { target: Target; session: string };
 
-function remote<A>(call: (signal: AbortSignal) => Promise<A>) {
+/** Bound service calls and discard potentially private transport errors. */
+export function remote<A>(call: (signal: AbortSignal) => Promise<A>) {
   return Effect.tryPromise({
     try: (signal) => call(AbortSignal.any([signal, AbortSignal.timeout(15000)])),
-    catch: () => uncertain,
+    catch: (error) => (error === denied ? denied : uncertain),
   });
 }
 
-async function pages(client: OpenCodeClient, sessionID: string, signal: AbortSignal) {
+/** Read a bounded ascending history; a broken cursor invalidates the whole observation. */
+async function pages(
+  client: OpenCodeClient,
+  sessionID: string,
+  signal: AbortSignal,
+  authorize: () => void,
+) {
   const messages: unknown[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
 
   for (let i = 0; i < 256; i++) {
+    authorize();
+
     const page = await client.message.list(
       { sessionID, limit: 1, ...(cursor ? { cursor } : { order: "asc" }) },
       { signal },
@@ -66,7 +75,15 @@ async function pages(client: OpenCodeClient, sessionID: string, signal: AbortSig
   throw uncertain;
 }
 
-function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
+/** A separate binding prevents ordinary sessions from reopening restricted work. */
+type Restriction = {
+  agent: string;
+  profile: string;
+  permissions: { action: string; resource: string; effect: "deny" | "ask" }[];
+};
+
+/** Common service, project and operation fences for dedicated OpenCode sessions. */
+export function assignment(options: Options, sql: SqlClient.SqlClient, restriction?: Restriction) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
   if (new URL(baseUrl).origin !== baseUrl) throw Error("Expected a credential-free service origin");
 
@@ -76,6 +93,10 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
   function authorize(target: Target, action: string) {
     if (!valid(target) || target.workspace !== workspace || allow(target, action) !== true)
       throw denied;
+  }
+
+  function readHistory(target: Target, session: string, action: "dispatch" | "grant" | "observe") {
+    return remote((signal) => pages(client, session, signal, () => authorize(target, action)));
   }
 
   const check = Effect.fn(function* (target: Target, action: string) {
@@ -91,7 +112,8 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
       return location.project.id;
     });
 
-    const store = bind(target, baseUrl, directory, model);
+    const research = restriction && { project, build: "2.5.1", profile: restriction.profile };
+    const store = bind(target, baseUrl, directory, model, research);
 
     return { project, store };
   });
@@ -110,12 +132,17 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
       session.model?.id !== model.id ||
       session.model.providerID !== model.providerID ||
       session.revert !== undefined ||
+      (restriction &&
+        (session.agent !== restriction.agent ||
+          session.parentID !== undefined ||
+          session.fork !== undefined ||
+          !isDeepStrictEqual(session.permissions, restriction.permissions))) ||
       session.projectID !== project ||
       !isDeepStrictEqual(session.metadata, correlation(target))
     )
       return yield* uncertain;
 
-    return { ...saved, store, outcome: session.outcome };
+    return { ...saved, store, project, outcome: session.outcome };
   });
 
   const create = Effect.fn(function* (target: Target) {
@@ -127,7 +154,13 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
 
       // A fixed title prevents an extra model request for title generation.
       return client.session.create(
-        { title: "Tessera", location: { directory }, model, metadata: correlation(target) },
+        {
+          title: "Tessera",
+          location: { directory },
+          model,
+          metadata: correlation(target),
+          ...(restriction && { agent: restriction.agent, permissions: restriction.permissions }),
+        },
         { signal },
       );
     });
@@ -139,11 +172,17 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
     return session.id;
   });
 
+  return { client, check, authorize, create, locate, readHistory };
+}
+
+function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
+  const { client, check, authorize, create, locate, readHistory } = assignment(options, sql);
+
   const observe = Effect.fn(function* ({ target, session }: Work) {
     const saved = yield* locate(target, "observe");
     if (!saved?.submitted || saved.session !== session) return yield* uncertain;
 
-    const messages = yield* remote((signal) => pages(client, session, signal));
+    const messages = yield* readHistory(target, session, "observe");
     const result = history(target, messages);
     if (!result) return yield* uncertain;
 
@@ -169,7 +208,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
       const saved = yield* locate(target, "dispatch");
       if (!saved || saved.session !== session || saved.submitted) return yield* uncertain;
 
-      const messages = yield* remote((signal) => pages(client, session, signal));
+      const messages = yield* readHistory(target, session, "dispatch");
       if (messages.length) return yield* uncertain;
 
       yield* saved.store.claim(session, permit);

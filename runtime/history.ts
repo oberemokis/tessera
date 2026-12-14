@@ -55,8 +55,8 @@ export function history(target: Target, messages: readonly unknown[]) {
   if (body.some((item) => item.type !== "assistant")) return undefined;
 
   const ids = sequence.map((item) => item.id);
-  if (last?.type !== "idle") return { ids, outcome: undefined };
+  if (last?.type !== "idle") return { ids, first, body, outcome: undefined };
   if (!S.is(terminal)(last)) return undefined;
 
-  return { ids, outcome: last.outcome };
+  return { ids, first, body, outcome: last.outcome };
 }

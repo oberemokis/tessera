@@ -79,3 +79,70 @@ interrupt. A cancelled session does not prove external tool termination;
 The PostgreSQL suite starts an isolated authenticated OpenCode CLI service
 with a local model fixture. It discards the prompt acknowledgement and
 reconnects through a new client and database runtime.
+
+## Outbound research
+
+Use [openCodeResearch](research.ts) for one exact read per operation on a
+trusted, isolated OpenCode 2.5.1 service. Give the service exclusive control
+of its sessions and permission replies. Review the native configuration,
+plugins, model destination and source implementation before granting the
+workspace lease. A local MCP process runs with its host's privileges.
+OpenCode owns connection setup, credentials and execution. Tessera never
+copies settings to a worktree or switches shared connections.
+
+Supply a [read profile](read-profile.ts) from trusted composition. Use public
+identifiers and selectors only. Pin the server, account, instance, project,
+revision and the SHA-256 of the live tool definition (UTF-8 JSON, original
+field order). `allow` must check the current assignment and profile for
+`create`, `dispatch`, `grant` and `observe`. The operation binds the profile
+digest, directory, service origin, build, OpenCode project and model to the
+target, including its workspace and snapshot.
+
+The supported source contract adds two requirements to native MCP:
+
+- The authenticated resource catalog must publish exactly one `current-access`
+  entry for the selected server. Its URI is `urn:access:<scope>`, where
+  `scope` is the SHA-256 of `JSON.stringify([instance, account, project, revision])`
+  using the effective account. Omit the entry when unauthorized.
+- The reviewed reader must enforce this `scope` argument atomically with
+  access to the selected resource using read-only credentials. Return one
+  untruncated text item containing JSON `{ scope, complete: true, result }`.
+  An account can change after a permission check. A name, schema or echoed
+  digest alone cannot enforce the source's side of this contract.
+
+`submit` initializes the inbox without a model turn, cancels its own marker
+and checks the live session tools in the assigned directory. The pinned
+`build` agent must already allow the reader for `*`. Tessera checks the
+last matching native rule before dispatch, on reconnect and before grant.
+Only literal actions and simple trailing wildcards are supported. The
+remote service may run on Windows. The last matching rule must allow the
+read under both case-sensitive and case-insensitive action matching.
+An inherited `ask` or `deny` under either interpretation blocks the read.
+
+Tessera rejects saved permissions and restricts the session to one reviewed
+reader with a one-shot ask. All other actions, including shell, Code Mode,
+delegation and writes, are denied. Missing tools, disconnection, missing
+identity and drift block the read. The caller decides whether an optional
+source gap can be tolerated.
+
+Call `grant` while the read is pending. `waiting` means no request was
+available. Only the exact native call and arguments in the correlated
+history can receive `once`. A native request marked `metadata.required` needs
+human approval. Tessera returns `Denied` and leaves the request pending
+without recording a grant. The database fences both prompt and grant before
+sending. After a lost reply use `observe` with the original profile and
+target. Never replay a fenced operation. A crash can leave an unknown outcome.
+
+Tessera checks the workspace lease before each history page. It accepts
+identical adjacent repeats and rejects conflicting duplicates.
+
+`observe` rechecks access and reports provenance only for a complete,
+correlated tool result and matching terminal session. It returns the source,
+input and result hashes, a call fingerprint, the message ID, observation time in
+Unix milliseconds and assignment identifiers. Private content stays within
+the authorized OpenCode session and its model. A digest is not evidence that
+a provider-specific claim is true.
+
+The [integration suite](research.test.ts) uses real OpenCode, Git worktrees
+and PostgreSQL with synthetic accounts, a local MCP peer and a controlled
+model. It does not certify third-party YouTrack or GitLab installations.

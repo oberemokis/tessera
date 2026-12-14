@@ -11,6 +11,9 @@ export const migrateOperations = Effect.gen(function* () {
  binding jsonb not null, session_id text unique, submitted boolean not null default false,
  check(not submitted or session_id is not null),
  foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+
+  // A lost permission reply must never authorize a second research call.
+  yield* sql`alter table tessera_opencode add column if not exists read_grant text`;
 });
 
 export const uncertain = new RuntimeFailure({ reason: "UnknownOutcome" });
@@ -30,21 +33,27 @@ export function operations(sql: SqlClient.SqlClient) {
     service: string,
     directory: string,
     model: { id: string; providerID: string },
+    research?: { project: string; build: string; profile: string },
   ) {
     const key = target.operationId;
-    const binding = JSON.stringify({ target, service, directory, model });
+    const binding = JSON.stringify({ target, service, directory, model, research });
 
     const reserve = sql`insert into tessera_opencode(operation_id,project_id,run_id,execution_id,binding)
    values(${key},${target.projectId},${target.runId},${target.executionId},${binding}::jsonb)
    on conflict do nothing returning operation_id`;
 
     const lookup = Effect.gen(function* () {
-      const [row] = yield* sql<{ matches: boolean; session_id: string | null; submitted: boolean }>`
-    select binding=${binding}::jsonb as matches,session_id,submitted from tessera_opencode where operation_id=${key}`;
+      const [row] = yield* sql<{
+        matches: boolean;
+        session_id: string | null;
+        submitted: boolean;
+        read_grant: string | null;
+      }>`
+    select binding=${binding}::jsonb as matches,session_id,submitted,read_grant from tessera_opencode where operation_id=${key}`;
       if (!row) return undefined;
       if (!row.matches || !row.session_id) return yield* uncertain;
 
-      return { session: row.session_id, submitted: row.submitted };
+      return { session: row.session_id, submitted: row.submitted, grant: row.read_grant };
     }).pipe(Effect.mapError(() => uncertain));
 
     function attach(session: string) {
@@ -57,11 +66,18 @@ export function operations(sql: SqlClient.SqlClient) {
     and binding=${binding}::jsonb and session_id=${session} and not submitted returning operation_id`;
     }
 
+    function grant(session: string, call: string) {
+      return sql`update tessera_opencode set read_grant=${call} where operation_id=${key}
+    and binding=${binding}::jsonb and session_id=${session} and submitted and read_grant is null
+    returning operation_id`;
+    }
+
     return {
       lookup,
       reserve: once(reserve),
       attach: (id: string) => once(attach(id)),
       claim: (id: string, permit: SubmissionGuard) => authorizeAndClaim(claim(id), permit),
+      grant: (id: string, call: string) => once(grant(id, call)),
     };
   }
 
