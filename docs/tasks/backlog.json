@@ -4082,7 +4082,24 @@
       ],
       "review_focus": "Repeat on supported hosts with private settings. Preserve existing volumes and user data, and verify recovery after interrupted setup.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "I-03:AC-01",
+          "revision": "042d1c5d977ba88e8261db185d9f1eb72beb2b8b",
+          "result": "pass",
+          "check": "Follow api/README.md in clean release directories. Run frozen installs, CLI help, api/install.ts init, check and upgrade, the stack probe, local HTTP tests, stop, restart, down and reinstall. Check links and shell syntax.",
+          "artifact": "docs/reports.json#/I-03/01"
+        },
+        {
+          "acceptance_id": "I-03:AC-02",
+          "revision": "042d1c5d977ba88e8261db185d9f1eb72beb2b8b",
+          "result": "pass",
+          "check": "Use isolated macOS and Linux clients with PostgreSQL 18.7. Interrupt initialization at the last table, resume, upgrade a 004 store, and compare the external volume, cluster identity, settings and retained bytes after reinstall.",
+          "artifact": "docs/reports.json#/I-03/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/I-03/01",
+      "verified_revision": "042d1c5d977ba88e8261db185d9f1eb72beb2b8b",
       "scope": "planned",
       "area": "I"
     },
