@@ -91,6 +91,63 @@ gain is 3 probes, with leave-one-out medians from 0.5 to 3.5. Changing only
 the candidate's first query from `a` to `c` preserves its probe count but
 makes the comparison inconclusive.
 
+## Reproducible evaluation cases
+
+Before collection, pin a [case profile](rubric.ts): version the question and
+fixture, rubric and both variants. Each build digest identifies the effective
+model, tools, skill contents, instructions and harness settings. Declare
+expected selections, distinct trial IDs, mandatory checks, quality anchors,
+suggested remedies and at least two independent reviewers up front.
+
+Keep the snapshot private. The harness authenticates producers, check
+records and reviewers. Bind each fresh capture to `caseTarget` and its checks
+to `checkTarget`. Preserve the actual selection, cost in millionths of a US
+dollar, latency in milliseconds, intervention count and operation outcome.
+Use distinct capture and observation IDs. A retry is not a new trial.
+
+1. Call [evaluateCases](cases.ts) with fresh authorized `verified` reads.
+   Each row links to the original capture and check records by `observation`.
+   A wrong selection or supported failed assertion fails the row. Missing
+   evidence, a failed operation or a stale capture cannot earn a pass.
+2. Only a passing deterministic gate issues [review requests](judgments.ts).
+   Deliver each request separately with blinded fixture and answer content
+   as data. Keep owner IDs, variants, costs and other votes private. The
+   token binds a reply to this capture, check history and reviewer; it grants
+   no access. The host enforces isolation and authenticates each identity.
+3. Store the complete reply as compact UTF-8 JSON in schema order under
+   `judgmentReference`. Replay with one current reply per reviewer. Replace
+   incomplete replies in the snapshot and retain history separately.
+   A split or missing vote leaves that criterion inconclusive. Unanimous
+   failure on any mandatory axis still fails the row.
+
+Two distinct trials failing the same criterion on one side yield a proposal
+linked to both trials. The evaluator writes no rules or profile updates.
+Malformed data and duplicate trial slots throw before returning a report.
+
+Run the [Effect skill example](case-fixture.ts) from the repository root.
+It uses real skill discovery and selection with scripted answers, costs,
+artifact reads and reviewer grades:
+
+```sh
+node --input-type=module -e '
+import { evaluateCases } from "./evaluation/cases.ts";
+import { judge, sample, snapshot } from "./evaluation/case-fixture.ts";
+
+const good = judge(sample());
+const split = judge(sample(), ["passed", "failed"]);
+const repeated = [sample("defective"), sample("defective", "second")];
+
+for (const runs of [[good], repeated, [sample("insufficient")], [split]]) {
+  const { rows, proposals } = evaluateCases(snapshot(...runs));
+  const results = rows.filter(row => row.observation).map(row => row.status);
+  console.log(JSON.stringify({ results, proposals }));
+}'
+```
+
+The correct Effect 4 answer passes. Two citations of the legacy skill fail
+and suggest one check. A missing check report and a split explanation vote
+both yield `inconclusive`; only the latter records disagreement.
+
 ## Specification changes
 
 [Propose](changes.ts) a batch against a complete captured specification
