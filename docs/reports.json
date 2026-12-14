@@ -1025,5 +1025,30 @@
         }
       }
     }
+  },
+  "G-02": {
+    "01": {
+      "title": "Build cited YouTrack task briefs",
+      "revision": "207da6d2869f954e7b18ba755580353820929c2d",
+      "context": "macOS, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2, PostgreSQL 18.7 in Docker, OpenCode 2.5.1 and the installed Orca CLI. Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json, git diff --cached --check and checked 19 local memory README links. Ran 45 files in 23 disjoint groups via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_POSTGRES=1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_ORCA set to the installed CLI. 530 passed including all 26 YouTrack cases; 1 optional macOS sandbox test skipped. Independent read-only review: APPROVE on tree 6e79fba3ae4b3c78cf5653df5e28f211d2611496 after one correction cycle. Six targeted tests failed with the relevant checks disabled in memory. A temporary adapter exercised the same collector with live host YouTrack MCP reads in the authorized synthetic OPOC project. It checked the current account and hashed a private projection of each response. This verifies the observed shape, not production pairing with G-01 receipts or atomic authorization. A trusted source must enforce scope at read time. Interpretation comes from a trusted review. Edits and conflicts were injected in controlled tests; the two-pass check cannot detect changes after the last read.",
+      "criteria": {
+        "G-02:AC-01": {
+          "result": "pass",
+          "observations": "Two live collections resolved OPOC-2 with two custom fields and two comments. Both passes in each collection returned page sizes 1, 1, 0. Six issue reads and twelve comment reads produced matching versions. The live issue had no links or attachments. Controlled reads retained the parent, typed link and issue and comment attachment IDs and names without download URLs. The collector rejected unresolved link counts, foreign references, malformed permalinks, gaps, duplicate comments, stale receipts, mismatched hashes, account drift and revoked access."
+        },
+        "G-02:AC-02": {
+          "result": "pass",
+          "observations": "The live draft contained 23 cited statements. A version-bound review left one jitter policy question open and the decision blocked. A complete consistent review in the controlled case returned ready with the expected citations. Each of an open question, an unreviewed line or a missing requirement independently blocked readiness. An invalid citation and a cross-account review failed."
+        },
+        "G-02:AC-03": {
+          "result": "pass",
+          "observations": "A description-only edit during either pass with the same timestamp triggered a fresh collection containing only the revised description. A replaced first page did not survive the restart. Changed issue text and same-count comment edits invalidated earlier reviews without changing their old quotes. Repeated changes failed as Unstable. An uncertain reply and the deadline each stopped after one issue query."
+        },
+        "G-02:AC-04": {
+          "result": "pass",
+          "observations": "The 500 ms description and the later 2 s comment remained at citations 1 and 5 with distinct issue and comment URLs. The delay conflict kept ready false. The exclusion conflict retained citations 2 and 5 even when the caller edited the review during collection."
+        }
+      }
+    }
   }
 }

@@ -3564,7 +3564,38 @@
         "docs/specs/mcp.json#/verification/0",
         "docs/specs/mcp.json#/verification/2"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/G-02/01",
+      "verified_revision": "207da6d2869f954e7b18ba755580353820929c2d",
+      "evidence": [
+        {
+          "acceptance_id": "G-02:AC-01",
+          "revision": "207da6d2869f954e7b18ba755580353820929c2d",
+          "result": "pass",
+          "check": "Run youTrackBrief against the authorized OPOC-2 issue using the host YouTrack get_issue and get_issue_comments tools. In memory/youtrack.test.ts check identity, fields, links, attachment references, timestamps, hashes, page coverage and access changes.",
+          "artifact": "docs/reports.json#/G-02/01"
+        },
+        {
+          "acceptance_id": "G-02:AC-02",
+          "revision": "207da6d2869f954e7b18ba755580353820929c2d",
+          "result": "pass",
+          "check": "Review the live OPOC-2 draft and collect it again. In memory/youtrack.test.ts check cited requirements, constraints, exclusions, examples and dependencies. Isolate each readiness gate and exercise malformed or stale reviews.",
+          "artifact": "docs/reports.json#/G-02/01"
+        },
+        {
+          "acceptance_id": "G-02:AC-03",
+          "revision": "207da6d2869f954e7b18ba755580353820929c2d",
+          "result": "pass",
+          "check": "In memory/youtrack.test.ts edit only the description during each comment pass, replace pages without changing their size and replay a previous review. Simulate perpetual edits, a lost reply and the stage deadline.",
+          "artifact": "docs/reports.json#/G-02/01"
+        },
+        {
+          "acceptance_id": "G-02:AC-04",
+          "revision": "207da6d2869f954e7b18ba755580353820929c2d",
+          "result": "pass",
+          "check": "In memory/youtrack.test.ts supply a later comment contradicting the description and a separate instruction contradicting an exclusion. Resolve the conflict indices back to the original evidence.",
+          "artifact": "docs/reports.json#/G-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "G"
     },
