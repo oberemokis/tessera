@@ -1071,5 +1071,26 @@
         }
       }
     }
+  },
+  "H-02": {
+    "01": {
+      "title": "Benchmark alternatives and analyze raw observations",
+      "revision": "8daf0dc87c4991e10e513803439ca07e3b218d37",
+      "context": "macOS arm64 Apple M1 Pro (Darwin 27.2.0), Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and git diff --cached --check. Checked seven local links in evaluation/README.md. Ran Vitest via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1, TESSERA_TEST_POSTGRES=1 and TESSERA_TEST_ORCA set to the installed CLI: 561 passed across 47 files, including all 17 in evaluation/benchmark.test.ts; one optional macOS sandbox test skipped. Independent read-only review approved tree 52d1750dad0f6bd2d5c5bde407bc32e4438e0db9. Replayed the Node command in evaluation/README.md at this revision. It prints both JSON reports with the original captures. This local example counts key probes, not latency. Production callers must authenticate captures and refresh authorized reads.",
+      "criteria": {
+        "H-02:AC-01": {
+          "result": "pass",
+          "observations": "Interleaved linear and binary exact lookups on eight sorted keys at concurrency 1. SHA-256 builds: scan 57d715a03c415caebf9350fa59cd65ccbbda7f920f5b5c458bcdaa1b62942e09, bisect bad401f15092a233f045cc99b1de226ae0dbf53d70ab060088d6a26378623d6d. Workload fd1d1b8f94712614f9b4a1979297d58a044784630fc4b19e9acbdadce1c65f41, dataset f83b6048ac96107f71b33a95d956422e4774f9bdd452f46033c2c9cfdbb56925. The separate warm-up g took 7 vs 3 probes. Repetitions a, d and h took 1 vs 3, 4 vs 1 and 8 vs 4. Both captures retained the fourth Not found outcome, a predeclared absent-key control excluded from analysis. JSON replay reproduced the comparison."
+        },
+        "H-02:AC-02": {
+          "result": "pass",
+          "observations": "Lower was better. Paired gains of -2, 3 and 4 probes gave a median of 3 and a range of -2 to 4. Omitting one pair gave medians from 0.5 to 3.5, so the one-probe target was unstable. These bounds measure sensitivity on these inputs only, not population confidence. Tests made shared dataset drift, failed required trials, ordinal scale, fewer than three eligible pairs and overflowing differences inconclusive. Revoked or altered evidence blocked analysis."
+        },
+        "H-02:AC-03": {
+          "result": "pass",
+          "observations": "Changing only the candidate query a to c kept every probe count unchanged. The candidate input digest changed, so the report was inconclusive (candidate:profile) with no estimate. Both raw result sets and their identities remained available. Owner lab, SHA-256: unchanged scan 0eec34f594f4fea5ea0a4f94f8a0ec04d99c77b757351df02379b5104f79b91d, original bisect 1c111576941b59ea6c7ddf56333aabefda41ea402707447a03bc4aa2b1f4f80e, changed bisect f389db46c8185e418abf5051f3ebc325973ba7b32d9e607e629540641fe488ad. Dropping or moving the control also preserved both captures and prevented a comparison. The unchanged-plan test caught a mismatch in the observed inputs."
+        }
+      }
+    }
   }
 }

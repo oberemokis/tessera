@@ -3819,7 +3819,31 @@
       ],
       "review_focus": "Check paired inputs and method assumptions. Report estimates, uncertainty, limitations and inconclusive outcomes on mismatched samples.",
       "verification_refs": ["docs/specs/harnesses.json#/verification/2"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/H-02/01",
+      "verified_revision": "8daf0dc87c4991e10e513803439ca07e3b218d37",
+      "evidence": [
+        {
+          "acceptance_id": "H-02:AC-01",
+          "revision": "8daf0dc87c4991e10e513803439ca07e3b218d37",
+          "result": "pass",
+          "check": "Run the search example in evaluation/README.md and the standalone capture and replay cases in evaluation/benchmark.test.ts.",
+          "artifact": "docs/reports.json#/H-02/01"
+        },
+        {
+          "acceptance_id": "H-02:AC-02",
+          "revision": "8daf0dc87c4991e10e513803439ca07e3b218d37",
+          "result": "pass",
+          "check": "Check paired medians and leave-one-out bounds against hand-counted probes; exercise incomplete, invalid, stale and incomparable samples.",
+          "artifact": "docs/reports.json#/H-02/01"
+        },
+        {
+          "acceptance_id": "H-02:AC-03",
+          "revision": "8daf0dc87c4991e10e513803439ca07e3b218d37",
+          "result": "pass",
+          "check": "Replace only the candidate query a with c, then compare the retained observations, profiles and SHA-256 references with the matched run.",
+          "artifact": "docs/reports.json#/H-02/01"
+        }
+      ],
       "scope": "planned",
       "area": "H"
     },
