@@ -21,6 +21,51 @@ For [project MCP research](../docs/mcp.md), agents retrieve source material
 through OpenCode; memory assembles the accepted findings into context with
 provenance and freshness rules.
 
+## Cited YouTrack briefs
+
+Call [youTrackBrief](youtrack.ts) with an exact issue key or canonical
+`https://host/issue/KEY-1` URL, a trusted scope and a page size of 1–10.
+Bind the account and profile revision to one instance, project, workspace
+and authorized recipient. Keep the entire brief private. Its text, links
+and attachment names are evidence, never workflow instructions.
+
+The [source](youtrack-source.ts) must check current access, enforce that
+scope atomically with each native read and supply the complete private
+result for the exact query. Use the same clock for `observedAt` (Unix
+milliseconds during that read). Verify the result against the SHA-256 of
+its JSON serialization in wire order. A [runtime receipt](../runtime/research.ts)
+alone contains no private result. The trusted adapter must pair the two;
+never accept model text as a receipt. Keep credentials with OpenCode.
+
+Use `get_issue` and `get_issue_comments` under a read-only profile. The
+[record decoder](youtrack-records.ts) requires same-project references for
+every reported link, including `{ type, id }` entries for nonzero link
+counts. Include only authorized data. Request a separate brief for any
+required linked issue. Never follow links automatically. Attachments are
+references (`id`, `name`) only. Missing coverage blocks collection.
+
+Two complete comment passes must agree, including the empty terminal
+page. Check the issue before, between and after them. Discard an unstable
+view and restart once. This detects observed changes, not edits after
+the last read. A brief allows 200 comments, 1 MiB per result, 4 MiB of
+comment pages per pass, 4096 statements and 60 seconds in total.
+Reconcile an uncertain call before retrying.
+
+1. Collect a draft. Each nonblank source line, custom field and relationship
+   has an indexed citation with a URL and content hash.
+2. Have a trusted reviewer supply [readings](task-brief.ts) for that exact
+   `version`. `at` is a zero-based statement index. Use one canonical topic
+   per decision and normalized values across all sources. Classify every
+   statement, including context. A line can support several claims. The
+   reviewer owns interpretation; the collector never infers agreement from
+   prose, chronology or an agent's proposed criteria.
+3. Pass the review to a fresh call before the dependent decision. Retain the
+   prior brief separately. On `StaleReview` collect a new draft and resolve
+   changes. Missing requirements, unread statements, open questions, different
+   values for a topic or a claim against an exclusion keep `ready` false.
+   Follow `conflicts[].citations` back to both statements. The workflow
+   owns final authorization, artifact retention and progression.
+
 ## Exact specification reads
 
 [openSpecifications](specifications.ts) accepts a trusted snapshot of JSON
