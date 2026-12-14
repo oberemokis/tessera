@@ -1,10 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -13,7 +16,14 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { registerProject, provision } from "./roots.ts";
-import { allocate, release, renew } from "./allocation.ts";
+import {
+  allocate,
+  inspectExternal,
+  release,
+  renew,
+  retireExternal,
+  type Lease,
+} from "./allocation.ts";
 
 let root: string;
 let sandbox: string;
@@ -127,6 +137,108 @@ it(
     expect(readdirSync(paths.worktrees)).toEqual([]);
   },
 );
+
+function crashWithLock(lease: Lease) {
+  const worker = `
+    import { Effect } from "effect";
+    import { withCheckout } from "./workspace/allocation.ts";
+    import { registerProject } from "./workspace/roots.ts";
+
+    const project = await Effect.runPromise(registerProject(process.argv[1]));
+    const lease = JSON.parse(process.argv[2]);
+    await Effect.runPromise(withCheckout(project, lease, "active", async () => process.exit(79)));
+  `;
+
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", worker, root, JSON.stringify(lease)],
+    {
+      env: { HOME: sandbox, PATH: process.env.PATH },
+      timeout: 30000,
+    },
+  );
+
+  expect(child.status, child.stderr.toString()).toBe(79);
+}
+
+it("reconciles an abandoned lease lock only after confirmed worker exit", slow, async () => {
+  const { project, request, paths } = await fixture();
+  const path = join(sandbox, "external");
+  git(root, "worktree", "add", "-q", "--detach", path, "HEAD");
+
+  const input = { ...request, ownership: "external", path, dirty: "preserve", setup: [] };
+  const lease = await Effect.runPromise(allocate(project, input, {}));
+  const note = join(path, "note");
+  writeFileSync(note, "keep");
+
+  crashWithLock(lease);
+  const retire = retireExternal(project, lease);
+  expect((await Effect.runPromise(Effect.flip(retire)))._tag).toBe("LeaseConflict");
+
+  const file = join(paths.state, "lease-" + createHash("sha256").update(path).digest("hex"));
+  const receipt: unknown = JSON.parse(readFileSync(file, "utf8"));
+  expect(receipt).toEqual([lease.generation, lease.identity, lease.request]);
+  expect(readFileSync(join(paths.state, "writer-" + lease.identity), "utf8")).toBe(file);
+
+  rmdirSync(file + ".lock");
+  await Effect.runPromise(retire);
+
+  const next = await Effect.runPromise(
+    allocate(project, { ...input, executionId: "EXEC-two" }, {}),
+  );
+  await Effect.runPromise(retire);
+  await Effect.runPromise(renew(project, next));
+  expect(readFileSync(note, "utf8")).toBe("keep");
+});
+
+it("rejects shared external roots at inspection, allocation and reuse", slow, async () => {
+  const { project, request } = await fixture();
+  const path = join(sandbox, "external");
+  git(root, "worktree", "add", "-q", "--detach", path, "HEAD");
+  const input = { ...request, setup: [], ownership: "external", path };
+
+  chmodSync(path, 0o775);
+  const inspection = inspectExternal(project, path, request.base);
+  expect((await Effect.runPromise(Effect.flip(inspection)))._tag).toBe("AllocationFailed");
+  expect((await Effect.runPromise(Effect.flip(allocate(project, input, {}))))._tag).toBe(
+    "AllocationFailed",
+  );
+
+  chmodSync(path, 0o755);
+  const lease = await Effect.runPromise(allocate(project, input, {}));
+
+  chmodSync(path, 0o775);
+  expect((await Effect.runPromise(Effect.flip(renew(project, lease))))._tag).toBe(
+    "AllocationFailed",
+  );
+});
+
+it("refuses a replacement at an approved external path before reserving it", slow, async () => {
+  const { project, request } = await fixture();
+  const path = join(sandbox, "external");
+  const add = () => git(root, "worktree", "add", "-q", "--detach", path, "HEAD");
+
+  add();
+  const original = await Effect.runPromise(inspectExternal(project, path, request.base));
+
+  git(root, "worktree", "move", path, join(sandbox, "moved"));
+  add();
+
+  const input = {
+    ...request,
+    setup: [],
+    ownership: "external",
+    path,
+    expectedIdentity: original.identity,
+  };
+  const error = await Effect.runPromise(Effect.flip(allocate(project, input, {})));
+  expect(error._tag).toBe("LeaseConflict");
+
+  const replacement = await Effect.runPromise(inspectExternal(project, path, request.base));
+  const updated = { ...input, expectedIdentity: replacement.identity };
+  const lease = await Effect.runPromise(allocate(project, updated, {}));
+  expect(lease.identity).toBe(replacement.identity);
+});
 
 it(
   "isolates concurrent executions and resumes only the failed tree without resetting it",

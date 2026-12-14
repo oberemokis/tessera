@@ -6,7 +6,13 @@ import { Control, Decision, Operations, Plan, Start } from "./api/operations.ts"
 import { Blocked, type Key, LaunchInput, type Run, type Ticket } from "./core/guided.ts";
 import type { RunKey, Snapshot } from "./events/progress.ts";
 import { snapshot, subscribe } from "./events/subscription.ts";
-import { actGuided, type GuidedHost, readGuided, startGuided } from "./guided.ts";
+import {
+  actGuided,
+  type GuidedHost,
+  readGuided,
+  reconcileCancellation,
+  startGuided,
+} from "./guided.ts";
 import { progressSource } from "./local-progress.ts";
 import { permitted } from "./orchestration/guided.ts";
 import { decodeAuthority } from "./policies/approval.ts";
@@ -21,6 +27,7 @@ import {
   submitOnce,
 } from "./state/postgres-commands.ts";
 import { bindStartAccess, checkStartAccess } from "./state/postgres.ts";
+import { managedSlot } from "./workspace/allocation.ts";
 
 const Command = S.Union([Start, Decision, Control]);
 const decodeCommand = S.decodeUnknownEffect(Command, { onExcessProperty: "error" });
@@ -114,15 +121,19 @@ const settings = Effect.fn(function* (session: ClientSession, selection: typeof 
   return result;
 });
 
-const configuration = Effect.fn(function* (session: ClientSession, input: typeof Selection.Type) {
-  const { snapshot } = yield* settings(session, input);
-
+function publicSettings(snapshot: Run["definition"]["snapshot"]) {
   return {
     profile: snapshot.name,
     orchestrator: snapshot.profile.orchestrator,
     checks: snapshot.values["evaluation.checks"],
     responseLength: snapshot.values["output.responseLength"],
   };
+}
+
+const configuration = Effect.fn(function* (session: ClientSession, input: typeof Selection.Type) {
+  const { snapshot } = yield* settings(session, input);
+
+  return publicSettings(snapshot);
 });
 
 function status({ ticket, progress, definition }: Run) {
@@ -132,8 +143,14 @@ function status({ ticket, progress, definition }: Run) {
   return { ticket, phase: progress._tag, evidence };
 }
 
-function plan({ ticket, definition }: Run) {
-  const { snapshot, command, plan, base, approverId, expiresAt } = definition;
+function workspace({ external, command }: Run["definition"]) {
+  if (external) return { ownership: "external", id: external.identity } as const;
+
+  return { ownership: "managed", id: managedSlot(command.executionId) } as const;
+}
+
+function plan({ ticket, definition, progress }: Run): typeof Plan.Type {
+  const { snapshot, command, plan, base, approverId, expiresAt, inputEvidence } = definition;
 
   return {
     ticket,
@@ -142,8 +159,11 @@ function plan({ ticket, definition }: Run) {
     base,
     approverId,
     expiresAt,
-    profile: snapshot.name,
-    checks: snapshot.values["evaluation.checks"],
+    ...publicSettings(snapshot),
+    contextVersion: ticket.digest,
+    workspace: workspace(definition),
+    inputEvidence: inputEvidence ? { ownerId: command.actorId, digest: inputEvidence } : null,
+    pendingDecision: progress._tag === "waiting" ? "accept-plan" : null,
   };
 }
 
@@ -471,6 +491,9 @@ const submit = Effect.fn(function* (session: ClientSession, input: Command) {
   if (!ticket) return yield* Effect.fail(denied);
   if ("conflict" in ticket)
     return yield* Effect.fail({ _tag: "Conflict", reason: ticket.conflict } as const);
+
+  if ("action" in input && input.action === "cancel")
+    yield* reconcileCancellation(session.guided, ticket).pipe(Effect.mapError(commandFailure));
 
   return { requestId: input.requestId, ticket };
 });

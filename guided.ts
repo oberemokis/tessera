@@ -33,7 +33,15 @@ import {
   saveGuided,
   type Authority,
 } from "./state/postgres-guided.ts";
-import { allocate, withCheckout, type Lease, type Project } from "./workspace/allocation.ts";
+import {
+  allocate,
+  holdForSubmission,
+  inspectExternal,
+  retireExternal,
+  withCheckout,
+  type Lease,
+  type Project,
+} from "./workspace/allocation.ts";
 import { checkpoint } from "./workspace/checkpoint.ts";
 
 const Control = S.Literals(["approve", "reject", "cancel", "pause", "resume"]);
@@ -46,6 +54,8 @@ export type GuidedHost = {
   policy: () => Policy;
   authorize: Parameters<typeof beginGuided>[1];
   authority: Authority;
+  /** Advance atomically with every change to authority, registration, access or policy. */
+  authorizationRevision: () => bigint;
   service: Omit<Options, "directory" | "workspace">;
   test: (plan: ReturnType<typeof testPlan>) => Promise<unknown>;
 };
@@ -85,11 +95,22 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
   yield* access(host, launch.command, "start");
   if (!permitted(launch.snapshot, host.policy(), 0)) return yield* denied;
 
-  return yield* beginGuided(
-    { ...launch, registration: registration(host) },
-    host.authorize,
-    host.authority,
-  );
+  const { externalPath, ...proposal } = launch;
+  const registrationId = registration(host);
+
+  const external = externalPath
+    ? yield* inspectExternal(host.project, externalPath, launch.base).pipe(
+        Effect.mapError(() => drift),
+      )
+    : undefined;
+
+  const definition = {
+    ...proposal,
+    ...(external ? { external } : {}),
+    registration: registrationId,
+  };
+
+  return yield* beginGuided(definition, host.authorize, host.authority);
 });
 
 /** Load a committed cursor without reselecting a profile or relying on a chat session. */
@@ -109,14 +130,55 @@ export const actGuided = Effect.fn(function* (
   const ticket = yield* S.decodeUnknownEffect(Ticket, strict)(input);
   yield* access(host, ticket, action);
 
-  return yield* controlGuided(ticket, action, host.authority);
+  const run = yield* controlGuided(ticket, action, host.authority);
+  yield* retireCommitted(host, run);
+
+  return run;
 });
 
-function request({ command, base }: Launch) {
+function request({ command, base, external }: Launch) {
   const { taskId, executionId } = command;
+  const common = { taskId, executionId, base, setup: [] } as const;
 
-  return { taskId, executionId, base, setup: [], ownership: "managed", dirty: "reject" } as const;
+  if (!external) return { ...common, ownership: "managed", dirty: "reject" } as const;
+
+  return {
+    ...common,
+    ownership: "external",
+    dirty: "reject",
+    path: external.path,
+    expectedIdentity: external.identity,
+  } as const;
 }
+
+function restoreLease(definition: Launch, saved: Work["lease"]): Lease {
+  const allocation = request(definition);
+
+  return { ...saved, request: allocation, ownership: allocation.ownership, environment: {} };
+}
+
+const retireCommitted = Effect.fn(function* (host: GuidedHost, run: Run) {
+  const { definition, progress } = run;
+  if (!("retire" in progress) || !progress.retire) return;
+
+  // A client command can still roll back the guided savepoint with its receipt.
+  const sql = yield* SqlClient.SqlClient;
+  if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return;
+  if (registration(host) !== definition.registration) return yield* drift;
+
+  const lease = restoreLease(definition, progress.retire);
+  if (definition.external?.identity !== lease.identity) return yield* drift;
+
+  yield* retireExternal(host.project, lease).pipe(Effect.mapError(() => uncertain));
+});
+
+/** After the client receipt commits, reconcile its cancellation without advancing a pending stop. */
+export const reconcileCancellation = Effect.fn(function* (host: GuidedHost, ticket: Ticket) {
+  const key = yield* access(host, ticket, "cancel");
+  const run = yield* loadGuided(key);
+  if (run.ticket.digest !== ticket.digest || run.ticket.cursor !== ticket.cursor) return;
+  if (run.progress._tag === "cancelled") yield* retireCommitted(host, run);
+});
 
 const provision = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
   const pending = yield* saveGuided(run.ticket, { _tag: "allocating", grant });
@@ -175,9 +237,14 @@ const verify = Effect.fn(function* (
     catch: () => new Blocked({ reason: "Evidence" }),
   });
 
-  return yield* finishGuidedReview(pending.ticket, report, host.authority, () =>
+  const decision = yield* finishGuidedReview(pending.ticket, report, host.authority, () =>
     permitted(run.definition.snapshot, host.policy(), work.attempt - 1),
   );
+  if (decision.accepted) return decision.run;
+
+  yield* retireCommitted(host, decision.run);
+
+  return yield* denied;
 });
 
 function store(sql: SqlClient.SqlClient) {
@@ -195,21 +262,53 @@ function store(sql: SqlClient.SqlClient) {
   });
 }
 
-function submissionGuard(host: GuidedHost, run: Run, sql: SqlClient.SqlClient) {
-  return Effect.gen(function* () {
-    const { ticket, progress, definition } = run;
-    if (progress._tag !== "send" || definition.registration !== registration(host)) return false;
-    if (host.allow(ticket, "advance") !== true) return false;
+function canAdvance(host: GuidedHost, run: Run) {
+  return (
+    run.definition.registration === registration(host) && host.allow(run.ticket, "advance") === true
+  );
+}
 
-    return yield* claimGuided(ticket, host.authority, () => {
-      const policy = host.policy();
+const checkTarget = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  lease: Lease,
+  attempt: number,
+) {
+  if (!canAdvance(host, run)) return "access" as const;
 
-      return (
-        permitted(definition.snapshot, policy, progress.attempt - 1) &&
-        canSubmit(policy.capabilities)
-      );
-    });
-  }).pipe(
+  const held = yield* Effect.isSuccess(holdForSubmission(host.project, lease, attempt));
+
+  return held ? undefined : ("checkout" as const);
+});
+
+function promptRefusal(host: GuidedHost, run: Run, attempt: number, revision: bigint) {
+  if (!canAdvance(host, run)) return "access" as const;
+
+  const policy = host.policy();
+  if (!permitted(run.definition.snapshot, policy, attempt - 1) || !canSubmit(policy.capabilities))
+    return "policy" as const;
+
+  // Authority and capabilities must have been valid together across checkout inspection.
+  return host.authorizationRevision() === revision ? undefined : ("stale" as const);
+}
+
+const claimPrompt = Effect.fn(function* (host: GuidedHost, run: Run, lease: Lease) {
+  if (run.progress._tag !== "send") return false;
+
+  const { attempt } = run.progress;
+  const revision = host.authorizationRevision();
+  const inspect = canAdvance(host, run)
+    ? checkTarget(host, run, lease, attempt)
+    : Effect.succeed("access" as const);
+
+  return yield* claimGuided(run.ticket, host.authority, {
+    inspect,
+    refusal: () => promptRefusal(host, run, attempt, revision),
+  });
+});
+
+function submissionGuard(host: GuidedHost, run: Run, lease: Lease, sql: SqlClient.SqlClient) {
+  return claimPrompt(host, run, lease).pipe(
     Effect.provideService(SqlClient.SqlClient, sql),
     Effect.mapError(() => unknownOutcome),
   );
@@ -228,7 +327,7 @@ const runSession = Effect.fn(function* (
 
   const sql = yield* SqlClient.SqlClient;
   const options = { ...host.service, directory: lease.path, workspace: lease.identity };
-  const layer = openCode(options, submissionGuard(host, run, sql));
+  const layer = openCode(options, submissionGuard(host, run, lease, sql));
 
   return yield* advanceRuntime(run, work, policy.capabilities).pipe(
     Effect.provideService(GuidedWriter, store(sql)),
@@ -237,12 +336,7 @@ const runSession = Effect.fn(function* (
 });
 
 const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work, policy: Policy) {
-  const lease: Lease = {
-    ...work.lease,
-    request: request(run.definition),
-    ownership: "managed",
-    environment: {},
-  };
+  const lease = restoreLease(run.definition, work.lease);
 
   switch (work._tag) {
     case "checking":
@@ -271,7 +365,13 @@ export const stepGuided = Effect.fn(function* (host: GuidedHost, input: unknown)
   if (run.ticket.cursor !== ticket.cursor) return run.ticket;
 
   const { progress, definition } = run;
-  if (!("grant" in progress) || progress._tag === "paused") return ticket;
+  if (!("grant" in progress)) {
+    yield* retireCommitted(host, run);
+
+    return ticket;
+  }
+
+  if (progress._tag === "paused") return ticket;
   if (progress._tag === "allocating") return yield* uncertain;
   if (definition.registration !== registration(host)) return yield* drift;
 
@@ -280,6 +380,8 @@ export const stepGuided = Effect.fn(function* (host: GuidedHost, input: unknown)
     progress._tag === "ready"
       ? yield* provision(host, run, progress.grant)
       : yield* advanceWork(host, run, progress, policy);
+
+  yield* retireCommitted(host, next);
 
   return next.ticket;
 });

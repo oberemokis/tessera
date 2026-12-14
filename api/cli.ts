@@ -97,16 +97,18 @@ const decide = Command.make(
   }),
 );
 
-const cancel = Command.make(
-  "cancel",
-  ticket,
-  Effect.fn(function* (args) {
-    const payload = yield* input(Control, { schemaVersion: 1, action: "cancel", ...args });
-    const api = yield* client;
+function control(action: "pause" | "resume" | "cancel") {
+  return Command.make(
+    action,
+    ticket,
+    Effect.fn(function* (args) {
+      const payload = yield* input(Control, { schemaVersion: 1, action, ...args });
+      const api = yield* client;
 
-    yield* reply(api.control({ payload }));
-  }),
-);
+      yield* reply(api.control({ payload }));
+    }),
+  );
+}
 
 const evidence = Command.make(
   "evidence",
@@ -140,7 +142,9 @@ const cli = Command.make("tessera").pipe(
     inspect("plan").pipe(Command.withDescription("Inspect the frozen plan before deciding.")),
     follow.pipe(Command.withDescription("Stream run progress as JSON Lines.")),
     decide.pipe(Command.withDescription("Approve or reject the exact plan ticket.")),
-    cancel.pipe(Command.withDescription("Cancel the execution at the given ticket.")),
+    control("pause").pipe(Command.withDescription("Pause a ready execution.")),
+    control("resume").pipe(Command.withDescription("Resume a paused execution.")),
+    control("cancel").pipe(Command.withDescription("Cancel the execution at the given ticket.")),
     evidence.pipe(Command.withDescription("Retrieve evidence as base64 in JSON.")),
   ]),
 );
@@ -164,14 +168,22 @@ const presenter = CliOutput.layerPresenter({
       : Effect.void,
 });
 
-const main = Command.runWith(cli, { version: "1", renderErrors: false })(
-  process.argv.slice(2),
-).pipe(
-  Effect.catch(report),
-  Effect.provide(CliConfig.layer({ builtIns: [help] })),
-  Effect.provide(presenter),
-  Effect.provide(transport),
-  Effect.provide(NodeServices.layer),
-);
+/** Run the shared terminal commands after the host verifies its local binding. */
+export function runCli(verify: Effect.Effect<void, unknown>) {
+  const execute = Command.runWith(cli, { version: "1", renderErrors: false })(
+    process.argv.slice(2),
+  );
 
-NodeRuntime.runMain(main, { disableErrorReporting: true });
+  const main = verify.pipe(
+    Effect.andThen(execute),
+    Effect.catch(report),
+    Effect.provide(CliConfig.layer({ builtIns: [help] })),
+    Effect.provide(presenter),
+    Effect.provide(transport),
+    Effect.provide(NodeServices.layer),
+  );
+
+  NodeRuntime.runMain(main, { disableErrorReporting: true });
+}
+
+if (import.meta.main) runCli(Effect.void);

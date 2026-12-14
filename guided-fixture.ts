@@ -1,14 +1,76 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { Effect, Result } from "effect";
-import { type GuidedHost } from "./guided.ts";
-import { resolveRun } from "./orchestration/settings.ts";
+import { dirname, join } from "node:path";
+import { Effect, Result, Schedule } from "effect";
+import type { Run } from "./core/guided.ts";
+import type { GuidedHost } from "./guided.ts";
+import { targetFor } from "./orchestration/guided.ts";
+import { resolveRun, type Layer } from "./orchestration/settings.ts";
 import type { Authority } from "./state/postgres-guided.ts";
 import { resolveConfiguration } from "./workspace/configuration.ts";
 import { registerProject } from "./workspace/roots.ts";
-import type { Options } from "./runtime/opencode.ts";
+import { openCode, type Options } from "./runtime/opencode.ts";
+import { Reconciliation } from "./runtime/runtime.ts";
 
-export function launch(base: string, maxAttempts = 2) {
+/** Wait for the runtime outcome and idle history to agree without advancing the run. */
+export const completedSession = Effect.fn(function* (host: GuidedHost, run: Run) {
+  const work = run.progress;
+  if (work._tag !== "interrupt" && work._tag !== "observe") throw Error("Expected pending work");
+
+  const target = yield* targetFor(run, work);
+  const layer = openCode({
+    ...host.service,
+    directory: work.lease.path,
+    workspace: work.lease.identity,
+  });
+  const query = Effect.gen(function* () {
+    const resolver = yield* Reconciliation;
+
+    return yield* resolver.reconcile({ target, session: work.session });
+  });
+
+  const result = yield* query.pipe(
+    Effect.repeat({
+      while: (r) => r.state === "running" || r.state === "unknown",
+      times: 50,
+      schedule: Schedule.spaced(100),
+    }),
+    Effect.provide(layer),
+  );
+  if (result.state !== "completed") throw Error(`Expected completed session, got ${result.state}`);
+
+  return result.reference;
+});
+
+/** Initialize the isolated OpenCode service checkout at a known clean revision. */
+export function repository(cwd: string, contents: string) {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: dirname(cwd), GIT_CONFIG_NOSYSTEM: "1" },
+      encoding: "utf8",
+    }).trim();
+
+  git("init", "-q");
+  writeFileSync(join(cwd, ".gitignore"), "/.tessera/local/\n");
+  writeFileSync(join(cwd, "fixture.txt"), contents);
+
+  git("add", ".gitignore", "fixture.txt", "opencode.jsonc");
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "fixture",
+  );
+
+  return git("rev-parse", "HEAD");
+}
+
+export function launch(base: string, maxAttempts = 2, ...preferences: Layer[]) {
   const config = {
     version: 1,
     defaultProfile: "guided",
@@ -30,7 +92,9 @@ export function launch(base: string, maxAttempts = 2) {
   const [source] = Result.getOrThrow(resolveConfiguration(files));
   if (!source) throw Error("Missing test configuration");
 
-  const snapshot = Result.getOrThrow(resolveRun([{ ...source, kind: "project" }], {}));
+  const snapshot = Result.getOrThrow(
+    resolveRun([{ ...source, kind: "project" }, ...preferences], {}),
+  );
 
   return {
     command: {
@@ -120,6 +184,7 @@ export async function client(service: Options, approver = false): Promise<Guided
     policy,
     test: check,
     authority: authority(approver),
+    authorizationRevision: () => 0n,
     allow: (key) => key.projectId === "PROJECT-a",
     authorize: ({ actorId, projectId, taskId }) =>
       Effect.succeed({

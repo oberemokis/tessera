@@ -30,7 +30,8 @@ export function permitsDirectory(
   return info.uid === owner && (info.mode & forbidden) === 0 && (info.mode & 0o700) === 0o700;
 }
 
-async function inspect(path: string, privateOnly: boolean) {
+/** Check the owner, write permissions and platform ACL of a checkout or private root. */
+export async function verifyDirectory(path: string, privateOnly: boolean) {
   const info = await lstat(path);
 
   if (!info.isDirectory() || !permitsDirectory(info, process.geteuid?.(), privateOnly))
@@ -41,7 +42,7 @@ async function inspect(path: string, privateOnly: boolean) {
 
 async function missing(path: string, privateOnly: boolean) {
   try {
-    await inspect(path, privateOnly);
+    await verifyDirectory(path, privateOnly);
     return false;
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
@@ -66,7 +67,7 @@ async function prepare(root: string) {
 
   for (const path of pending) {
     await mkdir(path, { mode: 0o700 });
-    await inspect(path, true);
+    await verifyDirectory(path, true);
   }
 
   return Object.freeze({ root, local, state, worktrees });
@@ -82,8 +83,8 @@ export function provision(project: Awaited<ReturnType<typeof identify>>, start: 
   return Effect.tryPromise({
     try: async () => {
       await verifyCheckout(project, start);
-      await inspect(project.root, false);
-      await inspect(project.common, false);
+      await verifyDirectory(project.root, false);
+      await verifyDirectory(project.common, false);
 
       return prepare(project.root);
     },

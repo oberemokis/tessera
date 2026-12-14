@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, type Scope } from "effect";
 import { SqlClient } from "effect/sql";
 import { RuntimeFailure, type Target } from "./runtime.ts";
 
@@ -15,8 +15,8 @@ export const migrateOperations = Effect.gen(function* () {
 
 export const uncertain = new RuntimeFailure({ reason: "UnknownOutcome" });
 
-/** A claim may commit application intent or a denial audit in the submission transaction. */
-export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure>;
+/** Guard resources remain live through the commit of a claim or its denial audit. */
+export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure, Scope.Scope>;
 
 /** The creation and submission fences must commit before their network calls. */
 export function operations(sql: SqlClient.SqlClient) {
@@ -80,7 +80,10 @@ export function operations(sql: SqlClient.SqlClient) {
     return Effect.gen(function* () {
       yield* ensureCommitted;
 
-      const accepted = yield* sql.withTransaction(claim).pipe(Effect.mapError(() => uncertain));
+      // Enclose the transaction itself so a guard cannot unlock a writer before commit.
+      const accepted = yield* Effect.scoped(sql.withTransaction(claim)).pipe(
+        Effect.mapError(() => uncertain),
+      );
       if (!accepted) return yield* new RuntimeFailure({ reason: "Denied" });
     });
   }

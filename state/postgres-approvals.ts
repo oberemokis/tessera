@@ -153,27 +153,51 @@ export const replayDenial = Effect.fn(function* <E>(
   return yield* invalidReason(input, facts.value);
 });
 
-const evaluate = Effect.fn(function* (input: Approval, facts: Facts, prior: Stored | undefined) {
+/** Keep resources acquired after authority resolution until the caller's claim settles. */
+export type GrantChecks<R> = {
+  inspect: Effect.Effect<"checkout" | "access" | undefined, never, R>;
+  refusal: () => "access" | "policy" | "stale" | undefined;
+};
+
+const evaluate = Effect.fn(function* <R>(
+  input: Approval,
+  facts: Facts,
+  prior: Stored | undefined,
+  checks?: GrantChecks<R>,
+) {
   const rejected = guard(input, facts, prior);
   if (rejected) return { result: "denied", reason: rejected } as const;
 
+  // Inspection may outlast the grant. Revocation takes precedence over a local refusal.
+  const target = checks ? yield* checks.inspect : undefined;
   const reason = yield* invalidReason(input, facts);
 
-  if (!reason) return yield* apply(input, prior);
+  if (reason) {
+    if (prior) yield* transition(input.scope, "revoked");
 
-  if (prior) yield* transition(input.scope, "revoked");
+    return {
+      result: "denied",
+      reason,
+      revoked: prior !== undefined,
+      operationId: prior?.operation_id ?? undefined,
+    } as const;
+  }
 
-  return {
-    result: "denied",
-    reason,
-    revoked: prior !== undefined,
-    operationId: prior?.operation_id ?? undefined,
-  } as const;
+  const refusal = target ?? checks?.refusal();
+  if (refusal)
+    return {
+      result: "denied",
+      reason: refusal,
+      operationId: prior?.operation_id ?? undefined,
+    } as const;
+
+  return yield* apply(input, prior);
 });
 
-const recordDecision = Effect.fn("Approval.decide")(function* <E>(
+const recordDecision = Effect.fn("Approval.decide")(function* <E, R = never>(
   raw: unknown,
   resolve: Effect.Effect<unknown, E>,
+  checks?: GrantChecks<R>,
 ) {
   const input = yield* decodeApproval(raw);
   const sql = yield* SqlClient.SqlClient;
@@ -185,7 +209,7 @@ const recordDecision = Effect.fn("Approval.decide")(function* <E>(
 
       const prior = permitted(input, facts) ? yield* lookup(input.scope) : undefined;
 
-      const decision: Decision = yield* evaluate(input, facts, prior);
+      const decision: Decision = yield* evaluate(input, facts, prior, checks);
       yield* audit(input, facts, prior, decision);
 
       return decision;
@@ -206,12 +230,13 @@ export const decideApproval = Effect.fn(function* <E>(
 });
 
 /** Distinguish a new revocation from observing a gate that was already closed. */
-export const verifyGrant = Effect.fn(function* <E>(
+export const verifyGrant = Effect.fn(function* <E, R = never>(
   scope: Scope,
   grant: string,
   resolve: Effect.Effect<unknown, E>,
+  checks?: GrantChecks<R>,
 ) {
-  const decision = yield* recordDecision({ scope, event: "retry" }, resolve);
+  const decision = yield* recordDecision({ scope, event: "retry" }, resolve, checks);
   if (decision.revoked) return "revoked" as const;
 
   return decision.result === "valid" && decision.operationId === grant

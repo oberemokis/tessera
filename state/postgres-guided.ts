@@ -6,6 +6,7 @@ import {
   Launch,
   Progress,
   control,
+  withRetirement,
   type Key,
   type Ticket,
   type Run,
@@ -13,7 +14,12 @@ import {
 import { OperationId } from "../core/vocabulary.ts";
 import { decodeAuthority, permitted, type Approval } from "../policies/approval.ts";
 import { commitStart, type StartReceipt } from "./postgres.ts";
-import { decideApproval, replayDenial, verifyGrant } from "./postgres-approvals.ts";
+import {
+  decideApproval,
+  replayDenial,
+  verifyGrant,
+  type GrantChecks,
+} from "./postgres-approvals.ts";
 import { pinEvidence, requireEvidence, storeArtifact } from "./postgres-artifacts.ts";
 import { lockRun, publish, scopeFor } from "./guided-journal.ts";
 
@@ -95,19 +101,24 @@ const approval = Effect.fn(function* (run: Run, event: Approval["event"], resolv
 
 const append = Effect.fn(function* (run: Run, next: Progress, report?: Uint8Array) {
   const sql = yield* SqlClient.SqlClient;
-  const progress = yield* S.decodeUnknownEffect(Progress, strict)(next);
+  const progress = yield* S.decodeUnknownEffect(Progress, strict)(withRetirement(run, next));
   const { projectId, runId } = run.ticket;
   const ticket = { ...run.ticket, cursor: run.ticket.cursor + 1 };
   const updated = { ...run, ticket, progress };
   const actor = run.definition.command;
 
+  const input = run.definition.inputEvidence;
   const ref = report ? yield* storeArtifact(actor, report, 0) : undefined;
   if (progress._tag === "succeeded" && ref?.digest !== progress.evidence)
     return yield* new Blocked({ reason: "Evidence" });
-  if (ref) yield* requireEvidence(actor, [ref]);
+
+  // Pin the owner's review input with the approval request, separately from the final report.
+  const evidence =
+    progress._tag === "waiting" && input ? { ownerId: actor.actorId, digest: input } : ref;
+  if (evidence) yield* requireEvidence(actor, [evidence]);
 
   const sequence = yield* publish(updated, run.progress);
-  if (ref) yield* pinEvidence(actor, sequence, [ref]);
+  if (evidence) yield* pinEvidence(actor, sequence, [evidence]);
 
   yield* sql`insert into tessera_guided_steps values(${projectId},${runId},${ticket.cursor},
  ${JSON.stringify(progress)}::jsonb,${ref?.digest ?? null})`;
@@ -175,13 +186,10 @@ const acceptedRun = Effect.fn(function* (result: Run | RecordedDenial | undefine
   return result;
 });
 
-const commitDecision = Effect.fn(function* <E, R>(
-  decision: Effect.Effect<Run | RecordedDenial | undefined, E, R>,
-) {
+const commitDecision = Effect.fn(function* <A, E, R>(decision: Effect.Effect<A, E, R>) {
   const sql = yield* SqlClient.SqlClient;
-  const result = yield* sql.withTransaction(decision);
 
-  return yield* acceptedRun(result);
+  return yield* sql.withTransaction(decision);
 });
 
 /** Start, freeze the selected plan and open its approval in one commit. */
@@ -197,26 +205,45 @@ export const beginGuided = Effect.fn(function* (
   return yield* acceptedRun(result);
 });
 
-const checkGrant = Effect.fn(function* (run: Run, resolve: Authority) {
+const refuseIdentity = Effect.fn(function* (scope: Approval["scope"]) {
+  const sql = yield* SqlClient.SqlClient;
+
+  // Only the persisted run identifies the request. No ACTOR- identity was verified.
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${scope.projectId},${scope.requestId},'unresolved','approval','redacted','redacted',
+ 'retry','denied','forbidden')`;
+
+  return "denied" as const;
+});
+
+const checkGrant = Effect.fn(function* <R = never>(
+  run: Run,
+  resolve: Authority,
+  checks?: GrantChecks<R>,
+) {
   if (!("grant" in run.progress)) return "denied" as const;
 
   const scope = yield* scopeFor(run);
 
-  return yield* verifyGrant(scope, run.progress.grant, resolve(scope, "retry"));
+  return yield* verifyGrant(scope, run.progress.grant, resolve(scope, "retry"), checks).pipe(
+    Effect.catchIf(
+      (error) => error instanceof Blocked && error.reason === "Denied",
+      () => refuseIdentity(scope),
+    ),
+  );
 });
 
 /** Run inside the adapter's claim transaction, after remote checks and before prompt I/O. */
-export const claimGuided = Effect.fn(function* (
+export const claimGuided = Effect.fn(function* <R>(
   ticket: Ticket,
   resolve: Authority,
-  allowsSubmission: () => boolean,
+  checks: GrantChecks<R>,
 ) {
   const run = yield* current(ticket);
   if (run.progress._tag !== "send") return yield* stale;
 
-  // Return a decision so rejection commits revocation and its audit without a submission.
-  if ((yield* checkGrant(run, resolve)) !== "valid") return false;
-  if (!allowsSubmission()) return false;
+  const grant = yield* checkGrant(run, resolve, checks);
+  if (grant !== "valid") return false;
 
   yield* append(run, { ...run.progress, _tag: "observe" });
 
@@ -329,7 +356,9 @@ export const controlGuided = Effect.fn(function* (
   action: Action,
   resolve: Authority,
 ) {
-  return yield* commitDecision(decide(ticket, action, resolve));
+  const decision = yield* commitDecision(decide(ticket, action, resolve));
+
+  return yield* acceptedRun(decision);
 });
 
 /** Revalidate the consumed grant before scheduling work, including corrections. */
@@ -337,7 +366,13 @@ export const recheckGuided = Effect.fn(function* (run: Run, resolve: Authority) 
   if ((yield* checkGrant(run, resolve)) !== "valid") return yield* denied;
 });
 
-/** A returned check must either commit its report or record a confirmed loss of authority. */
+const failedReview = Effect.fn(function* (run: Run, reason: "approval" | "policy") {
+  const failed = yield* append(run, { _tag: "failed", reason });
+
+  return { accepted: false, run: failed } as const;
+});
+
+/** Return the committed state even on denial so the host can retire a terminal writer. */
 export const finishGuidedReview = Effect.fn(function* (
   ticket: Ticket,
   report: { progress: Progress; bytes: Uint8Array },
@@ -348,18 +383,16 @@ export const finishGuidedReview = Effect.fn(function* (
   if (run.progress._tag !== "checking") return yield* stale;
 
   if ((yield* checkGrant(run, resolve)) !== "valid") {
-    if (yield* revokedPlan(run)) yield* append(run, { _tag: "failed", reason: "approval" });
+    if (yield* revokedPlan(run)) return yield* failedReview(run, "approval");
 
-    return undefined;
+    return { accepted: false, run } as const;
   }
 
-  if (!allowsReview()) {
-    yield* append(run, { _tag: "failed", reason: "policy" });
+  if (!allowsReview()) return yield* failedReview(run, "policy");
 
-    return undefined;
-  }
+  const reviewed = yield* append(run, report.progress, report.bytes);
 
-  return yield* append(run, report.progress, report.bytes);
+  return { accepted: true, run: reviewed } as const;
 }, commitDecision);
 
 /** Internal writer: fence each transition on its original cursor. */

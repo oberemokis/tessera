@@ -1,48 +1,25 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Redacted, Schedule } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import type { Run, Ticket } from "./core/guided.ts";
+import { Blocked, type Ticket } from "./core/guided.ts";
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "./guided.ts";
-import { client, launch } from "./guided-fixture.ts";
-import { targetFor } from "./orchestration/guided.ts";
-import { Reconciliation } from "./runtime/runtime.ts";
-import { openCode, type Options } from "./runtime/opencode.ts";
+import { client, completedSession, launch, repository } from "./guided-fixture.ts";
+import { control, listen, owner } from "./local-api-fixture.ts";
+import type { Options } from "./runtime/opencode.ts";
 import { migrateOperations } from "./runtime/operations.ts";
 import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
-import { migrateGuided } from "./state/postgres-guided.ts";
+import { claimGuided, migrateGuided } from "./state/postgres-guided.ts";
+import { allocate, renew } from "./workspace/allocation.ts";
+import { git } from "./workspace/git-root.ts";
 
-function repository(cwd: string, contents: string) {
-  const git = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd,
-      env: { PATH: process.env.PATH, HOME: dirname(cwd), GIT_CONFIG_NOSYSTEM: "1" },
-      encoding: "utf8",
-    }).trim();
-
-  git("init", "-q");
-  writeFileSync(join(cwd, ".gitignore"), "/.tessera/local/\n");
-  writeFileSync(join(cwd, "fixture.txt"), contents);
-
-  git("add", ".gitignore", "fixture.txt", "opencode.jsonc");
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=test@example.invalid",
-    "commit",
-    "-qm",
-    "fixture",
-  );
-
-  return git("rev-parse", "HEAD");
-}
+type Service = Parameters<Parameters<typeof fixture>[0]>[0];
 
 const worker = fileURLToPath(new URL("./guided-worker.ts", import.meta.url));
 
@@ -68,35 +45,6 @@ async function restart(
 
   return code;
 }
-
-const completedSession = Effect.fn(function* (host: GuidedHost, run: Run) {
-  const work = run.progress;
-  if (work._tag !== "interrupt" && work._tag !== "observe") throw Error("Expected pending work");
-
-  const target = yield* targetFor(run, work);
-  const layer = openCode({
-    ...host.service,
-    directory: work.lease.path,
-    workspace: work.lease.identity,
-  });
-  const query = Effect.gen(function* () {
-    const resolver = yield* Reconciliation;
-
-    return yield* resolver.reconcile({ target, session: work.session });
-  });
-
-  const result = yield* query.pipe(
-    Effect.repeat({
-      while: (r) => r.state === "running" || r.state === "unknown",
-      times: 50,
-      schedule: Schedule.spaced(100),
-    }),
-    Effect.provide(layer),
-  );
-  if (result.state !== "completed") throw Error(`Expected completed session, got ${result.state}`);
-
-  return result.reference;
-});
 
 const receipts = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -238,6 +186,10 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
   function settle(host: GuidedHost, ticket: Ticket) {
     const tick = Effect.gen(function* () {
       const current = yield* readGuided(host, ticket);
+
+      // OpenCode publishes idle history and the session outcome separately.
+      if (current.progress._tag === "observe") yield* completedSession(host, current);
+
       yield* stepGuided(host, current.ticket);
 
       return yield* readGuided(host, ticket);
@@ -347,6 +299,302 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     }, "complete");
   }, 60000);
 
+  async function externalRun(options: Options) {
+    const base = repository(options.directory, "approved");
+    const path = join(dirname(options.directory), "linked");
+    await git(options.directory, "worktree", "add", "--detach", path, base);
+
+    const host = await client(options);
+    await migrateDatabase();
+
+    const proposal = { ...launch(base), externalPath: path };
+    const first = await database().runPromise(startGuided(host, proposal));
+    const ready = await approve(options, first.ticket);
+    const open = await step(host, ready.ticket);
+
+    const next = {
+      taskId: proposal.command.taskId,
+      executionId: "EXEC-two",
+      ownership: "external",
+      dirty: "preserve",
+      base,
+      path,
+      setup: [],
+    };
+
+    return { host, path, open, acquire: allocate(host.project, next, {}) };
+  }
+
+  type ExternalRun = Awaited<ReturnType<typeof externalRun>>;
+
+  async function changeCheckout(path: string, change: "HEAD" | "contents") {
+    if (change === "contents") {
+      await writeFile(join(path, "fixture.txt"), "local edit");
+
+      return;
+    }
+
+    await git(
+      path,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "changed",
+      "--allow-empty",
+    );
+  }
+
+  function duringLookup(host: GuidedHost, change: () => Promise<void>): GuidedHost {
+    let pending = true;
+
+    const lookup: typeof fetch = async (input, init) => {
+      const response = await (host.service.fetch ?? fetch)(input, init);
+      if (pending) {
+        pending = false;
+        await change();
+      }
+
+      return response;
+    };
+
+    return { ...host, service: { ...host.service, fetch: lookup } };
+  }
+
+  test.each(["HEAD", "contents"] as const)(
+    "refuse external %s drift during runtime lookup before the first prompt",
+    async (change) => {
+      await fixture(async (service) => {
+        const { host, open, path } = await externalRun(service.options);
+        const send = await step(host, open);
+        const changed = duringLookup(host, () => changeCheckout(path, change));
+
+        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
+        await expectUnsent(host, send, service);
+      });
+    },
+    60000,
+  );
+
+  function duringGrant(host: GuidedHost, change: Effect.Effect<unknown, Blocked>): GuidedHost {
+    let lookedUp = false;
+    const remote = duringLookup(host, async () => {
+      lookedUp = true;
+    });
+
+    return {
+      ...remote,
+      authority: (scope, event) => {
+        const facts = host.authority(scope, event);
+        if (!lookedUp || event !== "retry") return facts;
+
+        return Effect.andThen(change, facts);
+      },
+    };
+  }
+
+  async function rotateWriter({ host, open }: ExternalRun) {
+    const { definition, progress } = await read(host, open);
+    if (!("lease" in progress) || !definition.external) throw Error("Missing external writer");
+
+    const { taskId, executionId } = definition.command;
+    const request = {
+      taskId,
+      executionId,
+      base: definition.base,
+      setup: [],
+      ownership: "external",
+      dirty: "reject",
+      path: definition.external.path,
+      expectedIdentity: definition.external.identity,
+    } as const;
+
+    return renew(host.project, {
+      ...progress.lease,
+      request,
+      ownership: request.ownership,
+      environment: {},
+    });
+  }
+
+  async function changeDuringGrant(run: ExternalRun, change: "HEAD" | "contents" | "generation") {
+    const edit =
+      change === "generation"
+        ? Effect.orDie(await rotateWriter(run))
+        : Effect.promise(() => changeCheckout(run.path, change));
+
+    return duringGrant(run.host, edit);
+  }
+
+  test.each(["HEAD", "contents", "generation"] as const)(
+    "reject external %s drift during final grant resolution",
+    async (change) => {
+      await fixture(async (service) => {
+        const run = await externalRun(service.options);
+        const send = await step(run.host, run.open);
+        const changed = await changeDuringGrant(run, change);
+
+        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
+        await expectUnsent(run.host, send, service);
+        expect(await database().runPromise(denials)).toEqual([
+          { event: "retry", reason: "checkout" },
+        ]);
+      });
+    },
+    60000,
+  );
+
+  async function stillReserved({ acquire }: ExternalRun) {
+    expect(await Effect.runPromise(Effect.flip(acquire))).toMatchObject({ _tag: "LeaseConflict" });
+  }
+
+  async function verifyReassignment({ host, path, acquire }: ExternalRun, ticket: Ticket) {
+    const next = await Effect.runPromise(acquire);
+    expect(next.path).toBe(path);
+
+    expect(await step(host, ticket)).toEqual(ticket);
+    const renewed = await Effect.runPromise(renew(host.project, next));
+    expect(renewed.generation).not.toBe(next.generation);
+  }
+
+  function cancelTransaction({ host, open }: ExternalRun, rollback: boolean) {
+    return database().runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const cancel = Effect.gen(function* () {
+          const run = yield* actGuided(host, open, "cancel");
+          if (rollback) return yield* Effect.fail("rollback");
+
+          return run;
+        });
+
+        return yield* sql.withTransaction(cancel);
+      }),
+    );
+  }
+
+  test("recover external writer release after committed cancellation before session creation", async () => {
+    await fixture(async (service) => {
+      const run = await externalRun(service.options);
+      const note = join(run.path, "user-note");
+      await writeFile(note, "keep");
+
+      await expect(cancelTransaction(run, true)).rejects.toBe("rollback");
+      expect((await read(run.host, run.open)).progress._tag).toBe("open");
+      await stillReserved(run);
+
+      // Simulate losing the response after the outer command transaction committed.
+      const cancelled = await cancelTransaction(run, false);
+      await reconnect();
+      expect(await step(run.host, cancelled.ticket)).toEqual(cancelled.ticket);
+
+      await verifyReassignment(run, cancelled.ticket);
+      expect(await readFile(note, "utf8")).toBe("keep");
+      expect((await database().runPromise(receipts)).journal.at(-1)).toBe("ExecutionCancelled");
+      expect(service.prompts()).toBe(0);
+    });
+  }, 60000);
+
+  test("return the external checkout on API cancellation and preserve its next writer on replay", async () => {
+    await fixture(async (service) => {
+      const run = await externalRun(service.options);
+      const binding = { ...owner, guided: run.host, allow: () => true, prepare: () => Effect.void };
+
+      const cancel = Effect.gen(function* () {
+        const api = yield* listen(binding);
+
+        return yield* api.control({ payload: control(run.open, "cancel") });
+      }).pipe(Effect.scoped);
+
+      const first = await database().runPromise(cancel);
+      const next = await Effect.runPromise(run.acquire);
+
+      expect(await database().runPromise(cancel)).toEqual(first);
+      expect((await read(run.host, first.ticket)).progress._tag).toBe("cancelled");
+      await Effect.runPromise(renew(run.host.project, next));
+    });
+  }, 60000);
+
+  async function competeAtCommit(run: ExternalRun) {
+    const rotate = await rotateWriter(run);
+    const outcomes: string[] = [];
+    const compete = Effect.gen(function* () {
+      const result = yield* Effect.result(rotate);
+
+      outcomes.push(result._tag === "Failure" ? result.failure._tag : "renewed");
+    });
+
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    // Compete as soon as the outer transaction commits, before the adapter sends the prompt.
+    return { host: duringGrant(run.host, sql.afterCommit(compete)), outcomes };
+  }
+
+  const interruptSubmission = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`create function stop_submission() returns trigger language plpgsql as $$
+      begin raise exception 'abort submission'; end $$`;
+    yield* sql`create trigger stop_submission before update on tessera_opencode
+      for each row when (new.submitted) execute function stop_submission()`;
+  });
+
+  test("release the checkout lock on rollback without submitting the prompt", async () => {
+    await fixture(async (service) => {
+      const run = await externalRun(service.options);
+      const send = await step(run.host, run.open);
+      const rotate = await rotateWriter(run);
+      await database().runPromise(interruptSubmission);
+
+      await expect(step(run.host, send)).rejects.toMatchObject({
+        _tag: "RuntimeFailure",
+        reason: "UnknownOutcome",
+      });
+      await expectUnsent(run.host, send, service);
+
+      const next = await Effect.runPromise(rotate);
+      expect(next.path).toBe(run.path);
+    });
+  }, 60000);
+
+  test("hold the external writer until the submitted prompt drains", async () => {
+    await fixture(async (service) => {
+      const run = await externalRun(service.options);
+      const send = await step(run.host, run.open);
+      const probe = await competeAtCommit(run);
+      const observe = await step(probe.host, send);
+      expect(probe.outcomes).toEqual(["LeaseConflict"]);
+      await service.waitForRequest();
+
+      const requested = await act(run.host, observe, "cancel");
+      expect(requested.progress._tag).toBe("interrupt");
+      await stillReserved(run);
+
+      const done = await settle(run.host, requested.ticket);
+      expect(done.progress._tag).toBe("cancelled");
+      await verifyReassignment(run, done.ticket);
+      expect(service.prompts()).toBe(1);
+    });
+  }, 60000);
+
+  test("retain external edits for a correction and release only after final review", async () => {
+    await fixture(async (service) => {
+      const run = await externalRun(service.options);
+      const send = await step(run.host, run.open);
+      const observe = await step(run.host, send);
+      await changeCheckout(run.path, "contents");
+
+      const done = await settle(run.host, observe);
+      expect(done.progress).toMatchObject({ _tag: "failed", reason: "exhausted" });
+      expect(service.prompts()).toBe(2);
+
+      await verifyReassignment(run, done.ticket);
+      expect(await readFile(join(run.path, "fixture.txt"), "utf8")).toBe("local edit");
+    }, "complete");
+  }, 60000);
+
   async function prepareSubmission(options: Options) {
     const { first, host } = await begin(options);
     const ready = await approve(options, first.ticket);
@@ -382,36 +630,40 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     return yield* sql`select event, reason from tessera_audit where result='denied' order by id`;
   });
 
+  function changeAfterCheck(host: GuidedHost, reason: "approval" | "policy", attempts: string[]) {
+    const restricted = revoked(host);
+
+    return {
+      ...host,
+      test: async (plan) => {
+        const result = await host.test(plan);
+        attempts.push(plan.trial);
+
+        return result;
+      },
+      authority: (scope, event) => {
+        const current = attempts.length && reason === "approval" ? restricted : host;
+
+        return current.authority(scope, event);
+      },
+      policy: () => (attempts.length ? restricted : host).policy(),
+    } satisfies GuidedHost;
+  }
+
   test.each(["approval", "policy"] as const)(
-    "finish a returned check if %s changes before the report is committed",
+    "finish a returned check and release the external writer if %s changes before commit",
     async (reason) => {
       await fixture(async (service) => {
-        const { first, host } = await begin(service.options);
-        const ready = await approve(service.options, first.ticket);
+        const run = await externalRun(service.options);
         const attempts: string[] = [];
+        const changed = changeAfterCheck(run.host, reason, attempts);
 
-        const changed: GuidedHost = {
-          ...host,
-          test: async (plan) => {
-            const result = await host.test(plan);
-            attempts.push(plan.trial);
-
-            return result;
-          },
-          authority: (scope, event) =>
-            (attempts.length && reason === "approval" ? revoked(host) : host).authority(
-              scope,
-              event,
-            ),
-          policy: () => (attempts.length ? revoked(host) : host).policy(),
-        };
-
-        await expect(settle(changed, ready.ticket)).rejects.toMatchObject({ reason: "Denied" });
+        await expect(settle(changed, run.open)).rejects.toMatchObject({ reason: "Denied" });
         await reconnect();
 
-        const done = await read(host, ready.ticket);
-        expect(done.progress).toEqual({ _tag: "failed", reason });
-        expect(await step(host, done.ticket)).toEqual(done.ticket);
+        const done = await read(run.host, run.open);
+        expect(done.progress).toMatchObject({ _tag: "failed", reason });
+        await verifyReassignment(run, done.ticket);
 
         const proof = await database().runPromise(receipts);
         expect(proof.journal.at(-1)).toBe("ExecutionFailed");
@@ -463,6 +715,170 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
       expect(service.calls()).toBe(0);
     });
   }, 30000);
+
+  async function expectUnsent(host: GuidedHost, send: Ticket, service: Service) {
+    await reconnect();
+
+    expect(await read(host, send)).toMatchObject({ ticket: send, progress: { _tag: "send" } });
+    expect((await database().runPromise(receipts)).submissions).toEqual([]);
+    expect(service.prompts()).toBe(0);
+    expect(service.calls()).toBe(0);
+  }
+
+  function restrictDuringGrant(host: GuidedHost, reason: "access" | "policy"): GuidedHost {
+    let restricted = false;
+    const remote = duringGrant(
+      host,
+      Effect.sync(() => {
+        restricted = true;
+      }),
+    );
+
+    return {
+      ...remote,
+      authorizationRevision: () => (restricted ? 1n : 0n),
+      allow: (key, action) =>
+        !(restricted && reason === "access" && action === "advance") && host.allow(key, action),
+      policy: () => (restricted && reason === "policy" ? revoked(host) : host).policy(),
+    };
+  }
+
+  test.each(["access", "policy"] as const)(
+    "deny dispatch when host %s changes during final grant resolution",
+    async (reason) => {
+      await fixture(async (service) => {
+        const { host, send } = await prepareSubmission(service.options);
+        const changed = restrictDuringGrant(host, reason);
+
+        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
+        await expectUnsent(host, send, service);
+        expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason }]);
+      });
+    },
+    60000,
+  );
+
+  function changingAssignment(host: GuidedHost): GuidedHost {
+    let revision = 0n;
+    let resolved = false;
+    const remote = duringLookup(host, async () => {
+      revision = 1n;
+    });
+
+    const authority: GuidedHost["authority"] = (scope, event) =>
+      Effect.gen(function* () {
+        const current = revision === 2n ? { ...scope, approverId: scope.actorId } : scope;
+
+        const facts = yield* host.authority(current, event);
+        resolved = revision === 1n;
+
+        return facts;
+      });
+
+    const allow: GuidedHost["allow"] = (key, action) => {
+      // Only the replacement assignment has dispatch after the lookup.
+      if (resolved && action === "advance") revision = 2n;
+
+      return host.allow(key, action);
+    };
+
+    return {
+      ...remote,
+      authorizationRevision: () => revision,
+      authority,
+      allow,
+      policy: () => (revision === 1n ? revoked(host) : host).policy(),
+    };
+  }
+
+  test("reject an assignment and dispatch capability from different revisions", async () => {
+    await fixture(async (service) => {
+      const { host, send } = await prepareSubmission(service.options);
+
+      await expect(step(changingAssignment(host), send)).rejects.toMatchObject({
+        _tag: "RuntimeFailure",
+        reason: "Denied",
+      });
+
+      await expectUnsent(host, send, service);
+      expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason: "stale" }]);
+    });
+  }, 60000);
+
+  const refusedIdentities = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select project_id, request_id, actor_id, event, reason, operation_id, target
+      from tessera_audit where result='denied'`;
+  });
+
+  test("record a refused dispatch identity without attributing it to the owner", async () => {
+    await fixture(async (service) => {
+      const { host, send } = await prepareSubmission(service.options);
+      const refused = duringGrant(host, Effect.fail(new Blocked({ reason: "Denied" })));
+
+      await expect(step(refused, send)).rejects.toMatchObject({
+        _tag: "RuntimeFailure",
+        reason: "Denied",
+      });
+
+      await expectUnsent(host, send, service);
+      expect(await database().runPromise(refusedIdentities)).toEqual([
+        {
+          project_id: "PROJECT-a",
+          request_id: "REQUEST-first",
+          actor_id: "unresolved",
+          event: "retry",
+          reason: "forbidden",
+          operation_id: null,
+          target: "redacted",
+        },
+      ]);
+    });
+  }, 60000);
+
+  test("keep an uncertain identity lookup distinct from an explicit refusal", async () => {
+    await fixture(async (service) => {
+      const { host, send } = await prepareSubmission(service.options);
+      const failed = duringGrant(host, Effect.fail(new Blocked({ reason: "Uncertain" })));
+
+      await expect(step(failed, send)).rejects.toMatchObject({
+        _tag: "RuntimeFailure",
+        reason: "UnknownOutcome",
+      });
+
+      await expectUnsent(host, send, service);
+      expect(await database().runPromise(denials)).toEqual([]);
+    });
+  }, 60000);
+
+  const expireDuringInspection = Effect.fn(function* (host: GuidedHost, send: Ticket) {
+    const sql = yield* SqlClient.SqlClient;
+
+    // Only the inspection switches this transaction's clock beyond the grant.
+    yield* sql`create function public.clock_timestamp() returns timestamptz language sql
+      as $$ select '2100-01-01'::timestamptz $$`;
+
+    const inspect = sql`set local search_path = public, pg_catalog`.pipe(
+      Effect.orDie,
+      Effect.as(undefined),
+    );
+    const claim = claimGuided(send, host.authority, { inspect, refusal: () => undefined });
+
+    return yield* sql.withTransaction(claim);
+  });
+
+  test("deny a grant that expires while validating the external checkout for dispatch", async () => {
+    await fixture(async (service) => {
+      const { host, open } = await externalRun(service.options);
+      const send = await step(host, open);
+
+      expect(await database().runPromise(expireDuringInspection(host, send))).toBe(false);
+
+      await expectUnsent(host, send, service);
+      expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason: "expired" }]);
+    });
+  }, 60000);
 
   test("recheck the grant after runtime lookup before committing a submission", async () => {
     await fixture(async (service) => {

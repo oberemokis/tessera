@@ -20,7 +20,7 @@ import { type ClientSession, localOperations } from "./local-api.ts";
 import { decodeAuthority } from "./policies/approval.ts";
 import { startExecution } from "./state/postgres.ts";
 import { auditHistory } from "./state/postgres-approvals.ts";
-import { setReader, storeArtifact } from "./state/postgres-artifacts.ts";
+import { collectArtifacts, setReader, storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 
 const key = Struct.pick(start, ["projectId", "runId", "executionId"]);
@@ -246,8 +246,11 @@ const verifyPublicViews = Effect.fn(function* (api: Api) {
   expect(yield* api.plan({ params: key })).toEqual({
     ticket,
     taskId: start.taskId,
-    profile: "guided",
-    checks: ["tracked"],
+    ...resolved,
+    contextVersion: ticket.digest,
+    workspace: { ownership: "managed", id: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+    inputEvidence: null,
+    pendingDecision: "accept-plan",
     base: initial.base,
     plan: initial.plan,
     approverId: initial.approverId,
@@ -469,12 +472,34 @@ function asActor(binding: ClientSession, actorId: string): ClientSession {
 
 function withSettings(
   binding: ClientSession,
-  changes: { approverId?: string; expiresAt?: number },
+  changes: { approverId?: string; expiresAt?: number; inputEvidence?: string },
 ) {
   const settings = { ...Struct.omit(initial, ["command"]), ...changes };
 
   return { ...binding, prepare: () => Effect.succeed(settings) };
 }
+
+const verifyReviewEvidence = Effect.gen(function* () {
+  const binding = yield* setup;
+  const bytes = Uint8Array.of(7, 42);
+  const other = { ...owner, actorId: "ACTOR-other" };
+  const foreign = yield* storeArtifact(other, bytes, 0);
+  const api = yield* listen(withSettings(binding, { inputEvidence: foreign.digest }));
+
+  // Matching bytes under another owner cannot satisfy the approval input.
+  expect(yield* post(api.server, "/v1/start", start)).toEqual({ status: 503, text: "" });
+  expect(yield* counts).toEqual({ executions: 0, receipts: 0, steps: 0, intents: 0 });
+
+  const reference = yield* storeArtifact(owner, bytes, 0);
+  yield* api.start({ payload: start });
+
+  expect(yield* collectArtifacts(other)).toEqual([foreign.digest]);
+  expect(yield* collectArtifacts(owner)).toEqual([]);
+  expect((yield* api.plan({ params: key })).inputEvidence).toEqual(reference);
+
+  const params = { ...reference, projectId: owner.projectId };
+  expect(yield* api.artifact({ params })).toEqual(bytes);
+});
 
 const verifyIndependentStarts = Effect.gen(function* () {
   const first = yield* listen(yield* setup);
@@ -1662,6 +1687,9 @@ postgresSuite("Authenticated Effect API", ({ database, reconnect }) => {
         expect(yield* raw(lead.server, target)).toEqual({ status: 404, text: "" });
       }),
     ));
+
+  test("require and retain the operator’s review input in the start transaction", () =>
+    run(verifyReviewEvidence));
 
   test("roll back the guided transition if its public receipt cannot commit", () =>
     run(

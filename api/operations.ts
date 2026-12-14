@@ -56,18 +56,6 @@ export const Status = S.Struct({
   evidence: S.NullOr(S.Struct({ ownerId: actorId, digest })),
 });
 
-/** The approver needs the frozen plan and the ticket that binds their decision to it. */
-export const Plan = S.Struct({
-  ticket: Ticket,
-  taskId,
-  plan: LaunchInput.fields.plan,
-  base: LaunchInput.fields.base,
-  approverId: actorId,
-  expiresAt: LaunchInput.fields.expiresAt,
-  profile: snapshot.name,
-  checks: snapshot.values.fields["evaluation.checks"],
-});
-
 /** Configuration inspection and start use the same trusted task resolver. */
 export const Selection = S.Struct({ projectId, taskId, profile });
 
@@ -77,6 +65,21 @@ export const Configuration = S.Struct({
   orchestrator: snapshot.profile.fields.orchestrator,
   checks: snapshot.values.fields["evaluation.checks"],
   responseLength: snapshot.values.fields["output.responseLength"],
+});
+
+/** A single committed review view; never resolve live task settings on reattachment. */
+export const Plan = S.Struct({
+  ticket: Ticket,
+  taskId,
+  plan: LaunchInput.fields.plan,
+  base: LaunchInput.fields.base,
+  approverId: actorId,
+  expiresAt: LaunchInput.fields.expiresAt,
+  ...Configuration.fields,
+  contextVersion: digest,
+  workspace: S.Struct({ ownership: S.Literals(["managed", "external"]), id: digest }),
+  inputEvidence: S.NullOr(S.Struct({ ownerId: actorId, digest })),
+  pendingDecision: S.NullOr(S.Literal("accept-plan")),
 });
 
 /** Content addressing does not confer access to the owner's bytes. */

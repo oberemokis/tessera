@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { Data, Effect, Schema as S } from "effect";
 import { ExecutionId, TaskId } from "../core/vocabulary.ts";
 import { git, verifyCheckout, type identify } from "./git-root.ts";
-import { provision } from "./roots.ts";
+import { provision, verifyDirectory } from "./roots.ts";
 
 export type Project = Awaited<ReturnType<typeof identify>>;
 type Roots = Effect.Success<ReturnType<typeof provision>>;
@@ -28,6 +28,7 @@ const Request = S.Union([
     ownership: S.Literal("external"),
     dirty: S.Literals(["reject", "preserve"]),
     path: S.String,
+    expectedIdentity: S.optionalKey(S.String.check(S.isPattern(/^[a-f0-9]{64}$/u))),
   }),
 ]);
 const decode = S.decodeUnknownSync(Request, { onExcessProperty: "error" });
@@ -56,13 +57,18 @@ function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/** Path-free slot shared by a managed allocation and its approval preview. */
+export function managedSlot(executionId: string) {
+  return digest(executionId);
+}
+
 function destination(roots: Roots, request: Request) {
   if (request.ownership === "external") return request.path;
 
-  return join(roots.worktrees, "execution-" + digest(request.executionId));
+  return join(roots.worktrees, "execution-" + managedSlot(request.executionId));
 }
 
-async function verifyBase(path: string, request: Request) {
+async function verifyBase(path: string, request: Pick<Request, "base" | "dirty">) {
   const head = await git(path, "rev-parse", "HEAD");
   if (head !== request.base + "\n") throw new BaseMismatch();
 
@@ -73,20 +79,35 @@ async function verifyBase(path: string, request: Request) {
     throw new DirtyBase();
 }
 
-async function verifyTree(project: Project, path: string, request: Request) {
+async function verifyTree(project: Project, path: string, ownership: Request["ownership"]) {
+  if (ownership === "external") {
+    if (!isAbsolute(path) || path === project.root || path.startsWith(project.root + "/"))
+      throw new BaseMismatch();
+
+    await verifyDirectory(path, false);
+  }
+
   const admin = await verifyCheckout(project, path);
 
   if ((await git(path, "rev-parse", "--show-toplevel")) !== path + "\n") throw new BaseMismatch();
   const metadata = await lstat(admin, { bigint: true });
   const identity = digest(`${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}`);
 
-  if (request.ownership === "external") {
-    if (path === project.root || path.startsWith(project.root + "/")) throw new BaseMismatch();
-    return identity;
-  }
+  if (ownership === "external") return identity;
 
   if ((await git(path, "rev-parse", "--abbrev-ref", "HEAD")) !== "HEAD\n") throw new BaseMismatch();
   return identity;
+}
+
+/** Freeze the linked checkout before approval without allocating it or reserving a writer. */
+export function inspectExternal(project: Project, path: string, base: string) {
+  return guarded(async () => {
+    const identity = await verifyTree(project, path, "external");
+
+    await verifyBase(path, { base, dirty: "reject" });
+
+    return { path, identity };
+  });
 }
 
 function absent(error: unknown) {
@@ -113,7 +134,7 @@ async function publish(path: string, value: string) {
 }
 
 // A crashed allocator leaves a visible lock for reconciliation, never an implicit takeover.
-async function exclusive<A>(roots: Roots, path: string, operation: (file: string) => Promise<A>) {
+async function lockLease(roots: Roots, path: string) {
   const file = join(roots.state, "lease-" + digest(path));
   const lock = file + ".lock";
   await mkdir(lock, { mode: 0o700 }).catch((error: unknown) => {
@@ -122,10 +143,16 @@ async function exclusive<A>(roots: Roots, path: string, operation: (file: string
     throw error;
   });
 
+  return file;
+}
+
+async function exclusive<A>(roots: Roots, path: string, operation: (file: string) => Promise<A>) {
+  const file = await lockLease(roots, path);
+
   try {
     return await operation(file);
   } finally {
-    await rmdir(lock);
+    await rmdir(file + ".lock");
   }
 }
 
@@ -184,7 +211,14 @@ async function prepare(project: Project, path: string, file: string, request: Re
     await createTree(project.root, path, request.base);
   }
 
-  const identity = await verifyTree(project, path, request);
+  const identity = await verifyTree(project, path, request.ownership);
+  if (
+    request.ownership === "external" &&
+    request.expectedIdentity &&
+    request.expectedIdentity !== identity
+  )
+    throw new LeaseConflict();
+
   const intent = JSON.stringify([identity, request]);
   if (existing !== null && existing !== intent) throw new LeaseConflict();
 
@@ -242,32 +276,42 @@ export const allocate = Effect.fn(function* (project: Project, input: unknown, a
   );
 });
 
-const update = Effect.fn(function* <A>(
-  project: Project,
-  lease: Lease,
-  operation: (file: string) => Promise<A>,
-) {
+const leaseRoots = Effect.fn(function* (project: Project, lease: Lease) {
   const roots = yield* provision(project, project.root);
   const path = destination(roots, lease.request);
-  if (path !== lease.path) return yield* new LeaseConflict();
+  if (path !== lease.path || lease.ownership !== lease.request.ownership)
+    return yield* new LeaseConflict();
 
-  return yield* guarded(() =>
-    exclusive(roots, path, async (file) => {
-      if ((await record(file)) !== receipt(lease)) throw new LeaseConflict();
-
-      // Release may follow a move. Only renewal needs the original checkout.
-      if ((await record(reservation(file, lease.identity))) !== file) throw new LeaseConflict();
-
-      return operation(file);
-    }),
-  );
+  return roots;
 });
+
+const withLeaseFile = Effect.fn(function* <A>(
+  project: Project,
+  lease: Lease,
+  operation: (file: string, roots: Roots) => Promise<A>,
+) {
+  const roots = yield* leaseRoots(project, lease);
+
+  return yield* guarded(() => exclusive(roots, lease.path, (file) => operation(file, roots)));
+});
+
+async function requireWriter(file: string, lease: Lease) {
+  if ((await record(file)) !== receipt(lease)) throw new LeaseConflict();
+  if ((await record(reservation(file, lease.identity))) !== file) throw new LeaseConflict();
+}
+
+function update<A>(project: Project, lease: Lease, operation: (file: string) => Promise<A>) {
+  return withLeaseFile(project, lease, async (file) => {
+    await requireWriter(file, lease);
+
+    return operation(file);
+  });
+}
 
 /** Rotate the writer generation explicitly. No elapsed time authorizes takeover. */
 export function renew(project: Project, lease: Lease) {
   return update(project, lease, async (file) => {
-    const identity = await verifyTree(project, lease.path, lease.request);
-    if (identity !== lease.identity) throw new LeaseConflict();
+    await requireIdentity(project, lease);
 
     const next = grant(lease.path, lease.identity, lease.request, lease.environment);
 
@@ -286,35 +330,69 @@ export function release(project: Project, lease: Lease) {
   });
 }
 
+/** Reconcile a committed terminal step. A later generation owns its own reservation. */
+export function retireExternal(project: Project, lease: Lease) {
+  if (lease.request.ownership !== "external") return Effect.fail(new LeaseConflict());
+
+  return withLeaseFile(project, lease, async (file) => {
+    if ((await record(file)) !== receipt(lease)) return;
+
+    // Keep the generation receipt until the marker is gone so a replay can finish cleanup.
+    const marker = reservation(file, lease.identity);
+    if ((await record(marker)) === file) await unlink(marker);
+
+    await unlink(file);
+  });
+}
+
+async function requireIdentity(project: Project, lease: Lease) {
+  const identity = await verifyTree(project, lease.path, lease.ownership);
+  if (identity !== lease.identity) throw new LeaseConflict();
+}
+
+/** Fence this writer until the submission transaction has committed or rolled back. */
+export const holdForSubmission = Effect.fn(function* (
+  project: Project,
+  lease: Lease,
+  attempt: number,
+) {
+  const roots = yield* leaseRoots(project, lease);
+  const file = yield* Effect.acquireRelease(
+    guarded(() => lockLease(roots, lease.path)),
+    (locked) => Effect.orDie(guarded(() => rmdir(locked + ".lock"))),
+  );
+
+  yield* guarded(async () => {
+    await requireWriter(file, lease);
+    await requireIdentity(project, lease);
+
+    // Corrections keep the edits from earlier attempts.
+    if (lease.ownership === "external" && attempt === 1)
+      await verifyBase(lease.path, lease.request);
+  });
+});
+
 /** Serialize checkpoint reads and post-release retention against lease changes. */
-export const withCheckout = Effect.fn(function* <A>(
+export function withCheckout<A>(
   project: Project,
   lease: Lease,
   phase: "active" | "released",
   operation: (roots: Roots) => Promise<A>,
 ) {
-  const roots = yield* provision(project, project.root);
-  const path = destination(roots, lease.request);
-  if (path !== lease.path || lease.ownership !== lease.request.ownership)
-    return yield* new LeaseConflict();
-
-  return yield* guarded(() =>
-    exclusive(roots, path, async (file) => {
-      const current = await record(file);
-      const writer = await record(reservation(file, lease.identity));
-      if (phase === "active") {
-        if (current !== receipt(lease) || writer !== file) throw new LeaseConflict();
-      } else if (
-        current !== null ||
-        writer !== null ||
+  return withLeaseFile(project, lease, async (file, roots) => {
+    if (phase === "released") {
+      if (
+        (await record(file)) !== null ||
+        (await record(reservation(file, lease.identity))) !== null ||
         (await record(file + ".released")) !== receipt(lease)
-      ) {
+      )
         throw new LeaseConflict();
-      }
+    } else {
+      await requireWriter(file, lease);
+    }
 
-      if ((await verifyTree(project, path, lease.request)) !== lease.identity)
-        throw new LeaseConflict();
-      return operation(roots);
-    }),
-  );
-});
+    await requireIdentity(project, lease);
+
+    return operation(roots);
+  });
+}

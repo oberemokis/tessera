@@ -64,9 +64,17 @@ function configure(home: string) {
 
 type Principal = { actorId: string; projectId: string };
 
-function start(home: string, server: Connection, scope: Principal, password: string) {
+function start(
+  home: string,
+  server: Connection,
+  scope: Principal,
+  password: string,
+  checkout?: string,
+) {
+  const fallback = configure(home);
+
   return spawn(process.execPath, [join(import.meta.dirname, "opencode-host.ts")], {
-    cwd: configure(home),
+    cwd: checkout ?? fallback,
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       PATH: process.env.PATH,
@@ -115,12 +123,12 @@ function observe(child: Host) {
   return { ready, log: () => log };
 }
 
-function launch(home: string, server: Connection, scope: Principal) {
+function launch(home: string, server: Connection, scope: Principal, checkout?: string) {
   const password = crypto.randomUUID();
   const authorization = "Basic " + Buffer.from("opencode:" + password).toString("base64");
   const secrets = [Redacted.value(server.token), password, authorization];
 
-  const child = start(home, server, scope, password);
+  const child = start(home, server, scope, password, checkout);
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
   const output = observe(child);
 
@@ -200,10 +208,14 @@ function sessions(api: Api, host: ReturnType<typeof launch>) {
 }
 
 /** Run the pinned service with a fresh global config and the actual directory plugin. */
-export const openCode = Effect.fn(function* (server: Connection, scope: Principal) {
+export const openCode = Effect.fn(function* (
+  server: Connection,
+  scope: Principal,
+  checkout?: string,
+) {
   const home = yield* directory;
   const host = yield* Effect.acquireRelease(
-    Effect.sync(() => launch(home, server, scope)),
+    Effect.sync(() => launch(home, server, scope, checkout)),
     (child) => child.stop,
   );
 

@@ -52,8 +52,56 @@ in a scope with the PostgreSQL layer. Each server binds one bearer to one
 trusted actor and project. The host checks current permissions through
 `session.allow` and the guided host, including on retries. Its `prepare`
 callback resolves a task and optional profile to the plan, base, policy,
-approver, expiry and configuration snapshot. Return `undefined` for an
-unknown selection. Keep the resolver read-only. The server rechecks the
+approver, expiry and configuration snapshot. It can supply `inputEvidence`
+(the operator's stored artifact digest) and `externalPath` (a canonical,
+clean linked checkout of this project outside its root at the proposed base).
+Only the trusted host selects these inputs. Tessera pins the evidence when
+it records the approval request. The developer must own the external root.
+Group or other write access and macOS extended ACLs block use. Tessera
+checks the Git identity before review, at allocation and again after runtime
+lookup and authority resolution. The first prompt requires the approved HEAD
+and a clean Git status; corrections can keep prior edits. Tessera holds the
+writer generation through commit or rollback, checks expiry after inspection
+and audits a refusal as `checkout`, `access` or `policy` when the grant is
+otherwise valid. The lock coordinates Tessera writers only. Stop independent
+edits before dispatch. Omitting `externalPath` selects a managed slot;
+allocation waits for approval.
+
+The guided host must publish changes to caller, assignment, access, runtime
+registration and capabilities atomically with a new `authorizationRevision()`
+value. Use a monotonically increasing bigint, constant only for immutable
+bindings. Tessera compares the revision before resolving authority and after
+the last dispatch checks. A mismatch blocks submission and records `stale`.
+An explicit identity refusal records `forbidden` with actor `unresolved`
+under the stored request. A failed lookup leaves the outcome uncertain.
+
+A terminal step records the external writer generation. After commit,
+Tessera releases that reservation and keeps the checkout and its files.
+Cancellation of submitted work waits for a terminal runtime observation.
+If cleanup was interrupted, run `stepGuided` on the committed terminal
+ticket again. A replay cannot release a replacement writer.
+
+A crash inside a filesystem operation can also leave a `.lock` directory.
+In that case a replay stays blocked. Reconcile it offline:
+
+1. Stop project workers and prevent restarts. Confirm the lock holder has
+   exited and any submitted runtime operation has stopped. Never infer
+   termination from lock age or a disconnected client.
+2. Read the committed step's `lease` (active work) or `retire` (terminal
+   cleanup). In the main checkout's `.tessera/local/state/`, locate
+   `lease-<hash>`, where `<hash>` is the lowercase SHA-256 of the exact
+   UTF-8 checkout path without a newline. Check the receipt's generation,
+   Git identity and request against that execution. `writer-<identity>` must
+   point to this receipt. Only terminal cleanup can leave the marker or
+   both records absent.
+3. If ownership is uncertain or the records disagree, leave the lock in
+   place. Otherwise use `rmdir` on just the empty `lease-<hash>.lock`
+   directory. Keep both records and the checkout intact. Resume from the
+   committed cursor with one worker. Reconcile a submitted operation on its
+   original session; never submit it again. Verify any terminal cleanup.
+
+Return `undefined` for an unknown selection. Keep the resolver read-only.
+The server rechecks the
 task grant after preparation, even for an unknown profile. It checks the
 grant and frozen profile again after resolving approval authority. If
 access expires while a start waits for a lock, a 403 hides the conflict.
@@ -87,10 +135,18 @@ each decision or control by its own request ID before any retry.
 Under `/v1/projects/{projectId}` the following `GET` routes expose:
 
 - `/runs/{runId}/executions/{executionId}/status`: ticket, phase and optional
-  evidence reference. Use `/plan` in place of `/status` for the frozen plan,
-  base revision, checks, approver, expiry and ticket.
-- `/tasks/{taskId}/configuration`: public settings for the optional `profile`
-  query parameter, without source paths or rejected inputs.
+  final evidence reference. Use `/plan` in place of `/status` for one
+  committed view of the plan, base revision, approver, expiry, ticket and
+  effective public settings (profile, orchestrator, checks and response length).
+  `contextVersion` is the ticket digest of the frozen launch, independent
+  of the step cursor. `workspace` identifies the managed execution slot
+  or external Git checkout by ownership and opaque ID, without a path.
+  `pendingDecision` is `accept-plan` while waiting, otherwise `null`.
+  `inputEvidence` is an optional reference. Reading the plan does not
+  grant access to the bytes.
+- `/tasks/{taskId}/configuration`: current public settings for the optional `profile`
+  query parameter, without source paths or rejected inputs. Changes here
+  apply to new starts; use `/plan` when reconnecting.
 - `/artifacts/{ownerId}/{digest}`: authorized bytes as `application/octet-stream`.
 
 Invalid input returns 400, invalid credentials 401, denied access 403 and
@@ -150,7 +206,8 @@ flags and oversized request bodies count as invalid input.
 `config` and `start` accept
 an optional `--profile`. Use `status` and `plan` with the project, run and
 execution IDs to inspect the phase and frozen plan. For
-`decide --action approve`, `decide --action reject` or `cancel`, supply those IDs, the
+`decide --action approve`, `decide --action reject`, `pause`, `resume` or
+`cancel`, supply those IDs, the
 ticket's `--digest` and `--cursor`, the authenticated `--actor` and a new
 `--request`. On a lost response the [client](cli-client.ts) retries once
 with the same identity. If the result is still uncertain, repeat the exact
@@ -258,7 +315,8 @@ agent mentions or skills. For example:
   get the next change, a replacement snapshot or `ready` at the head.
   Keep the previous ID on `ready`. Reattach from another session using the
   same run and execution IDs. Disconnecting leaves the run in Tessera.
-- `evidence` takes `ownerId` and `digest` from `status.evidence` and returns
+- `evidence` takes `ownerId` and `digest` from `status.evidence` or
+  `plan.inputEvidence` and returns
   the authorized bytes as `base64` with their reference.
 - `plan` takes `runId` and `executionId`. In the assigned approver's service,
   inspect the frozen plan before `/tessera-decide`. Send its ticket's `runId`,
@@ -272,3 +330,43 @@ model turn. Failures return `{"error":"..."}` with the terminal client's
 error names. A dropped response gets one retry. If the result is still
 uncertain, repeat the exact command and `requestId` even after a reload.
 A changed command with that ID conflicts. See the [live service tests](../local-opencode.test.ts).
+
+## Orca terminal
+
+Run the [Orca bridge](orca.ts) with Node 24 in a local Orca terminal at
+the checkout root. The trusted launcher supplies the [CLI environment](#terminal-client)
+to this process, `TESSERA_ORCA_CLI` (absolute path to the installed `orca`
+executable) and `TESSERA_WORKTREE` (canonical checkout root). Keep the
+bearer out of the Orca launch command and terminal history. Use the same
+`ORCA_USER_DATA_PATH` as the runtime when selecting an isolated profile.
+
+The bridge requires `ORCA_TERMINAL_HANDLE` and checks `orca worktree show
+--worktree path:<root> --json` against the working directory and expected
+root before each command. Use the explicit selector because Orca 1.4.308
+can omit detached worktrees from `active` discovery or choose their parent.
+Discovery runs without Tessera credentials. The API checks access using
+the authenticated session. To reconnect, use the original
+project, run and execution IDs:
+
+```sh
+node /absolute/path/to/tessera/api/orca.ts status --project PROJECT-a --run RUN-guided --execution EXEC-one
+node /absolute/path/to/tessera/api/orca.ts plan --project PROJECT-a --run RUN-guided --execution EXEC-one
+```
+
+- Use `config` and `start --profile` for a new execution only. For a handoff,
+  compare the plan's context version and workspace ID with the previous
+  client. Inspect `inputEvidence` with `evidence` if authorized.
+- The assigned approver can `decide` using the pending ticket. To recover
+  a lost receipt use the original request ID and payload. Refresh `status`
+  after a stale decision.
+- `resume` advances a paused execution with its current ticket. To follow
+  pending work use `watch` or `status`. Closing the terminal leaves the
+  execution and its workspace with Tessera and the original workspace owner.
+
+The [live handoffs](../local-orca.test.ts) use Orca 1.4.308 on macOS
+(`serve` on loopback with pairing disabled), real PTYs, OpenCode 2.5.1,
+PostgreSQL and a controlled model endpoint. Set `TESSERA_TEST_ORCA` to
+the absolute Orca CLI path and `TESSERA_TEST_POSTGRES=1` for this suite.
+The bridge supports the terminal CLI only. Native panels, remote or paired
+terminals, Orca-managed dispatch and creating or deleting worktrees through
+Orca are outside this integration.

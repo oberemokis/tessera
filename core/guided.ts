@@ -43,7 +43,7 @@ const snapshot = S.Struct({
 });
 
 /** The guided v1 planning harness takes a proposed plan, never a live profile pointer. */
-export const LaunchInput = S.Struct({
+const proposal = {
   command: Start,
   base: S.String.check(S.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u)),
   plan: text,
@@ -51,8 +51,17 @@ export const LaunchInput = S.Struct({
   approverId: actorId,
   expiresAt: count,
   snapshot,
+  inputEvidence: S.optionalKey(digest),
+};
+
+export const LaunchInput = S.Struct({ ...proposal, externalPath: S.optionalKey(text) });
+
+/** The host resolves the external path to an identity before hashing the approval target. */
+export const Launch = S.Struct({
+  ...proposal,
+  external: S.optionalKey(S.Struct({ path: text, identity: digest })),
+  registration: digest,
 });
-export const Launch = S.Struct({ ...LaunchInput.fields, registration: digest });
 export type Launch = typeof Launch.Type;
 
 /** A ticket is valid at exactly one committed workflow cursor. */
@@ -72,6 +81,7 @@ const work = {
 };
 const remote = { ...work, session: text };
 const completed = { ...remote, reference: text };
+const retirement = { retire: S.optionalKey(work.lease) };
 
 /** Each nonterminal phase names the next permitted effect or reconciliation. */
 export const Progress = S.Union([
@@ -89,9 +99,9 @@ export const Progress = S.Union([
   S.TaggedStruct("capture", completed),
   S.TaggedStruct("verify", { ...completed, revision: digest }),
   S.TaggedStruct("checking", { ...completed, revision: digest }),
-  S.TaggedStruct("succeeded", { revision: digest, evidence: digest }),
-  S.TaggedStruct("failed", { reason: text }),
-  S.TaggedStruct("cancelled", { late: S.NullOr(text) }),
+  S.TaggedStruct("succeeded", { ...retirement, revision: digest, evidence: digest }),
+  S.TaggedStruct("failed", { ...retirement, reason: text }),
+  S.TaggedStruct("cancelled", { ...retirement, late: S.NullOr(text) }),
 ]);
 export type Progress = typeof Progress.Type;
 export type Work = Extract<Progress, { lease: unknown }>;
@@ -104,6 +114,20 @@ export type Run = {
   start: (typeof DomainEvent.members)[0]["Type"];
   progress: Progress;
 };
+
+/** Persist the exact external writer to retire only when the terminal step commits. */
+export function withRetirement(run: Run, next: Progress): Progress {
+  if (!run.definition.external || !("lease" in run.progress)) return next;
+
+  switch (next._tag) {
+    case "cancelled":
+    case "failed":
+    case "succeeded":
+      return { ...next, retire: run.progress.lease };
+    default:
+      return next;
+  }
+}
 
 export class Blocked extends Data.TaggedError("GuidedBlocked")<{
   readonly reason: "Denied" | "Stale" | "Invalid" | "Drift" | "Uncertain" | "Evidence";
