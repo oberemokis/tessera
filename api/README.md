@@ -2,6 +2,8 @@
 
 Tessera's boundary for local clients and human interaction.
 
+Start with [local installation and recovery](#local-installation-and-recovery).
+
 ## Local HTTP server
 
 [serveLocal](local-server.ts) acquires two listeners in one Effect scope.
@@ -370,3 +372,205 @@ the absolute Orca CLI path and `TESSERA_TEST_POSTGRES=1` for this suite.
 The bridge supports the terminal CLI only. Native panels, remote or paired
 terminals, Orca-managed dispatch and creating or deleting worktrees through
 Orca are outside this integration.
+
+## Local installation and recovery
+
+Install from a reviewed source revision on a **single-user macOS or Linux**
+machine. The [workspace owner checks](../workspace/roots.ts) require these
+platforms. The Windows pipe is a transport option, not a Windows installation
+procedure. Use a private local filesystem, a trusted local Docker engine
+and an account with no untrusted access to its Docker socket. The instance
+owner can read the database password and all application data.
+
+Use Git, Node 24 (24.11 or later in that line), Bun 1.3.5, Docker with
+Compose v2 or newer supporting `up --wait`, and `postgres:18.7-alpine`.
+See [pinned dependencies](../docs/development.md#prerequisites-and-versions).
+The local process is Node; DBOS runs inside it. Set `context` to a trusted
+local Docker context available with just `HOME` and `PATH`. Verify its socket
+and engine ID against your inventory before use. Record both on first setup.
+Use the same `engine` helper for every Docker and Compose operation, including
+inventory and removal. With a trusted checkout as the current directory:
+
+```sh
+set -eu
+umask 077
+git --version
+node -v
+bun --version
+context=default
+engine() {
+  env -i HOME="$HOME" PATH="$PATH" docker --context "$context" "$@"
+}
+engine context inspect "$context" --format '{{.Endpoints.docker.Host}}'
+engine info --format '{{.ID}}'
+engine version
+engine compose version
+git rev-parse HEAD
+bun install --frozen-lockfile
+node api/cli.ts --help
+```
+
+Keep source releases separate from settings, working repositories and
+backups. Use clean release directories without `.env`, private registry
+overrides or user edits. Keep the revision and lockfile with the inventory.
+This installs the API, client and storage for a [trusted host](#guided-http-api).
+It does not invent an actor, grant permissions or dispatch a workflow.
+For the OpenCode and Orca bridges use the client instructions in this guide.
+
+### Reserve one instance
+
+For a **new** installation only, choose an unused lowercase name and an
+unused loopback port. Save both in the private inventory. In a new shell
+restore these values, the context and helpers, `set -eu` and `umask 077`.
+Recheck the engine identity. Run from the release root.
+
+```sh
+instance=tessera-local-01
+port=55433
+data="$HOME/$instance"
+volume="${instance}_postgres-data"
+engine ps -a --filter "name=$instance"
+engine network ls --filter "name=$instance"
+engine volume ls --filter "name=$instance"
+```
+
+Stop on any existing resource or directory. Never attach an unknown volume.
+For an existing development or legacy instance, keep its original settings,
+project and volume as described in [development setup](../docs/development.md#setup).
+Do not rerun creation or change its Compose namespace. Initialization
+variables do not rotate credentials on a nonempty volume.
+
+```sh
+mkdir -m 700 "$data"
+(
+  set -C
+  {
+    printf '%s\n' POSTGRES_USER=tessera POSTGRES_DB=tessera "POSTGRES_PORT=$port"
+    node -e 'console.log("POSTGRES_PASSWORD=" + require("node:crypto").randomBytes(32).toString("hex"))'
+  } > "$data/postgres.conf"
+  cat > "$data/local.yaml" <<END
+services:
+  postgres:
+    container_name: $instance-postgres
+volumes:
+  postgres-data:
+    external: true
+    name: $volume
+END
+)
+engine volume create "$volume"
+```
+
+Keep both files owner-only (`0600`) under the `0700` directory, with no
+additional ACL grants. Back them up privately. Never print the settings,
+expanded Compose configuration, tokens or raw service logs. The override
+replaces the fixed development container name and makes a missing volume
+an error instead of silently creating an empty replacement.
+
+### Start and initialize
+
+Define these helpers again in each shell. They exclude inherited PostgreSQL
+settings and use the explicit private file.
+
+```sh
+db() {
+  engine compose -p "$instance" \
+    --env-file "$data/postgres.conf" -f compose.yaml -f "$data/local.yaml" "$@"
+}
+local_node() {
+  env -i HOME="$HOME" PATH="$PATH" node --env-file="$data/postgres.conf" "$@"
+}
+identity() {
+  db exec -T postgres psql -X -v ON_ERROR_STOP=1 -U tessera -d tessera \
+    -Atc 'select system_identifier from pg_control_system()'
+}
+db up -d --wait postgres
+db ps
+db port postgres 5432
+identity
+```
+
+Require healthy PostgreSQL, `127.0.0.1` with the selected port and the
+expected volume. Record the initial cluster identifier privately. On every
+restart compare it with that inventory **before** running migrations or
+starting workers. Stop on mismatch. The identifier cannot detect a rollback.
+
+```sh
+local_node api/install.ts init
+local_node api/install.ts check
+```
+
+[Initialization](install.ts) requires an empty `public` schema. It installs
+the [journal](../state/migrations.ts) through 005, guided, harness,
+OpenCode, continuity and knowledge tables in one transaction. Success prints
+`Tessera schema ready.` after cleanup. A nonzero exit is not permission to
+recreate the volume. `check` uses a read-only transaction to verify the live
+target, ordered migration names, table inventory and OpenCode read grant
+column. It does not validate every constraint, row or DBOS workflow.
+
+### Diagnostics and stop
+
+```sh
+db ps
+local_node api/install.ts check
+local_node scripts/check-stack.ts
+bun run test api/local-server.test.ts
+```
+
+The [stack probe](../docs/development.md#what-the-smoke-check-proves) writes
+its own `stack_check` schema. Run it only on a verified live target. The
+transport suite opens temporary authenticated listeners, then releases them.
+Neither supplies a project binding. To serve a project, the trusted host
+must provide [current authorization and launch inputs](#guided-http-api),
+own the [server scope](#local-http-server) and pass a fresh bearer privately
+to the [terminal client](#terminal-client). Use a short private socket path
+and a separate free API port. Keep runtime secrets with their original owner.
+
+If startup fails, check the Docker context, port conflicts, volume name,
+file ownership, configuration completeness, database identity and version.
+A connection refusal is not an empty database. A schema refusal can also
+mean a restore hold, conflicting migrations or a lock timeout. Preserve the
+store and investigate privately; never remove a hold to make diagnostics pass.
+
+Stop intake, reconcile outstanding work and drain workers and delivery
+before closing the API scope and shutting down DBOS and PostgreSQL clients.
+A disconnected terminal does not stop a remote task. Then run:
+
+```sh
+db stop postgres
+db ps -a
+```
+
+To restart use `db up -d --wait postgres`, compare `identity` and run
+`local_node api/install.ts check`. Resume only after these checks pass.
+
+### Upgrade, interrupted setup and removal
+
+1. **Upgrade:** quiesce the host while the original database is available.
+   Take and verify the [complete backup](../state/recovery.md#take-a-consistent-backup).
+   Retain the old release. Install the next reviewed revision in a new
+   directory with its frozen lockfile. Compare Compose changes and worker
+   compatibility before switching. Reuse the same private files, project,
+   port, volume and cluster identifier. With PostgreSQL running, execute
+   `local_node api/install.ts upgrade` then `local_node api/install.ts check`
+   and the diagnostics above. The supported journal inputs are the exact
+   001–004 prefix and 001–005. A failed transaction rolls back; a committed
+   upgrade is forward-only. Never downgrade a migrated store in place.
+2. **Interrupted setup:** inspect the private directory, Docker resources and
+   cluster identifier before resuming. Retry a failed frozen install in a
+   fresh release directory. If no volume was ever created, finish the missing
+   creation step only after verifying the settings and namespace. If a volume
+   exists, preserve it and its original credentials. Resume `db up` and check
+   the identity, then run `check` first. Success means initialization already
+   committed. Retry `init` only on a confirmed new empty database, or
+   `upgrade` on the verified original prefix. If files are incomplete, the
+   volume disappeared, PostgreSQL initialization itself failed or the outcome
+   is uncertain, stop. Recover from the private inventory and
+   [inspect an isolated restore under a hold](../state/recovery.md#restore-under-a-hold).
+3. **Remove:** after quiescing and backing up, run `db down` and verify
+   `engine volume inspect --format '{{.Name}}' "$volume"`. Remove only the
+   disposable release directories after checking for local edits and linked
+   worktrees. Retain the volume, private files, repositories, checkpoints,
+   inventory and backups. Never use volume pruning as an uninstall step.
+   To reinstall, repeat the frozen install in a fresh directory, then use
+   the restart procedure with the retained settings.
