@@ -1008,5 +1008,22 @@
         }
       }
     }
+  },
+  "G-01": {
+    "01": {
+      "title": "Bind outbound research sources to OpenCode sessions",
+      "revision": "8add2437b643e0161e8fed059e6cf1ee30bc9033",
+      "context": "macOS, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2, PostgreSQL 18.7 in Docker and OpenCode 2.5.1 with the matching client. Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json, git diff --cached --check and checked nine local runtime README links. Ran 44 files in 22 disjoint groups using startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_POSTGRES=1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_ORCA set to the installed CLI. 504 passed, 1 optional macOS sandbox test skipped. All 18 research cases passed. Independent read-only review: APPROVE on tree e471b454260ffcb841337abfdb73cd4852096df9 after two correction cycles covering native policy, mandatory approval, page authorization, denial probes and duplicate handling. The live tests cover isolated OpenCode with reviewed native settings, an exclusive permission controller, a controlled model endpoint and a synthetic local MCP peer. The peer must publish authenticated current-access metadata and enforce the requested scope atomically with a read-only credential. This does not certify third-party YouTrack or GitLab installations. The reconnect policy change, overlapping pages and lost permission reply were injected at the client transport boundary. Both action matching modes were exercised on macOS, without a Windows service.",
+      "criteria": {
+        "G-01:AC-01": {
+          "result": "pass",
+          "observations": "OpenCode resolved an ignored checkout override and an inherited profile on sibling worktrees with the same project ID. A separate repository had a different project ID. Each session exposed only the pinned reader. A native write, Code Mode and shell made no peer calls and created no sentinel file despite inherited allow rules. The reader saw the expected session, account and selector. After reconnect, evidence matched the target, build, source, scope, call and result digest and included an observation time. An empty result was complete; a partial result failed. Replaying a tool page preserved the proof, while a conflicting duplicate failed."
+        },
+        "G-01:AC-02": {
+          "result": "pass",
+          "observations": "An offline source, missing or changed tool, missing access, changed account, inherited deny and saved project permission stopped dispatch before a new model turn. Both case-conflicting policies blocked dispatch. A native request requiring human approval stayed pending across reconnect with zero peer calls. A stricter agent policy on reconnect also left the request pending. A mismatched selector, revoked grant or changed account prevented the read. Revocation after page one blocked page two. The reader rejected an account switch during the permission POST. A lost reply reconciled to one native read. Each model saw only its own private marker and no credential markers. Returned proofs, checked errors and database rows exposed neither. A different profile, checkout or ordinary session could not reuse the result."
+        }
+      }
+    }
   }
 }

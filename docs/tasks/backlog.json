@@ -3492,7 +3492,24 @@
       ],
       "review_focus": "Use synthetic accounts to test disconnected, unauthorized, missing-tool and changed-account paths. Prevent credentials or private results crossing scopes.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/G-01/01",
+      "verified_revision": "8add2437b643e0161e8fed059e6cf1ee30bc9033",
+      "evidence": [
+        {
+          "acceptance_id": "G-01:AC-01",
+          "revision": "8add2437b643e0161e8fed059e6cf1ee30bc9033",
+          "result": "pass",
+          "check": "runtime/research.test.ts: compare native tools on sibling worktrees, verify the peer call and scoped proof after reconnect, and attempt a write, shell and Code Mode with valid inputs.",
+          "artifact": "docs/reports.json#/G-01/01"
+        },
+        {
+          "acceptance_id": "G-01:AC-02",
+          "revision": "8add2437b643e0161e8fed059e6cf1ee30bc9033",
+          "result": "pass",
+          "check": "runtime/research.test.ts: vary account, connectivity, native access and tool availability. Check mandatory approval, both action matching modes, revocation between pages, an account switch at grant and a lost reply. Inspect peer, model and database observations.",
+          "artifact": "docs/reports.json#/G-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "G"
     },
