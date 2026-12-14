@@ -3392,7 +3392,52 @@
         "docs/specs/runtime.json#/verification/0",
         "docs/specs/configuration.json#/verification/12"
       ],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/F-07/01",
+      "verified_revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+      "evidence": [
+        {
+          "acceptance_id": "F-07:AC-01",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Run local-orca.test.ts inside real Orca terminals. Exercise discovery, profile selection, start, status, plan, evidence, approval, pause and resume. Check the supported boundary in api/README.md.",
+          "artifact": "docs/reports.json#/F-07/01"
+        },
+        {
+          "acceptance_id": "F-07:AC-02",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Compare the cursor, lease, submitted operation, access and effective settings across both clients. In guided.test.ts exercise checkout drift, late grant changes, explicit and uncertain identity failures, rollback, cancellation and writer reassignment.",
+          "artifact": "docs/reports.json#/F-07/01"
+        },
+        {
+          "acceptance_id": "F-07:AC-03",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Disconnect OpenCode at review and answer from Orca. Compare the whole plan, evidence grants and bytes, and replay with identical and stale request keys. Check input retention in local-api.test.ts.",
+          "artifact": "docs/reports.json#/F-07/01"
+        },
+        {
+          "acceptance_id": "F-07:AC-04",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Start on an existing detached checkout in Orca. Approve from OpenCode. Compare Git identity and worktree inventory across reconnects. Exercise replacement, root permissions and recovery of an abandoned lock in workspace/allocation.test.ts.",
+          "artifact": "docs/reports.json#/F-07/01"
+        },
+        {
+          "acceptance_id": "F-07:AC-05",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Switch OpenCode to Orca and back while the provider response is pending. Exercise stale and current cursors, then complete the request and verify the runtime reference, capture cursor and dispatch counts.",
+          "artifact": "docs/reports.json#/F-07/01"
+        },
+        {
+          "acceptance_id": "F-07:AC-06",
+          "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+          "result": "pass",
+          "check": "Resolve a private developer override, change the defaults, then compare the operator's plan with live configuration in both clients from linked checkouts.",
+          "artifact": "docs/reports.json#/F-07/01"
+        }
+      ],
       "scope": "planned",
       "area": "F"
     },

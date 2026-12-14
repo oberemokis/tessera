@@ -975,5 +975,38 @@
         }
       }
     }
+  },
+  "F-07": {
+    "01": {
+      "title": "Attach Orca to existing executions",
+      "revision": "726d57b7ed04b69a9302398e479ff09480982c9f",
+      "context": "macOS, Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2 and PostgreSQL 18.7 in Docker. Real Orca 1.4.308 terminals ran the CLI under isolated loopback runtimes with pairing disabled. OpenCode 2.5.1 loaded the plugin in dedicated services. The model endpoint was controlled. Ran 43 test files in 17 disjoint groups using startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_POSTGRES=1, TESSERA_TEST_CONTAINER=1 and TESSERA_TEST_ORCA set to the installed CLI. 486 passed, 1 optional macOS sandbox test skipped. Both local-orca.test.ts scenarios and all four local-opencode.test.ts cases passed. node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json, git diff --cached --check and 27 local documentation links passed. Four reviews blocked earlier candidates over checkout permissions and drift, writer lifetime and recovery, grant timing, inconsistent authorization and denial auditing. Reversing the expiry and inspection checks made the regression fail. Independent read-only re-review: APPROVE on tree 1e9d234f135b02b3eeaa4bb9f9516e4c0a6a8822. Verified local macOS terminals and services only, excluding native UI, paired or remote terminals and other platforms. Hosts must publish a single revision for authorization changes. Independent filesystem writers must be quiescent. A crash holding a filesystem lock requires offline reconciliation as documented in api/README.md.",
+      "criteria": {
+        "F-07:AC-01": {
+          "result": "pass",
+          "observations": "Orca ran the shared authenticated CLI from real PTYs. It selected guided, started an execution, read status and evidence, approved a plan and paused and resumed work. A wrong expected directory returned invalid. In the initial probe the active selector missed the external checkout and selected the parent of the managed checkout. Explicit path discovery matched all three roots. api/README.md documents local terminal support and excludes native panels, paired or remote terminals, dispatch and worktree management by Orca."
+        },
+        "F-07:AC-02": {
+          "result": "pass",
+          "observations": "Each client took over active work from the other on both trees. PostgreSQL retained one submitted operation with the same project, run, execution, attempt, session and workspace. The observe cursor, lease and settings stayed fixed. Revoking access hid the plan and private artifact in both clients. During grant resolution, changes to HEAD, files or writer generation and loss of host access or policy left send unchanged, recorded the refusal and sent no prompt. Changing the approver as dispatch became available recorded stale. Expiry during inspection recorded expired. An explicit identity refusal recorded forbidden under unresolved with a redacted target; an uncertain lookup returned UnknownOutcome without a false denial. A competing writer could not renew at commit. A forced rollback left the operation unsent and released the lock. Cancellation retained the writer until the submitted prompt drained. A terminal refusal after a check released the writer; replay preserved user files and the next generation."
+        },
+        "F-07:AC-03": {
+          "result": "pass",
+          "observations": "After OpenCode disconnected, the Orca approver saw the same launch digest, managed slot, plan, evidence reference and pending accept-plan decision. The bytes were hidden until a reader grant exposed the original three bytes. Approval advanced the cursor once. An identical retry recovered the receipt; a new request at the old cursor returned version. An API start with only another owner's artifact rolled back. Retrying with the owner's bytes pinned them against collection."
+        },
+        "F-07:AC-04": {
+          "result": "pass",
+          "observations": "Orca started the review on an existing external checkout. OpenCode recovered the identical plan, read the input evidence after a separate grant and answered once. The allocated lease matched the reviewed Git identity and the external path. Git's worktree inventory matched the original after resume and at allocation, and stayed unchanged across reconnects. Replacing the checkout at the same path before allocation caused LeaseConflict and left the replacement available for a fresh reservation. A group-writable external root failed inspection, allocation and renewal. After a worker exited inside the lock, cleanup refused to proceed. Verifying its receipt and marker and removing only the empty lock allowed retirement and safe reassignment."
+        },
+        "F-07:AC-05": {
+          "result": "pass",
+          "observations": "OpenCode, Orca and OpenCode again reported observe for the same managed execution while the provider request was pending. Replaying send and advancing the current observation after each reconnect returned the original cursor. Completing the controlled request advanced exactly one step to capture with the matching session, lease and runtime reference. Each run retained one submitted operation, one OpenCode prompt and one provider request."
+        },
+        "F-07:AC-06": {
+          "result": "pass",
+          "observations": "On each linked checkout the same operator read the original guided profile, sequential orchestrator with two attempts, tracked check and private detailed response length from both clients. Current configuration had changed to one attempt and short responses. Reopening the plan kept the original values and context version."
+        }
+      }
+    }
   }
 }
