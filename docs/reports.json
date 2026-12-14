@@ -1092,5 +1092,22 @@
         }
       }
     }
+  },
+  "H-03": {
+    "01": {
+      "title": "Evaluate models, tools and skills against reproducible cases",
+      "revision": "1abed1a839bfcfe823818283d8825799168533bb",
+      "context": "macOS arm64 (Darwin 27.2.0), Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json and git diff --cached --check. Checked 11 local README links. Ran Vitest via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1, TESSERA_TEST_POSTGRES=1 and TESSERA_TEST_ORCA set to the installed CLI: 581 passed across 48 files, including all 20 in evaluation/cases.test.ts; one optional macOS sandbox test skipped. Independent read-only review approved tree e0003e8aca543e5fe9f8e3839e73b7de39bd82b4 after the selection fix. Replayed the Node example in evaluation/README.md and checked the case rows at this revision. Skill discovery and selection ran locally. Answers, costs, artifact reads and reviewer grades were scripted. The host must authenticate participants and isolate reviewers.",
+      "criteria": {
+        "H-03:AC-01": {
+          "result": "pass",
+          "observations": "The Effect 4 case pinned fixture v2, rubric v3 and two v1 builds. Both selected selectSkills and project:skill/current. After the exact-ID check passed, the candidate stayed inconclusive pending separate requests to ada and ben. With unanimous explanation grades, model-a and model-b passed at scripted costs of 7 and 5 microdollars respectively, each at 20 ms. A split vote kept both grades and flagged explanation as disputed. A timeout retained its failure and cost. A wrong model failed selection even on timeout or a missing answer, without requesting judgments. Tests rejected self-review and replay across trials, changed inputs or revoked evidence."
+        },
+        "H-03:AC-02": {
+          "result": "pass",
+          "observations": "The README example returned passed for the correct answer, failed twice for the legacy ID, and inconclusive for both a missing report and a split vote. Only the split recorded disagreement. Neither a missing check report nor a failed citation issued review requests. The two citation failures produced one proposed check linked to first and second. Two unanimous explanation failures produced one skill suggestion. Single, mixed and disputed findings produced no proposal. Replaying the snapshots left the inputs and profile unchanged; no rules were promoted."
+        }
+      }
+    }
   }
 }

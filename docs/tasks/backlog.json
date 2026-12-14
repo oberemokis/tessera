@@ -3893,7 +3893,24 @@
       ],
       "review_focus": "Exercise known-good, defective and insufficient examples. Propose improvements from repeated findings without automatically promoting rules or changing profiles.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/H-03/01",
+      "verified_revision": "1abed1a839bfcfe823818283d8825799168533bb",
+      "evidence": [
+        {
+          "acceptance_id": "H-03:AC-01",
+          "revision": "1abed1a839bfcfe823818283d8825799168533bb",
+          "result": "pass",
+          "check": "Run evaluation/cases.test.ts and compare both variants before and after independent ratings, including disagreement, stale checks and selection errors on timeout or missing output.",
+          "artifact": "docs/reports.json#/H-03/01"
+        },
+        {
+          "acceptance_id": "H-03:AC-02",
+          "revision": "1abed1a839bfcfe823818283d8825799168533bb",
+          "result": "pass",
+          "check": "Run the reproducible evaluation example in evaluation/README.md. Compare two matching failures with a single failure, a missing report and a split vote; check proposals and snapshot immutability.",
+          "artifact": "docs/reports.json#/H-03/01"
+        }
+      ],
       "scope": "planned",
       "area": "H"
     },
