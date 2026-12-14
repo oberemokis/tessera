@@ -41,6 +41,56 @@ Keep failed attempts: a verified failed check overrides passing retries.
 A skipped check, missing report or failed required read cannot support a
 pass. Only a passing verdict for each required criterion permits completion.
 
+## Benchmarks and paired statistics
+
+Use [benchmark](benchmark.ts) on a single trusted capture. Before collection,
+pin the workload manifest (command, tools and settings), dataset and build
+by SHA-256. Record hardware, runtime, concurrency, metric, scale and unit.
+List the ordered warm-up and measured trials separately, each with a unique
+ID and the digest of its exact input. Declare exclusions by ID and reason
+up front. Keep every outcome, including failed and excluded trials.
+
+Tools perform the measurements. The harness records actual conditions and
+authenticates each run. Store the returned `result.artifact` as compact UTF-8
+JSON in schema field order under its owner and SHA-256. A complete capture
+can finish a measurement task on its own.
+
+For [statistics](statistics.ts), supply a trusted `StatisticsProfile`, both
+stored results and `verified` from fresh authorized reads. Replay checks
+owner and content before returning either capture. Missing access or altered
+bytes block analysis. Malformed envelopes throw. Valid but incomparable runs
+return `inconclusive` with issues and both originals. Each side must match
+the frozen plan, including order, exclusions and every input digest. Never
+pair just the intersection. Warm-up must succeed and every non-excluded
+repetition must supply a finite measurement.
+
+`paired-median` requires at least three eligible pairs on an interval or
+ratio scale. Gain is baseline minus candidate when lower is better, reversed
+otherwise. The estimate includes the range and median of paired gains.
+Omit one pair at a time: if all resulting medians reach the declared minimum
+gain the target is `met`; if none do it is `missed`; otherwise it is `unstable`.
+These bounds describe sensitivity within the recorded workload. They do
+not estimate population coverage or decide whether to adopt a build.
+
+Run the [search example](benchmark-fixture.ts) from the repository root:
+
+```sh
+node --input-type=module -e '
+import { pair, queries, searches } from "./evaluation/benchmark-fixture.ts";
+import { statistics } from "./evaluation/statistics.ts";
+
+for (const rows of [queries, ["c", "d", "h", "missing"]]) {
+  const snapshot = pair(searches(queries, rows));
+  console.log(JSON.stringify(statistics(snapshot)));
+}'
+```
+
+The sorted eight-key dataset gives linear vs binary probe counts of 1 vs 3,
+4 vs 1 and 8 vs 4. The absent-key control stays in the captures. The median
+gain is 3 probes, with leave-one-out medians from 0.5 to 3.5. Changing only
+the candidate's first query from `a` to `c` preserves its probe count but
+makes the comparison inconclusive.
+
 ## Specification changes
 
 [Propose](changes.ts) a batch against a complete captured specification
