@@ -1050,5 +1050,26 @@
         }
       }
     }
+  },
+  "H-01": {
+    "01": {
+      "title": "Run standalone research and experiments",
+      "revision": "a3d279c555dd3637fff80badc95bab9e369a7a2a",
+      "context": "macOS arm64 (Darwin 27.2.0), Node 24.22.2, TypeScript 7.0.2, Effect 4.2.1, Vitest 5.1.2. Ran node scripts/tasks.ts check (56 tasks, 195 criteria), oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json, and git diff --cached --check. Checked 19 local links in workflows/README.md. Ran Vitest via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1, TESSERA_TEST_POSTGRES=1 and TESSERA_TEST_ORCA set to the installed CLI. 544 passed across 46 files, including all 14 in workflows/study.test.ts; one optional macOS sandbox test skipped. Replayed the protocol from workflows/study.test.ts via Node, setting revision to the implementation commit and counting runs iteratively. Used the same checked harness fixture. Independent read-only review approved tree 236593ab4496d3410e6bd8189bb82553a670aff2. Scope: strict improvement for every planned seed. The host authenticates receipts, checks source meaning and refreshes access.",
+      "criteria": {
+        "H-01:AC-01": {
+          "result": "pass",
+          "observations": "A cited study finished without an engineering stage and replayed identically after JSON storage. Losing the source owner or access blocked dispatch and replay. Uncited, foreign and omitted sources did not pass. Protocol version 2 bound the input recipe, control, candidate, metric direction, ordered seeds and stopping rule. Changing the plan or run, reusing an operation, or adding a valid trial after the first tie was rejected. A separate probe changed the first checked trial, verified that prefix alone, then observed Stale study receipt for its old successor. Protocol fingerprint: 957061e859b633730d8173096506129b9bc5bdb2e3793274a84ec6949dc6095b."
+        },
+        "H-01:AC-02": {
+          "result": "pass",
+          "observations": "Fixed plan, one pair per seed. The claim required fewer bytes for every declared four-bit row. With one byte per digit versus one count byte and one value byte per run, seed 0 (0000) took 4 vs 2 bytes; seed 5 (0101) took 4 vs 8 and refuted the claim. Seed 16 failed with Row exceeds four bits. The failed trial, measured pairs, report references and uncertainty survived replay. No estimate for unseen rows. Enumerating seeds 0 through 15 would establish the frequency of expansion across all four-bit rows. SHA-256 of the checked history: f0337fae28bfd7196bc2ac8a08baecac64ee30860368c1bc2cfad7f39afaca6c. Removing the diagnostic report blocked replay. Reproduce the lab report references with fingerprint({ seed, outcome }) from workflows/artifacts.ts. Digests by seed: 0: 995548d20ae4589f8953a978ae81fb0020f2c714a975dc573dbd345b1d4d8da5; 5: 9d95e0b993283597cf4191db0a09196833c5a52a3569e41e0797013cac2559ae; 16: 4b945ec280f521ca5182bd8845555716d39040e11894d09929347b939b671332."
+        },
+        "H-01:AC-03": {
+          "result": "pass",
+          "observations": "Changing only the requested goal on that history kept the assessment refuted and all three receipts identical. Investigation was accepted; proof of improvement was rejected. With a failure and no counterexample, both goals were inconclusive. The separate [0, 15] plan required both improvements before acceptance."
+        }
+      }
+    }
   }
 }

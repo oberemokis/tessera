@@ -3750,7 +3750,31 @@
       ],
       "review_focus": "Run an experiment that refutes its hypothesis; retain failures, uncertainty and evidence and allow a valid negative result.",
       "verification_refs": ["docs/specs/harnesses.json#/verification/1"],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/H-01/01",
+      "verified_revision": "a3d279c555dd3637fff80badc95bab9e369a7a2a",
+      "evidence": [
+        {
+          "acceptance_id": "H-01:AC-01",
+          "revision": "a3d279c555dd3637fff80badc95bab9e369a7a2a",
+          "result": "pass",
+          "check": "Run workflows/study.test.ts and check pinned citations, ordered receipts, versioned protocols and stopping rules.",
+          "artifact": "docs/reports.json#/H-01/01"
+        },
+        {
+          "acceptance_id": "H-01:AC-02",
+          "revision": "a3d279c555dd3637fff80badc95bab9e369a7a2a",
+          "result": "pass",
+          "check": "Run the fixed [0, 5, 16] encoding study and replay its measurements, failure, uncertainty and evidence.",
+          "artifact": "docs/reports.json#/H-01/01"
+        },
+        {
+          "acceptance_id": "H-01:AC-03",
+          "revision": "a3d279c555dd3637fff80badc95bab9e369a7a2a",
+          "result": "pass",
+          "check": "Evaluate the same refutation against investigate and improve, then check incomplete and supported controls.",
+          "artifact": "docs/reports.json#/H-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "H"
     },
