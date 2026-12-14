@@ -25,6 +25,18 @@ Run `bun run tasks next`:
 - blocked: report missing evidence, decisions or inputs and pause the scheduler.
 - done: verify final acceptance, report totals and stop the scheduler.
 
+When implementing or reviewing code or tests on a `ready` or reconciled `resume` task:
+
+1. First load [tessera-code-quality](../tessera-code-quality/SKILL.md#write-or-assess-code)
+   and the relevant references. Apply each `Approved` rule to the task's changes.
+   A `Draft` neither blocks delivery nor requires a decision.
+2. Check the exact diff, including tests, against those rules. In the
+   [independent review](../tessera-review/SKILL.md) request, ask the read-only
+   reviewer to load the same skill and references and cite the rule, location
+   and impact of each violation.
+3. Fix in-scope violations within the correction budget below. Rerun affected
+   checks and request independent review of the corrected diff before committing.
+
 Record each failed correction attempt with a short sanitized GitHub comment.
 Count the same unresolved problem across restarts. Allow at most three correction
 cycles. When exhausted or missing an external prerequisite, mark status:blocked,
