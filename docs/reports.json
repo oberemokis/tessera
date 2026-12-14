@@ -1109,5 +1109,22 @@
         }
       }
     }
+  },
+  "I-01": {
+    "01": {
+      "title": "Export correlated traces and bounded diagnostics",
+      "revision": "fe0ef073ce2e0a49112b6c892a609d9d2ba9e0de",
+      "context": "macOS arm64 (Darwin 27.2.0), Node 24.22.2, TypeScript 7.0.2, Effect and @effect/opentelemetry 4.2.1, OpenTelemetry API 1.10.0 and SDK 3.1.2. Independent read-only review approved tree 7969c425f39e8c4990a813417d1a85f7da711b0a after transport context isolation. Ran node scripts/tasks.ts check, oxlint --deny-warnings, oxfmt --check, tsc -p tsconfig.json, git diff --cached --check, six README link checks and example imports. Verified the frozen lock with Bun 1.3.5 offline on isolated copies. Vitest 5.1.2 via startVitest with envDir: false, maxWorkers: 1, TESSERA_TEST_CONTAINER=1, TESSERA_TEST_POSTGRES=1 and TESSERA_TEST_ORCA set to the installed CLI: 597 passed across 50 files, one optional macOS sandbox test skipped. Replayed all 16 tests in observability/diagnostics.test.ts and observability/guided-traces.test.ts at this commit. Guided runs used PostgreSQL 18.7 in Docker and installed OpenCode 2.5.1 with a controlled model endpoint. The adapter is opt-in. Tests used local exporters and W3C propagators, not an external collector or a live retention policy.",
+      "criteria": {
+        "I-01:AC-01": {
+          "result": "pass",
+          "observations": "With sampling on, start and step spans shared the root trace, parent and project, task, run and execution tags. Success sent one prompt. Exhaustion sent two: attempts 1 and 2, one retry, one workspace tag and two session tags. Cancellation sent none and committed ExecutionCancelled. An interrupt stayed an interrupt. Separate trace roots kept the same execution tag until key rotation. A 175 ms Effect produced matching span and metric times. 300 task IDs produced one series; only three operations and five outcomes can label metrics. A burst kept the first 128 spans and counted 172 losses. A short key or invalid rate disabled export. The host sets the root sampling ratio, supplies the exporter and enforces the seven-day sink limit."
+        },
+        "I-01:AC-02": {
+          "result": "pass",
+          "observations": "Private error, annotation and nested span markers did not reach exported fields. The original error survived. W3C propagation exposed neither caller headers nor baggage during export, flush or shutdown. Deferred export finished before flush and shutdown. A missing callback counted one timeout and 300 unconfirmed spans; thrown export and rejected flush and shutdown were counted separately. Sampling off exported no spans; exporter outage recorded losses. In both cases OpenCode received one prompt, the journal ended in ExecutionSucceeded and PostgreSQL recorded start/allowed, request/pending and approve/consumed. A denied start with sampling off retained its denial without a journal entry, prompt or span."
+        }
+      }
+    }
   }
 }

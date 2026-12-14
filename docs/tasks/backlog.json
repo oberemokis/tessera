@@ -3954,7 +3954,24 @@
       ],
       "review_focus": "Test redaction, exporter outage and shutdown flushing. Verify audit and execution continue independently of telemetry sampling.",
       "verification_refs": [],
-      "evidence": [],
+      "completion_report": "docs/reports.json#/I-01/01",
+      "verified_revision": "fe0ef073ce2e0a49112b6c892a609d9d2ba9e0de",
+      "evidence": [
+        {
+          "acceptance_id": "I-01:AC-01",
+          "revision": "fe0ef073ce2e0a49112b6c892a609d9d2ba9e0de",
+          "result": "pass",
+          "check": "Run both observability suites and compare the SDK spans and metric snapshots to the guided journal across success, retry, exhaustion, cancellation and interruption. Check sampling, retention and label limits in observability/README.md.",
+          "artifact": "docs/reports.json#/I-01/01"
+        },
+        {
+          "acceptance_id": "I-01:AC-02",
+          "revision": "fe0ef073ce2e0a49112b6c892a609d9d2ba9e0de",
+          "result": "pass",
+          "check": "Inspect exported fields and W3C headers, exercise deferred and failing exporter calls through scope exit, then compare PostgreSQL audit and journal rows and OpenCode dispatch with sampling off and with a failed exporter.",
+          "artifact": "docs/reports.json#/I-01/01"
+        }
+      ],
       "scope": "planned",
       "area": "I"
     },
