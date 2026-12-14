@@ -22,6 +22,7 @@ import {
 } from "./postgres-approvals.ts";
 import { pinEvidence, requireEvidence, storeArtifact } from "./postgres-artifacts.ts";
 import { lockRun, publish, scopeFor } from "./guided-journal.ts";
+import { requireDatabase } from "./restore-hold.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const stale = new Blocked({ reason: "Stale" });
@@ -52,8 +53,8 @@ function hash(bytes: string | Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-const loadLocked = Effect.fn(function* (key: Key) {
-  const { start } = yield* lockRun(key);
+const readRecord = Effect.fn(function* (key: Key) {
+  const { start, events } = yield* lockRun(key);
   const sql = yield* SqlClient.SqlClient;
   const { projectId, runId, executionId } = key;
   const [row] = yield* sql<{
@@ -72,7 +73,22 @@ const loadLocked = Effect.fn(function* (key: Key) {
   const progress = yield* S.decodeUnknownEffect(Progress, strict)(row.progress);
   const ticket = { projectId, runId, executionId, cursor: row.cursor, digest: row.digest };
 
-  return { ticket, definition, start, progress } satisfies Run;
+  const run = { ticket, definition, start, progress } satisfies Run;
+
+  return { run, events };
+});
+
+/** Recovery inspection only, under the caller's transaction and read authorization. */
+export const readHeldGuided = Effect.fn(function* (key: Key) {
+  yield* requireDatabase("held");
+
+  return yield* readRecord(key);
+});
+
+const loadLocked = Effect.fn(function* (key: Key) {
+  yield* requireDatabase("live");
+
+  return (yield* readRecord(key)).run;
 });
 
 function matches(ticket: Ticket, run: Run) {
@@ -198,6 +214,8 @@ export const beginGuided = Effect.fn(function* (
   authorize: Authorize,
   resolve: Authority,
 ) {
+  yield* requireDatabase("live");
+
   const result = yield* commitStart(definition.command, authorize, (receipt) =>
     initialize(definition, receipt, resolve),
   ).pipe(Effect.catchTag("Unauthorized", () => Effect.succeed(new RecordedDenial())));

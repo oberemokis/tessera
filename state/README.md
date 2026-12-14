@@ -16,6 +16,9 @@ PostgreSQL owns durable execution records.
 [runtime](../runtime/README.md) supplies the external execution observations.
 Persisted intent alone does not establish whether an external action completed.
 
+For a database rollback or worker upgrade, follow the
+[backup and recovery procedure](recovery.md) before connecting clients.
+
 ## Starting an execution
 
 Run [migrate](migrations.ts) with the Effect PostgreSQL layer before serving

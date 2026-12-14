@@ -16,6 +16,7 @@ export function postgresSuite(
   suite: (fixture: {
     database: () => Database;
     connection: () => Redacted.Redacted<string>;
+    backup: () => () => Promise<void>;
     reconnect: () => Promise<void>;
     disconnectDatabase: () => void;
   }) => void,
@@ -75,10 +76,44 @@ export function postgresSuite(
     }, 60000);
 
     let database: string;
-    beforeEach(() => {
-      database = "journal_" + randomUUID().replaceAll("-", "");
-      docker("exec", container, "createdb", "-U", "postgres", database);
 
+    function freshDatabase() {
+      const name = "journal_" + randomUUID().replaceAll("-", "");
+      docker("exec", container, "createdb", "-U", "postgres", "-T", "template0", name);
+
+      return name;
+    }
+
+    // Keep archives and every restored copy inside the disposable container.
+    function backup() {
+      const archive = "/tmp/" + randomUUID();
+      docker("exec", container, "pg_dump", "-U", "postgres", "-Fc", "-f", archive, database);
+
+      return async () => {
+        const copy = freshDatabase();
+        docker(
+          "exec",
+          container,
+          "pg_restore",
+          "-U",
+          "postgres",
+          "--exit-on-error",
+          "--single-transaction",
+          "--no-owner",
+          "--no-acl",
+          "-d",
+          copy,
+          archive,
+        );
+
+        await db.dispose();
+        database = copy;
+        db = connect(port, database);
+      };
+    }
+
+    beforeEach(() => {
+      database = freshDatabase();
       db = connect(port, database);
     });
 
@@ -89,6 +124,7 @@ export function postgresSuite(
     });
 
     suite({
+      backup,
       database: () => db,
       connection: () =>
         Redacted.make(`postgresql://postgres:${password}@127.0.0.1:${port}/${database}`),
