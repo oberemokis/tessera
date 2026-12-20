@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "19055574e5e22b07e4349c2130278821aef7bde2363cd8f8c2d8bd094fed9b68",
+  "contract_sha256": "6f0c6cf231d02ec2a053535db122d90af3c8f1531b96dc4693092b01f5979a9e",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -787,6 +787,112 @@
       "parent_id": null,
       "acceptance_ids": ["J-03:AC-01", "J-03:AC-02"],
       "source_depends_on": ["I-04"]
+    },
+    {
+      "id": "A-06",
+      "title": "Refactor the entire Tessera codebase to meet the approved quality rules",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-01"],
+      "number": 57,
+      "url": "https://github.com/oberemokis/tessera/issues/57",
+      "parent_id": null,
+      "acceptance_ids": [
+        "A-06:AC-01",
+        "A-06:AC-02",
+        "A-06:AC-03",
+        "A-06:AC-04",
+        "A-06:AC-05",
+        "A-06:AC-06",
+        "A-06:AC-07",
+        "A-06:AC-08",
+        "A-06:AC-09",
+        "A-06:AC-10",
+        "A-06:AC-11",
+        "A-06:AC-12",
+        "A-06:AC-13",
+        "A-06:AC-14",
+        "A-06:AC-15",
+        "A-06:AC-16",
+        "A-06:AC-17"
+      ],
+      "source_depends_on": ["A-01"]
+    },
+    {
+      "id": "F-08",
+      "title": "Fix read EPIPE on completed Windows named-pipe responses",
+      "area": "F",
+      "scope": "proposal",
+      "depends_on": ["F-01"],
+      "number": 62,
+      "url": "https://github.com/oberemokis/tessera/issues/62",
+      "parent_id": null,
+      "acceptance_ids": [
+        "F-08:AC-01",
+        "F-08:AC-02",
+        "F-08:AC-03",
+        "F-08:AC-04",
+        "F-08:AC-05",
+        "F-08:AC-06"
+      ],
+      "source_depends_on": ["F-01"]
+    },
+    {
+      "id": "F-09",
+      "title": "Recheck access after audit and bind progress snapshots to the selected run",
+      "area": "F",
+      "scope": "proposal",
+      "depends_on": ["F-02", "F-03"],
+      "number": 63,
+      "url": "https://github.com/oberemokis/tessera/issues/63",
+      "parent_id": null,
+      "acceptance_ids": [
+        "F-09:AC-01",
+        "F-09:AC-02",
+        "F-09:AC-03",
+        "F-09:AC-04",
+        "F-09:AC-05",
+        "F-09:AC-06"
+      ],
+      "source_depends_on": ["F-02", "F-03"]
+    },
+    {
+      "id": "D-07",
+      "title": "Withhold revoked context and YouTrack reads before release",
+      "area": "D",
+      "scope": "proposal",
+      "depends_on": ["D-05", "G-02", "F-09"],
+      "number": 64,
+      "url": "https://github.com/oberemokis/tessera/issues/64",
+      "parent_id": null,
+      "acceptance_ids": [
+        "D-07:AC-01",
+        "D-07:AC-02",
+        "D-07:AC-03",
+        "D-07:AC-04",
+        "D-07:AC-05",
+        "D-07:AC-06"
+      ],
+      "source_depends_on": ["D-05", "G-02", "F-09"]
+    },
+    {
+      "id": "E-07",
+      "title": "Enforce current OpenCode access before requests and result delivery",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-02", "G-01", "D-07"],
+      "number": 65,
+      "url": "https://github.com/oberemokis/tessera/issues/65",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-07:AC-01",
+        "E-07:AC-02",
+        "E-07:AC-03",
+        "E-07:AC-04",
+        "E-07:AC-05",
+        "E-07:AC-06"
+      ],
+      "source_depends_on": ["E-02", "G-01", "D-07"]
     }
   ]
 }

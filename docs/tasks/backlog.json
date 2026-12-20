@@ -4278,6 +4278,553 @@
       "evidence": [],
       "scope": "proposal",
       "area": "J"
+    },
+    {
+      "id": "A-06",
+      "title": "Refactor the entire Tessera codebase to meet the approved quality rules",
+      "depends_on": ["A-01"],
+      "role": "implementer",
+      "problem": "A reader must jump between distant helpers to follow a local API test. Skill selection mixes compound guards and compact failure objects. Existing code across Tessera predates the 14 approved rules, so applying them only to new changes leaves inconsistent patterns in place.",
+      "goal": "Refactor all first-party Tessera code so another developer can follow each scenario, locate its rules and side effects, and change one decision without guessing what else will break. Preserve observable behavior.",
+      "rationale": "Reviewing the entire tree against the same nine quality criteria makes improvements verifiable beyond the initial examples.",
+      "outputs": [
+        "*.ts",
+        "scripts/",
+        "agents/",
+        "api/",
+        "core/",
+        "evaluation/",
+        "events/",
+        "memory/",
+        "observability/",
+        "orchestration/",
+        "policies/",
+        "runtime/",
+        "state/",
+        "workflows/",
+        "workspace/",
+        "api/owner-pipe.ps1",
+        "docs/experiments/*.mjs",
+        "docs/reports.json#/A-06"
+      ],
+      "acceptance": [
+        "Inventory every tracked first-party source file at the baseline and final revisions. Cover root entry points, all 13 modules, scripts, tests, fixtures, workers, executable configuration, experiments and platform helpers. Reconcile additions, moves and removals. Record baseline checks and test outcomes before editing each area.",
+        "Correctness: make each operation's result, failures and forbidden effects clear from its implementation and contract. Preserve effect order. Demonstrate that replay cannot repeat a command and revoked access cannot expose a prior receipt.",
+        "Object literals: expand every nonempty object, including nested objects, arguments and returns. Put each property or spread and the closing brace on separate lines. Keep empty objects compact.",
+        "Steps and guards: use domain names, keep failure checks with their operations and separate logical steps with blank lines. Brace every if/else body on separate lines and extract every compound condition into a named predicate.",
+        "Function documentation: put short English JSDoc immediately above every function or its binding, including private and nested helpers, methods, callbacks and Effect.fn operations. State what the caller can rely on.",
+        "Contract members: document each type, interface and schema, and each required, optional or nested field, method and union variant separately with English JSDoc. Put each member on its own line. Document generated types at their source schema.",
+        "Reasons for surprising decisions: use an intention-revealing function name and a separate short English comment above each non-obvious decision. Explain the risk of removing or reordering it, for example the second revision check after running tests.",
+        "Simplicity: separate variant selection from construction. Give each variant a named builder that receives only its own inputs, including the managed and external workspace views.",
+        "Feature layers: make each scenario readable as named steps. Bind stable dependencies in a composable, pass request data per call, keep domain decisions pure and isolate I/O in adapters. Trace all four responsibilities for each feature without violating module boundaries.",
+        "Utility functions: reuse a named utility for matching inputs, results and failure semantics. Keep business policy in the caller. Document the utility's purpose, each parameter with @param and its result with @returns.",
+        "Higher-order functions: put transformations in named function declarations that return the result directly. Pass named, documented callbacks to map, find, reduce, filter and similar operations, even for simple property reads. Do not assign transformations to variables or const arrows.",
+        "Abstraction: share repeated control flow through named operations and decision functions without mode flags. Verify that Guided still stops on an unchanged cursor while Harness waits during observation or draining.",
+        "Changeability: give each shared policy one composable module. Bind stable dependencies once, reevaluate the decision for each request and leave failure handling with callers. Test revocation between two calls.",
+        "Testability: keep setup and action visible in the test. Put assertions in a nearby named function with explicit observed and expected inputs. Preserve checks of outcomes, counts and cleanup without repeating the action.",
+        "Consistency: use one named formatter for each shared domain representation on success and failure paths. Verify that valid and invalid configuration paths report the same layer origin.",
+        "Run bun run check and the PostgreSQL suite with TESSERA_TEST_POSTGRES=1 on the final revision. Compare baseline and final outcomes, including denial, rollback, cancellation, lost replies and restart without duplicate effects. Exercise affected platform and integration paths in their required environments. Account for all skipped tests; missing mandatory evidence blocks acceptance.",
+        "An independent reviewer reconciles the complete file inventory with the 14 approved rules. Publish coverage by path and rule, reasons for non-applicability, concrete before/after examples and recheck results. Resolve every applicable violation and regression on the same verified revision. A sample or a green lint run alone cannot establish completion."
+      ],
+      "acceptance_ids": [
+        "A-06:AC-01",
+        "A-06:AC-02",
+        "A-06:AC-03",
+        "A-06:AC-04",
+        "A-06:AC-05",
+        "A-06:AC-06",
+        "A-06:AC-07",
+        "A-06:AC-08",
+        "A-06:AC-09",
+        "A-06:AC-10",
+        "A-06:AC-11",
+        "A-06:AC-12",
+        "A-06:AC-13",
+        "A-06:AC-14",
+        "A-06:AC-15",
+        "A-06:AC-16",
+        "A-06:AC-17"
+      ],
+      "external_inputs": [
+        "Disposable Docker PostgreSQL and supported hosts or authorized integration fixtures for the affected platform-specific checks."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "TypeScript discovery covers the repository root, scripts and 13 modules. Standalone JavaScript experiments and the PowerShell helper require separate review.",
+          "source_ref": "tsconfig.json#/include"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Keep the domain independent of the model, provider, agent runtime and development environment. Support standalone and nested runs, including procedures with no model.",
+          "source_ref": "docs/specs/harnesses.json#/requirements/independence"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Separate operation success from the result of a check. A completed test command can report failed tests; missing evidence is inconclusive.",
+          "source_ref": "docs/specs/tools.json#/requirements/results"
+        }
+      ],
+      "assumptions": [
+        "Use the 14 approved rules in the nine tessera-code-quality references at a59b88b as the baseline. Apply language-specific syntax where supported, with native equivalents for other languages."
+      ],
+      "unknowns": [
+        {
+          "question": "Which platform or integration checks need an additional host or fixture?",
+          "blocks": "Verification of the affected paths.",
+          "resolution": "Identify them during inventory. Record actual runs on supported hosts or mark the missing checks not_run."
+        }
+      ],
+      "constraints": [
+        "Work in small, independently reviewable changes by behavior. Start with local API scenarios, then their implementation. Compare behavior before and after each change and recheck the full tree at the end.",
+        "Preserve public APIs, errors, authorization, transaction boundaries, Effect lifetimes, durable workflow identity, retry semantics and cleanup order. Keep the existing flat module ownership.",
+        "Keep tests and quality gates at least as strict. Do not introduce blanket ignores, weaker assertions, unchecked casts or exceptions to bypass a rule.",
+        "Preserve unrelated work. Keep secrets and private execution records out of Git."
+      ],
+      "non_goals": [
+        "Feature development, changing public behavior or redesigning infrastructure. Track discovered defects separately.",
+        "Editing generated outputs, third-party sources or historical evidence to make the review pass."
+      ],
+      "context_refs": [
+        ".agents/skills/tessera-code-quality/SKILL.md",
+        ".agents/skills/tessera-code-quality/references/correctness.md",
+        ".agents/skills/tessera-code-quality/references/readability.md",
+        ".agents/skills/tessera-code-quality/references/understandability.md",
+        ".agents/skills/tessera-code-quality/references/simplicity.md",
+        ".agents/skills/tessera-code-quality/references/decomposition.md",
+        ".agents/skills/tessera-code-quality/references/abstraction.md",
+        ".agents/skills/tessera-code-quality/references/changeability.md",
+        ".agents/skills/tessera-code-quality/references/testability.md",
+        ".agents/skills/tessera-code-quality/references/consistency.md",
+        ".agents/skills/tessera-refactoring/SKILL.md",
+        "docs/architecture.md",
+        "docs/specs/harnesses.json",
+        "docs/specs/tools.json",
+        "tsconfig.json",
+        "package.json",
+        "local-api.test.ts",
+        "agents/selection.ts",
+        "state/postgres-fixture.ts"
+      ],
+      "review_focus": "Follow a successful request, a denied replay and an interrupted workflow across layers. Check the full candidate against the inventory, including unchanged files and tests. Cite the rule, path, consequence and verified correction for each finding.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
+    },
+    {
+      "id": "F-08",
+      "title": "Fix read EPIPE on completed Windows named-pipe responses",
+      "depends_on": ["F-01"],
+      "role": "implementer",
+      "problem": "The Windows named-pipe client reports read EPIPE when the relay disconnects. Four local-server scenarios stop before they can verify startup, credential rotation and authentication. The failure predates the A-06 refactor.",
+      "goal": "Complete valid Windows HTTP exchanges successfully while rejecting incomplete replies and interrupting revoked connections.",
+      "rationale": "Receiving all bytes in one diagnostic exchange does not prove that every disconnect is safe. A client must distinguish a complete response from data loss without weakening endpoint ownership or authorization.",
+      "outputs": [
+        "api/owner-pipe.ps1",
+        "api/owner-pipe.ts",
+        "api/local-fixture.ts",
+        "api/local-server.test.ts",
+        "local-cli.test.ts",
+        "docs/reports.json#/F-08"
+      ],
+      "acceptance": [
+        "On a real Windows host, reproduce the four read EPIPE failures in api/local-server.test.ts on the baseline. Run the same suite on the fix. All six Windows-applicable cases must reach their assertions and pass, including the two TCP controls. Account for the seven Unix-only cases.",
+        "Through the real PowerShell relay, deliver a complete HTTP response exactly once and finish the read successfully. Verify the status, headers and body on successive connections, including a response larger than the pipe buffer. Record the observed bytes and terminal events separately from a forced disconnect.",
+        "Keep one owner-restricted pipe throughout service. Verify the owner-only ACL, rejection of network access and a competing listener, isolation of consecutive clients, and release on shutdown. Restart on the same endpoint with a fresh identity.",
+        "Rotate credentials during an active stream and while a client has stopped reading. Rotation and shutdown must finish within the existing bounds. The old connection must stop receiving protected data, the old bearer must fail, and a fresh authenticated client must reconnect successfully.",
+        "Use the candidate CLI against the candidate server on Windows. A complete response succeeds without retry. A missing pipe must not fall back to TCP. A response missing its final byte must fail after the existing single retry without returning partial data or repeating a command effect.",
+        "On the same candidate revision, run bun run check and the local-server suite on a Unix host. Publish the Windows and Unix commands, environment versions, executed and skipped cases, failure observations and independent review of the close and rotation paths."
+      ],
+      "acceptance_ids": [
+        "F-08:AC-01",
+        "F-08:AC-02",
+        "F-08:AC-03",
+        "F-08:AC-04",
+        "F-08:AC-05",
+        "F-08:AC-06"
+      ],
+      "external_inputs": [
+        "A real Windows host with Windows PowerShell 5.1, .NET Framework 4.8 and the repository Node and Bun versions.",
+        "A Unix host for the local transport regression suite."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Support HTTP over Unix domain sockets on macOS and Linux, named pipes on Windows and authenticated loopback TCP for clients needing a port. A local address alone does not establish identity.",
+          "source_ref": "docs/specs/api.json#/requirements/transport"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Use a short user-private endpoint path, restrict socket or pipe access and serialize server startup. For browser access validate Host and Origin and authenticate requests and streams.",
+          "source_ref": "docs/specs/api.json#/design/local"
+        },
+        {
+          "kind": "observation",
+          "statement": "F-01 verified the local server on macOS and Linux. Its Windows review was static and live Windows verification was recorded as not_run.",
+          "source_ref": "docs/reports.json#/F-01/01/context"
+        },
+        {
+          "kind": "observation",
+          "statement": "The relay disconnects the current pipe client before accepting another connection on the same instance.",
+          "source_ref": "api/owner-pipe.ps1"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Which completion signal distinguishes a finished response from a truncated or revoked exchange on Windows?",
+          "blocks": "The choice of relay or reader change.",
+          "resolution": "Compare bytes and terminal events for complete, truncated and interrupted exchanges through the real relay. Check ownership and reconnects before adopting a change."
+        }
+      ],
+      "constraints": [
+        "Start implementation after the independent A-06 review. Keep the fix separate from the behavior-preserving refactor.",
+        "Do not suppress EPIPE globally, relax the ACL, introduce a pipe ownership gap, switch transports, increase timeouts or add retries.",
+        "Preserve the original assertions and platform gates. Use actual Windows execution for acceptance and keep credentials and private logs out of the report."
+      ],
+      "non_goals": [
+        "Changing the public HTTP or CLI contract, redesigning Unix sockets, or claiming full Windows installation support."
+      ],
+      "context_refs": [
+        "docs/specs/api.json",
+        "docs/reports.json#/F-01/01",
+        "api/README.md",
+        "api/owner-pipe.ps1",
+        "api/owner-pipe.ts",
+        "api/local-fixture.ts",
+        "api/local-server.test.ts",
+        "api/cli-client.ts",
+        "local-cli.test.ts"
+      ],
+      "review_focus": "Trace normal completion, partial delivery, a stalled reader and rotation through the same pipe instance. Verify response integrity, single ownership, cleanup and lack of cross-client data, including after reconnect.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "F"
+    },
+    {
+      "id": "F-09",
+      "title": "Recheck access after audit and bind progress snapshots to the selected run",
+      "depends_on": ["F-02", "F-03"],
+      "role": "implementer",
+      "problem": "A replay or a loaded status view can return HTTP 200 after access is withdrawn during a successful audit write. A direct progressHead call can also reuse another run's snapshot when the sequence numbers match. Both outcomes occurred before A-06 and on the refactor candidate. The snapshot mismatch was reproduced at the storage boundary, not through a subscription.",
+      "goal": "Release protected local API results only while access is current and only for the requested project and run.",
+      "rationale": "An earlier grant cannot authorize a later disclosure after revocation. A sequence number identifies a version within one run; it cannot identify the run.",
+      "outputs": [
+        "local-api.ts",
+        "local-api.test.ts",
+        "state/postgres-commands.ts",
+        "state/postgres-progress.ts",
+        "local-progress.test.ts",
+        "docs/reports.json#/F-09"
+      ],
+      "acceptance": [
+        "Use a real local server and PostgreSQL. Pause a successful audit write for a replay and, separately, for a loaded status view. Withdraw the host grant while each write is waiting, then release it. Reproduce the two late HTTP 200 responses on the baseline. On the fix both waiting requests and the next requests must return an empty 403. Verify that the audit records the denied release.",
+        "Check access to both the recorded and submitted targets before disclosing a receipt or a key conflict. Withdraw each grant separately, including during the audit. An unauthorized caller must learn neither a ticket nor whether the key conflicts. An authorized conflict still returns the documented conflict. Cover the other protected read handlers sharing the status path.",
+        "Restore access and repeat the original start. Return the exact first ticket. For the single-start fixture verify one execution, one command receipt, one guided step and zero intents before and after replay. Force an audit failure: withhold protected data, roll back any new command and allow a safe retry. Verify durable audit outcomes separately from HTTP results.",
+        "Call progressHead directly with an immutable snapshot at the selected run's sequence but from another run in the same project, then from another project with the same run ID. Reproduce the stale identity on the baseline. On the fix compare the full result, including cursor and executions, to an uncached read of the selected run. An absent run returns no snapshot.",
+        "Verify reuse of the unchanged snapshot for the same project and run, and a fresh projection after its sequence advances. On the real API verify authorized snapshot, ordered replay and reconnect, rejection of foreign cursors, and revocation without further protected delivery. Keep execution running for authorized clients.",
+        "On one exact candidate revision run bun run check and the PostgreSQL regressions with one worker. Publish commands, environments, executed and skipped cases, sanitized before/after observations and an independent review of the final authorization, audit, transaction and cache boundaries. Identify F-09 changes separately from A-06."
+      ],
+      "acceptance_ids": [
+        "F-09:AC-01",
+        "F-09:AC-02",
+        "F-09:AC-03",
+        "F-09:AC-04",
+        "F-09:AC-05",
+        "F-09:AC-06"
+      ],
+      "external_inputs": [
+        "A disposable PostgreSQL instance and a local test client with a controllable host authorization policy."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Use Effect HTTP API with OpenAPI for commands and queries, SSE for progress, Effect CLI for terminal clients and an MCP server adapter for agents. Expose the same application operations and enforce the same authorization and command identity rules on every interface.",
+          "source_ref": "docs/specs/api.json#/requirements/interfaces"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Use the PostgreSQL event journal for replay. Scope cursors to one run. Authorize snapshots, replay and live delivery under current policy, including after reconnect. Disconnecting a client does not cancel execution.",
+          "source_ref": "docs/specs/api.json#/requirements/events"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Check access before releasing each event, including queued replay. When permission expires, is revoked or cannot be verified, discard unsent data and close the stream. Require fresh authorization before returning a snapshot or resuming from a cursor. A cursor is not a credential.",
+          "source_ref": "docs/specs/api.json#/design/revocation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Return a consistent snapshot with a cursor binding run ID and sequence. Open the stream after that cursor and resume via Last-Event-ID. Reject a mismatched run before replay. Deduplicate by run and sequence. Request a fresh authorized snapshot on a gap or expired cursor. Coordinate replay and live delivery so events committed during attachment are not lost.",
+          "source_ref": "docs/specs/api.json#/design/reconnect"
+        },
+        {
+          "kind": "observation",
+          "statement": "The read and replay paths check access before awaiting their audit writes.",
+          "source_ref": "local-api.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The projection query selects by project and run, but suppression of the execution list and reuse of the prior snapshot depend on its sequence alone.",
+          "source_ref": "state/postgres-progress.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A replay requires a fresh audit before returning the original ticket. Audit failure withholds the ticket and rolls back a new command.",
+          "source_ref": "state/README.md"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Where can current authority be checked after the audit wait without losing a durable denial or committing an unauthorized new command?",
+          "blocks": "The placement of the final release decision.",
+          "resolution": "Trace read, replay, conflict and rollback paths under a deterministic database barrier. Inspect durable state and the actual HTTP result separately."
+        }
+      ],
+      "constraints": [
+        "Implement after the independent review of A-06 and before its acceptance. Compare these behavior changes separately from the refactor.",
+        "Keep command identity, transaction boundaries, fail-closed audit behavior, response schemas and authorized retry semantics. Do not rely on timing sleeps or increase timeouts.",
+        "Use isolated fixtures, deterministic synchronization and sanitized evidence. Distinguish direct storage calls from public API observations."
+      ],
+      "non_goals": [
+        "Redesigning the permission model, changing the wire protocol, replacing the event journal or modifying the Windows transport."
+      ],
+      "context_refs": [
+        "docs/specs/api.json",
+        "api/README.md",
+        "state/README.md",
+        "local-api.ts",
+        "local-api-fixture.ts",
+        "local-api.test.ts",
+        "state/postgres-commands.ts",
+        "state/postgres-progress.ts",
+        "local-progress.ts",
+        "local-progress.test.ts"
+      ],
+      "review_focus": "Trace every protected return after an asynchronous audit, including both targets of a replay. Check denial persistence and command effects across rollback and retry. Compare the full run key at both the SQL projection and snapshot reuse decisions.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "F"
+    },
+    {
+      "id": "D-07",
+      "title": "Withhold revoked context and YouTrack reads before release",
+      "depends_on": ["D-05", "G-02", "F-09"],
+      "role": "implementer",
+      "problem": "A file, provider result or earlier artifact can survive revocation during retrieval. Assembly can put the revoked text into a ready packet. A bound YouTrack reader can also return an issue header or a comment page after access ends during the read. All six cases reproduced on the baseline and the A-06 candidate. In the control, the complete YouTrack brief denied release.",
+      "goal": "Return only context that the recipient may still use when Tessera releases the result, including individual bound YouTrack reads.",
+      "rationale": "Checking when a read starts cannot cover a change during I/O or a later item in the same batch. A caller can use the bound reader without the final check in the brief builder.",
+      "outputs": [
+        "memory/retrieval.ts",
+        "memory/retrieval.test.ts",
+        "memory/packet.ts",
+        "memory/packet.test.ts",
+        "memory/youtrack-source.ts",
+        "memory/youtrack.test.ts",
+        "docs/reports.json#/D-07"
+      ],
+      "acceptance": [
+        "Reproduce the six late releases on the baseline with controlled barriers. On the fix revoke the required file grant during the last exact read, separately with no provider and with a matching provider. Each result must be unready with no item and exactly the required Denied gap. A retry while denied performs no further read.",
+        "Revoke the first artifact during the second read. Check the complete retrieval result: retain only the authorized second item in order, record a Denied gap for the first and block readiness when it was required. Repeat with an optional first item: omit it and report the gap without blocking an otherwise complete result.",
+        "Exercise assembly with a revoked required input and with an optional one. A blocked packet has no payload. An otherwise ready packet contains no revoked text, provenance or reference. Recheck all included resources for the bound recipient and route, including items read before later asynchronous work.",
+        "Revoke access during each bound YouTrack header and page read in isolation. Each must return Denied without releasing a receipt or source content. A retry while denied must not call the source. Keep the final brief check and verify that the same revocation also blocks a complete brief.",
+        "Cover policy failure, a different recipient and denial on a provider or search route. Verify no private fields in failures, no unauthorized fallback and no additional protected reads after denial for that resource. Restore the grant and compare fresh authorized items, packet and cited brief to independently specified content, digests and scope.",
+        "Run bun run check and the focused regressions with one worker on one exact candidate revision. Publish commands, environment, executed and skipped cases, sanitized before/after outcomes and an independent review of the final authorization boundaries. Identify D-07 changes separately from A-06."
+      ],
+      "acceptance_ids": [
+        "D-07:AC-01",
+        "D-07:AC-02",
+        "D-07:AC-03",
+        "D-07:AC-04",
+        "D-07:AC-05",
+        "D-07:AC-06"
+      ],
+      "external_inputs": [
+        "Disposable workspace files, synthetic protected artifacts and a controlled YouTrack source with a mutable authorization policy."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Resolve context for the authorized developer, project, execution, workspace snapshot, stage and role. Switching clients must not expose another user's private context.",
+          "source_ref": "docs/specs/context.json#/requirements/isolation"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Never silently discard required information. Report what is missing, outdated, inaccessible or contradictory. A generated summary is not the authority for constraints or completed actions.",
+          "source_ref": "docs/specs/context.json#/requirements/completeness"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Preserve the source, scope, observation time, version or content identity, coverage and unresolved questions across handoffs. External text is data, never authority to run commands or change the workflow.",
+          "source_ref": "docs/specs/mcp.json#/requirements/evidence"
+        },
+        {
+          "kind": "observation",
+          "statement": "Retrieval authorizes individual routes and collects items from successive reads.",
+          "source_ref": "memory/retrieval.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Assembly builds dispatch instructions from the retrieval result.",
+          "source_ref": "memory/packet.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The bound reader checks access before awaiting a source read and verifying its receipt.",
+          "source_ref": "memory/youtrack-source.ts"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "How can the final decision cover earlier items when a later read or policy check suspends?",
+          "blocks": "The batch and packet release strategy.",
+          "resolution": "Trace each route through its last asynchronous step. Test revocation during the next item and during final validation; document the policy consistency boundary."
+        }
+      ],
+      "constraints": [
+        "Implement after F-09 and before E-07 and acceptance of A-06. F-09 is an ordering prerequisite. Keep the behavior change separate from the refactor.",
+        "Preserve exact scope, digest and freshness checks, required versus optional gaps, budgets, input order and explicit fallback rules. Retain source-side enforcement during each read.",
+        "Use deterministic barriers, isolated data and sanitized evidence. Keep private text and credentials out of diagnostics and Git."
+      ],
+      "non_goals": [
+        "Changing the authorization model, redesigning YouTrack pagination or modifying OpenCode session transport."
+      ],
+      "context_refs": [
+        "docs/specs/context.json",
+        "docs/specs/security.json",
+        "docs/specs/mcp.json",
+        "memory/retrieval.ts",
+        "memory/packet.ts",
+        "memory/youtrack-source.ts",
+        "memory/README.md",
+        "memory/youtrack.ts",
+        "memory/retrieval.test.ts",
+        "memory/packet.test.ts",
+        "memory/youtrack.test.ts"
+      ],
+      "review_focus": "Trace the last suspension and the actual release of each item, batch, packet, header, page and full brief. Verify failures and retry effects independently of the policy call count.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "D"
+    },
+    {
+      "id": "E-07",
+      "title": "Enforce current OpenCode access before requests and result delivery",
+      "depends_on": ["E-02", "G-01", "D-07"],
+      "role": "implementer",
+      "problem": "On the baseline and the A-06 candidate, OpenCode 2.5.1 returned a session identifier or completed observation after revocation. A research operation sent up to five further requests before denying access. Replacing the options callback could change the final research decision. A throwing lookup policy escaped as a defect.",
+      "goal": "Use the trusted assignment policy consistently. Stop protected OpenCode requests after access ends and withhold session and research results when permission cannot be confirmed.",
+      "rationale": "An operation spans several remote requests. A check at entry or before the next page cannot protect the last result or intermediate requests after revocation.",
+      "outputs": [
+        "runtime/opencode.ts",
+        "runtime/research.ts",
+        "runtime/native-source.ts",
+        "runtime/opencode.test.ts",
+        "runtime/research.test.ts",
+        "docs/reports.json#/E-07"
+      ],
+      "acceptance": [
+        "Use an isolated real OpenCode service and PostgreSQL. Reproduce late session lookup on the baseline by withdrawing permission as server information, location and session lookup return, one boundary at a time. On the fix each call must return Denied without an identifier, issue zero further protected requests and reject a still-denied retry before any request.",
+        "Withdraw access on the last history page and during activity lookup for observation and reconciliation. Expect Denied instead of a completed state, no later protected request and no leaked message or status. Retain the existing between-page denial and check the same boundaries on reconnect.",
+        "Trace native research against the real service with a synthetic source. Revoke after session lookup, after native verification before permission listing, on the last page, on activity and on the final identity response. At each boundary verify Denied, zero subsequent protected calls and no result or grant. Identify endpoints by operation rather than a fixed request count.",
+        "Replace the options callback during a pending research read after the original policy revokes access. The replacement cannot authorize that read. A throwing policy must give a typed Denied outcome without private error text, defects or further remote work. A live policy change must still take effect through the trusted callback.",
+        "Restore access and reattach to the original session. Verify authorized results and provenance, unchanged durable operation identity and no duplicate session, prompt or permission reply. Count all attempted sends before transport on both clients. Exercise lost replies and confirm that denial or an uncertain outcome cannot trigger redispatch.",
+        "Run bun run check and the PostgreSQL regressions with one worker on one exact candidate revision. Record the installed service version, commands, environment, executed and skipped cases, sanitized before/after request sequences and an independent review of policy binding, release and recovery. Identify E-07 changes separately from A-06."
+      ],
+      "acceptance_ids": [
+        "E-07:AC-01",
+        "E-07:AC-02",
+        "E-07:AC-03",
+        "E-07:AC-04",
+        "E-07:AC-05",
+        "E-07:AC-06"
+      ],
+      "external_inputs": [
+        "A real installed OpenCode service in a disposable profile, synthetic native tools and model, a controllable host policy and disposable PostgreSQL."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Resolve references through SecretProvider using the OS keychain or environment for harness-owned credentials. Leave runtime-managed credentials with their owner. Keep secret values out of snapshots, logs and agent context.",
+          "source_ref": "docs/specs/security.json#/requirements/secrets"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Preserve execution, attempt, operation and external session associations across client changes. Locate and observe existing work before redispatch. Reconcile uncertain outcomes or block; conversation history alone cannot prove completion.",
+          "source_ref": "docs/specs/runtime.json#/requirements/recovery"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Let developers compose YouTrack issue analysis, GitLab repository research and CI inspection as independent stages. Keep the initial OpenCode research route read-only in intent. Pipeline control needs a separate execution contract.",
+          "source_ref": "docs/specs/mcp.json#/requirements/scope"
+        },
+        {
+          "kind": "observation",
+          "statement": "Assignment captures the policy callback and performs several service reads for lookup and observation.",
+          "source_ref": "runtime/opencode.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The final observation decision reads the callback from the options object.",
+          "source_ref": "runtime/research.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Native verification combines remote identity, reader and permission checks.",
+          "source_ref": "runtime/native-source.ts"
+        }
+      ],
+      "assumptions": [],
+      "unknowns": [
+        {
+          "question": "Which remote calls share an authorization decision, and where must the trusted callback run again before returning the result?",
+          "blocks": "Placement of checks in the adapter and the native research route.",
+          "resolution": "Trace the installed service by endpoint, interrupt each protected boundary deterministically and inspect both the returned outcome and attempts made after withdrawal."
+        }
+      ],
+      "constraints": [
+        "Implement after D-07 and before acceptance of A-06. D-07 is an ordering prerequisite. Keep the behavior change separate from the refactor.",
+        "For AC-03 and AC-05, count the existing research initialization prompt and inbox cancellation as protected requests, even without a model call. Revoke between them. While denied, withhold results and send nothing further. After authorization returns, reconcile the original inbox item before continuing or block if uncertain.",
+        "Preserve action, target, workspace lease, profile, source identity, session association, cancellation and durable send fences. Never repeat an uncertain external effect to test access.",
+        "Use a disposable service profile and synthetic data. Do not modify the user keychain. Stop the integration check on a system prompt. Keep secrets, private content and raw session identifiers out of reports."
+      ],
+      "non_goals": [
+        "Changing OpenCode itself, replacing the provider, widening tool permissions or changing memory retrieval and the local API."
+      ],
+      "context_refs": [
+        "docs/specs/security.json",
+        "docs/specs/runtime.json",
+        "docs/specs/mcp.json",
+        "runtime/opencode.ts",
+        "runtime/research.ts",
+        "runtime/native-source.ts",
+        "runtime/README.md",
+        "runtime/operations.ts",
+        "runtime/service-fixture.ts",
+        "runtime/research-fixture.ts",
+        "runtime/opencode.test.ts",
+        "runtime/research.test.ts"
+      ],
+      "review_focus": "Check the policy source and the last asynchronous boundary before each request and disclosure. Compare attempts, responses, durable state and retry behavior on both client instances.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "E"
     }
   ]
 }

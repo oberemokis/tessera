@@ -19,6 +19,7 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [A-03](https://github.com/oberemokis/tessera/issues/3) Compare pure transitions with Effect Machine
 - [A-04](https://github.com/oberemokis/tessera/issues/4) Compare DBOS and Effect Workflow recovery
 - [A-05](https://github.com/oberemokis/tessera/issues/5) Probe the remote OpenCode service contract
+- [A-06](https://github.com/oberemokis/tessera/issues/57) Refactor the entire Tessera codebase to meet the approved quality rules (proposal)
 
 ## B. [State, security and workspaces](https://github.com/oberemokis/tessera/milestone/2)
 
@@ -52,6 +53,7 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [D-04](https://github.com/oberemokis/tessera/issues/27) Retrieve authorized repository and artifact context
 - [D-05](https://github.com/oberemokis/tessera/issues/28) Assemble role-specific context and reply instructions
 - [D-06](https://github.com/oberemokis/tessera/issues/29) Recover corrections and handoffs without chat history
+- [D-07](https://github.com/oberemokis/tessera/issues/64) Withhold revoked context and YouTrack reads before release (proposal)
 
 ## E. [Execution and delivery](https://github.com/oberemokis/tessera/milestone/5)
 
@@ -61,6 +63,7 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [E-04](https://github.com/oberemokis/tessera/issues/33) Compose nested harnesses with bounded retries
 - [E-05](https://github.com/oberemokis/tessera/issues/34) Deliver configurable engineering stages
 - [E-06](https://github.com/oberemokis/tessera/issues/35) Integrate only the verified changeset
+- [E-07](https://github.com/oberemokis/tessera/issues/65) Enforce current OpenCode access before requests and result delivery (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 
@@ -71,6 +74,8 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [F-05](https://github.com/oberemokis/tessera/issues/40) Expose authorized operations through a stdio MCP server
 - [F-06](https://github.com/oberemokis/tessera/issues/41) Connect the OpenCode client to Tessera
 - [F-07](https://github.com/oberemokis/tessera/issues/42) Attach Orca to existing executions
+- [F-08](https://github.com/oberemokis/tessera/issues/62) Fix read EPIPE on completed Windows named-pipe responses (proposal)
+- [F-09](https://github.com/oberemokis/tessera/issues/63) Recheck access after audit and bind progress snapshots to the selected run (proposal)
 
 ## G. [Project integrations](https://github.com/oberemokis/tessera/milestone/7)
 
