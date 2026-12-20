@@ -4,6 +4,7 @@ mode: subagent
 model: openai/gpt-6-luna
 permissions:
   - { action: "*", resource: "*", effect: deny }
+  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
   - { action: "glob", resource: "*", effect: allow }
   - { action: "read", resource: "*.md", effect: allow }
   - { action: "read", resource: "*.ts", effect: allow }
@@ -29,6 +30,9 @@ permissions:
 
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
+
+Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
+Use lean-ctx only for orientation. Require the exact outgoing range.
 
 Read tessera-git and tessera-acceptance as a read-only checklist. Inspect the
 supplied base, outgoing commits, intended paths, approvals, evidence, remote

@@ -4,6 +4,9 @@ mode: subagent
 model: openai/gpt-6.3-astra
 permissions:
   - { action: "*", resource: "*", effect: deny }
+  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_callgraph", resource: "*", effect: ask }
   - { action: "glob", resource: "*", effect: allow }
   - { action: "read", resource: "*.md", effect: allow }
   - { action: "read", resource: "*.ts", effect: allow }
@@ -29,6 +32,9 @@ permissions:
 
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
+
+Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
+Use lean-ctx to trace alternate paths independently. Exclude sensitive data.
 
 Follow the independent review procedure. Read tessera-security. Trace
 capabilities across inputs, delegated grants, alternate tools, replay and

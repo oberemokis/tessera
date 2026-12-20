@@ -4,6 +4,7 @@ mode: subagent
 model: openai/gpt-6.2-sol
 permissions:
   - { action: "*", resource: "*", effect: deny }
+  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
   - { action: "glob", resource: "*", effect: allow }
   - { action: "read", resource: "*.md", effect: allow }
   - { action: "read", resource: "*.ts", effect: allow }
@@ -29,6 +30,9 @@ permissions:
 
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
+
+Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
+Use lean-ctx only to locate evidence. Verify exact revision-bound inputs.
 
 Read tessera-acceptance in assessment mode only. Map every acceptance ID to
 the same revision, observation and evidence source. Return pass, fail,

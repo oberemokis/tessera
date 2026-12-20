@@ -4,6 +4,9 @@ mode: subagent
 model: claude-agent/opus
 permissions:
   - { action: "*", resource: "*", effect: deny }
+  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_callgraph", resource: "*", effect: ask }
   - { action: "glob", resource: "*", effect: allow }
   - { action: "read", resource: "*.md", effect: allow }
   - { action: "read", resource: "*.ts", effect: allow }
@@ -29,6 +32,9 @@ permissions:
 
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
+
+Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
+Independently trace callers with lean-ctx and verify each failure path.
 
 Follow the independent review procedure. Read tessera-correctness-review.
 Trace error paths, resource release, retries and competing outcomes. Give a

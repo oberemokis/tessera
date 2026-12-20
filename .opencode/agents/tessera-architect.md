@@ -4,6 +4,10 @@ mode: subagent
 model: claude-agent/opus
 permissions:
   - { action: "*", resource: "*", effect: deny }
+  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_callgraph", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_compose", resource: "*", effect: ask }
   - { action: "glob", resource: "*", effect: allow }
   - { action: "read", resource: "*.md", effect: allow }
   - { action: "read", resource: "*.ts", effect: allow }
@@ -29,6 +33,9 @@ permissions:
 
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
+
+Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
+Use lean-ctx to map boundaries and trace dependencies back to source.
 
 Read tessera-architecture and tessera-spec-driven-development. Trace
 ownership, data and recovery across boundaries. Return the smallest viable
