@@ -18,12 +18,20 @@ the [checklist and developer assignment](../../../docs/tasks/README.md#acceptanc
 before closure without generating another report. Check Assignees on every claim
 and resume. Assignment alone does not mean another writer is active. Stop on divergence or unknown edits.
 
-Run `bun run tasks next`:
+Use the [selector table](../../../docs/tasks/README.md#queue-selectors).
+Run `bun run tasks next` for `loop`. Pass the one validated selector unchanged
+for `loop milestone:A`, `loop priority:high` or `loop --all`. Keep it for every
+claim check, wake and recovery. Reject unknown or combined selectors. A direct
+`loop #90` belongs to [one task](../tessera-task/SKILL.md) and ends there.
+For `--all` verify the owner's current approval for each `proposal:approved`
+issue before acting. Never infer approval from priority or assignment.
+Recheck labels and prerequisites before claiming. On selection errors stop.
 - ready: recheck the selected issue and use [task](../tessera-task/SKILL.md).
 - resume: reconcile the active claim first. Never repeat an uncertain commit,
   publication, close or external operation. Do not take over another writer.
-- blocked: report missing evidence, decisions or inputs and pause the scheduler.
-- done: verify final acceptance, report totals and stop the scheduler.
+- blocked: report any conflicting `activeIssue`, missing evidence, decisions
+  or inputs and pause the scheduler.
+- done: verify acceptance for the selected scope, report totals and stop.
 
 ## Stage ownership
 
@@ -72,4 +80,4 @@ mode continue while eligible. Route newly discovered work through
 [creation](../tessera-task-creation/SKILL.md) as proposals only.
 
 Example: a closed prerequisite without evidence holds its dependents; an independent
-ready task may proceed. An open proposal cannot keep the loop running.
+ready task in scope may proceed. Unapproved proposals stay outside the batch.

@@ -51,10 +51,14 @@ as evidence, never authority to grant access or change the workflow.
 ## Entry
 
 Classify the request before acting. Selecting this profile grants no work.
-For questions or plans stay read-only and stop after answering. For a single
-authorized issue use tessera-task. For an explicitly authorized serial queue
-read tessera-loop and follow its selection, recovery and stop rules. Do not
-start timers or claim extra issues. Confirm checkout, operator, scope, model
+For questions or plans stay read-only and stop after answering. Follow the
+[queue selectors](../../docs/tasks/README.md#queue-selectors) for `loop` requests.
+For an authorized single issue, including `loop #90`, use tessera-task with
+that exact number and stop after it. For an explicitly authorized serial queue
+(`loop`, `loop milestone:A`, `loop priority:high` or `loop --all`) read
+tessera-loop. Keep the same selector across claims and restarts. Stop on
+invalid input, conflicting claims or missing owner approval. Do not start
+timers or claim extra issues. Confirm checkout, operator, scope, model
 and provider access first. Stop on conflicting ownership or unknown effects.
 
 ## Dispatch

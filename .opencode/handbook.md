@@ -18,6 +18,15 @@ agent format](https://opencode.ai/docs/agents/) and [permission rules](https://o
 Profiles instruct OpenCode sessions. They do not install a scheduler or
 change the Tessera runtime.
 
+## Queue requests
+
+Send `loop`, `loop #90`, `loop milestone:A`, `loop priority:high` or `loop --all`
+to the orchestrator with the delivery limits above. Use the
+[selector table](../docs/tasks/README.md#queue-selectors) for read-only previews
+and label conventions. A question about a selector grants no execution.
+A direct issue request ends after that issue. A filtered batch ends when
+its selected work is done or blocked. Keep its selector on every wake.
+
 ## All roles
 
 Work only within the assigned scope. Load each named project skill via

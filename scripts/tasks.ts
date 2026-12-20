@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { deepStrictEqual } from "node:assert";
 import { Schema as S } from "effect";
+import { queueFilter } from "./task-selection.ts";
 import {
   Backlog,
   Issue,
@@ -32,7 +33,7 @@ function github() {
     repository(owner:"oberemokis",name:"tessera"){
       issues(first:50, after:$endCursor){
         pageInfo{hasNextPage endCursor}
-        nodes{number state body labels(first:50){nodes{name} pageInfo{hasNextPage}}
+        nodes{number state body milestone{number} labels(first:50){nodes{name} pageInfo{hasNextPage}}
           blockedBy(first:100){nodes{number} pageInfo{hasNextPage}}
           subIssues(first:100){nodes{number} pageInfo{hasNextPage}}}
       }
@@ -135,8 +136,11 @@ function main() {
 
   if (command !== "next") throw Error("Expected check, next, draft or schema");
 
+  const matches = queueFilter(process.argv.slice(3), map);
+
   const live = github();
-  const next = nextTask(tasks, map, live);
+
+  const next = nextTask(tasks, map, live, matches);
 
   checkPublication(tasks, map, reports, live);
 

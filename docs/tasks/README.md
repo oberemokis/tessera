@@ -103,10 +103,52 @@ to the original design input, not a future commit containing its own hash.
 The [loop](../../.agents/skills/tessera-loop/SKILL.md) uses one controller,
 one active issue and an external wake-up in the same session. Avoid concurrent
 controllers: labels are recovery markers, not distributed locks. Fetch origin
-before selection. Use backlog order among eligible planned tasks. Read live
-blockers and child completion edges; stop on cycles, missing mappings or
-truncated relations. A closed prerequisite also needs passing evidence on
-one published revision. Check the report and its meaning during review.
+before selection. Read live blockers and child completion edges; stop on
+cycles, missing mappings or truncated relations. A closed prerequisite also
+needs passing evidence on one published revision. Check the report and its
+meaning during review.
+
+### Queue selectors
+
+Send one request to `tessera-orchestrator`. The corresponding shell command
+previews selection without claiming an issue or granting permission to run it.
+Quote `#` in the shell so the issue number cannot disappear into a comment.
+
+| Controller request | Read-only preview | Selection |
+| --- | --- | --- |
+| `loop` | `bun run tasks next` | Planned tasks |
+| `loop #90` | `bun run tasks next '#90'` | Only mapped issue 90, even if proposed |
+| `loop milestone:A` | `bun run tasks next milestone:A` | Planned tasks in area A and its mapped GitHub milestone |
+| `loop priority:high` | `bun run tasks next priority:high` | Planned tasks explicitly labelled `priority:high` |
+| `loop --all` | `bun run tasks next --all` | Planned tasks plus proposals labelled `proposal:approved` |
+
+Use one selector at most. Reject unknown selectors and combinations. Check the
+live milestone against the [area mapping](github-issues.json) for unfinished
+planned work in the requested area or milestone. Resolve drift before claiming.
+Always evaluate dependencies against the full graph. Never start a prerequisite
+outside the selection.
+
+Set one GitHub label per prioritized issue: `priority:high`, `priority:medium`
+or `priority:low`. Create missing labels before use. Remove the old priority
+when changing it. Among ready tasks choose high first, then medium and unlabelled
+work, then low. Break ties by backlog order. `priority:medium` requires an
+explicit label. Conflicting priorities stop selection.
+
+Only the owner can approve a proposal for batch work. Record that decision on
+the issue and apply `proposal:approved` alongside `scope:proposal`. Remove the
+approval on withdrawal or material scope change. Verify owner approval before
+acting; the label is a selection signal. An explicit request to deliver one
+proposal authorizes only that issue. Neither route changes its scope or the
+planned acceptance graph. A proposal still needs all prerequisites and checks.
+
+### Claims and recovery
+
+Keep the original selector for every claim check, resume and subsequent
+iteration. `remaining` counts unfinished matches. An active claim takes
+precedence over priority. If outside the selection, it returns `blocked`
+with `activeIssue` even for zero matches. Reconcile ownership before proceeding.
+Multiple active claims are an error. `done` means the selected scope is complete.
+Stop after one issue for `loop #90`. Never widen an empty or blocked selection.
 
 Use `status:active` while working. To defer a task, document the blocker and
 replace the active label with `status:blocked`. Restore `status:planned` when

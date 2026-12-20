@@ -1,4 +1,5 @@
 import { Schema as S } from "effect";
+import { labeled, planned, priorityRank, type QueueFilter } from "./task-selection.ts";
 
 const text = S.NonEmptyString;
 const id = text.check(S.isPattern(/^[A-Z]+-\d{2,}(?:\.\d+)*$/u));
@@ -101,6 +102,15 @@ export const Issue = S.Struct({
   number: S.Number,
   state: S.Literals(["OPEN", "CLOSED"]),
   body: S.String,
+
+  /** Compare selected areas to the current assignment, including removed milestones. */
+  milestone: S.NullOr(
+    S.Struct({
+      /** Use the repository milestone number independently of its display title. */
+      number: S.Number,
+    }),
+  ),
+
   labels: S.Struct({
     nodes: S.Array(S.Struct({ name: text })),
     pageInfo: S.Struct({ hasNextPage: S.Boolean }),
@@ -347,39 +357,203 @@ function completionCheck(
   return complete;
 }
 
-/** Choose one planned task. Resume an existing claim before starting another. */
+/** Queue state when no task can be claimed or resumed. */
+type UnassignedQueue = {
+  /** Distinguish an exhausted queue from one waiting on dependencies. */
+  state: string;
+  /** Count unfinished tasks within the selected scope. */
+  remaining: number;
+  /** An active issue outside the requested scope requires reconciliation. */
+  activeIssue?: number;
+  /** An unassigned queue exposes no task identifier. */
+  id?: never;
+  /** No issue was selected. */
+  number?: never;
+  /** No task title is available without a selection. */
+  title?: never;
+};
+
+/** Finish only the requested queue. */
+function noRemainingTasks(): UnassignedQueue {
+  return {
+    state: "done",
+    remaining: 0,
+  };
+}
+
+/** Retain the unfinished count when no claim has satisfied dependencies. */
+function blockedTasks(remaining: number): UnassignedQueue {
+  return {
+    state: "blocked",
+    remaining,
+  };
+}
+
+/** Report which claim requires reconciliation without selecting it for execution. */
+function outsideQueue(remaining: number, activeIssue: number): UnassignedQueue {
+  return {
+    state: "blocked",
+    remaining,
+    activeIssue,
+  };
+}
+
+/** Return the public task details for an eligible issue. */
+function claimDetails(
+  task: Contract,
+  issue:
+    /** The issue supplies its public number. */
+    | Live
+    /** A local contract may have no corresponding issue. */
+    | undefined,
+  remaining: number,
+) {
+  return {
+    id: task.id,
+    number: issue?.number,
+    title: task.title,
+    remaining,
+  };
+}
+
+/** Keep an eligible active claim ahead of any new work. */
+function resumedTask(details: ReturnType<typeof claimDetails>) {
+  return {
+    state: "resume",
+    ...details,
+  };
+}
+
+/** Offer new work only when there is no active claim. */
+function availableTask(details: ReturnType<typeof claimDetails>) {
+  return {
+    state: "ready",
+    ...details,
+  };
+}
+
+/** Bind selection to one validated GitHub snapshot and the operator's scope. */
+function taskSelection(
+  issues: ReadonlyMap<string, Live>,
+  graph: ReadonlyMap<string, readonly string[]>,
+  complete: (id: string) => boolean,
+  matches: QueueFilter,
+) {
+  /** A missing issue cannot be interpreted as a completed or excluded task. */
+  function issueFor(task: Contract) {
+    const issue = issues.get(task.id);
+
+    if (!issue) {
+      throw Error(`Missing GitHub issue: ${task.id}`);
+    }
+
+    return issue;
+  }
+
+  /** Count only unfinished work in the requested queue. */
+  function unfinished(task: Contract) {
+    return !complete(task.id) && matches(task, issueFor(task));
+  }
+
+  /** Check ownership across every scope, including a proposal whose approval was revoked. */
+  function active(task: Contract) {
+    return labeled(issueFor(task), "status:active") && !complete(task.id);
+  }
+
+  /** A selector cannot bypass live scope, blockers or unpublished prerequisites. */
+  function eligible(task: Contract) {
+    const issue = issueFor(task);
+
+    return (
+      issue.state === "OPEN" &&
+      labeled(issue, `scope:${task.scope}`) &&
+      !labeled(issue, "status:blocked") &&
+      graph.get(task.id)?.every(complete)
+    );
+  }
+
+  /** Preserve backlog order within a priority and never displace an active claim. */
+  function highestPriority(candidates: readonly Contract[]) {
+    let best: Contract | undefined;
+    let rank = Infinity;
+
+    for (const task of candidates) {
+      if (!eligible(task)) {
+        continue;
+      }
+
+      const candidateRank = priorityRank(issueFor(task));
+
+      if (candidateRank < rank) {
+        best = task;
+        rank = candidateRank;
+      }
+    }
+
+    return best;
+  }
+
+  /** Stop on conflicting ownership before choosing or declaring the selected queue done. */
+  function choose(tasks: readonly Contract[]) {
+    /** Look outside the filter to prevent concurrent claims. */
+    function activeClaims() {
+      return tasks.filter(active);
+    }
+
+    const claims = activeClaims();
+
+    if (claims.length > 1) {
+      throw Error("Multiple active tasks");
+    }
+
+    /** Retain the full graph for completion checks even for a single issue. */
+    function unfinishedTasks() {
+      return tasks.filter(unfinished);
+    }
+
+    const remaining = unfinishedTasks();
+
+    const [claim] = claims;
+
+    /** A different queue cannot displace an existing writer, even with no matches. */
+    function conflictingClaim() {
+      return claim && !remaining.includes(claim) ? issueFor(claim).number : undefined;
+    }
+
+    const activeIssue = conflictingClaim();
+
+    if (activeIssue !== undefined) {
+      return outsideQueue(remaining.length, activeIssue);
+    }
+
+    const ready = highestPriority(claim ? claims : remaining);
+
+    if (!ready) {
+      return remaining.length ? blockedTasks(remaining.length) : noRemainingTasks();
+    }
+
+    const details = claimDetails(ready, issueFor(ready), remaining.length);
+
+    return claim ? resumedTask(details) : availableTask(details);
+  }
+
+  return choose;
+}
+
+/** Select one eligible task or reject a conflicting active claim without changing GitHub. */
 export function nextTask(
   tasks: readonly Contract[],
   map: typeof IssueMap.Type,
   live: readonly Live[],
+  matches: QueueFilter = planned,
 ) {
   validate(tasks, map);
 
   const { issues, graph } = liveGraph(tasks, map, live);
+
   const complete = completionCheck(tasks, issues, graph);
 
-  const remaining = tasks.filter((t) => t.scope === "planned" && !complete(t.id));
-  const labeled = (id: string, label: string) =>
-    issues.get(id)?.labels.nodes.some((l) => l.name === label);
+  const choose = taskSelection(issues, graph, complete, matches);
 
-  const active = remaining.filter((t) => labeled(t.id, "status:active"));
-  if (active.length > 1) throw Error("Multiple active tasks");
-
-  const ready = (active.length ? active : remaining).find(
-    (t) =>
-      issues.get(t.id)?.state === "OPEN" &&
-      labeled(t.id, "scope:planned") &&
-      !labeled(t.id, "status:blocked") &&
-      graph.get(t.id)?.every(complete),
-  );
-
-  if (!ready) return { state: remaining.length ? "blocked" : "done", remaining: remaining.length };
-
-  return {
-    state: active.length ? "resume" : "ready",
-    id: ready.id,
-    number: issues.get(ready.id)?.number,
-    title: ready.title,
-    remaining: remaining.length,
-  };
+  return choose(tasks);
 }
