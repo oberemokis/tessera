@@ -40,6 +40,15 @@ consequence. Prefer the smallest change that makes the intent clear. Use
 [clean code](../tessera-clean-code/SKILL.md) for local edits and
 [refactoring](../tessera-refactoring/SKILL.md) to preserve existing behavior.
 
+## Report a check
+
+For delivery or independent review, identify the candidate once. For each
+applicable approved rule record its reference and heading, location,
+`pass`, `violation` or `unverified`, and the evidence or gap. For a violation
+include its consequence and a focused way to verify the fix. Keep draft
+observations separate. Resolve missing evidence before claiming a pass.
+Use [review](../tessera-review/SKILL.md) for the overall verdict.
+
 ## References
 
 - [Correctness](references/correctness.md): what must happen or never happen?

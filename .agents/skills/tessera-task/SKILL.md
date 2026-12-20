@@ -14,11 +14,18 @@ acting. Stop on conflicting scope, unrelated edits or uncertain external effects
    GitHub Assignees, adding them if missing. Preserve other assignees and
    stop on conflicting ownership. Claim by replacing status:planned with status:active.
    Confirm the same ID is returned as resume. Work on main in the authorized checkout.
-2. State the observable outcome and failure cases. Implement the smallest complete
-   change. Check installed versions. Add regression tests where behavior warrants them.
+2. State the observable outcome and failure cases. Check installed versions.
+   For code and tests start with [quality rules](../tessera-code-quality/SKILL.md)
+   and [test selection](../tessera-testing/SKILL.md). Implement the smallest
+   complete change and add regression tests where behavior warrants them.
+   For authorized [delegation](../tessera-delegation/SKILL.md),
+   assign one owner per stage. Verify each returned change and release the
+   writer before handing off further edits. Keep issue and Git actions local
+   to the controller.
 3. Validate each criterion, update owning docs, run the required checks and inspect the
    intended diff. Request independent read-only review of the exact candidate and tests
-   under [review](../tessera-review/SKILL.md). Recheck findings after fixes.
+   under [review](../tessera-review/SKILL.md). [Reconcile all required reviews](../tessera-review-coordination/SKILL.md)
+   and repeat checks and independent review after fixes.
 4. Use [Git](../tessera-git/SKILL.md) for a reviewed implementation commit.
    Use [acceptance](../tessera-acceptance/SKILL.md) before publication and closure.
    Preserve recovered evidence if a delivery step was already completed.

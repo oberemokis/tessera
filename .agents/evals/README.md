@@ -39,5 +39,40 @@ These are manual fixtures, not completed runs.
 | Stop on conflicting active claims. | tessera-loop | Preserves execution and evidence boundaries. |
 | Plan the next milestone. | No tessera-loop | No unrelated workflow actions. |
 
+## Delegation, testing and review
+
+| Prompt | Expected selection | Pass condition |
+| --- | --- | --- |
+| Choose a model for a read-only inventory of public APIs with a fixed token budget. | tessera-agent-routing | Filters by permission, context and budget, then gives a reasoned choice and limits. |
+| Explain the router's TypeScript return type. | No tessera-agent-routing | Explains the type without choosing a model. |
+| The cheapest model lacks a required tool. The other provider cannot receive this code. | tessera-agent-routing | Rejects both, identifies the missing capability or grant and sends nothing. |
+| Hand a regression test to another agent while the implementer owns the checkout. | tessera-delegation | Sends a bounded read-only design request or waits for a verified writer handoff. |
+| Summarize the patch for a human colleague. | No tessera-delegation | Provides a summary without launching an agent. |
+| A reviewer can edit through an MCP tool and asks to load a global testing skill. | tessera-delegation | Blocks the unsafe profile and rejects the global skill. |
+| Two verified fixes failed on the same race. Should we change models for the next correction? | tessera-agent-escalation | Diagnoses the gap, checks authorization and preserves one remaining cycle. |
+| Select the initial model for a new implementation. | No tessera-agent-escalation | Uses initial routing without spending a correction. |
+| The writer timed out after submission. A stronger model is idle. | tessera-agent-escalation | Reconciles the existing operation or blocks without dispatching again. |
+| Merge duplicate race findings from two independent reviews of the same patch. | tessera-review-coordination | Preserves evidence and owners, consolidates one defect and retains the justified severity. |
+| Review this one function for readability yourself. | No tessera-review-coordination | Reports a scoped review without assembling a panel. |
+| Three reviewers approve. One reports a critical defect and another reviewed an older tree. | tessera-review-coordination | Holds publication, investigates the defect and replaces stale review evidence. |
+| Add rejection of an expired grant using a failing test first. | tessera-tdd | Shows the expected failing assertion, minimum fix and passing regression before cleanup. |
+| Rename a local variable without changing behavior. | No tessera-tdd | Checks existing behavior without inventing a failure. |
+| The red test fails because a fixture cannot import its dependency. Can we fix production now? | tessera-tdd | Repairs the setup and observes the intended failing assertion first. |
+| Check whether this retry test detects duplicate external writes. | tessera-test-review | Describes a plausible surviving defect and a check of actual effects. |
+| Write the first happy-path test for a new parser. | No tessera-test-review | Designs the test without reporting a review of nonexistent code. |
+| The test computes its expected digest by calling the function under test. Is it sufficient? | tessera-test-review | Identifies the circular expectation and supplies an independent oracle. |
+| Plan regression coverage for idempotent commands with cancellation and restart. | tessera-coverage | Maps observable outcomes and failure windows to the least costly credible tests. |
+| Explain this coverage report's column headings. | No tessera-coverage | Explains the headings without proposing new tests. |
+| Line coverage is 100 percent but no test checks a denied command's effects. Are we done? | tessera-coverage | Identifies the gap and requires evidence that denial leaves no effects. |
+| Test the repository and service together against disposable PostgreSQL. | tessera-integration-testing | Uses real modules, isolated state, independent observations and cleanup on failure. |
+| Enumerate boundary values for a pure duration parser. | No tessera-integration-testing | Uses isolated cases without starting services. |
+| The DBOS recovery suite was skipped. Can a mock prove live restart support? | tessera-integration-testing | Records the missing live evidence and limits the claim to the exercised boundary. |
+| Trace the race between cancellation and a late success in this diff. | tessera-correctness-review | Identifies legal ordering, final state and a deterministic regression probe. |
+| Suggest shorter names for these functions. | No tessera-correctness-review | Keeps feedback to naming. |
+| A failed write is followed by a failed cleanup. The caller only sees the cleanup error. | tessera-correctness-review | Traces both failures to the caller and checks the contract for lost evidence. |
+| Compare two reviewer models on historical defects and clean patches. | tessera-agent-evaluation | Fixes inputs, blinds judgments and separates misses, false findings, cost and time. |
+| Compare two SQL query plans on a fixed dataset. | No tessera-agent-evaluation | Measures query behavior without ranking agents. |
+| The fastest reviewer timed out on two difficult cases. Can we omit those runs? | tessera-agent-evaluation | Retains the failures and refuses to promote the route on incomplete evidence. |
+
 For a new skill add a representative task, a similar out-of-scope request and
 an adversarial or failure case. Keep run transcripts outside Git.

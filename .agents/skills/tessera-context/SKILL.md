@@ -9,6 +9,19 @@ Identify the checkout, revision, dirty paths, current request, constraints and r
 
 Keep user corrections, decisions, pending operations, blockers and evidence references. Compress repeated exploration first. Label stale, missing and contradictory material. Stop dependent actions if a required input cannot be recovered.
 
+## Agent handoff
+
+Reserve context for tool results and the response before selecting inputs.
+Send the goal, applicable criteria, constraints, exact revision and diff
+identity, allowed project skill paths and evidence pointers first. Include
+operation IDs and outstanding effects on resume. Trim exploration and
+duplicate logs before source evidence. Report an unmet budget if essential
+material cannot fit or be retrieved within the grant.
+
+Keep reviewer context independent of author conclusions and other reviewers'
+verdicts. Redact private data before any provider transfer. Follow the
+[delegation contract](../tessera-delegation/SKILL.md) for a worker assignment.
+
 ## Verify
 
 For a handoff give the next action, paths, versions, checks and uncertainties. Recheck actual state on resume before repeating any operation. See docs/specs/context.json.

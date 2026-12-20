@@ -9,6 +9,14 @@ Derive expected outcomes from the contract. Choose the smallest real path that w
 
 Control Effect time with TestClock and concurrency with gates. Use isolated temporary files or databases. Assert state, error identity, persisted receipts and side effects, not only mock calls. Restore globals and close resources on failure.
 
+## Choose a test procedure
+
+- Map risks and missing cases with [coverage](../tessera-coverage/SKILL.md).
+- For new behavior or a reproducible defect, use [test first](../tessera-tdd/SKILL.md).
+- Keep pure decisions in table tests. Exercise real service and persistence
+  boundaries with [integration testing](../tessera-integration-testing/SKILL.md).
+- When assessing changed tests, use [test review](../tessera-test-review/SKILL.md).
+
 ## Verify
 
 Run the focused suite and required project checks. Report untested integrations. Use [Effect test examples](../tessera-effect/references/testing.md) for virtual time.
