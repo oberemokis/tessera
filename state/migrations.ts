@@ -1,7 +1,8 @@
 import { Effect } from "effect";
 import { Migrator, SqlClient } from "effect/sql";
 
-const journal = Effect.gen(function* () {
+/** Create tables for runs, executions, journal events, command receipts, and the outbox. */
+function* createJournalTables() {
   const sql = yield* SqlClient.SqlClient;
 
   yield* sql`create table tessera_runs(
@@ -27,15 +28,21 @@ const journal = Effect.gen(function* () {
 
   yield* sql`create table tessera_outbox(
     event_id text primary key references tessera_journal(event_id), delivered_at timestamptz)`;
-});
+}
 
-const pending = Effect.gen(function* () {
+const journal = Effect.gen(createJournalTables);
+
+/** Index only undelivered outbox entries by event ID. */
+function* indexPendingDeliveries() {
   const sql = yield* SqlClient.SqlClient;
 
   yield* sql`create index tessera_pending on tessera_outbox(event_id) where delivered_at is null`;
-});
+}
 
-const approvals = Effect.gen(function* () {
+const pending = Effect.gen(indexPendingDeliveries);
+
+/** Create approval, intent, and audit tables; index audit entries by project and request. */
+function* createApprovalTables() {
   const sql = yield* SqlClient.SqlClient;
 
   yield* sql`create table tessera_approvals(
@@ -56,9 +63,12 @@ const approvals = Effect.gen(function* () {
  event text not null,result text not null,reason text not null,operation_id text)`;
 
   yield* sql`create index tessera_audit_request on tessera_audit(project_id,request_id,id)`;
-});
+}
 
-const artifacts = Effect.gen(function* () {
+const approvals = Effect.gen(createApprovalTables);
+
+/** Create tables for owner-scoped artifacts, readers, and journal links; enforce SHA-256 integrity. */
+function* createArtifactTables() {
   const sql = yield* SqlClient.SqlClient;
 
   yield* sql`create table tessera_artifacts(
@@ -79,9 +89,12 @@ const artifacts = Effect.gen(function* () {
  foreign key(project_id,owner_id,digest) references tessera_artifacts)`;
 
   yield* sql`create index tessera_pins on tessera_evidence(project_id,owner_id,digest)`;
-});
+}
 
-const clientCommands = Effect.gen(function* () {
+const artifacts = Effect.gen(createArtifactTables);
+
+/** Scope approval request IDs by project and actor; create the client command table. */
+function* migrateClientCommands() {
   const sql = yield* SqlClient.SqlClient;
 
   // Existing approval scopes already identify the operator who opened the gate.
@@ -98,14 +111,23 @@ const clientCommands = Effect.gen(function* () {
     command jsonb not null, ticket jsonb not null, denied boolean not null,
     primary key(project_id,actor_id,request_id),
     foreign key(project_id,run_id,execution_id) references tessera_executions)`;
-});
+}
+
+const clientCommands = Effect.gen(migrateClientCommands);
 
 const run = Migrator.make({});
+
 const table = "tessera_migrations";
-const first = { "001_journal": journal };
+
+const first = {
+  "001_journal": journal,
+};
 
 /** Bootstrap the original schema for upgrade verification. */
-export const initialMigration = run({ table, loader: Migrator.fromRecord(first) });
+export const initialMigration = run({
+  table,
+  loader: Migrator.fromRecord(first),
+});
 
 const previous = {
   ...first,
@@ -115,10 +137,16 @@ const previous = {
 };
 
 /** Restore the last schema with project-wide approval request keys for upgrade tests. */
-export const beforeClientCommands = run({ table, loader: Migrator.fromRecord(previous) });
+export const beforeClientCommands = run({
+  table,
+  loader: Migrator.fromRecord(previous),
+});
 
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
-  loader: Migrator.fromRecord({ ...previous, "005_client_commands": clientCommands }),
+  loader: Migrator.fromRecord({
+    ...previous,
+    "005_client_commands": clientCommands,
+  }),
 });
