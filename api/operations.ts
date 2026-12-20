@@ -137,6 +137,7 @@ export const Status = S.Struct({
   ticket: Ticket,
 
   /** Receive the execution's progress phase without runtime session details. */
+  // Full progress variants can expose private session identifiers and checkout paths.
   phase: S.Union(progressPhases()),
 
   /** Receive a published evidence reference with owner ID and digest, or null. */
@@ -240,11 +241,11 @@ export const Artifact = S.Struct({
 
 /** Safe failures shared by transports. Internal errors never carry diagnostic details here. */
 export const Conflict = S.TaggedStruct("Conflict", {
-  /** Learn whether the request or the expected version caused the conflict. */
+  /** Distinguish request reuse from a conflict with the execution state. */
   reason: S.Literals([
-    /** The conflict concerns the request rather than the expected version. */
+    /** The request identifier conflicts with a previous command. */
     "request",
-    /** The expected version conflicts with the execution's current cursor. */
+    /** The command conflicts with run state, for example a stale start version, an existing execution, or a mismatched cursor or plan digest. */
     "version",
   ]),
 });
@@ -265,7 +266,7 @@ export type Failure = {
 export type CommandFailure =
   /** The command reports access denial, unavailability, or a missing resource. */
   | Failure
-  /** The command reports a conflict involving the request or expected version. */
+  /** The command conflicts with a previous request or the current execution state. */
   | typeof Conflict.Type;
 
 /** Supply input and receive an effect with typed output and standard failures by default. */

@@ -49,6 +49,7 @@ export function secretReference(input: unknown) {
     });
   }
 
+  // Decoder diagnostics can echo rejected plaintext supplied in place of a reference.
   return decode(input).pipe(Effect.mapError(invalidReferenceFailure));
 }
 
