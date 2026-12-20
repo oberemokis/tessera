@@ -8,7 +8,9 @@
   module and installed versions. Distinguish proposals from verified behavior.
 - Use only relevant [project skills](.agents/skills) from this checkout's
   `.agents/skills/tessera-*/SKILL.md`. This applies to the loop controller and
-  every subagent, regardless of model. Never load global or provider skills,
+  every subagent, regardless of model. The only exception is OpenCode's
+  built-in `browser` skill for the [controller](.opencode/handbook.md#controller-access)
+  when the user authorizes browser use. Never load global or provider skills,
   even as fallbacks. Verify the source path when names collide. If a required
   skill is missing or its origin is uncertain, stop that stage and report it.
   Propose a [project skill](.agents/skills/tessera-skill-development/SKILL.md)
