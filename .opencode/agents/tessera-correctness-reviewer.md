@@ -33,8 +33,12 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
-Independently trace callers with lean-ctx and verify each failure path.
+On entry and every resume, check lean-ctx availability and scope.
+Use lean-ctx first for each research question with one-time approval.
+Reserve native reads for instructions, exact checks or a scoped fallback.
+Explain any fallback before switching. Report tools used and gaps.
+Find entry points with `ctx_search`, follow callers with `ctx_callgraph`
+and inspect failure paths independently with `ctx_read`.
 
 Follow the independent review procedure. Read tessera-correctness-review.
 Trace error paths, resource release, retries and competing outcomes. Give a

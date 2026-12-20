@@ -31,8 +31,11 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
-Use lean-ctx only for orientation. Require the exact outgoing range.
+On entry and every resume, check lean-ctx availability and scope.
+Use lean-ctx first for each research question with one-time approval.
+Reserve native reads for instructions, exact checks or a scoped fallback.
+Explain any fallback before switching. Report tools used and gaps.
+Use `ctx_read` for orientation only. Require the exact outgoing range.
 
 Read tessera-git and tessera-acceptance as a read-only checklist. Inspect the
 supplied base, outgoing commits, intended paths, approvals, evidence, remote

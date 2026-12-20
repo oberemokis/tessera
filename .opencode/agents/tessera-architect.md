@@ -34,8 +34,12 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
-Use lean-ctx to map boundaries and trace dependencies back to source.
+On entry and every resume, check lean-ctx availability and scope.
+Use lean-ctx first for each research question with one-time approval.
+Reserve native reads for instructions, exact checks or a scoped fallback.
+Explain any fallback before switching. Report tools used and gaps.
+Map boundaries with `ctx_compose`. Locate definitions with `ctx_search`,
+trace dependencies with `ctx_callgraph` and inspect them with `ctx_read`.
 
 Read tessera-architecture and tessera-spec-driven-development. Trace
 ownership, data and recovery across boundaries. Return the smallest viable

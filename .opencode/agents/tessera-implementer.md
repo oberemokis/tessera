@@ -44,8 +44,12 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
-Use lean-ctx to find callers. Read exact current source before editing.
+On entry and every resume, check lean-ctx availability and scope.
+Use lean-ctx first for each research question with one-time approval.
+Reserve native reads for instructions, exact checks or a scoped fallback.
+Explain any fallback before switching. Report tools used and gaps.
+Locate definitions with `ctx_search`, trace callers with `ctx_callgraph`
+and inspect relevant code with `ctx_read`. Verify exact source before edits.
 
 Read tessera-code-quality and applicable references before editing. For
 TypeScript use tessera-typescript and tessera-clean-code; for Effect add

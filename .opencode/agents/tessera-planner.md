@@ -34,8 +34,12 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-Follow the handbook's lean-ctx scope, one-time approval and fallback rules.
-Use lean-ctx to locate the relevant modules and narrow the planning inputs.
+On entry and every resume, check lean-ctx availability and scope.
+Use lean-ctx first for each research question with one-time approval.
+Reserve native reads for instructions, exact checks or a scoped fallback.
+Explain any fallback before switching. Report tools used and gaps.
+Locate modules with `ctx_tree` and `ctx_compose`. Narrow planning inputs
+with `ctx_search` and `ctx_read`.
 
 Read tessera-planning and tessera-context. Map each criterion to its owner,
 dependencies, failure cases and observable checks. Return ordered stages,
