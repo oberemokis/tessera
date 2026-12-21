@@ -1226,5 +1226,38 @@
         }
       }
     }
+  },
+  "A-06.3": {
+    "01": {
+      "title": "Verify Harness short-circuiting, error identity and test isolation",
+      "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+      "context": "macOS arm64, Bun 1.3.5, Node 24.22.2, Vitest 5.1.2, TypeScript 7.0.2 and Effect 4.2.1. Isolated copies used installed dependencies without .env. The only change from a38fb6cbd29f291b39a1353a8d9c7dd49dcbec7e is core/harness-access.test.ts:556-1128, preserving the published 555 lines (file SHA-256 after append 88ced9d548785923595a1d8ab19650473a88ddaff940435696022e9ace943497). Comparison only: unaccepted access-R3 (219 available sources, SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f) plus #91 and #92, then the identical 573-line addition (R3+ test SHA-256 f45f94f5cb8be1765ed9da4b4867b151c16cab625a8dad6f05544aa89324c29e). No claim about persisted getters, PowerShell, Windows IPC or acceptance of A-06. Focused command on both: bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts.",
+      "criteria": {
+        "A-06.3:AC-01": {
+          "result": "pass",
+          "observations": "All 19 main and 30 R3+ tests passed. X,Y,X read plan, verdict, past0, now1 only. Y,X,X additionally read past1, now2. Neither read bounds or retries. Both failed the stage with spent 3, retries 2 and no next binding."
+        },
+        "A-06.3:AC-02": {
+          "result": "pass",
+          "observations": "The focused runs projected failed, timeout and cancelled respectively for null, timeout and cancelled stops on the completed attempt with null verdict. Only plan and verdict were read; spent 1, retries 0, no next binding. Separate past0, now1 and now2 faults stopped the comparison at exactly that read and propagated the same Error object."
+        },
+        "A-06.3:AC-03": {
+          "result": "pass",
+          "observations": "In both focused runs a locate attachment read operationId, feedback and session in order, then propagated the exact session error. Open work returned undefined without reading any of those fields. Frozen inputs retained references, values and getter descriptors without invoking probes in assertions."
+        },
+        "A-06.3:AC-04": {
+          "result": "pass",
+          "observations": "Each case decoded a fresh run and installed local probes after setup. All 49 individual focused runs with -t and the escaped test name anchored at the end passed with one case selected. Normal order and --sequence.shuffle.tests --sequence.seed=9301 and 9302 each passed 19/19 and 30/30. The observed shuffle orders differed. No shared mocks or timers."
+        },
+        "A-06.3:AC-05": {
+          "result": "pass",
+          "observations": "Before the append, forcing a full scan, throwing a replacement Error and reading session early caused 0/0/0 failures on main and 0/1/2 on R3+. Afterward the six isolated runs exited 1 with 1/2/2 and 1/3/4 failures respectively. Extra past1,now2, wrong now1/now2 error identity, session before work and a session read on open work were caught. After discarding the altered copies, focused tests passed again. VITEST_MAX_WORKERS=1 bun run check passed tasks, lint, formatting, types and tests: 421 passed/213 skipped and 457 passed/219 skipped. bun run test --maxWorkers=1 --reporter=verbose confirmed unchanged skip lists; skips are not passes."
+        },
+        "A-06.3:AC-06": {
+          "result": "pass",
+          "observations": "Independent correctness, quality and regression reviewers approved the same complete diff (SHA-256 ecf209871446565f7d6899f9189caad441002a497f9ad444776aaaf1ba9be6fa) and its sensitivity to all three controls. The controller matched all 248 main inputs to this commit, checked 73 runs and reconciled all 14 rules. The baseline counts in AC-05 follow the logs: R3+ already caught second-current identity and both attachment failures. No unresolved warning or block. Verify this report and all six evidence entries on the same published revision before updating the checklist."
+        }
+      }
+    }
   }
 }

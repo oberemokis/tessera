@@ -5177,7 +5177,52 @@
       ],
       "review_focus": "Distinguish observed failure windows from proposed negative controls. Check that the tests never repeat the action in an assertion.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-06.3:AC-01",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "Run bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts on the implementation and R3+. Compare the exact read traces for X,Y,X and Y,X,X and the terminal accounting.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        },
+        {
+          "acceptance_id": "A-06.3:AC-02",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "In the same focused runs check all three null-verdict outcomes and the three operand faults. Require exact read prefixes and sentinel identity.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        },
+        {
+          "acceptance_id": "A-06.3:AC-03",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "Exercise attached moves on locate and open work. Compare the work and session read trace, original error, references, values and descriptors.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        },
+        {
+          "acceptance_id": "A-06.3:AC-04",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "Run each case with its own -t filter, then compare normal and shuffled results with seeds 9301 and 9302 in both isolated copies.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        },
+        {
+          "acceptance_id": "A-06.3:AC-05",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "Force a full scan, replace the current-reference error and read session early in separate copies of each projection. Inspect specific failures, discard controls, then repeat focused tests and VITEST_MAX_WORKERS=1 bun run check.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        },
+        {
+          "acceptance_id": "A-06.3:AC-06",
+          "revision": "50d25f48e77986181d883ff1f40cc40665bea930",
+          "result": "pass",
+          "check": "Verify independent reviews of the full diff and negative controls against the implementation bytes and check the published report for all six criteria.",
+          "artifact": "docs/reports.json#/A-06.3/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-06.3/01",
+      "verified_revision": "50d25f48e77986181d883ff1f40cc40665bea930",
       "scope": "proposal",
       "area": "A"
     },
