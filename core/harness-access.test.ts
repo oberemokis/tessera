@@ -375,3 +375,181 @@ test(
   "reads retry bounds after distinct evidence and before feedback",
   retryReadOrderWithDistinctEvidence,
 );
+
+/** Unequal local caps for the same check stage. */
+type UnequalRetryLimits = {
+  /** Maximum attempt units available to the leaf. */
+  readonly units: number;
+
+  /** Independent ceiling on the number of leaf attempts. */
+  readonly maxAttempts: number;
+};
+
+/** Projection oracle that also distinguishes attempts from global corrections. */
+type RetryLimitExpectation = RetryReadOrderExpectation & {
+  /** Corrections already spent globally; the initial attempt does not count. */
+  readonly retries: number;
+};
+
+const unequalRetryLimits: readonly UnequalRetryLimits[] = [
+  {
+    units: 2,
+    maxAttempts: 4,
+  },
+  {
+    units: 4,
+    maxAttempts: 2,
+  },
+];
+
+const openGlobalRetryAllowance = 4;
+const initialLimitEvidence = "initial check evidence";
+const correctedLimitEvidence = "corrected check evidence";
+
+/** Offers attempt two when neither unequal local cap is reached. */
+function allowsRetryBelowUnequalLocalLimits(limits: UnequalRetryLimits) {
+  const stage = {
+    ...checkStage,
+    ...limits,
+  };
+  const run = createRun(stage, openGlobalRetryAllowance);
+  completeRetry(run, initialLimitEvidence);
+
+  const reads = traceRetryReadOrder(run);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, {
+    reads: ["plan", "verdict", "plan", "bounds", "retries", "verdict", "current ref"],
+    status: "active",
+    spent: 1,
+    retries: 0,
+    next: {
+      stage,
+      input: null,
+      number: 2,
+      feedback: initialLimitEvidence,
+    },
+  });
+}
+
+/** Stops at the smaller local cap without comparing distinct evidence or reading global bounds. */
+function stopsRetryAtUnequalLocalLimit(limits: UnequalRetryLimits) {
+  const stage = {
+    ...checkStage,
+    ...limits,
+  };
+  const run = createRun(stage, openGlobalRetryAllowance);
+  completeRetry(run, initialLimitEvidence);
+  completeRetry(run, correctedLimitEvidence);
+
+  const reads = traceRetryReadOrder(run);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, {
+    reads: ["plan", "verdict"],
+    status: "failed",
+    spent: 2,
+    retries: 1,
+    next: undefined,
+  });
+}
+
+/** One side of the global boundary with both local caps open. */
+type GlobalRetryLimitCase = {
+  /** Number of corrections the run may spend after its initial attempt. */
+  readonly allowance: number;
+
+  /** Independent outcome and exact trace after two completed attempts. */
+  readonly expected: RetryLimitExpectation;
+};
+
+const globalRetryBoundaryStage = {
+  ...checkStage,
+  units: 4,
+  maxAttempts: 4,
+};
+
+const globalRetryLimitCases: readonly GlobalRetryLimitCase[] = [
+  {
+    allowance: 2,
+    expected: {
+      reads: [
+        "plan",
+        "verdict",
+        "past ref",
+        "current ref",
+        "plan",
+        "bounds",
+        "retries",
+        "verdict",
+        "current ref",
+      ],
+      status: "active",
+      spent: 2,
+      retries: 1,
+      next: {
+        stage: globalRetryBoundaryStage,
+        input: null,
+        number: 3,
+        feedback: correctedLimitEvidence,
+      },
+    },
+  },
+  {
+    allowance: 1,
+    expected: {
+      reads: ["plan", "verdict", "past ref", "current ref", "plan", "bounds", "retries"],
+      status: "failed",
+      spent: 2,
+      retries: 1,
+      next: undefined,
+    },
+  },
+];
+
+/** Distinguishes one correction below the global allowance from one at exhaustion. */
+function projectsRetryAtGlobalBoundary({ allowance, expected }: GlobalRetryLimitCase) {
+  const run = createRun(globalRetryBoundaryStage, allowance);
+  completeRetry(run, initialLimitEvidence);
+  completeRetry(run, correctedLimitEvidence);
+
+  const reads = traceRetryReadOrder(run);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, expected);
+}
+
+/**
+ * Check retry eligibility and accounting before verifying the complete projection trace.
+ * @param reads Events from the single projection under test.
+ * @param projection Observed decision, spending, and next binding.
+ * @param expected Contract-derived outcome and exact access order.
+ * @returns Nothing; throws on the first mismatch.
+ */
+function expectRetryLimitDecision(
+  reads: readonly string[],
+  projection: ReturnType<typeof projectHarness>,
+  expected: RetryLimitExpectation,
+) {
+  // Report a wrong decision directly even if it also changes the read trace.
+  expect(projection.status).toBe(expected.status);
+  expect(projection.retries).toBe(expected.retries);
+
+  expectRetryReadOrder(reads, projection, expected);
+}
+
+test.each(unequalRetryLimits)(
+  "offers attempt 2 below local limits of $units units and $maxAttempts attempts",
+  allowsRetryBelowUnequalLocalLimits,
+);
+test.each(unequalRetryLimits)(
+  "stops after two attempts with $units units and $maxAttempts max attempts",
+  stopsRetryAtUnequalLocalLimit,
+);
+test.each(globalRetryLimitCases)(
+  "projects $expected.status after one correction with a global allowance of $allowance",
+  projectsRetryAtGlobalBoundary,
+);
