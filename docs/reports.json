@@ -1193,5 +1193,38 @@
         }
       }
     }
+  },
+  "A-06.2": {
+    "01": {
+      "title": "Test unequal Harness attempt limits and the global retry boundary",
+      "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+      "context": "macOS arm64, Bun 1.3.5, Node 24.22.2, Vitest 5.1.2, TypeScript 7.0.2, Effect 4.2.1, Docker 29.8.2 and postgres:18.7-alpine. Isolated copies used installed dependencies without .env. All 248 default inputs matched the implementation. Only core/harness-access.test.ts changed from e7b1822f7cee01de743e4b8035045f5fee9b9826: lines 378-555 appended, file SHA-256 67a6fb713f6dc203c0d6ddddf568359a6ac47bfa0af80bce971f289afdc79bdb. R3+ is a comparison only: unaccepted access-R3 (219 available sources, SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f) with its 794 test lines followed by the same #91 and #92 additions (combined SHA-256 1e913c64f6772b2013ac5fd8688c26cedf60b01036ba749f8e7d7d1b782473ee). No claim about api/owner-pipe.ps1, Windows IPC or acceptance of A-06.",
+      "criteria": {
+        "A-06.2:AC-01": {
+          "result": "pass",
+          "observations": "bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts ran without PostgreSQL on the implementation and R3+. Each case builds a fresh run, completes real moves before installing getters, and projects once. Both 2/4 and 4/2 (units/maxAttempts) with allowance 4 offered attempt 2 on the same check stage (null input, feedback 'initial check evidence') at spent 1, retries 0. Reads: plan, verdict, plan, bounds, retries, verdict, current ref. At spent 2, retries 1 with distinct evidence both failed without next work and read only plan, verdict. These are passing assertions, not a claim about persisted getters."
+        },
+        "A-06.2:AC-02": {
+          "result": "pass",
+          "observations": "The same focused runs passed both 4/4 cases after two attempts with distinct evidence: spent 2, retries 1. Both read plan, verdict, past ref, current ref, plan, bounds, retries in order. Allowance 2 added verdict, current ref and returned active with attempt 3 on the same stage, null input and 'corrected check evidence'. At equality (allowance 1) the projection failed without feedback reads or next work. This single leaf does not test sibling accounting."
+        },
+        "A-06.2:AC-03": {
+          "result": "pass",
+          "observations": "Repeated the AC-01 command with one edit per disposable core/composition.ts. At main:75 or R3:180, replaced Math.min(stage.units, stage.maxAttempts) with stage.units alone (misses 4/2) or stage.maxAttempts alone (misses 2/4). At main:83 or R3:182, replaced retries >= run.plan.bounds.retries with retries > run.plan.bounds.retries or (retries >= run.plan.bounds.retries && false), preserving the read. Both missed allowance 1. Before the addition each variant passed (3/3 main, 14/14 comparison). Clean candidates passed 9/9 and 20/20. With the new cases each of the eight variants exited 1 with exactly one failure, 8 or 19 passes and no skips. All failed at expect(projection.status).toBe(expected.status): expected 'active' to be 'failed' in core/harness-access.test.ts:538 (local caller 450, global 522) or R3+:1141 (1053, 1125), not setup or compilation."
+        },
+        "A-06.2:AC-04": {
+          "result": "pass",
+          "observations": "Removed all 16 disposable variants, verified clean manifests and repeated AC-01: 9/9 and 20/20. VITEST_MAX_WORKERS=1 bun run check passed lint, format, type checks, task checks and tests on both: implementation 411 passed, 213 skipped; R3+ 447 passed, 219 skipped. TESSERA_TEST_POSTGRES=1 bun run test --maxWorkers=1 --reporter=verbose harness.test.ts -t 'bound retries with' used fresh disposable PostgreSQL containers: 3 passed on each, 28 and 31 filtered respectively. For units/attempts/corrections 1/4/3, 4/2/3 and 4/4/2, passing assertions showed failed status, respectively 1/2/3 spent, 0/1/2 retries, 1/2/3 distinct operation IDs and all nodes settled within their units. These are scenario assertions, not a separate SQL audit. All clean commands exited 0; none of the 26 runs received a signal."
+        },
+        "A-06.2:AC-05": {
+          "result": "pass",
+          "observations": "bun run test --maxWorkers=1 --reporter=verbose reproduced the default totals and named each skip. Both skipped all cases in these 19 files as defined at the implementation revision: harness.test.ts (31), runtime/research.test.ts (18), guided.test.ts (29), local-api.test.ts (41), local-cli.test.ts (9), local-mcp.test.ts (8), local-opencode.test.ts (4), local-orca.test.ts (2), local-progress.test.ts (9), api/install.test.ts (5), memory/continuity.test.ts (6), memory/knowledge.test.ts (5), observability/guided-traces.test.ts (6), state/postgres-approvals.test.ts (8), state/postgres-artifacts.test.ts (9), state/postgres-status.test.ts (5), state/postgres.test.ts (8), state/restore.test.ts (5), workspace/delivery-approval.test.ts (1). Both also skipped workspace/execution.test.ts: checks a denied mount write before listing the real container workspace; checks a denied sandbox write before host execution. memory/retrieval.test.ts: recheck a live PostgreSQL grant on replay without disclosing a denied reference. runtime/opencode.test.ts: reattach through a new client after losing a real dispatch reply. R3+ skipped these six additional cases: runtime/opencode.test.ts: finish client cleanup before removing the workspace after a provider failure; report a provider failure after the client has received a successful reply; observe a service that already closed before teardown; retain the client and shutdown failures in order. memory/continuity.test.ts: a bound history reader rechecks its grant for the same execution. memory/knowledge.test.ts: recheck the root and relation owner when reusing the same knowledge index. The filtered PostgreSQL runs skipped exactly the 28 other harness.test.ts cases in the 31-case set above. R3+ also filtered out these three default passes: wait for close after a worker fails to spawn; close the worker and keep the original ticket serialization error; join a spawned worker before reporting cancellation. No substitutions ran against PostgreSQL."
+        },
+        "A-06.2:AC-06": {
+          "result": "pass",
+          "observations": "Independent correctness, quality and regression reviewers approved the same complete diff (SHA-256 a8e1e5556078b4a66e382a57038ac6a6a20b733256598dbe34885b443fc44086), including the eight observed failures. The controller matched the reviewed bytes to this commit, checked all 26 logs and reconciled all 14 rules. The first status assertion identifies a wrong decision before checking the trace. Reusing the existing assertion preserves its full checks. Wording and setup suggestions were optional. No unresolved warning or block. Verify the six entries and this report together on origin/main before marking the checklist."
+        }
+      }
+    }
   }
 }

@@ -5044,7 +5044,52 @@
       ],
       "review_focus": "Confirm that each row isolates its intended bound rather than stopping on repeated evidence or a different limit.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-06.2:AC-01",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Run bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts on the implementation and R3+. Check both unequal pairs at one and two attempts with global allowance 4.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        },
+        {
+          "acceptance_id": "A-06.2:AC-02",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Check both 4/4 rows in the same command with distinct evidence and allowances 2 and 1. Compare exact reads, spent, retries, status and next.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        },
+        {
+          "acceptance_id": "A-06.2:AC-03",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Repeat the focused command before and after adding the six cases for each isolated units-only, attempts-only, strict and disabled variant. Inspect the first failing assertion.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        },
+        {
+          "acceptance_id": "A-06.2:AC-04",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Restore clean inputs. Repeat the focused command, VITEST_MAX_WORKERS=1 bun run check and TESSERA_TEST_POSTGRES=1 bun run test --maxWorkers=1 --reporter=verbose harness.test.ts -t 'bound retries with'. Verify spending, operation IDs and settlement.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        },
+        {
+          "acceptance_id": "A-06.2:AC-05",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Compare bun run test --maxWorkers=1 --reporter=verbose with the default totals, the filtered PostgreSQL runs and the per-variant outputs. Account for all 26 commands.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        },
+        {
+          "acceptance_id": "A-06.2:AC-06",
+          "revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
+          "result": "pass",
+          "check": "Compare git diff --no-ext-diff --no-textconv --full-index e7b1822f7cee01de743e4b8035045f5fee9b9826 399d3e53e18300ab160f232194d1183eee30d2e8 with the reviewed diff. Verify the implementation inputs and all six observations at one revision.",
+          "artifact": "docs/reports.json#/A-06.2/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-06.2/01",
+      "verified_revision": "399d3e53e18300ab160f232194d1183eee30d2e8",
       "scope": "proposal",
       "area": "A"
     },
