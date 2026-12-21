@@ -4825,6 +4825,365 @@
       "evidence": [],
       "scope": "proposal",
       "area": "E"
+    },
+    {
+      "id": "A-06.1",
+      "title": "Detect premature Harness plan and retry-budget reads",
+      "depends_on": [],
+      "role": "implementer",
+      "problem": "Acquiring bounds on entry to stopsRetries passed all 11 access-R3 tests in the focused file. ORDER-01 detected the extra plan read but did not observe a separate bounds read on a cached plan.",
+      "goal": "Make the original read order a permanent, database-free regression check for retry projections.",
+      "rationale": "Reading a parent property can be observable even when its nested retry value is never used.",
+      "outputs": ["core/harness-access.test.ts", "docs/reports.json#/A-06.1"],
+      "acceptance": [
+        "Trace run.plan, plan.bounds and bounds.retries separately on fresh single-leaf runs. Assert literal ordered events and the resulting status, spent and next work after one projection per scenario. Do not derive expected events from the code under test.",
+        "At the local cap, allow the initial plan read and verdict inspection only. For repeated evidence, inspect the past reference before the current one and stop without a second plan read or any bounds or budget read.",
+        "For eligible distinct evidence with history, compare references before reading plan, bounds and retries. Preserve subsequent feedback reads and the expected active projection. Compare the original and proposed behavior against the same oracle.",
+        "In separate disposable copies, acquire bounds from run.plan before the cap and read bounds early from an already captured plan. The default tests must reject both changes for the intended trace differences, even when retries is still read late.",
+        "Restore the unmodified inputs and rerun the focused file and bun run check without PostgreSQL. Record that these cases executed and passed. Keep ORDER-01 as supplemental evidence, not the sole assertion.",
+        "Have independent reviewers check the complete scoped diff and regression sensitivity on one immutable revision. Publish per-criterion passing evidence with environment, inputs, commands and outcomes. Missing evidence or an unresolved warning prevents acceptance."
+      ],
+      "acceptance_ids": [
+        "A-06.1:AC-01",
+        "A-06.1:AC-02",
+        "A-06.1:AC-03",
+        "A-06.1:AC-04",
+        "A-06.1:AC-05",
+        "A-06.1:AC-06"
+      ],
+      "external_inputs": [
+        "A verified, isolated Harness candidate with the access-R3 changes and original behavior available for comparison. No secrets or private profiles. Stop if the frozen inputs cannot be verified."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "This child supports A-06:AC-02, A-06:AC-14, A-06:AC-16, A-06:AC-17. All 17 parent criteria remain mandatory.",
+          "source_ref": "docs/tasks/backlog.json#/tasks/56/acceptance/1"
+        },
+        {
+          "kind": "observation",
+          "statement": "The scoped access-R3 review stopped at correction 3/3 for 33.1 and 36.1. The candidate is not an accepted or published implementation.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7894506093"
+        },
+        {
+          "kind": "observation",
+          "statement": "A-06-ACCESS-EXT-01 raised the limit for #57 causes 33.1 and 36.1 from three to six each, with three used per cause at the decision. It did not approve the candidate or reset any count.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7903469842"
+        },
+        {
+          "kind": "observation",
+          "statement": "The historical observations for #91 refer to access-R3 (scoped manifest SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f, 219 available sources, PowerShell excluded) and supplemental ORDER-01 evidence, not a published Git revision.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904214403"
+        },
+        {
+          "kind": "observation",
+          "statement": "At base 6e94f2e2d035796166c38273d75acf576cb1edf5, core/composition.ts has inline retry checks, not matchesReference or stopsRetries, and core/harness-access.test.ts is absent. Those names and that test file refer to the frozen access-R3 candidate.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904822294"
+        }
+      ],
+      "assumptions": [
+        "Accessor probes model observable JavaScript behavior, not a claim that stored records contain getters."
+      ],
+      "unknowns": [
+        {
+          "question": "Which corrections are already reserved and how many cycles remain for each affected cause?",
+          "blocks": "Editing for an affected cause until its current reservation is verified.",
+          "resolution": "#91 targets projection read order (33.1). Count by the defect corrected, not the file or issue. Each cause had three cycles left after the extension, shared across #57 and all children. Reconcile #57 before editing. Reserve once per affected cause, starting at 4/6 and continuing in sequence. Never reset or duplicate a reservation. Track genuinely different defects separately under the default limit. Stop at exhaustion for a new owner decision."
+        }
+      ],
+      "constraints": [
+        "Preserve all A-06 criteria. No child waits for #57 to close. Keep access-R3 frozen; use an isolated copy and reconcile earlier accepted changes to shared files before editing. Review and verify each child on its own immutable revision.",
+        "Keep domain behavior, types, effect order and previous checks intact. Use named assertions beside visible setup and action. Mutate only isolated negative controls and discard them after verification."
+      ],
+      "non_goals": [
+        "Changing the retry policy, persisted formats or permissions; accepting A-06; publishing or promoting other proposals."
+      ],
+      "context_refs": [
+        "docs/tasks/backlog.json#/tasks/56/acceptance/1",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/13",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/15",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/16",
+        "docs/tasks/backlog.json#/tasks/32/acceptance/1",
+        "core/composition.ts",
+        "core/harness-moves.ts",
+        "harness.test.ts"
+      ],
+      "review_focus": "Check accessor installation order, exactly one action and the distinction between an early plan, bounds and retry-count read.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
+    },
+    {
+      "id": "A-06.2",
+      "title": "Test unequal Harness attempt limits and the global retry boundary",
+      "depends_on": [],
+      "role": "implementer",
+      "problem": "The access-R3 comparison fixture sets both limits to four. Either single-operand substitution passed all 11 focused tests. PostgreSQL cases exercised unequal values on the unmodified candidate, not on the variants.",
+      "goal": "Verify each local limit independently and distinguish a retry below the global limit from one exactly at exhaustion.",
+      "rationale": "A test with equal operands cannot tell which bound stopped a retry.",
+      "outputs": ["core/harness-access.test.ts", "docs/reports.json#/A-06.2"],
+      "acceptance": [
+        "Add database-free cases for units 2 and maxAttempts 4, then units 4 and maxAttempts 2. At two spent attempts, assert failed, spent 2 and no next work, no comparison reads and no global retry read. Exercise the eligible step below each cap.",
+        "With both local limits still open and distinct evidence after prior attempts, assert active with the expected next work at global limit minus one, and failed with no next work at equality. Check actual spending, reference order and budget reads.",
+        "Independently substitute units alone, maxAttempts alone, a strict greater-than global comparison and a disabled global check in disposable copies. Require the corresponding default test to fail for each wrong decision.",
+        "Restore the clean candidate. Run the default checks and the PostgreSQL bound-retries scenarios with TESSERA_TEST_POSTGRES=1 for 1/4/3, 4/2/3 and 4/4/2 (units/attempts/corrections). Verify spent 1, 2 and 3 respectively, distinct operation IDs and settlement.",
+        "Record each command, mutation, specific failing assertion, clean rerun and skipped case. Do not claim database coverage for a variant not executed against PostgreSQL.",
+        "Have independent reviewers check the complete scoped diff and regression sensitivity on one immutable revision. Publish per-criterion passing evidence with environment, inputs, commands and outcomes. Missing evidence or an unresolved warning prevents acceptance."
+      ],
+      "acceptance_ids": [
+        "A-06.2:AC-01",
+        "A-06.2:AC-02",
+        "A-06.2:AC-03",
+        "A-06.2:AC-04",
+        "A-06.2:AC-05",
+        "A-06.2:AC-06"
+      ],
+      "external_inputs": [
+        "A verified, isolated Harness candidate with the access-R3 changes and original behavior available for comparison. No secrets or private profiles. Stop if the frozen inputs cannot be verified.",
+        "A disposable PostgreSQL instance for the integration cases."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "This child supports A-06:AC-02, A-06:AC-14, A-06:AC-16, A-06:AC-17. All 17 parent criteria remain mandatory.",
+          "source_ref": "docs/tasks/backlog.json#/tasks/56/acceptance/1"
+        },
+        {
+          "kind": "observation",
+          "statement": "The scoped access-R3 review stopped at correction 3/3 for 33.1 and 36.1. The candidate is not an accepted or published implementation.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7894506093"
+        },
+        {
+          "kind": "observation",
+          "statement": "A-06-ACCESS-EXT-01 raised the limit for #57 causes 33.1 and 36.1 from three to six each, with three used per cause at the decision. It did not approve the candidate or reset any count.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7903469842"
+        },
+        {
+          "kind": "observation",
+          "statement": "The historical observations for #92 refer to access-R3 (scoped manifest SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f, 219 available sources, PowerShell excluded) and supplemental ORDER-01 evidence, not a published Git revision.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904214403"
+        },
+        {
+          "kind": "observation",
+          "statement": "At base 6e94f2e2d035796166c38273d75acf576cb1edf5, core/composition.ts has inline retry checks, not matchesReference or stopsRetries, and core/harness-access.test.ts is absent. Those names and that test file refer to the frozen access-R3 candidate.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904822294"
+        }
+      ],
+      "assumptions": [
+        "Accessor probes model observable JavaScript behavior, not a claim that stored records contain getters."
+      ],
+      "unknowns": [
+        {
+          "question": "Which corrections are already reserved and how many cycles remain for each affected cause?",
+          "blocks": "Editing for an affected cause until its current reservation is verified.",
+          "resolution": "#92 checks retry limits on the projection path (33.1). Count by the defect corrected, not the file or issue. Each cause had three cycles left after the extension, shared across #57 and all children. Reconcile #57 before editing. Reserve once per affected cause, starting at 4/6 and continuing in sequence. Never reset or duplicate a reservation. Track genuinely different defects separately under the default limit. Stop at exhaustion for a new owner decision."
+        }
+      ],
+      "constraints": [
+        "Preserve all A-06 criteria. No child waits for #57 to close. Keep access-R3 frozen; use an isolated copy and reconcile earlier accepted changes to shared files before editing. Review and verify each child on its own immutable revision.",
+        "Keep domain behavior, types, effect order and previous checks intact. Use named assertions beside visible setup and action. Mutate only isolated negative controls and discard them after verification."
+      ],
+      "non_goals": [
+        "Changing the retry policy, persisted formats or permissions; accepting A-06; publishing or promoting other proposals."
+      ],
+      "context_refs": [
+        "docs/tasks/backlog.json#/tasks/56/acceptance/1",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/13",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/15",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/16",
+        "docs/tasks/backlog.json#/tasks/32/acceptance/1",
+        "core/composition.ts",
+        "core/harness-moves.ts",
+        "harness.test.ts"
+      ],
+      "review_focus": "Confirm that each row isolates its intended bound rather than stopping on repeated evidence or a different limit.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
+    },
+    {
+      "id": "A-06.3",
+      "title": "Verify Harness short-circuiting, error identity and test isolation",
+      "depends_on": [],
+      "role": "implementer",
+      "problem": "The access-R3 test for a second current-reference error does not establish first-match termination, other throwing getter paths or isolation across test orders.",
+      "goal": "Pin the first matching comparison and the requested error paths with independent, isolated scenarios.",
+      "rationale": "A correct final status can hide an extra getter call, a replaced error or a change to shared fixture state.",
+      "outputs": ["core/harness-access.test.ts", "docs/reports.json#/A-06.3"],
+      "acceptance": [
+        "Use a history with a first match and a later entry, for example x, y, x. Require only past0 then now1 for comparisons, with no later comparison or budget read. Verify a nonmatching first pair continues to the second pair.",
+        "On a single leaf with a last completed attempt and verdict: null, expect failed when stopped is null and preserve timeout or cancelled when recorded. Expect no retry. In separate cases throw from the first past, first current and second current reference getters. Require the exact sentinel object and no later reads.",
+        "On a valid attachment, observe work and feedback before a throwing session getter. Keep the invalid-attachment case free of session reads. Check the original input remains unchanged and that errors propagate without substitution.",
+        "Use fresh decoded inputs per case. Run each focused case alone and the file in normal and shuffled order with recorded seeds. Require identical outcomes without shared getter, mock or fixture state.",
+        "In isolated negative controls force a full scan after the first match, replace a thrown sentinel and read session prematurely. Require specific failures, then restore and pass the focused file and bun run check.",
+        "Have independent reviewers check the complete scoped diff and regression sensitivity on one immutable revision. Publish per-criterion passing evidence with environment, inputs, commands and outcomes. Missing evidence or an unresolved warning prevents acceptance."
+      ],
+      "acceptance_ids": [
+        "A-06.3:AC-01",
+        "A-06.3:AC-02",
+        "A-06.3:AC-03",
+        "A-06.3:AC-04",
+        "A-06.3:AC-05",
+        "A-06.3:AC-06"
+      ],
+      "external_inputs": [
+        "A verified, isolated Harness candidate with the access-R3 changes and original behavior available for comparison. No secrets or private profiles. Stop if the frozen inputs cannot be verified."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "This child supports A-06:AC-02, A-06:AC-14, A-06:AC-16, A-06:AC-17. All 17 parent criteria remain mandatory.",
+          "source_ref": "docs/tasks/backlog.json#/tasks/56/acceptance/1"
+        },
+        {
+          "kind": "observation",
+          "statement": "The scoped access-R3 review stopped at correction 3/3 for 33.1 and 36.1. The candidate is not an accepted or published implementation.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7894506093"
+        },
+        {
+          "kind": "observation",
+          "statement": "A-06-ACCESS-EXT-01 raised the limit for #57 causes 33.1 and 36.1 from three to six each, with three used per cause at the decision. It did not approve the candidate or reset any count.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7903469842"
+        },
+        {
+          "kind": "observation",
+          "statement": "The historical observations for #93 refer to access-R3 (scoped manifest SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f, 219 available sources, PowerShell excluded) and supplemental ORDER-01 evidence, not a published Git revision.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904214403"
+        },
+        {
+          "kind": "observation",
+          "statement": "At base 6e94f2e2d035796166c38273d75acf576cb1edf5, core/composition.ts has inline retry checks, not matchesReference or stopsRetries, and core/harness-access.test.ts is absent. Those names and that test file refer to the frozen access-R3 candidate.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904822294"
+        }
+      ],
+      "assumptions": [
+        "Accessor probes model observable JavaScript behavior, not a claim that stored records contain getters."
+      ],
+      "unknowns": [
+        {
+          "question": "Which corrections are already reserved and how many cycles remain for each affected cause?",
+          "blocks": "Editing for an affected cause until its current reservation is verified.",
+          "resolution": "#93 covers projection reads (33.1) and guarded session attachment (36.1). Count by the defect corrected, not the file or issue. Each cause had three cycles left after the extension, shared across #57 and all children. Reconcile #57 before editing. Reserve once per affected cause, starting at 4/6 and continuing in sequence. Never reset or duplicate a reservation. Track genuinely different defects separately under the default limit. Stop at exhaustion for a new owner decision."
+        }
+      ],
+      "constraints": [
+        "Preserve all A-06 criteria. No child waits for #57 to close. Keep access-R3 frozen; use an isolated copy and reconcile earlier accepted changes to shared files before editing. Review and verify each child on its own immutable revision.",
+        "Keep domain behavior, types, effect order and previous checks intact. Use named assertions beside visible setup and action. Mutate only isolated negative controls and discard them after verification."
+      ],
+      "non_goals": [
+        "Changing the retry policy, persisted formats or permissions; accepting A-06; publishing or promoting other proposals."
+      ],
+      "context_refs": [
+        "docs/tasks/backlog.json#/tasks/56/acceptance/1",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/13",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/15",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/16",
+        "docs/tasks/backlog.json#/tasks/32/acceptance/1",
+        "core/composition.ts",
+        "core/harness-moves.ts",
+        "harness.test.ts"
+      ],
+      "review_focus": "Distinguish observed failure windows from proposed negative controls. Check that the tests never repeat the action in an assertion.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
+    },
+    {
+      "id": "A-06.4",
+      "title": "Clarify Harness retry predicates and remove coupled fixture literals",
+      "depends_on": [],
+      "role": "implementer",
+      "problem": "The access-R3 matchesReference comment describes pending attempts rather than its result. The stopsRetries wording suggests the opposite decision. The first getter result duplicates a reference from setup.",
+      "goal": "Document the observable predicates accurately and give each intentional fixture relationship one explicit source.",
+      "rationale": "Readers should understand why the reference is reread and which earlier attempt is supposed to match without tracing duplicated strings.",
+      "outputs": [
+        "core/composition.ts",
+        "core/harness-moves.ts",
+        "core/harness-access.test.ts",
+        "docs/reports.json#/A-06.4"
+      ],
+      "acceptance": [
+        "Give matchesReference and stopsRetries short English JSDoc stating the predicate result, including that true stops retries. Explain past-before-current reads on each comparison, deferred budget access and the initial plan read where relevant.",
+        "Distinguish synthetic getter scenarios from persisted plain data. Describe the feedback-copy and session order accurately without claiming deployed accessors or changing executable production behavior.",
+        "Express the first, second and fresh references once per fixture or capture them before installing probes. Preserve the deliberate first miss and second match. Keep expected traces, error identity and outcomes independent of the implementation.",
+        "Show that renaming the fixture values preserves the intended comparisons and that reversing operands or caching the current reference still fails. Verify no extra setup reads pollute the observed trace.",
+        "Review the complete diff for documentation-only production changes and scoped test refactoring. Run lint, the focused suite and bun run check on the clean revision; retain before/after examples and independent review findings.",
+        "Have independent reviewers check the complete scoped diff and regression sensitivity on one immutable revision. Publish per-criterion passing evidence with environment, inputs, commands and outcomes. Missing evidence or an unresolved warning prevents acceptance."
+      ],
+      "acceptance_ids": [
+        "A-06.4:AC-01",
+        "A-06.4:AC-02",
+        "A-06.4:AC-03",
+        "A-06.4:AC-04",
+        "A-06.4:AC-05",
+        "A-06.4:AC-06"
+      ],
+      "external_inputs": [
+        "A verified, isolated Harness candidate with the access-R3 changes and original behavior available for comparison. No secrets or private profiles. Stop if the frozen inputs cannot be verified."
+      ],
+      "facts": [
+        {
+          "kind": "requirement",
+          "statement": "This child supports A-06:AC-05, A-06:AC-07, A-06:AC-10, A-06:AC-14, A-06:AC-17. All 17 parent criteria remain mandatory.",
+          "source_ref": "docs/tasks/backlog.json#/tasks/56/acceptance/4"
+        },
+        {
+          "kind": "observation",
+          "statement": "The scoped access-R3 review stopped at correction 3/3 for 33.1 and 36.1. The candidate is not an accepted or published implementation.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7894506093"
+        },
+        {
+          "kind": "observation",
+          "statement": "A-06-ACCESS-EXT-01 raised the limit for #57 causes 33.1 and 36.1 from three to six each, with three used per cause at the decision. It did not approve the candidate or reset any count.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7903469842"
+        },
+        {
+          "kind": "observation",
+          "statement": "The historical observations for #94 refer to access-R3 (scoped manifest SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f, 219 available sources, PowerShell excluded) and supplemental ORDER-01 evidence, not a published Git revision.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904214403"
+        },
+        {
+          "kind": "observation",
+          "statement": "At base 6e94f2e2d035796166c38273d75acf576cb1edf5, core/composition.ts has inline retry checks, not matchesReference or stopsRetries, and core/harness-access.test.ts is absent. Those names and that test file refer to the frozen access-R3 candidate.",
+          "source_ref": "https://github.com/oberemokis/tessera/issues/57#issuecomment-7904822294"
+        }
+      ],
+      "assumptions": [
+        "Accessor probes model observable JavaScript behavior, not a claim that stored records contain getters."
+      ],
+      "unknowns": [
+        {
+          "question": "Which corrections are already reserved and how many cycles remain for each affected cause?",
+          "blocks": "Editing for an affected cause until its current reservation is verified.",
+          "resolution": "#94 covers retry predicates and references (33.1) and session read order (36.1). Count by the defect corrected, not the file or issue. Each cause had three cycles left after the extension, shared across #57 and all children. Reconcile #57 before editing. Reserve once per affected cause, starting at 4/6 and continuing in sequence. Never reset or duplicate a reservation. Track genuinely different defects separately under the default limit. Stop at exhaustion for a new owner decision."
+        }
+      ],
+      "constraints": [
+        "Preserve all A-06 criteria. No child waits for #57 to close. Keep access-R3 frozen; use an isolated copy and reconcile earlier accepted changes to shared files before editing. Review and verify each child on its own immutable revision.",
+        "Keep domain behavior, types, effect order and previous checks intact. Use named assertions beside visible setup and action. Mutate only isolated negative controls and discard them after verification."
+      ],
+      "non_goals": [
+        "Changing the retry policy, persisted formats or permissions; accepting A-06; publishing or promoting other proposals."
+      ],
+      "context_refs": [
+        "docs/tasks/backlog.json#/tasks/56/acceptance/4",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/6",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/9",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/13",
+        "docs/tasks/backlog.json#/tasks/56/acceptance/16",
+        "docs/tasks/backlog.json#/tasks/32/acceptance/1",
+        "core/composition.ts",
+        "core/harness-moves.ts",
+        "harness.test.ts"
+      ],
+      "review_focus": "Check predicate polarity, fixture reuse and independent expectations. Do not extract a shared helper that hides the scenario or binds inputs to its oracle.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
     }
   ]
 }

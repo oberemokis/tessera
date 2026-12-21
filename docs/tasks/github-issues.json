@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "6f0c6cf231d02ec2a053535db122d90af3c8f1531b96dc4693092b01f5979a9e",
+  "contract_sha256": "2fcd891599d0c5366464686b4cd0e27cb42a94d0075f233f415ce57cd48ab336",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -893,6 +893,82 @@
         "E-07:AC-06"
       ],
       "source_depends_on": ["E-02", "G-01", "D-07"]
+    },
+    {
+      "id": "A-06.1",
+      "title": "Detect premature Harness plan and retry-budget reads",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": [],
+      "number": 91,
+      "url": "https://github.com/oberemokis/tessera/issues/91",
+      "parent_id": "A-06",
+      "acceptance_ids": [
+        "A-06.1:AC-01",
+        "A-06.1:AC-02",
+        "A-06.1:AC-03",
+        "A-06.1:AC-04",
+        "A-06.1:AC-05",
+        "A-06.1:AC-06"
+      ],
+      "source_depends_on": []
+    },
+    {
+      "id": "A-06.2",
+      "title": "Test unequal Harness attempt limits and the global retry boundary",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": [],
+      "number": 92,
+      "url": "https://github.com/oberemokis/tessera/issues/92",
+      "parent_id": "A-06",
+      "acceptance_ids": [
+        "A-06.2:AC-01",
+        "A-06.2:AC-02",
+        "A-06.2:AC-03",
+        "A-06.2:AC-04",
+        "A-06.2:AC-05",
+        "A-06.2:AC-06"
+      ],
+      "source_depends_on": []
+    },
+    {
+      "id": "A-06.3",
+      "title": "Verify Harness short-circuiting, error identity and test isolation",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": [],
+      "number": 93,
+      "url": "https://github.com/oberemokis/tessera/issues/93",
+      "parent_id": "A-06",
+      "acceptance_ids": [
+        "A-06.3:AC-01",
+        "A-06.3:AC-02",
+        "A-06.3:AC-03",
+        "A-06.3:AC-04",
+        "A-06.3:AC-05",
+        "A-06.3:AC-06"
+      ],
+      "source_depends_on": []
+    },
+    {
+      "id": "A-06.4",
+      "title": "Clarify Harness retry predicates and remove coupled fixture literals",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": [],
+      "number": 94,
+      "url": "https://github.com/oberemokis/tessera/issues/94",
+      "parent_id": "A-06",
+      "acceptance_ids": [
+        "A-06.4:AC-01",
+        "A-06.4:AC-02",
+        "A-06.4:AC-03",
+        "A-06.4:AC-04",
+        "A-06.4:AC-05",
+        "A-06.4:AC-06"
+      ],
+      "source_depends_on": []
     }
   ]
 }

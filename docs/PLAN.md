@@ -20,6 +20,10 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [A-04](https://github.com/oberemokis/tessera/issues/4) Compare DBOS and Effect Workflow recovery
 - [A-05](https://github.com/oberemokis/tessera/issues/5) Probe the remote OpenCode service contract
 - [A-06](https://github.com/oberemokis/tessera/issues/57) Refactor the entire Tessera codebase to meet the approved quality rules (proposal)
+- [A-06.1](https://github.com/oberemokis/tessera/issues/91) Detect premature Harness plan and retry-budget reads (proposal)
+- [A-06.2](https://github.com/oberemokis/tessera/issues/92) Test unequal Harness attempt limits and the global retry boundary (proposal)
+- [A-06.3](https://github.com/oberemokis/tessera/issues/93) Verify Harness short-circuiting, error identity and test isolation (proposal)
+- [A-06.4](https://github.com/oberemokis/tessera/issues/94) Clarify Harness retry predicates and remove coupled fixture literals (proposal)
 
 ## B. [State, security and workspaces](https://github.com/oberemokis/tessera/milestone/2)
 
