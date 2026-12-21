@@ -4910,7 +4910,52 @@
       ],
       "review_focus": "Check accessor installation order, exactly one action and the distinction between an early plan, bounds and retry-count read.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-06.1:AC-01",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Run bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts on the revision and the isolated R3 comparison. Check fixture isolation and count projections after installing probes.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        },
+        {
+          "acceptance_id": "A-06.1:AC-02",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Check the focused local-cap and repeated-evidence cases with both stage limits at 3 and global retries at 4.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        },
+        {
+          "acceptance_id": "A-06.1:AC-03",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Compare the focused distinct-evidence case with the same literal oracle on the revision and R3.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        },
+        {
+          "acceptance_id": "A-06.1:AC-04",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Repeat the focused command in independent disposable copies for each early acquisition of bounds; leave the retry-count read late.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        },
+        {
+          "acceptance_id": "A-06.1:AC-05",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Remove the six disposable copies. Verify the clean inputs and rerun the focused command and VITEST_MAX_WORKERS=1 bun run check without PostgreSQL.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        },
+        {
+          "acceptance_id": "A-06.1:AC-06",
+          "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+          "result": "pass",
+          "check": "Compare git diff --no-ext-diff --no-textconv --full-index 18a78aaf6338f6fc7adaad3ed30c2e7acebb67a9 b2e61568a2d34d90ca36a3f93243b56112e19da5 with the independently reviewed diff, then match the tested inputs to git ls-tree -r and each criterion to its observation.",
+          "artifact": "docs/reports.json#/A-06.1/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-06.1/01",
+      "verified_revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
       "scope": "proposal",
       "area": "A"
     },

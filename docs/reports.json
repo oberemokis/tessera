@@ -1160,5 +1160,38 @@
         }
       }
     }
+  },
+  "A-06.1": {
+    "01": {
+      "title": "Detect premature Harness plan and retry-budget reads",
+      "revision": "b2e61568a2d34d90ca36a3f93243b56112e19da5",
+      "context": "macOS, Bun 1.3.5, Node 24.22.2, Vitest 5.1.2, TypeScript 7.0.2 and Effect 4.2.1. Isolated copies used shared installed dependencies without .env or PostgreSQL. The only change from 18a78aaf6338f6fc7adaad3ed30c2e7acebb67a9 was core/harness-access.test.ts (SHA-256 65d1cc9bdf6bef5326052e74bf1583942650e9a91a16fa779d0d9ef94fd89106). The 248 inputs to the default check matched the implementation commit. For comparison only, appended lines 192-377 to the unchanged 794-line test in a copy of unaccepted access-R3 (219-source SHA-256 217448c8e8b548f1b86fd166caf52d4c993338dfc82d61b88069e8d907a0243f; combined test SHA-256 44bffad150a14069c640338314e3feb31975113c76a42971d08e85995599efd8). Both versions used the same three oracles. No claim about api/owner-pipe.ps1, Windows IPC, optional live systems, other children or acceptance of A-06.",
+      "criteria": {
+        "A-06.1:AC-01": {
+          "result": "pass",
+          "observations": "bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts exited 0 on each clean input. All three new cases ran and passed in both versions. Each decoded a fresh single-leaf plan, completed retries through moveHarness, captured values before installing independent getters on run.plan, plan.bounds, bounds.retries, the current verdict and evidence references, then called projectHarness once. Strict assertions compared literal traces, status, spent and next. A separate Node 24.22.2 probe found empty traces before projection, 11/20/29 cumulative distinct fixture objects and an unchanged shared stage in each copy. These accessors model evaluation order, not persisted data."
+        },
+        "A-06.1:AC-02": {
+          "result": "pass",
+          "observations": "Both versions returned failed with next strictly undefined. Three distinct attempts reached the local cap with spent 3 and exactly [plan, verdict]. Two attempts with the same evidence returned spent 2 and [plan, verdict, past ref, current ref]. Neither case read bounds or retries, or read plan a second time."
+        },
+        "A-06.1:AC-03": {
+          "result": "pass",
+          "observations": "With evidence one then evidence two, both produced [plan, verdict, past ref, current ref, plan, bounds, retries, verdict, current ref]. Both were active with spent 2 and the full next binding: check stage STAGE-one, input null, number 3, feedback evidence two. The last two reads supplied feedback after budget evaluation."
+        },
+        "A-06.1:AC-04": {
+          "result": "pass",
+          "observations": "Ran the AC-01 command separately for each change. In core/composition.ts, A acquired const { bounds } = run.plan before the local cap in inspectLeaf (R3: stopsRetries), using bounds.retries only at the original budget check. B inserted void plan.bounds immediately after destructuring run in projectHarness. Both legacy R3 controls passed 11/11. With the new tests, all four runs exited 1: each failed exactly the three new strict trace comparisons at line 294 (R3: 897); the 11 older R3 tests still passed. A read plan and bounds after verdict, ahead of the cap or evidence comparisons. B added bounds between the first plan and verdict. No setup or compilation failure accounted for these results."
+        },
+        "A-06.1:AC-05": {
+          "result": "pass",
+          "observations": "Reran the AC-01 command, then VITEST_MAX_WORKERS=1 bun run check without PostgreSQL. Focused runs passed before and after the controls: 3/3 on the revision and 14/14 on R3 with the additions. After restoration, both full checks exited 0 including tasks check, lint, formatting, tsc and Vitest. The revision passed 405 tests with 213 skipped; R3 passed 441 with 219 skipped. Manifest checks confirmed unchanged clean inputs. The three permanent tests run without ORDER-01. No skipped test counts as a pass."
+        },
+        "A-06.1:AC-06": {
+          "result": "pass",
+          "observations": "Compared git diff --no-ext-diff --no-textconv --full-index between the base and implementation with the reviewed change. Independent correctness (Opus), quality (Sonnet) and test sensitivity (Sonnet) reviews approved the complete frozen change and negative-control evidence. Its 383-line diff matched the commit exactly (SHA-256 30a20ec92ff8093d32222c1a17cee198fd29371863471538c27206e746a503b2). The controller verified the comparison inputs, checked that the assertion helper is scenario-specific, and confirmed the new file is included by core/**/*.ts. No unresolved warning or block remained. The review covers these three cases, not unequal limits or multiple successive comparisons. The six checks and observations in this report identify one revision. Verify this report and the matching backlog entries on origin/main before checking off any item."
+        }
+      }
+    }
   }
 }
