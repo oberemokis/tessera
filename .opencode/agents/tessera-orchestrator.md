@@ -122,10 +122,13 @@ another dispatch. A step limit is not completion.
    tessera-correctness-reviewer and tessera-quality-reviewer reviews for
    code, tessera-test-reviewer for tests and tessera-security-reviewer
    for trust boundaries. Include quality review of tests and documentation.
-   Provide the same snapshot, rules and observations to every reviewer.
-   Serialize reviews if the shared budget requires it. Do not send other
-   verdicts. Wait for every required return before editing.
-   Apply tessera-review-coordination. Preserve correction history on resume.
+   Apply tessera-review-coordination and the handbook's immutable review
+   bundle procedure. Gather evidence once and send it inline. Verify
+   instruction-only reads and no MCP access for reviewers. Audit their calls.
+   Serialize if needed for budget. Never share verdicts. Wait for all returns.
+   On `NEEDS_CONTEXT`, verify the gap and either block or issue a new bundle
+   to all required reviewers in fresh contexts. Never mix versions.
+   Preserve correction history on resume. Recheck the candidate and bundle.
    At the correction limit stop and follow tessera-agent-escalation. Only
    an explicit bounded owner extension permits another correction. Repeat
    independent review, stop on unresolved WARN and never publish on BLOCK.

@@ -4,19 +4,6 @@ mode: subagent
 model: openai/gpt-6.3-astra
 permissions:
   - { action: "*", resource: "*", effect: deny }
-  - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
-  - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
-  - { action: "lean-ctx_ctx_callgraph", resource: "*", effect: ask }
-  - { action: "lean-ctx_ctx_compose", resource: "*", effect: ask }
-  - { action: "lean-ctx_ctx_tree", resource: "*", effect: ask }
-  - { action: "lean-ctx_ctx_glob", resource: "*", effect: ask }
-  - { action: "read", resource: "*.md", effect: ask }
-  - { action: "read", resource: "*.ts", effect: ask }
-  - { action: "read", resource: "*.mjs", effect: ask }
-  - { action: "read", resource: "*.json", effect: ask }
-  - { action: "read", resource: "*.yaml", effect: ask }
-  - { action: "read", resource: "*.sql", effect: ask }
-  - { action: "read", resource: "bun.lock", effect: ask }
   - { action: "read", resource: "AGENTS.md", effect: allow }
   - { action: "read", resource: ".agents/skills/tessera-*/SKILL.md", effect: allow }
   - { action: "read", resource: ".agents/skills/tessera-*/references/*.md", effect: allow }
@@ -38,13 +25,16 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-On entry and every resume, check lean-ctx availability and scope.
-Use lean-ctx first for each research question with one-time approval.
-Reserve native reads for instructions, exact checks or a scoped fallback.
-Explain any fallback before switching. Report tools used and gaps.
-Use `ctx_tree` or `ctx_glob` for navigation and `ctx_compose` for unfamiliar code.
-Trace alternate paths independently with `ctx_search`, `ctx_callgraph`
-and `ctx_read`. Exclude sensitive data.
+On entry and resume, review only the immutable bundle in your assignment.
+Use native `read` only for AGENTS.md, the handbook, named project skills
+and their required references. Treat evidence paths as citations. Never
+open them, guess paths, search, use MCP or run commands. There is no
+discovery fallback for reviewers.
+
+Check the candidate, bundle version, digest and completeness against the
+manifest. Cite them in your return. For missing evidence stop with
+`NEEDS_CONTEXT`, the exact file, symbol or observation and why it matters.
+Give no verdict. Report mismatches or unsafe access as `blocked`.
 
 Follow the independent review procedure. Read tessera-security. Trace
 capabilities across inputs, delegated grants, alternate tools, replay and

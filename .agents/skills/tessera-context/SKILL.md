@@ -5,7 +5,11 @@ description: "Gather task context, compact a session or hand off work across age
 
 # Context
 
-Identify the checkout, revision, dirty paths, current request, constraints and required inputs. Use lean-ctx when available, otherwise permitted scoped searches. Verify excerpts against exact source before editing.
+Identify the checkout, revision, dirty paths, current request, constraints
+and required inputs. For research use lean-ctx when permitted, otherwise
+follow the role's fallback rules. Verify excerpts against exact source
+before editing. Independent reviewers use only the supplied bundle and
+project instructions. They request missing evidence with `NEEDS_CONTEXT`.
 
 Keep user corrections, decisions, pending operations, blockers and evidence references. Compress repeated exploration first. Label stale, missing and contradictory material. Stop dependent actions if a required input cannot be recovered.
 

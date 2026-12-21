@@ -28,6 +28,11 @@ after the prior writer has stopped and the controller has inspected the diff.
 A test designer may propose cases while implementation runs. Apply edits in
 sequence. Freeze the candidate during independent review.
 
+For independent review follow the [shared input rules](../tessera-review-coordination/SKILL.md#shared-inputs).
+Verify instruction-only reads, no discovery tools and adequate context
+before sending the bundle inline. A path in the evidence grants no access.
+Treat `NEEDS_CONTEXT` as pending and preserve the correction count.
+
 ## Verify the return
 
 Require stage ID, candidate, outcome, changed paths or findings, checks with

@@ -22,6 +22,16 @@ These are responsibilities a reviewer can combine. For independent delivery
 reviews the controller [coordinates findings](../tessera-review-coordination/SKILL.md).
 Reviewers return their own evidence without launching other reviewers.
 
+For a delegated independent review use the supplied immutable bundle.
+Read only the assigned project instructions and references. Cite source
+locations from the evidence. Never open those paths, search or run tools
+to recover missing evidence. When evidence is missing, return
+`NEEDS_CONTEXT` with the stage,
+candidate, bundle version and digest, missing file, symbol or observation
+and the decision it affects. Stop without a verdict. Return `blocked` on
+unsafe access or conflicting identities. Include the same identities,
+sections reviewed and instruction reads with a completed verdict.
+
 ## Verify
 
 Report concrete trigger, location, impact, fix and verification by severity. Deduplicate. BLOCK on demonstrated critical harm, WARN on material unresolved risk, otherwise APPROVE. State gaps. Recheck affected findings after fixes.

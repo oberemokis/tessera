@@ -18,6 +18,23 @@ test sensitivity for tests and security for trust boundaries. One qualified
 independent reviewer may cover several areas. Run separate reviewers in
 parallel only on the same frozen inputs and within the shared budget.
 
+## Shared inputs
+
+Collect the complete diff, new files, relevant source, callers, contract,
+rules and actual check evidence once. Use the same immutable bundle for
+all roles. Follow the [OpenCode handoff](../../../.opencode/handbook.md#immutable-review-bundle)
+for construction, delivery and access checks. Keep individual assignments
+and conclusions separate. Record the candidate, bundle version and digest
+with each stage ID. Verify them and audit actual access before acceptance.
+
+Treat `NEEDS_CONTEXT` as pending, without a verdict. Validate the gap
+and its relevance. Stop if scope, budget or safe access prevents resolution.
+For additional evidence, issue a new bundle and obtain fresh independent
+returns from all required roles on it. Keep prior findings and history.
+Never mix versions or spend a candidate correction on a context request.
+Reject out-of-scope attempts even if they return no data. Verify isolation
+before redispatch. On resume reconcile pending operations first.
+
 ## Reconcile
 
 1. Require reviewer, scope, candidate, verdict, findings, evidence and gaps.
