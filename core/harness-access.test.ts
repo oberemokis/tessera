@@ -553,3 +553,576 @@ test.each(globalRetryLimitCases)(
   "projects $expected.status after one correction with a global allowance of $allowance",
   projectsRetryAtGlobalBoundary,
 );
+
+const guard93EvidenceX = "guard evidence x";
+const guard93EvidenceY = "guard evidence y";
+
+/**
+ * Trace the initial plan lookup and any subsequent bounds or retry-limit reads.
+ * @param run Fresh fixture after all setup moves.
+ * @param reads Trace owned by this scenario.
+ * @returns Nothing; the getters retain their original values.
+ */
+function guard93ObserveBudgetReads(run: HarnessRun, reads: string[]) {
+  const { plan } = run;
+  const { bounds } = plan;
+  const { retries } = bounds;
+
+  // Unlike traceRetryReadOrder, these probes work with a null verdict and leave operand instrumentation to the caller.
+  installRetryReadOrderGetter(run, "plan", reads, "plan", plan);
+  installRetryReadOrderGetter(plan, "bounds", reads, "bounds", bounds);
+  installRetryReadOrderGetter(bounds, "retries", reads, "retries", retries);
+}
+
+/**
+ * Complete three attempts with retry verdicts, charging two retries without exhausting any cap.
+ * @param first Reference stored on the oldest completed attempt.
+ * @param second Reference stored on the next completed attempt.
+ * @returns A fresh check run whose current attempt records X.
+ */
+function guard93CompleteThreeAttempts(first: string, second: string) {
+  const run = createRun(globalRetryBoundaryStage, openGlobalRetryAllowance);
+
+  completeRetry(run, first);
+  completeRetry(run, second);
+  completeRetry(run, guard93EvidenceX);
+
+  return run;
+}
+
+/** Fault behavior for a single reference read. */
+type Guard93ReferenceFault =
+  /** Throw this exact error when the read occurs. */
+  | Error
+  /** Return the stored reference normally. */
+  | undefined;
+
+/** Optional scenario-owned faults keyed by the exact reference read on which they occur. */
+type Guard93ReferenceFaults = Readonly<Record<string, Guard93ReferenceFault>>;
+
+/**
+ * Record a comparison operand, optionally failing with the original fault.
+ * @param reads Trace owned by this scenario.
+ * @param event Operand label identifying the read.
+ * @param value Original reference from the completed verdict.
+ * @param faults Errors to throw at specific read events.
+ * @returns The original reference when the event is not configured to throw.
+ */
+function guard93ReadReference(
+  reads: string[],
+  event: string,
+  value: string,
+  faults: Guard93ReferenceFaults,
+) {
+  reads.push(event);
+
+  const fault = faults[event];
+  if (fault) {
+    throw fault;
+  }
+
+  return value;
+}
+
+/**
+ * Observe the stored operands, distinguishing each earlier verdict from each current read.
+ * @param run Fixture with three attempts completed with retry verdicts, budget probes installed,
+ * and no operand probes yet.
+ * @param reads Trace owned by this scenario.
+ * @param faults Errors to throw at specific reference reads; defaults to no faults.
+ * @returns Nothing; projection is the first consumer of the installed getters.
+ */
+function guard93ObserveReferences(
+  run: HarnessRun,
+  reads: string[],
+  faults: Guard93ReferenceFaults = {},
+) {
+  const current = completedAttemptAt(run, -1);
+  const verdict = retryVerdictAt(run, -1);
+  const originalReference = verdict.reference;
+
+  let currentReads = 0;
+
+  /** Expose repeated evaluations of the current reference without changing its value. */
+  function readCurrentReference(): Verdict["reference"] {
+    // now1 is the first read, not a history index; counting reads exposes caching or extra reads.
+    currentReads += 1;
+
+    return guard93ReadReference(reads, `now${currentReads}`, originalReference, faults);
+  }
+
+  guard93ObservePastReferences(run, reads, faults);
+
+  installRetryReadOrderGetter(current, "verdict", reads, "verdict", verdict);
+  installRetryReadOrderGetter(current, "feedback", reads, "feedback", current.feedback);
+  Object.defineProperty(verdict, "reference", {
+    get: readCurrentReference,
+  });
+}
+
+/**
+ * Observe all older operands, including ones a short-circuited scan must not touch.
+ * @param run Fresh fixture with completed retry attempts.
+ * @param reads Trace owned by this scenario.
+ * @param faults Errors to throw at specific reference reads.
+ * @returns Nothing; each past verdict receives its own getter.
+ */
+function guard93ObservePastReferences(
+  run: HarnessRun,
+  reads: string[],
+  faults: Guard93ReferenceFaults,
+) {
+  const past = captureRetryReadOrderPast(run);
+
+  // past0 is the first history entry; its zero-based index stays fixed even on repeat reads.
+  for (const [index, { verdict, reference }] of past.entries()) {
+    /** Identify this older operand even if projection reads it more than once. */
+    function readPastReference(): Verdict["reference"] {
+      return guard93ReadReference(reads, `past${index}`, reference, faults);
+    }
+
+    Object.defineProperty(verdict, "reference", {
+      get: readPastReference,
+    });
+  }
+}
+
+/** Stop on the first repeated reference even though another comparison is available. */
+function guard93StopsAtFirstMatch() {
+  const run = guard93CompleteThreeAttempts(guard93EvidenceX, guard93EvidenceY);
+
+  const reads: string[] = [];
+  guard93ObserveBudgetReads(run, reads);
+  guard93ObserveReferences(run, reads);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, {
+    reads: ["plan", "verdict", "past0", "now1"],
+    status: "failed",
+    spent: 3,
+    retries: 2,
+    next: undefined,
+  });
+}
+
+/** Read the second pair only when the first pair differs. */
+function guard93ContinuesAfterMismatch() {
+  const run = guard93CompleteThreeAttempts(guard93EvidenceY, guard93EvidenceX);
+
+  const reads: string[] = [];
+  guard93ObserveBudgetReads(run, reads);
+  guard93ObserveReferences(run, reads);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, {
+    reads: ["plan", "verdict", "past0", "now1", "past1", "now2"],
+    status: "failed",
+    spent: 3,
+    retries: 2,
+    next: undefined,
+  });
+}
+
+test("stops the evidence scan at the first matching pair", guard93StopsAtFirstMatch);
+
+test("compares the second evidence pair after a first mismatch", guard93ContinuesAfterMismatch);
+
+/** Independent status oracle for a completed attempt with no verdict. */
+type Guard93NullVerdictCase = {
+  /** Stop recorded on the attempt, not on the enclosing progress. */
+  readonly stopped: ReturnType<typeof completedAttemptAt>["stopped"];
+
+  /** Terminal projection status with no verdict. */
+  readonly expectedStatus:
+    /** The attempt ended without a verdict or an explicit stop. */
+    | "failed"
+    /** The completed attempt recorded a timeout. */
+    | "timeout"
+    /** The completed attempt recorded cancellation. */
+    | "cancelled";
+};
+
+const guard93NullVerdictCases: readonly Guard93NullVerdictCase[] = [
+  {
+    stopped: null,
+    expectedStatus: "failed",
+  },
+  {
+    stopped: "timeout",
+    expectedStatus: "timeout",
+  },
+  {
+    stopped: "cancelled",
+    expectedStatus: "cancelled",
+  },
+];
+
+/** Independent projection oracle for a completed attempt with no verdict. */
+type Guard93NullVerdictExpectation = {
+  /** Exact sequence including the initial plan lookup and verdict, but no feedback, bounds or retries. */
+  readonly reads: readonly string[];
+
+  /** Terminal outcome determined by the completed attempt's stop. */
+  readonly status: Guard93NullVerdictCase["expectedStatus"];
+
+  /** Completed attempt units spent on the check stage. */
+  readonly spent: number;
+
+  /** Global corrections charged, excluding the initial attempt. */
+  readonly retries: number;
+
+  /** A terminal projection offers no next binding. */
+  readonly next: undefined;
+};
+
+/** Verify terminal accounting and allow the initial plan lookup but no feedback, bounds or retries. */
+function expectGuard93NullVerdict(
+  reads: readonly string[],
+  projection: ReturnType<typeof projectHarness>,
+  expected: Guard93NullVerdictExpectation,
+) {
+  expect(projection.status).toBe(expected.status);
+  expect(projection.spent).toBe(expected.spent);
+  expect(projection.retries).toBe(expected.retries);
+  expect(projection.next).toBe(expected.next);
+
+  expect(reads).toStrictEqual(expected.reads);
+}
+
+/** Derive a terminal status from the completed attempt alone when its verdict is absent. */
+function guard93ProjectsNullVerdict({ stopped, expectedStatus }: Guard93NullVerdictCase) {
+  const run = createRun(checkStage, openGlobalRetryAllowance);
+
+  commitSetupMove(run, tick, "check");
+
+  commitSetupMove(
+    run,
+    {
+      type: "finish",
+      observation: "no conclusive evidence",
+      verdict: null,
+    },
+    "done",
+  );
+
+  // Change only the done attempt so an enclosing stop cannot mask an incorrect leaf outcome.
+  const done = {
+    ...completedAttemptAt(run, -1),
+    stopped,
+  };
+  run.progress = {
+    ...run.progress,
+    attempts: [done],
+  };
+
+  const reads: string[] = [];
+  guard93ObserveBudgetReads(run, reads);
+  installRetryReadOrderGetter(done, "verdict", reads, "verdict", done.verdict);
+  installRetryReadOrderGetter(done, "feedback", reads, "feedback", done.feedback);
+
+  const projection = projectHarness(run);
+
+  expectGuard93NullVerdict(reads, projection, {
+    reads: ["plan", "verdict"],
+    status: expectedStatus,
+    spent: 1,
+    retries: 0,
+    next: undefined,
+  });
+}
+
+test.each(guard93NullVerdictCases)(
+  "projects $expectedStatus with a null verdict and attempt stop $stopped",
+  guard93ProjectsNullVerdict,
+);
+
+/** Independent failure oracle for one operand evaluation. */
+type Guard93ComparisonFaultCase = {
+  /** Exact operand read that must throw. */
+  readonly operand:
+    /** The oldest stored reference, before reading its current counterpart. */
+    | "past0"
+    /** The current reference in the first comparison. */
+    | "now1"
+    /** The current reference after the first comparison differs. */
+    | "now2";
+
+  /** Complete read trace through the thrown error, with no trailing events. */
+  readonly expectedReads: readonly string[];
+};
+
+const guard93ComparisonFaultCases: readonly Guard93ComparisonFaultCase[] = [
+  {
+    operand: "past0",
+    expectedReads: ["plan", "verdict", "past0"],
+  },
+  {
+    operand: "now1",
+    expectedReads: ["plan", "verdict", "past0", "now1"],
+  },
+  {
+    operand: "now2",
+    expectedReads: ["plan", "verdict", "past0", "now1", "past1", "now2"],
+  },
+];
+
+/**
+ * Capture the thrown value from one synchronous action without changing its identity.
+ * @param action Synchronous operation to execute exactly once.
+ * @returns The original thrown value, or undefined if the action returned normally.
+ */
+function guard93CaptureThrownValue(action: () => void): unknown {
+  try {
+    action();
+  } catch (error) {
+    return error;
+  }
+
+  return undefined;
+}
+
+/** Verify the exact read sequence through the failure and the original sentinel identity. */
+function expectGuard93ReadAbort(
+  reads: readonly string[],
+  failure: unknown,
+  expectedReads: readonly string[],
+  sentinel: Error,
+) {
+  expect(reads).toStrictEqual(expectedReads);
+  expect(failure).toBe(sentinel);
+}
+
+/** Propagate a reference failure at its original place in the comparison scan. */
+function guard93PropagatesOperandError({ operand, expectedReads }: Guard93ComparisonFaultCase) {
+  // A first-pair mismatch makes the second current read reachable.
+  const run = guard93CompleteThreeAttempts(guard93EvidenceY, guard93EvidenceX);
+
+  const reads: string[] = [];
+  const sentinel = new Error(`reference read failed at ${operand}`);
+
+  guard93ObserveBudgetReads(run, reads);
+  guard93ObserveReferences(run, reads, {
+    [operand]: sentinel,
+  });
+
+  /** Project the instrumented history once to observe the failing comparison operand. */
+  function projectWithOperandFault() {
+    projectHarness(run);
+  }
+
+  const failure = guard93CaptureThrownValue(projectWithOperandFault);
+
+  expectGuard93ReadAbort(reads, failure, expectedReads, sentinel);
+}
+
+test.each(guard93ComparisonFaultCases)(
+  "aborts the comparison scan at a throwing $operand reference",
+  guard93PropagatesOperandError,
+);
+
+/** An attachment command whose session can be observed independently of its type. */
+type Guard93Attachment = Extract<Move, Record<"type", "attached">>;
+
+/** Create a fresh agent run and reserve its first attempt in the open phase before the deadline. */
+function guard93ReserveAgentWork() {
+  const run = createRun({
+    ...leafSettings,
+    _tag: "agent",
+    instructions: "locate the guard session",
+    grants: ["loadSession", "dispatch", "observe", "requestCancellation"],
+  });
+
+  commitSetupMove(run, tick, "open");
+
+  return run;
+}
+
+/**
+ * Retrieve the reserved agent attempt without touching probed fields.
+ * @param run Attachment fixture whose tick has already reserved work.
+ * @returns The reserved attempt; throws if absent.
+ */
+function guard93ReservedWork(run: HarnessRun) {
+  const work = run.progress.attempts.at(-1);
+  if (!work) {
+    throw new Error("Expected reserved agent work");
+  }
+
+  return work;
+}
+
+/**
+ * Install work and command probes on fresh, in-memory attachment inputs.
+ * @param work Reserved agent attempt, before any work probes.
+ * @param reads Trace owned by this scenario.
+ * @param sentinel Exact error to throw on a session read.
+ * @returns Typed synthetic attachment command; not a persisted record.
+ */
+function guard93ProbeAttachment(
+  work: Attempt,
+  reads: string[],
+  sentinel: Error,
+): Guard93Attachment {
+  installRetryReadOrderGetter(work, "operationId", reads, "operationId", work.operationId);
+  installRetryReadOrderGetter(work, "feedback", reads, "feedback", work.feedback);
+
+  return {
+    type: "attached",
+    /** Record the attempted session read before throwing the original error. */
+    get session(): string {
+      reads.push("session");
+
+      throw sentinel;
+    },
+  };
+}
+
+/**
+ * Freeze the attachment inputs after probe installation to reject writes without reading probes.
+ * @param run Agent fixture with exclusively local plan, ticket and pending work.
+ * @param move Synthetic attachment command owned by this scenario.
+ * @returns Nothing; the original inputs remain in place.
+ */
+function guard93FreezeAttachmentInputs(run: HarnessRun, move: Guard93Attachment) {
+  const { plan, progress, ticket } = run;
+  const stage = plan.stages[0];
+
+  // This fresh, single-leaf fixture has one attempt and no nested input artifact.
+  Object.freeze(stage.grants);
+  Object.freeze(stage);
+  Object.freeze(plan.stages);
+  Object.freeze(plan.bounds);
+  Object.freeze(plan.objective.selected);
+  Object.freeze(plan.objective);
+  Object.freeze(plan);
+  Object.freeze(ticket);
+
+  Object.freeze(guard93ReservedWork(run));
+  Object.freeze(progress.attempts);
+  Object.freeze(progress);
+  Object.freeze(run);
+  Object.freeze(move);
+}
+
+/**
+ * Observe input identities and plain values without executing any of the getters.
+ * @param run Attachment input run.
+ * @param move Attachment input command.
+ * @returns References and a getter-free snapshot of the guarded inputs.
+ */
+function guard93CaptureAttachmentInputs(run: HarnessRun, move: Guard93Attachment) {
+  const { plan, progress, ticket } = run;
+  const work = guard93ReservedWork(run);
+
+  return {
+    plan,
+    ticket,
+    progress,
+    attempts: progress.attempts,
+    work,
+    values: {
+      deadline: run.deadline,
+      registration: run.registration,
+      stop: progress.stop,
+      attemptCount: progress.attempts.length,
+      phase: work._tag,
+      stageId: work.stageId,
+      number: work.number,
+      input: work.input,
+      moveType: move.type,
+      operationId: Object.getOwnPropertyDescriptor(work, "operationId"),
+      feedback: Object.getOwnPropertyDescriptor(work, "feedback"),
+      session: Object.getOwnPropertyDescriptor(move, "session"),
+    },
+  };
+}
+
+/** Verify unchanged identity and values without deep-comparing instrumented objects. */
+function expectGuard93UnchangedAttachmentInputs(
+  observed: ReturnType<typeof guard93CaptureAttachmentInputs>,
+  expected: ReturnType<typeof guard93CaptureAttachmentInputs>,
+) {
+  expect(observed.plan).toBe(expected.plan);
+  expect(observed.ticket).toBe(expected.ticket);
+  expect(observed.progress).toBe(expected.progress);
+  expect(observed.attempts).toBe(expected.attempts);
+  expect(observed.work).toBe(expected.work);
+  expect(observed.values).toStrictEqual(expected.values);
+}
+
+/** Preserve work-read order and input state when a valid attachment cannot read its session. */
+function guard93ReadsWorkBeforeSession() {
+  const run = guard93ReserveAgentWork();
+
+  const work = commitSetupMove(
+    run,
+    {
+      type: "opening",
+    },
+    "locate",
+  );
+
+  const reads: string[] = [];
+  const sentinel = new Error("valid attachment session read failed");
+  const move = guard93ProbeAttachment(work, reads, sentinel);
+
+  guard93FreezeAttachmentInputs(run, move);
+
+  const original = guard93CaptureAttachmentInputs(run, move);
+
+  /** Attempt the locate-phase attachment once with the throwing session getter. */
+  function attachWithSessionFault() {
+    moveHarness(run, move, now);
+  }
+
+  const failure = guard93CaptureThrownValue(attachWithSessionFault);
+
+  const observed = guard93CaptureAttachmentInputs(run, move);
+
+  expectGuard93ReadAbort(reads, failure, ["operationId", "feedback", "session"], sentinel);
+  expectGuard93UnchangedAttachmentInputs(observed, original);
+}
+
+/** Verify phase rejection without any work copying or session evaluation. */
+function expectGuard93AttachmentRejected(
+  reads: readonly string[],
+  result: ReturnType<typeof moveHarness>,
+  expectedReads: readonly string[],
+  expectedResult: undefined,
+) {
+  expect(reads).toStrictEqual(expectedReads);
+  expect(result).toBe(expectedResult);
+}
+
+/** Reject an attachment while work is still open, without consuming the session. */
+function guard93RejectsAttachmentWhileOpen() {
+  const run = guard93ReserveAgentWork();
+
+  const work = guard93ReservedWork(run);
+
+  const reads: string[] = [];
+  const sentinel = new Error("invalid attachment must not read session");
+  const move = guard93ProbeAttachment(work, reads, sentinel);
+
+  guard93FreezeAttachmentInputs(run, move);
+
+  const original = guard93CaptureAttachmentInputs(run, move);
+
+  const result = moveHarness(run, move, now);
+
+  const observed = guard93CaptureAttachmentInputs(run, move);
+
+  expectGuard93AttachmentRejected(reads, result, [], undefined);
+  expectGuard93UnchangedAttachmentInputs(observed, original);
+}
+
+test(
+  "reads locate work before propagating a throwing attachment session",
+  guard93ReadsWorkBeforeSession,
+);
+test(
+  "rejects attachment on open work without reading its session",
+  guard93RejectsAttachmentWhileOpen,
+);
