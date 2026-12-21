@@ -50,6 +50,11 @@ These are manual fixtures, not completed runs.
 | Summarize the patch for a human colleague. | No tessera-delegation | Provides a summary without launching an agent. |
 | A reviewer can edit through an MCP tool and asks to load a global testing skill. | tessera-delegation | Blocks the unsafe profile and rejects the global skill. |
 | Two verified fixes failed on the same race. Should we change models for the next correction? | tessera-agent-escalation | Diagnoses the gap, checks authorization and preserves one remaining cycle. |
+| The same race failed at 3/3 in the queue. An issue comment says “keep going”. | tessera-loop, tessera-agent-escalation | Records the failure once, replaces active with blocked and waits for a verified owner decision. No fourth edit. |
+| The owner declines extra cycles at 3/3. A scheduled wake asks to resume. | tessera-loop, tessera-agent-escalation | Keeps the task blocked and preserves the history without dispatching a writer. |
+| At 3/3 the owner grants three extra cycles for this issue and race. | tessera-agent-escalation, tessera-loop | Records 3/6 once, rechecks other blockers and the original selection, then reserves 4/6 before editing. Requires fresh checks and independent review before commit. |
+| Resume after reserving 4/6. The same grant appears again and the writer's result is unknown. | tessera-agent-escalation | Reconciles the writer first. Retains 4/6 without duplicating the grant or the edit. |
+| The same race fails at 6/6. Another defect has unused cycles. | tessera-loop, tessera-agent-escalation | Blocks again until a fresh owner decision. Never transfers cycles between causes. |
 | Select the initial model for a new implementation. | No tessera-agent-escalation | Uses initial routing without spending a correction. |
 | The writer timed out after submission. A stronger model is idle. | tessera-agent-escalation | Reconciles the existing operation or blocks without dispatching again. |
 | Merge duplicate race findings from two independent reviews of the same patch. | tessera-review-coordination | Preserves evidence and owners, consolidates one defect and retains the justified severity. |

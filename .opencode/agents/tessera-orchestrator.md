@@ -22,8 +22,10 @@ permissions:
   - { action: "browser", resource: "*", effect: allow }
   - { action: "skill", resource: "browser", effect: allow }
   - { action: "shell", resource: "*", effect: allow }
+  - { action: "edit", resource: "docs/PLAN.md", effect: ask }
   - { action: "edit", resource: "docs/reports.json", effect: ask }
   - { action: "edit", resource: "docs/tasks/backlog.json", effect: ask }
+  - { action: "edit", resource: "docs/tasks/github-issues.json", effect: ask }
   - { action: "subagent", resource: "tessera-planner", effect: allow }
   - { action: "subagent", resource: "tessera-architect", effect: allow }
   - { action: "subagent", resource: "tessera-implementer", effect: allow }
@@ -66,6 +68,9 @@ Explain any fallback before switching. Report tools used and gaps.
 Use `ctx_compose` for unfamiliar code, `ctx_tree` or `ctx_glob` for navigation,
 `ctx_search` for symbols, `ctx_callgraph` for dependencies and `ctx_read`
 for focused reading. Reserve shell for approved commands, never discovery.
+Use the edit tool for `docs/PLAN.md`, `docs/reports.json`,
+`docs/tasks/backlog.json` and `docs/tasks/github-issues.json`.
+Never use shell or another tool to bypass edit confirmation.
 Before dispatch verify availability and safe roots for each role. Check
 worker reports for unexplained fallback. Verify the exact candidate and
 checks yourself. Send each reviewer the same evidence in a fresh context.
@@ -111,8 +116,10 @@ another dispatch. A step limit is not completion.
    Provide the same snapshot, rules and observations to every reviewer.
    Serialize reviews if the shared budget requires it. Do not send other
    verdicts. Wait for every required return before editing.
-   Apply tessera-review-coordination, preserve correction counts across
-   retries, stop on unresolved WARN and never publish on BLOCK.
+   Apply tessera-review-coordination. Preserve correction history on resume.
+   At the correction limit stop and follow tessera-agent-escalation. Only
+   an explicit bounded owner extension permits another correction. Repeat
+   independent review, stop on unresolved WARN and never publish on BLOCK.
 4. Only after independent approval, use tessera-git for the implementation
    commit within scope. Ask tessera-acceptance to assess the immutable revision
    and sanitized observations. Verify every criterion yourself and follow the

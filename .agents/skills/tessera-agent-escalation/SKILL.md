@@ -1,6 +1,6 @@
 ---
 name: tessera-agent-escalation
-description: "Decide whether to retry, switch models or stop after a failed or uncertain delegated stage. Excludes initial selection and product retry code."
+description: "Decide whether to retry, switch models or stop after a failed or uncertain stage. Handle owner extensions of exhausted correction limits. Excludes initial selection and product retry code."
 ---
 
 # Escalate a failed stage
@@ -19,18 +19,42 @@ outcome. Check actual ownership, local changes and remote state on resume.
    Consider a [new route](../tessera-agent-routing/SKILL.md) only when it
    addresses the gap and the prior writer has relinquished the checkout.
 
+## Correction budget
+
+Start with three corrections per issue and root cause after the initial
+candidate. Group duplicate findings by trigger and cause. Preserve the count
+across stages, restarts, agents, reviewers and models. Reconcile unclear
+history before proceeding. Reserve each cycle before editing. Record each
+failure once in a sanitized issue comment with the cause, attempt/limit,
+candidate and failing check. Reconcile a lost response before posting again.
+
+After two failures, reproduce the problem and revisit the diagnosis before
+the third attempt. At any exhausted limit, follow the
+[blocked transition](../tessera-loop/SKILL.md#correction-limit). Report
+the failed approaches, evidence and proposed change of strategy to the owner.
+
+## Owner extension
+
+Require an explicit decision from the owner in the authorized session for
+this issue, cause and exhausted limit. Require a positive whole number of
+extra cycles. A generic resume, issue comment, timer or agent reply cannot
+grant an extension. On refusal, silence or ambiguity keep the task blocked.
+
+Record the decision reference, scope, used count and old and new limits
+in the issue history without private session data. Verify the record before
+resuming. Apply each decision once: on replay recover the recorded ceiling.
+Keep all prior failures. A new exhaustion requires a fresh decision.
+An extension changes only the correction limit. Recheck ownership, inputs,
+remaining resources and other blockers before resuming.
+
 ## Verify
 
-For the same unresolved problem count all correction cycles across sessions,
-agents and models. In the loop allow at most three after the initial candidate.
-Reserve the next cycle before editing. Record each failed correction once in
-a sanitized issue comment. Reconcile a lost comment response before posting.
-At exhaustion follow the loop's blocked transition. No fourth attempt.
-
-Rerun affected checks and obtain independent review of the corrected candidate.
+After every correction, including an extension, rerun affected checks and
+obtain fresh independent review of the exact corrected candidate before commit.
 Keep an unresolved WARN for the owner and prohibit publication on BLOCK.
 
 ## Example
 
-Two corrected candidates still duplicate a receipt. A qualified replacement
-can attempt the third correction with the failing trace and the same limits.
+Duplicate receipts persist at 3/3. The owner grants three more cycles
+for this cause. Record 3/6 and reserve 4/6 before editing. A restart cannot
+turn the same grant into 4/9. If 6/6 fails, block again.

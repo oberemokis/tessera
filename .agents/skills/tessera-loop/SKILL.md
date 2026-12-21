@@ -65,14 +65,26 @@ When implementing or reviewing code or tests on a `ready` or reconciled `resume`
 Use [review coordination](../tessera-review-coordination/SKILL.md) to check
 independence and resolve findings. On failed or uncertain delegated work,
 [reconcile before escalation](../tessera-agent-escalation/SKILL.md).
-Changing the model or reviewer never resets the correction count.
 
-Record each failed correction attempt with a short sanitized GitHub comment.
-Count the same unresolved problem across restarts. Allow at most three correction
-cycles. When exhausted or missing an external prerequisite, mark status:blocked,
-remove status:active and continue independent work only with a clean checkout.
-Stop for an owner decision, unresolved review WARN, unsafe state or missing access.
-BLOCK forbids publication. Never silently substitute self-review for independent review.
+## Correction limit
+
+Apply the [correction budget](../tessera-agent-escalation/SKILL.md#correction-budget)
+to each root cause, including on resume. The initial limit is three corrections.
+On exhaustion or a missing external prerequisite, record the blocker, mark
+`status:blocked` and remove `status:active`. Pause for the owner's decision
+on exhaustion. Never schedule another attempt automatically.
+
+Only a verified [owner extension](../tessera-agent-escalation/SKILL.md#owner-extension)
+can raise an exhausted limit. Preserve all prior attempts. Once all blockers
+are resolved, restore `status:planned` and repeat normal selection and claim
+checks with the original selector. Require fresh checks and independent review
+of each corrected candidate, including after an extension.
+
+Continue independent work only with a clean checkout. Stop for an owner
+decision, unresolved review WARN, unsafe state or missing access. BLOCK
+forbids publication. Never substitute self-review for independent review.
+
+## Next iteration
 
 After each task report ID, checks, revision and blocker briefly. Re-read the live
 queue. In scheduled mode return after one task; the next wake continues. In direct
