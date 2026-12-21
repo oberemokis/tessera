@@ -5,14 +5,19 @@ model: openai/gpt-6.2-sol
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
-  - { action: "glob", resource: "*", effect: allow }
-  - { action: "read", resource: "*.md", effect: allow }
-  - { action: "read", resource: "*.ts", effect: allow }
-  - { action: "read", resource: "*.mjs", effect: allow }
-  - { action: "read", resource: "*.json", effect: allow }
-  - { action: "read", resource: "*.yaml", effect: allow }
-  - { action: "read", resource: "*.sql", effect: allow }
-  - { action: "read", resource: "bun.lock", effect: allow }
+  - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_tree", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_glob", resource: "*", effect: ask }
+  - { action: "read", resource: "*.md", effect: ask }
+  - { action: "read", resource: "*.ts", effect: ask }
+  - { action: "read", resource: "*.mjs", effect: ask }
+  - { action: "read", resource: "*.json", effect: ask }
+  - { action: "read", resource: "*.yaml", effect: ask }
+  - { action: "read", resource: "*.sql", effect: ask }
+  - { action: "read", resource: "bun.lock", effect: ask }
+  - { action: "read", resource: "AGENTS.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/SKILL.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/references/*.md", effect: allow }
   - { action: "*", resource: ".git/*", effect: deny }
   - { action: "*", resource: ".opencode/*", effect: deny }
   - { action: "*", resource: "node_modules/*", effect: deny }
@@ -35,7 +40,9 @@ On entry and every resume, check lean-ctx availability and scope.
 Use lean-ctx first for each research question with one-time approval.
 Reserve native reads for instructions, exact checks or a scoped fallback.
 Explain any fallback before switching. Report tools used and gaps.
-Use `ctx_read` to locate evidence. Verify exact revision-bound inputs.
+Use `ctx_tree` or `ctx_glob` only inside the supplied evidence set.
+Locate criterion IDs with `ctx_search` and inspect entries with `ctx_read`.
+Verify exact revision-bound inputs.
 
 Read tessera-acceptance in assessment mode only. Map every acceptance ID to
 the same revision, observation and evidence source. Return pass, fail,

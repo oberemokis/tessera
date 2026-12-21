@@ -6,16 +6,20 @@ permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: ask }
   - { action: "lean-ctx_ctx_search", resource: "*", effect: ask }
+  - { action: "lean-ctx_ctx_callgraph", resource: "*", effect: ask }
   - { action: "lean-ctx_ctx_compose", resource: "*", effect: ask }
   - { action: "lean-ctx_ctx_tree", resource: "*", effect: ask }
-  - { action: "glob", resource: "*", effect: allow }
-  - { action: "read", resource: "*.md", effect: allow }
-  - { action: "read", resource: "*.ts", effect: allow }
-  - { action: "read", resource: "*.mjs", effect: allow }
-  - { action: "read", resource: "*.json", effect: allow }
-  - { action: "read", resource: "*.yaml", effect: allow }
-  - { action: "read", resource: "*.sql", effect: allow }
-  - { action: "read", resource: "bun.lock", effect: allow }
+  - { action: "lean-ctx_ctx_glob", resource: "*", effect: ask }
+  - { action: "read", resource: "*.md", effect: ask }
+  - { action: "read", resource: "*.ts", effect: ask }
+  - { action: "read", resource: "*.mjs", effect: ask }
+  - { action: "read", resource: "*.json", effect: ask }
+  - { action: "read", resource: "*.yaml", effect: ask }
+  - { action: "read", resource: "*.sql", effect: ask }
+  - { action: "read", resource: "bun.lock", effect: ask }
+  - { action: "read", resource: "AGENTS.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/SKILL.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/references/*.md", effect: allow }
   - { action: "*", resource: ".git/*", effect: deny }
   - { action: "*", resource: ".opencode/*", effect: deny }
   - { action: "*", resource: "node_modules/*", effect: deny }
@@ -38,8 +42,9 @@ On entry and every resume, check lean-ctx availability and scope.
 Use lean-ctx first for each research question with one-time approval.
 Reserve native reads for instructions, exact checks or a scoped fallback.
 Explain any fallback before switching. Report tools used and gaps.
-Locate modules with `ctx_tree` and `ctx_compose`. Narrow planning inputs
-with `ctx_search` and `ctx_read`.
+Map unfamiliar modules with `ctx_compose`. Locate files with `ctx_tree`
+or `ctx_glob`, definitions with `ctx_search` and callers with `ctx_callgraph`.
+Check the relevant contracts with `ctx_read`.
 
 Read tessera-planning and tessera-context. Map each criterion to its owner,
 dependencies, failure cases and observable checks. Return ordered stages,

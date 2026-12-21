@@ -10,14 +10,16 @@ permissions:
   - { action: "lean-ctx_ctx_compose", resource: "*", effect: ask }
   - { action: "lean-ctx_ctx_tree", resource: "*", effect: ask }
   - { action: "lean-ctx_ctx_glob", resource: "*", effect: ask }
-  - { action: "glob", resource: "*", effect: allow }
-  - { action: "read", resource: "*.md", effect: allow }
-  - { action: "read", resource: "*.ts", effect: allow }
-  - { action: "read", resource: "*.mjs", effect: allow }
-  - { action: "read", resource: "*.json", effect: allow }
-  - { action: "read", resource: "*.yaml", effect: allow }
-  - { action: "read", resource: "*.sql", effect: allow }
-  - { action: "read", resource: "bun.lock", effect: allow }
+  - { action: "read", resource: "*.md", effect: ask }
+  - { action: "read", resource: "*.ts", effect: ask }
+  - { action: "read", resource: "*.mjs", effect: ask }
+  - { action: "read", resource: "*.json", effect: ask }
+  - { action: "read", resource: "*.yaml", effect: ask }
+  - { action: "read", resource: "*.sql", effect: ask }
+  - { action: "read", resource: "bun.lock", effect: ask }
+  - { action: "read", resource: "AGENTS.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/SKILL.md", effect: allow }
+  - { action: "read", resource: ".agents/skills/tessera-*/references/*.md", effect: allow }
   - { action: "question", resource: "*", effect: allow }
   - { action: "browser", resource: "*", effect: allow }
   - { action: "skill", resource: "browser", effect: allow }
@@ -36,18 +38,21 @@ permissions:
   - { action: "subagent", resource: "tessera-security-reviewer", effect: allow }
   - { action: "subagent", resource: "tessera-acceptance", effect: allow }
   - { action: "subagent", resource: "tessera-delivery", effect: allow }
-  - { action: "*", resource: ".git/*", effect: allow }
-  - { action: "*", resource: ".opencode/*", effect: allow }
-  - { action: "*", resource: "node_modules/*", effect: allow }
-  - { action: "*", resource: "*.env*", effect: allow }
-  - { action: "*", resource: "*credentials.json", effect: allow }
-  - { action: "*", resource: "*opencode.json*", effect: allow }
-  - { action: "*", resource: "*/.opencode/*", effect: allow }
-  - { action: "*", resource: "*/.git/*", effect: allow }
-  - { action: "*", resource: "*/node_modules/*", effect: allow }
-  - { action: "*", resource: "*.claude/*", effect: allow }
-  - { action: "*", resource: "*.vscode/*", effect: allow }
-  - { action: "*", resource: "*.ssh/*", effect: allow }
+  - { action: "read", resource: ".git/*", effect: deny }
+  - { action: "read", resource: ".opencode/*", effect: deny }
+  - { action: "read", resource: ".opencode/agents/tessera-*.md", effect: allow }
+  - { action: "edit", resource: ".opencode/handbook.md", effect: ask }
+  - { action: "edit", resource: ".opencode/agents/tessera-*.md", effect: ask }
+  - { action: "read", resource: "node_modules/*", effect: deny }
+  - { action: "read", resource: "*.env*", effect: deny }
+  - { action: "read", resource: "*credentials.json", effect: deny }
+  - { action: "read", resource: "*opencode.json*", effect: deny }
+  - { action: "read", resource: "*/.opencode/*", effect: deny }
+  - { action: "read", resource: "*/.git/*", effect: deny }
+  - { action: "read", resource: "*/node_modules/*", effect: deny }
+  - { action: "read", resource: "*.claude/*", effect: deny }
+  - { action: "read", resource: "*.vscode/*", effect: deny }
+  - { action: "read", resource: "*.ssh/*", effect: deny }
   - { action: "read", resource: ".opencode/handbook.md", effect: allow }
 ---
 
