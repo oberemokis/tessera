@@ -23,6 +23,7 @@ permissions:
   - { action: "question", resource: "*", effect: allow }
   - { action: "browser", resource: "*", effect: allow }
   - { action: "skill", resource: "browser", effect: allow }
+  - { action: "lean-ctx_ctx_shell", resource: "*", effect: allow }
   - { action: "shell", resource: "*", effect: allow }
   - { action: "edit", resource: "docs/PLAN.md", effect: ask }
   - { action: "edit", resource: "docs/reports.json", effect: ask }
@@ -72,7 +73,10 @@ Reserve native reads for instructions, exact checks or a scoped fallback.
 Explain any fallback before switching. Report tools used and gaps.
 Use `ctx_compose` for unfamiliar code, `ctx_tree` or `ctx_glob` for navigation,
 `ctx_search` for symbols, `ctx_callgraph` for dependencies and `ctx_read`
-for focused reading. Reserve shell for approved commands, never discovery.
+for focused reading. For authorized commands use `ctx_shell` without a
+confirmation prompt. Check the checkout with `pwd` at task start and after
+workspace changes. Use native `shell` only as the handbook fallback.
+Never use either shell for code discovery or to bypass a denial.
 Use the edit tool for `docs/PLAN.md`, `docs/reports.json`,
 `docs/tasks/backlog.json` and `docs/tasks/github-issues.json`.
 Never use shell or another tool to bypass edit confirmation.
