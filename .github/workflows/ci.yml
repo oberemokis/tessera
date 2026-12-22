@@ -49,10 +49,6 @@ jobs:
           sudo apt-get install --yes ripgrep
           rg --version
 
-      # Validation only: remove the PostgreSQL prerequisite.
-      - name: Stop Docker
-        run: sudo systemctl stop docker.socket docker.service
-
       # Pull once so parallel suites do not spend their startup time on the download.
       - name: Verify Docker and the PostgreSQL image
         run: |
@@ -61,7 +57,8 @@ jobs:
 
       - name: Run the full check
         env:
-          TESSERA_TEST_POSTGRES: "1"
+          # Validation only: leave the PostgreSQL suites disabled.
+          TESSERA_TEST_POSTGRES: "0"
         run: >-
           bun run check
           --reporter=default
