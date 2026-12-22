@@ -1,4 +1,5 @@
 import { Data, Schema as S } from "effect";
+import { Binding } from "./binding.ts";
 import { Command, DomainEvent, OperationId, StageId } from "./vocabulary.ts";
 
 /** Validate Harness execution keys with the same identifiers as start commands. */
@@ -150,6 +151,8 @@ const Stage = S.Union([
     ...leaf,
     /** Provide nonblank agent instructions of at most 4,096 characters. */
     instructions: text,
+    /** Optionally name the agent executor for this stage. */
+    adapter: S.optionalKey(Binding.fields.adapter),
   }),
 ]);
 
@@ -365,6 +368,9 @@ export type HarnessRun = {
 
   /** Identify the runtime registration frozen with the plan. */
   registration: string;
+
+  /** Receive one executor choice per agent stage. An absent key marks a run recorded before bindings. */
+  bindings?: readonly Binding[];
 
   /** Stop the run at this absolute deadline in milliseconds since the Unix epoch. */
   deadline: number;

@@ -1,6 +1,8 @@
+import { Result } from "effect";
 import type { Evaluation } from "./core/harness.ts";
 import type { HarnessHost } from "./harness.ts";
-import type { Options } from "./runtime/opencode.ts";
+import { createRegistry } from "./runtime/adapters.ts";
+import { openCodeExecutor, type Options } from "./runtime/opencode.ts";
 
 export const revision = "a".repeat(40);
 
@@ -55,19 +57,25 @@ function evaluate({ stage, objective, attempt, observation }: Evaluation) {
   }
 }
 
-/** Attach only the service settings supplied by the fixture's caller. */
-function serviceSettings(service: Options) {
+/** Trust OpenCode as the only executor, at the directory and workspace its caller supplied. */
+function openCodeOnly(service: Options) {
+  const { directory, workspace } = service;
+
   return {
-    service,
+    executors: Result.getOrThrow(createRegistry([openCodeExecutor(service)])),
+    place: {
+      directory,
+      workspace,
+    },
   };
 }
 
-/** Omit the service field for the default in-process host. */
-function fixtureConnection(service?: Options) {
-  return service ? serviceSettings(service) : {};
+/** Omit the executors and their place for the default in-process host. */
+function fixtureExecutors(service?: Options) {
+  return service ? openCodeOnly(service) : {};
 }
 
-/** Create a permissive harness host with fixture evaluation and optional service settings. */
+/** Create a permissive harness host with fixture evaluation and, given a service, one executor. */
 export function client(service?: Options): HarnessHost {
   return {
     /** Grant every permission request the fixture host receives. */
@@ -77,6 +85,6 @@ export function client(service?: Options): HarnessHost {
     admit: () => true,
     evaluatorVersion: "fixture-v1",
     evaluate,
-    ...fixtureConnection(service),
+    ...fixtureExecutors(service),
   };
 }

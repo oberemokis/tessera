@@ -1,20 +1,35 @@
 import { continueWith, type NextStep, runWorkflow } from "./workflow.ts";
 import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import { Effect, Option, Schema as S } from "effect";
+import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
+import { classifyLegacy, legacyAdapter, type Binding } from "./core/binding.ts";
 import { projectHarness } from "./core/composition.ts";
 import {
+  agentGrants,
   HarnessBlocked,
   HarnessKey,
   HarnessPlan,
   HarnessTicket,
   type Evaluation,
   type HarnessRun,
+  type Stage,
 } from "./core/harness.ts";
 import type { Move } from "./core/harness-moves.ts";
 import { advanceAgent, evaluateCheck } from "./orchestration/harness.ts";
-import { openCode, type Options } from "./runtime/opencode.ts";
+import {
+  agentContract,
+  recallBinding,
+  resolveBinding,
+  savedOperations,
+  type BindingFailure,
+  type BindingRequest,
+  type Executor,
+  type Named,
+  type Place,
+  type Registration,
+  type Registry,
+} from "./runtime/adapters.ts";
 import { RuntimeFailure } from "./runtime/runtime.ts";
 import { beginHarness, loadHarness, writeHarness } from "./state/postgres-harness.ts";
 import { validRoute } from "./workflows/harness.ts";
@@ -44,8 +59,17 @@ export type HarnessHost = {
   /** Supply a pure evaluator that accepts evaluation input and returns any value. */
   evaluate: (input: Evaluation) => unknown;
 
-  /** Supply optional runtime settings, required for plans containing agent stages. */
-  service?: Options;
+  /**
+   * Supply every agent executor this host trusts, required for plans containing agent stages.
+   * Launch selects one for each agent stage, and later steps accept only that one.
+   */
+  executors?: Registry<Executor>;
+
+  /** Supply the directory and workspace assigned to agent stages, required whenever a plan has one. */
+  place?: Place;
+
+  /** Supply the default executor for agent stages that name none. Only launch consults it. */
+  fallback?: Named;
 };
 
 const strict = {
@@ -64,21 +88,262 @@ const uncertain = new HarnessBlocked({
   reason: "Uncertain",
 });
 
-/** Return a hexadecimal SHA-256 fingerprint of the evaluator version and optional service identity. */
-function registration(host: HarnessHost) {
-  const { service, evaluatorVersion } = host;
+/** Refuse a launch without revealing which registration rejected it. */
+function refuseLaunch() {
+  return invalid;
+}
 
-  const endpoint = service
-    ? [
-        service.baseUrl,
-        service.directory,
-        service.workspace,
-        service.model.providerID,
-        service.model.id,
-      ]
-    : null;
+/** Deny a step whose recorded executor this host no longer supplies unchanged. */
+function denyStep() {
+  return denied;
+}
 
-  return jsonDigest([evaluatorVersion, endpoint]);
+/** Supply a stage that runs an agent, the only kind that selects an executor. */
+type AgentStage = Extract<
+  Stage,
+  {
+    /** Select agent stages rather than sequences or checks. */
+    _tag: "agent";
+  }
+>;
+
+/** Return whether the stage calls for an agent. */
+function isAgentStage(stage: Stage): stage is AgentStage {
+  return stage._tag === "agent";
+}
+
+/** Hold the two host fields that agent work cannot run without. */
+type PlacedExecutors = {
+  /** Supply every executor the host trusts. */
+  readonly executors: Registry<Executor>;
+
+  /** Supply the directory and workspace that each executor is bound to. */
+  readonly place: Place;
+};
+
+/** Pair the trusted executors with their place. Agent work can use neither alone. */
+function placedExecutors({
+  executors,
+  place,
+}: HarnessHost): Result.Result<PlacedExecutors, HarnessBlocked> {
+  if (!executors) {
+    return Result.fail(invalid);
+  }
+
+  if (!place) {
+    return Result.fail(invalid);
+  }
+
+  return Result.succeed({
+    executors,
+    place,
+  });
+}
+
+/** Carry the configured choices into selection, omitting a level that names no adapter. */
+type Choices = Pick<
+  BindingRequest,
+  /** Use the stage's own choice. */
+  | "explicit"
+  /** Use the host's default when the stage makes no choice. */
+  | "fallback"
+>;
+
+/** Read the stage's own choice, or nothing when it names no adapter. */
+function stageChoice({ adapter }: AgentStage): Choices {
+  if (adapter === undefined) {
+    return {};
+  }
+
+  return {
+    explicit: {
+      adapter,
+      from: ["plan"],
+    },
+  };
+}
+
+/** Read the host's default, or nothing when it names no adapter. */
+function defaultChoice({ fallback }: HarnessHost): Choices {
+  if (!fallback) {
+    return {};
+  }
+
+  return {
+    fallback,
+  };
+}
+
+/** Request the agent contract for a stage, allowing the legacy adapter when nothing names one. */
+function agentRequest(stage: string): BindingRequest {
+  return {
+    stage,
+    contract: agentContract,
+    legacy: legacyAdapter,
+    required: agentGrants,
+    optional: [],
+  };
+}
+
+/** Choose one stage's executor by precedence, without contacting a service. */
+function bindStage(host: HarnessHost, stage: AgentStage) {
+  /** Require the place first, because the saved fingerprint covers it. */
+  function* chooseExecutor() {
+    const { executors, place } = yield* placedExecutors(host);
+
+    const request = {
+      ...agentRequest(stage.id),
+      ...stageChoice(stage),
+      ...defaultChoice(host),
+    };
+
+    return yield* resolveBinding(executors, request, place);
+  }
+
+  return Result.gen(chooseExecutor);
+}
+
+/** Choose an executor for every agent stage in plan order. A plan without one needs no executors. */
+function bindAgentStages(host: HarnessHost, { stages }: HarnessPlan) {
+  /** Stop at the first unusable choice, because the plan could never finish without it. */
+  function* bindInOrder() {
+    const bindings: Binding[] = [];
+
+    for (const stage of stages.filter(isAgentStage)) {
+      bindings.push(yield* bindStage(host, stage));
+    }
+
+    return bindings;
+  }
+
+  return Result.mapError(Result.gen(bindInOrder), refuseLaunch);
+}
+
+/** Receive a stage's executor, or the reason this host cannot supply it. */
+type Recalled = Result.Result<
+  Registration<Executor>,
+  /** The named adapter is missing, changed or unusable. */
+  | BindingFailure
+  /** The host lacks executors or a place, or the record has no binding for the stage. */
+  | HarnessBlocked
+>;
+
+/** Recall one saved choice at the host's place. No other adapter is ever tried. */
+function recallSaved(host: HarnessHost, binding: Binding): Recalled {
+  /** Compare the recorded service and place with the ones the host supplies now. */
+  function* recallPlaced() {
+    const { executors, place } = yield* placedExecutors(host);
+
+    return yield* recallBinding(executors, binding, place);
+  }
+
+  return Result.gen(recallPlaced);
+}
+
+/** Recall the only executor that could have served a run recorded without bindings. */
+function recallLegacy(host: HarnessHost): Recalled {
+  /** Admit the legacy adapter by the launch rules, without consulting the host's default. */
+  function* recallPlaced() {
+    const { executors, place } = yield* placedExecutors(host);
+
+    // The stage only labels this request: the rebuilt choice is never saved.
+    const binding = yield* resolveBinding(executors, agentRequest("legacy"), place);
+
+    return yield* recallBinding(executors, binding, place);
+  }
+
+  return Result.gen(recallPlaced);
+}
+
+/** Find the choice recorded for one stage's agent work. */
+function stageBinding(bindings: readonly Binding[], stageId: Stage["id"]) {
+  /** The binding selects the executor for this stage's agent work. */
+  function bindsStage({ stage, contract }: Binding) {
+    return stage === stageId && contract.id === agentContract.id;
+  }
+
+  return bindings.find(bindsStage);
+}
+
+/** Find the recorded executor of an agent stage. A run without bindings can only use the legacy one. */
+function recallExecutor(
+  host: HarnessHost,
+  { bindings }: HarnessRun,
+  stageId: Stage["id"],
+): Recalled {
+  if (!bindings) {
+    return recallLegacy(host);
+  }
+
+  const binding = stageBinding(bindings, stageId);
+
+  return binding ? recallSaved(host, binding) : Result.fail(denied);
+}
+
+/** Fingerprint the evaluator version. Each binding separately covers its own service and place. */
+function registration({ evaluatorVersion }: HarnessHost) {
+  // The null keeps the shape of earlier digests, which held the only service in its position.
+  return jsonDigest([evaluatorVersion, null]);
+}
+
+/** List the values that identified the service before bindings, or null when the host has none. */
+function legacyEndpoint(host: HarnessHost) {
+  /** The executor lists its values in the order that earlier digests cover. */
+  function identify(executor: Registration<Executor>) {
+    return executor.identity(host.place);
+  }
+
+  return Result.getOrNull(Result.map(recallLegacy(host), identify));
+}
+
+/** Rebuild the fingerprint that a host without bindings recorded for the same configuration. */
+function legacyRegistration(host: HarnessHost) {
+  return jsonDigest([host.evaluatorVersion, legacyEndpoint(host)]);
+}
+
+/** Only compatibility with earlier runs selected this adapter. */
+function isLegacyChoice({ origin }: Binding) {
+  return origin._tag === "legacy";
+}
+
+/**
+ * Rebuild the definition that a host without bindings would have stored for this launch.
+ * Return nothing when a stage or default chose an adapter, because no earlier run could record that.
+ */
+function definitionBeforeBindings(
+  host: HarnessHost,
+  plan: HarnessPlan,
+  bindings: readonly Binding[],
+) {
+  if (!bindings.every(isLegacyChoice)) {
+    return undefined;
+  }
+
+  return {
+    plan,
+    registration: legacyRegistration(host),
+  };
+}
+
+/** Report whether every saved choice still resolves, including those of later stages. */
+function recallsEvery(host: HarnessHost, bindings: readonly Binding[]) {
+  /** The host still supplies the recorded service at the recorded place. */
+  function isRecalled(binding: Binding) {
+    return Result.isSuccess(recallSaved(host, binding));
+  }
+
+  return bindings.every(isRecalled);
+}
+
+/** Report whether this host still supplies the evaluator and executors the run was recorded with. */
+function suppliesRun(host: HarnessHost, run: HarnessRun) {
+  const { bindings } = run;
+
+  if (!bindings) {
+    return run.registration === legacyRegistration(host);
+  }
+
+  return run.registration === registration(host) && recallsEvery(host, bindings);
 }
 
 /** Bind one validated harness to an existing execution. Replays reuse the exact plan. */
@@ -97,25 +362,19 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
     return yield* invalid;
   }
 
-  /** Return whether the stage calls for an agent. */
-  function isAgentStage(stage: NonNullable<typeof plan.stages>[number]) {
-    return stage._tag === "agent";
-  }
-
-  /** The plan includes an agent stage but the host lacks service settings. */
-  function hasAgentStageWithoutService() {
-    return !host.service && plan.stages.some(isAgentStage);
-  }
-
-  if (hasAgentStageWithoutService()) {
-    return yield* invalid;
-  }
+  const bindings = yield* Effect.fromResult(bindAgentStages(host, plan));
 
   if (!host.admit(plan)) {
     return yield* denied;
   }
 
-  return yield* beginHarness(plan, registration(host));
+  const definition = {
+    plan,
+    registration: registration(host),
+    bindings,
+  };
+
+  return yield* beginHarness(definition, definitionBeforeBindings(host, plan, bindings));
 });
 
 /** Resolve status, immutable child identities, allocation and checked outputs from one snapshot. */
@@ -159,12 +418,12 @@ export const cancelHarness = Effect.fn(function* (host: HarnessHost, input: unkn
 
 /** Revoked plan admission stops work; it does not revoke the driver's authority to clean up. */
 function authority(host: HarnessHost, run: HarnessRun) {
-  /** The host denies advancement or its registration differs from the stored registration. */
-  function advanceDeniedOrRegistrationDiffers() {
-    return !host.allow(run.ticket, "advance") || registration(host) !== run.registration;
+  /** The host denies advancement or no longer supplies what the run was recorded with. */
+  function advanceDeniedOrRunUnsupplied() {
+    return !host.allow(run.ticket, "advance") || !suppliesRun(host, run);
   }
 
-  if (advanceDeniedOrRegistrationDiffers()) {
+  if (advanceDeniedOrRunUnsupplied()) {
     return "deny";
   }
 
@@ -218,7 +477,78 @@ function permit(save: ReturnType<typeof writer>) {
   }).pipe(Effect.map(isLatestAttemptObserving), Effect.mapError(reportUnknownSubmissionOutcome));
 }
 
-/** Evaluate pending checks or advance agents, rejecting agent work without service settings. */
+/** Supply a pending attempt that an agent executor can advance. */
+type AgentWork = Parameters<typeof advanceAgent>[1];
+
+/** Find the pending stage's executor with the place to bind it to, or deny the step. */
+function assignedExecutor(host: HarnessHost, run: HarnessRun, { stageId }: AgentWork) {
+  /** Keep the registry too, because an earlier run must be checked against every store. */
+  function* recallAssigned() {
+    const placed = yield* placedExecutors(host);
+
+    const executor = yield* recallExecutor(host, run, stageId);
+
+    return {
+      ...placed,
+      executor,
+    };
+  }
+
+  return Result.mapError(Result.gen(recallAssigned), denyStep);
+}
+
+/** Report whether the binding or an unopened attempt already rules out another original operation. */
+function hasKnownOperation({ bindings }: HarnessRun, work: AgentWork) {
+  return bindings !== undefined || work._tag === "open";
+}
+
+/** Require one matching OpenCode record before a run without bindings touches its started operation. */
+const requireOriginalOperation = Effect.fn(function* (
+  executors: Registry<Executor>,
+  run: HarnessRun,
+  work: AgentWork,
+) {
+  if (hasKnownOperation(run, work)) {
+    return;
+  }
+
+  const records = yield* savedOperations(executors, run.ticket);
+
+  const expected = {
+    operationId: work.operationId,
+    session: "session" in work ? work.session : null,
+  };
+
+  // Observing the wrong session could finish the stage with someone else's result.
+  if (classifyLegacy(expected, records) !== "unambiguous") {
+    return yield* uncertain;
+  }
+});
+
+/** Advance an agent attempt through the executor its run recorded, bound to the host's place. */
+const runAgent = Effect.fn(function* (
+  host: HarnessHost,
+  run: HarnessRun,
+  work: AgentWork,
+  save: ReturnType<typeof writer>,
+) {
+  const { executors, executor, place } = yield* Effect.fromResult(
+    assignedExecutor(host, run, work),
+  );
+
+  yield* requireOriginalOperation(executors, run, work);
+
+  const runtime = executor.implementation.bind(place, permit(save));
+
+  const result = yield* advanceAgent(run, work, place.workspace, save, host.evaluate).pipe(
+    Effect.provide(runtime),
+  );
+
+  // The dispatch guard can advance the cursor before the service replies.
+  return result ?? (yield* loadHarness(run.ticket));
+});
+
+/** Evaluate a pending check without any executor, or advance a pending agent attempt. */
 const execute = Effect.fn(function* (host: HarnessHost, run: HarnessRun, sql: SqlClient.SqlClient) {
   const { pending } = projectHarness(run);
   if (!pending) {
@@ -233,19 +563,7 @@ const execute = Effect.fn(function* (host: HarnessHost, run: HarnessRun, sql: Sq
     return yield* save(move);
   }
 
-  const service = host.service;
-  if (!service) {
-    return yield* invalid;
-  }
-
-  const runtime = openCode(service, permit(save));
-
-  const result = yield* advanceAgent(run, pending, service.workspace, save, host.evaluate).pipe(
-    Effect.provide(runtime),
-  );
-
-  // The dispatch guard can advance the cursor before the service replies.
-  return result ?? (yield* loadHarness(run.ticket));
+  return yield* runAgent(host, run, pending, save);
 });
 
 /** Replay first catches up with the stored cursor instead of executing stale work. */
@@ -337,7 +655,7 @@ const followWinner = Effect.fn(function* (
     return yield* error;
   }
 
-  if (registration(host) !== run.registration) {
+  if (!suppliesRun(host, run)) {
     return yield* denied;
   }
 

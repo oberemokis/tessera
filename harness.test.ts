@@ -1,12 +1,13 @@
 import { once } from "node:events";
-import { Effect, type Redacted, Schedule } from "effect";
+import { Effect, type Redacted, Result, Schedule, Schema as S } from "effect";
 import { constant } from "effect/Function";
 
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, expect, type ExpectPollOptions, test } from "vitest";
 import { expectWorkerExit } from "./workflow-assertions.ts";
 import { bindRestartWorker, workerExit } from "./workflow-fixture.ts";
-import { agentGrants, type HarnessRun, type HarnessTicket } from "./core/harness.ts";
+import { agentGrants, HarnessPlan, HarnessTicket, type HarnessRun } from "./core/harness.ts";
+import { jsonDigest, sha256 } from "./digest.ts";
 import { client, revision } from "./harness-fixture.ts";
 import {
   cancelHarness,
@@ -16,7 +17,14 @@ import {
   type HarnessHost,
 } from "./harness.ts";
 import { migrateOperations } from "./runtime/operations.ts";
-import { openCode, type Options } from "./runtime/opencode.ts";
+import {
+  agentContract,
+  createRegistry,
+  type Executor,
+  type Registration,
+} from "./runtime/adapters.ts";
+import { controlledRuntime } from "./runtime/controlled-fixture.ts";
+import { openCode, openCodeExecutor, type Options } from "./runtime/opencode.ts";
 import { Reconciliation } from "./runtime/runtime.ts";
 import { harnessTarget } from "./orchestration/harness.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
@@ -1655,6 +1663,15 @@ function agentRecovery({ database, connection, reconnect, start, read }: Harness
   }
 }
 
+/** Rebuild the registry and place from changed service settings, keeping the host's policy. */
+function withService({ allow, admit }: HarnessHost, options: Options): HarnessHost {
+  return {
+    ...client(options),
+    allow,
+    admit,
+  };
+}
+
 /** Change live privileges between planning and submission. */
 function submissionPrivileges({ database, start, read, step, drain, until }: HarnessContext) {
   test(
@@ -1695,21 +1712,18 @@ function submissionPrivileges({ database, start, read, step, drain, until }: Har
 
           const pending = await until(host, "send");
 
-          const narrowed: HarnessHost = {
-            ...host,
-            service: {
-              ...service.options,
+          const narrowed = withService(host, {
+            ...service.options,
 
-              /** Fetch the response, revoke permission, then return the response unchanged. */
-              fetch: async (request, init) => {
-                const response = await fetch(request, init);
+            /** Fetch the response, revoke permission, then return the response unchanged. */
+            fetch: async (request, init) => {
+              const response = await fetch(request, init);
 
-                allowed = false;
+              allowed = false;
 
-                return response;
-              },
+              return response;
             },
-          };
+          });
 
           await expectHarnessRejection(step(pending.ticket, narrowed), {
             reason: "Denied",
@@ -2613,6 +2627,970 @@ function composeHarnessStages(fixture: DatabaseFixture) {
   unconfirmedDelivery(context);
 
   submissionCancellation(context);
+
+  adapterBindings(context);
+
+  legacyRecords(context);
+}
+
+/** Refuse unknown keys, as the host does when it decodes a proposed plan. */
+const strictPlan = {
+  onExcessProperty: "error",
+} as const;
+
+/** Pin the exact field order of a definition stored before adapter bindings. */
+const goldenDefinition = {
+  plan: {
+    schemaVersion: 1,
+    projectId: "PROJECT-local",
+    runId: "RUN-one",
+    executionId: "EXEC-one",
+    objective: {
+      revision: "a".repeat(40),
+      brief: "Identify the revision",
+      selected: [],
+    },
+    bounds: {
+      depth: 3,
+      children: 8,
+      concurrency: 1,
+      timeoutMs: 120000,
+      retries: 3,
+    },
+    stages: [
+      {
+        _tag: "agent",
+        id: "STAGE-agent",
+        parent: null,
+        input: null,
+        when: "always",
+        failure: "block",
+        units: 1,
+        grants: ["loadSession", "dispatch", "observe", "requestCancellation"],
+        maxAttempts: 1,
+        instructions: "Return an observation",
+      },
+      {
+        _tag: "check",
+        id: "STAGE-check",
+        parent: null,
+        input: null,
+        when: "always",
+        failure: "block",
+        units: 1,
+        grants: ["check"],
+        maxAttempts: 1,
+        rule: "revision",
+      },
+    ],
+  },
+  registration: "a".repeat(64),
+};
+
+test(
+  "keep the stored bytes of a harness definition without bindings",
+  /** Plan decoding may not add or reorder anything that a pre-upgrade digest covers. */
+  function keepLegacyHarnessBytes() {
+    const definition = {
+      plan: S.decodeUnknownSync(HarnessPlan, strictPlan)(plan([agent, check])),
+      registration: goldenDefinition.registration,
+    };
+
+    expectStoredBytes(JSON.stringify(definition), JSON.stringify(goldenDefinition));
+  },
+);
+
+/** The serialized definition matches the golden bytes exactly. */
+function expectStoredBytes(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+test(
+  "accept an adapter name on an agent stage",
+  /** The stage's own choice survives strict decoding. */
+  function acceptAgentAdapter() {
+    const input = plan([
+      {
+        ...agent,
+        adapter: "controlled",
+      },
+    ]);
+
+    const decoded = S.decodeUnknownSync(HarnessPlan, strictPlan)(input);
+
+    expectDecodedStage(decoded.stages[0], {
+      adapter: "controlled",
+    });
+  },
+);
+
+/** The decoded stage keeps the required fields. */
+function expectDecodedStage(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test.each([
+  {
+    refused: "a sequence",
+    stage: {
+      ...root,
+      adapter: "controlled",
+    },
+  },
+  {
+    refused: "a check",
+    stage: {
+      ...check,
+      adapter: "controlled",
+    },
+  },
+  {
+    refused: "an agent with a blank name",
+    stage: {
+      ...agent,
+      adapter: " ",
+    },
+  },
+])(
+  "reject the adapter key on $refused",
+  /** Only agent work selects an executor, and it must name one. */
+  function rejectAdapterKey({ stage }) {
+    expectRejectedAdapter(plan([stage]));
+  },
+);
+
+/** Strict decoding fails and names the rejected key. */
+function expectRejectedAdapter(input: unknown) {
+  expect(
+    /** Decode the plan that must be refused. */
+    function decodeRefusedPlan() {
+      return S.decodeUnknownSync(HarnessPlan, strictPlan)(input);
+    },
+  ).toThrow("adapter");
+}
+
+/** Trust exactly these executors, keeping the rest of the host's policy. */
+function withExecutors(host: HarnessHost, ...entries: Registration<Executor>[]): HarnessHost {
+  return {
+    ...host,
+    executors: Result.getOrThrow(createRegistry(entries)),
+  };
+}
+
+/** Name the controlled runtime as the configured default. */
+const controlledDefault = {
+  adapter: "controlled",
+  from: ["run:default.jsonc"],
+} as const;
+
+/** Trust OpenCode and the supplied controlled registration, with the controlled one as default. */
+function controlledHost(options: Options, controlled: Registration<Executor>): HarnessHost {
+  const host = withExecutors(client(options), openCodeExecutor(options), controlled);
+
+  return {
+    ...host,
+    fallback: controlledDefault,
+  };
+}
+
+/** Put two agent stages in sequence, each with its own optional adapter choice. */
+function pairedPlan(firstChoice: object, secondChoice: object) {
+  const first = {
+    ...agent,
+    id: "STAGE-first",
+    parent: root.id,
+  };
+
+  const second = {
+    ...agent,
+    id: "STAGE-second",
+    parent: root.id,
+  };
+
+  return plan([
+    {
+      ...root,
+      units: 2,
+      result: second.id,
+    },
+    {
+      ...first,
+      ...firstChoice,
+    },
+    {
+      ...second,
+      ...secondChoice,
+    },
+  ]);
+}
+
+/** Read the exact bytes and digest of every stored harness definition. */
+const storedDefinitions = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql<{
+    /** Receive the frozen definition as JSON text. */
+    definition: string;
+
+    /** Receive the digest of those bytes. */
+    digest: string;
+  }>`select definition,digest from tessera_harness`;
+});
+
+/** Parse the only stored definition, or an empty object when no run exists. */
+function parseDefinition(
+  rows: readonly {
+    /** Receive the frozen definition as JSON text. */
+    readonly definition: string;
+  }[],
+) {
+  return JSON.parse(rows[0]?.definition ?? "{}");
+}
+
+/** The stored definition has exactly these keys, in this order. */
+function expectDefinitionKeys(observed: object, expected: readonly string[]) {
+  expect(Object.keys(observed)).toEqual(expected);
+}
+
+/** The stored value matches exactly, so an extra or missing binding fails. */
+function expectStoredValue(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Fingerprint the OpenCode settings that a binding covers. */
+function openCodeSettings({ baseUrl, directory, workspace, model }: Options) {
+  return jsonDigest([baseUrl, directory, workspace, model.providerID, model.id]);
+}
+
+/** Build the binding that launch records for an agent stage without optional capabilities. */
+function agentBinding(stage: string, adapter: string, origin: object, settings: string) {
+  return {
+    stage,
+    contract: agentContract,
+    adapter,
+    origin,
+    required: [...agentGrants],
+    optional: [],
+    gaps: [],
+    settings,
+  };
+}
+
+/** Count controlled and OpenCode effects together, so a substitute cannot hide. */
+const countEffects = Effect.fn(function* (
+  controlled: ReturnType<typeof controlledRuntime>,
+  service: {
+    /** Count the model calls made through OpenCode. */
+    calls: () => number;
+  },
+) {
+  const rows = yield* operations;
+
+  return {
+    sessions: controlled.sessions(),
+    prompts: controlled.prompts(),
+    openCodeOperations: rows.length,
+    openCodeCalls: service.calls(),
+  };
+});
+
+/** A refused or unstarted run leaves every external counter at zero. */
+const noEffects = {
+  sessions: 0,
+  prompts: 0,
+  openCodeOperations: 0,
+  openCodeCalls: 0,
+};
+
+/** One finished OpenCode stage leaves the controlled runtime untouched. */
+const openCodeFinished = {
+  ...noEffects,
+  openCodeOperations: 1,
+  openCodeCalls: 1,
+};
+
+/** One finished controlled stage leaves OpenCode untouched. */
+const controlledFinished = {
+  ...noEffects,
+  sessions: 1,
+  prompts: 1,
+};
+
+/** One stage on each adapter finishes without any repeated effect. */
+const bothFinished = {
+  ...openCodeFinished,
+  sessions: 1,
+  prompts: 1,
+};
+
+/** The external counters match the permitted effects. */
+function expectEffects(observed: typeof noEffects, expected: typeof noEffects) {
+  expect(observed).toEqual(expected);
+}
+
+/** Select every way two stages of one run can reach different adapters. */
+const mixedSelections = [
+  {
+    selection: "a stage choice beside the legacy adapter",
+    first: {},
+    second: {
+      adapter: "controlled",
+    },
+    defaults: {},
+    firstOrigin: {
+      _tag: "legacy",
+    },
+    secondOrigin: {
+      _tag: "stage",
+      from: ["plan"],
+    },
+  },
+  {
+    selection: "a stage choice over a controlled default",
+    first: {
+      adapter: "opencode",
+    },
+    second: {},
+    defaults: {
+      fallback: controlledDefault,
+    },
+    firstOrigin: {
+      _tag: "stage",
+      from: ["plan"],
+    },
+    secondOrigin: {
+      _tag: "default",
+      from: controlledDefault.from,
+    },
+  },
+];
+
+/** Removed or moved adapters that must not serve a run bound to the original ones. */
+function substituteHosts(
+  host: HarnessHost,
+  options: Options,
+  controlled: ReturnType<typeof controlledRuntime>,
+) {
+  const moved = controlled.executor({
+    endpoint: "controlled://moved",
+  });
+
+  const movedService = {
+    ...options,
+    baseUrl: "http://127.0.0.1:1",
+  };
+
+  const movedPlace = {
+    directory: options.directory,
+    workspace: "another-workspace",
+  };
+
+  return [
+    client(),
+    withExecutors(host, openCodeExecutor(options)),
+    withExecutors(host, openCodeExecutor(options), moved),
+    withExecutors(host, openCodeExecutor(movedService), controlled.executor()),
+    {
+      ...host,
+      place: movedPlace,
+    },
+  ];
+}
+
+/** Choose, keep and recover one executor binding for each agent stage. */
+function adapterBindings({ database, start, read, step, cancel, drain, until }: HarnessContext) {
+  /** Refuse each substitute host and leave the saved run as it was. */
+  async function expectSubstitutesDenied(
+    ticket: HarnessTicket,
+    substitutes: readonly HarnessHost[],
+  ) {
+    const saved = await read();
+
+    for (const substitute of substitutes) {
+      await expectHarnessRejection(step(ticket, substitute), {
+        reason: "Denied",
+      });
+    }
+
+    expectUnchangedSnapshot(await read(), saved);
+  }
+
+  test.each(mixedSelections)(
+    "run two stages on their own adapters: $selection",
+    /** Each operation appears only in the store of the adapter its stage recorded. */
+    async function runMixedAdapters({ first, second, defaults, firstOrigin, secondOrigin }) {
+      await fixture(
+        /** Finish both stages after the default is removed, then inspect the two stores. */
+        async function finishOnBothAdapters(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          await start(pairedPlan(first, second), {
+            ...host,
+            ...defaults,
+          });
+
+          // Later steps use no default: a saved binding must never consult it again.
+          const observing = await until(host, "observe");
+
+          await database().runPromise(completion(observing, options));
+
+          const done = await until(host, "succeeded");
+
+          expectHarnessState(done, {
+            spent: 2,
+          });
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectDefinitionKeys(definition, ["plan", "registration", "bindings"]);
+
+          expectStoredValue(definition.registration, jsonDigest(["fixture-v1", null]));
+
+          expectStoredValue(definition.bindings, [
+            agentBinding("STAGE-first", "opencode", firstOrigin, openCodeSettings(options)),
+            agentBinding(
+              "STAGE-second",
+              "controlled",
+              secondOrigin,
+              jsonDigest(["controlled://default"]),
+            ),
+          ]);
+
+          const [openCodeAttempt, controlledAttempt] = done.progress.attempts;
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              operation_id: openCodeAttempt?.operationId,
+            },
+          ]);
+
+          expectHarnessAttempts(done.progress.attempts.slice(1), [
+            {
+              session: `controlled-${controlledAttempt?.operationId}`,
+            },
+          ]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            bothFinished,
+          );
+
+          expectServiceCount(service.prompts(), 1);
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
+  test.each([
+    {
+      change: "the executor registry is removed",
+      /** Offer no executor and no place. */
+      rebuild: () => client(),
+    },
+    {
+      change: "the service target moves",
+      /** Point OpenCode at another origin. */
+      rebuild: (options: Options) =>
+        client({
+          ...options,
+          baseUrl: "http://127.0.0.1:1",
+        }),
+    },
+  ])(
+    "finish a check-only run after $change",
+    /** A run without agent stages depends on no adapter. */
+    async function finishCheckOnlyRun({ rebuild }) {
+      await fixture(
+        /** Start with executors, then drive the run on the changed host. */
+        async function driveWithoutOriginalService(service) {
+          const controlled = controlledRuntime();
+
+          const first = await start(plan([check]), client(service.options));
+
+          const done = await drain(first, rebuild(service.options));
+
+          expectHarnessState(done, {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectStoredValue(definition.bindings, []);
+
+          expectStoredValue(definition.registration, jsonDigest(["fixture-v1", null]));
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse an unusable executor before any harness record",
+    /** Unknown, incompatible or unplaced executors fail closed at launch. */
+    async function refuseUnusableExecutor() {
+      await fixture(
+        /** Offer each refused launch and verify that nothing was created. */
+        async function launchRefused(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          const outdated = withExecutors(host, {
+            ...controlled.executor(),
+            contract: {
+              ...agentContract,
+              version: "2",
+            },
+          });
+
+          const { place: _place, ...unplaced } = host;
+
+          const chosen = plan([
+            {
+              ...agent,
+              adapter: "controlled",
+            },
+          ]);
+
+          const unknownChoice = plan([
+            {
+              ...agent,
+              adapter: "missing",
+            },
+          ]);
+
+          const unknownDefault = {
+            ...host,
+            fallback: {
+              ...controlledDefault,
+              adapter: "missing",
+            },
+          };
+
+          for (const [target, input] of [
+            [host, unknownChoice],
+            [unknownDefault, plan([agent])],
+            [outdated, chosen],
+            [unplaced, chosen],
+            [client(), plan([agent])],
+          ] as const) {
+            await expectHarnessRejection(start(input, target), {
+              reason: "Invalid",
+            });
+          }
+
+          expectStoredValue(await database().runPromise(storedDefinitions), []);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "block a removed or moved executor without a substitute",
+    /** Every binding of the run must resolve before any move, including a later stage's. */
+    async function blockWithdrawnExecutor() {
+      await fixture(
+        /** Withdraw adapters during each stage, then finish on the original registrations. */
+        async function withdrawExecutors(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          const substitutes = substituteHosts(host, options, controlled);
+
+          const input = pairedPlan(
+            {},
+            {
+              adapter: "controlled",
+            },
+          );
+
+          const first = await start(input, host);
+
+          await expectSubstitutesDenied(first, substitutes);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+
+          const observing = await until(host, "observe");
+
+          await database().runPromise(completion(observing, options));
+
+          const send = await until(host, "send");
+
+          await expectSubstitutesDenied(send.ticket, substitutes);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...openCodeFinished,
+            sessions: 1,
+          });
+
+          const done = await until(host, "succeeded");
+
+          expectHarnessState(done, {
+            spent: 2,
+          });
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            bothFinished,
+          );
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
+  test(
+    "cancel a run whose executor was removed",
+    /** Stopping needs no executor, so a withdrawn binding cannot trap the run. */
+    async function cancelWithoutExecutor() {
+      await fixture(
+        /** Cancel before dispatch through a host that no longer trusts the bound adapter. */
+        async function cancelOnReducedHost(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = controlledHost(options, controlled.executor());
+
+          await start(plan([agent]), host);
+
+          const send = await until(host, "send");
+
+          const reduced = withExecutors(host, openCodeExecutor(options));
+
+          await expectSubstitutesDenied(send.ticket, [reduced]);
+
+          await cancel(send.ticket, reduced);
+
+          expectHarnessState(await read(), {
+            status: "cancelled",
+            spent: 1,
+            output: null,
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...noEffects,
+            sessions: 1,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      lost: "session",
+      before: "open",
+      saved: "locate",
+    },
+    {
+      lost: "prompt",
+      before: "send",
+      saved: "observe",
+    },
+  ] as const)(
+    "resolve a lost $lost reply through the saved executor",
+    /** The recorded intent is looked up, never repeated. */
+    async function recoverLostExecutorReply({ lost, before, saved }) {
+      await fixture(
+        /** Lose one controlled reply, then finish the run and count its effects. */
+        async function recoverThroughBinding(service) {
+          const controlled = controlledRuntime();
+
+          const faulty = controlled.executor({
+            lose: lost,
+          });
+
+          const host = controlledHost(service.options, faulty);
+
+          await start(plan([agent]), host);
+
+          const pending = await until(host, before);
+
+          await expectHarnessRejection(step(pending.ticket, host), {
+            reason: "UnknownOutcome",
+          });
+
+          const recorded = await read(host);
+
+          expectHarnessState(recorded, {
+            pending: {
+              _tag: saved,
+            },
+          });
+
+          await until(host, "succeeded");
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** Reproduce the registration digest that predates adapter bindings. */
+function legacyRegistration({ baseUrl, directory, workspace, model }: Options) {
+  return jsonDigest(["fixture-v1", [baseUrl, directory, workspace, model.providerID, model.id]]);
+}
+
+/** Build the bytes that a host without bindings stored for this plan. */
+function legacyDefinition(input: unknown, options: Options) {
+  return JSON.stringify({
+    plan: S.decodeUnknownSync(HarnessPlan, strictPlan)(input),
+    registration: legacyRegistration(options),
+  });
+}
+
+/** Insert a run exactly as a pre-upgrade launch left it and return its ticket. */
+const seedLegacyRun = Effect.fn(function* (definition: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const digest = sha256(definition);
+
+  yield* sql`insert into tessera_harness values(
+    ${key.projectId},${key.runId},${key.executionId},${definition},${digest},
+    ${Date.UTC(2099, 0, 1)},1,'{"stop":null,"attempts":[]}'::jsonb)`;
+
+  return S.decodeUnknownSync(HarnessTicket)({
+    ...key,
+    digest,
+    cursor: 1,
+  });
+});
+
+/** Remove the evidence that links the started operation to its session. */
+const deleteOperation = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`delete from tessera_opencode`;
+});
+
+/** Leave a reservation that never attached a session. */
+const forgetSession = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`update tessera_opencode set session_id=null,submitted=false`;
+});
+
+/** Point the operation at a session that the cursor never saved. */
+const replaceSession = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`update tessera_opencode set session_id='ses_another'`;
+});
+
+/** Continue a run without bindings only when its original operation is identified. */
+function legacyRecords({ database, start, read, step, drain, until }: HarnessContext) {
+  test.each([
+    {
+      route: "an agent",
+      stages: route,
+    },
+    {
+      route: "a check-only",
+      stages: [check],
+    },
+  ])(
+    "return the original run for a repeated pre-upgrade start of $route plan",
+    /** A start replayed after the upgrade must not turn stale or rewrite its run. */
+    async function replayLegacyHarnessStart({ stages }) {
+      await fixture(
+        /** Seed a run without bindings, then submit the same plan through the host. */
+        async function repeatLegacyStart(service) {
+          const definition = legacyDefinition(plan(stages), service.options);
+
+          const original = await database().runPromise(seedLegacyRun(definition));
+
+          const repeated = await start(plan(stages), client(service.options));
+
+          expectHarnessTicket(repeated, original);
+
+          expectStoredValue(await database().runPromise(storedDefinitions), [
+            {
+              definition,
+              digest: sha256(definition),
+            },
+          ]);
+
+          expectOperations(await database().runPromise(operations), []);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each(["locate", "observe"] as const)(
+    "continue a run without bindings on its original OpenCode operation from %s",
+    /** One matching row identifies the work, whatever adapter the host now prefers. */
+    async function continueLegacyOperation(saved) {
+      await fixture(
+        /** Reach the saved phase on a legacy record, then finish beside a controlled default. */
+        async function continueOnOpenCode(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = controlledHost(options, controlled.executor());
+
+          await database().runPromise(seedLegacyRun(legacyDefinition(plan([agent]), options)));
+
+          await reachLegacyPhase(host, saved);
+
+          const assignment = await database().runPromise(operations);
+
+          const observing = await until(host, "observe");
+
+          await database().runPromise(completion(observing, options));
+
+          const done = await drain(observing.ticket, host);
+
+          expectHarnessState(done, {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              operation_id: assignment[0]?.operation_id,
+              session_id: assignment[0]?.session_id,
+            },
+          ]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            openCodeFinished,
+          );
+
+          expectServiceCount(service.prompts(), 1);
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
+  /** Start the legacy operation and stop at the requested saved phase. */
+  async function reachLegacyPhase(host: HarnessHost, saved: "locate" | "observe") {
+    if (saved === "observe") {
+      await until(host, "observe");
+
+      return;
+    }
+
+    const opening = await until(host, "open");
+
+    // One step records the lookup and creates the session, without attaching it.
+    await step(opening.ticket, host);
+  }
+
+  test.each([
+    {
+      saved: "locate",
+      evidence: "has no operation row",
+      damage: deleteOperation,
+    },
+    {
+      saved: "locate",
+      evidence: "has no session",
+      damage: forgetSession,
+    },
+    {
+      saved: "observe",
+      evidence: "has no operation row",
+      damage: deleteOperation,
+    },
+    {
+      saved: "observe",
+      evidence: "has no session",
+      damage: forgetSession,
+    },
+    {
+      saved: "observe",
+      evidence: "names another session",
+      damage: replaceSession,
+    },
+  ] as const)(
+    "block a run without bindings at $saved when the store $evidence",
+    /** Missing or contradictory evidence never justifies new external work. */
+    async function blockUnidentifiedOperation({ saved, damage }) {
+      await fixture(
+        /** Damage the legacy operation, then require a refusal without effects. */
+        async function refuseDamagedEvidence(service) {
+          const { options } = service;
+
+          const host = client(options);
+
+          await database().runPromise(seedLegacyRun(legacyDefinition(plan([agent]), options)));
+
+          await reachLegacyPhase(host, saved);
+
+          if (saved === "observe") {
+            await service.waitForRequest();
+          }
+
+          await database().runPromise(damage);
+
+          const rows = await database().runPromise(operations);
+
+          const before = await read(host);
+
+          const calls = service.calls();
+
+          const prompts = service.prompts();
+
+          await expectHarnessRejection(step(before.ticket, host), {
+            reason: "Uncertain",
+          });
+
+          expectUnchangedSnapshot(await read(host), before);
+
+          expectOperations(await database().runPromise(operations), rows);
+
+          expectServiceCount(service.calls(), calls);
+
+          expectServiceCount(service.prompts(), prompts);
+        },
+      );
+    },
+    60000,
+  );
 }
 
 postgresSuite("composable harnesses", composeHarnessStages);

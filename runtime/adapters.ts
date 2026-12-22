@@ -466,6 +466,24 @@ export type Executor = {
   readonly store?: OperationStore;
 };
 
+/** Read the execution's operations from every registered store, keyed by the adapter that owns them. */
+export const savedOperations = Effect.fn(function* (
+  executors: Registry<Executor>,
+  key: ExecutionKey,
+) {
+  const records = new Map<string, readonly SavedOperation[]>();
+
+  for (const { implementation } of executors.entries.values()) {
+    const operationStore = implementation.store;
+
+    if (operationStore) {
+      records.set(operationStore.adapter, yield* operationStore.read(key));
+    }
+  }
+
+  return records;
+});
+
 /** Offer a feature outside the shared contract under a capability that negotiation must enable. */
 export type NativeExtension<Id, Shape> = {
   /** Name the capability with its owner first, such as controlled/usage-report. */

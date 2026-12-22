@@ -3,12 +3,7 @@ import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import {
-  classifyLegacy,
-  legacyAdapter,
-  type Binding,
-  type SavedOperation,
-} from "./core/binding.ts";
+import { classifyLegacy, legacyAdapter, type Binding } from "./core/binding.ts";
 import {
   Blocked,
   Key,
@@ -33,9 +28,9 @@ import {
   agentContract,
   recallBinding,
   resolveBinding,
+  savedOperations,
   type BindingFailure,
   type BindingRequest,
-  type ExecutionKey,
   type Executor,
   type Named,
   type Registration,
@@ -840,21 +835,6 @@ function submissionGuard(host: GuidedHost, run: Run, lease: Lease, sql: SqlClien
 
 /** Supply a guided work item that the runtime can advance. */
 type RuntimeWork = Parameters<typeof advanceRuntime>[1];
-
-/** Read the execution's operations from every registered store, keyed by the adapter that owns them. */
-const savedOperations = Effect.fn(function* (executors: Registry<Executor>, key: ExecutionKey) {
-  const records = new Map<string, readonly SavedOperation[]>();
-
-  for (const { implementation } of executors.entries.values()) {
-    const operationStore = implementation.store;
-
-    if (operationStore) {
-      records.set(operationStore.adapter, yield* operationStore.read(key));
-    }
-  }
-
-  return records;
-});
 
 /** Report whether the binding or an unopened attempt already rules out another original operation. */
 function hasKnownOperation({ definition }: Run, work: RuntimeWork) {

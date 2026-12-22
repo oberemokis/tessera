@@ -1,6 +1,7 @@
 import { sha256 } from "../digest.ts";
 import { Effect, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
+import { Bindings } from "../core/binding.ts";
 import {
   HarnessBlocked,
   HarnessPlan,
@@ -23,13 +24,32 @@ const invalid = new HarnessBlocked({
   reason: "Invalid",
 });
 
-/** Supply the harness plan together with its registration string. */
+/** Supply the harness plan with its registration string and the executors chosen at launch. */
 const Definition = S.Struct({
   /** Supply the execution plan that defines the harness reservation tree. */
   plan: HarnessPlan,
+
   /** Supply the registration text that contributes to the frozen definition's digest. */
   registration: S.String,
+
+  /**
+   * Supply the executor choices fixed at launch. An absent key marks a run recorded before bindings.
+   * Keep it last: the digest covers the serialized key order.
+   */
+  bindings: S.optionalKey(Bindings),
 });
+
+/** Receive the frozen plan and registration, with bindings unless the run predates them. */
+type Definition = typeof Definition.Type;
+
+/** Supply the two fields that hosts without bindings stored for the same launch. */
+type EarlierDefinition = Pick<
+  Definition,
+  /** Supply the submitted plan unchanged. */
+  | "plan"
+  /** Supply the registration as the earlier formula computes it. */
+  | "registration"
+>;
 
 /** Install after the journal. One execution owns one frozen reservation tree. */
 export const migrateHarness = Effect.gen(function* () {
@@ -93,13 +113,13 @@ export const loadHarness = Effect.fn(function* ({ projectId, runId, executionId 
   }
 
   const raw = yield* Effect.try(
-    /** Parse the stored plan and registration as JSON, throwing on malformed input. */
+    /** Parse the stored definition as JSON, throwing on malformed input. */
     function parseHarnessDefinition() {
       return JSON.parse(row.definition);
     },
   );
 
-  const { plan, registration } = yield* S.decodeUnknownEffect(Definition, strict)(raw);
+  const definition = yield* S.decodeUnknownEffect(Definition, strict)(raw);
 
   const progress = yield* S.decodeUnknownEffect(Progress, strict)(row.progress);
 
@@ -111,9 +131,9 @@ export const loadHarness = Effect.fn(function* ({ projectId, runId, executionId 
     cursor: row.cursor,
   };
 
+  // Spreading keeps an absent bindings key absent, which is what marks a run as recorded before them.
   return {
-    plan,
-    registration,
+    ...definition,
     ticket,
     deadline: row.deadline,
     progress,
@@ -135,18 +155,48 @@ const clock = Effect.gen(function* () {
   return row.now;
 });
 
-/** A repeated launch may recover its original deadline and allocations, never replace them. */
-export const beginHarness = Effect.fn(function* (plan: HarnessPlan, registration: string) {
+/**
+ * Write a definition in the key order that every stored digest covers.
+ * @param definition Current or earlier form, whose own key order does not matter.
+ * @returns JSON text with bindings last, or without that key when the form has none.
+ */
+function serializeDefinition({ plan, registration, bindings }: Definition) {
+  return JSON.stringify({
+    plan,
+    registration,
+    bindings,
+  });
+}
+
+/** List the digests that identify this launch, as sent and as stored before bindings. */
+function acceptedDigests(fingerprint: string, earlier?: EarlierDefinition) {
+  if (!earlier) {
+    return [fingerprint];
+  }
+
+  return [fingerprint, sha256(serializeDefinition(earlier))];
+}
+
+/**
+ * A repeated launch may recover its original deadline and allocations, never replace them.
+ * Supply the earlier form only when a host without bindings could have stored this launch.
+ */
+export const beginHarness = Effect.fn(function* (
+  definition: Definition,
+  earlier?: EarlierDefinition,
+) {
   const sql = yield* SqlClient.SqlClient;
+
+  const { plan } = definition;
 
   const { projectId, runId, executionId } = plan;
 
-  const definition = JSON.stringify({
-    plan,
-    registration,
-  });
+  const bytes = serializeDefinition(definition);
 
-  const fingerprint = sha256(definition);
+  const fingerprint = sha256(bytes);
+
+  // A start repeated after an upgrade gains bindings that the original run never stored.
+  const accepted = acceptedDigests(fingerprint, earlier);
 
   return yield* sql.withTransaction(
     Effect.gen(
@@ -159,11 +209,11 @@ export const beginHarness = Effect.fn(function* (plan: HarnessPlan, registration
         const deadline = (yield* clock) + plan.bounds.timeoutMs;
 
         yield* sql`insert into tessera_harness values(
-      ${projectId},${runId},${executionId},${definition},${fingerprint},${deadline},1,
+      ${projectId},${runId},${executionId},${bytes},${fingerprint},${deadline},1,
       '{"stop":null,"attempts":[]}'::jsonb) on conflict do nothing`;
 
         const run = yield* loadHarness(plan);
-        if (run.ticket.digest !== fingerprint) {
+        if (!accepted.includes(run.ticket.digest)) {
           return yield* stale;
         }
 
