@@ -583,7 +583,7 @@ function recallsEvery(host: HarnessHost, { plan, bindings = [] }: HarnessRun) {
   return bindings.every(isRecalled);
 }
 
-/** Report whether the run only drains. It starts no other stage, so it needs no other executor or tool. */
+/** Report whether the run only drains, so it never starts another stage. */
 function isStopping({ progress }: HarnessRun) {
   return progress.stop !== null;
 }
@@ -593,9 +593,20 @@ function isObserving({ progress }: HarnessRun) {
   return progress.attempts.at(-1)?._tag === "observe";
 }
 
-/** Report whether this host still supplies the evaluator, executors and tools the run needs. */
+/** Report whether this step can start no other stage, because the run drains or awaits an agent's result. */
+function startsNoOtherStage(run: HarnessRun) {
+  return isStopping(run) || isObserving(run);
+}
+
+/** Report whether every saved executor and tool resolves, unless this step can start no other stage. */
+function suppliesLater(host: HarnessHost, run: HarnessRun) {
+  // A held step would end the durable wake, and then nobody could interrupt the agent at the deadline.
+  return startsNoOtherStage(run) || recallsEvery(host, run);
+}
+
+/** Report whether this host supplies the evaluator, pending executor and any later choices this step needs. */
 function suppliesRun(host: HarnessHost, run: HarnessRun) {
-  return suppliesPending(host, run) && (isStopping(run) || recallsEvery(host, run));
+  return suppliesPending(host, run) && suppliesLater(host, run);
 }
 
 /** Collect the executors that agent stages selected, each once however many stages share it. */
@@ -753,9 +764,9 @@ function outlivesGrants(host: HarnessHost, run: HarnessRun) {
   return isObserving(run) && !grantsPendingNeeds(host, run);
 }
 
-/** Report whether a run that need not stop has every executor, tool and required grant to continue. */
+/** Report whether a run that need not stop has its required grants and any later choices this step needs. */
 function canContinue(host: HarnessHost, run: HarnessRun) {
-  return recallsEvery(host, run) && grantsPendingNeeds(host, run);
+  return suppliesLater(host, run) && grantsPendingNeeds(host, run);
 }
 
 /**
@@ -788,7 +799,7 @@ function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
   }
 
   // Holding keeps the attempt as it was, so a restored tool, executor or grant can continue the run.
-  // A grant can be missing here only before the prompt, when no agent works with it yet.
+  // A submitted prompt is never held here. Once it is done, the next step holds before a later stage.
   return canContinue(host, run) ? "allow" : "hold";
 }
 

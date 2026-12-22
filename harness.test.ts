@@ -2052,6 +2052,7 @@ function interruptClient(options: Options, sendInterrupt: typeof fetch) {
 
 /** Reconcile a lost interrupt before and after the runtime accepts it. */
 function interruptRecovery({
+  database,
   connection,
   reconnect,
   start,
@@ -2244,6 +2245,73 @@ function interruptRecovery({
         },
       );
     },
+  );
+
+  test(
+    "DBOS keeps watching a submitted prompt without its later tool until the deadline",
+    /** A worker that lacks a later tool must still interrupt the working agent at the deadline. */
+    async function watchPromptWithoutLaterTool({ signal }) {
+      await fixture(
+        /** Submit beside the tool, then let a worker without it watch until the forced expiry. */
+        async function expireOnReducedWorker(service) {
+          const digest = countedDigest(builtinDigest);
+
+          const host = toolHost(client(service.options), [digest.registration], "builtin-digest");
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          // Expiring before the provider holds the prompt would leave nothing to interrupt.
+          await service.waitForRequest();
+
+          const submitted = await database().runPromise(operations);
+
+          /** Expire the run while the worker waits after its first remote reply. */
+          async function expireWhileWatching() {
+            await database().runPromise(stopCondition("expiry"));
+          }
+
+          const code = await restart(
+            service.options,
+            connection(),
+            observing.ticket,
+            expireWhileWatching,
+            signal,
+          );
+
+          await reconnect();
+
+          const expired = await read(host);
+
+          expectWorkerExit(code, 0);
+
+          expectHarnessState(expired, {
+            status: "timeout",
+            spent: 1,
+            output: null,
+          });
+
+          // The worker interrupts from its own process, which the fixture cannot count.
+          expectHarnessAttempts(expired.progress.attempts, [
+            {
+              _tag: "done",
+              stageId: agent.id,
+              stopped: "timeout",
+            },
+          ]);
+
+          expectOperations(await database().runPromise(operations), submitted);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+
+          expectRecorded(digest.calls, []);
+        },
+      );
+    },
+    120000,
   );
 }
 
@@ -4540,75 +4608,6 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     60000,
   );
 
-  /**
-   * Keep accepted work running until an interrupt reaches the runtime, and record every interrupt.
-   * The controlled runtime otherwise completes a prompt at once, which leaves nothing to stop.
-   */
-  function runningUntilCancelled(registration: Registration<Executor>) {
-    const { bind } = registration.implementation;
-
-    const interrupted: string[] = [];
-
-    /** Bind the original services and replace only their reconciliation and cancellation. */
-    function bindRunning(...[place, permit]: Parameters<Executor["bind"]>) {
-      const bound = bind(place, permit);
-
-      /** Wrap the two services that decide whether work still needs an interrupt. */
-      const services = Effect.gen(function* () {
-        const context = yield* ServiceLayer.build(bound);
-
-        const { reconcile } = Context.get(context, Reconciliation);
-
-        const { cancel } = Context.get(context, Cancellation);
-
-        /** Answer as the original runtime only after the work has been interrupted. */
-        function reconcileInterrupted(...[work]: Parameters<typeof reconcile>) {
-          if (interrupted.includes(work.session)) {
-            return reconcile(work);
-          }
-
-          return Effect.succeed({
-            state: "running" as const,
-          });
-        }
-
-        /** Record the interrupt before the original runtime accepts it. */
-        function recordInterrupt(...[work]: Parameters<typeof cancel>) {
-          interrupted.push(work.session);
-
-          return cancel(work);
-        }
-
-        return context.pipe(
-          Context.add(Reconciliation, {
-            reconcile: reconcileInterrupted,
-          }),
-          Context.add(Cancellation, {
-            cancel: recordInterrupt,
-          }),
-        );
-      });
-
-      return ServiceLayer.effectContext(services);
-    }
-
-    /** Count the interrupts that reached the runtime so far. */
-    function interrupts() {
-      return interrupted.length;
-    }
-
-    return {
-      registration: {
-        ...registration,
-        implementation: {
-          ...registration.implementation,
-          bind: bindRunning,
-        },
-      },
-      interrupts,
-    };
-  }
-
   test(
     "stop and drain a run whose required native grant is withdrawn after submission",
     /** The submitted prompt must not keep running without the grant, and a regrant revives nothing. */
@@ -4901,6 +4900,58 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
   );
 
   test(
+    "record a finished prompt without the later executor, then hold the run",
+    /** The first result is saved, but the second stage is reserved only where its executor exists. */
+    async function holdWithoutLaterExecutor() {
+      await fixture(
+        /** Finish the first agent's prompt on a host that lacks the second executor. */
+        async function recordThenHoldOnReducedHost(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          // The first stage chooses the controlled runtime, and the second keeps OpenCode.
+          const input = pairedPlan(
+            {
+              adapter: "controlled",
+            },
+            {},
+          );
+
+          await start(input, host);
+
+          const observing = await until(host, "observe");
+
+          const withoutLater = withExecutors(host, controlled.executor());
+
+          const recorded = await step(observing.ticket, withoutLater);
+
+          expectHarnessAttempts((await read(withoutLater)).progress.attempts, [
+            {
+              _tag: "done",
+              stageId: "STAGE-first",
+            },
+          ]);
+
+          await expectSubstitutesDenied(recorded, [withoutLater]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
     "send nothing when an optional native grant is revoked while the submission is claimed",
     /** A name negotiated as enabled must still be granted when the prompt is claimed. */
     async function revokeOptionalGrantAtClaim() {
@@ -4970,6 +5021,75 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
 /** Refuse the plan under current policy. */
 function refuseAdmission() {
   return false;
+}
+
+/**
+ * Keep accepted work running until an interrupt reaches the runtime, and record every interrupt.
+ * The controlled runtime otherwise completes a prompt at once, which leaves nothing to stop.
+ */
+function runningUntilCancelled(registration: Registration<Executor>) {
+  const { bind } = registration.implementation;
+
+  const interrupted: string[] = [];
+
+  /** Bind the original services and replace only their reconciliation and cancellation. */
+  function bindRunning(...[place, permit]: Parameters<Executor["bind"]>) {
+    const bound = bind(place, permit);
+
+    /** Wrap the two services that decide whether work still needs an interrupt. */
+    const services = Effect.gen(function* () {
+      const context = yield* ServiceLayer.build(bound);
+
+      const { reconcile } = Context.get(context, Reconciliation);
+
+      const { cancel } = Context.get(context, Cancellation);
+
+      /** Answer as the original runtime only after the work has been interrupted. */
+      function reconcileInterrupted(...[work]: Parameters<typeof reconcile>) {
+        if (interrupted.includes(work.session)) {
+          return reconcile(work);
+        }
+
+        return Effect.succeed({
+          state: "running" as const,
+        });
+      }
+
+      /** Record the interrupt before the original runtime accepts it. */
+      function recordInterrupt(...[work]: Parameters<typeof cancel>) {
+        interrupted.push(work.session);
+
+        return cancel(work);
+      }
+
+      return context.pipe(
+        Context.add(Reconciliation, {
+          reconcile: reconcileInterrupted,
+        }),
+        Context.add(Cancellation, {
+          cancel: recordInterrupt,
+        }),
+      );
+    });
+
+    return ServiceLayer.effectContext(services);
+  }
+
+  /** Count the interrupts that reached the runtime so far. */
+  function interrupts() {
+    return interrupted.length;
+  }
+
+  return {
+    registration: {
+      ...registration,
+      implementation: {
+        ...registration.implementation,
+        bind: bindRunning,
+      },
+    },
+    interrupts,
+  };
 }
 
 /** Register one sample implementation and record every call that reaches it. */
@@ -5612,16 +5732,18 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
     },
   ] as const)(
     "stop and drain a run whose later tool was removed when $ending",
-    /** A missing later tool holds a live run, but cannot keep an ending run from stopping. */
+    /** A missing later tool ends neither the watch on a submitted prompt nor the ability to stop. */
     async function stopWithoutLaterTool({ condition, admitted, stop }) {
       await fixture(
-        /** Remove the tool during observation, end the run, then drain on the reduced host. */
+        /** Watch the prompt without the tool, end the run, then drain on the reduced host. */
         async function endAndDrain(service) {
           const controlled = controlledRuntime();
 
+          const runtime = runningUntilCancelled(controlled.executor());
+
           const digest = countedDigest(builtinDigest);
 
-          const reduced = controlledHost(service.options, controlled.executor());
+          const reduced = controlledHost(service.options, runtime.registration);
 
           const host = toolHost(reduced, [digest.registration], "builtin-digest");
 
@@ -5629,8 +5751,12 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
 
           const observing = await until(host, "observe");
 
-          // While the run may still continue, the missing tool only holds it.
-          await expectToolSubstitutesDenied(observing.ticket, [reduced]);
+          // The submitted prompt is still working, so the missing later tool must not hold it.
+          expectHarnessTicket(await step(observing.ticket, reduced), observing.ticket);
+
+          expectHarnessTicket(await step(observing.ticket, reduced), observing.ticket);
+
+          expectServiceCount(runtime.interrupts(), 0);
 
           if (condition) {
             await database().runPromise(stopCondition(condition));
@@ -5668,7 +5794,59 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
             },
           ]);
 
+          expectServiceCount(runtime.interrupts(), 1);
+
           expectRecorded(digest.calls, []);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "record a finished prompt without the later tool, then hold the run",
+    /** The agent's result is saved, but the check is reserved only where its tool exists. */
+    async function holdAfterFinishedPrompt() {
+      await fixture(
+        /** Record the finished prompt without the tool, then finish the run with it. */
+        async function recordThenHold(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const host = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          const recorded = await step(observing.ticket, reduced);
+
+          expectHarnessAttempts((await read()).progress.attempts, [
+            {
+              _tag: "done",
+              stageId: agent.id,
+            },
+          ]);
+
+          await expectToolSubstitutesDenied(recorded, [reduced]);
+
+          expectRecorded(digest.calls, []);
+
+          expectHarnessState(await read(), {
+            spent: 1,
+          });
+
+          await until(host, "succeeded");
+
+          expectRecorded(digest.calls, ["reply"]);
 
           expectEffects(
             await database().runPromise(countEffects(controlled, service)),
