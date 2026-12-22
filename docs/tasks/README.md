@@ -101,12 +101,31 @@ to the original design input, not a future commit containing its own hash.
 ## Serial execution
 
 The [loop](../../.agents/skills/tessera-loop/SKILL.md) uses one controller,
-one active issue and an external wake-up in the same session. Avoid concurrent
+one active issue, or an [approved pair](#two-tasks-at-once), and an external
+wake-up in the same session. Avoid concurrent
 controllers: labels are recovery markers, not distributed locks. Fetch origin
 before selection. Read live blockers and child completion edges; stop on
 cycles, missing mappings or truncated relations. A closed prerequisite also
 needs passing evidence on one published revision. Check the report and its
 meaning during review.
+
+### Two tasks at once
+
+The owner can approve one pair of open tasks to run side by side. Record the pair
+on both issues and add `parallel:approved` to each. Without that label on both, a
+second claim is an error. A third task never joins.
+
+Before asking for approval, check that neither task depends on the other and
+compare their `outputs`. Prefer pairs with no code in common and name any shared
+file on both issues. During the work:
+
+- Start the second task with a direct request such as `loop #74`. Each task then
+  resumes under its own number.
+- Give each task its own worktree, with one writer in it.
+- Take turns for the shared steps: the PostgreSQL run, `docs/reports.json`, commits
+  to `main` and pushes. Before the later task lands, move it onto the new `main` and
+  repeat its checks there.
+- Remove the label when either task closes or the owner withdraws approval.
 
 ### Queue selectors
 
@@ -147,7 +166,8 @@ Keep the original selector for every claim check, resume and subsequent
 iteration. `remaining` counts unfinished matches. An active claim takes
 precedence over priority. If outside the selection, it returns `blocked`
 with `activeIssue` even for zero matches. Reconcile ownership before proceeding.
-Multiple active claims are an error. `done` means the selected scope is complete.
+Multiple active claims are an error unless they are an
+[approved pair](#two-tasks-at-once). `done` means the selected scope is complete.
 Stop after one issue for `loop #90`. Never widen an empty or blocked selection.
 
 Use `status:active` while working. To defer a task, document the blocker and

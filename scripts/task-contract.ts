@@ -901,6 +901,16 @@ function taskSelection(
     return best;
   }
 
+  /** The owner allowed this task to run beside another one. */
+  function mayRunBeside(task: Contract) {
+    return labeled(issueFor(task), "parallel:approved");
+  }
+
+  /** Two tasks may be open at once only if the owner approved both. A third never fits. */
+  function isApprovedPair(tasks: readonly Contract[]) {
+    return tasks.length === 2 && tasks.every(mayRunBeside);
+  }
+
   /** Stop on conflicting ownership before choosing or declaring the selected queue done. */
   function choose(tasks: readonly Contract[]) {
     /** Look outside the filter to prevent concurrent claims. */
@@ -910,7 +920,7 @@ function taskSelection(
 
     const claims = activeClaims();
 
-    if (claims.length > 1) {
+    if (claims.length > 1 && !isApprovedPair(claims)) {
       throw Error("Multiple active tasks");
     }
 
@@ -921,18 +931,27 @@ function taskSelection(
 
     const remaining = unfinishedTasks();
 
+    /** A request resumes its own claim and leaves the other one of a pair alone. */
+    function isRequested(claim: Contract) {
+      return remaining.includes(claim);
+    }
+
+    const requested = claims.filter(isRequested);
+
+    const ready = highestPriority(requested.length ? requested : remaining);
+
     const [claim] = claims;
 
-    /** A different queue cannot displace an existing writer, even with no matches. */
+    /** A different queue cannot displace an existing writer, unless it starts the approved second task. */
     function isOutsideQueue(candidate: Contract | undefined): candidate is Contract {
-      return candidate !== undefined && !remaining.includes(candidate);
+      const startsPair = ready !== undefined && isApprovedPair([...claims, ready]);
+
+      return candidate !== undefined && requested.length === 0 && !startsPair;
     }
 
     if (isOutsideQueue(claim)) {
       return outsideQueue(remaining.length, issueFor(claim).number);
     }
-
-    const ready = highestPriority(claim ? claims : remaining);
 
     if (!ready) {
       return remaining.length ? blockedTasks(remaining.length) : noRemainingTasks();
@@ -940,7 +959,7 @@ function taskSelection(
 
     const details = claimDetails(ready, issueFor(ready), remaining.length);
 
-    return claim ? resumedTask(details) : availableTask(details);
+    return requested.length ? resumedTask(details) : availableTask(details);
   }
 
   return choose;

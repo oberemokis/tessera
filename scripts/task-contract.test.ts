@@ -700,6 +700,75 @@ test(
 );
 
 test(
+  "a second task starts beside an active one only if the owner approved both",
+  /** Each task of the pair keeps its own claim, and no third task can join them. */
+  function allowApprovedPair() {
+    const { select, first, second, proposal } = proposalQueue();
+
+    first.labels.nodes.pop();
+
+    first.labels.nodes.push({
+      name: "status:active",
+    });
+
+    const held = {
+      state: "blocked",
+      activeIssue: 1,
+      remaining: 1,
+    };
+
+    expectSelection(select("#3"), held);
+
+    first.labels.nodes.push({
+      name: "parallel:approved",
+    });
+
+    expectSelection(select("#3"), held);
+
+    proposal.labels.nodes.push({
+      name: "parallel:approved",
+    });
+
+    expectSelection(select("#3"), {
+      state: "ready",
+      number: 3,
+      remaining: 1,
+    });
+
+    proposal.labels.nodes.push({
+      name: "status:active",
+    });
+
+    for (const number of [1, 3]) {
+      expectSelection(select(`#${number}`), {
+        state: "resume",
+        number,
+        remaining: 1,
+      });
+    }
+
+    second.blockedBy.nodes.pop();
+
+    second.labels.nodes.push({
+      name: "parallel:approved",
+    });
+
+    expectSelection(select("#2"), held);
+
+    second.labels.nodes.push({
+      name: "status:active",
+    });
+
+    /** Three approved claims are still one too many. */
+    function thirdClaim() {
+      return select("#3");
+    }
+
+    expectContractError(Result.try(thirdClaim), /Multiple active/);
+  },
+);
+
+test(
   "a priority filter includes only explicitly labelled planned work",
   /** The higher ranked issue outside the filter cannot replace a blocked match. */
   function filterPriorities() {

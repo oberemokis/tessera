@@ -6,7 +6,8 @@ description: "Run or resume an explicitly authorized serial Tessera delivery que
 # Serial delivery loop
 
 Use one controller session per checkout. A timer only wakes that session. Never
-dispatch parallel writers. Before each iteration confirm authorization, branch,
+dispatch parallel writers to one worktree. Work on two tasks at once only as an
+[approved pair](../../../docs/tasks/README.md#two-tasks-at-once). Before each iteration confirm authorization, branch,
 origin, clean ownership and current remote refs. Stop on revoked authorization.
 Read [queue rules](../../../docs/tasks/README.md#serial-execution).
 Record [queue authorization](../tessera-git/SKILL.md#queue-authorization)
