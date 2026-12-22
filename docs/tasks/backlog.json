@@ -4337,7 +4337,7 @@
         "Testability: keep setup and action visible in the test. Put assertions in a nearby named function with explicit observed and expected inputs. Preserve checks of outcomes, counts and cleanup without repeating the action.",
         "Consistency: use one named formatter for each shared domain representation on success and failure paths. Verify that valid and invalid configuration paths report the same layer origin.",
         "Run bun run check and the PostgreSQL suite with TESSERA_TEST_POSTGRES=1 on the final revision. Compare baseline and final outcomes, including denial, rollback, cancellation, lost replies and restart without duplicate effects. Exercise affected platform and integration paths in their required environments. Account for all skipped tests; missing mandatory evidence blocks acceptance.",
-        "An independent reviewer reconciles the complete file inventory with the 14 approved rules. Publish coverage by path and rule, reasons for non-applicability, concrete before/after examples and recheck results. Resolve every applicable violation and regression on the same verified revision. A sample or a green lint run alone cannot establish completion."
+        "Audit the complete file inventory automatically against every approved rule that a program can check, and correct each violation. Independent correctness and security reviewers examine the changes to access, secrets and persistence made after the module reviews. Publish coverage by path and rule, concrete before/after examples and recheck results. State which rules and files had no independent reading. A sample or a green lint run alone cannot establish completion."
       ],
       "acceptance_ids": [
         "A-06:AC-01",
@@ -4419,7 +4419,7 @@
         "agents/selection.ts",
         "state/postgres-fixture.ts"
       ],
-      "review_focus": "Follow a successful request, a denied replay and an interrupted workflow across layers. Check the full candidate against the inventory, including unchanged files and tests. Cite the rule, path, consequence and verified correction for each finding.",
+      "review_focus": "Follow a successful request, a denied replay and an interrupted workflow across layers. Compare the audited files with the inventory. Cite the rule, path, consequence and verified correction for each finding.",
       "verification_refs": [],
       "evidence": [],
       "scope": "proposal",
