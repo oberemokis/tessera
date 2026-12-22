@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { Effect, type Scope, Struct } from "effect";
 import type { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
+import { fixture } from "./api/local-fixture.ts";
+import { serveLocal } from "./api/local-server.ts";
 import type { Ticket } from "./core/guided.ts";
 import {
   control,
@@ -575,6 +578,126 @@ const verifyEvidence = Effect.gen(function* () {
 
   yield* invoke(lead.server, evidence, 4, "missing");
 });
+
+/** Remove the endpoint directory after its server has stopped. */
+function removePlace(place: Awaited<ReturnType<typeof fixture>>) {
+  return Effect.sync(place.remove);
+}
+
+const receipt = {
+  requestId: start.requestId,
+  ticket: {
+    ...Struct.pick(start, ["projectId", "runId", "executionId"]),
+    digest: "a".repeat(64),
+    cursor: 1,
+  },
+};
+
+/** Answer every start request with the receipt bytes supplied by the scenario. */
+const serveReceipt = Effect.fn(function* (sent: (wire: Buffer) => Buffer) {
+  const { settings } = yield* Effect.acquireRelease(Effect.promise(fixture), removePlace);
+
+  const requests: string[] = [];
+
+  const server = yield* serveLocal(
+    settings,
+    /** Record the request, then declare the whole receipt whatever bytes are sent. */
+    async function answerStart(request, response) {
+      requests.push(await text(request));
+
+      const wire = Buffer.from(JSON.stringify(receipt));
+
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": wire.length,
+        connection: "close",
+      });
+
+      response.end(sent(wire));
+    },
+  );
+
+  return {
+    server,
+    requests,
+    ipc: {
+      ...server,
+      socket: server.path,
+    },
+  };
+});
+
+/** Require the number of start requests that reached the server so far. */
+function expectRequestCount(observed: readonly string[], expected: number) {
+  expect(observed).toHaveLength(expected);
+}
+
+/** Verify a whole IPC receipt needs one request and a missing endpoint never reaches TCP. */
+const verifyWholeReceipt = Effect.gen(function* () {
+  const { server, requests, ipc } = yield* serveReceipt(
+    /** Send the declared receipt in full. */
+    function sendWhole(wire) {
+      return wire;
+    },
+  );
+
+  /** The CLI prints the receipt exactly as the server sent it. */
+  function expectPrintedReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectPrintedReceipt(yield* invoke(ipc, begin), receipt);
+
+  expectRequestCount(requests, 1);
+
+  const absent = {
+    ...server,
+    socket: missingSocket(server.path),
+  };
+
+  yield* invoke(absent, begin, 1, "unavailable");
+
+  expectRequestCount(requests, 1);
+});
+
+/** Verify a receipt without its last byte fails after one identical retry and prints nothing. */
+const verifyTruncatedReceipt = Effect.gen(function* () {
+  const { requests, ipc } = yield* serveReceipt(
+    /** Withhold one declared byte on every attempt. */
+    function withholdLastByte(wire) {
+      return wire.subarray(0, -1);
+    },
+  );
+
+  yield* invoke(ipc, begin, 1, "unavailable");
+
+  expectRequestCount(requests, 2);
+
+  /** The retry repeats the same command identity, so the server can recognize a committed command. */
+  function expectSameCommand(observed: unknown, expected: unknown) {
+    expect(observed).toBe(expected);
+  }
+
+  expectSameCommand(requests[1], requests[0]);
+});
+
+test(
+  "accept a whole IPC receipt after one request and never fall back to TCP",
+  /** The CLI finishes on a whole receipt even though the Windows relay then disconnects. */
+  function acceptWholeIpcReceipt() {
+    return Effect.runPromise(Effect.scoped(verifyWholeReceipt));
+  },
+  20000,
+);
+
+test(
+  "fail after one identical retry when an IPC receipt lacks its last byte",
+  /** The CLI reports a truncated receipt as unavailable instead of printing part of it. */
+  function rejectTruncatedIpcReceipt() {
+    return Effect.runPromise(Effect.scoped(verifyTruncatedReceipt));
+  },
+  20000,
+);
 
 postgresSuite(
   "Terminal commands over the local API",

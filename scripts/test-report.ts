@@ -15,6 +15,11 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image",
   ],
   ["checks a denied sandbox write before host execution", "TESSERA_TEST_SANDBOX=1 on macOS"],
+  ["a Windows pipe in service admits only its owner and no second listener", "Windows"],
+  [
+    "a network logon of the Windows pipe owner is denied",
+    "TESSERA_TEST_OWNER_PASSWORD with the current user's password on Windows",
+  ],
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */

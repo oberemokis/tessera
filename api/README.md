@@ -28,6 +28,11 @@ Scope exit disconnects clients and releases the port last.
   logons. It relays one connection at a time to the same loopback listener.
   Rotation interrupts the relay even if its client has stopped reading.
   Losing the helper disables authentication. Start a fresh scope to recover.
+  The relay keeps one pipe instance and disconnects it after each exchange,
+  so a client that reads on gets `EPIPE` instead of an end of stream. Decide
+  by HTTP framing: stop at the declared length or final chunk, and treat an
+  earlier `EPIPE` as a lost response. A response without either, such as the
+  400 for a malformed request, cannot be confirmed as whole over the pipe.
 
 The handle supplies `origin`, an IPC `path` and a redacted `token`. Share
 these in memory with trusted clients. Send exactly one

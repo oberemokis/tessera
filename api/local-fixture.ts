@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Redacted } from "effect";
 import { serveLocal, type LocalServer } from "./local-server.ts";
+import { type Exchange, receive } from "./response-fixture.ts";
 
 /** Close the server and reject the promise if shutdown fails. */
 export function stop(server: Server) {
@@ -247,20 +248,26 @@ export async function connect(server: LocalServer, options: Request = {}) {
   return socket;
 }
 
-/** Return an effect that retrieves the local request's numeric HTTP status. */
-export function status(server: LocalServer, options?: Request) {
+/** Send a GET request and return its raw response with the event that ended the connection. */
+export function exchange(server: LocalServer, options?: Request) {
   return Effect.promise(
-    /** Read the entire socket response and extract its numeric HTTP status. */
-    async function readResponseStatus() {
-      const socket = await connect(server, options);
-
-      let response = "";
-
-      for await (const chunk of socket) {
-        response += chunk;
-      }
-
-      return Number(response.split(" ")[1]);
+    /** Collect the response on the connection that carried its request. */
+    async function readExchange() {
+      return receive(await connect(server, options));
     },
   );
+}
+
+/** Return the numeric HTTP status of a whole response. A response cut short fails the test. */
+export function status(server: LocalServer, options?: Request) {
+  return exchange(server, options).pipe(Effect.map(completeStatus));
+}
+
+/** Extract the status only after the whole response has arrived. */
+function completeStatus({ bytes, terminal }: Exchange) {
+  if (terminal !== "complete") {
+    throw Error("Response cut short: " + terminal);
+  }
+
+  return Number(bytes.toString("latin1").split(" ")[1]);
 }

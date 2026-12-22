@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -10,12 +11,24 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it } from "@effect/vitest";
-import { Effect, Result } from "effect";
-import { bearer, connect, fixture, leaveSocket, open, status, stop } from "./local-fixture.ts";
+import { Effect, Result, Schema as S } from "effect";
+import {
+  bearer,
+  connect,
+  exchange,
+  fixture,
+  leaveSocket,
+  open,
+  status,
+  stop,
+} from "./local-fixture.ts";
 import { serveLocal, type LocalServer, type LocalServerError } from "./local-server.ts";
+import { type Exchange, receive, splitResponse } from "./response-fixture.ts";
 
 /** Identify the process owner on platforms that expose Unix user IDs. */
 type EffectiveUserId =
@@ -195,17 +208,40 @@ function revokeStream(
 
     expectSuccessfulStreamStart(String(chunk), "200 OK");
 
-    const closed = once(stream, "close");
+    const closed = receive(stream);
 
     yield* server.rotate();
 
-    yield* Effect.promise(
+    const { terminal } = yield* Effect.promise(
       /** Wait for the original stream to close after credential rotation. */
       function awaitStreamClosure() {
         return closed;
       },
     );
+
+    expectSeveredConnection(terminal, severed(transport));
   });
+}
+
+/** Name the event that a client sees when the server cuts its connection. */
+function severed(
+  transport:
+    /** Loopback sockets end in order on every platform. */
+    | "tcp"
+    /** The Windows relay disconnects its pipe instance instead of closing it. */
+    | "ipc",
+) {
+  return transport === "ipc" && onWindows ? "EPIPE" : "end";
+}
+
+/**
+ * Check that the server cut a connection, rather than finishing its response or letting it time out.
+ * @param observed - Terminal event recorded by the client.
+ * @param expected - Event for the platform and transport.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectSeveredConnection(observed: string, expected: string) {
+  expect(observed).toBe(expected);
 }
 
 it.effect(
@@ -257,6 +293,9 @@ function expectTokenAbsentFromJson(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
 }
 
+// Exceed both the pipe buffer and the relay's TCP buffer.
+const blockedLength = 8 * 1024 * 1024;
+
 /** Provide a server and a signal that its large response write has begun. */
 function blockedResponse() {
   const started = Promise.withResolvers<void>();
@@ -266,8 +305,7 @@ function blockedResponse() {
     /** Queue 8 MiB and signal the write for the blocked route; return 204 elsewhere. */
     function serveBlockingResponse(request, response) {
       if (request.url === "/blocked") {
-        // Exceed both the pipe buffer and the relay's TCP buffer.
-        response.end(Buffer.alloc(8 * 1024 * 1024));
+        response.end(Buffer.alloc(blockedLength));
 
         started.resolve();
 
@@ -291,30 +329,9 @@ it.effect(
     return Effect.gen(
       /** Pause the reader, rotate credentials during the large write, and retry over IPC. */
       function* pauseReaderDuringRotation() {
-        const { server, writing } = blockedResponse();
-
-        const local = yield* server;
-
-        const client = yield* Effect.promise(
-          /** Connect over IPC to request the server's large response. */
-          function requestBlockedIpcResponse() {
-            return connect(local, {
-              target: "/blocked",
-              transport: "ipc",
-            });
-          },
-        );
-
-        client.pause();
+        const { local, client, stalled } = yield* stallIpcClient();
 
         try {
-          yield* Effect.promise(
-            /** Wait for the server to signal that the large write has started. */
-            function awaitLargeResponseWrite() {
-              return writing;
-            },
-          );
-
           yield* local.rotate();
 
           expectResponseStatus(
@@ -323,9 +340,273 @@ it.effect(
             }),
             204,
           );
+
+          const { bytes, terminal } = yield* resumeStalled(client, stalled);
+
+          expectSeveredConnection(terminal, severed("ipc"));
+
+          expectWithheldBytes(bytes.length, blockedLength);
         } finally {
           client.destroy();
         }
+      },
+    );
+  },
+);
+
+/** Pause an IPC client once the server has queued a response larger than every buffer. */
+function stallIpcClient() {
+  return Effect.gen(function* () {
+    const { server, writing } = blockedResponse();
+
+    const local = yield* server;
+
+    const client = yield* Effect.promise(
+      /** Connect over IPC to request the server's large response. */
+      function requestBlockedIpcResponse() {
+        return connect(local, {
+          target: "/blocked",
+          transport: "ipc",
+        });
+      },
+    );
+
+    client.pause();
+
+    const stalled = receive(client);
+
+    yield* Effect.promise(
+      /** Wait for the server to signal that the large write has started. */
+      function awaitLargeResponseWrite() {
+        return writing;
+      },
+    );
+
+    return {
+      local,
+      client,
+      stalled,
+    };
+  });
+}
+
+/** Let a stalled client read what is left and wait until its connection has ended. */
+function resumeStalled(client: Socket, stalled: Promise<Exchange>) {
+  return Effect.promise(
+    /** Drain the client only now, after the server has cut it off. */
+    function drainStalledClient() {
+      client.resume();
+
+      return stalled;
+    },
+  );
+}
+
+/**
+ * Check that a stalled client never received the whole response.
+ * @param observed - Bytes received before the connection ended.
+ * @param limit - Length of the body that the server queued.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectWithheldBytes(observed: number, limit: number) {
+  expect(observed).toBeLessThan(limit);
+}
+
+/** Fill a body with its own target, so bytes from another exchange are recognizable. */
+function markedBody(target: string) {
+  // The large body exceeds the 16 KiB pipe buffer and the 80 KiB copy buffer of the relay.
+  return Buffer.alloc(target.startsWith("/large/") ? 256 * 1024 : 64, target);
+}
+
+/** Record each dispatched target and answer it, withholding the last byte from cut targets. */
+function serveMarkedBodies(dispatched: string[]) {
+  return serveLocal(
+    context.settings,
+    /** Always declare the whole body, including when its last byte is withheld. */
+    function respondWithMarkedBody(request, response) {
+      const target = String(request.url);
+
+      dispatched.push(target);
+
+      const body = markedBody(target);
+
+      response.sendDate = false;
+
+      response.writeHead(200, {
+        "content-length": body.length,
+      });
+
+      response.end(target.startsWith("/cut/") ? body.subarray(0, -1) : body);
+    },
+  );
+}
+
+/** Request a marked body over IPC. */
+function requestMarkedBody(server: LocalServer, target: string) {
+  return exchange(server, {
+    transport: "ipc",
+    target,
+  });
+}
+
+/** Require the exact status line, headers and body with nothing before or after them. */
+function expectWholeResponse({ bytes, terminal }: Exchange, target: string) {
+  const body = markedBody(target);
+
+  const received = splitResponse(bytes);
+
+  /** The response ends by its declared length and carries only the headers set by the server. */
+  function expectResponseHead(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectResponseHead(
+    {
+      terminal,
+      head: received?.head.split("\r\n"),
+    },
+    {
+      terminal: "complete",
+      head: [
+        "HTTP/1.1 200 OK",
+        "cache-control: no-store",
+        `content-length: ${body.length}`,
+        "Connection: close",
+      ],
+    },
+  );
+
+  /** The body matches its target byte for byte. */
+  function expectMarkedBody(observed: unknown, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
+
+  expectMarkedBody(received?.body.equals(body), true);
+}
+
+/** Require one dispatch per request, in the order the clients connected. */
+function expectDispatchedTargets(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+it.effect(
+  "successive IPC clients each receive one whole response, even beyond the pipe buffer",
+  /** Every IPC response arrives once and unchanged, whatever its size. */
+  function deliverWholeResponsesOverIpc() {
+    return Effect.gen(
+      /** Alternate small and large responses on the same endpoint. */
+      function* alternateResponseSizes() {
+        const dispatched: string[] = [];
+
+        const server = yield* serveMarkedBodies(dispatched);
+
+        const targets = ["/small/a", "/large/b", "/small/c", "/large/d"];
+
+        for (const target of targets) {
+          expectWholeResponse(yield* requestMarkedBody(server, target), target);
+        }
+
+        expectDispatchedTargets(dispatched, targets);
+      },
+    );
+  },
+);
+
+it.effect(
+  "an IPC response without its last byte is never whole and leaves nothing for the next client",
+  /** A truncated IPC response ends as a cut connection, and the next client is unaffected. */
+  function reportTruncatedIpcResponse() {
+    return Effect.gen(
+      /** Withhold one declared byte and then serve another client. */
+      function* withholdLastByte() {
+        const server = yield* serveMarkedBodies([]);
+
+        const { bytes, terminal } = yield* requestMarkedBody(server, "/cut/a");
+
+        expectSeveredConnection(terminal, severed("ipc"));
+
+        /** Every byte except the withheld one arrives before the connection ends. */
+        function expectTruncatedBody(observed: unknown, expected: unknown) {
+          expect(observed).toEqual(expected);
+        }
+
+        expectTruncatedBody(splitResponse(bytes)?.body, markedBody("/cut/a").subarray(0, -1));
+
+        expectWholeResponse(yield* requestMarkedBody(server, "/small/b"), "/small/b");
+      },
+    );
+  },
+);
+
+it.effect(
+  "an IPC client that leaves early passes none of its response to the next client",
+  /** Bytes still queued for a departed client are discarded with its connection. */
+  function isolateDepartedIpcClient() {
+    return Effect.gen(
+      /** Leave after the first bytes of a large response, then read a small one. */
+      function* leaveDuringLargeResponse() {
+        const server = yield* serveMarkedBodies([]);
+
+        yield* Effect.promise(
+          /** Disconnect while most of the large response is still queued. */
+          async function abandonLargeResponse() {
+            const client = await connect(server, {
+              transport: "ipc",
+              target: "/large/a",
+            });
+
+            await once(client, "data");
+
+            client.destroy();
+          },
+        );
+
+        expectWholeResponse(yield* requestMarkedBody(server, "/small/b"), "/small/b");
+      },
+    );
+  },
+);
+
+/** Report why an endpoint refuses a new client. A connection would hang and fail the test. */
+function connectionRefusal(path: string) {
+  return Effect.promise(
+    /** Wait for the connection error instead of a successful connection. */
+    async function awaitConnectionError() {
+      const [error] = await once(createConnection(path), "error");
+
+      return error;
+    },
+  );
+}
+
+it.effect(
+  "shutdown releases IPC while a client has stopped reading",
+  /** A paused IPC reader cannot hold the endpoint after its server closes. */
+  function shutDownWithPausedIpcClient() {
+    return Effect.gen(
+      /** Close the server during a large write and then try its former endpoint. */
+      function* closeDuringLargeWrite() {
+        const { local, client, stalled } = yield* Effect.scoped(stallIpcClient());
+
+        const { bytes, terminal } = yield* resumeStalled(client, stalled);
+
+        /** The stopping relay may disconnect its pipe or exit and close it. */
+        function expectStoppedConnection(observed: string, expected: readonly string[]) {
+          expect(expected).toContain(observed);
+        }
+
+        expectStoppedConnection(terminal, ["end", severed("ipc")]);
+
+        expectWithheldBytes(bytes.length, blockedLength);
+
+        /** Nothing listens at the former endpoint. */
+        function expectReleasedEndpoint(observed: unknown, expected: object) {
+          expect(observed).toMatchObject(expected);
+        }
+
+        expectReleasedEndpoint(yield* connectionRefusal(local.path), {
+          code: "ENOENT",
+        });
       },
     );
   },
@@ -473,7 +754,149 @@ function expectStartupFailure(
   expect(observed).toBe(expected);
 }
 
-const unix = it.effect.runIf(process.platform !== "win32");
+const onWindows = process.platform === "win32";
+
+/** Extract the pipe name that .NET expects without its local prefix. */
+function pipeName(path: string) {
+  return path.slice("\\\\.\\pipe\\".length);
+}
+
+/** Inspect the pipe from a separate process that runs as the same user. */
+function probePipe(path: string) {
+  return Effect.promise(
+    /** Run the PowerShell probe and decode its single JSON line. */
+    async function runPipeProbe() {
+      const script = fileURLToPath(new URL("./owner-pipe-probe.ps1", import.meta.url));
+
+      const { stdout } = await promisify(execFile)("powershell.exe", [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        script,
+        pipeName(path),
+      ]);
+
+      return decodePipeReport(stdout);
+    },
+  );
+}
+
+const outcomes = S.Array(S.String);
+
+const decodePipeReport = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** User SID of the process that inspected the pipe. */
+      user: S.String,
+
+      /** Owner SID stored on the pipe. */
+      owner: S.String,
+
+      /** Every access rule stored on the pipe, in evaluation order. */
+      rules: S.Array(S.String),
+
+      /** Result of claiming the live name and of adding an instance to it. */
+      live: outcomes,
+
+      /** Results of the same two attempts on an unused name. */
+      free: outcomes,
+
+      /** Results of opening the pipe under fresh logons, when the owner's password is available. */
+      logons: S.optional(
+        S.Struct({
+          /** Outcome for an interactive logon of the owner. */
+          interactive: S.String,
+
+          /** Outcome for a network logon of the owner. */
+          network: S.String,
+        }),
+      ),
+    }),
+  ),
+);
+
+it.effect.runIf(onWindows)(
+  "a Windows pipe in service admits only its owner and no second listener",
+  /** The same pipe instance keeps its access rules and its name after serving and rotating. */
+  function keepOwnerPipeExclusive() {
+    return Effect.gen(
+      /** Inspect the pipe after an exchange and a rotation, then use it again. */
+      function* inspectPipeInService() {
+        const server = yield* open(context.settings);
+
+        expectResponseStatus(yield* status(server, { transport: "ipc" }), 200);
+
+        yield* server.rotate();
+
+        const { user, owner, rules, live, free } = yield* probePipe(server.path);
+
+        /** Only the current user is allowed, and network logons are denied first. */
+        function expectOwnerOnlyAccess(observed: unknown, expected: unknown) {
+          expect(observed).toEqual(expected);
+        }
+
+        expectOwnerOnlyAccess(
+          {
+            owner,
+            rules,
+          },
+          {
+            owner: user,
+            rules: ["Deny S-1-5-2 FullControl", `Allow ${user} FullControl`],
+          },
+        );
+
+        /** Both attempts work on an unused name, so their failure here protects the live one. */
+        function expectAcceptedListeners(observed: readonly string[], expected: readonly string[]) {
+          expect(observed).toEqual(expected);
+        }
+
+        expectAcceptedListeners(free, ["accepted", "accepted"]);
+
+        /** Neither a first instance nor an additional one can share the live name. */
+        function expectRefusedListener(observed: readonly string[], unexpected: string) {
+          expect(observed).toHaveLength(2);
+
+          expect(observed).not.toContain(unexpected);
+        }
+
+        expectRefusedListener(live, "accepted");
+
+        expectResponseStatus(yield* status(server, { transport: "ipc" }), 200);
+      },
+    );
+  },
+  30000,
+);
+
+it.effect.runIf(onWindows && Boolean(process.env.TESSERA_TEST_OWNER_PASSWORD))(
+  "a network logon of the Windows pipe owner is denied",
+  /** The owner's identity alone does not admit a remote session. */
+  function denyOwnerNetworkLogon() {
+    return Effect.gen(
+      /** Open the pipe as the same user through an interactive and a network logon. */
+      function* compareOwnerLogons() {
+        const server = yield* open(context.settings);
+
+        const { logons } = yield* probePipe(server.path);
+
+        /** The interactive control shows that the password and the pipe both work. */
+        function expectNetworkDenial(observed: unknown, expected: unknown) {
+          expect(observed).toEqual(expected);
+        }
+
+        expectNetworkDenial(logons, {
+          interactive: "accepted",
+          network: "UnauthorizedAccessException",
+        });
+      },
+    );
+  },
+  30000,
+);
+
+const unix = it.effect.runIf(!onWindows);
 
 unix(
   "two recoveries of a stale endpoint leave one live private socket",

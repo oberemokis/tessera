@@ -43,6 +43,8 @@ function Wait-ForDrain {
 
 # Settle all previous operations before accepting another connection.
 function Stop-Copy([Threading.Tasks.Task[]] $pending) {
+    # The client sees EPIPE even after a whole response. Closing the handle would signal
+    # an end of stream but release the only instance, and with it the endpoint's name.
     $pipe.Disconnect()
 
     # Do not let an outstanding operation consume the next client's bytes.
