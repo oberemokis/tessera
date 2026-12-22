@@ -127,7 +127,7 @@ type Options = {
 };
 
 /** Text with at least one visible character. */
-const text = S.NonEmptyString.check(S.isPattern(/\S/u));
+export const text = S.NonEmptyString.check(S.isPattern(/\S/u));
 
 /** One line that the reviewing agent cites as a reason. */
 const Citation = S.Struct({
@@ -152,7 +152,7 @@ const Citation = S.Struct({
 });
 
 /** The file that the reviewing agent writes. */
-const Decision = S.Struct({
+export const Decision = S.Struct({
   /** Digest of the proposal that the agent reviewed. */
   proposal: text,
 
@@ -170,7 +170,7 @@ const Decision = S.Struct({
 type Evidence = Required<typeof Citation.Type>;
 
 /** The final version next to the original suggestion and the reasons. */
-type Release = {
+export type Release = {
   /** How the version relates to the suggestion. */
   outcome: Outcome;
 
@@ -223,7 +223,7 @@ const requireInstalled = createRequire(import.meta.url);
 const plugin = "@release-it/conventional-changelog";
 
 /** The installed release-it, started without the settings files of a foreign directory. */
-const installedTool: readonly string[] = [
+export const installedTool: readonly string[] = [
   process.execPath,
   ...launchArguments,
   fileURLToPath(new URL("../node_modules/release-it/bin/release-it.js", import.meta.url)),
@@ -263,7 +263,7 @@ const givenRepository = {
  * @param value Output of another program, possibly with line breaks and control characters.
  * @returns At most 500 characters, with every run of blanks and control characters as one space.
  */
-function oneLine(value: string) {
+export function oneLine(value: string) {
   return value
     .replace(/[\s\p{Cc}]+/gu, " ")
     .trim()
@@ -275,7 +275,7 @@ function oneLine(value: string) {
  * @param error Anything that a `throw` can carry.
  * @returns The message of an error, or the value itself as text.
  */
-function messageOf(error: unknown) {
+export function messageOf(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -290,11 +290,14 @@ function explainFailure({ error, signal, status, stderr }: SpawnSyncReturns<stri
 }
 
 /** Read the environment at call time, because callers may change it while the process runs. */
-function sourceEnvironment(): NodeJS.ProcessEnv {
+export function sourceEnvironment(): NodeJS.ProcessEnv {
   return {
     ...process.env,
     ...givenRepository,
     ...strictGit,
+    // Even a local Git call can run the user's hooks, which have no use for a token.
+    GITHUB_TOKEN: undefined,
+    GH_TOKEN: undefined,
   };
 }
 
@@ -320,7 +323,7 @@ function runGit(directory: string, args: readonly string[], env: NodeJS.ProcessE
 }
 
 /** Run Git and return its exact output. A failure keeps Git's own message. */
-function git(directory: string, args: readonly string[], env = sourceEnvironment()) {
+export function git(directory: string, args: readonly string[], env = sourceEnvironment()) {
   const result = runGit(directory, args, env);
   if (result.status !== 0) {
     throw Error(`git ${args[0]} failed: ${explainFailure(result)}`);
@@ -330,7 +333,7 @@ function git(directory: string, args: readonly string[], env = sourceEnvironment
 }
 
 /** Ask Git for something that may not exist. A failure gives undefined. */
-function findWithGit(directory: string, args: readonly string[]) {
+export function findWithGit(directory: string, args: readonly string[]) {
   const { status, stdout } = runGit(directory, args, sourceEnvironment());
 
   return status === 0 ? stdout : undefined;
@@ -345,7 +348,7 @@ function requireCompleteHistory(root: string) {
 }
 
 /** Turn any commit name into its full SHA. */
-function resolveCommit(root: string, name: string) {
+export function resolveCommit(root: string, name: string) {
   const request = ["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`];
 
   const sha = findWithGit(root, request)?.trim() ?? "";
@@ -377,12 +380,12 @@ function compareVersions(left: string, right: string) {
 }
 
 /** Recognize a stable release among all tag names. */
-function isReleaseTag(name: string) {
+export function isReleaseTag(name: string) {
   return releaseTag.test(name);
 }
 
 /** Drop the leading `v` of a release tag. */
-function versionOf(tag: string) {
+export function versionOf(tag: string) {
   return tag.slice(1);
 }
 
@@ -426,7 +429,7 @@ function parseCommit(record: string) {
 }
 
 /** List the whole range. Following only first parents would hide merged work. */
-function listCommits(root: string, base: string, candidate: string) {
+export function listCommits(root: string, base: string, candidate: string) {
   const order = ["--topo-order", "--reverse"];
 
   // Personal log settings could otherwise add signatures or change the encoding.

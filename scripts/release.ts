@@ -1,0 +1,2657 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { text as readText } from "node:stream/consumers";
+import { Schema as S } from "effect";
+import { jsonDigest, sha256 } from "../digest.ts";
+import manifest from "../package.json" with { type: "json" };
+import {
+  decide,
+  Decision,
+  findWithGit,
+  git,
+  installedTool,
+  isReleaseTag,
+  listCommits,
+  messageOf,
+  oneLine,
+  type Proposal,
+  propose,
+  type Release,
+  resolveCommit,
+  sourceEnvironment,
+  text,
+  versionOf,
+} from "./release-version.ts";
+import { accountTests, isComplete, type TestAccount, TestReport } from "./test-report.ts";
+
+/** Settings that a caller may leave out. */
+type Options = {
+  /** Base address of the GitHub API, `https://api.github.com` by default. */
+  api?: string;
+
+  /** Directory for saved previews, outside the repository. The user's state directory by default. */
+  state?: string;
+
+  /** Command that replaces the installed release-it, placed before the flags. */
+  tool?: readonly string[];
+
+  /** Clock for the changelog date, the current time by default. */
+  now?: Date;
+};
+
+/** The same settings with every default filled in. */
+type Settings = Required<Options>;
+
+/** The GitHub Release of the tag that the range starts from. */
+type BaseRelease = {
+  /** Title of the release, or its tag if GitHub has no title. */
+  name: string;
+
+  /** Address of the release page. */
+  url: string;
+};
+
+/** A checkout that is ready for a decision, with the facts that the agent reviews. */
+type Reviewable = {
+  /** Whether the range has anything to release. */
+  state:
+    /** The range has commits, so the agent can decide on a version. */
+    | "ready"
+    /** HEAD is the last release. */
+    | "no-release";
+
+  /** Owner and name of the GitHub repository. */
+  repository: string;
+
+  /** The only branch that releases start from. */
+  branch: "main";
+
+  /** Full SHA of HEAD, equal to main at GitHub. */
+  source: string;
+
+  /** Release of the base tag, or null if the tag has none. */
+  release: BaseRelease | null;
+
+  /** Suggested version with its inputs. */
+  proposal: Proposal;
+};
+
+/** An approved release that has not reached GitHub completely. */
+type Unfinished = {
+  /** Tells this result from a checkout that is ready. */
+  state: "unfinished";
+
+  /** Digest that completes the publication. */
+  approval: string;
+
+  /** Version of the unfinished release. */
+  version: string;
+
+  /** Tag of the unfinished release. */
+  tag: string;
+};
+
+/** What `prepare` found. */
+type Preparation =
+  /** Nothing is in the way of a decision. */
+  | Reviewable
+  /** An earlier publication has to be completed first. */
+  | Unfinished;
+
+/** One commit of the range. */
+type RangeCommit = {
+  /** Full commit SHA. */
+  commit: string;
+
+  /** First paragraph of the message on one line. */
+  subject: string;
+};
+
+/** Outcome of the full check inside the clone. */
+type Checks = {
+  /** Whether the release may be approved. */
+  state:
+    /** The check succeeded, its report is complete and the clone did not change. */
+    | "passed"
+    /** At least one of these conditions does not hold. */
+    | "failed";
+
+  /** Counts from the test report, or null without a readable report. */
+  account: TestAccount | null;
+
+  /** File with the complete output of the check. */
+  log: string;
+};
+
+/** Everything that a person approves before the release. */
+type Preview = {
+  /** Owner and name of the GitHub repository. */
+  repository: string;
+
+  /** Branch that receives the release commit. */
+  branch: "main";
+
+  /** Full SHA that the release starts from. */
+  source: string;
+
+  /** Checked version decision. */
+  decision: Release;
+
+  /** Name of the new tag. */
+  tag: string;
+
+  /** Title of the GitHub Release, equal to the tag. */
+  title: string;
+
+  /** Full SHA of the release commit, the only child of the source. */
+  commit: string;
+
+  /** Full SHA of the annotated tag object. */
+  tagObject: string;
+
+  /** Difference that the release commit makes in the changelog. */
+  changelog: string;
+
+  /** Exact text of the GitHub Release. */
+  notes: string;
+
+  /** Commits of the range that no change cites. */
+  uncited: RangeCommit[];
+
+  /** Outcome of the check. */
+  checks: Checks;
+
+  /** Digest that `publish` accepts, or null unless the check passed. */
+  approval: string | null;
+};
+
+/** What `cancel` did. */
+type Cancellation = {
+  /** Whether a preview was dropped. */
+  state:
+    /** The saved preview and its approval are gone. */
+    | "cancelled"
+    /** No preview was waiting for publication. */
+    | "nothing";
+};
+
+/** One line of the changelog entry. */
+const Change = S.Struct({
+  /** Section that lists the change. */
+  kind: S.Literals([
+    /** Callers have to adapt. */
+    "breaking",
+    /** Something new is available. */
+    "added",
+    /** Existing behavior differs without breaking callers. */
+    "changed",
+    /** Something is no longer available. */
+    "removed",
+    /** A defect is gone. */
+    "fixed",
+    /** A vulnerability is gone. */
+    "security",
+  ]),
+
+  /** One line for users of the code. The rules for its content come later. */
+  text,
+
+  /** Full SHAs from the range. The lookup comes later. */
+  commits: S.Array(text),
+});
+
+/** One decoded change. */
+type Change = typeof Change.Type;
+
+/** The file that the agent writes for a preview. */
+const ReleaseRequest = S.Struct({
+  /** Version decision about the prepared proposal. */
+  decision: Decision,
+
+  /** Lines of the changelog entry in reading order. */
+  changes: S.NonEmptyArray(Change),
+});
+
+/** One decoded request. */
+type ReleaseRequest = typeof ReleaseRequest.Type;
+
+/** The part of a preview file that `publish` relies on. The digest covers the unread fields. */
+const SavedPreview = S.Struct({
+  /** Owner and name of the GitHub repository. */
+  repository: text,
+
+  /** Branch that receives the release commit. */
+  branch: S.Literal("main"),
+
+  /** Full SHA that the release starts from. */
+  source: text,
+
+  /** Version decision, compared only through the digest. */
+  decision: S.Unknown,
+
+  /** Name of the new tag. */
+  tag: text,
+
+  /** Title of the GitHub Release. */
+  title: text,
+
+  /** Full SHA of the release commit. */
+  commit: text,
+
+  /** Full SHA of the annotated tag object. */
+  tagObject: text,
+
+  /** Difference in the changelog. */
+  changelog: S.String,
+
+  /** Text of the GitHub Release. */
+  notes: S.String,
+
+  /** Commits without a change, compared only through the digest. */
+  uncited: S.Unknown,
+
+  /** Outcome of the check. */
+  checks: S.Struct({
+    /** Whether the release may be approved. */
+    state: S.Literals([
+      /** The check allows an approval. */
+      "passed",
+      /** The check forbids an approval. */
+      "failed",
+    ]),
+
+    /** Counts of the test report, compared only through the digest. */
+    account: S.Unknown,
+
+    /** File with the output of the check. The digest leaves it out. */
+    log: S.String,
+  }),
+
+  /** Digest to compare with the approval, or null after a failed check. */
+  approval: S.Unknown,
+});
+
+/** One decoded preview file. */
+type SavedPreview = typeof SavedPreview.Type;
+
+/** A release that GitHub shows exactly as approved. */
+const Published = S.Struct({
+  /** The only state of a result. */
+  state: S.Literal("published"),
+
+  /** Owner and name of the GitHub repository. */
+  repository: text,
+
+  /** Published version. */
+  version: text,
+
+  /** Name of the published tag. */
+  tag: text,
+
+  /** Full SHA of the release commit. */
+  commit: text,
+
+  /** Full SHA of the annotated tag object. */
+  tagObject: text,
+
+  /** Address of the release page. */
+  url: text,
+});
+
+/** One decoded result. */
+type Published = typeof Published.Type;
+
+/** The part of a repository answer that shows what the token may do. */
+const GitHubRepository = S.Struct({
+  /** Permissions of the token, absent for an anonymous call. */
+  permissions: S.optionalKey(
+    S.Struct({
+      /** Whether the token may push. */
+      push: S.Boolean,
+    }),
+  ),
+});
+
+/** The part of a release answer that a publication compares. */
+const GitHubRelease = S.Struct({
+  /** Tag that the release belongs to. */
+  tag_name: S.String,
+
+  /** Title, or null if nobody set one. */
+  name: S.NullOr(S.String),
+
+  /** Release notes. Absent and null both mean that there are none. */
+  body: S.optionalKey(S.NullOr(S.String)),
+
+  /** True while only collaborators can see the release. */
+  draft: S.Boolean,
+
+  /** True for a release that is not ready for production. */
+  prerelease: S.Boolean,
+
+  /** Address of the release page. */
+  html_url: S.String,
+});
+
+/** One decoded release. */
+type GitHubRelease = typeof GitHubRelease.Type;
+
+/** Reject misspelled fields instead of ignoring them. */
+const decodeRequest = S.decodeUnknownSync(ReleaseRequest, {
+  onExcessProperty: "error",
+});
+
+/** Reject added fields, because the digest would not cover them. */
+const decodePreview = S.decodeUnknownSync(S.fromJsonString(SavedPreview), {
+  onExcessProperty: "error",
+});
+
+const decodeResult = S.decodeUnknownSync(S.fromJsonString(Published));
+
+const decodeReport = S.decodeUnknownSync(S.fromJsonString(TestReport));
+
+const decodeRepository = S.decodeUnknownSync(GitHubRepository);
+
+const decodeReleases = S.decodeUnknownSync(S.Array(GitHubRelease));
+
+const mainRef = "refs/heads/main";
+
+const tagPrefix = "refs/tags/";
+
+const changelogFile = "CHANGELOG.md";
+
+/** Largest page that the GitHub API offers. */
+const pageSize = 100;
+
+/** Time in milliseconds after which a GitHub call counts as failed. */
+const requestTimeout = 30_000;
+
+/** Time in milliseconds after which a quick command counts as failed. */
+const probeTimeout = 60_000;
+
+/** GitHub addresses for HTTPS and SSH. A user name in an HTTPS address may be a token. */
+const githubUrl =
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/u;
+
+/** GitHub tokens and the first line of private keys. */
+const secretForm = /gh[opsur]_\w{20,}|github_pat_\w{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
+
+/** Every character that some reader treats as the end of a line. */
+const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
+
+/** One section of the changelog entry. */
+type Section = {
+  /** Kind of the listed changes. */
+  kind: Change["kind"];
+
+  /** Heading without the marker. */
+  title: string;
+};
+
+/** All sections in the order in which readers see them. */
+const sections: readonly Section[] = [
+  {
+    kind: "breaking",
+    title: "Breaking changes",
+  },
+  {
+    kind: "added",
+    title: "Added",
+  },
+  {
+    kind: "changed",
+    title: "Changed",
+  },
+  {
+    kind: "removed",
+    title: "Removed",
+  },
+  {
+    kind: "fixed",
+    title: "Fixed",
+  },
+  {
+    kind: "security",
+    title: "Security",
+  },
+];
+
+/**
+ * Delete a file or a directory with everything in it.
+ * @param path Path that may be missing.
+ * @returns Nothing.
+ */
+function discard(path: string) {
+  rmSync(path, {
+    recursive: true,
+    force: true,
+  });
+}
+
+/**
+ * Write a file that only its owner can read.
+ * @param path File to create or replace.
+ * @param content Complete text of the file.
+ * @returns Nothing.
+ */
+function writePrivate(path: string, content: string) {
+  writeFileSync(path, content, {
+    mode: 0o600,
+  });
+}
+
+/**
+ * Replace a file in one step, so that a crash leaves either the old or the new content.
+ * @param path File to create or replace.
+ * @param content Complete text of the file.
+ * @returns Nothing.
+ */
+function writeAtomically(path: string, content: string) {
+  const draft = `${path}.new`;
+
+  writePrivate(draft, content);
+
+  renameSync(draft, path);
+}
+
+/**
+ * Remove a token from text that may be shown or saved.
+ * @param value Output or message of another program.
+ * @param token Token to hide, not empty.
+ * @returns The text with every copy of the token replaced.
+ */
+function hide(value: string, token: string) {
+  return value.replaceAll(token, "[hidden]");
+}
+
+/**
+ * Recognize a system error by its code.
+ * @param error Anything that a `throw` can carry.
+ * @param code Code such as `EEXIST`.
+ * @returns Whether the error has exactly this code.
+ */
+function hasCode(error: unknown, code: string) {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
+/** Outcome of a finished process. */
+type Finished = {
+  /** Exit status, or null if the process did not start or was killed. */
+  status: number | null;
+
+  /** Complete standard output. */
+  stdout: string;
+
+  /** Complete standard error, or the reason why the process did not start. */
+  stderr: string;
+};
+
+/** Where and how a process runs. */
+type Place = {
+  /** Working directory. */
+  cwd: string;
+
+  /** Complete environment. */
+  env: NodeJS.ProcessEnv;
+
+  /** Milliseconds after which the process is stopped. Absent means no limit. */
+  timeout?: number;
+};
+
+/** Describe an environment without GitHub tokens in which Git never waits for a password. */
+function childEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...sourceEnvironment(),
+    GIT_TERMINAL_PROMPT: "0",
+  };
+}
+
+/** Describe a short call that needs no token. */
+function probeIn(cwd: string): Place {
+  return {
+    cwd,
+    env: childEnvironment(),
+    timeout: probeTimeout,
+  };
+}
+
+/** Start a process and collect its output. A process that cannot start rejects. */
+async function collect(command: readonly string[], place: Place): Promise<Finished> {
+  const [program = "", ...args] = command;
+
+  const child = spawn(program, args, {
+    ...place,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const [[status], stdout, stderr] = await Promise.all([
+    once(child, "close"),
+    readText(child.stdout),
+    readText(child.stderr),
+  ]);
+
+  return {
+    status,
+    stdout,
+    stderr,
+  };
+}
+
+/** Run a command without a shell and leave the judgement of its status to the caller. */
+async function run(command: readonly string[], place: Place): Promise<Finished> {
+  try {
+    return await collect(command, place);
+  } catch (error) {
+    return {
+      status: null,
+      stdout: "",
+      stderr: messageOf(error),
+    };
+  }
+}
+
+/** Run a long command and send its output straight to a file. */
+async function runLogged(command: readonly string[], place: Place, log: string) {
+  const [program = "", ...args] = command;
+
+  const output = openSync(log, "w", 0o600);
+
+  try {
+    const child = spawn(program, args, {
+      ...place,
+      stdio: ["ignore", output, output],
+    });
+
+    const [status] = await once(child, "close");
+
+    return status === 0;
+  } finally {
+    closeSync(output);
+  }
+}
+
+/** Explain on one line why a process failed. */
+function reasonOf({ status, stdout, stderr }: Finished) {
+  // Personal URL rewrites can put credentials into an address that Git then prints.
+  const output = `${stderr} ${stdout}`.replace(/\/\/[^\s/@]+@/gu, "//");
+
+  return oneLine(output) || `ended with status ${status}`;
+}
+
+/** Stop with a reason unless the process succeeded, and return its output. */
+function requireSuccess(result: Finished, problem: string) {
+  const isSuccess = result.status === 0;
+  if (!isSuccess) {
+    throw Error(`${problem}: ${reasonOf(result)}`);
+  }
+
+  return result.stdout;
+}
+
+/** Paths inside one saved preview. */
+type Files = {
+  /** Clone that holds the release commit and the tag. */
+  repository: string;
+
+  /** Exact bytes of the release notes. */
+  notes: string;
+
+  /** The preview as it was shown. */
+  preview: string;
+
+  /** Output of the check. */
+  log: string;
+
+  /** Test report of the check. */
+  report: string;
+
+  /** Settings of the current release-it step. */
+  settings: string;
+
+  /** Marker that exists from the first publication attempt on. It holds the approval. */
+  approved: string;
+
+  /** Result of the finished publication. */
+  result: string;
+};
+
+/** Name the files of a saved preview. */
+function filesOf(directory: string): Files {
+  return {
+    // release-it reads the notes as `../notes.md`, so these two stay side by side.
+    repository: join(directory, "repository"),
+    notes: join(directory, "notes.md"),
+    preview: join(directory, "preview.json"),
+    log: join(directory, "check.log"),
+    report: join(directory, "report.json"),
+    settings: join(directory, "release-it.json"),
+    approved: join(directory, "approved"),
+    result: join(directory, "result.json"),
+  };
+}
+
+/** Saved state of one repository, held under a lock. */
+type Store = {
+  /** Top directory of the user's checkout. */
+  root: string;
+
+  /** Directory that holds everything about this repository. */
+  directory: string;
+
+  /** Directory of the only saved preview, which may be missing. */
+  current: string;
+
+  /** Settings of this call. */
+  settings: Settings;
+};
+
+/** Find the user's state directory. A relative setting is invalid and counts as missing. */
+function defaultState() {
+  const configured = process.env.XDG_STATE_HOME ?? "";
+
+  const base = isAbsolute(configured) ? configured : join(homedir(), ".local", "state");
+
+  return join(base, "tessera", "releases");
+}
+
+/** Fill in the defaults. */
+function settingsOf(options: Options): Settings {
+  return {
+    api: options.api ?? "https://api.github.com",
+    state: options.state ?? defaultState(),
+    tool: options.tool ?? installedTool,
+    now: options.now ?? new Date(),
+  };
+}
+
+/**
+ * Follow the links of a path whose last parts may not exist yet.
+ * @param path Absolute path.
+ * @returns The path with its existing part resolved.
+ */
+function resolveExisting(path: string): string {
+  if (existsSync(path)) {
+    return realpathSync(path);
+  }
+
+  return join(resolveExisting(dirname(path)), basename(path));
+}
+
+/**
+ * Check whether one path lies in another.
+ * @param parent Absolute directory without links.
+ * @param path Absolute path without links.
+ * @returns True for the directory itself and everything below it.
+ */
+function isInside(parent: string, path: string) {
+  const [first] = relative(parent, path).split(sep);
+
+  return first !== ".." && !isAbsolute(relative(parent, path));
+}
+
+/** Give every checkout its own directory. Saved files inside the checkout would make it unclean. */
+function storeDirectory(root: string, state: string) {
+  const target = resolveExisting(resolve(state));
+
+  if (isInside(root, target)) {
+    throw Error("Invalid state directory: it has to be outside the repository");
+  }
+
+  return join(target, sha256(root));
+}
+
+/** Create a lock with its owner already inside, or report that another lock exists. */
+function claimLock(lock: string) {
+  const own = `${lock}-${randomUUID()}`;
+
+  writePrivate(own, String(process.pid));
+
+  try {
+    // A link appears with its content, so nobody can read a lock without an owner.
+    linkSync(own, lock);
+
+    return true;
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) {
+      return false;
+    }
+
+    throw error;
+  } finally {
+    discard(own);
+  }
+}
+
+/** Reject numbers that would address a process group instead of a process. */
+function isProcessId(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+/** Check whether a process exists, including one of another user. */
+function isRunning(processId: number) {
+  if (!isProcessId(processId)) {
+    return false;
+  }
+
+  try {
+    process.kill(processId, 0);
+
+    return true;
+  } catch (error) {
+    return hasCode(error, "EPERM");
+  }
+}
+
+/** Read the process ID in a lock, or zero if the lock is gone. */
+function lockOwner(lock: string) {
+  return existsSync(lock) ? Number(readFileSync(lock, "utf8")) : 0;
+}
+
+/** Report a lock that a living process holds. */
+function lockedError(lock: string) {
+  return Error(`Another release command is running, according to ${lock}`);
+}
+
+/** Take the lock, also from a process that died with it. */
+function acquireLock(lock: string) {
+  if (claimLock(lock)) {
+    return;
+  }
+
+  if (isRunning(lockOwner(lock))) {
+    throw lockedError(lock);
+  }
+
+  discard(lock);
+
+  if (!claimLock(lock)) {
+    throw lockedError(lock);
+  }
+}
+
+/** Recognize what an interrupted preview left behind. */
+function isLeftover(name: string) {
+  return name === "replaced" || name.startsWith("build-");
+}
+
+/** Delete unfinished builds. Only the holder of the lock may do this. */
+function removeLeftovers(directory: string) {
+  for (const name of readdirSync(directory).filter(isLeftover)) {
+    discard(join(directory, name));
+  }
+}
+
+/** Run an action on the saved state while no other release command can touch it. */
+async function withStore<Result>(
+  directory: string,
+  options: Options,
+  action: (store: Store) => Promise<Result>,
+) {
+  const root = realpathSync(git(directory, ["rev-parse", "--show-toplevel"]).trim());
+
+  const settings = settingsOf(options);
+
+  const saved = storeDirectory(root, settings.state);
+
+  mkdirSync(saved, {
+    recursive: true,
+    mode: 0o700,
+  });
+
+  const lock = join(saved, "lock");
+
+  acquireLock(lock);
+
+  try {
+    removeLeftovers(saved);
+
+    return await action({
+      root,
+      directory: saved,
+      current: join(saved, "current"),
+      settings,
+    });
+  } finally {
+    discard(lock);
+  }
+}
+
+/** Report that something changed after the preview. */
+function stalePreview(reason: string, cause?: unknown) {
+  return Error(`Stale preview: ${reason}. Preview the release again`, {
+    cause,
+  });
+}
+
+/** Read a preview file. A damaged file is no basis for a publication. */
+function readPreview(path: string) {
+  try {
+    return decodePreview(readFileSync(path, "utf8"));
+  } catch (error) {
+    throw stalePreview("the saved preview is damaged", error);
+  }
+}
+
+/** Recognize a publication that started and has no result. */
+function isUnfinished(files: Files) {
+  return existsSync(files.approved) && !existsSync(files.result);
+}
+
+/** Describe the publication that has to be completed, if there is one. */
+function findUnfinished({ current }: Store): Unfinished | undefined {
+  const files = filesOf(current);
+
+  if (!isUnfinished(files)) {
+    return undefined;
+  }
+
+  const { tag } = readPreview(files.preview);
+
+  return {
+    state: "unfinished",
+    approval: readFileSync(files.approved, "utf8"),
+    version: versionOf(tag),
+    tag,
+  };
+}
+
+/** Stop unless HEAD is the main branch itself. */
+function requireMain(root: string) {
+  const branch = findWithGit(root, ["symbolic-ref", "--quiet", "HEAD"])?.trim();
+
+  const isMain = branch === mainRef;
+  if (!isMain) {
+    throw Error("Not on main: check out the main branch");
+  }
+}
+
+/** Check for changed, staged and untracked files without refreshing the user's index. */
+function hasChanges(root: string) {
+  const scope = ["--untracked-files=all", "--ignore-submodules=none"];
+
+  return git(root, ["--no-optional-locks", "status", "--porcelain", ...scope]) !== "";
+}
+
+/** Stop if the working files differ from HEAD. */
+function requireClean(root: string) {
+  if (hasChanges(root)) {
+    throw Error("Uncommitted changes: commit, move or delete them");
+  }
+}
+
+/** Read the address of origin, or an empty string without one. */
+function originUrl(root: string) {
+  // `git remote get-url` applies personal rewrites and would hide the real address.
+  return (findWithGit(root, ["config", "--get-all", "remote.origin.url"]) ?? "").trim();
+}
+
+/** Read the owner and name out of a GitHub address. */
+function repositoryOf(url: string) {
+  const repository = githubUrl.exec(url)?.[1];
+  if (!repository) {
+    // The address may hold a password, so the message leaves it out.
+    throw Error("Unsupported remote: origin has to be one GitHub address without credentials");
+  }
+
+  return repository;
+}
+
+/** Object names by full reference name. */
+type Refs = ReadonlyMap<string, string>;
+
+/**
+ * Read a list of references.
+ * @param output Lines with an object name, a tab and a full reference name.
+ * @returns The object names by reference name.
+ */
+function parseRefs(output: string): Refs {
+  const refs = new Map<string, string>();
+
+  for (const line of output.split("\n").filter(Boolean)) {
+    const [object = "", name = ""] = line.split("\t");
+
+    refs.set(name, object);
+  }
+
+  return refs;
+}
+
+/** Ask GitHub for main and the version tags without fetching anything. */
+async function listRemote(root: string) {
+  const command = ["git", "ls-remote", "--refs", "origin", mainRef, `${tagPrefix}v*`];
+
+  return parseRefs(requireSuccess(await run(command, probeIn(root)), "git ls-remote failed"));
+}
+
+/** List the tags of the checkout. */
+function listLocalTags(root: string) {
+  return parseRefs(git(root, ["for-each-ref", "--format=%(objectname)%09%(refname)", tagPrefix]));
+}
+
+/** Recognize the full name of a release tag. */
+function isReleaseRef(name: string) {
+  return name.startsWith(tagPrefix) && isReleaseTag(name.slice(tagPrefix.length));
+}
+
+/** Name the release tags that are missing on one side or point to different objects. */
+function differingTags(local: Refs, remote: Refs) {
+  /** Compare the tag objects, because a recreated tag can still name the same commit. */
+  function differs(name: string) {
+    return local.get(name) !== remote.get(name);
+  }
+
+  const names = new Set([...local.keys(), ...remote.keys()]);
+
+  return [...names].filter(isReleaseRef).filter(differs);
+}
+
+/** Stop unless the checkout and GitHub agree on main and on every release tag. */
+function requireSynchronized(root: string, source: string, remote: Refs) {
+  const isSynchronized = remote.get(mainRef) === source;
+  if (!isSynchronized) {
+    throw Error("Not synchronized: HEAD differs from main at origin. Pull or push first");
+  }
+
+  const tags = differingTags(listLocalTags(root), remote).join(", ");
+  if (tags) {
+    throw Error(`Release tags differ between the checkout and origin: ${tags}`);
+  }
+}
+
+/** Stop unless a program that the check needs works. */
+async function requireProgram(root: string, command: readonly string[]) {
+  const problem = `Missing prerequisite: \`${command.join(" ")}\` failed`;
+
+  return requireSuccess(await run(command, probeIn(root)), problem);
+}
+
+/** Stop unless the installed OpenCode has the version of its client package. */
+async function requireOpenCode(root: string) {
+  const expected = manifest.dependencies["@opencode/client"];
+
+  const output = await requireProgram(root, ["opencode", "--version"]);
+
+  const installed = output.trim().split(/\s+/u).at(-1)?.replace(/^v/u, "");
+
+  const isExpected = installed === expected;
+  if (!isExpected) {
+    throw Error(`Missing prerequisite: OpenCode ${expected}, but found ${oneLine(output)}`);
+  }
+}
+
+/** Stop unless everything is there that the full check and the changelog need. */
+async function requirePrerequisites(root: string, source: string) {
+  const changelog = findWithGit(root, ["cat-file", "-e", `${source}:${changelogFile}`]);
+
+  const hasChangelog = changelog !== undefined;
+  if (!hasChangelog) {
+    throw Error(`Missing prerequisite: ${changelogFile} is not committed`);
+  }
+
+  await requireProgram(root, ["docker", "info"]);
+
+  await requireProgram(root, ["rg", "--version"]);
+
+  await requireOpenCode(root);
+}
+
+/** Turn a missing variable into an empty string, like a blank one. */
+function trimmed(value: string | undefined) {
+  return value?.trim() ?? "";
+}
+
+/** Read the tokens that the environment offers, the preferred one first. */
+function environmentTokens() {
+  return [process.env.GITHUB_TOKEN, process.env.GH_TOKEN].map(trimmed).filter(Boolean);
+}
+
+/** Ask the GitHub command line for its saved token. */
+async function savedToken(root: string) {
+  const command = ["gh", "auth", "token", "--hostname", "github.com"];
+
+  const { status, stdout } = await run(command, probeIn(root));
+
+  return status === 0 ? stdout.trim() : "";
+}
+
+/** Find a token, or stop if no source has one. */
+async function requireToken(root: string) {
+  const [given] = environmentTokens();
+
+  const token = given ?? (await savedToken(root));
+  if (!token) {
+    throw Error("Missing credentials: set GITHUB_TOKEN or run `gh auth login`");
+  }
+
+  return token;
+}
+
+/** Everything that a call to the GitHub API needs. */
+type Access = {
+  /** Base address of the API. */
+  api: string;
+
+  /** Owner and name of the repository. */
+  repository: string;
+
+  /** Token that must never reach a message or a file. */
+  token: string;
+};
+
+/** Read JSON from an address below the repository. */
+async function fetchAnswer({ api, repository, token }: Access, path: string): Promise<unknown> {
+  const response = await fetch(`${api}/repos/${repository}${path}`, {
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${token}`,
+      "x-github-api-version": "2022-11-28",
+    },
+    // A redirect could carry the token to another host.
+    redirect: "error",
+    signal: AbortSignal.timeout(requestTimeout),
+  });
+  if (!response.ok) {
+    throw Error(`status ${response.status}`);
+  }
+
+  return await response.json();
+}
+
+/** Read and decode one answer of the GitHub API. */
+async function readGitHub<Answer>(
+  access: Access,
+  path: string,
+  decode: (answer: unknown) => Answer,
+) {
+  try {
+    return decode(await fetchAnswer(access, path));
+  } catch (error) {
+    const reason = oneLine(hide(messageOf(error), access.token));
+
+    // The original error may quote the request headers, so it is not attached as a cause.
+    throw Error(`GitHub request failed for ${access.repository}${path}: ${reason}`);
+  }
+}
+
+/** Find a token and stop unless it may push to the repository. */
+async function openAccess({ root, settings }: Store, repository: string): Promise<Access> {
+  const access = {
+    api: settings.api,
+    repository,
+    token: await requireToken(root),
+  };
+
+  const { permissions } = await readGitHub(access, "", decodeRepository);
+  if (!permissions?.push) {
+    throw Error(`Missing credentials: the token cannot push to ${repository}`);
+  }
+
+  return access;
+}
+
+/** Read every page of the releases, including drafts. */
+async function listReleases(access: Access) {
+  const releases: GitHubRelease[] = [];
+
+  let page = 1;
+
+  let isLast = false;
+
+  while (!isLast) {
+    const path = `/releases?per_page=${pageSize}&page=${page}`;
+
+    const batch = await readGitHub(access, path, decodeReleases);
+
+    releases.push(...batch);
+
+    page += 1;
+
+    isLast = batch.length < pageSize;
+  }
+
+  return releases;
+}
+
+/** Recognize the releases of a tag, drafts included. */
+function hasTag(tag: string) {
+  /** Compare the exact tag name. */
+  function isOfTag(release: GitHubRelease) {
+    return release.tag_name === tag;
+  }
+
+  return isOfTag;
+}
+
+/** Recognize a release that every reader can see. */
+function isPublic(release: GitHubRelease) {
+  return !release.draft;
+}
+
+/** Return the address of a release and stop if it leads away from the repository. */
+function addressOf(release: GitHubRelease, repository: string) {
+  const isExpected = release.html_url.startsWith(`https://github.com/${repository}/`);
+  if (!isExpected) {
+    throw Error(`GitHub request failed: ${release.tag_name} has an unexpected address`);
+  }
+
+  return release.html_url;
+}
+
+/** Find the first release of a tag that is not a draft. */
+function findPublicRelease(releases: readonly GitHubRelease[], tag: string) {
+  return releases.filter(hasTag(tag)).find(isPublic);
+}
+
+/** Describe the release of the base tag, or return null if GitHub has none. */
+function findBaseRelease(
+  releases: readonly GitHubRelease[],
+  tag: string,
+  repository: string,
+): BaseRelease | null {
+  const release = findPublicRelease(releases, tag);
+  if (!release) {
+    return null;
+  }
+
+  return {
+    name: release.name || tag,
+    url: addressOf(release, repository),
+  };
+}
+
+/** Facts about a checkout that may be released. */
+type Ready = {
+  /** Owner and name of the GitHub repository. */
+  repository: string;
+
+  /** Address of origin as the user configured it. */
+  url: string;
+
+  /** Full SHA of HEAD. */
+  source: string;
+
+  /** Access with a token that may push. */
+  access: Access;
+
+  /** All releases and drafts. */
+  releases: readonly GitHubRelease[];
+};
+
+/** Stop unless the checkout, GitHub and this machine are ready for a release. */
+async function requireReady(store: Store): Promise<Ready> {
+  const { root } = store;
+
+  requireMain(root);
+
+  requireClean(root);
+
+  const url = originUrl(root);
+
+  const repository = repositoryOf(url);
+
+  const source = resolveCommit(root, "HEAD");
+
+  requireSynchronized(root, source, await listRemote(root));
+
+  await requirePrerequisites(root, source);
+
+  const access = await openAccess(store, repository);
+
+  return {
+    repository,
+    url,
+    source,
+    access,
+    releases: await listReleases(access),
+  };
+}
+
+/** Combine the facts for the reviewing agent. */
+function describeReady({ repository, source, releases }: Ready, proposal: Proposal): Reviewable {
+  return {
+    state: proposal.state === "no-release" ? "no-release" : "ready",
+    repository,
+    branch: "main",
+    source,
+    release: findBaseRelease(releases, proposal.base.tag, repository),
+    proposal,
+  };
+}
+
+/** Report an unfinished publication first, because it blocks every other release. */
+async function prepareStore(store: Store): Promise<Preparation> {
+  const unfinished = findUnfinished(store);
+  if (unfinished) {
+    return unfinished;
+  }
+
+  const ready = await requireReady(store);
+
+  const proposal = propose(store.root, {
+    candidate: ready.source,
+    tool: store.settings.tool,
+  });
+
+  return describeReady(ready, proposal);
+}
+
+/** Look for a secret, either by its form or by comparison with known tokens. */
+function holdsSecret(value: string, tokens: readonly string[]) {
+  /** Compare with a token whose form is unknown. */
+  function isRepeated(token: string) {
+    return value.includes(token);
+  }
+
+  return secretForm.test(value) || tokens.some(isRepeated);
+}
+
+/** Explain a shape error. Its message quotes the request, so it may repeat a secret. */
+function shapeProblem(message: string) {
+  return holdsSecret(message, environmentTokens()) ? "a field holds a secret" : oneLine(message);
+}
+
+/** Check the shape of a request before any work starts. */
+function readRequest(input: unknown): ReleaseRequest {
+  try {
+    return decodeRequest(input);
+  } catch (error) {
+    throw Error(`Invalid request: ${shapeProblem(messageOf(error))}`);
+  }
+}
+
+/** List what a change may cite. */
+function commitNames(range: readonly RangeCommit[]): ReadonlySet<string> {
+  /** Use the full SHA. */
+  function nameOf({ commit }: RangeCommit) {
+    return commit;
+  }
+
+  return new Set(range.map(nameOf));
+}
+
+/** Recognize citations that are missing, shortened or outside the range. */
+function hasInvalidCitation(commits: readonly string[], range: ReadonlySet<string>) {
+  /** Look the full SHA up in the range. */
+  function isUnknown(commit: string) {
+    return !range.has(commit);
+  }
+
+  return commits.length === 0 || commits.some(isUnknown);
+}
+
+/** Recognize a breaking change in a release that promises compatibility. */
+function isTooSmall(kind: Change["kind"], { policy, increment }: Release) {
+  const required = policy === "stable" ? "major" : "minor";
+
+  return kind === "breaking" && increment !== required;
+}
+
+/** What the changes are checked against. */
+type Rules = {
+  /** Checked version decision. */
+  release: Release;
+
+  /** Full SHAs of the range. */
+  range: ReadonlySet<string>;
+
+  /** Token in use, which no text may repeat. */
+  token: string;
+};
+
+/** Name the first broken rule without quoting the change, or return undefined. */
+function findProblem(change: Change, { release, range, token }: Rules) {
+  if (holdsSecret(change.text, [token])) {
+    return "the text holds a secret";
+  }
+
+  if (lineBreak.test(change.text)) {
+    return "the text has to be one line";
+  }
+
+  if (hasInvalidCitation(change.commits, range)) {
+    return "it has to cite full SHAs of commits in the range";
+  }
+
+  if (isTooSmall(change.kind, release)) {
+    return `a breaking change needs more than ${release.version}`;
+  }
+
+  return undefined;
+}
+
+/** Stop at the first change that breaks a rule. */
+function requireValidChanges(changes: readonly Change[], rules: Rules) {
+  for (const [index, change] of changes.entries()) {
+    const problem = findProblem(change, rules);
+    if (problem) {
+      throw Error(`Invalid changes: in entry ${index + 1}, ${problem}`);
+    }
+  }
+}
+
+/** Stop if the decision repeats the token, because the preview is shown and saved. */
+function requireNoToken(decision: ReleaseRequest["decision"], token: string) {
+  if (JSON.stringify(decision).includes(token)) {
+    throw Error("Invalid request: the decision holds the token in use");
+  }
+}
+
+/**
+ * Read the version out of a changelog heading.
+ * @param line One line of the changelog.
+ * @returns The version without brackets and a leading `v`, or undefined for any other line.
+ */
+function headingVersion(line: string) {
+  return /^## \[?v?([^\]\s]+)/u.exec(line)?.[1];
+}
+
+/** Check whether the changelog already describes a version. */
+function hasEntry(changelog: string, version: string) {
+  /** Compare the exact version. */
+  function isEntry(line: string) {
+    return headingVersion(line) === version;
+  }
+
+  return changelog.split("\n").some(isEntry);
+}
+
+/** Stop if a release, a draft or a changelog entry already uses the version. */
+function requireUnreleased(root: string, { source, releases }: Ready, { tag, version }: Release) {
+  if (releases.some(hasTag(tag))) {
+    throw Error(`Already released: GitHub has a release or a draft for ${tag}`);
+  }
+
+  const changelog = git(root, ["cat-file", "blob", `${source}:${changelogFile}`]);
+
+  if (hasEntry(changelog, version)) {
+    throw Error(`Already released: ${changelogFile} has an entry for ${version}`);
+  }
+}
+
+/** Cite a commit by its first seven characters. */
+function shortSha(commit: string) {
+  return commit.slice(0, 7);
+}
+
+/** Write one change with its citations. */
+function renderChange({ text: line, commits }: Change) {
+  return `- ${line} (${commits.map(shortSha).join(", ")})`;
+}
+
+/** Write the changes of one kind in their order, or return an empty string without any. */
+function renderChanges(changes: readonly Change[], kind: Change["kind"]) {
+  /** Compare the kind of one change. */
+  function belongs(change: Change) {
+    return change.kind === kind;
+  }
+
+  return changes.filter(belongs).map(renderChange).join("\n");
+}
+
+/** Write all sections that have changes, separated by one blank line. */
+function renderSections(changes: readonly Change[]) {
+  /** Write one section, or nothing if no change belongs to it. */
+  function renderSection({ kind, title }: Section) {
+    const lines = renderChanges(changes, kind);
+
+    return lines === "" ? [] : [`### ${title}\n\n${lines}`];
+  }
+
+  return sections.flatMap(renderSection).join("\n\n");
+}
+
+/** Write the changelog entry with the UTC date. */
+function renderEntry(version: string, now: Date, body: string) {
+  return `## ${version} - ${now.toISOString().slice(0, 10)}\n\n${body}\n`;
+}
+
+/** Write the release notes without a final line break. */
+function renderNotes(repository: string, { base, tag }: Release, body: string) {
+  const link = `https://github.com/${repository}/compare/${base.tag}...${tag}`;
+
+  return `${body}\n\nFull changelog: ${link}`;
+}
+
+/**
+ * Find the line breaks that leave exactly one blank line after a text.
+ * @param before Text that ends with any number of line breaks.
+ * @returns The missing line breaks, none for an empty text.
+ */
+function missingGap(before: string) {
+  if (/^$|\n\n$/u.test(before)) {
+    return "";
+  }
+
+  return before.endsWith("\n") ? "\n" : "\n\n";
+}
+
+/** Put an entry above the newest one and keep every existing byte. */
+function insertEntry(changelog: Buffer, entry: string) {
+  // One character per byte keeps text positions equal to byte positions.
+  const characters = changelog.toString("latin1");
+
+  const position = /^## /mu.exec(characters)?.index ?? characters.length;
+
+  const gap = missingGap(characters.slice(0, position));
+
+  const end = position === characters.length ? "" : "\n";
+
+  return Buffer.concat([
+    changelog.subarray(0, position),
+    Buffer.from(`${gap}${entry}${end}`),
+    changelog.subarray(position),
+  ]);
+}
+
+/** Collect the commits that the changes cite. */
+function citedCommits(changes: readonly Change[]): ReadonlySet<string> {
+  /** Read the citations of one change. */
+  function citationsOf({ commits }: Change) {
+    return commits;
+  }
+
+  return new Set(changes.flatMap(citationsOf));
+}
+
+/** Select the commits that no change mentions. */
+function listUncited(range: readonly RangeCommit[], changes: readonly Change[]) {
+  const cited = citedCommits(changes);
+
+  /** Look the commit up among all citations. */
+  function isUncited({ commit }: RangeCommit) {
+    return !cited.has(commit);
+  }
+
+  return range.filter(isUncited);
+}
+
+/** Clone the checkout with borrowed objects and without its tags. */
+function cloneCheckout(root: string, clone: string) {
+  const scope = ["--no-tags", "--single-branch", "--branch", "main", "--origin", "origin"];
+
+  git(dirname(clone), ["clone", "--quiet", "--shared", ...scope, root, clone]);
+}
+
+/** One value of a Git setting. A key with several values has several of these. */
+type GitSetting = {
+  /** Full key. Git prints its section and its last part in lower case. */
+  key: string;
+
+  /** Exact value, possibly with line breaks. */
+  value: string;
+};
+
+/** Sections that decide who commits, how Git signs and which hooks run. */
+const copiedSections: readonly string[] = ["user", "author", "committer", "gpg", "hook"];
+
+/** Single settings of other sections that commits, tags and pushes depend on. */
+const copiedKeys: readonly string[] = [
+  "commit.gpgsign",
+  "tag.gpgsign",
+  "tag.forcesignannotated",
+  "core.sshcommand",
+];
+
+/**
+ * Read one entry of `git config --list --null`.
+ * @param entry Key, a line feed and the value, or only the key if the file gives no value.
+ * @returns The setting. Git reads a key without a value as `true`.
+ */
+function parseSetting(entry: string): GitSetting {
+  // A value can hold line feeds as well, so only the first one ends the key.
+  const end = entry.indexOf("\n");
+
+  const isKeyOnly = end === -1;
+  if (isKeyOnly) {
+    return {
+      key: entry,
+      value: "true",
+    };
+  }
+
+  return {
+    key: entry.slice(0, end),
+    value: entry.slice(end + 1),
+  };
+}
+
+/** Select what the clone takes over. Other settings may hold secrets or describe a repository. */
+function isCopied({ key }: GitSetting) {
+  const [section = ""] = key.split(".");
+
+  return copiedSections.includes(section) || copiedKeys.includes(key);
+}
+
+/** Read the settings to copy, with every value and in the order in which Git applies them. */
+function parseCopiedSettings(output: string) {
+  return output.split("\0").filter(Boolean).map(parseSetting).filter(isCopied);
+}
+
+/** Copy settings that Git may apply only in the checkout into a file, and return its path. */
+function copySettings(root: string, clone: string) {
+  const settings = parseCopiedSettings(git(root, ["config", "--list", "--null", "--includes"]));
+
+  const file = join(clone, ".git", "checkout-settings");
+
+  // Starting empty drops what the user removed since. Git keeps the private mode of the file.
+  writePrivate(file, "");
+
+  for (const { key, value } of settings) {
+    git(clone, ["config", "--file", file, "--add", key, value]);
+  }
+
+  return file;
+}
+
+/** Point the clone at GitHub, keep its tag local and use the settings and hooks of the checkout. */
+function configureClone(root: string, clone: string, url: string) {
+  const hooks = git(root, ["rev-parse", "--git-path", "hooks"]).trim();
+
+  const copied = copySettings(root, clone);
+
+  const settings = {
+    // The clone moves after the preview, so each attempt replaces this path.
+    "include.path": copied,
+    "remote.origin.url": url,
+    // release-it fetches first. Without these three a fetch could add tags or delete the new one.
+    "remote.origin.tagOpt": "--no-tags",
+    "remote.origin.prune": "false",
+    "remote.origin.pruneTags": "false",
+    "core.hooksPath": resolve(root, hooks),
+  };
+
+  for (const [key, value] of Object.entries(settings)) {
+    git(clone, ["config", key, value]);
+  }
+}
+
+/** Install the locked dependencies of a repository that has a lockfile. */
+async function installDependencies(clone: string) {
+  if (!existsSync(join(clone, "bun.lock"))) {
+    return;
+  }
+
+  const result = await run([process.execPath, "install", "--frozen-lockfile"], {
+    cwd: clone,
+    env: childEnvironment(),
+  });
+
+  requireSuccess(result, "Missing prerequisite: `bun install --frozen-lockfile` failed");
+}
+
+/** Add the entry to the working files of the clone. */
+function writeChangelog(clone: string, entry: string) {
+  const path = join(clone, changelogFile);
+
+  writeFileSync(path, insertEntry(readFileSync(path), entry));
+}
+
+// release-it fills in the version itself, so these strings are not template literals.
+const tagTemplate = "v${version}";
+
+const messageTemplate = "Release ${version}";
+
+/** Git settings of every step. The clone is private, so release-it has nothing to guard. */
+const commonGit = {
+  requireCleanWorkingDir: false,
+  requireUpstream: false,
+  tagName: tagTemplate,
+};
+
+/** Publishers that no step uses. */
+const unusedPublishers = {
+  npm: false,
+  gitlab: {
+    release: false,
+  },
+};
+
+/** Commit the changelog and create the annotated tag, both only in the clone. */
+function recordSettings() {
+  return {
+    ...unusedPublishers,
+    git: {
+      ...commonGit,
+      commit: true,
+      commitMessage: messageTemplate,
+      tag: true,
+      tagAnnotation: messageTemplate,
+      push: false,
+      changelog: false,
+    },
+    github: {
+      release: false,
+    },
+  };
+}
+
+/** Push the selected references together or not at all. */
+function pushSettings() {
+  return {
+    ...unusedPublishers,
+    increment: false,
+    git: {
+      ...commonGit,
+      commit: false,
+      tag: false,
+      push: true,
+      pushArgs: ["--atomic"],
+      pushRepo: "origin",
+      changelog: false,
+    },
+    github: {
+      release: false,
+    },
+  };
+}
+
+/** Create the GitHub Release from the saved notes. */
+function releaseSettings() {
+  return {
+    ...unusedPublishers,
+    increment: false,
+    git: {
+      ...commonGit,
+      commit: false,
+      tag: false,
+      push: false,
+      // release-it runs this in a shell, so it stays constant and the notes stay in their file.
+      changelog: "cat ../notes.md",
+    },
+    github: {
+      release: true,
+      releaseName: tagTemplate,
+      host: "github.com",
+    },
+  };
+}
+
+/** One start of release-it. */
+type Step = {
+  /** Complete settings, which replace those of the repository. */
+  settings: object;
+
+  /** Arguments before the flags. */
+  args: readonly string[];
+
+  /** Complete environment. */
+  env: NodeJS.ProcessEnv;
+};
+
+/** Run release-it in the clone with settings that lie next to it. */
+function runReleaseIt({ settings }: Store, files: Files, step: Step) {
+  writePrivate(files.settings, JSON.stringify(step.settings));
+
+  const command = [...settings.tool, ...step.args, "--ci", "--config", files.settings];
+
+  return run(command, {
+    cwd: files.repository,
+    env: step.env,
+  });
+}
+
+/** The two objects that a publication pushes. */
+type Recorded = {
+  /** Full SHA of the release commit. */
+  commit: string;
+
+  /** Full SHA of the annotated tag object. */
+  tagObject: string;
+};
+
+/** Read what the clone would push now. */
+function readRecorded(clone: string, tag: string): Recorded {
+  requireMain(clone);
+
+  return {
+    commit: resolveCommit(clone, "HEAD"),
+    tagObject: git(clone, ["rev-parse", "--verify", `${tagPrefix}${tag}`]).trim(),
+  };
+}
+
+/** Stop unless release-it made one child of the source that changes only the changelog. */
+function requireExpectedRelease(clone: string, source: string, { commit, tagObject }: Recorded) {
+  const facts = [
+    git(clone, ["rev-list", "--parents", "--max-count=1", commit]),
+    git(clone, ["diff-tree", "-r", "--name-only", source, commit]),
+    git(clone, ["cat-file", "-t", tagObject]),
+    resolveCommit(clone, tagObject),
+  ];
+
+  const expected = [`${commit} ${source}\n`, `${changelogFile}\n`, "tag\n", commit];
+
+  const isExpected = facts.join("") === expected.join("");
+  if (!isExpected) {
+    throw Error("release-it failed: the clone does not hold the expected commit and tag");
+  }
+}
+
+/** Let release-it create the release commit and the tag in the clone. */
+async function recordRelease(store: Store, files: Files, { candidate, version, tag }: Release) {
+  const result = await runReleaseIt(store, files, {
+    settings: recordSettings(),
+    args: [version],
+    env: childEnvironment(),
+  });
+
+  requireSuccess(result, "release-it failed");
+
+  const recorded = readRecorded(files.repository, tag);
+
+  requireExpectedRelease(files.repository, candidate, recorded);
+
+  return recorded;
+}
+
+/** Count the tests of a report, or return null if the check wrote no readable one. */
+function readAccount(report: string) {
+  try {
+    return accountTests(decodeReport(readFileSync(report, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+/** Check that the clone still holds the recorded release and no other change. */
+function isUntouched(clone: string, tag: string, recorded: Recorded) {
+  try {
+    const isSame = jsonDigest(readRecorded(clone, tag)) === jsonDigest(recorded);
+
+    return isSame && !hasChanges(clone);
+  } catch {
+    // A check that deletes the tag or leaves the branch changed the clone as well.
+    return false;
+  }
+}
+
+/** Accept only a complete report. */
+function isAccepted(account: TestAccount | null) {
+  return account !== null && isComplete(account);
+}
+
+/** Pass a check only if every condition holds. */
+function judgeCheck(conditions: readonly boolean[]): Checks["state"] {
+  return conditions.every(Boolean) ? "passed" : "failed";
+}
+
+/** Run the full check in the clone and judge it. A failed check is a result. */
+async function checkClone(store: Store, files: Files, tag: string, recorded: Recorded) {
+  const reporters = ["--reporter=default", "--reporter=json", `--outputFile.json=${files.report}`];
+
+  const command = [process.execPath, "run", "check", ...reporters, "--maxWorkers=4"];
+
+  const place = {
+    cwd: files.repository,
+    env: {
+      ...childEnvironment(),
+      TESSERA_TEST_POSTGRES: "1",
+    },
+  };
+
+  // The test runner keeps the mode of an existing file. An empty one counts as no report.
+  writePrivate(files.report, "");
+
+  const hasSucceeded = await runLogged(command, place, files.log);
+
+  const account = readAccount(files.report);
+
+  const conditions = [
+    hasSucceeded,
+    isAccepted(account),
+    isUntouched(files.repository, tag, recorded),
+  ];
+
+  const checks: Checks = {
+    state: judgeCheck(conditions),
+    account,
+    // The build moves to its final place later, and the log moves with it.
+    log: filesOf(store.current).log,
+  };
+
+  return checks;
+}
+
+/** Show what the release commit changes, whatever the user's personal diff settings are. */
+function changelogDiff(clone: string, source: string, commit: string) {
+  const format = ["-p", "--abbrev=7", "--no-ext-diff"];
+
+  return git(clone, ["diff-tree", ...format, source, commit, "--", changelogFile]);
+}
+
+/** Compute the digest of everything that a person approves, in a fixed order. */
+function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array) {
+  return jsonDigest({
+    repository: shown.repository,
+    branch: shown.branch,
+    source: shown.source,
+    decision: shown.decision,
+    tag: shown.tag,
+    title: shown.title,
+    commit: shown.commit,
+    tagObject: shown.tagObject,
+    changelog: shown.changelog,
+    notes: shown.notes,
+    notesFile: sha256(notes),
+    uncited: shown.uncited,
+    checks: {
+      state: shown.checks.state,
+      account: shown.checks.account,
+    },
+  });
+}
+
+/** Offer an approval only after a passed check. */
+function sealPreview(shown: Omit<Preview, "approval">, notes: Uint8Array): Preview {
+  const isApprovable = shown.checks.state === "passed";
+
+  return {
+    ...shown,
+    approval: isApprovable ? approvalDigest(shown, notes) : null,
+  };
+}
+
+/** Everything that a build needs, already checked. */
+type Plan = {
+  /** Facts about the checkout and GitHub. */
+  ready: Ready;
+
+  /** Checked version decision. */
+  release: Release;
+
+  /** Checked changes. */
+  changes: readonly Change[];
+
+  /** All commits of the range. */
+  range: RangeCommit[];
+};
+
+/** Check a request against the checkout and GitHub before anything is built. */
+async function planRelease(store: Store, request: ReleaseRequest): Promise<Plan> {
+  const { root, settings } = store;
+
+  const ready = await requireReady(store);
+
+  const { token } = ready.access;
+
+  requireNoToken(request.decision, token);
+
+  const release = decide(root, request.decision, {
+    candidate: ready.source,
+    tool: settings.tool,
+  });
+
+  const range = listCommits(root, release.base.commit, release.candidate);
+
+  requireValidChanges(request.changes, {
+    release,
+    range: commitNames(range),
+    token,
+  });
+
+  requireUnreleased(root, ready, release);
+
+  return {
+    ready,
+    release,
+    changes: request.changes,
+    range,
+  };
+}
+
+/** Make a clone whose working files hold the new changelog entry. */
+async function buildClone({ root, settings }: Store, clone: string, plan: Plan, body: string) {
+  cloneCheckout(root, clone);
+
+  configureClone(root, clone, plan.ready.url);
+
+  await installDependencies(clone);
+
+  writeChangelog(clone, renderEntry(plan.release.version, settings.now, body));
+}
+
+/** Build the clone, the notes and the preview file in a new directory. */
+async function buildPreview(store: Store, directory: string, plan: Plan) {
+  const { ready, release, changes, range } = plan;
+
+  const files = filesOf(directory);
+
+  const body = renderSections(changes);
+
+  const notes = renderNotes(ready.repository, release, body);
+
+  writePrivate(files.notes, notes);
+
+  await buildClone(store, files.repository, plan, body);
+
+  const recorded = await recordRelease(store, files, release);
+
+  const changelog = changelogDiff(files.repository, ready.source, recorded.commit);
+
+  const checks = await checkClone(store, files, release.tag, recorded);
+
+  const content: Omit<Preview, "approval"> = {
+    repository: ready.repository,
+    branch: "main",
+    source: ready.source,
+    decision: release,
+    tag: release.tag,
+    title: release.tag,
+    commit: recorded.commit,
+    tagObject: recorded.tagObject,
+    changelog,
+    notes,
+    uncited: listUncited(range, changes),
+    checks,
+  };
+
+  const shown = sealPreview(content, readFileSync(files.notes));
+
+  writePrivate(files.preview, JSON.stringify(shown));
+
+  return shown;
+}
+
+/** Put a complete build in the place of the saved preview, and only then delete the old one. */
+function replaceCurrent({ directory, current }: Store, build: string) {
+  const replaced = join(directory, "replaced");
+
+  if (existsSync(current)) {
+    renameSync(current, replaced);
+  }
+
+  renameSync(build, current);
+
+  discard(replaced);
+}
+
+/** Stop while an approved release waits for its completion. */
+function requireNothingUnfinished(store: Store) {
+  const unfinished = findUnfinished(store);
+  if (unfinished) {
+    throw Error(`Unfinished release: publish or cancel ${unfinished.tag} first`);
+  }
+}
+
+/** Build a preview and save it as the only one of this repository. */
+async function createPreview(store: Store, request: ReleaseRequest) {
+  requireNothingUnfinished(store);
+
+  const plan = await planRelease(store, request);
+
+  const build = mkdtempSync(join(store.directory, "build-"));
+
+  try {
+    const shown = await buildPreview(store, build, plan);
+
+    replaceCurrent(store, build);
+
+    return shown;
+  } finally {
+    discard(build);
+  }
+}
+
+/** State of one part of the release at GitHub. */
+type Part =
+  /** The part has not arrived yet. */
+  | "missing"
+  /** The part is there exactly as approved. */
+  | "equal"
+  /** Something else takes its place. */
+  | "conflicting";
+
+/** State of all three parts of the release at GitHub. */
+type Parts = {
+  /** Release commit on the main branch. */
+  main: Part;
+
+  /** Annotated tag. */
+  tag: Part;
+
+  /** GitHub Release. */
+  release: Part;
+};
+
+/** What GitHub shows at one moment. */
+type Observed = {
+  /** Full SHA of main, or undefined without a main branch. */
+  main: string | undefined;
+
+  /** Object of the new tag, or undefined without the tag. */
+  tag: string | undefined;
+
+  /** Whether main is the release commit or builds on it. */
+  isContained: boolean;
+
+  /** All releases and drafts of the new tag. */
+  releases: readonly GitHubRelease[];
+};
+
+/** Compare the tag objects, which include the message and the date. */
+function compareTag({ tag }: Observed, { tagObject }: SavedPreview): Part {
+  if (!tag) {
+    return "missing";
+  }
+
+  return tag === tagObject ? "equal" : "conflicting";
+}
+
+/** Accept later work on main only once the tag shows that the release commit was published. */
+function hasReached({ main, isContained }: Observed, commit: string, tag: Part) {
+  return main === commit || (isContained && tag === "equal");
+}
+
+/** Compare the main branch with the release commit and its parent. */
+function compareMain(observed: Observed, { source, commit }: SavedPreview, tag: Part): Part {
+  const isBefore = observed.main === source;
+  if (isBefore) {
+    return "missing";
+  }
+
+  return hasReached(observed, commit, tag) ? "equal" : "conflicting";
+}
+
+/** Compare every release of the tag with the approved title, notes and visibility. */
+function compareRelease({ releases }: Observed, { title, notes }: SavedPreview): Part {
+  /** Compare everything that readers see. */
+  function isApproved({ name, body, draft, prerelease }: GitHubRelease) {
+    return name === title && body === notes && !draft && !prerelease;
+  }
+
+  const isAbsent = releases.length === 0;
+  if (isAbsent) {
+    return "missing";
+  }
+
+  return releases.every(isApproved) ? "equal" : "conflicting";
+}
+
+/** Compare GitHub with the approved preview. */
+function compareParts(observed: Observed, shown: SavedPreview): Parts {
+  const tag = compareTag(observed, shown);
+
+  return {
+    main: compareMain(observed, shown, tag),
+    tag,
+    release: compareRelease(observed, shown),
+  };
+}
+
+/** Name of one part of the release at GitHub. */
+type PartName = keyof Parts;
+
+/** List those of the given parts that are in a state, or return an empty string. */
+function describeParts(parts: Parts, names: readonly PartName[], state: Part) {
+  /** Compare the state of one part. */
+  function isInState(name: PartName) {
+    return parts[name] === state;
+  }
+
+  return names.filter(isInState).join(", ");
+}
+
+/** Stop before anything is added next to a foreign tag, commit or release. */
+function requireNoConflict(parts: Parts, tag: string) {
+  const conflicts = describeParts(parts, ["main", "tag", "release"], "conflicting");
+  if (conflicts) {
+    throw Error(`Conflicting publication of ${tag}: GitHub has something else as ${conflicts}`);
+  }
+}
+
+/** Everything that the steps of one publication share. */
+type Publication = {
+  /** Saved state of the repository. */
+  store: Store;
+
+  /** Files of the saved preview. */
+  files: Files;
+
+  /** The approved preview. */
+  shown: SavedPreview;
+
+  /** Access with a token that may push. */
+  access: Access;
+};
+
+/** Check whether main includes the release commit. */
+async function containsRelease(clone: string, main: string, { source, commit }: SavedPreview) {
+  const isSettled = [source, commit].includes(main);
+  if (isSettled) {
+    return main === commit;
+  }
+
+  // Only the clone receives the foreign commits. The user's checkout stays as it is.
+  const result = await run(["git", "fetch", "--quiet", "--no-tags", "origin", mainRef], {
+    cwd: clone,
+    env: childEnvironment(),
+  });
+
+  requireSuccess(result, "git fetch failed");
+
+  return findWithGit(clone, ["merge-base", "--is-ancestor", commit, main]) !== undefined;
+}
+
+/** Read the three parts of the release from GitHub. */
+async function observeRemote({ store, files, shown, access }: Publication): Promise<Observed> {
+  const refs = await listRemote(store.root);
+
+  const main = refs.get(mainRef);
+
+  const releases = await listReleases(access);
+
+  return {
+    main,
+    tag: refs.get(`${tagPrefix}${shown.tag}`),
+    isContained: main ? await containsRelease(files.repository, main, shown) : false,
+    releases: releases.filter(hasTag(shown.tag)),
+  };
+}
+
+/** Report an approval that no saved preview has. */
+function unknownApproval() {
+  return Error("Unknown approval: only the latest preview with a passed check can be published");
+}
+
+/** Find the preview that the approval belongs to. */
+function requireKnown(files: Files, approval: string) {
+  if (!existsSync(files.preview)) {
+    throw unknownApproval();
+  }
+
+  const shown = readPreview(files.preview);
+
+  const isKnown = shown.approval === approval;
+  if (!isKnown) {
+    throw unknownApproval();
+  }
+
+  return shown;
+}
+
+/** Compute the digest again from the clone and the notes, or return undefined if they are gone. */
+function recomputeDigest(files: Files, shown: SavedPreview) {
+  try {
+    const { commit, tagObject } = readRecorded(files.repository, shown.tag);
+
+    const source = resolveCommit(files.repository, `${commit}^`);
+
+    const actual = {
+      ...shown,
+      source,
+      commit,
+      tagObject,
+      changelog: changelogDiff(files.repository, source, commit),
+    };
+
+    return approvalDigest(actual, readFileSync(files.notes));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stop unless the clone and the notes are still what was approved. */
+function requireUnchanged(files: Files, shown: SavedPreview, approval: string) {
+  // The saved digest proves nothing, because an edit could have changed it as well.
+  const isUnchanged = recomputeDigest(files, shown) === approval;
+  if (!isUnchanged) {
+    throw stalePreview("the saved commit, tag or notes changed");
+  }
+}
+
+/** Connect a saved preview with GitHub. */
+async function openPublication(
+  store: Store,
+  files: Files,
+  shown: SavedPreview,
+): Promise<Publication> {
+  const isSameRepository = repositoryOf(originUrl(store.root)) === shown.repository;
+  if (!isSameRepository) {
+    throw stalePreview("origin points to another repository");
+  }
+
+  return {
+    store,
+    files,
+    shown,
+    access: await openAccess(store, shown.repository),
+  };
+}
+
+/** Stop unless the checkout is still the one that was previewed. */
+function requireSameCheckout(root: string, source: string) {
+  try {
+    requireMain(root);
+
+    requireClean(root);
+  } catch (error) {
+    throw stalePreview(messageOf(error), error);
+  }
+
+  const isSame = resolveCommit(root, "HEAD") === source;
+  if (!isSame) {
+    throw stalePreview("HEAD of the checkout moved");
+  }
+}
+
+/** Stop the first attempt if the checkout or main at GitHub moved after the preview. */
+function requireSameStart({ store, shown }: Publication, { main }: Observed) {
+  requireSameCheckout(store.root, shown.source);
+
+  const isSame = main === shown.source;
+  if (!isSame) {
+    throw stalePreview("main at origin moved");
+  }
+}
+
+/** Reread GitHub after a step and stop unless the named parts have arrived. */
+async function confirmParts(
+  publication: Publication,
+  names: readonly PartName[],
+  result: Finished,
+) {
+  const { shown } = publication;
+
+  const observed = await observeRemote(publication);
+
+  const parts = compareParts(observed, shown);
+
+  requireNoConflict(parts, shown.tag);
+
+  // The exit status proves nothing: a lost reply fails after success, and a missing token does not
+  // fail at all.
+  const missing = describeParts(parts, names, "missing");
+  if (missing) {
+    throw Error(
+      `Interrupted publication of ${shown.tag}: GitHub lacks ${missing}. ` +
+        `Publish the same approval again. release-it: ${reasonOf(result)}`,
+    );
+  }
+
+  return observed;
+}
+
+/** Map every missing reference to itself. Nothing here can force or delete a reference. */
+function missingRefs({ main, tag }: Parts, tagName: string) {
+  const refs = [
+    {
+      name: mainRef,
+      part: main,
+    },
+    {
+      name: `${tagPrefix}${tagName}`,
+      part: tag,
+    },
+  ];
+
+  /** Leave out what GitHub already has. */
+  function toRefspec({ name, part }: (typeof refs)[number]) {
+    return part === "missing" ? [`${name}:${name}`] : [];
+  }
+
+  return refs.flatMap(toRefspec);
+}
+
+/** Limit the next push to the given references. */
+function selectRefs(clone: string, refspecs: readonly string[]) {
+  const key = "remote.origin.push";
+
+  // An interrupted attempt may have left other values. Git fails if there are none, which is fine.
+  findWithGit(clone, ["config", "--unset-all", key]);
+
+  for (const refspec of refspecs) {
+    git(clone, ["config", "--add", key, refspec]);
+  }
+}
+
+/** Push the commit and the tag as far as GitHub lacks them. */
+async function pushMissing(publication: Publication, observed: Observed) {
+  const { store, files, shown } = publication;
+
+  const refspecs = missingRefs(compareParts(observed, shown), shown.tag);
+
+  const hasArrived = refspecs.length === 0;
+  if (hasArrived) {
+    return observed;
+  }
+
+  selectRefs(files.repository, refspecs);
+
+  // The push runs the user's hook, so this process gets no token.
+  const result = await runReleaseIt(store, files, {
+    settings: pushSettings(),
+    args: [],
+    env: childEnvironment(),
+  });
+
+  return confirmParts(publication, ["main", "tag"], result);
+}
+
+/** Create the GitHub Release unless it exists. */
+async function releaseMissing(publication: Publication, observed: Observed) {
+  const { store, files, shown, access } = publication;
+
+  const isMissing = compareRelease(observed, shown) === "missing";
+  if (!isMissing) {
+    return observed;
+  }
+
+  const { status, stdout, stderr } = await runReleaseIt(store, files, {
+    settings: releaseSettings(),
+    args: [],
+    env: {
+      ...childEnvironment(),
+      GITHUB_TOKEN: access.token,
+    },
+  });
+
+  return confirmParts(publication, ["release"], {
+    status,
+    stdout: hide(stdout, access.token),
+    stderr: hide(stderr, access.token),
+  });
+}
+
+/** Describe the published release with the address that GitHub gave it. */
+function describePublished(shown: SavedPreview, [release]: readonly GitHubRelease[]): Published {
+  if (!release) {
+    throw Error(`Interrupted publication of ${shown.tag}: GitHub lacks the release`);
+  }
+
+  return {
+    state: "published",
+    repository: shown.repository,
+    version: versionOf(shown.tag),
+    tag: shown.tag,
+    commit: shown.commit,
+    tagObject: shown.tagObject,
+    url: addressOf(release, shown.repository),
+  };
+}
+
+/** Save the result before the clone goes, so that a crash in between loses nothing. */
+function finishPublication({ files, shown }: Publication, { releases }: Observed) {
+  const result = describePublished(shown, releases);
+
+  writeAtomically(files.result, JSON.stringify(result));
+
+  discard(files.repository);
+
+  return result;
+}
+
+/** Return the saved result of a finished publication without contacting GitHub. */
+function repeatResult(files: Files) {
+  discard(files.repository);
+
+  return decodeResult(readFileSync(files.result, "utf8"));
+}
+
+/** Check everything that must hold before the first effect of an attempt. */
+async function startPublication(publication: Publication) {
+  const { store, files, shown } = publication;
+
+  configureClone(store.root, files.repository, originUrl(store.root));
+
+  const observed = await observeRemote(publication);
+
+  if (!existsSync(files.approved)) {
+    requireSameStart(publication, observed);
+  }
+
+  requireNoConflict(compareParts(observed, shown), shown.tag);
+
+  return observed;
+}
+
+/** Publish the approved preview, or complete an earlier attempt. */
+async function publishStore(store: Store, approval: string) {
+  const files = filesOf(store.current);
+
+  const shown = requireKnown(files, approval);
+
+  if (existsSync(files.result)) {
+    return repeatResult(files);
+  }
+
+  requireUnchanged(files, shown, approval);
+
+  const publication = await openPublication(store, files, shown);
+
+  const before = await startPublication(publication);
+
+  // A crash during the push may leave parts at GitHub. Without this marker the next preview could
+  // replace the only copy of the approved commit and tag.
+  writeAtomically(files.approved, approval);
+
+  const pushed = await pushMissing(publication, before);
+
+  const released = await releaseMissing(publication, pushed);
+
+  return finishPublication(publication, released);
+}
+
+/** Recognize a release of which readers can already see something. */
+function isPartlyPublished({ isContained }: Observed, { tag, release }: Parts) {
+  return isContained || tag === "equal" || release === "equal";
+}
+
+/** Stop if any part of an interrupted publication has arrived at GitHub. */
+async function requireUnpublished(store: Store, files: Files) {
+  const shown = readPreview(files.preview);
+
+  const observed = await observeRemote(await openPublication(store, files, shown));
+
+  if (isPartlyPublished(observed, compareParts(observed, shown))) {
+    throw Error(`Already published: a part of ${shown.tag} is at GitHub. Publish it again`);
+  }
+}
+
+/** Recognize a state without a preview that waits for publication. */
+function hasNothingToCancel(files: Files) {
+  return !existsSync(files.preview) || existsSync(files.result);
+}
+
+/** Drop the saved preview with its approval. */
+async function cancelStore(store: Store): Promise<Cancellation> {
+  const files = filesOf(store.current);
+
+  if (hasNothingToCancel(files)) {
+    return {
+      state: "nothing",
+    };
+  }
+
+  if (existsSync(files.approved)) {
+    await requireUnpublished(store, files);
+  }
+
+  discard(store.current);
+
+  return {
+    state: "cancelled",
+  };
+}
+
+/**
+ * Check that the checkout can be released and suggest a version. This changes neither the checkout
+ * nor GitHub.
+ * @param root Any directory inside the repository.
+ * @param options Other settings than the defaults.
+ * @returns The facts for a decision, or the approved release that has to be completed first. A
+ * missing precondition throws.
+ */
+export async function prepare(root: string, options: Options = {}): Promise<Preparation> {
+  return withStore(root, options, prepareStore);
+}
+
+/**
+ * Build and check the release in a private clone. This changes neither the checkout nor GitHub, and
+ * it replaces the saved preview of the repository.
+ * @param root Any directory inside the repository.
+ * @param request Parsed JSON with the version decision and the changes.
+ * @param options Other settings than the defaults.
+ * @returns The exact release. Its approval is null if the check failed. An invalid request, a
+ * missing precondition and an unfinished release throw.
+ */
+export async function preview(
+  root: string,
+  request: unknown,
+  options: Options = {},
+): Promise<Preview> {
+  const checked = readRequest(request);
+
+  /** Use the request while the saved state is locked. */
+  function createFromRequest(store: Store) {
+    return createPreview(store, checked);
+  }
+
+  return withStore(root, options, createFromRequest);
+}
+
+/**
+ * Publish exactly the approved preview. After an interruption the same call adds only what GitHub
+ * still lacks, and after a success it returns the same result without any effect.
+ * @param root Any directory inside the repository.
+ * @param approval Digest from the preview.
+ * @param options Other settings than the defaults.
+ * @returns The release as GitHub shows it. An unknown approval, a changed input, a conflict and an
+ * incomplete publication throw.
+ */
+export async function publish(
+  root: string,
+  approval: string,
+  options: Options = {},
+): Promise<Published> {
+  /** Use the approval while the saved state is locked. */
+  function publishWithApproval(store: Store) {
+    return publishStore(store, approval);
+  }
+
+  return withStore(root, options, publishWithApproval);
+}
+
+/**
+ * Drop the saved preview, so that its approval is no longer valid.
+ * @param root Any directory inside the repository.
+ * @param options Other settings than the defaults.
+ * @returns Whether there was anything to drop. A release that is partly at GitHub throws.
+ */
+export async function cancel(root: string, options: Options = {}): Promise<Cancellation> {
+  return withStore(root, options, cancelStore);
+}
+
+/** Describe the command line after a mistake. */
+function usageError() {
+  return Error(
+    "Expected `prepare`, `preview <request.json>`, `publish <approval>` or `cancel`, nothing else",
+  );
+}
+
+/** Stop unless the command has exactly the expected number of arguments. */
+function requireCount(args: readonly string[], count: number) {
+  const isExpected = args.length === count;
+  if (!isExpected) {
+    throw usageError();
+  }
+}
+
+/** Read the request file. A JSON error could quote a secret, so its message is left out. */
+function readRequestFile(path: string): unknown {
+  const content = readFileSync(path, "utf8");
+
+  try {
+    return JSON.parse(content);
+  } catch {
+    throw Error("Invalid request: the file does not hold valid JSON");
+  }
+}
+
+/** Handle `prepare` for the current directory. */
+async function runPrepare(args: readonly string[]) {
+  requireCount(args, 0);
+
+  return prepare(process.cwd());
+}
+
+/** Handle `preview <request.json>`. A failed check prints its result and fails the command. */
+async function runPreview(args: readonly string[]) {
+  requireCount(args, 1);
+
+  const [file = ""] = args;
+
+  const shown = await preview(process.cwd(), readRequestFile(file));
+
+  if (!shown.approval) {
+    process.exitCode = 1;
+  }
+
+  return shown;
+}
+
+/** Handle `publish <approval>` for the current directory. */
+async function runPublish(args: readonly string[]) {
+  requireCount(args, 1);
+
+  const [approval = ""] = args;
+
+  return publish(process.cwd(), approval);
+}
+
+/** Handle `cancel` for the current directory. */
+async function runCancel(args: readonly string[]) {
+  requireCount(args, 0);
+
+  return cancel(process.cwd());
+}
+
+/** Handler of one command, which receives the arguments after the name. */
+type Handler = (args: readonly string[]) => Promise<unknown>;
+
+const handlers: ReadonlyMap<string, Handler> = new Map<string, Handler>([
+  ["prepare", runPrepare],
+  ["preview", runPreview],
+  ["publish", runPublish],
+  ["cancel", runCancel],
+]);
+
+/** Run the requested command. */
+async function runCommand([name = "", ...args]: readonly string[]) {
+  const handler = handlers.get(name);
+  if (!handler) {
+    throw usageError();
+  }
+
+  return handler(args);
+}
+
+/** Print the result as JSON, or the reason for a failure as one line. */
+async function main() {
+  try {
+    console.log(JSON.stringify(await runCommand(process.argv.slice(2)), null, 2));
+  } catch (error) {
+    console.error(oneLine(messageOf(error)));
+
+    process.exitCode = 1;
+  }
+}
+
+if (import.meta.main) {
+  await main();
+}

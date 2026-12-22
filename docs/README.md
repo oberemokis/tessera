@@ -48,8 +48,8 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
    features and lists the proposed integration checks.
 9. [GitHub and GitLab integration](git-hosting.md) traces a change from issue
    intake to review, CI and an authorized merge.
-10. [Choosing a release version](releasing.md) explains how an agent proposes
-    the next version, reviews it against the code and records the decision.
+10. [Releasing](releasing.md) explains the `/release` command: how an agent
+    chooses a version, what the preview shows and how to publish it or recover.
 
 ## Status and ownership
 

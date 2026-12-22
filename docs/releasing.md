@@ -1,10 +1,82 @@
-# Choosing a release version
+# Releasing
 
-`propose` collects the changes since the last release and asks release-it for a version.
-`decide` checks the version that an agent chose after reading the code. Neither command
-changes the repository, creates a tag, contacts the remote or publishes anything.
+Run `/release` in OpenCode. The agent reads the changes since the last release,
+chooses a version, runs the full check and shows a preview in chat. It publishes to
+GitHub only after you confirm that preview in the same conversation. A push or a merge
+never starts a release, and no package is published to npm.
+
+The command loads the [release skill](../.agents/skills/tessera-release/SKILL.md), which
+calls two scripts. `scripts/release-version.ts` suggests and checks the version.
+`scripts/release.ts` prepares the preview and publishes it.
+
+## Before you start
+
+- `main` is checked out, clean and equal to `main` on GitHub. `origin` is a GitHub URL
+  without a user name and password, and the release tags are the same on both sides.
+- Docker is running, `rg` is installed and `opencode --version` prints 2.5.1. The full
+  check needs them.
+- A token that can push: `GITHUB_TOKEN`, then `GH_TOKEN`, then the login of `gh`.
+
+## Preview
+
+```sh
+bun scripts/release.ts prepare
+bun scripts/release.ts preview /tmp/release.json
+```
+
+`prepare` checks the requirements and returns the [proposal](#propose). It answers
+`no-release` if nothing changed and `unfinished` if an approved release was interrupted.
+
+`preview` takes the reviewed decision and the changes that users can notice:
+
+```json
+{
+  "decision": {
+    "proposal": "<digest from the proposal>",
+    "version": "0.1.1",
+    "rationale": "Adds write() and keeps every existing export.",
+    "evidence": []
+  },
+  "changes": [
+    { "kind": "added", "text": "Add write().", "commits": ["<full SHA from the range>"] }
+  ]
+}
+```
+
+`kind` is `breaking`, `added`, `changed`, `removed`, `fixed` or `security`. The entry in
+[CHANGELOG.md](../CHANGELOG.md) and the release notes are built from the same list.
+`uncited` names the commits that no change mentions.
+
+The commit, the tag and the check live in a separate clone under
+`$XDG_STATE_HOME/tessera/releases`, by default `~/.local/state/tessera/releases`. Your
+checkout, its refs and GitHub stay as they were. The check is the one that CI runs, with
+PostgreSQL. If it fails or a test is missing, `approval` is null and nothing can be
+published.
+
+## Confirm
+
+`approval` is a digest of the commit, the tag, the version, the changelog, the notes and
+the check results. Confirming the preview means running:
+
+```sh
+bun scripts/release.ts publish <approval>
+```
+
+release-it pushes the commit and the tag together and creates the GitHub Release. The
+script then reads all three back and compares them with the preview. Afterwards run
+`git pull` to get the release commit.
+
+The clone takes your identity, signing settings, SSH command and hooks from the checkout,
+so the `pre-push` hook runs as for any other push. It does not copy credential helpers or
+URL rewrites. If only a conditional include or the checkout's own configuration sets them,
+the push cannot sign in: move them to your global configuration.
+
+To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
+unconfirmed one.
 
 ## Propose
+
+`prepare` includes the proposal. To see it alone, without the requirements above:
 
 ```sh
 bun scripts/release-version.ts propose
@@ -30,7 +102,8 @@ the base and the candidate and check:
 
 ## Decide
 
-Write the decision to a file outside the repository:
+`preview` checks the decision. To check it alone, write it to a file outside the
+repository:
 
 ```json
 {
@@ -69,7 +142,28 @@ The version must be exactly one increment above the base and must not be tagged 
 
 ## Recover from an error
 
-- `Incomplete history`: run `git fetch --unshallow --tags`, then propose again.
-- `No release tag`: run `git fetch --tags`. If the remote has none either, ask the owner.
-- `Stale proposal`: the candidate, the base or the tools changed. Propose again and
-  review the new range. Do not just copy the new digest.
+A failed command changes nothing on GitHub unless the message is `Interrupted
+publication` or `GitHub request failed` during `publish`.
+
+| Message | What to do |
+| --- | --- |
+| `Not on main`, `Uncommitted changes`, `Not synchronized` | Bring your checkout to the state of `main` on GitHub. |
+| `Release tags differ` | Compare `git tag` with `git ls-remote --tags origin`. Fetch missing tags. Never move a published one. |
+| `Unsupported remote` | Set `origin` to the GitHub URL without a user name and password. |
+| `Missing credentials` | Run `gh auth login` with an account that can push. |
+| `Missing prerequisite` | Start Docker or install the named program. |
+| `Incomplete history` | Run `git fetch --unshallow --tags`. |
+| `No release tag` | Run `git fetch --tags`. If the remote has none either, ask the owner. |
+| `Stale proposal` | The candidate, the base or the tools changed. Propose again and review the new range. Do not just copy the new digest. |
+| `Already released` | The version has a release, a draft or a changelog entry. Propose again. |
+| `Invalid request`, `Invalid changes`, `Invalid decision`, `Invalid evidence` | Correct the file. The message names the reason. |
+| `Invalid version` | Choose one step above the base, as the [policy](#version-policy) says. |
+| `No release` | The candidate is already released. Stop. |
+| `Stale preview` | `main`, your checkout or the preview changed. Prepare and confirm a new one. |
+| `release-it failed` | The clone does not hold the expected commit or tag. Read the reason in the message, fix it and preview again. |
+| `Unknown approval` | No preview has this approval. Prepare a new one. |
+| `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. |
+| `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
+| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. |
+| `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
+| `Another release command is running` | Wait for it. The lock of a process that has ended is taken over. |

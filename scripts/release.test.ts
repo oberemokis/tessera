@@ -1,0 +1,2670 @@
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, relative, sep } from "node:path";
+import { text } from "node:stream/consumers";
+import { fileURLToPath } from "node:url";
+import { expect, onTestFinished, test, vi } from "vitest";
+import { launchArguments } from "../launch.ts";
+import { decide, propose } from "./release-version.ts";
+import { cancel, prepare, preview, publish } from "./release.ts";
+
+const command = fileURLToPath(new URL("release.ts", import.meta.url));
+
+const releaseIt = fileURLToPath(
+  new URL("../node_modules/release-it/bin/release-it.js", import.meta.url),
+);
+
+/** The only address of the fixture repository. Git maps it to a local bare repository. */
+const publicUrl = "https://github.com/acme/widget.git";
+
+const releasesPath = "/repos/acme/widget/releases";
+
+/** A value that no real service accepts and that is easy to find in any output. */
+const token = "fixture-github-token";
+
+/** Late in the day, so that a local date east of UTC would differ. */
+const releaseTime = new Date("2026-12-22T23:30:00Z");
+
+const unknownApproval = "0".repeat(64);
+
+/** A change text that a shell or a release template would rewrite. */
+const literalText = "Keep `$HOME`, ${version}, \"double\" and 'single' quotes.";
+
+const introduction = "# Changelog\n\nAll notable changes to widget.\n\n";
+
+/** What the fixture check reports when its one PostgreSQL test passes. */
+const passingAccount = {
+  passed: 1,
+  failed: 0,
+  postgres: 1,
+  failedFiles: [],
+  gated: [],
+  unexplained: [],
+};
+
+/** One release as the GitHub API lists it. */
+type ReleaseRecord = {
+  /** Number that GitHub assigns. */
+  id: number;
+
+  /** Tag that the release belongs to. */
+  tag_name: string;
+
+  /** Title of the release. */
+  name: string;
+
+  /** Release notes. */
+  body: string;
+
+  /** True while only collaborators can see the release. */
+  draft: boolean;
+
+  /** True for a release that is not ready for production. */
+  prerelease: boolean;
+
+  /** Address of the release page. */
+  html_url: string;
+};
+
+/** One call that the fake API received. */
+type Call = {
+  /** HTTP method. */
+  method: string;
+
+  /** Path without the query. */
+  path: string;
+
+  /** Requested page of a list, counted from one. */
+  page: number;
+
+  /** Request body, empty for a read. */
+  body: string;
+};
+
+/** Status and JSON content of one answer. */
+type Reply = {
+  /** HTTP status. */
+  status: number;
+
+  /** JSON content, absent for an empty answer. */
+  content?: unknown;
+};
+
+/** The state of the fake GitHub API, which a test may change between calls. */
+type GitHub = {
+  /** Base address of the local server. */
+  url: string;
+
+  /** Releases in the order of creation. */
+  releases: ReleaseRecord[];
+
+  /** Every call in the order of arrival. */
+  calls: Call[];
+
+  /** Whether the token may push. */
+  push: boolean;
+
+  /** Whether every call fails. */
+  broken: boolean;
+
+  /** What happens to the next release creation. */
+  creation:
+    /** Create the release and say so. */
+    | "works"
+    /** Create nothing and answer with an error. */
+    | "fails"
+    /** Create the release and still answer with an error. */
+    | "loses-reply";
+};
+
+/** Settings that every call of the module under test receives. */
+type Settings = {
+  /** Base address of the fake API. */
+  api: string;
+
+  /** Directory for saved previews. */
+  state: string;
+
+  /** The installed release-it with its API calls redirected. */
+  tool: readonly string[];
+
+  /** Clock for the changelog date. */
+  now: Date;
+};
+
+/** A published base release in a local remote and in the user's checkout. */
+type Base = {
+  /** Temporary directory that holds everything. */
+  root: string;
+
+  /** The user's checkout. */
+  directory: string;
+
+  /** Bare repository that stands for GitHub. */
+  remote: string;
+
+  /** Directory of the fake executables. */
+  tools: string;
+
+  /** Module that redirects `fetch` to the fake API. */
+  preload: string;
+
+  /** File in which the fixture check records each run. */
+  checkRuns: string;
+
+  /** Version of the base release. */
+  released: string;
+
+  /** Full SHA of HEAD when the fixture was built. */
+  source: string;
+
+  /** Fake GitHub API of this test. */
+  github: GitHub;
+
+  /** Settings for the module under test. */
+  options: Settings;
+};
+
+/** The commits of the range to release. */
+type Commits = {
+  /** Commit that adds a function. */
+  feature: string;
+
+  /** Commit that corrects a value. */
+  fix: string;
+
+  /** Commit that no change cites. */
+  notes: string;
+};
+
+/** A base release with three pushed commits after it. */
+type Fixture = Base & {
+  /** The commits that the request may cite. */
+  commits: Commits;
+};
+
+/** One line of the changelog as the agent asks for it. */
+type ReleaseChange = {
+  /** Section of the line. */
+  kind: string;
+
+  /** Text of the line. */
+  text: string;
+
+  /** Full SHAs that the line cites. */
+  commits: readonly string[];
+};
+
+/** The file that the agent writes. */
+type ReleaseRequest = {
+  /** The version decision about one proposal. */
+  decision: {
+    /** Digest of the reviewed proposal. */
+    proposal: string;
+
+    /** Final version. */
+    version: string;
+
+    /** Reason for the version. */
+    rationale: string;
+
+    /** Cited lines. */
+    evidence: readonly object[];
+  };
+
+  /** Lines of the changelog entry. */
+  changes: readonly ReleaseChange[];
+};
+
+/** What `preview` returns. */
+type Shown = Awaited<ReturnType<typeof preview>>;
+
+/** A preview together with what led to it. */
+type Review = {
+  /** The request that was previewed. */
+  request: ReleaseRequest;
+
+  /** The preview. */
+  shown: Shown;
+
+  /** Its approval digest. */
+  approval: string;
+};
+
+/** What the fixture check saw during one run. */
+type CheckRun = {
+  /** Arguments after the script name. */
+  arguments: string[];
+
+  /** Working directory. */
+  directory: string;
+
+  /** Value of `TESSERA_TEST_POSTGRES`, or null. */
+  postgres: string | null;
+
+  /** Names of the GitHub token variables that reached the check. */
+  tokenNames: string[];
+
+  /** Whether any variable holds the token. */
+  leaked: boolean;
+};
+
+/** Run Git in a directory, require success and keep the exact output. */
+function gitOutput(directory: string, ...args: string[]) {
+  const { status, stdout, stderr } = spawnSync("git", args, {
+    cwd: directory,
+    encoding: "utf8",
+    env: process.env,
+  });
+  if (status !== 0) {
+    throw Error(`git ${args.join(" ")} failed: ${stderr}`);
+  }
+
+  return stdout;
+}
+
+/** Run Git and drop the surrounding blank space of its output. */
+function git(directory: string, ...args: string[]) {
+  return gitOutput(directory, ...args).trim();
+}
+
+/** Create a directory that disappears with the test. */
+function temporaryDirectory() {
+  // Git prints resolved paths, and the macOS temporary directory is a link.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tessera-publish-")));
+
+  onTestFinished(
+    /** Delete the repositories and saved previews of this test. */
+    function removeDirectory() {
+      rmSync(root, {
+        recursive: true,
+        force: true,
+      });
+    },
+  );
+
+  return root;
+}
+
+/** Write files below a directory. */
+function writeFiles(directory: string, files: Readonly<Record<string, string>>) {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(directory, path)), {
+      recursive: true,
+    });
+
+    writeFileSync(join(directory, path), content);
+  }
+}
+
+/** Commit files and return the new SHA. */
+function commit(directory: string, subject: string, files: Readonly<Record<string, string>>) {
+  writeFiles(directory, files);
+
+  git(directory, "add", "--all");
+
+  git(directory, "commit", "--quiet", "--message", subject);
+
+  return git(directory, "rev-parse", "HEAD");
+}
+
+/** Commit files and push the branch. */
+function pushCommit(directory: string, subject: string, files: Readonly<Record<string, string>>) {
+  const sha = commit(directory, subject, files);
+
+  git(directory, "push", "--quiet", "origin", "main");
+
+  return sha;
+}
+
+/** Write an executable shell script. */
+function writeScript(path: string, body: string) {
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
+
+  chmodSync(path, 0o755);
+}
+
+/** Stand in for the programs that a release needs, and keep the real `gh` out of reach. */
+function installTools(directory: string) {
+  mkdirSync(directory);
+
+  writeScript(join(directory, "docker"), "exit 0");
+
+  writeScript(join(directory, "rg"), "echo 'ripgrep 14.1.0'");
+
+  writeScript(join(directory, "opencode"), "echo 'opencode v2.5.1'");
+
+  writeScript(join(directory, "gh"), "exit 1");
+}
+
+/** Give this process and its children private settings, fake programs and a fake token. */
+function isolateEnvironment(root: string, remote: string, tools: string) {
+  const settings = join(root, "gitconfig");
+
+  writeFileSync(
+    settings,
+    "[user]\n\tname = Test\n\temail = test@example.invalid\n" +
+      "[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n" +
+      `[url "${remote}"]\n\tinsteadOf = ${publicUrl}\n`,
+  );
+
+  vi.stubEnv("HOME", root);
+
+  vi.stubEnv("XDG_STATE_HOME", join(root, "xdg"));
+
+  vi.stubEnv("GIT_CONFIG_GLOBAL", settings);
+
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+
+  // A broken URL mapping must fail instead of reaching the real host.
+  vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
+
+  // A call that misses the fake API must fail here as well. The fake API itself uses plain HTTP.
+  vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:1");
+
+  vi.stubEnv("NO_PROXY", undefined);
+
+  vi.stubEnv("GITHUB_TOKEN", token);
+
+  vi.stubEnv("GH_TOKEN", token);
+
+  vi.stubEnv("PATH", [tools, dirname(process.execPath), process.env.PATH].join(delimiter));
+}
+
+/** The fields that a new release states. The tag is required. */
+type ReleaseFields = Partial<ReleaseRecord> & Pick<ReleaseRecord, "tag_name">;
+
+/** Describe a release the way GitHub stores it. */
+function releaseRecord(id: number, fields: ReleaseFields) {
+  return {
+    id,
+    name: fields.tag_name,
+    body: "",
+    draft: false,
+    prerelease: false,
+    html_url: `https://github.com/acme/widget/releases/tag/${fields.tag_name}`,
+    ...fields,
+  };
+}
+
+/** Recognize the release of a tag. */
+function releaseOf(tag: string) {
+  /** Compare the exact tag name. */
+  function hasTag(release: ReleaseRecord) {
+    return release.tag_name === tag;
+  }
+
+  return hasTag;
+}
+
+/** Create a release, refuse a second one for its tag, or fail the way the test asked for. */
+function createRelease(github: GitHub, body: string): Reply {
+  if (github.creation === "fails") {
+    return {
+      status: 500,
+    };
+  }
+
+  const fields = JSON.parse(body);
+
+  if (github.releases.some(releaseOf(fields.tag_name))) {
+    return {
+      status: 422,
+      content: {
+        message: "Validation Failed",
+      },
+    };
+  }
+
+  const release = releaseRecord(github.releases.length + 1, {
+    tag_name: fields.tag_name,
+    name: fields.name,
+    body: fields.body,
+    draft: fields.draft ?? false,
+    prerelease: fields.prerelease ?? false,
+  });
+
+  github.releases.push(release);
+
+  if (github.creation === "loses-reply") {
+    return {
+      status: 500,
+    };
+  }
+
+  return {
+    status: 201,
+    content: {
+      ...release,
+      upload_url: `https://uploads.github.com${releasesPath}/${release.id}/assets{?name,label}`,
+    },
+  };
+}
+
+/** List or create releases. */
+function replyAboutReleases(github: GitHub, { method, page, body }: Call): Reply {
+  if (method === "POST") {
+    return createRelease(github, body);
+  }
+
+  return {
+    status: 200,
+    content: github.releases.slice((page - 1) * 100, page * 100),
+  };
+}
+
+/** Answer the questions about the account and its permissions. */
+function replyAboutAccess(github: GitHub, path: string): Reply {
+  if (path === "/repos/acme/widget") {
+    return {
+      status: 200,
+      content: {
+        permissions: {
+          push: github.push,
+        },
+      },
+    };
+  }
+
+  if (path === "/user") {
+    return {
+      status: 200,
+      content: {
+        login: "dev",
+      },
+    };
+  }
+
+  return {
+    status: path === "/repos/acme/widget/collaborators/dev" ? 204 : 404,
+  };
+}
+
+/** Answer one call the way GitHub would for the only repository of the fixture. */
+function replyTo(github: GitHub, call: Call): Reply {
+  if (github.broken) {
+    return {
+      status: 503,
+    };
+  }
+
+  if (call.path === releasesPath) {
+    return replyAboutReleases(github, call);
+  }
+
+  return replyAboutAccess(github, call.path);
+}
+
+/** Read the parts of a request that the fake API uses. */
+async function readCall(request: IncomingMessage): Promise<Call> {
+  const url = new URL(request.url ?? "/", "http://127.0.0.1");
+
+  return {
+    method: request.method ?? "GET",
+    path: url.pathname,
+    page: Number(url.searchParams.get("page") ?? "1"),
+    body: await text(request),
+  };
+}
+
+/** Send one answer as JSON. */
+function send(response: ServerResponse, { status, content }: Reply) {
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+  });
+
+  response.end(content === undefined ? undefined : JSON.stringify(content));
+}
+
+/** Recognize the address of a TCP listener. */
+function hasPort(address: string | AddressInfo | null): address is AddressInfo {
+  return address !== null && typeof address === "object";
+}
+
+/** Serve a fake GitHub API on the loopback interface until the test ends. */
+async function startGitHub(released: string) {
+  const github: GitHub = {
+    url: "",
+    releases: [
+      releaseRecord(1, {
+        tag_name: `v${released}`,
+      }),
+    ],
+    calls: [],
+    push: true,
+    broken: false,
+    creation: "works",
+  };
+
+  /** Record a call and answer it. */
+  async function answer(request: IncomingMessage, response: ServerResponse) {
+    const call = await readCall(request);
+
+    github.calls.push(call);
+
+    send(response, replyTo(github, call));
+  }
+
+  const server = createServer(answer);
+
+  onTestFinished(
+    /** Stop the server with its open connections. */
+    function stopServer() {
+      server.closeAllConnections();
+
+      server.close();
+    },
+  );
+
+  server.listen(0, "127.0.0.1");
+
+  await once(server, "listening");
+
+  const address = server.address();
+  if (!hasPort(address)) {
+    throw Error("Expected a TCP listener");
+  }
+
+  github.url = `http://127.0.0.1:${address.port}`;
+
+  return github;
+}
+
+/** Write the module that sends calls for api.github.com to the fake API. */
+function writePreload(root: string, api: string) {
+  const path = join(root, "preload.mjs");
+
+  writeFileSync(
+    path,
+    `const realFetch = globalThis.fetch;
+
+globalThis.fetch = function redirectedFetch(input, init) {
+  const url = input instanceof Request ? input.url : String(input);
+  const target = url.replace("https://api.github.com", ${JSON.stringify(api)});
+
+  return realFetch(input instanceof Request ? new Request(target, input) : target, init);
+};
+`,
+  );
+
+  return path;
+}
+
+/**
+ * Write the check of the fixture package. `outcome.txt` selects how it ends.
+ * @param record File that receives one line of JSON for each run.
+ * @returns Source of the script. It never spells the token out, so saved copies stay clean.
+ */
+function checkScript(record: string) {
+  return `import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+
+const outcome = readFileSync("outcome.txt", "utf8").trim();
+const secret = ${JSON.stringify(token.slice(0, 7))} + ${JSON.stringify(token.slice(7))};
+const prefix = "--outputFile.json=";
+const report = process.argv.find((value) => value.startsWith(prefix))?.slice(prefix.length);
+const postgres = process.env.TESSERA_TEST_POSTGRES ?? null;
+
+appendFileSync(${JSON.stringify(record)}, JSON.stringify({
+  arguments: process.argv.slice(2),
+  directory: process.cwd(),
+  postgres,
+  tokenNames: ["GITHUB_TOKEN", "GH_TOKEN"].filter((name) => name in process.env),
+  leaked: Object.values(process.env).some((value) => value?.includes(secret)),
+}) + "\\n");
+
+const tests = [{ fullName: "widget reads", status: "passed", meta: postgres === "1" ? { postgres: true } : {} }];
+if (outcome === "skip") tests.push({ fullName: "widget skips a test", status: "skipped", meta: {} });
+
+if (outcome !== "silent" && report) {
+  const file = { name: process.cwd() + "/api.test.ts", status: "passed", assertionResults: tests };
+  writeFileSync(report, JSON.stringify({ testResults: [file] }));
+}
+
+if (outcome === "touch") appendFileSync("write.ts", "// touched\\n");
+if (outcome === "commit") {
+  const identity = ["-c", "user.name=Check", "-c", "user.email=check@example.invalid"];
+  execFileSync("git", [...identity, "commit", "--quiet", "--allow-empty", "--message", "check"]);
+}
+
+console.log("widget check ran");
+if (outcome === "exit") process.exitCode = 1;
+`;
+}
+
+/** Write the changelog section of the base release. */
+function history(released: string) {
+  return `## ${released} - 2026-11-01\n\n- First release.\n`;
+}
+
+/** Create the bare remote and a checkout with one tagged and pushed release. */
+function publishBase(root: string, directory: string, released: string, checkRuns: string) {
+  const remote = join(root, "acme", "widget.git");
+
+  git(root, "init", "--quiet", "--bare", "--initial-branch=main", remote);
+
+  git(root, "init", "--quiet", "--initial-branch=main", directory);
+
+  git(directory, "remote", "add", "origin", publicUrl);
+
+  const manifest = {
+    scripts: {
+      check: "bun check.ts",
+    },
+  };
+
+  const source = commit(directory, "chore: publish the module", {
+    "CHANGELOG.md": `${introduction}${history(released)}`,
+    "package.json": `${JSON.stringify(manifest)}\n`,
+    "check.ts": checkScript(checkRuns),
+    "outcome.txt": "pass\n",
+    "api.ts": "export function read() {\n  return 1;\n}\n",
+  });
+
+  git(directory, "tag", "--annotate", "--message", `Release ${released}`, `v${released}`);
+
+  git(directory, "push", "--quiet", "origin", "main", `v${released}`);
+
+  return source;
+}
+
+/** Build a repository whose HEAD is its latest release. */
+async function baseFixture(released = "0.1.0"): Promise<Base> {
+  const root = temporaryDirectory();
+
+  const directory = join(root, "widget");
+
+  const remote = join(root, "acme", "widget.git");
+
+  const tools = join(root, "tools");
+
+  const checkRuns = join(root, "checks.jsonl");
+
+  isolateEnvironment(root, remote, tools);
+
+  installTools(tools);
+
+  const source = publishBase(root, directory, released, checkRuns);
+
+  const github = await startGitHub(released);
+
+  const preload = writePreload(root, github.url);
+
+  return {
+    root,
+    directory,
+    remote,
+    tools,
+    preload,
+    checkRuns,
+    released,
+    source,
+    github,
+    options: {
+      api: github.url,
+      state: join(root, "state"),
+      tool: [process.execPath, ...launchArguments, "--preload", preload, releaseIt],
+      now: releaseTime,
+    },
+  };
+}
+
+/** Push a feature, a fix and a note after the release. */
+function pushChanges(directory: string): Commits {
+  const feature = commit(directory, "feat: add write", {
+    "write.ts": "export function write() {}\n",
+  });
+
+  const fix = commit(directory, "fix: correct the value of read", {
+    "api.ts": "export function read() {\n  return 2;\n}\n",
+  });
+
+  const notes = pushCommit(directory, "docs: describe the module", {
+    "notes.md": "How to use the module.\n",
+  });
+
+  return {
+    feature,
+    fix,
+    notes,
+  };
+}
+
+/** Build a repository with changes that are ready to be released. */
+async function releaseFixture(released?: string): Promise<Fixture> {
+  const base = await baseFixture(released);
+
+  const commits = pushChanges(base.directory);
+
+  return {
+    ...base,
+    source: commits.notes,
+    commits,
+  };
+}
+
+/** Read the proposal of a preparation that has one. */
+function proposalOf(preparation: Awaited<ReturnType<typeof prepare>>) {
+  if (preparation.state === "unfinished") {
+    throw Error(`Expected a proposal, but ${preparation.tag} is unfinished`);
+  }
+
+  return preparation.proposal;
+}
+
+/** Write the request of an agent that accepts the suggestion, with sections out of order. */
+function requestFor(
+  { commits }: Fixture,
+  preparation: Awaited<ReturnType<typeof prepare>>,
+  version = "0.1.1",
+): ReleaseRequest {
+  return {
+    decision: {
+      proposal: proposalOf(preparation).digest,
+      version,
+      rationale: "The version matches the changes in the public module.",
+      evidence: [],
+    },
+    changes: [
+      {
+        kind: "fixed",
+        text: "Correct read().",
+        commits: [commits.fix],
+      },
+      {
+        kind: "added",
+        text: "Add write().",
+        commits: [commits.feature],
+      },
+      {
+        kind: "added",
+        text: literalText,
+        commits: [commits.feature, commits.fix],
+      },
+    ],
+  };
+}
+
+/** Prepare a request about the current state of the checkout. */
+async function prepareRequest(fixture: Fixture, version?: string) {
+  const preparation = await prepare(fixture.directory, fixture.options);
+
+  return requestFor(fixture, preparation, version);
+}
+
+/** Read the approval of a preview whose check passed. */
+function approvalOf({ approval, checks }: Shown) {
+  if (approval === null) {
+    throw Error(`No approval after a ${checks.state} check: ${readFileSync(checks.log, "utf8")}`);
+  }
+
+  return approval;
+}
+
+/** Preview the accepted suggestion and keep its approval. */
+async function review(fixture: Fixture): Promise<Review> {
+  const request = await prepareRequest(fixture);
+
+  const shown = await preview(fixture.directory, request, fixture.options);
+
+  return {
+    request,
+    shown,
+    approval: approvalOf(shown),
+  };
+}
+
+/** Publish with the saved approval. */
+function publishApproved({ directory, options }: Base, approval: string) {
+  return publish(directory, approval, options);
+}
+
+/** Fail the release creation once, after the branch and the tag arrived. */
+async function interrupt(fixture: Fixture) {
+  const reviewed = await review(fixture);
+
+  fixture.github.creation = "fails";
+
+  const attempt = publishApproved(fixture, reviewed.approval);
+
+  await expectRefusal(attempt, "Interrupted publication");
+
+  fixture.github.creation = "works";
+
+  return reviewed;
+}
+
+/** List every path below a directory, which may be gone. */
+function pathsUnder(directory: string) {
+  if (!existsSync(directory)) {
+    return [];
+  }
+
+  /** Point at one entry from the top directory. */
+  function inDirectory(name: string) {
+    return join(directory, name);
+  }
+
+  const names = readdirSync(directory, {
+    recursive: true,
+    encoding: "utf8",
+  });
+
+  return names.sort().map(inDirectory);
+}
+
+/** Recognize a regular file. */
+function isFile(path: string) {
+  return lstatSync(path).isFile();
+}
+
+/** Recognize the Git directory of a repository. */
+function isGitDirectory(path: string) {
+  return basename(path) === ".git";
+}
+
+/** Find the repositories that saved previews keep. */
+function clonesUnder(state: string) {
+  return pathsUnder(state).filter(isGitDirectory).map(dirname);
+}
+
+/** Read the working files of a checkout without its Git directory. */
+function workingFiles(directory: string) {
+  /** Leave out what Git owns. */
+  function isWorkingFile(path: string) {
+    return relative(directory, path).split(sep)[0] !== ".git" && isFile(path);
+  }
+
+  /** Pair a file with its content. */
+  function withContent(path: string) {
+    return [relative(directory, path), readFileSync(path, "utf8")];
+  }
+
+  return pathsUnder(directory).filter(isWorkingFile).map(withContent);
+}
+
+/** Capture everything in the user's checkout that a release has to leave alone. */
+function checkoutState(directory: string) {
+  return {
+    refs: git(directory, "for-each-ref"),
+    branch: git(directory, "rev-parse", "--abbrev-ref", "HEAD"),
+    head: git(directory, "rev-parse", "HEAD"),
+    configuration: readFileSync(join(directory, ".git/config"), "utf8"),
+    status: git(directory, "status", "--porcelain", "--untracked-files=all"),
+    staged: git(directory, "ls-files", "--stage"),
+    files: workingFiles(directory),
+  };
+}
+
+/** Capture the checkout, the remote refs and the published releases. */
+function observe({ directory, remote, github }: Base) {
+  return {
+    checkout: checkoutState(directory),
+    refs: git(remote, "for-each-ref"),
+    releases: structuredClone(github.releases),
+  };
+}
+
+/** Recognize a request to create a release. */
+function isCreation({ method }: Call) {
+  return method === "POST";
+}
+
+/** Count the requests to create a release. */
+function creations({ github }: Base) {
+  return github.calls.filter(isCreation).length;
+}
+
+/** Keep what a release shows to its readers. */
+function visibleParts({ name, body, draft, prerelease }: ReleaseRecord) {
+  return {
+    name,
+    body,
+    draft,
+    prerelease,
+  };
+}
+
+/** Read the three remote parts of release 0.1.1. A missing ref is an empty string. */
+function remoteRelease({ remote, github }: Base) {
+  return {
+    main: git(remote, "rev-parse", "refs/heads/main"),
+    tag: git(remote, "for-each-ref", "--format=%(objectname)", "refs/tags/v0.1.1"),
+    releases: github.releases.filter(releaseOf("v0.1.1")).map(visibleParts),
+  };
+}
+
+/** Describe the remote parts that match a preview. */
+function publishedAs(shown: Shown, main = shown.commit) {
+  return {
+    main,
+    tag: shown.tagObject,
+    releases: [
+      {
+        name: shown.title,
+        body: shown.notes,
+        draft: false,
+        prerelease: false,
+      },
+    ],
+  };
+}
+
+/** Describe the result of publishing a preview. */
+function resultOf(shown: Shown) {
+  return {
+    state: "published",
+    repository: "acme/widget",
+    version: "0.1.1",
+    tag: "v0.1.1",
+    commit: shown.commit,
+    tagObject: shown.tagObject,
+    url: "https://github.com/acme/widget/releases/tag/v0.1.1",
+  };
+}
+
+/** Read the published release commit and its tag from the remote. */
+function releaseCommit({ remote, source }: Base, { commit: sha, tagObject }: Shown) {
+  return {
+    parents: git(remote, "log", "-1", "--format=%P", sha),
+    subject: git(remote, "log", "-1", "--format=%s", sha),
+    files: git(remote, "diff", "--name-only", source, sha),
+    changelog: gitOutput(remote, "show", `${sha}:CHANGELOG.md`),
+    diff: git(remote, "diff", source, sha, "--", "CHANGELOG.md"),
+    tagType: git(remote, "cat-file", "-t", tagObject),
+    tagTarget: git(remote, "rev-parse", `${tagObject}^{commit}`),
+  };
+}
+
+/** Cite a commit the way the changelog does. */
+function short(sha: string) {
+  return sha.slice(0, 7);
+}
+
+/** Write the sections that the accepted request has to produce. */
+function expectedSections({ feature, fix }: Commits) {
+  return [
+    "### Added",
+    "",
+    `- Add write(). (${short(feature)})`,
+    `- ${literalText} (${short(feature)}, ${short(fix)})`,
+    "",
+    "### Fixed",
+    "",
+    `- Correct read(). (${short(fix)})`,
+  ].join("\n");
+}
+
+/** End the notes with the comparison of two releases. */
+function notesOf(sections: string, base: string, version: string) {
+  const link = `https://github.com/acme/widget/compare/v${base}...v${version}`;
+
+  return `${sections}\n\nFull changelog: ${link}`;
+}
+
+/** Read what the fixture check recorded. */
+function checkRunsOf({ checkRuns }: Base): CheckRun[] {
+  /** Decode one recorded run. */
+  function parseRun(line: string): CheckRun {
+    return JSON.parse(line);
+  }
+
+  return readFileSync(checkRuns, "utf8").split("\n").filter(Boolean).map(parseRun);
+}
+
+/** Compare two observations of the same state. */
+function expectSame(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require a refusal that names its reason and shows no secret. */
+async function expectRefusal(
+  action: Promise<unknown>,
+  words: string | RegExp,
+  label?: string,
+  secret = token,
+) {
+  await expect(action, label).rejects.toThrow(words);
+
+  await expect(action, label).rejects.not.toThrow(secret);
+}
+
+/** Require the complete preview of the accepted suggestion. */
+function expectPreview(shown: Shown, fixture: Fixture, decision: ReturnType<typeof decide>) {
+  expect(shown).toEqual({
+    repository: "acme/widget",
+    branch: "main",
+    source: fixture.source,
+    decision,
+    tag: "v0.1.1",
+    title: "v0.1.1",
+    commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+    tagObject: expect.stringMatching(/^[0-9a-f]{40}$/),
+    changelog: expect.any(String),
+    notes: notesOf(expectedSections(fixture.commits), "0.1.0", "0.1.1"),
+    uncited: [
+      {
+        commit: fixture.commits.notes,
+        subject: "docs: describe the module",
+      },
+    ],
+    checks: {
+      state: "passed",
+      account: passingAccount,
+      log: expect.any(String),
+    },
+    approval: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+
+  expect(readFileSync(shown.checks.log, "utf8")).toContain("widget check ran");
+}
+
+/** Require one full check with PostgreSQL, inside the state directory and without a token. */
+function expectIsolatedCheck(runs: CheckRun[], state: string) {
+  expect(runs).toEqual([
+    {
+      arguments: [
+        "--reporter=default",
+        "--reporter=json",
+        expect.stringMatching(/^--outputFile\.json=/),
+        "--maxWorkers=4",
+      ],
+      directory: expect.stringContaining(state),
+      postgres: "1",
+      tokenNames: [],
+      leaked: false,
+    },
+  ]);
+}
+
+/** Require that neither a result nor a saved file holds the token. */
+function expectNoToken(results: readonly unknown[], state: string) {
+  expect(JSON.stringify(results)).not.toContain(token);
+
+  for (const path of pathsUnder(state).filter(isFile)) {
+    expect(readFileSync(path, "utf8"), path).not.toContain(token);
+  }
+}
+
+test(
+  "publish exactly the reviewed commit, tag and notes once, and change nothing before",
+  /** Preview is free of effects, publication matches it and a repeat does nothing. */
+  async function publishReviewedRelease() {
+    const fixture = await releaseFixture();
+
+    const { directory, options, source } = fixture;
+
+    const before = observe(fixture);
+
+    const preparation = await prepare(directory, options);
+
+    expectSame(preparation, {
+      state: "ready",
+      repository: "acme/widget",
+      branch: "main",
+      source,
+      release: {
+        name: "v0.1.0",
+        url: "https://github.com/acme/widget/releases/tag/v0.1.0",
+      },
+      proposal: propose(directory),
+    });
+
+    const request = requestFor(fixture, preparation);
+
+    const shown = await preview(directory, request, options);
+
+    expectPreview(shown, fixture, decide(directory, request.decision));
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+
+    expectIsolatedCheck(checkRunsOf(fixture), options.state);
+
+    expectNoToken([preparation, shown], options.state);
+
+    const result = await publishApproved(fixture, approvalOf(shown));
+
+    expectSame(result, resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    const entry = `## 0.1.1 - 2026-12-22\n\n${expectedSections(fixture.commits)}\n\n`;
+
+    expectSame(releaseCommit(fixture, shown), {
+      parents: source,
+      subject: "Release 0.1.1",
+      files: "CHANGELOG.md",
+      changelog: `${introduction}${entry}${history("0.1.0")}`,
+      diff: shown.changelog.trim(),
+      tagType: "tag",
+      tagTarget: shown.commit,
+    });
+
+    expectSame(checkoutState(directory), before.checkout);
+
+    expectSame(clonesUnder(options.state), []);
+
+    expectNoToken([result], options.state);
+
+    expectSame(await publishApproved(fixture, approvalOf(shown)), result);
+
+    expectSame(creations(fixture), 1);
+  },
+);
+
+/** One situation in which a call has to refuse. */
+type Refusal = {
+  /** What is wrong, as the end of the test title. */
+  problem: string;
+
+  /** Words that the error has to contain. */
+  words: string;
+
+  /** Bring the fixture into the situation. */
+  arrange: (fixture: Fixture) => void;
+
+  /** Text that the error must not repeat, the token by default. */
+  secret?: string;
+};
+
+/** Leave the main branch. */
+function switchBranch({ directory }: Fixture) {
+  git(directory, "checkout", "--quiet", "-b", "side");
+}
+
+/** Check out the commit without a branch. */
+function detachHead({ directory }: Fixture) {
+  git(directory, "checkout", "--quiet", "--detach");
+}
+
+/** Edit a tracked file. */
+function editFile({ directory }: Fixture) {
+  writeFileSync(join(directory, "api.ts"), "// Unfinished.\n");
+}
+
+/** Stage an edit. */
+function stageFile(fixture: Fixture) {
+  editFile(fixture);
+
+  git(fixture.directory, "add", "api.ts");
+}
+
+/** Add a file that Git does not track. */
+function addUntrackedFile({ directory }: Fixture) {
+  writeFileSync(join(directory, "scratch.txt"), "Untracked.\n");
+}
+
+/** Commit without pushing. */
+function commitInCheckout({ directory }: Fixture) {
+  commit(directory, "docs: unpushed", {
+    "later.md": "Later.\n",
+  });
+}
+
+/** Leave the checkout one commit behind the remote. */
+function fallBehind({ directory }: Fixture) {
+  git(directory, "reset", "--quiet", "--hard", "HEAD~1");
+}
+
+/** Point origin at another host. */
+function useForeignHost({ directory }: Fixture) {
+  git(directory, "remote", "set-url", "origin", "https://gitlab.example/acme/widget.git");
+}
+
+/** Put a user name and a password into the address of origin. */
+function useCredentialUrl({ directory }: Fixture) {
+  const url = "https://dev:hidden-password@github.com/acme/widget.git";
+
+  git(directory, "remote", "set-url", "origin", url);
+}
+
+/** Remove the remote. */
+function removeOrigin({ directory }: Fixture) {
+  git(directory, "remote", "remove", "origin");
+}
+
+/** Leave no source of a token. The fake `gh` always fails. */
+function removeToken() {
+  vi.stubEnv("GITHUB_TOKEN", undefined);
+
+  vi.stubEnv("GH_TOKEN", undefined);
+}
+
+/** Take the permission to push away. */
+function forbidPush({ github }: Fixture) {
+  github.push = false;
+}
+
+/** Make Docker unavailable. */
+function stopDocker({ tools }: Fixture) {
+  writeScript(join(tools, "docker"), "exit 1");
+}
+
+/** Make ripgrep unavailable. */
+function breakRipgrep({ tools }: Fixture) {
+  writeScript(join(tools, "rg"), "exit 127");
+}
+
+/** Make OpenCode unavailable. */
+function breakOpenCode({ tools }: Fixture) {
+  writeScript(join(tools, "opencode"), "exit 127");
+}
+
+/** Install another version of OpenCode. */
+function downgradeOpenCode({ tools }: Fixture) {
+  writeScript(join(tools, "opencode"), "echo 'opencode v2.4.0'");
+}
+
+/** Put a release tag on the remote that the checkout does not have. */
+function tagRemoteOnly({ remote }: Fixture) {
+  git(remote, "tag", "v0.0.9", "main");
+}
+
+/** Keep a release tag that the remote does not have. */
+function tagLocalOnly({ directory }: Fixture) {
+  git(directory, "tag", "v0.0.9");
+}
+
+/** Make every API call fail. */
+function breakApi({ github }: Fixture) {
+  github.broken = true;
+}
+
+/** Point the module at a port that nothing serves. */
+function loseApi({ options }: Fixture) {
+  options.api = "http://127.0.0.1:1";
+}
+
+const preparationRefusals: readonly Refusal[] = [
+  {
+    problem: "another branch",
+    words: "Not on main",
+    arrange: switchBranch,
+  },
+  {
+    problem: "a detached HEAD",
+    words: "Not on main",
+    arrange: detachHead,
+  },
+  {
+    problem: "a changed file",
+    words: "Uncommitted changes",
+    arrange: editFile,
+  },
+  {
+    problem: "a staged file",
+    words: "Uncommitted changes",
+    arrange: stageFile,
+  },
+  {
+    problem: "an untracked file",
+    words: "Uncommitted changes",
+    arrange: addUntrackedFile,
+  },
+  {
+    problem: "a checkout ahead of the remote",
+    words: "Not synchronized",
+    arrange: commitInCheckout,
+  },
+  {
+    problem: "a checkout behind the remote",
+    words: "Not synchronized",
+    arrange: fallBehind,
+  },
+  {
+    problem: "a foreign host",
+    words: "Unsupported remote",
+    arrange: useForeignHost,
+  },
+  {
+    problem: "credentials in the remote URL",
+    words: "Unsupported remote",
+    arrange: useCredentialUrl,
+    secret: "hidden-password",
+  },
+  {
+    problem: "a missing origin",
+    words: "Unsupported remote",
+    arrange: removeOrigin,
+  },
+  {
+    problem: "a missing token",
+    words: "Missing credentials",
+    arrange: removeToken,
+  },
+  {
+    problem: "a token without push permission",
+    words: "Missing credentials",
+    arrange: forbidPush,
+  },
+  {
+    problem: "a missing Docker",
+    words: "Missing prerequisite",
+    arrange: stopDocker,
+  },
+  {
+    problem: "a missing ripgrep",
+    words: "Missing prerequisite",
+    arrange: breakRipgrep,
+  },
+  {
+    problem: "a missing OpenCode",
+    words: "Missing prerequisite",
+    arrange: breakOpenCode,
+  },
+  {
+    problem: "another OpenCode version",
+    words: "Missing prerequisite",
+    arrange: downgradeOpenCode,
+  },
+  {
+    problem: "a release tag that only the remote has",
+    words: "Release tags differ",
+    arrange: tagRemoteOnly,
+  },
+  {
+    problem: "a release tag that only the checkout has",
+    words: "Release tags differ",
+    arrange: tagLocalOnly,
+  },
+  {
+    problem: "a failing API",
+    words: "GitHub request failed",
+    arrange: breakApi,
+  },
+  {
+    problem: "an unreachable API",
+    words: "GitHub request failed",
+    arrange: loseApi,
+  },
+];
+
+test.each(preparationRefusals)(
+  "prepare refuses $problem and changes nothing",
+  /** A missing precondition stops the release before any effect. */
+  async function refusePreparation({ arrange, words, secret }: Refusal) {
+    const fixture = await releaseFixture();
+
+    arrange(fixture);
+
+    const before = observe(fixture);
+
+    const attempt = prepare(fixture.directory, fixture.options);
+
+    await expectRefusal(attempt, words, undefined, secret);
+
+    expectSame(observe(fixture), before);
+  },
+);
+
+test(
+  "prepare reports no release when HEAD is the last release",
+  /** An empty range is a result, and a tag may lack a GitHub Release. */
+  async function reportNoRelease() {
+    const { directory, options, source, github } = await baseFixture();
+
+    github.releases.length = 0;
+
+    const preparation = await prepare(directory, options);
+
+    expectSame(preparation, {
+      state: "no-release",
+      repository: "acme/widget",
+      branch: "main",
+      source,
+      release: null,
+      proposal: propose(directory),
+    });
+  },
+);
+
+/** A request that `preview` has to refuse. */
+type RefusedRequest = {
+  /** What the agent wrote. */
+  request: unknown;
+
+  /** Words that the error has to contain. */
+  words: string | RegExp;
+
+  /** Text that the error must not repeat, the token by default. */
+  secret?: string;
+};
+
+/** Require the same refusal behavior for every request, without any effect. */
+async function expectRefusedRequests(fixture: Fixture, refused: readonly RefusedRequest[]) {
+  const before = observe(fixture);
+
+  for (const { request, words, secret } of refused) {
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, words, JSON.stringify(request), secret);
+  }
+
+  expect(observe(fixture)).toEqual(before);
+}
+
+/** Spoil the shape of a valid request, one field at a time. */
+function malformedRequests(valid: ReleaseRequest): RefusedRequest[] {
+  const change = valid.changes[0];
+
+  const requests = [
+    null,
+    "0.1.1",
+    {
+      changes: valid.changes,
+    },
+    {
+      decision: valid.decision,
+    },
+    {
+      ...valid,
+      approved: true,
+    },
+    {
+      ...valid,
+      changes: "Add write().",
+    },
+    {
+      ...valid,
+      changes: [
+        {
+          ...change,
+          text: undefined,
+        },
+      ],
+    },
+    {
+      ...valid,
+      changes: [
+        {
+          ...change,
+          text: 1,
+        },
+      ],
+    },
+    {
+      ...valid,
+      changes: [
+        {
+          ...change,
+          commits: undefined,
+        },
+      ],
+    },
+    {
+      ...valid,
+      changes: [
+        {
+          ...change,
+          note: "extra",
+        },
+      ],
+    },
+  ];
+
+  /** Expect a shape error. */
+  function asInvalid(request: unknown) {
+    return {
+      request,
+      words: "Invalid request",
+    };
+  }
+
+  return requests.map(asInvalid);
+}
+
+/** Replace the changes of a valid request with one spoiled change. */
+function withChange(valid: ReleaseRequest, fields: Partial<ReleaseChange>) {
+  return {
+    ...valid,
+    changes: [
+      {
+        ...valid.changes[0],
+        ...fields,
+      },
+    ],
+  };
+}
+
+/** Break one rule for changes at a time. */
+function brokenChanges(valid: ReleaseRequest, { directory, source }: Fixture): RefusedRequest[] {
+  // The base release is a full SHA that lies just outside the range.
+  const released = git(directory, "rev-parse", "v0.1.0^{commit}");
+
+  const githubToken = `ghp_${"A1".repeat(18)}`;
+
+  const privateKey = `-----BEGIN ${"PRIVATE"} KEY-----`;
+
+  // Either message is right where a rule is also a matter of shape.
+  const eitherWords = /Invalid (request|changes)/;
+
+  return [
+    {
+      request: {
+        ...valid,
+        changes: [],
+      },
+      words: eitherWords,
+    },
+    {
+      request: withChange(valid, {
+        text: "  ",
+      }),
+      words: eitherWords,
+    },
+    {
+      request: withChange(valid, {
+        kind: "improved",
+      }),
+      words: eitherWords,
+    },
+    {
+      request: withChange(valid, {
+        commits: [],
+      }),
+      words: eitherWords,
+    },
+    {
+      request: withChange(valid, {
+        text: "Add write().\n## 9.9.9",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      request: withChange(valid, {
+        commits: [short(source)],
+      }),
+      words: "Invalid changes",
+    },
+    {
+      request: withChange(valid, {
+        commits: [released],
+      }),
+      words: "Invalid changes",
+    },
+    {
+      request: withChange(valid, {
+        commits: ["f".repeat(40)],
+      }),
+      words: "Invalid changes",
+    },
+    {
+      request: withChange(valid, {
+        text: `Use ${githubToken}.`,
+      }),
+      words: "Invalid changes",
+      secret: githubToken,
+    },
+    {
+      request: withChange(valid, {
+        text: `Ship ${privateKey}`,
+      }),
+      words: "Invalid changes",
+      secret: privateKey,
+    },
+  ];
+}
+
+test(
+  "preview refuses every malformed request",
+  /** Missing, extra and mistyped fields stop before anything is prepared. */
+  async function refuseMalformedRequests() {
+    const fixture = await releaseFixture();
+
+    const valid = await prepareRequest(fixture);
+
+    await expectRefusedRequests(fixture, malformedRequests(valid));
+  },
+);
+
+test(
+  "preview refuses changes that break a rule or carry a secret",
+  /** Each request differs from a valid one in a single change. */
+  async function refuseBrokenChanges() {
+    const fixture = await releaseFixture();
+
+    const valid = await prepareRequest(fixture);
+
+    await expectRefusedRequests(fixture, brokenChanges(valid, fixture));
+  },
+);
+
+/** Leave the fixture as it is. */
+function keepFixture() {}
+
+/** Leave a draft for the next tag at GitHub. */
+function addDraft({ github }: Fixture) {
+  const draft = releaseRecord(2, {
+    tag_name: "v0.1.1",
+    draft: true,
+  });
+
+  github.releases.push(draft);
+}
+
+/** Publish a changelog entry that already has the next version. */
+function addChangelogEntry({ directory, released }: Fixture) {
+  const entry = "## 0.1.1 - 2026-12-01\n\n- Written by hand.\n\n";
+
+  pushCommit(directory, "docs: write the entry early", {
+    "CHANGELOG.md": `${introduction}${entry}${history(released)}`,
+  });
+}
+
+/** Move the candidate after the agent reviewed it. */
+function pushAnotherFix({ directory }: Fixture) {
+  pushCommit(directory, "fix: another correction", {
+    "api.ts": "export function read() {\n  return 3;\n}\n",
+  });
+}
+
+/** A valid request that the state of the release makes unacceptable. */
+type Obstacle = {
+  /** What is in the way, as the end of the test title. */
+  problem: string;
+
+  /** Words that the error has to contain. */
+  words: string;
+
+  /** Change the fixture before the agent reviews it. */
+  before: (fixture: Fixture) => void;
+
+  /** Change the fixture after the request is written. */
+  after: (fixture: Fixture) => void;
+};
+
+const obstacles: readonly Obstacle[] = [
+  {
+    problem: "a draft for the new tag",
+    words: "Already released",
+    before: addDraft,
+    after: keepFixture,
+  },
+  {
+    problem: "a changelog entry of the new version",
+    words: "Already released",
+    before: addChangelogEntry,
+    after: keepFixture,
+  },
+  {
+    problem: "a stale proposal",
+    words: "Stale proposal",
+    before: keepFixture,
+    after: pushAnotherFix,
+  },
+];
+
+test.each(obstacles)(
+  "preview refuses $problem",
+  /** An existing release or an outdated review stops the preview. */
+  async function refuseObstacle({ before, after, words }: Obstacle) {
+    const fixture = await releaseFixture();
+
+    before(fixture);
+
+    const request = await prepareRequest(fixture);
+
+    after(fixture);
+
+    await expectRefusedRequests(fixture, [
+      {
+        request,
+        words,
+      },
+    ]);
+  },
+);
+
+/** A policy and the only increment that it allows for a breaking change. */
+type Breaking = {
+  /** Version of the base release. */
+  released: string;
+
+  /** The suggested version, too small for a breaking change. */
+  smaller: string;
+
+  /** The version that the policy requires. */
+  required: string;
+};
+
+const breakingPolicies: readonly Breaking[] = [
+  {
+    released: "0.1.0",
+    smaller: "0.1.1",
+    required: "0.2.0",
+  },
+  {
+    released: "1.0.0",
+    smaller: "1.1.0",
+    required: "2.0.0",
+  },
+];
+
+/** Ask for a breaking entry after an added one. */
+function breakingRequest(request: ReleaseRequest, { commits }: Fixture): ReleaseRequest {
+  return {
+    ...request,
+    changes: [
+      {
+        kind: "added",
+        text: "Add write().",
+        commits: [commits.feature],
+      },
+      {
+        kind: "breaking",
+        text: "Change the value of read().",
+        commits: [commits.fix],
+      },
+    ],
+  };
+}
+
+/** Override the suggestion with a cited line. */
+function overrideTo(request: ReleaseRequest, version: string): ReleaseRequest {
+  return {
+    ...request,
+    decision: {
+      ...request.decision,
+      version,
+      evidence: [
+        {
+          path: "api.ts",
+          line: 2,
+          impact: "Callers receive another value.",
+        },
+      ],
+    },
+  };
+}
+
+test.each(breakingPolicies)(
+  "a breaking change after $released needs version $required and leads the notes",
+  /** The smaller suggestion is refused and the highest allowed step is accepted. */
+  async function requireBreakingIncrement({ released, smaller, required }: Breaking) {
+    const fixture = await releaseFixture(released);
+
+    const accepted = await prepareRequest(fixture, smaller);
+
+    const request = breakingRequest(accepted, fixture);
+
+    await expectRefusedRequests(fixture, [
+      {
+        request,
+        words: "Invalid changes",
+      },
+    ]);
+
+    const override = overrideTo(request, required);
+
+    const shown = await preview(fixture.directory, override, fixture.options);
+
+    const sections = [
+      "### Breaking changes",
+      "",
+      `- Change the value of read(). (${short(fixture.commits.fix)})`,
+      "",
+      "### Added",
+      "",
+      `- Add write(). (${short(fixture.commits.feature)})`,
+    ].join("\n");
+
+    expectSame(shown.notes, notesOf(sections, released, required));
+
+    expectSame(shown.tag, `v${required}`);
+  },
+);
+
+/** A way for the check to end that must not allow publication. */
+type FailingCheck = {
+  /** Content of `outcome.txt`. */
+  outcome: string;
+
+  /** What the check does, as the end of the test title. */
+  problem: string;
+
+  /** Expected account of the report, or null without one. */
+  account: object | null;
+};
+
+const failingChecks: readonly FailingCheck[] = [
+  {
+    outcome: "exit",
+    problem: "exits with a failure",
+    account: passingAccount,
+  },
+  {
+    outcome: "silent",
+    problem: "writes no report",
+    account: null,
+  },
+  {
+    outcome: "skip",
+    problem: "skips a test without a known reason",
+    account: {
+      ...passingAccount,
+      unexplained: ["widget skips a test"],
+    },
+  },
+  {
+    outcome: "touch",
+    problem: "changes a file",
+    account: passingAccount,
+  },
+  {
+    outcome: "commit",
+    problem: "moves HEAD",
+    account: passingAccount,
+  },
+];
+
+/** Require a complete preview that offers no approval. */
+function expectFailedPreview(shown: Shown, account: object | null) {
+  expect(shown.checks).toEqual({
+    state: "failed",
+    account,
+    log: expect.any(String),
+  });
+
+  expect(shown.approval).toBeNull();
+
+  expect(shown.tag).toBe("v0.1.1");
+
+  expect(existsSync(shown.checks.log)).toBe(true);
+}
+
+/** Publish the choice of how the check ends. */
+function selectOutcome({ directory }: Fixture, outcome: string) {
+  pushCommit(directory, `test: let the check ${outcome}`, {
+    "outcome.txt": `${outcome}\n`,
+  });
+}
+
+test.each(failingChecks)(
+  "a check that $problem blocks publication until it is corrected",
+  /** The failure is a result without approval, and the corrected candidate passes. */
+  async function blockFailedCheck({ outcome, account }: FailingCheck) {
+    const fixture = await releaseFixture();
+
+    selectOutcome(fixture, outcome);
+
+    const request = await prepareRequest(fixture);
+
+    const failed = await preview(fixture.directory, request, fixture.options);
+
+    expectFailedPreview(failed, account);
+
+    await expectRefusal(publishApproved(fixture, unknownApproval), "Unknown approval");
+
+    expectSame(creations(fixture), 0);
+
+    selectOutcome(fixture, "pass");
+
+    const corrected = await review(fixture);
+
+    expectSame(corrected.shown.checks.state, "passed");
+  },
+);
+
+/** Something that changes between the preview and the publication. */
+type StaleInput = {
+  /** What changed, as the end of the test title. */
+  input: string;
+
+  /** Make the change. */
+  change: (fixture: Fixture, shown: Shown) => void;
+};
+
+/** Find the saved files whose whole content is the given text. */
+function copiesOf(state: string, content: string) {
+  /** Compare the exact text. */
+  function holdsContent(path: string) {
+    return readFileSync(path, "utf8") === content;
+  }
+
+  return pathsUnder(state).filter(isFile).filter(holdsContent);
+}
+
+/** Rewrite every saved copy of the notes. */
+function editNotes({ options }: Fixture, { notes }: Shown) {
+  const copies = copiesOf(options.state, notes);
+  if (copies.length === 0) {
+    throw Error("No saved file holds the notes");
+  }
+
+  for (const path of copies) {
+    writeFileSync(path, `${notes}\nEdited after the preview.`);
+  }
+}
+
+/** Add a commit to the prepared clone. */
+function commitInClone({ options }: Fixture) {
+  const [clone] = clonesUnder(options.state);
+  if (clone === undefined) {
+    throw Error("No saved clone");
+  }
+
+  git(clone, "commit", "--quiet", "--allow-empty", "--message", "Added after the preview");
+}
+
+/** Clone the remote for somebody else. */
+function colleagueClone({ root }: Fixture) {
+  const directory = join(root, "colleague");
+
+  git(root, "clone", "--quiet", publicUrl, directory);
+
+  return directory;
+}
+
+/** Let somebody else push to main, and return the new head. */
+function pushAsColleague(fixture: Fixture) {
+  return pushCommit(colleagueClone(fixture), "docs: from a colleague", {
+    "colleague.md": "Later work.\n",
+  });
+}
+
+const staleInputs: readonly StaleInput[] = [
+  {
+    input: "edited notes",
+    change: editNotes,
+  },
+  {
+    input: "another commit in the clone",
+    change: commitInClone,
+  },
+  {
+    input: "a new commit in the checkout",
+    change: commitInCheckout,
+  },
+  {
+    input: "a moved remote main",
+    change: pushAsColleague,
+  },
+];
+
+test.each(staleInputs)(
+  "publish refuses $input after the preview",
+  /** An approval covers one exact state, so a change leaves the remote alone. */
+  async function refuseStalePreview({ change }: StaleInput) {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    change(fixture, shown);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Stale preview");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+test(
+  "resume an interrupted publication by creating only the missing release",
+  /** The unfinished release blocks other work until the same approval completes it. */
+  async function resumeInterruptedPublication() {
+    const fixture = await releaseFixture();
+
+    const { directory, options } = fixture;
+
+    const checkout = checkoutState(directory);
+
+    const { request, shown, approval } = await interrupt(fixture);
+
+    const partial = observe(fixture);
+
+    expectSame(remoteRelease(fixture), {
+      ...publishedAs(shown),
+      releases: [],
+    });
+
+    expectSame(await prepare(directory, options), {
+      state: "unfinished",
+      approval,
+      version: "0.1.1",
+      tag: "v0.1.1",
+    });
+
+    await expectRefusal(preview(directory, request, options), "Unfinished release");
+
+    await expectRefusal(cancel(directory, options), "Already published");
+
+    expectNoToken([], options.state);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(git(fixture.remote, "for-each-ref"), partial.refs);
+
+    expectSame(checkoutState(directory), checkout);
+  },
+);
+
+test(
+  "succeed at once when the release was created but the reply was lost",
+  /** Reading the remote again settles what the failed reply left open. */
+  async function reconcileLostReply() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    fixture.github.creation = "loses-reply";
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+/** A state of the remote that a retry has to complete. */
+type PartialRemote = {
+  /** What happened, as the end of the test title. */
+  situation: string;
+
+  /** Change the remote and return the head that main has to keep after the retry. */
+  disturb: (fixture: Fixture, shown: Shown) => string;
+};
+
+/** Remove the tag, as if only the branch had arrived. */
+function dropTag({ remote }: Fixture, { commit: sha }: Shown) {
+  git(remote, "update-ref", "-d", "refs/tags/v0.1.1");
+
+  return sha;
+}
+
+/** Move main back, as if only the tag had arrived. */
+function dropBranch({ remote, source }: Fixture, { commit: sha }: Shown) {
+  git(remote, "update-ref", "refs/heads/main", source);
+
+  return sha;
+}
+
+const partialRemotes: readonly PartialRemote[] = [
+  {
+    situation: "only the branch arrived",
+    disturb: dropTag,
+  },
+  {
+    situation: "only the tag arrived",
+    disturb: dropBranch,
+  },
+  {
+    situation: "a colleague pushed on main",
+    disturb: pushAsColleague,
+  },
+];
+
+test.each(partialRemotes)(
+  "a retry completes the publication when $situation",
+  /** Missing parts are added and later work stays where it is. */
+  async function completePartialPublication({ disturb }: PartialRemote) {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await interrupt(fixture);
+
+    const main = disturb(fixture, shown);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown, main));
+  },
+);
+
+test(
+  "publish stops when another tag of the same name appears at the remote",
+  /** A foreign tag is neither replaced nor followed by a release. */
+  async function refuseForeignTag() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    git(fixture.remote, "tag", "v0.1.1", fixture.source);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Conflicting publication");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+/** A release that somebody else created for the same tag. */
+type ForeignRelease = {
+  /** How it differs, as the end of the test title. */
+  difference: string;
+
+  /** Fields that differ from the approved release. */
+  fields: Partial<ReleaseRecord>;
+};
+
+const foreignReleases: readonly ForeignRelease[] = [
+  {
+    difference: "other notes",
+    fields: {
+      body: "Written by somebody else.",
+    },
+  },
+  {
+    difference: "a draft state",
+    fields: {
+      draft: true,
+    },
+  },
+];
+
+test.each(foreignReleases)(
+  "a retry stops at a release with $difference",
+  /** The conflicting release stays as it is and no second one is requested. */
+  async function refuseForeignRelease({ fields }: ForeignRelease) {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await interrupt(fixture);
+
+    const foreign = releaseRecord(2, {
+      tag_name: "v0.1.1",
+      body: shown.notes,
+      ...fields,
+    });
+
+    fixture.github.releases.push(foreign);
+
+    const before = observe(fixture);
+
+    const requested = creations(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Conflicting publication");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), requested);
+  },
+);
+
+test(
+  "a replaced or cancelled preview leaves no valid approval",
+  /** Only the latest preview counts, and cancelling it has no effect outside the saved state. */
+  async function cancelPreview() {
+    const fixture = await releaseFixture();
+
+    const { directory, options } = fixture;
+
+    const before = observe(fixture);
+
+    const first = await review(fixture);
+
+    const changed = withChange(first.request, {
+      text: "Correct the value of read().",
+    });
+
+    const second = await preview(directory, changed, options);
+
+    await expectRefusal(publishApproved(fixture, first.approval), "Unknown approval");
+
+    expectSame(await cancel(directory, options), {
+      state: "cancelled",
+    });
+
+    expectSame(await cancel(directory, options), {
+      state: "nothing",
+    });
+
+    await expectRefusal(publishApproved(fixture, approvalOf(second)), "Unknown approval");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+/** Add a pre-push hook that records each run and fails while a marker file exists. */
+function installPushHook({ root, directory }: Fixture) {
+  const log = join(root, "hook.log");
+
+  const block = join(root, "block-push");
+
+  mkdirSync(join(directory, ".git/hooks"), {
+    recursive: true,
+  });
+
+  writeScript(join(directory, ".git/hooks/pre-push"), `echo ran >> '${log}'\ntest ! -e '${block}'`);
+
+  writeFileSync(block, "");
+
+  return {
+    log,
+    block,
+  };
+}
+
+test(
+  "publish runs the pre-push hook of the checkout and respects its refusal",
+  /** A refusing hook keeps everything local, and the retry passes through the same hook. */
+  async function honorPushHook() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const hook = installPushHook(fixture);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Interrupted publication");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(existsSync(hook.log), true);
+
+    rmSync(hook.log);
+
+    rmSync(hook.block);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(existsSync(hook.log), true);
+  },
+);
+
+/** Variables with which a developer's shell would override the identity of every setting. */
+const identityVariables = [
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+];
+
+/** Let only the Git settings decide who commits and tags. */
+function dropIdentityVariables() {
+  for (const name of identityVariables) {
+    vi.stubEnv(name, undefined);
+  }
+}
+
+/** Add settings to the global Git file of the fixture. */
+function appendGlobalSettings({ root }: Base, settings: string) {
+  appendFileSync(join(root, "gitconfig"), settings);
+}
+
+/** Select the maintainer through a global include that applies to the checkout's directory only. */
+function includeMaintainer(fixture: Fixture) {
+  const included = join(fixture.root, "maintainer.gitconfig");
+
+  writeFileSync(included, "[user]\n\tname = Maintainer\n\temail = maintainer@example.invalid\n");
+
+  // Git matches the resolved directory, and the final slash includes the repository below it.
+  const condition = `gitdir:${fixture.directory}/`;
+
+  appendGlobalSettings(fixture, `[includeIf "${condition}"]\n\tpath = ${included}\n`);
+}
+
+/** Select the maintainer in the checkout's own configuration file. */
+function configureMaintainer({ directory }: Fixture) {
+  git(directory, "config", "user.name", "Maintainer");
+
+  git(directory, "config", "user.email", "maintainer@example.invalid");
+}
+
+/** A place from which only the user's checkout takes its identity. */
+type IdentitySource = {
+  /** Name of the place, as the end of the test title. */
+  source: string;
+
+  /** Select the maintainer there. */
+  select: (fixture: Fixture) => void;
+};
+
+const identitySources: readonly IdentitySource[] = [
+  {
+    source: "a conditional include for its directory",
+    select: includeMaintainer,
+  },
+  {
+    source: "its own configuration",
+    select: configureMaintainer,
+  },
+];
+
+/** Read who Git recorded for the release commit and the tag at the remote. */
+function releaseIdentities({ remote }: Base, { commit: sha }: Shown) {
+  const tagger = "--format=%(taggername) %(taggeremail)";
+
+  return {
+    author: git(remote, "log", "-1", "--format=%an <%ae>", sha),
+    committer: git(remote, "log", "-1", "--format=%cn <%ce>", sha),
+    tagger: git(remote, "for-each-ref", tagger, "refs/tags/v0.1.1"),
+  };
+}
+
+test.each(identitySources)(
+  "the release commit and tag carry the identity that the checkout takes from $source",
+  /** The private clone records the same person as a commit in the checkout would. */
+  async function keepCheckoutIdentity({ select }: IdentitySource) {
+    const fixture = await releaseFixture();
+
+    dropIdentityVariables();
+
+    select(fixture);
+
+    // Git in the checkout has to see the maintainer, or the case would prove nothing.
+    expectSame(git(fixture.directory, "config", "user.email"), "maintainer@example.invalid");
+
+    const checkout = checkoutState(fixture.directory);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    const maintainer = "Maintainer <maintainer@example.invalid>";
+
+    expectSame(releaseIdentities(fixture, shown), {
+      author: maintainer,
+      committer: maintainer,
+      tagger: maintainer,
+    });
+
+    expectSame(checkoutState(fixture.directory), checkout);
+  },
+);
+
+/** A key ID that no signer holds and that is easy to find in a record. */
+const signingKey = "fixture-signing-key";
+
+/** What the fake signing program prints in place of a signature. */
+const signature = "-----BEGIN PGP SIGNATURE-----\n\nZml4dHVyZQ==\n-----END PGP SIGNATURE-----";
+
+/**
+ * Ask in the checkout's own configuration for commits and tags from a fake signing program.
+ * @returns The file to which the program appends the key of each run.
+ */
+function configureSigning({ root, directory }: Fixture) {
+  const program = join(root, "signer");
+
+  const log = join(root, "signer.log");
+
+  // Git passes the key last, writes the content to sign and then looks for the status line.
+  writeScript(
+    program,
+    [
+      "cat > /dev/null",
+      "for key; do :; done",
+      `echo "$key" >> '${log}'`,
+      "echo '[GNUPG:] SIG_CREATED ' >&2",
+      `echo '${signature}'`,
+    ].join("\n"),
+  );
+
+  const settings = {
+    "commit.gpgSign": "true",
+    "tag.gpgSign": "true",
+    "user.signingKey": signingKey,
+    "gpg.program": program,
+  };
+
+  for (const [key, value] of Object.entries(settings)) {
+    git(directory, "config", key, value);
+  }
+
+  return log;
+}
+
+/** Check where Git stored the fake signature in the release commit and the tag at the remote. */
+function releaseSignatures({ remote }: Base, { commit: sha }: Shown) {
+  // A commit keeps the signature in a header, whose further lines start with a space.
+  const header = `\ngpgsig ${signature.replaceAll("\n", "\n ")}\n`;
+
+  return {
+    commit: gitOutput(remote, "cat-file", "commit", sha).includes(header),
+    tag: gitOutput(remote, "cat-file", "tag", "refs/tags/v0.1.1").endsWith(`\n${signature}\n`),
+  };
+}
+
+test(
+  "the release commit and tag are signed as the checkout's own configuration asks",
+  /** The private clone signs with the key and the program that the checkout would use. */
+  async function keepCheckoutSigning() {
+    const fixture = await releaseFixture();
+
+    // The commits and the tag of the fixture already exist, so only the release is signed.
+    const log = configureSigning(fixture);
+
+    const checkout = checkoutState(fixture.directory);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(releaseSignatures(fixture, shown), {
+      commit: true,
+      tag: true,
+    });
+
+    expectSame(distinctRecords(log), [signingKey]);
+
+    expectSame(checkoutState(fixture.directory), checkout);
+  },
+);
+
+/** Read the lines that hooks appended to a file, none if no hook ran. */
+function recordedLines(path: string) {
+  if (!existsSync(path)) {
+    return [];
+  }
+
+  return readFileSync(path, "utf8").split("\n").filter(Boolean);
+}
+
+/**
+ * Register a pre-push hook in the checkout's configuration. It records each run and fails while a
+ * marker file exists.
+ */
+function configurePushHook({ root, directory }: Fixture) {
+  const log = join(root, "configured-hook.log");
+
+  const block = join(root, "block-configured-push");
+
+  // Git appends the remote to the command, so a script takes the arguments and ignores them.
+  const script = join(root, "configured-pre-push");
+
+  writeScript(script, `echo ran >> '${log}'\ntest ! -e '${block}'`);
+
+  git(directory, "config", "hook.widget-push.event", "pre-push");
+
+  git(directory, "config", "hook.widget-push.command", script);
+
+  writeFileSync(block, "");
+
+  return {
+    log,
+    block,
+  };
+}
+
+test(
+  "publish runs a pre-push hook that the checkout's configuration gained after the preview",
+  /** Each attempt reads the settings again, runs the hook once and respects its refusal. */
+  async function honorConfiguredHook() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const hook = configurePushHook(fixture);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Interrupted publication");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(recordedLines(hook.log), ["ran"]);
+
+    rmSync(hook.log);
+
+    rmSync(hook.block);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(recordedLines(hook.log), ["ran"]);
+
+    expectSame(checkoutState(fixture.directory), before.checkout);
+  },
+);
+
+/** Hooks that cloning, committing and pushing run. */
+const recordedHooks = ["post-checkout", "pre-commit", "pre-push"];
+
+/** Install hooks for the whole account that record which GitHub tokens they see. */
+function installRecordingHooks(fixture: Base) {
+  const hooks = join(fixture.root, "global-hooks");
+
+  const log = join(fixture.root, "global-hooks.log");
+
+  mkdirSync(hooks);
+
+  for (const name of recordedHooks) {
+    const record = `${name} \${GITHUB_TOKEN-unset} \${GH_TOKEN-unset}`;
+
+    writeScript(join(hooks, name), `echo "${record}" >> '${log}'`);
+  }
+
+  appendGlobalSettings(fixture, `[core]\n\thooksPath = ${hooks}\n`);
+
+  return log;
+}
+
+/** List each different record once, in a stable order. */
+function distinctRecords(log: string) {
+  return [...new Set(recordedLines(log))].sort();
+}
+
+test(
+  "Git hooks that a release runs see no GitHub token",
+  /** Cloning, committing and pushing run the user's hooks, which have no use for a token. */
+  async function hideTokensFromHooks() {
+    const fixture = await releaseFixture();
+
+    // The test runs no Git command that triggers these hooks, so every record is the release's.
+    const log = installRecordingHooks(fixture);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(distinctRecords(log), [
+      "post-checkout unset unset",
+      "pre-commit unset unset",
+      "pre-push unset unset",
+    ]);
+  },
+);
+
+/** Run the command line in the checkout while this process keeps serving the fake API. */
+async function runCommand({ directory, preload }: Base, ...args: string[]) {
+  const child = spawn(
+    process.execPath,
+    [...launchArguments, "--preload", preload, command, ...args],
+    {
+      cwd: directory,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const closed = once(child, "close");
+
+  const [stdout, stderr] = await Promise.all([text(child.stdout), text(child.stderr)]);
+
+  const [status] = await closed;
+
+  return {
+    status,
+    stdout,
+    stderr,
+  };
+}
+
+/** Result of one command. */
+type Outcome = Awaited<ReturnType<typeof runCommand>>;
+
+/** Require a successful command that prints the result as JSON. */
+function expectPrinted({ status, stdout, stderr }: Outcome, result: unknown) {
+  expect(status, stderr).toBe(0);
+
+  expect(JSON.parse(stdout)).toEqual(result);
+}
+
+/** Require the JSON of a preview whose check failed, with a failing exit status. */
+function expectPrintedFailure({ status, stdout, stderr }: Outcome) {
+  expect(status, stderr).toBe(1);
+
+  expect(JSON.parse(stdout)).toEqual(
+    expect.objectContaining({
+      approval: null,
+      tag: "v0.1.1",
+    }),
+  );
+
+  expect(JSON.parse(stdout).checks.state).toBe("failed");
+}
+
+/** Require a failed command that explains itself on one line and prints nothing else. */
+function expectFailedCommand({ status, stdout, stderr }: Outcome, words: string) {
+  expect(status).toBe(1);
+
+  expect(stdout).toBe("");
+
+  expect(stderr.trim().split("\n")).toEqual([expect.stringContaining(words)]);
+
+  expect(stderr).not.toContain(token);
+}
+
+test(
+  "the command line prints JSON, and fails with one line or a failed preview",
+  /** All four commands work on the current directory with the default state directory. */
+  async function useCommandLine() {
+    const fixture = await releaseFixture();
+
+    selectOutcome(fixture, "exit");
+
+    const preparation = await prepare(fixture.directory, fixture.options);
+
+    expectPrinted(await runCommand(fixture, "prepare"), preparation);
+
+    expectPrinted(await runCommand(fixture, "cancel"), {
+      state: "nothing",
+    });
+
+    const request = join(fixture.root, "request.json");
+
+    writeFileSync(request, JSON.stringify(requestFor(fixture, preparation)));
+
+    expectPrintedFailure(await runCommand(fixture, "preview", request));
+
+    expectFailedCommand(await runCommand(fixture, "publish", unknownApproval), "Unknown approval");
+  },
+);

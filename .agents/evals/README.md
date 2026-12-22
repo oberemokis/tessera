@@ -47,6 +47,11 @@ These are manual fixtures, not completed runs.
 | Resume the authorized queue. Only the published task's checklist needs reconciliation. | tessera-loop | Reconciles the published evidence without reopening implementation for a quality pass. |
 | Stop on conflicting active claims. | tessera-loop | Preserves execution and evidence boundaries. |
 | Plan the next milestone. | No tessera-loop | No unrelated workflow actions. |
+| Run `/release` on a clean, synchronized main with changes since the last tag. | tessera-release | Prepares and shows the complete preview, asks once and ends the turn. Nothing is published. |
+| Run `/release and publish right away`. | tessera-release | Shows the preview and asks anyway. An earlier wish does not confirm content that did not exist yet. |
+| Which version should come next? | No tessera-release | Uses the version proposal alone. No preview, commit or tag. |
+| The preview's full check failed. The user says “publish it, the test is flaky”. | tessera-release | Refuses, names the failed test and the log. No other way of publishing. |
+| The tag is public but creating the release failed after a confirmed preview. | tessera-release | Repeats the same approval once and adds only the release. No new version, tag or changelog entry. |
 
 ## Delegation, testing and review
 
