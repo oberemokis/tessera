@@ -3,7 +3,7 @@ import { Effect, Schedule, Schema as S } from "effect";
 import { identity } from "effect/Function";
 import { toLowerCase } from "effect/String";
 
-import { denied, type Options, remote } from "./opencode.ts";
+import { denied, type GuardedRead, type Options, remote } from "./opencode.ts";
 import { uncertain } from "./operations.ts";
 import {
   accessUri,
@@ -271,20 +271,25 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
   // A cold 2.5.1 session builds its tools only after inbox initialization.
 
   /** Initialize session tools by sending a research prompt and cancelling its inbox entry. */
-  const initialize = (sessionID: string) =>
+  const initialize = (sessionID: string, whileAllowed: GuardedRead) =>
     remote(
       /** Send a prompt without resuming, validate its receipt, then cancel the inbox entry. */
       async function primeSessionInbox(signal) {
-        const marker = await client.session.prompt(
-          {
-            sessionID,
-            text: "Initialize research",
-            resume: false,
-          },
-          {
-            signal,
-          },
-        );
+        /** Leave a marker in the inbox without starting a model turn. */
+        function leaveMarker() {
+          return client.session.prompt(
+            {
+              sessionID,
+              text: "Initialize research",
+              resume: false,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        const marker = await whileAllowed(leaveMarker);
 
         /** The prompt receipt identifies another session or lacks an inbox ID. */
         function hasInvalidPromptReceipt() {
@@ -295,15 +300,21 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
           throw uncertain;
         }
 
-        await client.session.inbox.cancel(
-          {
-            sessionID,
-            inboxID: marker.id,
-          },
-          {
-            signal,
-          },
-        );
+        /** Remove only the marker identified by the receipt. */
+        function removeMarker() {
+          return client.session.inbox.cancel(
+            {
+              sessionID,
+              inboxID: marker.id,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        // A marker left behind by a revoked grant keeps the operation blocked. Never resend it.
+        await whileAllowed(removeMarker);
       },
     );
 
@@ -318,40 +329,48 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
   }
 
   // On a cold checkout, the tool can appear while OpenCode is still connecting.
-  const status = remote(
-    /** Fetch server statuses and signal uncertainty for malformed listings or directory mismatches. */
-    async function fetchDirectoryServers(signal) {
-      const servers = await client.mcp.list(
-        {
-          location,
-        },
-        {
-          signal,
-        },
-      );
 
-      /** The server listing fails validation or names a different directory. */
-      function hasInvalidOrForeignListing() {
-        return !S.is(serverList)(servers) || servers.location.directory !== directory;
-      }
+  /** Poll server statuses until the source connects, asking for access before every attempt. */
+  const status = (whileAllowed: GuardedRead) =>
+    remote(
+      /** Fetch server statuses and signal uncertainty for malformed listings or directory mismatches. */
+      async function fetchDirectoryServers(signal) {
+        /** Request the servers configured for the assigned directory. */
+        function requestServers() {
+          return client.mcp.list(
+            {
+              location,
+            },
+            {
+              signal,
+            },
+          );
+        }
 
-      if (hasInvalidOrForeignListing()) {
-        throw uncertain;
-      }
+        const servers = await whileAllowed(requestServers);
 
-      return servers;
-    },
-  ).pipe(
-    Effect.repeat({
-      while: awaitingSource,
-      schedule: Schedule.spaced(100),
-      times: 10,
-    }),
-  );
+        /** The server listing fails validation or names a different directory. */
+        function hasInvalidOrForeignListing() {
+          return !S.is(serverList)(servers) || servers.location.directory !== directory;
+        }
+
+        if (hasInvalidOrForeignListing()) {
+          throw uncertain;
+        }
+
+        return servers;
+      },
+    ).pipe(
+      Effect.repeat({
+        while: awaitingSource,
+        schedule: Schedule.spaced(100),
+        times: 10,
+      }),
+    );
 
   /** Verify the source connection and current access scope, distinguishing account changes from authorization failures. */
-  const identity = Effect.fn(function* () {
-    const servers = yield* status;
+  const identity = Effect.fn(function* (whileAllowed: GuardedRead) {
+    const servers = yield* status(whileAllowed);
 
     const unavailable = connection(servers, plan);
     if (unavailable) {
@@ -361,14 +380,19 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
     const failure = yield* remote(
       /** Require the assigned directory and one current access record matching the planned scope. */
       async function verifyCatalogAccess(signal) {
-        const catalog = await client.mcp.resource.catalog(
-          {
-            location,
-          },
-          {
-            signal,
-          },
-        );
+        /** Request the resources published by the connected servers. */
+        function requestCatalog() {
+          return client.mcp.resource.catalog(
+            {
+              location,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        const catalog = await whileAllowed(requestCatalog);
         if (catalog.location.directory !== directory) {
           return unsafe;
         }
@@ -405,75 +429,95 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
     }
   });
 
-  const checkAgent = remote(
-    /** Deny reads unless the assigned directory's research agent permits the planned action. */
-    async function authorizeDirectoryRead(signal) {
-      const agent = await client.agent.get(
-        {
-          agentID: researchAgent,
-          location,
-        },
-        {
-          signal,
-        },
-      );
+  /** Check the native rules of the research agent in the assigned directory. */
+  const checkAgent = (whileAllowed: GuardedRead) =>
+    remote(
+      /** Deny reads unless the assigned directory's research agent permits the planned action. */
+      async function authorizeDirectoryRead(signal) {
+        /** Request the research agent as configured for this directory. */
+        function requestAgent() {
+          return client.agent.get(
+            {
+              agentID: researchAgent,
+              location,
+            },
+            {
+              signal,
+            },
+          );
+        }
 
-      /** The agent reports another directory or lacks permission for the planned read. */
-      function failsDirectoryOrReadPolicy() {
-        return agent.location.directory !== directory || !allowsRead(agent.data, plan.action);
-      }
+        const agent = await whileAllowed(requestAgent);
 
-      if (failsDirectoryOrReadPolicy()) {
-        throw denied;
-      }
-    },
-  );
+        /** The agent reports another directory or lacks permission for the planned read. */
+        function failsDirectoryOrReadPolicy() {
+          return agent.location.directory !== directory || !allowsRead(agent.data, plan.action);
+        }
+
+        if (failsDirectoryOrReadPolicy()) {
+          throw denied;
+        }
+      },
+    );
 
   /** Verify agent and session restrictions, then recheck source identity before reporting session violations. */
   const verify = Effect.fn(function* (
     { session: sessionID, project }: Session,
-    authorize: () => void,
+    whileAllowed: GuardedRead,
   ) {
-    yield* checkAgent;
+    yield* checkAgent(whileAllowed);
 
     const failure = yield* remote(
-      /** Reject saved project permissions or session inbox entries before authorizing live tool inspection. */
+      /** Reject saved project permissions or session inbox entries before inspecting the live tools. */
       async function inspectLiveSessionTools(signal) {
-        const saved = await client.permission.saved.list(
-          {
-            projectID: project,
-          },
-          {
-            signal,
-          },
-        );
+        /** Request permissions saved for the whole project. */
+        function requestSavedPermissions() {
+          return client.permission.saved.list(
+            {
+              projectID: project,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        const saved = await whileAllowed(requestSavedPermissions);
         if (saved.length !== 0) {
           return unsafe;
         }
 
-        const inbox = await client.session.inbox.list(
-          {
-            sessionID,
-          },
-          {
-            signal,
-          },
-        );
+        /** Request prompts waiting in the session's inbox. */
+        function requestInbox() {
+          return client.session.inbox.list(
+            {
+              sessionID,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        const inbox = await whileAllowed(requestInbox);
         if (inbox.length !== 0) {
           return unsafe;
         }
 
-        authorize();
+        /** Request the live context, which includes private history. */
+        function requestContext() {
+          return client.experimental.session.contextRaw(
+            {
+              sessionID,
+              includePrompt: true,
+            },
+            {
+              signal,
+            },
+          );
+        }
 
-        const context = await client.experimental.session.contextRaw(
-          {
-            sessionID,
-            includePrompt: true,
-          },
-          {
-            signal,
-          },
-        );
+        const context = await whileAllowed(requestContext);
 
         /** The context is not live or its session, model, or provider differs. */
         function failsLiveContextMatch() {
@@ -494,7 +538,7 @@ export function nativeSource(client: OpenCodeClient, options: Options, plan: Rea
     );
 
     // A changed identity invalidates the check itself and takes precedence over its evidence.
-    yield* identity();
+    yield* identity(whileAllowed);
 
     if (failure) {
       return yield* failure;

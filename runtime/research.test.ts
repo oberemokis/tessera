@@ -9,6 +9,16 @@ import { migrate } from "../state/migrations.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
+import {
+  type Boundary,
+  controlledAccess,
+  expectCrossing,
+  failPolicy,
+  keepConnection,
+  type Operation,
+  replaceReply,
+  savedOperations,
+} from "./access-fixture.ts";
 import { type Options, openCode } from "./opencode.ts";
 import { migrateOperations } from "./operations.ts";
 import { accessUri, fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
@@ -53,7 +63,7 @@ const start = startExecution(
   allowTestStart,
 );
 
-/** Prepare read submission, grant polling, single observation, and completion polling. */
+/** Prepare read submission, one grant attempt, grant polling, one observation and completion polling. */
 function read(options: Options, source = profile(), task = target) {
   const layer = openCodeResearch(options, source);
 
@@ -101,6 +111,7 @@ function read(options: Options, source = profile(), task = target) {
 
   return {
     submit: submit.pipe(Effect.provide(layer)),
+    grantOnce: grant.pipe(Effect.provide(layer)),
     grant: permit.pipe(Effect.provide(layer)),
     observe: observe.pipe(Effect.provide(layer)),
     finish: finish.pipe(Effect.provide(layer)),
@@ -398,7 +409,7 @@ function expectCompletedRead(
  * @param expected - Required grant status.
  * @returns Nothing; a mismatch fails the scenario.
  */
-function expectGrant(observed: string, expected: "sent") {
+function expectGrant(observed: string, expected: "sent" | "waiting") {
   expect(observed).toBe(expected);
 }
 
@@ -1476,5 +1487,553 @@ postgresSuite(
       },
       60000,
     );
+
+    test(
+      "withhold a completed read when access ends at any reply during observation",
+      /** End access at each reply before and after reconnecting, then release the original result. */
+      async function withholdLateRead() {
+        const native = scenario();
+
+        await recoveryFixture(
+          /** Complete one read, then observe it across every boundary. */
+          async function crossReadBoundaries({ options }, { grantTraffic }) {
+            const access = controlledAccess(options);
+
+            native.request(profile());
+
+            const original = read(access.options);
+
+            const [session, , result] = await database().runPromise(
+              submitGrantAndFinish(original, "sent"),
+            );
+
+            expectSessionProvenance(result, session);
+
+            const saved = await database().runPromise(savedOperations);
+
+            for (const renew of [keepConnection, reconnect]) {
+              await renew();
+
+              const { observe } = read(access.options);
+
+              for (const boundary of observationBoundaries) {
+                expectCrossing(
+                  boundary,
+                  await database().runPromise(access.cross(boundary, observe)),
+                );
+              }
+
+              expectReadOutcome(await database().runPromise(observe), result);
+            }
+
+            expectSavedOperations(await database().runPromise(savedOperations), saved);
+
+            expectSends(access, {
+              created: 1,
+              prompts: 2,
+              approvals: 1,
+            });
+
+            expectCommandTraffic(grantTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 0,
+            });
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop a submission when access ends at any point before or after its prompt",
+      /** A stopped submission stays blocked; one that was sent can continue once access returns. */
+      async function stopLateSubmission() {
+        const native = scenario();
+
+        await fixture(
+          /** Stop three submissions before their prompt and a fourth after it. */
+          async function crossSubmissionBoundaries({ options, calls }) {
+            const access = controlledAccess(options);
+
+            for (const [name, boundary] of blockedSubmissions) {
+              const blocked = read(access.options, profile(), work(name));
+
+              expectCrossing(
+                boundary,
+                await database().runPromise(access.cross(boundary, blocked.submit)),
+              );
+
+              const before = access.trace();
+
+              expectRedactedDenial(
+                await database().runPromise(Effect.flip(blocked.submit)),
+                "UnknownOutcome",
+                privateMarkers,
+              );
+
+              expectNoSends(access.trace().slice(before.length), sends);
+            }
+
+            expectModelCalls(calls(), 0);
+
+            native.request(profile());
+
+            const sent = read(access.options, profile(), work("sent"));
+
+            const boundary: Boundary = {
+              on: "send prompt",
+              after: "cancel marker",
+            };
+
+            expectCrossing(
+              boundary,
+              await database().runPromise(access.cross(boundary, sent.submit)),
+            );
+
+            await reconnect();
+
+            expectGrant(await database().runPromise(sent.grant), "sent");
+
+            const result = await database().runPromise(sent.finish);
+
+            expectCompletedRead(result, "completed");
+
+            expectNativeCalls(native.calls(), [hit(result.provenance.session, "alice")]);
+
+            expectSends(access, {
+              created: 4,
+              prompts: 4,
+              approvals: 1,
+            });
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "send no permission reply when access ends at any point before it",
+      /** A pending read stays pending until access returns, unless its grant was already saved. */
+      async function stopLateGrant() {
+        const native = scenario();
+
+        await fixture(
+          /** Refuse one pending read across every boundary, grant it, then stop another after saving. */
+          async function crossGrantBoundaries({ options }) {
+            const access = controlledAccess(options);
+
+            native.request(profile());
+
+            const pending = read(access.options);
+
+            const session = await database().runPromise(pending.submit);
+
+            const { requests } = await pendingRead(options, session);
+
+            expectPendingCount(requests, 1);
+
+            for (const boundary of grantBoundaries) {
+              expectCrossing(
+                boundary,
+                await database().runPromise(access.cross(boundary, pending.grant)),
+              );
+            }
+
+            // An empty list ends the call, so no later check can catch the withdrawal.
+            // Polling would hide that by asking again, so make a single attempt.
+            const { grantOnce } = read(
+              access.connect(replaceReply(options.fetch ?? fetch, "list permissions", [])),
+            );
+
+            expectGrant(await database().runPromise(grantOnce), "waiting");
+
+            const listing: Boundary = {
+              on: "list permissions",
+            };
+
+            expectCrossing(listing, await database().runPromise(access.cross(listing, grantOnce)));
+
+            expectGrant(await database().runPromise(pending.grant), "sent");
+
+            expectSessionProvenance(await database().runPromise(pending.finish), session);
+
+            native.request(profile());
+
+            const fenced = read(access.options, profile(), work("fenced"));
+
+            const fencedSession = await database().runPromise(fenced.submit);
+
+            await pendingRead(options, fencedSession);
+
+            const afterSaving: Boundary = {
+              on: "read catalog",
+              after: "read history",
+            };
+
+            expectCrossing(
+              afterSaving,
+              await database().runPromise(access.cross(afterSaving, fenced.grant)),
+            );
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(fenced.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            expectSends(access, {
+              created: 2,
+              prompts: 4,
+              approvals: 1,
+            });
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "keep the original policy when the callback is replaced or fails during a read",
+      /** Neither a replaced callback nor a failing policy can release a completed read. */
+      async function keepOriginalPolicy() {
+        const native = scenario();
+
+        await fixture(
+          /** Complete one read, then observe it with a replaced callback and a failing policy. */
+          async function observeUnderBrokenPolicy({ options }) {
+            const access = controlledAccess(options);
+
+            native.request(profile());
+
+            const original = read(access.options);
+
+            const [session, , result] = await database().runPromise(
+              submitGrantAndFinish(original, "sent"),
+            );
+
+            expectSessionProvenance(result, session);
+
+            const replaced = Effect.suspend(
+              /** Start each call with the trusted callback still in place. */
+              function observeWithReplacement() {
+                return read(replacePolicy(access.options)).observe;
+              },
+            );
+
+            for (const boundary of observationBoundaries) {
+              expectCrossing(
+                boundary,
+                await database().runPromise(access.cross(boundary, replaced)),
+              );
+
+              expectCrossing(
+                boundary,
+                await database().runPromise(access.cross(boundary, original.observe, failPolicy)),
+              );
+            }
+
+            access.withdraw(failPolicy);
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(original.observe)),
+              "Denied",
+              privateMarkers,
+            );
+
+            access.restore();
+
+            expectReadOutcome(await database().runPromise(original.observe), result);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "recover the original read after a lost permission reply and a denied retry",
+      /** Neither uncertainty nor a denial may send the approval again. */
+      async function recoverLostReplyAfterDenial() {
+        const native = scenario();
+
+        await recoveryFixture(
+          /** Lose the approval reply, withdraw access, then return to the original session. */
+          async function retryAfterDenial({ options }, { loseGrant, grantTraffic }) {
+            const access = controlledAccess(options);
+
+            native.request(profile());
+
+            const session = await database().runPromise(read(access.options).submit);
+
+            const lost = read(access.connect(loseGrant));
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(lost.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            const saved = await database().runPromise(savedOperations);
+
+            access.withdraw();
+
+            const before = access.trace();
+
+            await reconnect();
+
+            const again = read(access.options);
+
+            const denials = await database().runPromise(
+              Effect.all([again.grant, again.observe, lost.grant].map(discardResult)),
+            );
+
+            for (const denial of denials) {
+              expectRedactedDenial(denial, "Denied", privateMarkers);
+            }
+
+            expectSameTrace(access.trace(), before);
+
+            access.restore();
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(again.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            const result = await database().runPromise(again.finish);
+
+            expectSessionProvenance(result, session);
+
+            expectSends(access, {
+              created: 1,
+              prompts: 2,
+              approvals: 1,
+            });
+
+            expectCommandTraffic(grantTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 1,
+            });
+
+            expectSavedOperations(await database().runPromise(savedOperations), saved);
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold a completed read while its activity entry is unreadable",
+      /** Only a missing entry shows that the session has finished. */
+      async function withholdUnreadableActivity() {
+        const native = scenario();
+
+        await fixture(
+          /** Complete one read, then replace its activity entry with values the service never sends. */
+          async function observeUnreadableActivity({ options }) {
+            native.request(profile());
+
+            const [session, , result] = await database().runPromise(
+              submitGrantAndFinish(read(options), "sent"),
+            );
+
+            expectSessionProvenance(result, session);
+
+            for (const entry of [null, false, 0, ""]) {
+              const { observe } = read({
+                ...options,
+                fetch: replaceReply(options.fetch ?? fetch, "list activity", {
+                  [session]: entry,
+                }),
+              });
+
+              expectReadOutcome(await database().runPromise(observe), {
+                state: "unknown",
+              });
+            }
+          },
+          native,
+        );
+      },
+      60000,
+    );
   },
 );
+
+/** Every reply an observation waits for, in the order they arrive. */
+const observationBoundaries: readonly Boundary[] = [
+  {
+    on: "read service",
+  },
+  {
+    on: "read location",
+  },
+  {
+    on: "read session",
+  },
+  {
+    on: "list sources",
+  },
+  {
+    on: "read catalog",
+  },
+  {
+    on: "read agent",
+  },
+  {
+    on: "list saved permissions",
+  },
+  {
+    on: "list inbox",
+  },
+  {
+    on: "read context",
+  },
+  {
+    on: "read catalog",
+    after: "read context",
+  },
+  {
+    on: "read history",
+  },
+  {
+    on: "read history",
+    last: true,
+  },
+  {
+    on: "list activity",
+  },
+  {
+    on: "read catalog",
+    after: "list activity",
+  },
+];
+
+/** Replies a grant waits for between finding the session and saving its decision. */
+const grantBoundaries: readonly Boundary[] = [
+  {
+    on: "read session",
+  },
+  {
+    on: "read catalog",
+    after: "read context",
+  },
+  {
+    on: "list permissions",
+  },
+  {
+    on: "read history",
+  },
+  {
+    on: "read history",
+    last: true,
+  },
+];
+
+/** Name each submission stopped before its research prompt and the reply that stops it. */
+const blockedSubmissions: readonly (readonly [string, Boundary])[] = [
+  [
+    "created",
+    {
+      on: "create session",
+    },
+  ],
+  [
+    "marked",
+    {
+      on: "send prompt",
+    },
+  ],
+  [
+    "verified",
+    {
+      on: "read catalog",
+      after: "read context",
+    },
+  ],
+];
+
+/** Requests that change the service or start work. */
+const sends: readonly Operation[] = [
+  "create session",
+  "send prompt",
+  "cancel marker",
+  "reply to permission",
+];
+
+/** Replace the callback after the first reply, once the client has already been bound. */
+function replacePolicy(options: Options) {
+  const send = options.fetch ?? fetch;
+
+  const changed: Options = {
+    ...options,
+
+    /** Forward the request, then let the new callback allow everything. */
+    fetch: async (...args) => {
+      const response = await send(...args);
+
+      changed.allow = () => true;
+
+      return response;
+    },
+  };
+
+  return changed;
+}
+
+/** Require that none of the later requests belongs to the forbidden set. */
+function expectNoSends(observed: readonly Operation[], forbidden: readonly Operation[]) {
+  /** Match one forbidden request. */
+  function isForbidden(operation: Operation) {
+    return forbidden.includes(operation);
+  }
+
+  expect(observed.filter(isForbidden)).toEqual([]);
+}
+
+/** Keep only the failure of a grant or an observation. */
+function discardResult<E, R>(call: Effect.Effect<unknown, E, R>) {
+  return Effect.flip(call);
+}
+
+/** Require that the client made no request at all. */
+function expectSameTrace(observed: readonly Operation[], expected: readonly Operation[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** Count sends before transport on every client. A read uses one marker and one research prompt. */
+function expectSends(
+  { count }: ReturnType<typeof controlledAccess>,
+  expected: {
+    /** Count sessions created. */
+    created: number;
+    /** Count markers and research prompts together. */
+    prompts: number;
+    /** Count permission replies. */
+    approvals: number;
+  },
+) {
+  expect({
+    created: count("create session"),
+    prompts: count("send prompt"),
+    approvals: count("reply to permission"),
+  }).toEqual(expected);
+}
+
+/** Require the same durable operations, sessions and grants as before. */
+function expectSavedOperations(observed: readonly unknown[], expected: readonly unknown[]) {
+  expect(observed).toEqual(expected);
+}

@@ -148,12 +148,18 @@ function rememberContinuation(
   return next;
 }
 
+/**
+ * Send one read on behalf of a single target and action.
+ * It rejects with the shared denial unless access holds both before the request and after its reply.
+ */
+export type GuardedRead = <A>(request: () => Promise<A>) => Promise<A>;
+
 /** Read a bounded ascending history; a broken cursor invalidates the whole observation. */
 async function pages(
   client: OpenCodeClient,
   sessionID: string,
   signal: AbortSignal,
-  authorize: () => void,
+  whileAllowed: GuardedRead,
 ) {
   const messages: unknown[] = [];
 
@@ -166,12 +172,13 @@ async function pages(
     | undefined;
 
   for (let i = 0; i < 256; i++) {
-    // A grant can be revoked while the previous page is in flight.
-    authorize();
-
     const query = cursor ? nextMessage(sessionID, cursor) : firstMessage(sessionID);
 
-    const page = await readMessagePage(client, query, signal);
+    /** Fetch the page selected by the current cursor. */
+    const nextPage = () => readMessagePage(client, query, signal);
+
+    // The last page needs the same check: no later request would notice a revoked grant.
+    const page = await whileAllowed(nextPage);
 
     messages.push(...page.data);
 
@@ -262,26 +269,34 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     }
   }
 
-  /** Read session history with per-page authorization and a 15-second overall timeout. */
-  function readHistory(
-    target: Target,
-    session: string,
-    action:
-      /** Require dispatch permission to read each history page before submission. */
-      | "dispatch"
-      /** Require grant permission to read each session history page. */
-      | "grant"
-      /** Require observation permission to read each session history page. */
-      | "observe",
-  ) {
-    /** A permission can be revoked between history pages. */
-    function authorizePage() {
+  /** Bind one target and action to every read made on their behalf. */
+  function guard(target: Target, action: string): GuardedRead {
+    /** A grant can end while the request is in flight, so ask again before using its reply or failure. */
+    async function whileAllowed<A>(request: () => Promise<A>) {
       authorize(target, action);
+
+      try {
+        return await request();
+      } finally {
+        authorize(target, action);
+      }
     }
 
+    return whileAllowed;
+  }
+
+  /** Ask again after a wait outside the guarded reads, before its result leaves the adapter. */
+  const confirm = Effect.fn(function* (target: Target, action: string) {
+    if (!canAccess(target, action)) {
+      return yield* denied;
+    }
+  });
+
+  /** Read session history with authorization around each page and a 15-second overall timeout. */
+  function readHistory(session: string, whileAllowed: GuardedRead) {
     /** Abort the whole history lookup when its caller stops listening. */
     function load(signal: AbortSignal) {
-      return pages(client, session, signal, authorizePage);
+      return pages(client, session, signal, whileAllowed);
     }
 
     return remote(load);
@@ -289,27 +304,35 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
 
   /** Verify access and project details before returning the project ID and target's operation store. */
   const check = Effect.fn(function* (target: Target, action: string) {
-    if (!canAccess(target, action)) {
-      return yield* denied;
-    }
+    const whileAllowed = guard(target, action);
 
     const project = yield* remote(
       /** Return the project identifier after verifying OpenCode 2.5.1 and the configured directory. */
       async function resolveProjectId(signal) {
-        const info = await client.server.info({
-          signal,
-        });
-
-        const location = await client.location.get(
-          {
-            location: {
-              directory,
-            },
-          },
-          {
+        /** Request the version of the running service. */
+        function requestServerInfo() {
+          return client.server.info({
             signal,
-          },
-        );
+          });
+        }
+
+        /** Request the project that owns the configured directory. */
+        function requestLocation() {
+          return client.location.get(
+            {
+              location: {
+                directory,
+              },
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        const info = await whileAllowed(requestServerInfo);
+
+        const location = await whileAllowed(requestLocation);
 
         /** OpenCode reports a version other than 2.5.1, a mismatched directory, or no project ID. */
         function hasInvalidProjectEnvironment() {
@@ -340,22 +363,36 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
   const locate = Effect.fn(function* (target: Target, action = "loadSession") {
     const { project, store } = yield* check(target, action);
 
-    const saved = yield* store.lookup;
+    const lookup = yield* Effect.exit(store.lookup);
+
+    // A missing or mismatched record is also private once access has ended.
+    yield* confirm(target, action);
+
+    const saved = yield* lookup;
     if (!saved) {
       return undefined;
     }
 
+    const sessionID = saved.session;
+
+    const whileAllowed = guard(target, action);
+
     const session = yield* remote(
       /** Fetch the OpenCode session using its stored identifier. */
       function fetchSavedSession(signal) {
-        return client.session.get(
-          {
-            sessionID: saved.session,
-          },
-          {
-            signal,
-          },
-        );
+        /** Request the current session details. */
+        function requestSession() {
+          return client.session.get(
+            {
+              sessionID,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        return whileAllowed(requestSession);
       },
     );
 
@@ -387,7 +424,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
       );
     }
 
-    if (violatesSessionRequirements(saved.session)) {
+    if (violatesSessionRequirements(sessionID)) {
       return yield* uncertain;
     }
 
@@ -438,7 +475,10 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
       return yield* uncertain;
     }
 
+    // Save the session even if access has ended. Without it, a restored caller could never reattach.
     yield* store.attach(session.id);
+
+    yield* confirm(target, "create");
 
     return session.id;
   });
@@ -447,6 +487,8 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     client,
     check,
     authorize,
+    guard,
+    confirm,
     create,
     locate,
     readHistory,
@@ -456,13 +498,18 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
 /** Use one client for activity reads and reauthorize prompts immediately before delivery. */
 export function bindSessionTransport({ client, authorize }: ReturnType<typeof assignment>) {
   /** Reject malformed activity data rather than treating an unreadable session as idle. */
-  const sessionActivity = Effect.fn(function* () {
+  const sessionActivity = Effect.fn(function* (whileAllowed: GuardedRead) {
     const active = yield* remote(
       /** Request current session activity from OpenCode with cancellation support. */
       function fetchActiveSessions(signal) {
-        return client.session.active({
-          signal,
-        });
+        /** Request the activity of every session on the service. */
+        function requestActivity() {
+          return client.session.active({
+            signal,
+          });
+        }
+
+        return whileAllowed(requestActivity);
       },
     );
 
@@ -524,6 +571,14 @@ export function isRunningWithoutOutcome(
   outcome?: string,
 ) {
   return activity?.type === "running" && !outcome;
+}
+
+/** Only a missing entry proves that a session has settled. An unreadable one, such as null, does not. */
+export function isListedAsActive(
+  active: Awaited<ReturnType<OpenCodeClient["session"]["active"]>>,
+  session: string,
+) {
+  return Object.hasOwn(active, session);
 }
 
 /** The remote session is active without a final message. */
@@ -597,7 +652,7 @@ export function canSubmitSession(
 function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
   const assigned = assignment(options, sql);
 
-  const { client, check, authorize, create, locate, readHistory } = assigned;
+  const { client, check, authorize, guard, create, locate, readHistory } = assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
 
@@ -613,14 +668,16 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
       return yield* uncertain;
     }
 
-    const messages = yield* readHistory(target, session, "observe");
+    const whileAllowed = guard(target, "observe");
+
+    const messages = yield* readHistory(session, whileAllowed);
 
     const result = history(target, messages);
     if (!result) {
       return yield* uncertain;
     }
 
-    const active = yield* sessionActivity();
+    const active = yield* sessionActivity(whileAllowed);
 
     if (isRunningWithoutOutcome(active[session], result.outcome)) {
       return runningObservation();
@@ -628,7 +685,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
 
     /** An activity entry exists, history lacks an outcome, or session and history outcomes differ. */
     const hasActivityOrUnconfirmedOutcome = () =>
-      active[session] !== undefined || !result.outcome || saved.outcome !== result.outcome;
+      isListedAsActive(active, session) || !result.outcome || saved.outcome !== result.outcome;
 
     if (hasActivityOrUnconfirmedOutcome()) {
       return unknownObservation();
@@ -664,7 +721,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
         return yield* uncertain;
       }
 
-      const messages = yield* readHistory(target, session, "dispatch");
+      const messages = yield* readHistory(session, guard(target, "dispatch"));
       if (messages.length) {
         return yield* uncertain;
       }

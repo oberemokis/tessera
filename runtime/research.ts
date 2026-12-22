@@ -9,9 +9,11 @@ import {
   canSubmitSession,
   denied,
   failedObservation,
+  isListedAsActive,
   isRunningWithoutOutcome,
   runningObservation,
   unknownObservation,
+  type GuardedRead,
   type Options,
   remote,
 } from "./opencode.ts";
@@ -136,7 +138,7 @@ function research(
 ) {
   const assigned = assignment(options, sql, plan.restriction);
 
-  const { client, create, locate, authorize, readHistory } = assigned;
+  const { client, create, locate, authorize, guard, confirm, readHistory } = assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
 
@@ -146,7 +148,7 @@ function research(
   const claimSession = Effect.fn(function* (
     target: Target,
     session: string,
-    checkDispatch: () => void,
+    whileAllowed: GuardedRead,
   ) {
     const saved = yield* locate(target, "dispatch");
 
@@ -158,11 +160,11 @@ function research(
       return yield* uncertain;
     }
 
-    yield* source.initialize(session);
+    yield* source.initialize(session, whileAllowed);
 
-    yield* source.verify(saved, checkDispatch);
+    yield* source.verify(saved, whileAllowed);
 
-    const messages = yield* readHistory(target, session, "dispatch");
+    const messages = yield* readHistory(session, whileAllowed);
     if (messages.length) {
       return yield* uncertain;
     }
@@ -171,19 +173,19 @@ function research(
     yield* saved.store.claim(session, permit);
 
     // The claim can block while another request revokes access.
-    yield* source.verify(saved, checkDispatch);
+    yield* source.verify(saved, whileAllowed);
   });
 
   /** Submit one read and return its session only after receiving a matching receipt. */
   const submit = Effect.fn(function* (target: Target) {
     const session = yield* create(target);
 
-    /** Verify dispatch authorization for the specified target. */
-    const checkDispatch = () => authorize(target, "dispatch");
-
-    yield* claimSession(target, session, checkDispatch);
+    yield* claimSession(target, session, guard(target, "dispatch"));
 
     yield* sendPrompt(target, session, plan.text);
+
+    // The prompt stays sent, but its session is private once access has ended.
+    yield* confirm(target, "dispatch");
 
     return session;
   });
@@ -202,54 +204,52 @@ function research(
       return yield* uncertain;
     }
 
-    // Live context includes private history. Check access before asking for it.
-    yield* source.identity();
+    const whileAllowed = guard(target, action);
 
-    /** Verify that the target permits the requested grant or observation. */
-    function authorizeReopenedWork() {
-      return authorize(target, action);
-    }
+    // Live context includes private history. Check the source account before asking for it.
+    yield* source.identity(whileAllowed);
 
-    yield* source.verify(saved, authorizeReopenedWork);
+    yield* source.verify(saved, whileAllowed);
 
     return saved;
   });
 
   /** Find the planned read call in the target session's history. */
-  const inspect = Effect.fn(function* (
-    target: Target,
-    session: string,
-    action:
-      /** The caller inspects session history to match a pending permission request. */
-      | "grant"
-      /** The caller inspects session history to reconcile the recorded read outcome. */
-      | "observe",
-  ) {
-    const messages = yield* readHistory(target, session, action);
+  const inspect = Effect.fn(function* (target: Target, session: string, whileAllowed: GuardedRead) {
+    const messages = yield* readHistory(session, whileAllowed);
 
     return readCall(target, messages, plan);
   });
 
   /** Fetch the current permission list through the same cancellable transport as the reply. */
-  function pendingPermissions(sessionID: string) {
+  function pendingPermissions(sessionID: string, whileAllowed: GuardedRead) {
     /** Fetch pending permission requests for the saved OpenCode session. */
     function listSessionRequests(signal: AbortSignal) {
-      return client.permission.list(
-        {
-          sessionID,
-        },
-        {
-          signal,
-        },
-      );
+      /** Request the asks that still wait for a decision. */
+      function requestPermissions() {
+        return client.permission.list(
+          {
+            sessionID,
+          },
+          {
+            signal,
+          },
+        );
+      }
+
+      return whileAllowed(requestPermissions);
     }
 
     return remote(listSessionRequests);
   }
 
   /** Identify a single native ask for the exact inspected tool call before recording a grant. */
-  const pendingRequest = Effect.fn(function* (target: Target, sessionID: string) {
-    const requests = yield* pendingPermissions(sessionID);
+  const pendingRequest = Effect.fn(function* (
+    target: Target,
+    sessionID: string,
+    whileAllowed: GuardedRead,
+  ) {
+    const requests = yield* pendingPermissions(sessionID, whileAllowed);
     if (!Array.isArray(requests)) {
       return yield* uncertain;
     }
@@ -261,7 +261,7 @@ function research(
     const [request] = requests;
 
     // Every nonempty list triggers inspection first, so history failures take precedence over a mismatch.
-    const call = yield* inspect(target, sessionID, "grant");
+    const call = yield* inspect(target, sessionID, whileAllowed);
 
     if (!request) {
       return yield* denied;
@@ -321,7 +321,9 @@ function research(
 
     const sessionID = saved.session;
 
-    const match = yield* pendingRequest(target, sessionID);
+    const whileAllowed = guard(target, "grant");
+
+    const match = yield* pendingRequest(target, sessionID, whileAllowed);
     if (!match) {
       return "waiting" as const;
     }
@@ -329,26 +331,12 @@ function research(
     // Persist first so an ambiguous reply cannot cause a second approval.
     yield* saved.store.grant(sessionID, match.key);
 
-    /** Recheck permission to approve this target's read during source verification. */
-    function authorizeReadGrant() {
-      return authorize(target, "grant");
-    }
-
-    yield* source.verify(saved, authorizeReadGrant);
+    yield* source.verify(saved, whileAllowed);
 
     yield* replyOnce(target, sessionID, match.request);
 
+    // OpenCode accepted the approval and nobody can resend it, so report that even if access ended.
     return "sent" as const;
-  });
-
-  /** Revalidate both grants after the remote reads and before exposing provenance. */
-  const requireObservationAccess = Effect.fn(function* (target: Target) {
-    // A role can be revoked while OpenCode is fetching evidence.
-    yield* source.identity();
-
-    if (!options.allow(target, "observe")) {
-      return yield* denied;
-    }
   });
 
   /** Resolve incomplete observations before attempting to release any evidence. */
@@ -365,7 +353,7 @@ function research(
 
     /** Active sessions and sessions without a saved outcome lack a final result. */
     function isUnsettled() {
-      return active[session] || !outcome;
+      return isListedAsActive(active, session) || !outcome;
     }
 
     if (isUnsettled()) {
@@ -389,16 +377,19 @@ function research(
 
     const { session, project } = saved;
 
-    const call = yield* inspect(target, session, "observe");
+    const whileAllowed = guard(target, "observe");
 
-    const active = yield* sessionActivity();
+    const call = yield* inspect(target, session, whileAllowed);
+
+    const active = yield* sessionActivity(whileAllowed);
 
     const result = reconcileRead(saved, call, active);
     if ("state" in result) {
       return result;
     }
 
-    yield* requireObservationAccess(target);
+    // The source account and the caller's access can both change while evidence is being fetched.
+    yield* source.identity(whileAllowed);
 
     const provenance = {
       ...result,

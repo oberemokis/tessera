@@ -58,6 +58,13 @@ checks the current actor, assigned target, workspace lease and action. Bind a
 client per assignment, with exclusive control of its single-prompt session.
 Use a non-retrying transport. No tools or model ceilings are enforced here.
 
+The client binds the `allow` callback once. Replacing it in the options later
+has no effect on that client. It is asked before each request and again after
+each reply that carries session or research data. Once it refuses, the call returns
+`Denied` and sends nothing more. A callback that throws counts as a refusal
+and its error is not reported. A session created as access ends is still saved.
+Its creator can `locate` it when access returns.
+
 The ordinary adapter relies on the host for those restrictions. The
 session-free probe covers only the capabilities it advertises. The restricted
 research path below also checks live tools after inbox initialization.
@@ -140,7 +147,12 @@ without recording a grant. The database fences both prompt and grant before
 sending. After a lost reply use `observe` with the original profile and
 target. Never replay a fenced operation. A crash can leave an unknown outcome.
 
-Tessera checks the workspace lease before each history page. It accepts
+Losing access while `submit` prepares the session leaves the operation blocked,
+even after access returns. If access ends once the research prompt is sent,
+`submit` returns `Denied` but the read continues. Use `grant` and `observe`
+when access returns. An accepted permission reply still reports `sent`.
+
+Tessera checks the workspace lease before and after each history page. It accepts
 identical adjacent repeats and rejects conflicting duplicates.
 
 `observe` rechecks access and reports provenance only for a complete,

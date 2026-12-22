@@ -1,6 +1,8 @@
+import assert from "node:assert/strict";
 import { existsSync, realpathSync } from "node:fs";
 import { setImmediate as immediate } from "node:timers/promises";
 import { Effect, Result, Schedule, Schema as S } from "effect";
+import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { migrate } from "../state/migrations.ts";
@@ -15,12 +17,23 @@ import {
   Target,
 } from "./runtime.ts";
 import { negotiate } from "./negotiation.ts";
-import { openCode } from "./opencode.ts";
+import {
+  type Boundary,
+  controlledAccess,
+  expectCrossing,
+  failPolicy,
+  keepConnection,
+  nameOutcome,
+  refuseAccess,
+  replaceReply,
+  savedOperations,
+} from "./access-fixture.ts";
+import { openCode, type Options } from "./opencode.ts";
 import { migrateOperations } from "./operations.ts";
 import { history } from "./history.ts";
 import { configureModel, type ProviderSettings, withLoopbackService } from "./loopback-fixture.ts";
 import { expectServiceCount } from "./service-assertions.ts";
-import { recoveryFixture, stdioService } from "./service-fixture.ts";
+import { awaitingSessionOutcome, recoveryFixture, stdioService } from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
 
 /** Observe session lookup after reopening a task. */
@@ -534,7 +547,7 @@ postgresSuite(
     }
 
     /** The original execution target resolves to the previously created session. */
-    function expectOriginalSession(observed: LocatedSession, expected: string) {
+    function expectOriginalSession(observed: LocatedSession, expected: LocatedSession) {
       expect(observed).toBe(expected);
     }
 
@@ -567,5 +580,383 @@ postgresSuite(
     function expectDroppedDispatchReply(observed: boolean, expected: boolean) {
       expect(observed).toBe(expected);
     }
+
+    /** Give one test the execution and operation tables it needs. */
+    async function prepareOperations() {
+      await database().runPromise(migrate);
+
+      await database().runPromise(start);
+
+      await database().runPromise(migrateOperations);
+    }
+
+    test(
+      "withhold a saved session when access ends during any lookup request",
+      /** End access as each lookup request returns, with both a refusing and a failing policy. */
+      async function withholdLateLookup() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Look the session up across each boundary, then once more with access restored. */
+          async function crossLookupBoundaries({ options }) {
+            const access = controlledAccess(options);
+
+            const { create, locate } = sessionCalls(access.options);
+
+            const session = await database().runPromise(create);
+
+            for (const refusal of [refuseAccess, failPolicy]) {
+              for (const on of ["read service", "read location", "read session"] as const) {
+                const crossing = await database().runPromise(access.cross({ on }, locate, refusal));
+
+                expectCrossing({ on }, crossing);
+              }
+            }
+
+            /** End access, then fail the request that was in flight. */
+            const failAfterWithdrawal: typeof fetch = () => {
+              access.withdraw();
+
+              return Promise.reject(Error("private-network"));
+            };
+
+            const interrupted = sessionCalls(access.connect(failAfterWithdrawal));
+
+            expectOutcome(await database().runPromise(nameOutcome(interrupted.locate)), "Denied");
+
+            access.restore();
+
+            expectOriginalSession(await database().runPromise(locate), session);
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold the absence of a session when access ends during the database lookup",
+      /** A missing record is also an answer about the target. */
+      async function withholdMissingRecord() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Hold the lookup on a table lock until access has ended. */
+          async function endAccessDuringLookup({ options }) {
+            const access = controlledAccess(options);
+
+            const { locate } = sessionCalls(access.options);
+
+            expectOriginalSession(await database().runPromise(locate), undefined);
+
+            const locked = Promise.withResolvers<void>();
+
+            const holder = database().runPromise(
+              withdrawWhileLocked(locked.resolve, access.withdraw),
+            );
+
+            await locked.promise;
+
+            const [outcome] = await Promise.all([
+              database().runPromise(nameOutcome(locate)),
+              holder,
+            ]);
+
+            expectOutcome(outcome, "Denied");
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold results when access ends on a history page or during the activity lookup",
+      /** Observation and reconciliation lose access at each remaining reply, on two connections. */
+      async function withholdLateObservation() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Finish one session, then observe it across each boundary before and after reconnecting. */
+          async function crossObservationBoundaries({ options }, { promptTraffic }) {
+            const access = controlledAccess(options);
+
+            const session = await database().runPromise(sessionCalls(access.options).create);
+
+            await database().runPromise(workCalls(access.options, session).submit);
+
+            const completed = await database().runPromise(
+              settled(workCalls(access.options, session).reconcile),
+            );
+
+            expectOutcome(completed.state, "completed");
+
+            for (const renew of [keepConnection, reconnect]) {
+              await renew();
+
+              const calls = workCalls(access.options, session);
+
+              for (const boundary of observationBoundaries) {
+                for (const call of [calls.observe, calls.reconcile]) {
+                  const crossing = await database().runPromise(access.cross(boundary, call));
+
+                  expectCrossing(boundary, crossing);
+                }
+              }
+
+              expectWorkState(await database().runPromise(calls.observe), completed);
+            }
+
+            expectServiceCount(access.count("create session"), 1);
+
+            expectCommandTraffic(promptTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 0,
+            });
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "treat an unreadable activity entry as unsettled",
+      /** Only a missing entry shows that the session has finished. */
+      async function rejectUnreadableActivity() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Finish one session, then replace its activity entry with values the service never sends. */
+          async function observeUnreadableActivity({ options }) {
+            const session = await database().runPromise(sessionCalls(options).create);
+
+            await database().runPromise(workCalls(options, session).submit);
+
+            const completed = await database().runPromise(
+              settled(workCalls(options, session).observe),
+            );
+
+            expectOutcome(completed.state, "completed");
+
+            for (const entry of [null, false, 0, ""]) {
+              const { observe } = workCalls(
+                {
+                  ...options,
+                  fetch: replaceReply(options.fetch ?? fetch, "list activity", {
+                    [session]: entry,
+                  }),
+                },
+                session,
+              );
+
+              expectWorkState(await database().runPromise(observe), {
+                state: "unknown",
+              });
+            }
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "recover the original session after access ends around creation and a lost dispatch reply",
+      /** Neither a denial nor an uncertain reply may create a second session or prompt. */
+      async function recoverAfterDenial() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Lose access as the session is created, then again after its prompt reply is lost. */
+          async function resumeOriginalWork({ options, lossy }, { promptTraffic }) {
+            const access = controlledAccess(options);
+
+            const { create, locate } = sessionCalls(access.options);
+
+            const creation: Boundary = {
+              on: "create session",
+            };
+
+            expectCrossing(creation, await database().runPromise(access.cross(creation, create)));
+
+            expectOutcome(await database().runPromise(nameOutcome(create)), "UnknownOutcome");
+
+            const session = await database().runPromise(locate);
+
+            assert(session);
+
+            const lost = workCalls(access.connect(lossy), session);
+
+            expectOutcome(await database().runPromise(nameOutcome(lost.submit)), "UnknownOutcome");
+
+            const saved = await database().runPromise(savedOperations);
+
+            const { submit, reconcile } = workCalls(access.options, session);
+
+            access.withdraw();
+
+            const before = access.trace();
+
+            expectOutcome(await database().runPromise(nameOutcome(submit)), "Denied");
+
+            expectWorkState(access.trace(), before);
+
+            access.restore();
+
+            expectOutcome(await database().runPromise(nameOutcome(submit)), "UnknownOutcome");
+
+            const result = await database().runPromise(settled(reconcile));
+
+            expectOutcome(result.state, "completed");
+
+            expectWorkState(await database().runPromise(savedOperations), saved);
+
+            expectServiceCount(access.count("create session"), 1);
+
+            expectCommandTraffic(promptTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 1,
+            });
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
   },
 );
+
+const observationBoundaries: readonly Boundary[] = [
+  {
+    on: "read history",
+  },
+  {
+    on: "read history",
+    last: true,
+  },
+  {
+    on: "list activity",
+  },
+];
+
+/** Prepare session creation and lookup for the shared target. */
+function sessionCalls(options: Options) {
+  const layer = openCode(options);
+
+  return {
+    create: Sessions.use(
+      /** Create the target's only session. */
+      function createSession(sessions) {
+        return sessions.create(target);
+      },
+    ).pipe(Effect.provide(layer)),
+
+    locate: Sessions.use(
+      /** Find the target's session without creating one. */
+      function locateSession(sessions) {
+        return sessions.locate(target);
+      },
+    ).pipe(Effect.provide(layer)),
+  };
+}
+
+/** Prepare dispatch and both observation services for one session of the shared target. */
+function workCalls(options: Options, session: string) {
+  const layer = openCode(options);
+
+  const work = {
+    target,
+    session,
+  };
+
+  return {
+    submit: submit(session).pipe(Effect.provide(layer)),
+
+    observe: Observation.use(
+      /** Read the current state of the session. */
+      function observeWork(observer) {
+        return observer.observe(work);
+      },
+    ).pipe(Effect.provide(layer)),
+
+    reconcile: Reconciliation.use(
+      /** Read the state again through the recovery service. */
+      function reconcileWork(resolver) {
+        return resolver.reconcile(work);
+      },
+    ).pipe(Effect.provide(layer)),
+  };
+}
+
+/** Poll until the service reports a definite outcome. */
+function settled<E, R>(
+  observation: Effect.Effect<
+    {
+      /** Give the latest state of the session. */
+      readonly state: string;
+    },
+    E,
+    R
+  >,
+) {
+  return observation.pipe(
+    Effect.repeat({
+      while: awaitingSessionOutcome,
+      times: 40,
+      schedule: Schedule.spaced(100),
+    }),
+  );
+}
+
+/** Lock the operation table, wait until a lookup queues behind the lock, then end access. */
+function withdrawWhileLocked(announce: () => void, withdraw: () => void) {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const queued = sql`select 1 from pg_locks where not granted
+      and relation='tessera_opencode'::regclass`;
+
+    /** Release the lookup only after access has ended. */
+    const hold = Effect.gen(function* () {
+      yield* sql`lock table tessera_opencode in access exclusive mode`;
+
+      announce();
+
+      yield* queued.pipe(
+        Effect.repeat({
+          while: hasNoRows,
+          times: 100,
+          schedule: Schedule.spaced(50),
+        }),
+        Effect.tap(requireRow),
+      );
+
+      withdraw();
+    });
+
+    yield* sql.withTransaction(hold);
+  });
+}
+
+/** Keep waiting while no lookup is queued. */
+function hasNoRows(rows: readonly unknown[]) {
+  return rows.length === 0;
+}
+
+/** Stop the test if the lookup never reached the lock. */
+function requireRow(rows: readonly unknown[]) {
+  /** Check the last poll. */
+  function verifyQueue() {
+    assert.equal(rows.length, 1);
+  }
+
+  return Effect.sync(verifyQueue);
+}
+
+/** Check the public name of an outcome or state. */
+function expectOutcome(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}

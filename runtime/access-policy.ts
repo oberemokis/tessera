@@ -18,8 +18,17 @@ function valid(target: Target) {
 /** Bind workspace ownership once; grants are live for each page and operation. */
 export function createAccessPolicy(workspace: string, allow: Options["allow"]) {
   /** Never forward a malformed or cross-workspace target to the grant resolver. */
-  function canAccess(target: Target, action: string) {
+  function isGranted(target: Target, action: string) {
     return valid(target) && target.workspace === workspace && allow(target, action) === true;
+  }
+
+  /** Treat a failing policy as a refusal. Its error can hold private details, so it goes no further. */
+  function canAccess(target: Target, action: string) {
+    try {
+      return isGranted(target, action);
+    } catch {
+      return false;
+    }
   }
 
   return {
