@@ -2,6 +2,8 @@ import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { isDeepStrictEqual } from "node:util";
+import { legacyAdapter } from "../core/binding.ts";
+import { agentContract, type Executor, type Place, type Registration } from "./adapters.ts";
 import {
   AgentRuntime,
   Cancellation,
@@ -14,7 +16,7 @@ import {
 } from "./runtime.ts";
 import { createAccessPolicy } from "./access-policy.ts";
 import { correlation, history } from "./history.ts";
-import { operations, uncertain, type SubmissionGuard } from "./operations.ts";
+import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
 export type Options = {
@@ -827,4 +829,57 @@ export function openCode(options: Options, permit: SubmissionGuard = Effect.succ
   }
 
   return Layer.effectContext(Effect.map(SqlClient.SqlClient, bind));
+}
+
+/** Configure the OpenCode service before the host knows which place the work will use. */
+type ServiceOptions = Omit<
+  Options,
+  /** Binding supplies the assigned directory. */
+  | "directory"
+  /** Binding supplies the assigned workspace. */
+  | "workspace"
+>;
+
+/** List the place values in their recorded order, or nothing while the place is unknown. */
+function placeIdentity(place?: Place) {
+  return place ? [place.directory, place.workspace] : [];
+}
+
+/** Register OpenCode 2.5.1 as an agent executor without contacting the service. */
+export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
+  const { baseUrl, model } = options;
+
+  /** Identify the service and model without credential headers. */
+  function identity(place?: Place) {
+    // Saved registration digests depend on this order, so a reordered list would block old runs.
+    return [baseUrl, ...placeIdentity(place), model.providerID, model.id];
+  }
+
+  /** Build the OpenCode lifecycle services for the assigned place. */
+  function bind(place: Place, permit: SubmissionGuard) {
+    return openCode(
+      {
+        ...options,
+        directory: place.directory,
+        workspace: place.workspace,
+      },
+      permit,
+    );
+  }
+
+  return {
+    adapter: legacyAdapter,
+    contract: agentContract,
+    support: {
+      capabilities,
+      unverified: [],
+      // Nothing here proves that creating a session keeps project plugins inactive.
+      preparation: "unsafe",
+    },
+    identity,
+    implementation: {
+      bind,
+      store: openCodeStore,
+    },
+  };
 }

@@ -1,6 +1,10 @@
-import { Effect, Option, type Scope } from "effect";
+import { Effect, Option } from "effect";
 import { SqlClient } from "effect/sql";
-import { RuntimeFailure, type Target } from "./runtime.ts";
+import { legacyAdapter, type SavedOperation } from "../core/binding.ts";
+import type { ExecutionKey, OperationStore } from "./adapters.ts";
+import { RuntimeFailure, type SubmissionGuard, type Target } from "./runtime.ts";
+
+export type { SubmissionGuard } from "./runtime.ts";
 
 /** One dedicated session per operation. An unresolved reservation is never reclaimed. */
 export const migrateOperations = Effect.gen(function* () {
@@ -25,8 +29,70 @@ function unknownOperationOutcome() {
   return uncertain;
 }
 
-/** Guard resources remain live through the commit of a claim or its denial audit. */
-export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure, Scope.Scope>;
+/** Report a missing or outdated ledger without exposing the database error. */
+function unavailableStore() {
+  return new RuntimeFailure({
+    reason: "Unavailable",
+  });
+}
+
+/** Confirm that the installed ledger has the read grant column without reading any row. */
+const checkReadGrant = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  // This column was added outside the numbered journal migrations, so their history cannot prove it.
+  yield* sql`select read_grant from public.tessera_opencode limit 0`;
+}).pipe(Effect.mapError(unavailableStore));
+
+/** Receive the ledger columns that identify one operation and its external session. */
+type OperationRow = {
+  /** The row's primary key identifies the operation. */
+  readonly operation_id: string;
+
+  /** The ledger supplies the attached session or null. */
+  readonly session_id:
+    /** A string identifies the session attached to this operation. */
+    | string
+    /** Null means the operation has no attached session. */
+    | null;
+
+  /** The flag indicates whether a submission claim exists for this operation. */
+  readonly submitted: boolean;
+};
+
+/** Translate a ledger row into the form shared by every operation store. */
+function savedOperation(row: OperationRow): SavedOperation {
+  return {
+    operationId: row.operation_id,
+    session: row.session_id,
+    submitted: row.submitted,
+  };
+}
+
+/** Read one execution's reservations in operation order, whether or not a session was attached. */
+function readOperations({ projectId, runId, executionId }: ExecutionKey) {
+  return Effect.gen(
+    /** Select by execution so that an operation missing from the cursor still appears. */
+    function* loadExecutionOperations() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const rows = yield* sql<OperationRow>`
+    select operation_id,session_id,submitted from tessera_opencode where project_id=${projectId}
+    and run_id=${runId} and execution_id=${executionId} order by operation_id`;
+
+      return rows.map(savedOperation);
+    },
+  ).pipe(Effect.mapError(unknownOperationOutcome));
+}
+
+/** Expose the OpenCode ledger to installation and recovery without its binding format. */
+export const openCodeStore: OperationStore = {
+  adapter: legacyAdapter,
+  tables: ["tessera_opencode"],
+  migrate: migrateOperations,
+  check: checkReadGrant,
+  read: readOperations,
+};
 
 /** The creation and submission fences must commit before their network calls. */
 export function operations(sql: SqlClient.SqlClient) {

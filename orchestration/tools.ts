@@ -17,7 +17,9 @@ type Reason =
   /** Callers receive a deadline failure when the shorter stage or tool timeout expires. */
   | "Deadline"
   /** Execution failures report adapter errors without revealing their messages. */
-  | "Execution";
+  | "Execution"
+  /** Uncertain failures mean the operation may have finished, so repeating it could duplicate effects. */
+  | "Uncertain";
 
 /** Public failures omit adapter messages, raw payloads and private policy facts. */
 export class ToolFailure extends Data.TaggedError("ToolFailure")<{
@@ -26,6 +28,9 @@ export class ToolFailure extends Data.TaggedError("ToolFailure")<{
   /** Callers receive a tool identifier or a stage marker for invalid stage limits. */
   id: string;
 }> {}
+
+/** Adapters raise this only when a sent operation may have taken effect but its reply was lost. */
+export class UnknownToolOutcome extends Data.TaggedError("UnknownToolOutcome") {}
 
 /** Providers specify each tool's identifier, version, description, capability, timeout, and caching policy. */
 type Metadata = {
@@ -53,7 +58,7 @@ type Metadata = {
 };
 
 /** Providers pair tool metadata with rules for decoding and validating input and output. */
-type Contract<I, O> = Metadata & {
+export type Contract<I, O> = Metadata & {
   /** Providers specify how to validate and decode parsed input for the adapter. */
   input: S.Codec<I>;
   /** Providers specify how to validate and decode parsed output for callers. */
@@ -75,7 +80,7 @@ type Adapter<I> = (value: I) => Effect.Effect<unknown, unknown>;
 type Guard = (input: unknown) => Effect.Effect<void, ToolFailure>;
 
 /** Callers receive tool metadata and an operation that enforces the tool contract. */
-type Bound = Metadata & {
+export type Bound = Metadata & {
   /** Callers supply input text, an authorization function, an optional cache, and a byte limit. */
   execute: (
     raw: string,
@@ -231,7 +236,12 @@ function encode(output: unknown, id: string, limit: number) {
   });
 }
 
-/** Run the adapter, reporting execution, output, or byte budget failures. */
+/** Separate a lost reply from a known failure. Only the adapter's explicit signal counts as uncertain. */
+function adapterFailureReason(error: unknown): Reason {
+  return error instanceof UnknownToolOutcome ? "Uncertain" : "Execution";
+}
+
+/** Run the adapter, reporting uncertain, execution, output, or byte budget failures. */
 function invokeAdapter<I>(
   id: string,
   adapter: Adapter<I>,
@@ -241,11 +251,11 @@ function invokeAdapter<I>(
 ) {
   /** Map execution errors before applying the adapter's output contract. */
   return Effect.gen(function* () {
-    /** Convert adapter errors into execution failures without exposing internal messages. */
-    function adapterExecutionFailure() {
+    /** Convert adapter errors into public failures without exposing internal messages. */
+    function adapterExecutionFailure(error: unknown) {
       return new ToolFailure({
         id,
-        reason: "Execution",
+        reason: adapterFailureReason(error),
       });
     }
 
@@ -322,6 +332,11 @@ export function script<I, O>(
   return bind(contract, run, boundedText);
 }
 
+/** Keep the original rejection so that a lost reply stays distinguishable from other errors. */
+function originalRejection(error: unknown) {
+  return error;
+}
+
 /** Pass cancellation to a fixed external operation, without automatic retries. */
 export function external<I, O>(
   contract: Contract<I, O>,
@@ -331,12 +346,16 @@ export function external<I, O>(
     contract,
     /** Prepare a cancellable external call with decoded input and no automatic retries. */
     function prepareExternalCall(value) {
-      return Effect.tryPromise(
-        /** Pass the decoded input and cancellation signal to the external operation. */
-        function forwardCancellationSignal(signal) {
-          return run(value, signal);
-        },
-      );
+      /** Pass the decoded input and cancellation signal to the external operation. */
+      function forwardCancellationSignal(signal: AbortSignal) {
+        return run(value, signal);
+      }
+
+      return Effect.tryPromise({
+        try: forwardCancellationSignal,
+        // Without this mapping Effect wraps the rejection and hides an unknown outcome.
+        catch: originalRejection,
+      });
     },
     encode,
   );

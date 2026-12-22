@@ -1,5 +1,20 @@
 import { Effect, Layer, Result, Schema as S } from "effect";
 import { expect, test } from "vitest";
+import {
+  classifyLegacy,
+  type Association,
+  type Binding,
+  type SavedOperation,
+} from "../core/binding.ts";
+import {
+  agentContract,
+  createRegistry,
+  recallBinding,
+  resolveBinding,
+  type BindingRequest,
+  type Named,
+  type Registration,
+} from "./adapters.ts";
 import { negotiate, type Stage } from "./negotiation.ts";
 import {
   AgentRuntime,
@@ -545,4 +560,505 @@ test(
 /** Both adapters complete the operation with the same reference to report 1. */
 function expectSameCompletionReport(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
+}
+
+/** Describe one trusted agent adapter whose non-secret identity is its service endpoint. */
+function registration(
+  adapter: string,
+  capabilities: readonly string[] = ["tools", "resume"],
+  endpoint = `https://${adapter}.example`,
+): Registration<string> {
+  return {
+    adapter,
+    contract: agentContract,
+    support: {
+      capabilities,
+      unverified: [],
+      preparation: "isolated",
+    },
+    /** Return the endpoint that distinguishes this adapter's settings. */
+    identity: () => [endpoint],
+    implementation: `${adapter}-service`,
+  };
+}
+
+const legacy = registration("opencode");
+
+const alpha = registration("alpha");
+
+const beta = registration("beta", ["tools", "resume", "usage"]);
+
+const stageAlpha: Named = {
+  adapter: "alpha",
+  from: ["stages.implement.adapter"],
+};
+
+const stageBeta: Named = {
+  adapter: "beta",
+  from: ["stages.implement.adapter"],
+};
+
+const defaultAlpha: Named = {
+  adapter: "alpha",
+  from: ["values.runtime.adapter"],
+};
+
+const defaultBeta: Named = {
+  adapter: "beta",
+  from: ["values.runtime.adapter"],
+};
+
+/** Build a registry from adapters that must not collide. */
+function registryOf(...entries: readonly Registration<string>[]) {
+  return Result.getOrThrow(createRegistry(entries));
+}
+
+/** Request an agent executor for the implement stage with the case's selection inputs. */
+function selection(inputs: Partial<BindingRequest> = {}): BindingRequest {
+  return {
+    stage: "implement",
+    contract: agentContract,
+    required: ["tools"],
+    optional: [],
+    ...inputs,
+  };
+}
+
+/** Return the typed refusal, or nothing if selection unexpectedly succeeded. */
+function refusal<A, E>(result: Result.Result<A, E>) {
+  return Result.isFailure(result) ? result.failure : undefined;
+}
+
+test(
+  "bind the same adapter whatever the registration order",
+  /** Reversing registration leaves every recorded binding field unchanged. */
+  function ignoreRegistrationOrder() {
+    const request = selection({
+      fallback: defaultBeta,
+    });
+
+    const forward = resolveBinding(registryOf(alpha, beta, legacy), request);
+
+    const reversed = resolveBinding(registryOf(legacy, beta, alpha), request);
+
+    expectSameBinding(Result.getOrThrow(reversed), Result.getOrThrow(forward), "beta");
+  },
+);
+
+/** Both registration orders record one identical binding for the configured adapter. */
+function expectSameBinding(observed: Binding, expected: Binding, adapterId: string) {
+  expect(observed).toEqual(expected);
+  expect(observed.adapter).toBe(adapterId);
+}
+
+test.each<{
+  /** Name the expected winner in the case title. */
+  readonly winner: string;
+  /** Supply the adapter choices the request carries. */
+  readonly inputs: Partial<BindingRequest>;
+  /** Require this adapter and recorded origin. */
+  readonly expected: object;
+}>([
+  {
+    winner: "the stage adapter",
+    inputs: {
+      explicit: stageBeta,
+      fallback: defaultAlpha,
+      legacy: "opencode",
+    },
+    expected: {
+      adapter: "beta",
+      origin: {
+        _tag: "stage",
+        from: ["stages.implement.adapter"],
+      },
+    },
+  },
+  {
+    winner: "the configured default",
+    inputs: {
+      fallback: defaultAlpha,
+      legacy: "opencode",
+    },
+    expected: {
+      adapter: "alpha",
+      origin: {
+        _tag: "default",
+        from: ["values.runtime.adapter"],
+      },
+    },
+  },
+  {
+    winner: "legacy OpenCode",
+    inputs: {
+      legacy: "opencode",
+    },
+    expected: {
+      adapter: "opencode",
+      origin: {
+        _tag: "legacy",
+      },
+    },
+  },
+])(
+  "select $winner and record why it won",
+  /** The stage choice outranks the default, which outranks the permitted legacy adapter. */
+  function applySelectionPrecedence({ inputs, expected }) {
+    const registry = registryOf(legacy, alpha, beta);
+
+    const binding = Result.getOrThrow(resolveBinding(registry, selection(inputs)));
+
+    expectSelection(binding, expected);
+  },
+);
+
+/** The binding names the winning adapter and the source of that choice. */
+function expectSelection(observed: object, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test(
+  "choose no adapter when legacy use is not allowed and nothing names one",
+  /** A registered OpenCode adapter is not an implicit choice for requests that forbid legacy. */
+  function refuseImplicitAdapter() {
+    const result = resolveBinding(registryOf(legacy, alpha), selection());
+
+    expectBindingRefusal(refusal(result), {
+      _tag: "BindingFailure",
+    });
+  },
+);
+
+/** Selection or recall fails with the typed binding failure described by the case. */
+function expectBindingRefusal(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test(
+  "reject a second registration of one adapter under the same contract",
+  /** Identity is the contract and adapter pair, so another contract may reuse the adapter name. */
+  function rejectDuplicateIdentity() {
+    const duplicate = createRegistry([
+      alpha,
+      registration("alpha", ["tools"], "https://other.example"),
+    ]);
+
+    const otherContract = createRegistry([
+      alpha,
+      {
+        ...alpha,
+        contract: {
+          id: "content-digest",
+          version: "1",
+        },
+      },
+    ]);
+
+    expectBindingRefusal(refusal(duplicate), {
+      _tag: "BindingFailure",
+      reason: "Duplicate",
+      adapter: "alpha",
+    });
+
+    expectSeparateContracts(Result.isSuccess(otherContract), true);
+  },
+);
+
+/** One adapter name can serve two different contracts. */
+function expectSeparateContracts(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+test.each<{
+  /** Name the invalid choice in the case title. */
+  readonly choice: string;
+  /** Supply the request fields that make the choice invalid. */
+  readonly inputs: Partial<BindingRequest>;
+  /** Require this typed refusal reason. */
+  readonly reason: string;
+  /** Require the refusal to name this adapter. */
+  readonly adapter: string;
+}>([
+  {
+    choice: "an unknown explicit adapter",
+    inputs: {
+      explicit: {
+        adapter: "missing",
+        from: stageAlpha.from,
+      },
+      fallback: defaultBeta,
+      legacy: "opencode",
+    },
+    reason: "Unknown",
+    adapter: "missing",
+  },
+  {
+    choice: "a different contract version",
+    inputs: {
+      contract: {
+        id: "agent-execution",
+        version: "2",
+      },
+      explicit: stageAlpha,
+      fallback: defaultBeta,
+    },
+    reason: "Incompatible",
+    adapter: "alpha",
+  },
+  {
+    choice: "a missing required capability",
+    inputs: {
+      explicit: stageAlpha,
+      fallback: defaultBeta,
+      required: ["tools", "usage"],
+    },
+    reason: "Unsupported",
+    adapter: "alpha",
+  },
+])(
+  "refuse $choice without substituting the default",
+  /** An invalid stage choice fails even when another registered adapter could serve the stage. */
+  function refuseInvalidChoice({ inputs, reason, adapter }) {
+    const registry = registryOf(legacy, alpha, beta);
+
+    const result = resolveBinding(registry, selection(inputs));
+
+    expectBindingRefusal(refusal(result), {
+      _tag: "BindingFailure",
+      reason,
+      adapter,
+    });
+  },
+);
+
+test(
+  "record an absent optional capability as a gap",
+  /** A missing optional capability stays visible in the binding and does not block selection. */
+  function recordOptionalGap() {
+    const request = selection({
+      explicit: stageAlpha,
+      optional: ["resume", "usage"],
+    });
+
+    const binding = Result.getOrThrow(resolveBinding(registryOf(alpha), request));
+
+    expectRecordedBinding(binding, {
+      stage: "implement",
+      contract: agentContract,
+      adapter: "alpha",
+      origin: {
+        _tag: "stage",
+        from: ["stages.implement.adapter"],
+      },
+      required: ["tools"],
+      optional: ["resume", "usage"],
+      gaps: ["usage"],
+    });
+  },
+);
+
+/** The binding stores its requirements, gaps and a settings fingerprint. */
+function expectRecordedBinding(observed: unknown, expected: object) {
+  expect(observed).toEqual({
+    ...expected,
+    settings: expect.any(String),
+  });
+}
+
+test(
+  "keep the saved adapter when the default changes or disappears",
+  /** Recall follows the recorded binding while a new selection adopts the edited default. */
+  function recallAcrossDefaultEdits() {
+    const registry = registryOf(alpha, beta);
+
+    const inherited = Result.getOrThrow(
+      resolveBinding(
+        registry,
+        selection({
+          fallback: defaultAlpha,
+        }),
+      ),
+    );
+
+    const chosen = Result.getOrThrow(
+      resolveBinding(
+        registry,
+        selection({
+          explicit: stageAlpha,
+          fallback: defaultBeta,
+        }),
+      ),
+    );
+
+    const edited = Result.getOrThrow(
+      resolveBinding(
+        registry,
+        selection({
+          fallback: defaultBeta,
+        }),
+      ),
+    );
+
+    const afterReorder = Result.getOrThrow(recallBinding(registryOf(beta, alpha), inherited));
+
+    const afterRemoval = Result.getOrThrow(recallBinding(registryOf(alpha), chosen));
+
+    expectSavedAdapter(
+      [afterReorder.implementation, afterRemoval.implementation, edited.adapter],
+      ["alpha-service", "alpha-service", "beta"],
+    );
+  },
+);
+
+/** Saved bindings keep alpha, and only the new selection moves to beta. */
+function expectSavedAdapter(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+test.each([
+  {
+    change: "a removed adapter",
+    registered: [beta, legacy],
+    reason: "Unknown",
+  },
+  {
+    change: "a different settings fingerprint",
+    registered: [registration("alpha", ["tools", "resume"], "https://moved.example"), beta],
+    reason: "Changed",
+  },
+])(
+  "refuse to recall a binding after $change",
+  /** Recall blocks instead of substituting another adapter or accepting a new service target. */
+  function refuseChangedRecall({ registered, reason }) {
+    const saved = Result.getOrThrow(
+      resolveBinding(
+        registryOf(alpha, beta),
+        selection({
+          fallback: defaultAlpha,
+        }),
+      ),
+    );
+
+    const result = recallBinding(registryOf(...registered), saved);
+
+    expectBindingRefusal(refusal(result), {
+      _tag: "BindingFailure",
+      reason,
+      adapter: "alpha",
+    });
+  },
+);
+
+/** Describe the stored operation, defaulting to the one the cursor expects. */
+function savedOperation(differences: Partial<SavedOperation> = {}): SavedOperation {
+  return {
+    operationId: "OP-one",
+    session: "session-one",
+    submitted: true,
+    ...differences,
+  };
+}
+
+test.each<{
+  /** Describe the stored evidence in the case title. */
+  readonly evidence: string;
+  /** Supply the session the cursor holds, or null if it saved none. */
+  readonly session: string | null;
+  /** Supply each adapter store's records by adapter identifier. */
+  readonly stores: readonly (readonly [string, readonly SavedOperation[]])[];
+  /** Require this classification of the legacy association. */
+  readonly association: Association;
+}>([
+  {
+    evidence: "one matching record",
+    session: "session-one",
+    stores: [["opencode", [savedOperation()]]],
+    association: "unambiguous",
+  },
+  {
+    evidence: "one record for a cursor without a session",
+    session: null,
+    stores: [["opencode", [savedOperation()]]],
+    association: "unambiguous",
+  },
+  {
+    evidence: "an unrelated operation in a second store",
+    session: "session-one",
+    stores: [
+      ["opencode", [savedOperation()]],
+      [
+        "alpha",
+        [
+          savedOperation({
+            operationId: "OP-two",
+            session: "session-two",
+          }),
+        ],
+      ],
+    ],
+    association: "unambiguous",
+  },
+  {
+    evidence: "no record",
+    session: "session-one",
+    stores: [["opencode", []]],
+    association: "missing",
+  },
+  {
+    evidence: "a null session",
+    session: "session-one",
+    stores: [
+      [
+        "opencode",
+        [
+          savedOperation({
+            session: null,
+          }),
+        ],
+      ],
+    ],
+    association: "missing",
+  },
+  {
+    evidence: "another session",
+    session: "session-one",
+    stores: [
+      [
+        "opencode",
+        [
+          savedOperation({
+            session: "session-two",
+          }),
+        ],
+      ],
+    ],
+    association: "conflicting",
+  },
+  {
+    evidence: "the same operation in a second store",
+    session: "session-one",
+    stores: [
+      ["opencode", [savedOperation()]],
+      ["alpha", [savedOperation()]],
+    ],
+    association: "conflicting",
+  },
+])(
+  "classify a legacy operation with $evidence as $association",
+  /** Only one matching record without a competing store identifies the original operation. */
+  function classifyStoredEvidence({ session, stores, association }) {
+    const expected = {
+      operationId: "OP-one",
+      session,
+    };
+
+    const observed = classifyLegacy(expected, new Map(stores));
+
+    expectAssociation(observed, association);
+  },
+);
+
+/** The legacy evidence yields the required association. */
+function expectAssociation(observed: Association, expected: Association) {
+  expect(observed).toBe(expected);
 }

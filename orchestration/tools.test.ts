@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber, Schema as S } from "effect";
+import { describe, expect, it } from "@effect/vitest";
+import { Deferred, Effect, Fiber, Result, Schema as S } from "effect";
 import { TestClock } from "effect/testing";
+import { createRegistry, resolveBinding } from "../runtime/adapters.ts";
+import { builtinDigest, webCryptoDigest, type Exchange } from "./content-digest-fixture.ts";
 import { builtin, external, script, startStage, type Stage, type ToolFailure } from "./tools.ts";
 
 /** Callers supply text and receive an integer length from the summary tool. */
@@ -630,4 +632,193 @@ it.effect(
 /** The stage records one required summary with a length of three. */
 function expectDecodedSummaryLength(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
+}
+
+/** SHA-256 of the UTF-8 text abc, taken from the published algorithm example. */
+const abcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+const digestPlan: Stage = {
+  ...plan,
+  optional: ["content-digest"],
+};
+
+/** Register one digest implementation and record every call that reaches it. */
+function countedDigest(register: typeof builtinDigest, outcome: Exchange) {
+  const calls: Exchange[] = [];
+
+  /** Record the call and choose what happens to its reply. */
+  function exchange() {
+    calls.push(outcome);
+
+    return outcome;
+  }
+
+  return {
+    registration: register(exchange),
+    calls,
+  };
+}
+
+describe.each([
+  {
+    implementation: "builtin",
+    register: builtinDigest,
+  },
+  {
+    implementation: "WebCrypto",
+    register: webCryptoDigest,
+  },
+])(
+  "content-digest contract: $implementation",
+  /** Each implementation honors the same success, refusal and failure contract. */
+  function honorDigestContract({ register }) {
+    it.effect(
+      "return the SHA-256 of the supplied text",
+      /** One authorized call reaches the implementation and returns the published digest. */
+      function digestSuppliedText() {
+        return Effect.gen(
+          /** Invoke the offered tool once with a literal text. */
+          function* invokeDigest() {
+            const digest = countedDigest(register, "reply");
+
+            const stage = yield* startStage([[digest.registration.implementation]], digestPlan);
+
+            const output = yield* stage.invoke("content-digest", input);
+
+            expectDigestSuccess(output, digest.calls.length, {
+              sha256: abcDigest,
+            });
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "deny the call before it reaches the implementation",
+      /** A refused authorization produces no implementation call. */
+      function denyWithoutEffects() {
+        return Effect.gen(
+          /** Invoke the offered tool under a policy that refuses every call. */
+          function* invokeDeniedDigest() {
+            const digest = countedDigest(register, "reply");
+
+            const stage = yield* startStage([[digest.registration.implementation]], {
+              ...digestPlan,
+
+              /** Refuse every tool authorization request. */
+              authorize: () => Effect.succeed(false),
+            });
+
+            const failure = yield* Effect.flip(stage.invoke("content-digest", input));
+
+            expectToolFailure(failure.reason, "Denied");
+
+            expectDigestCalls(digest.calls.length, 0);
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "report an implementation failure",
+      /** A known failure keeps the execution reason after exactly one call. */
+      function reportFailedExecution() {
+        return Effect.gen(
+          /** Invoke an implementation that fails before producing a reply. */
+          function* invokeFailingDigest() {
+            const digest = countedDigest(register, "failure");
+
+            const stage = yield* startStage([[digest.registration.implementation]], digestPlan);
+
+            const failure = yield* Effect.flip(stage.invoke("content-digest", input));
+
+            expectToolFailure(failure.reason, "Execution");
+
+            expectDigestCalls(digest.calls.length, 1);
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "report a lost reply as uncertain without repeating the call",
+      /** An unknown outcome is distinct from failure and is never retried by the stage. */
+      function retainUnknownOutcome() {
+        return Effect.gen(
+          /** Invoke an implementation that does the work and then loses the reply. */
+          function* invokeUnansweredDigest() {
+            const digest = countedDigest(register, "lost");
+
+            const stage = yield* startStage([[digest.registration.implementation]], digestPlan);
+
+            const failure = yield* Effect.flip(stage.invoke("content-digest", input));
+
+            expectToolFailure(failure.reason, "Uncertain");
+
+            expectDigestCalls(digest.calls.length, 1);
+          },
+        );
+      },
+    );
+
+    it(
+      "refuse to bind a capability the implementation does not declare",
+      /** Binding fails before any call, while the same adapter binds without the requirement. */
+      function refuseMissingCapability() {
+        const digest = countedDigest(register, "reply");
+
+        const registry = Result.getOrThrow(createRegistry([digest.registration]));
+
+        const request = {
+          stage: "test",
+          contract: {
+            id: "content-digest",
+            version: "1",
+          },
+          explicit: {
+            adapter: digest.registration.adapter,
+            from: ["stages.test.adapter"] as const,
+          },
+          required: [],
+          optional: [],
+        };
+
+        const supported = resolveBinding(registry, request);
+
+        const unsupported = resolveBinding(registry, {
+          ...request,
+          required: ["content-digest/streaming"],
+        });
+
+        expectCapabilityRefusal(supported, unsupported, digest.registration.adapter);
+
+        expectDigestCalls(digest.calls.length, 0);
+      },
+    );
+  },
+);
+
+/** The implementation returns the known digest after one call. */
+function expectDigestSuccess(observed: unknown, calls: number, expected: object) {
+  expect(observed).toEqual(expected);
+  expect(calls).toBe(1);
+}
+
+/** The implementation receives exactly the required number of calls. */
+function expectDigestCalls(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** Only the request with the undeclared capability is refused as unsupported. */
+function expectCapabilityRefusal(
+  supported: ReturnType<typeof resolveBinding>,
+  unsupported: ReturnType<typeof resolveBinding>,
+  adapterId: string,
+) {
+  expect(Result.isSuccess(supported)).toBe(true);
+  expect(Result.isFailure(unsupported) && unsupported.failure).toMatchObject({
+    _tag: "BindingFailure",
+    reason: "Unsupported",
+    adapter: adapterId,
+  });
 }

@@ -1,4 +1,4 @@
-import { Context, Data, Effect, Schema as S } from "effect";
+import { Context, Data, Effect, Schema as S, type Scope } from "effect";
 import {
   AttemptId,
   Command,
@@ -95,6 +95,12 @@ export const Offer = S.Struct({
   /** Receive the names of capabilities the runtime currently offers. */
   capabilities: Names,
 
+  /**
+   * Receive the capabilities that only a live session can prove.
+   * An absent key means that the probe left none open. A listed name is not an offer.
+   */
+  unverified: S.optionalKey(Names),
+
   /** Receive only limits the adapter can enforce at or below requested values. */
   hard: Hard,
 
@@ -120,6 +126,9 @@ export class RuntimeFailure extends Data.TaggedError("RuntimeFailure")<{
     /** The runtime flags the requested stage as invalid. */
     | "InvalidStage";
 }> {}
+
+/** Guard resources remain live through the commit of a claim or its denial audit. */
+export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure, Scope.Scope>;
 
 /** A runtime call yields a value or signals a runtime failure. */
 type Call<A> = Effect.Effect<A, RuntimeFailure>;
