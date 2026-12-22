@@ -3,7 +3,7 @@ import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import { classifyLegacy, legacyAdapter, type Binding } from "./core/binding.ts";
+import { classifyLegacy, legacyAdapter, type Binding, type ContractRef } from "./core/binding.ts";
 import {
   Blocked,
   Key,
@@ -25,6 +25,14 @@ import {
 } from "./orchestration/guided.ts";
 import { review, testPlan } from "./orchestration/guided-review.ts";
 import type { Policy } from "./orchestration/preflight.ts";
+import {
+  bindTool,
+  callTool,
+  recallTool,
+  type Bound,
+  type Operations,
+  type ToolRefusal,
+} from "./orchestration/tools.ts";
 import {
   agentContract,
   recallBinding,
@@ -84,6 +92,18 @@ type Action =
   /** Request permission to approve, reject, cancel, pause, or resume guided work. */
   | typeof Control.Type;
 
+/** Supply the tools a host trusts with the one contract that its check depends on. */
+type CheckOperations = Operations & {
+  /** Identify the exact contract of the operation the host's check calls. */
+  readonly contract: typeof ContractRef.Type;
+};
+
+/**
+ * Call the bound operation once with its input as JSON text.
+ * It resolves with the validated output and rejects with the original ToolFailure.
+ */
+type CheckOperation = (input: string) => Promise<unknown>;
+
 /** Trusted host bindings. Re-resolve the actor and policy for every command and step. */
 export type GuidedHost = {
   /** Supply the project for workspace allocation, checkout inspection, and checkpoints. */
@@ -109,8 +129,19 @@ export type GuidedHost = {
    */
   executors: Registry<Executor>;
 
-  /** Supply an asynchronous test runner that returns observations for review. */
-  test: (plan: ReturnType<typeof testPlan>) => Promise<unknown>;
+  /**
+   * Supply the operation that the check of every new run calls, or omit it when the check needs none.
+   * Launch selects one implementation from the test stage or the default, and later steps accept only that one.
+   */
+  operations?: CheckOperations;
+
+  /**
+   * Supply an asynchronous test runner that returns observations for review.
+   * It receives the operation only when the run saved a tool at launch.
+   * A check that handles a rejected operation itself continues. An unhandled rejection leaves
+   * the run in its checking phase, and nothing is called again.
+   */
+  test: (plan: ReturnType<typeof testPlan>, operation?: CheckOperation) => Promise<unknown>;
 };
 
 /** A failed host action or journal operation cannot establish a safe point to resume. */
@@ -145,13 +176,16 @@ const strict = {
 /** Name the only stage that runs an agent in the guided route. */
 const agentStage = "implement";
 
+/** Name the only stage whose check can call an operation in the guided route. */
+const checkStage = "test";
+
 /** Refuse a launch without revealing which registration rejected it. */
 function refuseLaunch() {
   return invalid;
 }
 
-/** Report a recorded executor that this host no longer supplies unchanged. */
-function reportExecutorDrift() {
+/** Report a recorded executor or tool that this host no longer supplies unchanged. */
+function reportBindingDrift() {
   return drift;
 }
 
@@ -171,7 +205,7 @@ type Snapshot = Launch["snapshot"];
 /** Carry the configured choices into selection, omitting a level that names no adapter. */
 type Choices = Pick<
   BindingRequest,
-  /** Use the implementation stage's own choice. */
+  /** Use the stage's own choice. */
   | "explicit"
   /** Use the runtime default when the stage makes no choice. */
   | "fallback"
@@ -209,10 +243,20 @@ function asDefaultChoice(fallback: Named): Choices {
   };
 }
 
-/** Read the implementation stage's own choice, or nothing when it names no adapter. */
-function stageChoice({ profile, origins }: Snapshot): Result.Result<Choices, Blocked> {
-  const [, , { adapter }] = profile.stages;
+/** Supply a profile stage that may name its own adapter. */
+type ChoosingStage = Extract<
+  Snapshot["profile"]["stages"][number],
+  {
+    /** Select the implementation and test stages. */
+    id: typeof agentStage | typeof checkStage;
+  }
+>;
 
+/** Read one stage's own choice, or nothing when it names no adapter. */
+function stageChoice(
+  { adapter }: ChoosingStage,
+  { origins }: Snapshot,
+): Result.Result<Choices, Blocked> {
   if (adapter === undefined) {
     return Result.succeed({});
   }
@@ -229,13 +273,6 @@ function defaultChoice({ values, origins }: Snapshot): Result.Result<Choices, Bl
   }
 
   return Result.map(attributed(adapter, origins["runtime.adapter"]), asDefaultChoice);
-}
-
-/** Report whether the test stage names an adapter for its check operation. */
-function choosesCheckAdapter({ profile }: Snapshot) {
-  const [, , , { adapter }] = profile.stages;
-
-  return adapter !== undefined;
 }
 
 /** Request the agent contract with the stage's own needs and those the settings add. */
@@ -259,12 +296,9 @@ function agentRequest({ values }: Snapshot, choices: Choices): BindingRequest {
 function bindExecutor({ executors }: GuidedHost, snapshot: Snapshot) {
   /** Resolve the choice once and return it with the registration it names. */
   function* selectExecutor() {
-    // Hosts register no check operations yet, and ignoring the choice would hide that.
-    if (choosesCheckAdapter(snapshot)) {
-      return yield* Result.fail(invalid);
-    }
+    const [, , implementation] = snapshot.profile.stages;
 
-    const explicit = yield* stageChoice(snapshot);
+    const explicit = yield* stageChoice(implementation, snapshot);
 
     const fallback = yield* defaultChoice(snapshot);
 
@@ -284,6 +318,50 @@ function bindExecutor({ executors }: GuidedHost, snapshot: Snapshot) {
   }
 
   return Result.mapError(Result.gen(selectExecutor), refuseLaunch);
+}
+
+/** Bind no tool on a host without operations, and refuse settings that name one. */
+function bindNoTool({ profile }: Snapshot): Result.Result<readonly Binding[], Blocked> {
+  const [, , , { adapter }] = profile.stages;
+
+  // Ignoring the choice would hide that this host has no operation to honor it with.
+  return adapter === undefined ? Result.succeed([]) : Result.fail(invalid);
+}
+
+/** Bind the check's tool to the test stage's choice, then the host's default. */
+function bindOfferedTool(
+  operations: CheckOperations,
+  snapshot: Snapshot,
+): Result.Result<
+  readonly Binding[],
+  /** The chosen tool is unnamed, missing, incompatible or not pure. */
+  | ToolRefusal
+  /** The settings name a tool without saying where the name came from. */
+  | Blocked
+> {
+  /** Read the settings once, because later steps use only the saved binding. */
+  function* selectTool() {
+    const [, , , check] = snapshot.profile.stages;
+
+    const explicit = yield* stageChoice(check, snapshot);
+
+    const binding = yield* bindTool(operations, {
+      ...explicit,
+      stage: checkStage,
+      contract: operations.contract,
+    });
+
+    return [binding];
+  }
+
+  return Result.gen(selectTool);
+}
+
+/** Choose the check's tool for a new run without calling it. Hosts without operations record none. */
+function bindCheckTool({ operations }: GuidedHost, snapshot: Snapshot) {
+  const bindings = operations ? bindOfferedTool(operations, snapshot) : bindNoTool(snapshot);
+
+  return Result.mapError(bindings, refuseLaunch);
 }
 
 /** Rebuild the only choice that could have served a run recorded without bindings. */
@@ -347,8 +425,63 @@ function recallExecutor(host: GuidedHost, definition: Launch) {
     };
   }
 
-  return Result.mapError(Result.gen(recallRegistered), reportExecutorDrift);
+  return Result.mapError(Result.gen(recallRegistered), reportBindingDrift);
 }
+
+/** The binding selects the tool that the host's check may call. */
+function bindsCheckStage({ stage }: Binding) {
+  return stage === checkStage;
+}
+
+/** Return the saved tool choice, or nothing when the run saved none. */
+function checkBinding(bindings: readonly Binding[]) {
+  return bindings.find(bindsCheckStage);
+}
+
+/** Let the check call a recalled tool without holding its implementation or authorization. */
+function checkOperation(operations: Operations, tool: Bound): CheckOperation {
+  /** Call the tool once. The promise rejects with the original failure, so the check can read its reason. */
+  function callOperation(input: string) {
+    return Effect.runPromise(callTool(operations, tool, input));
+  }
+
+  return callOperation;
+}
+
+/** Return the saved tool as a call for the check, nothing when the run saved none, or drift. */
+function recallOperation({ operations }: GuidedHost, { bindings = [] }: Launch) {
+  /** Read only the saved choice, never the settings or the host's default. */
+  function* recallSaved() {
+    const binding = checkBinding(bindings);
+
+    // A host that gained operations after launch must not add one to this run.
+    if (!binding) {
+      return undefined;
+    }
+
+    if (!operations) {
+      return yield* Result.fail(drift);
+    }
+
+    const tool = yield* recallTool(operations, binding);
+
+    return checkOperation(operations, tool);
+  }
+
+  return Result.mapError(Result.gen(recallSaved), reportBindingDrift);
+}
+
+/** Require everything the next step may use: the executor always, the tool unless the run is stopping. */
+const requireBindings = Effect.fn(function* (host: GuidedHost, { definition, progress }: Run) {
+  yield* Effect.fromResult(recallExecutor(host, definition));
+
+  // A stopping run starts no check, so a removed tool must not keep its session from draining.
+  if (stopping(progress)) {
+    return;
+  }
+
+  yield* Effect.fromResult(recallOperation(host, definition));
+});
 
 /** Decode and return the run key only with explicit permission for the action. */
 const access = Effect.fn(function* (host: GuidedHost, input: unknown, action: Action) {
@@ -376,7 +509,7 @@ function externalCheckout(external: Effect.Success<ReturnType<typeof inspectExte
   };
 }
 
-/** Resolve the guided plan and its executor once. A duplicate request must match the original snapshot. */
+/** Resolve the guided plan, executor and tool once. A duplicate request must match the original snapshot. */
 export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown) {
   const launch = yield* S.decodeUnknownEffect(LaunchInput, strict)(input);
 
@@ -389,6 +522,8 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
   const { externalPath, ...proposal } = launch;
 
   const { binding, executor } = yield* Effect.fromResult(bindExecutor(host, launch.snapshot));
+
+  const toolBindings = yield* Effect.fromResult(bindCheckTool(host, launch.snapshot));
 
   /** Report external checkout inspection failures as drift. */
   function reportExternalCheckoutDrift() {
@@ -405,7 +540,7 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
     ...proposal,
     ...checkoutIdentity(external),
     registration: registration(host, executor),
-    bindings: [binding],
+    bindings: [binding, ...toolBindings],
   };
 
   return yield* beginGuided(definition, host.authorize, host.authority);
@@ -681,11 +816,14 @@ const verify = Effect.fn(function* (
 
   const target = yield* targetFor(run, work);
 
+  // Recall before the checking phase, which no later step can leave by repeating the check.
+  const operation = yield* Effect.fromResult(recallOperation(host, run.definition));
+
   const pending = yield* saveGuided(run.ticket, checking(work));
 
-  /** Ask the host to test the selected target using the generated plan. */
+  /** Ask the host to test the selected target using the generated plan and any saved tool. */
   function testTarget() {
-    return host.test(testPlan(run, work, target));
+    return host.test(testPlan(run, work, target), operation);
   }
 
   const observations = yield* Effect.tryPromise({
@@ -960,7 +1098,7 @@ const startWork = Effect.fn(function* (
 
 /** Retire committed work or advance one authorized step at the current cursor. */
 const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ticket: Ticket) {
-  const { progress, definition } = run;
+  const { progress } = run;
 
   if (!("grant" in progress)) {
     yield* retireCommitted(host, run);
@@ -976,8 +1114,8 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
     return yield* uncertain;
   }
 
-  // Check before allocation: a run without its executor must not gain a worktree.
-  yield* Effect.fromResult(recallExecutor(host, definition));
+  // Check before allocation: a run without its executor or tool must not gain a worktree.
+  yield* requireBindings(host, run);
 
   const policy = yield* currentPolicy(host, run);
 

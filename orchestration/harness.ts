@@ -2,8 +2,10 @@ import { Effect, Option, Schema as S } from "effect";
 import {
   agentNeeds,
   HarnessBlocked,
+  ObservationText,
   Verdict,
   type AgentNeeds,
+  type CheckTool,
   type Evaluation,
   type HarnessRun,
   type HarnessTicket,
@@ -30,6 +32,9 @@ const invalid = new HarnessBlocked({
 const decodeVerdict = S.decodeUnknownOption(Verdict, {
   onExcessProperty: "error",
 });
+
+/** Refuse a tool output that a completed attempt could not store. */
+const decodeObservation = S.decodeUnknownEffect(ObservationText);
 
 /** Submit a move with an optional ticket for an updated run or blocking reason. */
 type Save = (move: Move, after?: HarnessTicket) => Effect.Effect<HarnessRun, HarnessBlocked>;
@@ -245,17 +250,64 @@ function currentNeeds(work: Pending, stopping: boolean, needs: AgentNeeds) {
   return cleanupNeeds("observe");
 }
 
-/** Deterministic work needs neither a runtime session nor an agent service. */
+/** Call a check stage's tool for its validated output. The caller owns the choice of implementation. */
+type CallTool = (tool: CheckTool) => Effect.Effect<unknown, HarnessBlocked>;
+
+/** Report output that cannot become a stored observation. */
+function refuseOutput() {
+  return invalid;
+}
+
+/** Write the output as JSON text, refusing text that a completed attempt could not store. */
+const observationText = Effect.fn(function* (output: unknown) {
+  /** Serialize the output, which yields no text for a value that JSON cannot represent. */
+  function serializeOutput(): unknown {
+    return JSON.stringify(output);
+  }
+
+  const serialized = yield* Effect.try({
+    try: serializeOutput,
+    catch: refuseOutput,
+  });
+
+  return yield* decodeObservation(serialized).pipe(Effect.mapError(refuseOutput));
+});
+
+/** Supply a stage that checks a rule, the only kind that can call a tool. */
+type CheckStage = Extract<
+  Evaluation["stage"],
+  {
+    /** Select check stages rather than agents. */
+    _tag: "check";
+  }
+>;
+
+/** Observe the stage's tool, or nothing when the check calls none. */
+const observeTool = Effect.fn(function* ({ tool }: CheckStage, callTool: CallTool) {
+  if (!tool) {
+    return null;
+  }
+
+  const output = yield* callTool(tool);
+
+  return yield* observationText(output);
+});
+
+/**
+ * Evaluate a check with its tool's output, needing neither a runtime session nor an agent service.
+ * A failed call or an output too long to store stops before evaluation, so the attempt stays pending.
+ */
 export const evaluateCheck = Effect.fn(function* (
   run: HarnessRun,
   attempt: Extract<
     Pending,
     {
-      /** Identify a deterministic check attempt that needs no runtime session. */
+      /** Identify a check attempt that needs no runtime session. */
       _tag: "check";
     }
   >,
   evaluate: Evaluate,
+  callTool: CallTool,
 ) {
   const { objective, stages } = run.plan;
 
@@ -274,11 +326,13 @@ export const evaluateCheck = Effect.fn(function* (
     return yield* invalid;
   }
 
+  const observation = yield* observeTool(stage, callTool);
+
   return decision(evaluate, {
     objective,
     stage,
     attempt,
-    observation: null,
+    observation,
   });
 });
 
@@ -286,7 +340,7 @@ export const evaluateCheck = Effect.fn(function* (
 type AgentWork = Exclude<
   Pending,
   {
-    /** Exclude deterministic checks, which run without an agent. */
+    /** Exclude checks, which run without an agent. */
     _tag: "check";
   }
 >;

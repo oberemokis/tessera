@@ -1,5 +1,5 @@
 import { Data, Schema as S } from "effect";
-import { Binding } from "./binding.ts";
+import { Binding, ContractRef } from "./binding.ts";
 import { Command, DomainEvent, OperationId, StageId } from "./vocabulary.ts";
 
 /** Validate Harness execution keys with the same identifiers as start commands. */
@@ -13,6 +13,9 @@ const revision = S.String.check(S.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u))
 
 /** Supply nonblank text up to 4,096 characters long. */
 const text = S.String.check(S.isPattern(/\S/u), S.isMaxLength(4096));
+
+/** Supply the observation text that a completed attempt can store. */
+export const ObservationText = text;
 
 /**
  * Build a validator for a bounded count that may be zero.
@@ -171,6 +174,21 @@ const leaf = {
   maxAttempts: positive(9),
 };
 
+/** Supply the one tool call whose output a check stage observes. */
+const CheckTool = S.Struct({
+  /** Identify the exact contract the check depends on, whichever implementation serves it. */
+  contract: ContractRef,
+
+  /** Optionally name the implementation. The host's default applies when this is absent. */
+  adapter: S.optionalKey(Binding.fields.adapter),
+
+  /** Supply the call's input as nonblank JSON text of at most 4,096 characters. */
+  input: text,
+});
+
+/** Receive the tool call of one check stage. */
+export type CheckTool = typeof CheckTool.Type;
+
 /** Define a sequence with a result stage, a rule check, or an agent. */
 const Stage = S.Union([
   /** Group stages into a sequence and identify its result stage. */
@@ -181,12 +199,14 @@ const Stage = S.Union([
     result: StageId,
   }),
 
-  /** Define a check stage with a rule and an attempt limit. */
+  /** Define a check stage with a rule, an attempt limit, and an optional tool call. */
   S.TaggedStruct("check", {
     /** Supply the check's stage settings and an attempt limit from 1 through 9. */
     ...leaf,
     /** Provide a nonblank check rule of at most 4,096 characters. */
     rule: text,
+    /** Optionally supply the tool call whose output the check observes. */
+    tool: S.optionalKey(CheckTool),
   }),
 
   /** Define an agent stage with instructions and an attempt limit. */
@@ -369,8 +389,8 @@ const Attempt = S.Union([
     /** Supply a nonblank session reference of at most 4,096 characters or null. */
     session: S.NullOr(text),
 
-    /** Supply a nonblank runtime observation of at most 4,096 characters or null. */
-    observation: S.NullOr(text),
+    /** Supply a nonblank runtime or tool observation of at most 4,096 characters or null. */
+    observation: S.NullOr(ObservationText),
 
     /** Provide the trusted verdict or null when no decision exists. */
     verdict: S.NullOr(Verdict),
@@ -415,7 +435,10 @@ export type HarnessRun = {
   /** Identify the runtime registration frozen with the plan. */
   registration: string;
 
-  /** Receive one executor choice per agent stage. An absent key marks a run recorded before bindings. */
+  /**
+   * Receive one choice per agent stage and per check stage with a tool, in plan order.
+   * An absent key marks a run recorded before bindings.
+   */
   bindings?: readonly Binding[];
 
   /** Stop the run at this absolute deadline in milliseconds since the Unix epoch. */
@@ -439,7 +462,7 @@ export class HarnessBlocked extends Data.TaggedError("HarnessBlocked")<{
     | "Uncertain";
 }> {}
 
-/** Evaluate synchronously without effects. A runtime observation is never a verdict. */
+/** Evaluate synchronously without effects. A runtime or tool observation is never a verdict. */
 export type Evaluation = {
   /** Supply the plan's objective for synchronous evaluation without side effects. */
   objective: HarnessPlan["objective"];
@@ -450,10 +473,10 @@ export type Evaluation = {
   /** Provide the pending attempt that the evaluator must assess. */
   attempt: Pending;
 
-  /** Supply a runtime observation or null without treating observations as verdicts. */
+  /** Supply a runtime or tool observation or null without treating observations as verdicts. */
   observation:
-    /** Provide runtime observation text, which may be empty. */
+    /** Provide runtime observation text, which may be empty, or a check tool's output as JSON text. */
     | string
-    /** Use null to indicate that no runtime observation exists. */
+    /** Use null to indicate that neither a runtime nor a tool supplied an observation. */
     | null;
 };

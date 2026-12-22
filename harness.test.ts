@@ -6,8 +6,20 @@ import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, expect, type ExpectPollOptions, test } from "vitest";
 import { expectWorkerExit } from "./workflow-assertions.ts";
 import { bindRestartWorker, workerExit } from "./workflow-fixture.ts";
-import { agentGrants, HarnessPlan, HarnessTicket, type HarnessRun } from "./core/harness.ts";
+import {
+  agentGrants,
+  HarnessPlan,
+  HarnessTicket,
+  type Evaluation,
+  type HarnessRun,
+} from "./core/harness.ts";
 import { jsonDigest, sha256 } from "./digest.ts";
+import {
+  builtinDigest,
+  webCryptoDigest,
+  type Exchange,
+} from "./orchestration/content-digest-fixture.ts";
+import type { Bound, Operations } from "./orchestration/tools.ts";
 import { client, revision } from "./harness-fixture.ts";
 import {
   cancelHarness,
@@ -2630,6 +2642,8 @@ function composeHarnessStages(fixture: DatabaseFixture) {
 
   adapterBindings(context);
 
+  toolBindings(context);
+
   legacyRecords(context);
 }
 
@@ -2870,6 +2884,109 @@ function expectRejectedNeeds(input: unknown) {
       return S.decodeUnknownSync(HarnessPlan, strictPlan)(input);
     },
   ).toThrow("needs");
+}
+
+/** Name the shared contract of the two sample implementations. */
+const digestContract = {
+  id: "content-digest",
+  version: "1",
+};
+
+const digestInput = JSON.stringify({
+  text: "abc",
+});
+
+/** Expect the published SHA-256 example for abc, as the JSON text a check observes. */
+const digestOutput = JSON.stringify({
+  sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+});
+
+/** Give the plain check stage a sample tool call, varying the call as a case needs. */
+function toolCheck(call: object = {}) {
+  return {
+    ...check,
+    tool: {
+      contract: digestContract,
+      input: digestInput,
+      ...call,
+    },
+  };
+}
+
+test.each([
+  {
+    call: "no adapter name",
+    changes: {},
+  },
+  {
+    call: "an adapter name",
+    changes: {
+      adapter: "builtin-digest",
+    },
+  },
+  {
+    call: "4,096 characters of input",
+    changes: {
+      input: JSON.stringify("a".repeat(4094)),
+    },
+  },
+])(
+  "accept a check stage tool with $call",
+  /** The whole call survives strict decoding. */
+  function acceptCheckTool({ changes }) {
+    const stage = toolCheck(changes);
+
+    const decoded = S.decodeUnknownSync(HarnessPlan, strictPlan)(plan([stage]));
+
+    expectDecodedStage(decoded.stages[0], {
+      tool: stage.tool,
+    });
+  },
+);
+
+test.each([
+  {
+    refused: "a sequence",
+    stage: {
+      ...root,
+      tool: toolCheck().tool,
+    },
+  },
+  {
+    refused: "an agent",
+    stage: {
+      ...agent,
+      tool: toolCheck().tool,
+    },
+  },
+  {
+    refused: "a check with blank input",
+    stage: toolCheck({
+      input: " ",
+    }),
+  },
+  {
+    refused: "a check with 4,097 characters of input",
+    stage: toolCheck({
+      input: JSON.stringify("a".repeat(4095)),
+    }),
+  },
+])(
+  "reject the tool key on $refused",
+  /** Only a check calls a tool, with bounded nonblank input. */
+  function rejectToolKey({ stage }) {
+    expectRejectedTool(plan([stage]));
+  },
+);
+
+/** Strict decoding fails and names the rejected key. */
+function expectRejectedTool(input: unknown) {
+  expect(
+    /** Decode the plan that must be refused. */
+    function decodeRefusedTool() {
+      return S.decodeUnknownSync(HarnessPlan, strictPlan)(input);
+    },
+  ).toThrow("tool");
 }
 
 /** Trust exactly these executors, keeping the rest of the host's policy. */
@@ -3831,6 +3948,686 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
           ]);
 
           expectReportEnabled(controlled.enabled(), [delivered]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "cancel a run whose native grant was revoked while its prompt is observed",
+    /** Cleanup needs only the lifecycle, so a withdrawn need cannot trap the run. */
+    async function cancelAfterRevocation() {
+      await fixture(
+        /** Revoke after submission, then cancel and drain the original session. */
+        async function stopWithoutGrant(service) {
+          const { controlled, native, host } = grantedHost(service.options, {
+            unverified: ["usage"],
+          });
+
+          await start(neededPlan(usageNeeds), host);
+
+          const observing = await until(host, "observe");
+
+          native.delete("usage");
+
+          await cancel(observing.ticket, host);
+
+          expectHarnessState(await until(host, "cancelled"), {
+            spent: 1,
+            output: null,
+          });
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "stop rather than deny when admission and a native grant are withdrawn together",
+    /** A refused plan ends the run even though the missing grant alone would only deny. */
+    async function stopRefusedPlan() {
+      await fixture(
+        /** Withdraw both before the send step and follow the stop. */
+        async function withdrawBoth(service) {
+          const { controlled, native, host } = grantedHost(service.options, {
+            unverified: ["usage"],
+          });
+
+          await start(neededPlan(usageNeeds), host);
+
+          await until(host, "send");
+
+          native.delete("usage");
+
+          const refusing = {
+            ...host,
+            admit: refuseAdmission,
+          };
+
+          expectHarnessState(await until(refusing, "cancelled"), {
+            spent: 1,
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...noEffects,
+            sessions: 1,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Refuse the plan under current policy. */
+  function refuseAdmission() {
+    return false;
+  }
+}
+
+/** Register one sample implementation and record every call that reaches it. */
+function countedDigest(register: typeof builtinDigest, script: Exchange[] = []) {
+  const calls: Exchange[] = [];
+
+  /** Take the next scripted outcome, replying once the script is used up. */
+  function exchange() {
+    const outcome = script.shift() ?? "reply";
+
+    calls.push(outcome);
+
+    return outcome;
+  }
+
+  return {
+    registration: register(exchange),
+    calls,
+  };
+}
+
+/** Register both sample implementations, each with its own call record. */
+function digestPair() {
+  const builtin = countedDigest(builtinDigest);
+
+  const webcrypto = countedDigest(webCryptoDigest);
+
+  return {
+    entries: [builtin.registration, webcrypto.registration],
+    calls: {
+      "builtin-digest": builtin.calls,
+      "webcrypto-digest": webcrypto.calls,
+    },
+  };
+}
+
+/** Offer sample implementations on a host. Authorization follows the script, then permits. */
+function toolHost(
+  host: HarnessHost,
+  entries: readonly Registration<Bound>[],
+  fallback?: string,
+  answers: boolean[] = [],
+): HarnessHost {
+  /** Take the next scripted answer. */
+  function nextAnswer() {
+    return answers.shift() ?? true;
+  }
+
+  /** Answer at the moment of each question, so a grant can change during a call. */
+  function authorizeTool() {
+    return Effect.sync(nextAnswer);
+  }
+
+  const operations: Operations = {
+    registry: Result.getOrThrow(createRegistry(entries)),
+    authorize: authorizeTool,
+  };
+
+  if (!fallback) {
+    return {
+      ...host,
+      operations,
+    };
+  }
+
+  return {
+    ...host,
+    operations: {
+      ...operations,
+      fallback: {
+        adapter: fallback,
+        from: ["host:operations"],
+      },
+    },
+  };
+}
+
+/** Record what each check stage is evaluated with, then evaluate as before. */
+function recordingChecks(host: HarnessHost, observed: (string | null)[]): HarnessHost {
+  /** Keep the observation of check stages only. */
+  function recordObservation(input: Evaluation) {
+    if (input.stage._tag === "check") {
+      observed.push(input.observation);
+    }
+
+    return host.evaluate(input);
+  }
+
+  return {
+    ...host,
+    evaluate: recordObservation,
+  };
+}
+
+/** Name the origin of a tool that the host's default selected. */
+const hostToolOrigin = {
+  _tag: "default",
+  from: ["host:operations"],
+};
+
+/** Name the origin of a choice that the plan's stage made. */
+const planOrigin = {
+  _tag: "stage",
+  from: ["plan"],
+};
+
+/** Build the binding that launch records for the check stage's tool. */
+function toolBinding(adapter: string, origin: object) {
+  return {
+    stage: check.id,
+    contract: digestContract,
+    adapter,
+    origin,
+    required: [],
+    optional: [],
+    gaps: [],
+    settings: jsonDigest([adapter]),
+  };
+}
+
+/** Put one agent stage and one check with a tool under the root, in either order. */
+function digestRoute(choice: object = {}, call: object = {}, checkFirst = false) {
+  const worker = {
+    ...agent,
+    ...choice,
+    parent: root.id,
+  };
+
+  const verifier = {
+    ...toolCheck(call),
+    parent: root.id,
+  };
+
+  const children = checkFirst ? [verifier, worker] : [worker, verifier];
+
+  return plan([
+    {
+      ...root,
+      units: 2,
+    },
+    ...children,
+  ]);
+}
+
+/** Report another service identity for the same implementation. */
+function movedTool(entry: Registration<Bound>): Registration<Bound> {
+  /** Keep the name but change what the settings fingerprint covers. */
+  function identity() {
+    return [entry.adapter, "moved"];
+  }
+
+  return {
+    ...entry,
+    identity,
+  };
+}
+
+/** Hold the first call past a short deadline, then let the implementation answer. */
+function stallingFirst(entry: Registration<Bound>): Registration<Bound> {
+  const { implementation } = entry;
+
+  let stalled = false;
+
+  /** Never answer the first call. */
+  function holdFirstCall(...call: Parameters<Bound["execute"]>) {
+    if (stalled) {
+      return implementation.execute(...call);
+    }
+
+    stalled = true;
+
+    return Effect.never;
+  }
+
+  return {
+    ...entry,
+    implementation: {
+      ...implementation,
+      timeoutMs: 50,
+      execute: holdFirstCall,
+    },
+  };
+}
+
+/** Recorded calls, observations or stored values match in order. */
+function expectRecorded(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Bind a check stage's tool at launch and call only that implementation. */
+function toolBindings({ database, start, read, step, cancel, drain, until }: HarnessContext) {
+  test.each([
+    {
+      pair: "OpenCode with builtin-digest from the host default",
+      executor: "opencode",
+      choice: {},
+      executorOrigin: {
+        _tag: "legacy",
+      },
+      tool: "builtin-digest",
+      call: {},
+      toolOrigin: hostToolOrigin,
+      checkFirst: false,
+    },
+    {
+      pair: "OpenCode with webcrypto-digest from the stage",
+      executor: "opencode",
+      choice: {},
+      executorOrigin: {
+        _tag: "legacy",
+      },
+      tool: "webcrypto-digest",
+      call: {
+        adapter: "webcrypto-digest",
+      },
+      toolOrigin: planOrigin,
+      checkFirst: false,
+    },
+    {
+      pair: "the controlled runtime with webcrypto-digest, checked first",
+      executor: "controlled",
+      choice: {
+        adapter: "controlled",
+      },
+      executorOrigin: planOrigin,
+      tool: "webcrypto-digest",
+      call: {
+        adapter: "webcrypto-digest",
+      },
+      toolOrigin: planOrigin,
+      checkFirst: true,
+    },
+  ])(
+    "call the bound tool beside its executor: $pair",
+    /** The check observes the tool's output, and the other implementation is never reached. */
+    async function callBoundTool(row) {
+      await fixture(
+        /** Launch with a host default, then finish on a host that names none. */
+        async function finishWithTool(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const entries = row.checkFirst ? [...digest.entries].reverse() : digest.entries;
+
+          const observed: (string | null)[] = [];
+
+          const executors = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          const base = recordingChecks(executors, observed);
+
+          const input = digestRoute(row.choice, row.call, row.checkFirst);
+
+          await start(input, toolHost(base, entries, "builtin-digest"));
+
+          const host = toolHost(base, entries);
+
+          const observing = await until(host, "observe");
+
+          if (row.executor === "opencode") {
+            await database().runPromise(completion(observing, options));
+          }
+
+          const done = await until(host, "succeeded");
+
+          const settings =
+            row.executor === "controlled"
+              ? jsonDigest(["controlled://default"])
+              : openCodeSettings(options);
+
+          const bindings = [
+            agentBinding(agent.id, row.executor, row.executorOrigin, settings),
+            toolBinding(row.tool, row.toolOrigin),
+          ];
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectRecorded(definition.bindings, row.checkFirst ? bindings.reverse() : bindings);
+
+          expectRecorded(observed, [digestOutput]);
+
+          expectRecorded(digest.calls, {
+            "builtin-digest": [],
+            "webcrypto-digest": [],
+            [row.tool]: ["reply"],
+          });
+
+          expectHarnessAttempts(checkAttempts(done), [
+            {
+              _tag: "done",
+              observation: digestOutput,
+            },
+          ]);
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
+  /** Select the attempts of the check stage. */
+  function isCheckAttempt({ stageId }: Snapshot["progress"]["attempts"][number]) {
+    return stageId === check.id;
+  }
+
+  /** Return only the attempts of the check stage, in their recorded order. */
+  function checkAttempts({ progress }: Snapshot) {
+    return progress.attempts.filter(isCheckAttempt);
+  }
+
+  test.each([
+    {
+      stage: "with a tool",
+      input: toolCheck(),
+      bindings: [toolBinding("builtin-digest", hostToolOrigin)],
+      observation: digestOutput,
+      calls: ["reply"],
+    },
+    {
+      stage: "without a tool",
+      input: check,
+      bindings: [],
+      observation: null,
+      calls: [],
+    },
+  ])(
+    "finish a check-only run $stage and no executor",
+    /** A tool needs neither an executor nor a place. */
+    async function finishCheckOnlyTool({ input, bindings, observation, calls }) {
+      const digest = countedDigest(builtinDigest);
+
+      const observed: (string | null)[] = [];
+
+      const base = recordingChecks(client(), observed);
+
+      const host = toolHost(base, [digest.registration], "builtin-digest");
+
+      const done = await drain(await start(plan([input]), host), host);
+
+      expectHarnessState(done, {
+        status: "succeeded",
+        spent: 1,
+      });
+
+      const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+      expectRecorded(definition.bindings, bindings);
+
+      expectRecorded(observed, [observation]);
+
+      expectRecorded(digest.calls, calls);
+
+      expectOperations(await database().runPromise(operations), []);
+    },
+  );
+
+  test.each([
+    {
+      refused: "a host without operations",
+      operated: false,
+      call: {},
+      contract: {},
+      implementation: {},
+    },
+    {
+      refused: "a tool that nothing names",
+      operated: true,
+      call: {},
+      contract: {},
+      implementation: {},
+    },
+    {
+      refused: "an unknown adapter",
+      operated: true,
+      call: {
+        adapter: "missing",
+      },
+      contract: {},
+      implementation: {},
+    },
+    {
+      refused: "another contract version",
+      operated: true,
+      call: {
+        adapter: "builtin-digest",
+      },
+      contract: {
+        version: "2",
+      },
+      implementation: {},
+    },
+    {
+      refused: "an implementation that is not pure",
+      operated: true,
+      call: {
+        adapter: "builtin-digest",
+      },
+      contract: {},
+      implementation: {
+        cache: "never" as const,
+      },
+    },
+  ])(
+    "refuse $refused before any harness record",
+    /** A check that could never call its tool safely creates nothing. */
+    async function refuseUnusableTool({ operated, call, contract, implementation }) {
+      const digest = countedDigest(builtinDigest);
+
+      const { registration } = digest;
+
+      const offered = {
+        ...registration,
+        contract: {
+          ...registration.contract,
+          ...contract,
+        },
+        implementation: {
+          ...registration.implementation,
+          ...implementation,
+        },
+      };
+
+      const host = operated ? toolHost(client(), [offered]) : client();
+
+      await expectHarnessRejection(start(plan([toolCheck(call)]), host), {
+        reason: "Invalid",
+      });
+
+      expectRecorded(await database().runPromise(storedDefinitions), []);
+
+      expectRecorded(digest.calls, []);
+    },
+  );
+
+  test.each([
+    {
+      failure: "authorization is refused",
+      script: [],
+      answers: [false],
+      stall: false,
+      reason: "Denied",
+      reached: [],
+    },
+    {
+      failure: "authorization is withdrawn during the call",
+      script: [],
+      answers: [true, false],
+      stall: false,
+      reason: "Denied",
+      reached: ["reply"],
+    },
+    {
+      failure: "the reply is lost",
+      script: ["lost"],
+      answers: [],
+      stall: false,
+      reason: "Uncertain",
+      reached: ["lost"],
+    },
+    {
+      failure: "the call outlives its deadline",
+      script: [],
+      answers: [],
+      stall: true,
+      reason: "Uncertain",
+      reached: [],
+    },
+    {
+      failure: "the implementation fails",
+      script: ["failure"],
+      answers: [],
+      stall: false,
+      reason: "Invalid",
+      reached: ["failure"],
+    },
+  ] as const)(
+    "keep the check attempt when $failure",
+    /** A failed call records and evaluates nothing, and a later step may read again. */
+    async function keepFailedCheck({ script, answers, stall, reason, reached }) {
+      const digest = countedDigest(builtinDigest, [...script]);
+
+      const offered = stall ? stallingFirst(digest.registration) : digest.registration;
+
+      const observed: (string | null)[] = [];
+
+      const base = recordingChecks(client(), observed);
+
+      const host = toolHost(base, [offered], "builtin-digest", [...answers]);
+
+      await start(plan([toolCheck()]), host);
+
+      const pending = await until(host, "check");
+
+      await expectHarnessRejection(step(pending.ticket, host), {
+        reason,
+      });
+
+      expectUnchangedSnapshot(await read(host), pending);
+
+      expectRecorded(digest.calls, reached);
+
+      expectRecorded(observed, []);
+
+      await until(host, "succeeded");
+
+      expectRecorded(digest.calls, [...reached, "reply"]);
+    },
+  );
+
+  /** Refuse each substitute host and leave the saved run as it was. */
+  async function expectToolSubstitutesDenied(
+    ticket: HarnessTicket,
+    substitutes: readonly HarnessHost[],
+  ) {
+    const saved = await read();
+
+    for (const substitute of substitutes) {
+      await expectHarnessRejection(step(ticket, substitute), {
+        reason: "Denied",
+      });
+    }
+
+    expectUnchangedSnapshot(await read(), saved);
+  }
+
+  test(
+    "deny every step while the bound tool is removed or changed",
+    /** No other implementation substitutes, before or after the attempt is reserved. */
+    async function denyWithdrawnTool() {
+      const digest = countedDigest(builtinDigest);
+
+      const other = countedDigest(webCryptoDigest);
+
+      const host = toolHost(client(), [digest.registration], "builtin-digest");
+
+      const substitutes = [
+        client(),
+        toolHost(client(), [other.registration], "webcrypto-digest"),
+        toolHost(client(), [movedTool(digest.registration), other.registration]),
+      ];
+
+      const first = await start(plan([toolCheck()]), host);
+
+      await expectToolSubstitutesDenied(first, substitutes);
+
+      const pending = await until(host, "check");
+
+      await expectToolSubstitutesDenied(pending.ticket, substitutes);
+
+      expectRecorded([...digest.calls, ...other.calls], []);
+
+      await until(host, "succeeded");
+
+      expectRecorded(digest.calls, ["reply"]);
+    },
+  );
+
+  test(
+    "drain a cancelled run whose tool was removed",
+    /** Stopping needs no tool, so the agent session is still observed to its end. */
+    async function cancelWithoutTool() {
+      await fixture(
+        /** Cancel during observation and drain on a host without operations. */
+        async function drainWithoutTool(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const host = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          await cancel(observing.ticket, reduced);
+
+          const done = await until(reduced, "cancelled");
+
+          expectHarnessAttempts(done.progress.attempts, [
+            {
+              _tag: "done",
+              stageId: agent.id,
+              stopped: "cancelled",
+            },
+          ]);
+
+          expectRecorded(digest.calls, []);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
         },
       );
     },

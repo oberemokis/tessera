@@ -24,7 +24,7 @@ const invalid = new HarnessBlocked({
   reason: "Invalid",
 });
 
-/** Supply the harness plan with its registration string and the executors chosen at launch. */
+/** Supply the harness plan, its registration string, and the executors and tools chosen at launch. */
 const Definition = S.Struct({
   /** Supply the execution plan that defines the harness reservation tree. */
   plan: HarnessPlan,
@@ -33,7 +33,7 @@ const Definition = S.Struct({
   registration: S.String,
 
   /**
-   * Supply the executor choices fixed at launch. An absent key marks a run recorded before bindings.
+   * Supply the executor and tool choices fixed at launch. An absent key marks a run recorded before bindings.
    * Keep it last: the digest covers the serialized key order.
    */
   bindings: S.optionalKey(Bindings),

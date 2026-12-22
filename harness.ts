@@ -13,12 +13,21 @@ import {
   HarnessPlan,
   HarnessTicket,
   isNativeName,
+  type CheckTool,
   type Evaluation,
   type HarnessRun,
   type Stage,
 } from "./core/harness.ts";
 import type { Move } from "./core/harness-moves.ts";
 import { advanceAgent, evaluateCheck } from "./orchestration/harness.ts";
+import {
+  bindTool,
+  callTool,
+  recallTool,
+  type Operations,
+  type ToolFailure,
+  type ToolRefusal,
+} from "./orchestration/tools.ts";
 import {
   agentContract,
   recallBinding,
@@ -78,6 +87,12 @@ export type HarnessHost = {
    * Never derive them from adapter support. Names that a plan can grant are ignored here.
    */
   nativeGrants?: () => readonly string[];
+
+  /**
+   * Supply the tools that check stages may call, required for plans containing a check with a tool.
+   * Launch selects one for each such stage, and later steps accept only that one.
+   */
+  operations?: Operations;
 };
 
 const strict = {
@@ -101,9 +116,23 @@ function refuseLaunch() {
   return invalid;
 }
 
-/** Deny a step whose recorded executor this host no longer supplies unchanged. */
+/** Deny a step whose recorded executor or tool this host no longer supplies unchanged. */
 function denyStep() {
   return denied;
+}
+
+/** Report a failed tool call by its reason alone, without the tool's identifier. */
+function blockCall({ reason }: ToolFailure) {
+  switch (reason) {
+    case "Denied":
+      return denied;
+    // An expired call may still finish, so its outcome is as unknown as a lost reply.
+    case "Uncertain":
+    case "Deadline":
+      return uncertain;
+    default:
+      return invalid;
+  }
 }
 
 /** Supply a stage that runs an agent, the only kind that selects an executor. */
@@ -118,6 +147,35 @@ type AgentStage = Extract<
 /** Return whether the stage calls for an agent. */
 function isAgentStage(stage: Stage): stage is AgentStage {
   return stage._tag === "agent";
+}
+
+/** Supply a check stage that calls a tool, the only kind that selects one. */
+type ToolStage = Extract<
+  Stage,
+  {
+    /** Select checks rather than sequences or agents. */
+    _tag: "check";
+  }
+> & {
+  /** Require the call that a plain check omits. */
+  readonly tool: CheckTool;
+};
+
+/** Return whether the stage is a check that calls a tool. */
+function isToolStage(stage: Stage): stage is ToolStage {
+  return stage._tag === "check" && stage.tool !== undefined;
+}
+
+/** Supply a stage whose implementation launch must choose. */
+type BoundStage =
+  /** Agent work needs an executor. */
+  | AgentStage
+  /** A check with a tool needs that tool's implementation. */
+  | ToolStage;
+
+/** Return whether launch must choose an implementation for the stage. */
+function needsBinding(stage: Stage): stage is BoundStage {
+  return isAgentStage(stage) || isToolStage(stage);
 }
 
 /** Hold the two host fields that agent work cannot run without. */
@@ -157,8 +215,8 @@ type Choices = Pick<
   | "fallback"
 >;
 
-/** Read the stage's own choice, or nothing when it names no adapter. */
-function stageChoice({ adapter }: AgentStage): Choices {
+/** Read the choice that an agent stage or a check's tool makes, or nothing when it names no adapter. */
+function stageChoice({ adapter }: AgentStage | CheckTool): Choices {
   if (adapter === undefined) {
     return {};
   }
@@ -193,8 +251,15 @@ function agentRequest(stage: string): BindingRequest {
   };
 }
 
-/** Choose one stage's executor by precedence, without contacting a service. */
-function bindStage(host: HarnessHost, stage: AgentStage) {
+/** Explain a refused choice. The caller learns only that the launch or step was refused. */
+type Refusal =
+  /** The named implementation is missing, changed or unusable. */
+  | ToolRefusal
+  /** The host lacks what the stage needs, or the record has no binding for it. */
+  | HarnessBlocked;
+
+/** Choose one agent stage's executor by precedence, without contacting a service. */
+function bindExecutor(host: HarnessHost, stage: AgentStage): Result.Result<Binding, Refusal> {
   /** Require the place first, because the saved fingerprint covers it. */
   function* chooseExecutor() {
     const { executors, place } = yield* placedExecutors(host);
@@ -212,13 +277,34 @@ function bindStage(host: HarnessHost, stage: AgentStage) {
   return Result.gen(chooseExecutor);
 }
 
-/** Choose an executor for every agent stage in plan order. A plan without one needs no executors. */
-function bindAgentStages(host: HarnessHost, { stages }: HarnessPlan) {
+/** Choose one check's tool by precedence, without calling it. A tool needs no executor or place. */
+function bindCheckTool(
+  { operations }: HarnessHost,
+  { id, tool }: ToolStage,
+): Result.Result<Binding, Refusal> {
+  if (!operations) {
+    return Result.fail(invalid);
+  }
+
+  return bindTool(operations, {
+    ...stageChoice(tool),
+    stage: id,
+    contract: tool.contract,
+  });
+}
+
+/** Choose the implementation that this kind of stage needs. */
+function bindStage(host: HarnessHost, stage: BoundStage) {
+  return isAgentStage(stage) ? bindExecutor(host, stage) : bindCheckTool(host, stage);
+}
+
+/** Choose every executor and tool in plan order. A plan needs only what its stages use. */
+function bindStages(host: HarnessHost, { stages }: HarnessPlan) {
   /** Stop at the first unusable choice, because the plan could never finish without it. */
   function* bindInOrder() {
     const bindings: Binding[] = [];
 
-    for (const stage of stages.filter(isAgentStage)) {
+    for (const stage of stages.filter(needsBinding)) {
       bindings.push(yield* bindStage(host, stage));
     }
 
@@ -264,11 +350,11 @@ function recallLegacy(host: HarnessHost): Recalled {
   return Result.gen(recallPlaced);
 }
 
-/** Find the choice recorded for one stage's agent work. */
+/** Find the choice recorded for a stage, which has at most one: its executor or its tool. */
 function stageBinding(bindings: readonly Binding[], stageId: Stage["id"]) {
-  /** The binding selects the executor for this stage's agent work. */
-  function bindsStage({ stage, contract }: Binding) {
-    return stage === stageId && contract.id === agentContract.id;
+  /** The binding belongs to this stage. */
+  function bindsStage({ stage }: Binding) {
+    return stage === stageId;
   }
 
   return bindings.find(bindsStage);
@@ -289,7 +375,26 @@ function recallExecutor(
   return binding ? recallSaved(host, binding) : Result.fail(denied);
 }
 
-/** Fingerprint the evaluator version. Each binding separately covers its own service and place. */
+/** Recall one saved tool with the operations that authorize its call. No other tool is ever tried. */
+function recallSavedTool({ operations }: HarnessHost, binding: Binding) {
+  /** Refuse a host without operations, which could neither supply nor authorize the tool. */
+  function* recallOperated() {
+    if (!operations) {
+      return yield* Result.fail(denied);
+    }
+
+    const tool = yield* recallTool(operations, binding);
+
+    return {
+      operations,
+      tool,
+    };
+  }
+
+  return Result.gen(recallOperated);
+}
+
+/** Fingerprint the evaluator version. Each binding separately covers its own service and any place. */
 function registration({ evaluatorVersion }: HarnessHost) {
   // The null keeps the shape of earlier digests, which held the only service in its position.
   return jsonDigest([evaluatorVersion, null]);
@@ -334,17 +439,38 @@ function definitionBeforeBindings(
   };
 }
 
-/** Report whether every saved choice still resolves, including those of later stages. */
-function recallsEvery(host: HarnessHost, bindings: readonly Binding[]) {
-  /** The host still supplies the recorded service at the recorded place. */
+/** Report whether an agent stage owns the binding. Its contract cannot tell, as a tool's may share the name. */
+function bindsAgentStage({ stages }: HarnessPlan, binding: Binding) {
+  /** The stage owns the binding. */
+  function isOwner({ id }: Stage) {
+    return id === binding.stage;
+  }
+
+  return stages.filter(isAgentStage).some(isOwner);
+}
+
+/** Report whether every saved choice the run still needs resolves, including those of later stages. */
+function recallsEvery(
+  host: HarnessHost,
+  { plan, progress }: HarnessRun,
+  bindings: readonly Binding[],
+) {
+  const stopping = progress.stop !== null;
+
+  /** The host still supplies the recorded executor or tool, or the run no longer needs the tool. */
   function isRecalled(binding: Binding) {
-    return Result.isSuccess(recallSaved(host, binding));
+    if (bindsAgentStage(plan, binding)) {
+      return Result.isSuccess(recallSaved(host, binding));
+    }
+
+    // A stopping run starts no check, so a removed tool must not keep it from draining its agent.
+    return stopping || Result.isSuccess(recallSavedTool(host, binding));
   }
 
   return bindings.every(isRecalled);
 }
 
-/** Report whether this host still supplies the evaluator and executors the run was recorded with. */
+/** Report whether this host still supplies the evaluator, executors and tools the run needs. */
 function suppliesRun(host: HarnessHost, run: HarnessRun) {
   const { bindings } = run;
 
@@ -352,7 +478,7 @@ function suppliesRun(host: HarnessHost, run: HarnessRun) {
     return run.registration === legacyRegistration(host);
   }
 
-  return run.registration === registration(host) && recallsEvery(host, bindings);
+  return run.registration === registration(host) && recallsEvery(host, run, bindings);
 }
 
 /** Bind one validated harness to an existing execution. Replays reuse the exact plan. */
@@ -371,7 +497,7 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
     return yield* invalid;
   }
 
-  const bindings = yield* Effect.fromResult(bindAgentStages(host, plan));
+  const bindings = yield* Effect.fromResult(bindStages(host, plan));
 
   if (!host.admit(plan)) {
     return yield* denied;
@@ -605,7 +731,55 @@ const runAgent = Effect.fn(function* (
   return result ?? (yield* loadHarness(run.ticket));
 });
 
-/** Evaluate a pending check without any executor, or advance a pending agent attempt. */
+/** Find the tool recorded for a check stage, or deny the step. */
+function assignedTool(host: HarnessHost, { bindings = [] }: HarnessRun, stageId: Stage["id"]) {
+  /** Read only the saved choice, never the plan's adapter name or the host's default. */
+  function* recallAssigned() {
+    const binding = stageBinding(bindings, stageId);
+
+    if (!binding) {
+      return yield* Result.fail(denied);
+    }
+
+    return yield* recallSavedTool(host, binding);
+  }
+
+  return Result.mapError(Result.gen(recallAssigned), denyStep);
+}
+
+/** Call the tool recorded for a check stage once. A failure records nothing, so a later step may repeat it. */
+const callRecordedTool = Effect.fn(function* (
+  host: HarnessHost,
+  run: HarnessRun,
+  stageId: Stage["id"],
+  input: string,
+) {
+  const { operations, tool } = yield* Effect.fromResult(assignedTool(host, run, stageId));
+
+  return yield* callTool(operations, tool, input).pipe(Effect.mapError(blockCall));
+});
+
+/** Supply a pending attempt that only the evaluator decides. */
+type CheckWork = Parameters<typeof evaluateCheck>[1];
+
+/** Evaluate a check with what its recorded tool returned, without any executor. */
+const runCheck = Effect.fn(function* (
+  host: HarnessHost,
+  run: HarnessRun,
+  work: CheckWork,
+  save: ReturnType<typeof writer>,
+) {
+  /** Keep the host and its registry out of evaluation, which needs only the output. */
+  function callStageTool({ input }: CheckTool) {
+    return callRecordedTool(host, run, work.stageId, input);
+  }
+
+  const move = yield* evaluateCheck(run, work, host.evaluate, callStageTool);
+
+  return yield* save(move);
+});
+
+/** Evaluate a pending check, or advance a pending agent attempt. */
 const execute = Effect.fn(function* (host: HarnessHost, run: HarnessRun, sql: SqlClient.SqlClient) {
   const { pending } = projectHarness(run);
   if (!pending) {
@@ -615,9 +789,7 @@ const execute = Effect.fn(function* (host: HarnessHost, run: HarnessRun, sql: Sq
   const save = writer(host, run.ticket, sql);
 
   if (pending._tag === "check") {
-    const move = yield* evaluateCheck(run, pending, host.evaluate);
-
-    return yield* save(move);
+    return yield* runCheck(host, run, pending, save);
   }
 
   return yield* runAgent(host, run, pending, save);

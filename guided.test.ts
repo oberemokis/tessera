@@ -18,7 +18,13 @@ import {
 } from "./core/guided.ts";
 import { jsonDigest, sha256 } from "./digest.ts";
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "./guided.ts";
+import {
+  builtinDigest,
+  webCryptoDigest,
+  type Exchange,
+} from "./orchestration/content-digest-fixture.ts";
 import type { Layer } from "./orchestration/settings.ts";
+import type { Bound } from "./orchestration/tools.ts";
 import {
   agentContract,
   createRegistry,
@@ -2887,6 +2893,174 @@ function expectReportEnabled(
   expect(observed.map(enablesReport)).toEqual(expected);
 }
 
+/** Name the shared contract of the two sample implementations. */
+const digestContract = {
+  id: "content-digest",
+  version: "1",
+};
+
+const digestInput = JSON.stringify({
+  text: "abc",
+});
+
+/** Expect the published SHA-256 example for abc. */
+const digestOutput = {
+  sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+};
+
+/** Register one sample implementation and record every call that reaches it. */
+function countedDigest(register: typeof builtinDigest, script: Exchange[] = []) {
+  const calls: Exchange[] = [];
+
+  /** Take the next scripted outcome, replying once the script is used up. */
+  function exchange() {
+    const outcome = script.shift() ?? "reply";
+
+    calls.push(outcome);
+
+    return outcome;
+  }
+
+  return {
+    registration: register(exchange),
+    calls,
+  };
+}
+
+/** Register both sample implementations, each with its own call record. */
+function digestPair() {
+  const builtin = countedDigest(builtinDigest);
+
+  const webcrypto = countedDigest(webCryptoDigest);
+
+  return {
+    builtin: builtin.registration,
+    webcrypto: webcrypto.registration,
+    entries: [builtin.registration, webcrypto.registration],
+    calls: {
+      "builtin-digest": builtin.calls,
+      "webcrypto-digest": webcrypto.calls,
+    },
+  };
+}
+
+/** Offer sample implementations on a host. Authorization follows the script, then permits. */
+function withOperations(
+  host: GuidedHost,
+  entries: readonly Registration<Bound>[],
+  fallback?: string,
+  answers: boolean[] = [],
+): GuidedHost {
+  /** Take the next scripted answer. */
+  function nextAnswer() {
+    return answers.shift() ?? true;
+  }
+
+  /** Answer at the moment of each question, so a grant can change during a call. */
+  function authorizeTool() {
+    return Effect.sync(nextAnswer);
+  }
+
+  const operations = {
+    contract: digestContract,
+    registry: Result.getOrThrow(createRegistry(entries)),
+    authorize: authorizeTool,
+  };
+
+  if (!fallback) {
+    return {
+      ...host,
+      operations,
+    };
+  }
+
+  return {
+    ...host,
+    operations: {
+      ...operations,
+      fallback: {
+        adapter: fallback,
+        from: ["host:operations"],
+      },
+    },
+  };
+}
+
+/** Leave an operation failure to the guided step. */
+function unhandled(error: unknown): never {
+  throw error;
+}
+
+/** Let the host's check handle an operation failure and keep it as the result. */
+function handled(error: unknown) {
+  return error;
+}
+
+/** Call the sample operation from the host's check and record what the check received. */
+function digesting(
+  host: GuidedHost,
+  results: unknown[],
+  onFailure: (error: unknown) => unknown = unhandled,
+): GuidedHost {
+  /** Record the output, or nothing when no operation was supplied, then run the usual check. */
+  async function testWithDigest(...[plan, operation]: Parameters<GuidedHost["test"]>) {
+    results.push(await operation?.(digestInput).catch(onFailure));
+
+    return host.test(plan);
+  }
+
+  return {
+    ...host,
+    test: testWithDigest,
+  };
+}
+
+/** Report another service identity for the same implementation. */
+function movedTool(entry: Registration<Bound>): Registration<Bound> {
+  /** Keep the name but change what the settings fingerprint covers. */
+  function identity() {
+    return [entry.adapter, "moved"];
+  }
+
+  return {
+    ...entry,
+    identity,
+  };
+}
+
+/** Accept a call and never answer it. */
+function neverAnswer() {
+  return Effect.never;
+}
+
+/** Give one implementation a short deadline that its calls always outlive. */
+function unanswering(entry: Registration<Bound>): Registration<Bound> {
+  return {
+    ...entry,
+    implementation: {
+      ...entry.implementation,
+      timeoutMs: 50,
+      execute: neverAnswer,
+    },
+  };
+}
+
+/** The host's check received exactly one refusal with this reason. */
+function expectRefusal(observed: readonly unknown[], reason: string) {
+  expect(observed).toMatchObject([
+    {
+      _tag: "ToolFailure",
+      reason,
+    },
+  ]);
+}
+
+/** Name the origin of a tool that the test stage selected. */
+const testStageOrigin = {
+  _tag: "stage",
+  from: ["run:stage.jsonc"],
+};
+
 /** Check which adapter a run records, keeps and recovers through. */
 function adapterBinding({
   database,
@@ -3572,6 +3746,466 @@ function adapterBinding({
           ]);
 
           expectReportEnabled(controlled.enabled(), [delivered]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      pair: "OpenCode with builtin-digest from the host default",
+      executor: "opencode",
+      executorOrigin: {
+        _tag: "legacy",
+      },
+      tool: "builtin-digest",
+      toolOrigin: {
+        _tag: "default",
+        from: ["host:operations"],
+      },
+      /** Name no adapter in the settings. */
+      layers: () => [],
+    },
+    {
+      pair: "OpenCode with webcrypto-digest from the test stage",
+      executor: "opencode",
+      executorOrigin: {
+        _tag: "legacy",
+      },
+      tool: "webcrypto-digest",
+      toolOrigin: testStageOrigin,
+      /** Name the tool on the test stage only. */
+      layers: (base: string) => [stageAdapter(base, "test", "webcrypto-digest")],
+    },
+    {
+      pair: "the controlled runtime with webcrypto-digest",
+      executor: "controlled",
+      executorOrigin: {
+        _tag: "default",
+        from: ["run:default.jsonc"],
+      },
+      tool: "webcrypto-digest",
+      toolOrigin: testStageOrigin,
+      /** Name the executor by default and the tool on the test stage. */
+      layers: (base: string) => [
+        runtimeDefault("controlled"),
+        stageAdapter(base, "test", "webcrypto-digest"),
+      ],
+    },
+  ])(
+    "bind and call the tool beside its executor: $pair",
+    /** The run records both choices, and only the chosen implementation answers the check. */
+    async function callBoundOperation(row) {
+      await fixture(
+        /** Deliver a run whose check calls the sample operation once. */
+        async function deliverWithTool(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const results: unknown[] = [];
+
+          const operated = digesting(
+            withOperations(host, digest.entries, "builtin-digest"),
+            results,
+          );
+
+          const first = await start(operated, launch(base, 2, ...row.layers(base)));
+
+          expectBindings(first.definition.bindings, [
+            {
+              stage: "implement",
+              contract: agentContract,
+              adapter: row.executor,
+              origin: row.executorOrigin,
+              settings: fingerprint(host, row.executor),
+            },
+            {
+              stage: "test",
+              contract: digestContract,
+              adapter: row.tool,
+              origin: row.toolOrigin,
+              settings: jsonDigest([row.tool]),
+            },
+          ]);
+
+          const ready = await approve(options, first.ticket);
+
+          const done = await settle(operated, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectUnchanged(results, [digestOutput]);
+
+          expectUnchanged(digest.calls, {
+            "builtin-digest": [],
+            "webcrypto-digest": [],
+            [row.tool]: ["reply"],
+          });
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse an unusable tool before any run, worktree or session",
+    /** A host with operations must be able to bind one, and a host without them accepts no name. */
+    async function refuseUnusableOperation() {
+      await fixture(
+        /** Offer each refused launch and verify that nothing was created. */
+        async function launchRefused(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const outdated = {
+            ...digest.builtin,
+            contract: {
+              ...digestContract,
+              version: "2",
+            },
+          };
+
+          const impure = {
+            ...digest.builtin,
+            implementation: {
+              ...digest.builtin.implementation,
+              cache: "never" as const,
+            },
+          };
+
+          const operated = withOperations(host, digest.entries);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          for (const [target, layers] of [
+            [host, [stageAdapter(base, "test", "builtin-digest")]],
+            [operated, []],
+            [operated, [stageAdapter(base, "test", "missing")]],
+            [withOperations(host, digest.entries, "missing"), []],
+            [withOperations(host, [outdated], "builtin-digest"), []],
+            [withOperations(host, [impure], "builtin-digest"), []],
+          ] as const) {
+            await expectRunRejection(start(target, launch(base, 2, ...layers)), {
+              reason: "Invalid",
+            });
+          }
+
+          expectUnchanged(await database().runPromise(storedLaunches), []);
+
+          expectUnchanged((await database().runPromise(receipts)).journal, []);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "block a removed or changed tool before allocation and before the check",
+    /** The saved binding blocks with no worktree at ready and no checking phase at verify. */
+    async function blockWithdrawnTool() {
+      await fixture(
+        /** Withdraw the tool at two phases, then finish on the original registration. */
+        async function withdrawTool(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const results: unknown[] = [];
+
+          const operated = digesting(
+            withOperations(host, digest.entries, "builtin-digest"),
+            results,
+          );
+
+          const substitutes = [
+            host,
+            withOperations(host, [digest.webcrypto], "webcrypto-digest"),
+            withOperations(host, [movedTool(digest.builtin), digest.webcrypto]),
+          ];
+
+          const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          await expectSubstitutesBlocked(operated, ready.ticket, substitutes);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+
+          const verify = await advanceUntil(operated, ready.ticket, "verify");
+
+          await expectSubstitutesBlocked(operated, verify, substitutes);
+
+          expectUnchanged(digest.calls["builtin-digest"], []);
+
+          const done = await settle(operated, verify);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectUnchanged(results, [digestOutput]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      failure: "authorization is refused",
+      script: [],
+      answers: [false],
+      stall: false,
+      reason: "Denied",
+      reached: [],
+    },
+    {
+      failure: "authorization is withdrawn during the call",
+      script: [],
+      answers: [true, false],
+      stall: false,
+      reason: "Denied",
+      reached: ["reply"],
+    },
+    {
+      failure: "the reply is lost",
+      script: ["lost"],
+      answers: [],
+      stall: false,
+      reason: "Uncertain",
+      reached: ["lost"],
+    },
+    {
+      failure: "the call outlives its deadline",
+      script: [],
+      answers: [],
+      stall: true,
+      reason: "Deadline",
+      reached: [],
+    },
+    {
+      failure: "the implementation fails",
+      script: ["failure"],
+      answers: [],
+      stall: false,
+      reason: "Execution",
+      reached: ["failure"],
+    },
+  ] as const)(
+    "reject the operation with a tool failure when $failure",
+    /** Tessera enforces the tool's limits, and a check that handles the failure still finishes. */
+    async function rejectFailedOperation({ script, answers, stall, reason, reached }) {
+      await fixture(
+        /** Deliver a run whose check catches the rejected operation. */
+        async function handleRejection(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest, [...script]);
+
+          const offered = stall ? unanswering(digest.registration) : digest.registration;
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const results: unknown[] = [];
+
+          const operated = digesting(
+            withOperations(host, [offered], "builtin-digest", [...answers]),
+            results,
+            handled,
+          );
+
+          const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const done = await settle(operated, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectRefusal(results, reason);
+
+          expectUnchanged(digest.calls, reached);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "stay checking after an unhandled lost reply without a second call",
+    /** The existing rule for a failed check also covers the operation it called. */
+    async function keepLostOperation() {
+      await fixture(
+        /** Lose the reply, then repeat the step. */
+        async function loseOperationReply(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest, ["lost"]);
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const operated = digesting(
+            withOperations(host, [digest.registration], "builtin-digest"),
+            [],
+          );
+
+          const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const verify = await advanceUntil(operated, ready.ticket, "verify");
+
+          await expectTicketRejection(step(operated, verify), {
+            reason: "Uncertain",
+          });
+
+          const checking = await read(operated, verify);
+
+          expectGuidedStage(checking.progress._tag, "checking");
+
+          await expectTicketRejection(step(operated, checking.ticket), {
+            reason: "Uncertain",
+          });
+
+          expectUnchanged(await read(operated, checking.ticket), checking);
+
+          expectUnchanged(digest.calls, ["lost"]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep a waiting run on its tool after the host default changes",
+    /** The edited default selects for new runs only. */
+    async function editToolDefault() {
+      await fixture(
+        /** Start a second run on the edited host, then complete the first there. */
+        async function changeDefault(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const original = withOperations(host, digest.entries, "builtin-digest");
+
+          const results: unknown[] = [];
+
+          const edited = digesting(
+            withOperations(host, digest.entries, "webcrypto-digest"),
+            results,
+          );
+
+          const first = await start(original, launch(base, 2, runtimeDefault("controlled")));
+
+          const next = await start(edited, nextLaunch(base));
+
+          expectBindings(next.definition.bindings, [
+            {
+              adapter: "opencode",
+            },
+            {
+              adapter: "webcrypto-digest",
+            },
+          ]);
+
+          const ready = await approve(options, first.ticket);
+
+          const done = await settle(edited, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectUnchanged(done.definition.bindings, first.definition.bindings);
+
+          expectUnchanged(digest.calls, {
+            "builtin-digest": ["reply"],
+            "webcrypto-digest": [],
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "give no operation to a run saved without a tool binding",
+    /** A host that gains operations cannot add a choice to an existing run. */
+    async function withholdLaterOperation() {
+      await fixture(
+        /** Launch without operations, then deliver on a host that has them. */
+        async function gainOperations(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const results: unknown[] = [];
+
+          const operated = digesting(
+            withOperations(host, digest.entries, "builtin-digest"),
+            results,
+          );
+
+          const done = await settle(operated, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectBindings(done.definition.bindings, [
+            {
+              stage: "implement",
+            },
+          ]);
+
+          expectUnchanged(results, [undefined]);
         },
       );
     },

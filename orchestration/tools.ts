@@ -1,4 +1,13 @@
-import { Data, Effect, Schema as S } from "effect";
+import { Data, Effect, Result, Schema as S } from "effect";
+import type { Binding } from "../core/binding.ts";
+import {
+  recallBinding,
+  resolveBinding,
+  type BindingFailure,
+  type BindingRequest,
+  type Named,
+  type Registry,
+} from "../runtime/adapters.ts";
 
 /** Callers learn why a tool call or stage setup failed. */
 type Reason =
@@ -49,11 +58,11 @@ type Metadata = {
   /** Providers set the tool's per-call timeout in milliseconds. */
   timeoutMs: number;
 
-  /** Providers choose whether optional calls can reuse output within a stage. */
+  /** Providers declare whether a call is safe to repeat, which also decides whether output can be reused. */
   cache:
-    /** Optional calls may reuse this tool's cached output for identical input text. */
+    /** Repeating a call has no effects, so optional calls may reuse output for identical input text. */
     | "pure"
-    /** The stage never caches output from this tool. */
+    /** The stage never caches output from this tool, and no host can bind it to a run. */
     | "never";
 };
 
@@ -594,3 +603,145 @@ export function startStage(sets: readonly (readonly Bound[])[], stage: Stage) {
     };
   });
 }
+
+/** Supply the tools a host trusts. Registering a tool never permits a call to it. */
+export type Operations = {
+  /** Supply every implementation this host trusts. Launch selects one for each stage that calls a tool. */
+  readonly registry: Registry<Bound>;
+
+  /** Supply the default implementation for stages that name none. Only launch consults it. */
+  readonly fallback?: Named;
+
+  /** Decide each call from tool metadata and parsed input. Binding and recall never ask it. */
+  readonly authorize: Stage["authorize"];
+};
+
+/** Explain why a tool cannot be bound or recalled. No other implementation replaces it. */
+export type ToolRefusal =
+  /** The implementation is unnamed, missing, incompatible or changed. */
+  | BindingFailure
+  /** The implementation is not pure, so repeating its call could duplicate effects. */
+  | ToolFailure;
+
+/** Identify the stage that calls a tool, the contract it depends on, and its own choice. */
+type ToolRequest = Pick<
+  BindingRequest,
+  /** Name the stage that calls the tool. */
+  | "stage"
+  /** Identify the exact contract the stage depends on. */
+  | "contract"
+  /** Supply the stage's own choice, omitted when it names no implementation. */
+  | "explicit"
+>;
+
+/** Carry the host's default into selection, omitted when the host names none. */
+type DefaultChoice = Pick<
+  BindingRequest,
+  /** Use the host's default when the stage makes no choice. */
+  "fallback"
+>;
+
+/** Read the host's default, or nothing when it names no implementation. */
+function defaultTool({ fallback }: Operations): DefaultChoice {
+  if (!fallback) {
+    return {};
+  }
+
+  return {
+    fallback,
+  };
+}
+
+/** Accept only a pure tool, because a later step may repeat a call whose result was never saved. */
+function requirePure(tool: Bound): Result.Result<Bound, ToolFailure> {
+  if (tool.cache === "pure") {
+    return Result.succeed(tool);
+  }
+
+  return Result.fail(
+    new ToolFailure({
+      id: tool.id,
+      reason: "Denied",
+    }),
+  );
+}
+
+/**
+ * Return the tool a saved binding names, without calling it or consulting the host's default.
+ * A missing, changed or impure tool fails without a substitute.
+ */
+export function recallTool(
+  operations: Operations,
+  saved: Binding,
+): Result.Result<Bound, ToolRefusal> {
+  /** Check the recorded identity first, then whether the tool is still safe to repeat. */
+  function* recallPure() {
+    const { implementation } = yield* recallBinding(operations.registry, saved);
+
+    return yield* requirePure(implementation);
+  }
+
+  return Result.gen(recallPure);
+}
+
+/**
+ * Bind a stage to one tool: its own choice, then the host's default.
+ * An unusable choice fails without trying the next one. Nothing is called or authorized.
+ */
+export function bindTool(
+  operations: Operations,
+  request: ToolRequest,
+): Result.Result<Binding, ToolRefusal> {
+  /** Record the choice only if later steps could recall it. */
+  function* bindPure() {
+    const binding = yield* resolveBinding(operations.registry, {
+      ...request,
+      ...defaultTool(operations),
+      required: [],
+      optional: [],
+    });
+
+    // Recall applies the purity rule, so launch refuses exactly what later steps would refuse.
+    yield* recallTool(operations, binding);
+
+    return binding;
+  }
+
+  return Result.gen(bindPure);
+}
+
+/** Fit 4,096 characters, the longest text a plan or attempt stores, at three UTF-8 bytes each. */
+const boundToolBytes = 12288;
+
+/**
+ * Call a recalled tool once, as the only call of its own stage.
+ * Authorization is asked before and after the call, and the tool's own timeout applies.
+ * @param operations Host operations that supply the live authorization.
+ * @param tool Implementation returned by recall.
+ * @param input JSON text that the tool's input contract validates.
+ * @returns An effect yielding the validated output or the tool's failure.
+ */
+export const callTool = Effect.fn(function* (
+  { authorize }: Operations,
+  tool: Bound,
+  input: string,
+) {
+  const { id, timeoutMs } = tool;
+
+  const call = {
+    id,
+    input,
+  };
+
+  const { results } = yield* startStage([[tool]], {
+    required: [call],
+    optional: [],
+    calls: 1,
+    timeoutMs,
+    bytes: boundToolBytes,
+    authorize,
+  });
+
+  // The stage succeeds only after its required call, so the first result is always this one.
+  return results[0]?.output;
+});
