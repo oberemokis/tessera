@@ -1,8 +1,14 @@
 import { continueWith, type NextStep, runWorkflow } from "./workflow.ts";
 import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import { Effect, Option, Schema as S } from "effect";
+import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
+import {
+  classifyLegacy,
+  legacyAdapter,
+  type Binding,
+  type SavedOperation,
+} from "./core/binding.ts";
 import {
   Blocked,
   Key,
@@ -15,6 +21,7 @@ import {
 } from "./core/guided.ts";
 import {
   advanceRuntime,
+  agentCapabilities,
   canSubmit,
   GuidedWriter,
   permitted,
@@ -22,7 +29,18 @@ import {
 } from "./orchestration/guided.ts";
 import { review, testPlan } from "./orchestration/guided-review.ts";
 import type { Policy } from "./orchestration/preflight.ts";
-import { openCode, type Options } from "./runtime/opencode.ts";
+import {
+  agentContract,
+  recallBinding,
+  resolveBinding,
+  type BindingFailure,
+  type BindingRequest,
+  type ExecutionKey,
+  type Executor,
+  type Named,
+  type Registration,
+  type Registry,
+} from "./runtime/adapters.ts";
 import { RuntimeFailure } from "./runtime/runtime.ts";
 import {
   beginGuided,
@@ -89,14 +107,11 @@ export type GuidedHost = {
   /** Advance atomically with every change to authority, registration, access or policy. */
   authorizationRevision: () => bigint;
 
-  /** Supply runtime settings without the checkout directory or workspace identity. */
-  service: Omit<
-    Options,
-    /** The runtime takes its directory from the leased checkout path. */
-    | "directory"
-    /** The runtime takes its workspace identity from the active lease. */
-    | "workspace"
-  >;
+  /**
+   * Supply every agent executor this host trusts.
+   * Launch selects one from the proposal's settings, and later steps accept only that one.
+   */
+  executors: Registry<Executor>;
 
   /** Supply an asynchronous test runner that returns observations for review. */
   test: (plan: ReturnType<typeof testPlan>) => Promise<unknown>;
@@ -119,6 +134,10 @@ const drift = new Blocked({
   reason: "Drift",
 });
 
+const invalid = new Blocked({
+  reason: "Invalid",
+});
+
 const unknownOutcome = new RuntimeFailure({
   reason: "UnknownOutcome",
 });
@@ -127,22 +146,209 @@ const strict = {
   onExcessProperty: "error",
 } as const;
 
-/** Return a hexadecimal SHA-256 fingerprint of project identity, service URL, provider, and model. */
-function registration({ project, service }: GuidedHost) {
-  const { root, common, device, inode } = project;
-  const { baseUrl, model } = service;
+/** Name the only stage that runs an agent in the guided route. */
+const agentStage = "implement";
 
-  const identity = [
-    root,
-    common,
-    String(device),
-    String(inode),
-    baseUrl,
-    model.providerID,
-    model.id,
-  ];
+/** Refuse a launch without revealing which registration rejected it. */
+function refuseLaunch() {
+  return invalid;
+}
+
+/** Report a recorded executor that this host no longer supplies unchanged. */
+function reportExecutorDrift() {
+  return drift;
+}
+
+/** Return a hexadecimal SHA-256 fingerprint of the project and the executor's service identity. */
+function registration({ project }: GuidedHost, executor: Registration<Executor>) {
+  const { root, common, device, inode } = project;
+
+  // Runs recorded before bindings stored this digest, so its order must not change.
+  const identity = [root, common, String(device), String(inode), ...executor.identity()];
 
   return jsonDigest(identity);
+}
+
+/** Receive the settings frozen in a proposal. */
+type Snapshot = Launch["snapshot"];
+
+/** Carry the configured choices into selection, omitting a level that names no adapter. */
+type Choices = Pick<
+  BindingRequest,
+  /** Use the implementation stage's own choice. */
+  | "explicit"
+  /** Use the runtime default when the stage makes no choice. */
+  | "fallback"
+>;
+
+/** Pair an adapter name with the settings locations that supplied it. */
+function attributed(
+  adapter: string,
+  sources: readonly string[] = [],
+): Result.Result<Named, Blocked> {
+  const [first, ...rest] = sources;
+
+  // Inventing a source would falsify the recorded origin, so the launch is refused instead.
+  if (first === undefined) {
+    return Result.fail(invalid);
+  }
+
+  return Result.succeed({
+    adapter,
+    from: [first, ...rest],
+  });
+}
+
+/** Give the name the precedence of a stage's own choice. */
+function asStageChoice(explicit: Named): Choices {
+  return {
+    explicit,
+  };
+}
+
+/** Give the name the precedence of the configured default. */
+function asDefaultChoice(fallback: Named): Choices {
+  return {
+    fallback,
+  };
+}
+
+/** Read the implementation stage's own choice, or nothing when it names no adapter. */
+function stageChoice({ profile, origins }: Snapshot): Result.Result<Choices, Blocked> {
+  const [, , { adapter }] = profile.stages;
+
+  if (adapter === undefined) {
+    return Result.succeed({});
+  }
+
+  return Result.map(attributed(adapter, origins["profile"]), asStageChoice);
+}
+
+/** Read the runtime default, or nothing when the settings name no adapter. */
+function defaultChoice({ values, origins }: Snapshot): Result.Result<Choices, Blocked> {
+  const adapter = values["runtime.adapter"];
+
+  if (adapter === undefined) {
+    return Result.succeed({});
+  }
+
+  return Result.map(attributed(adapter, origins["runtime.adapter"]), asDefaultChoice);
+}
+
+/** Report whether the test stage names an adapter for its check operation. */
+function choosesCheckAdapter({ profile }: Snapshot) {
+  const [, , , { adapter }] = profile.stages;
+
+  return adapter !== undefined;
+}
+
+/** Request the agent contract with the stage's own needs and those the settings add. */
+function agentRequest({ values }: Snapshot, choices: Choices): BindingRequest {
+  const {
+    "runtime.requiredCapabilities": required = [],
+    "runtime.optionalCapabilities": optional = [],
+  } = values;
+
+  return {
+    ...choices,
+    stage: agentStage,
+    contract: agentContract,
+    legacy: legacyAdapter,
+    required: [...agentCapabilities, ...required],
+    optional,
+  };
+}
+
+/** Choose the executor for a new run from its frozen settings, without contacting a service. */
+function bindExecutor({ executors }: GuidedHost, snapshot: Snapshot) {
+  /** Resolve the choice once and return it with the registration it names. */
+  function* selectExecutor() {
+    // Hosts register no check operations yet, and ignoring the choice would hide that.
+    if (choosesCheckAdapter(snapshot)) {
+      return yield* Result.fail(invalid);
+    }
+
+    const explicit = yield* stageChoice(snapshot);
+
+    const fallback = yield* defaultChoice(snapshot);
+
+    const choices = {
+      ...explicit,
+      ...fallback,
+    };
+
+    const binding = yield* resolveBinding(executors, agentRequest(snapshot, choices));
+
+    const executor = yield* recallBinding(executors, binding);
+
+    return {
+      binding,
+      executor,
+    };
+  }
+
+  return Result.mapError(Result.gen(selectExecutor), refuseLaunch);
+}
+
+/** Rebuild the only choice that could have served a run recorded without bindings. */
+function legacyBinding(executors: Registry<Executor>) {
+  return resolveBinding(executors, {
+    stage: agentStage,
+    contract: agentContract,
+    legacy: legacyAdapter,
+    required: agentCapabilities,
+    optional: [],
+  });
+}
+
+/** The binding selects the executor for agent work. */
+function bindsAgentStage({ stage, contract }: Binding) {
+  return stage === agentStage && contract.id === agentContract.id;
+}
+
+/** Find the recorded choice of executor for agent work. */
+function agentBinding(bindings: readonly Binding[]) {
+  return bindings.find(bindsAgentStage);
+}
+
+/** Read the choice fixed at launch. The proposal's settings are not consulted again. */
+function savedBinding(
+  executors: Registry<Executor>,
+  { bindings }: Launch,
+): Result.Result<
+  Binding,
+  /** The legacy adapter is missing or unusable. */
+  | BindingFailure
+  /** The record has bindings, but none for agent work. */
+  | Blocked
+> {
+  if (!bindings) {
+    return legacyBinding(executors);
+  }
+
+  const binding = agentBinding(bindings);
+
+  return binding ? Result.succeed(binding) : Result.fail(drift);
+}
+
+/** Return the executor the run was approved with, or drift. No other adapter is ever tried. */
+function recallExecutor(host: GuidedHost, definition: Launch) {
+  const { executors } = host;
+
+  /** Check the service identity first, then the project the registration digest also covers. */
+  function* recallRegistered() {
+    const binding = yield* savedBinding(executors, definition);
+
+    const executor = yield* recallBinding(executors, binding);
+
+    if (registration(host, executor) !== definition.registration) {
+      return yield* Result.fail(drift);
+    }
+
+    return executor;
+  }
+
+  return Result.mapError(Result.gen(recallRegistered), reportExecutorDrift);
 }
 
 /** Decode and return the run key only with explicit permission for the action. */
@@ -171,7 +377,7 @@ function externalCheckout(external: Effect.Success<ReturnType<typeof inspectExte
   };
 }
 
-/** Resolve the guided plan once. A duplicate request must match the original snapshot. */
+/** Resolve the guided plan and its executor once. A duplicate request must match the original snapshot. */
 export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown) {
   const launch = yield* S.decodeUnknownEffect(LaunchInput, strict)(input);
 
@@ -183,7 +389,7 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
 
   const { externalPath, ...proposal } = launch;
 
-  const registrationId = registration(host);
+  const { binding, executor } = yield* Effect.fromResult(bindExecutor(host, launch.snapshot));
 
   /** Report external checkout inspection failures as drift. */
   function reportExternalCheckoutDrift() {
@@ -199,7 +405,8 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
   const definition = {
     ...proposal,
     ...checkoutIdentity(external),
-    registration: registrationId,
+    registration: registration(host, executor),
+    bindings: [binding],
   };
 
   return yield* beginGuided(definition, host.authorize, host.authority);
@@ -354,7 +561,7 @@ function restoreLease(definition: Launch, saved: Work["lease"]): Lease {
   };
 }
 
-/** Retire matching external leases outside transactions, reporting drift on registration or identity mismatches. */
+/** Retire matching external leases outside transactions, reporting drift on executor or identity mismatches. */
 const retireCommitted = Effect.fn(function* (host: GuidedHost, run: Run) {
   const { definition, progress } = run;
 
@@ -375,9 +582,7 @@ const retireCommitted = Effect.fn(function* (host: GuidedHost, run: Run) {
     return;
   }
 
-  if (registration(host) !== definition.registration) {
-    return yield* drift;
-  }
+  yield* Effect.fromResult(recallExecutor(host, definition));
 
   const lease = restoreLease(definition, retirement);
   if (definition.external?.identity !== lease.identity) {
@@ -551,10 +756,11 @@ function store(sql: SqlClient.SqlClient) {
   });
 }
 
-/** Return true only when registration matches and the host explicitly permits advancement. */
+/** Return true only when the recorded executor is unchanged and the host explicitly permits advancement. */
 function canAdvance(host: GuidedHost, run: Run) {
   return (
-    run.definition.registration === registration(host) && host.allow(run.ticket, "advance") === true
+    Result.isSuccess(recallExecutor(host, run.definition)) &&
+    host.allow(run.ticket, "advance") === true
   );
 }
 
@@ -635,6 +841,51 @@ function submissionGuard(host: GuidedHost, run: Run, lease: Lease, sql: SqlClien
 /** Supply a guided work item that the runtime can advance. */
 type RuntimeWork = Parameters<typeof advanceRuntime>[1];
 
+/** Read the execution's operations from every registered store, keyed by the adapter that owns them. */
+const savedOperations = Effect.fn(function* (executors: Registry<Executor>, key: ExecutionKey) {
+  const records = new Map<string, readonly SavedOperation[]>();
+
+  for (const { implementation } of executors.entries.values()) {
+    const operationStore = implementation.store;
+
+    if (operationStore) {
+      records.set(operationStore.adapter, yield* operationStore.read(key));
+    }
+  }
+
+  return records;
+});
+
+/** Report whether the binding or an unopened attempt already rules out another original operation. */
+function hasKnownOperation({ definition }: Run, work: RuntimeWork) {
+  return definition.bindings !== undefined || work._tag === "open";
+}
+
+/** Require one matching OpenCode record before a run without bindings touches its started operation. */
+const requireOriginalOperation = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  work: RuntimeWork,
+) {
+  if (hasKnownOperation(run, work)) {
+    return;
+  }
+
+  const target = yield* targetFor(run, work);
+
+  const records = yield* savedOperations(host.executors, target);
+
+  const expected = {
+    operationId: target.operationId,
+    session: "session" in work ? work.session : null,
+  };
+
+  // Observing the wrong session could finish the run with someone else's result.
+  if (classifyLegacy(expected, records) !== "unambiguous") {
+    return yield* uncertain;
+  }
+});
+
 /** Advance runtime work in the active checkout with policy capabilities and guarded submissions. */
 const runSession = Effect.fn(function* (
   host: GuidedHost,
@@ -652,15 +903,18 @@ const runSession = Effect.fn(function* (
     },
   );
 
+  const executor = yield* Effect.fromResult(recallExecutor(host, run.definition));
+
+  yield* requireOriginalOperation(host, run, work);
+
   const sql = yield* SqlClient.SqlClient;
 
-  const options = {
-    ...host.service,
+  const place = {
     directory: lease.path,
     workspace: lease.identity,
   };
 
-  const layer = openCode(options, submissionGuard(host, run, lease, sql));
+  const layer = executor.implementation.bind(place, submissionGuard(host, run, lease, sql));
 
   return yield* advanceRuntime(run, work, policy.capabilities).pipe(
     Effect.provideService(GuidedWriter, store(sql)),
@@ -705,9 +959,8 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
     return yield* uncertain;
   }
 
-  if (definition.registration !== registration(host)) {
-    return yield* drift;
-  }
+  // Check before allocation: a run without its executor must not gain a worktree.
+  yield* Effect.fromResult(recallExecutor(host, definition));
 
   const policy = yield* currentPolicy(host, run);
 

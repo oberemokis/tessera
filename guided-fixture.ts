@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Effect, Result, Schedule } from "effect";
+import { legacyAdapter, type Binding } from "./core/binding.ts";
 import type { Run } from "./core/guided.ts";
 import type { GuidedHost } from "./guided.ts";
 import { targetFor } from "./orchestration/guided.ts";
@@ -11,13 +12,52 @@ import type { Authority } from "./state/postgres-guided.ts";
 import { allowTestStart, denyTestStart } from "./state/start-fixture.ts";
 import { resolveConfiguration } from "./workspace/configuration.ts";
 import { registerProject } from "./workspace/roots.ts";
-import { openCode, type Options } from "./runtime/opencode.ts";
+import {
+  agentContract,
+  createRegistry,
+  type Executor,
+  type Registration,
+} from "./runtime/adapters.ts";
+import { openCodeExecutor, type Options } from "./runtime/opencode.ts";
 import { Reconciliation } from "./runtime/runtime.ts";
 import { awaitingSessionOutcome } from "./runtime/service-fixture.ts";
 
 /** A guided run is settled only after it succeeds, fails, or confirms cancellation. */
 export function guidedInProgress(run: Run) {
   return !["succeeded", "failed", "cancelled"].includes(run.progress._tag);
+}
+
+/** The binding selects an agent executor rather than a check operation. */
+function bindsAgent({ contract }: Binding) {
+  return contract.id === agentContract.id;
+}
+
+/** Name the adapter the run recorded. Only a run without bindings defaults to OpenCode. */
+function recordedAdapter({ definition }: Run) {
+  return definition.bindings?.find(bindsAgent)?.adapter ?? legacyAdapter;
+}
+
+/** Find the host's registration with this adapter name. */
+function registered({ executors }: GuidedHost, adapter: string) {
+  /** The registration carries the recorded adapter name. */
+  function isRecorded(entry: Registration<Executor>) {
+    return entry.adapter === adapter;
+  }
+
+  return [...executors.entries.values()].find(isRecorded);
+}
+
+/** Require the executor the run recorded. */
+function recordedExecutor(host: GuidedHost, run: Run) {
+  const adapter = recordedAdapter(run);
+
+  const executor = registered(host, adapter);
+
+  if (!executor) {
+    throw Error(`Missing executor ${adapter}`);
+  }
+
+  return executor.implementation;
 }
 
 /** Wait for the runtime outcome and idle history to agree without advancing the run. */
@@ -35,11 +75,13 @@ export const completedSession = Effect.fn(function* (host: GuidedHost, run: Run)
 
   const target = yield* targetFor(run, work);
 
-  const layer = openCode({
-    ...host.service,
+  const place = {
     directory: work.lease.path,
     workspace: work.lease.identity,
-  });
+  };
+
+  // Waiting for an outcome must never be able to submit a prompt.
+  const layer = recordedExecutor(host, run).bind(place, Effect.succeed(false));
 
   /** Reconcile the pending session against the run's resolved target. */
   const query = Effect.gen(function* () {
@@ -324,9 +366,11 @@ export function denyGuidedStart(host: GuidedHost): GuidedHost {
 async function registerHost(service: Options, callerFor: Caller): Promise<GuidedHost> {
   const project = await Effect.runPromise(registerProject(service.directory));
 
+  const executors = Result.getOrThrow(createRegistry([openCodeExecutor(service)]));
+
   return {
     project,
-    service,
+    executors,
     policy,
     test: check,
     authority: authority(callerFor),

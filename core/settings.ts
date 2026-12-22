@@ -132,6 +132,9 @@ export const groups = {
 
       /** Optionally list required runtime capabilities by nonempty name. */
       requiredCapabilities: optional(names),
+
+      /** Optionally list runtime capabilities whose absence is recorded instead of refused. */
+      optionalCapabilities: optional(names),
     }),
   ),
   /** Optionally supply instruction sources, examples and template inputs. */
@@ -460,6 +463,8 @@ export const Profile = S.Struct({
         ...stage.fields,
         /** Identify the stage's harness with a nonempty name. */
         harness: text,
+        /** Optionally name the adapter for this stage, overriding the runtime default. */
+        adapter: optional(text),
       }),
 
       /** Identify a stage and name the agent it uses. */

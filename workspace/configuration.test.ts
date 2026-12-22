@@ -3,6 +3,7 @@ import { Result } from "effect";
 import { parse, type ParseError } from "jsonc-parser";
 import { expect, test } from "vitest";
 import { editorSchema } from "../core/configuration.ts";
+import { resolveRun } from "../orchestration/settings.ts";
 import { resolveConfiguration } from "./configuration.ts";
 
 /** Inspect the shared layer before merging a local override. */
@@ -204,6 +205,125 @@ test(
 /** The schema requires version, forbids extras, and allows only short, standard, or detailed responses. */
 function expectStrictEditorChoices(observed: unknown, expected: object) {
   expect(observed).toMatchObject(expected);
+}
+
+const stageSelection = `{"version":1,"defaultProfile":"guided",
+"runtime":{"adapter":"controlled","optionalCapabilities":["usage"]},
+"profiles":{"guided":{"orchestrator":{"use":"standard:orchestrator/sequential"},
+"stages":[{"id":"implement","harness":"development","adapter":"controlled"}]}}}`;
+
+test(
+  "decode stage adapters and optional runtime capabilities with their origins",
+  /** Adapter choices and optional capabilities keep the location and origin that declared them. */
+  function decodeAdapterSelection() {
+    const [layer] = Result.getOrThrow(load(stageSelection));
+
+    expectAdapterSelection(layer?.config, {
+      runtime: {
+        adapter: "controlled",
+        optionalCapabilities: ["usage"],
+      },
+      profiles: {
+        guided: {
+          stages: [
+            {
+              adapter: "controlled",
+            },
+          ],
+        },
+      },
+    });
+
+    expectSelectionLocation(layer?.locate(["runtime", "optionalCapabilities"]), {
+      file: entry,
+      line: 2,
+      column: 58,
+    });
+
+    expectSelectionLocation(layer?.locate(["profiles", "guided", "stages", 0, "adapter"]), {
+      file: entry,
+      line: 4,
+    });
+
+    expectSelectionOrigins(selectedRun(stageSelection), {
+      values: {
+        "runtime.optionalCapabilities": ["usage"],
+      },
+      origins: {
+        "runtime.adapter": [`project:${entry}`],
+        "runtime.optionalCapabilities": [`project:${entry}`],
+      },
+    });
+  },
+);
+
+/** Resolve the entry text as the project's only launch setting. */
+function selectedRun(text: string) {
+  const [layer] = Result.getOrThrow(load(text));
+
+  if (!layer) {
+    throw Error("Missing test configuration");
+  }
+
+  const projectLayer = {
+    ...layer,
+    kind: "project",
+  } as const;
+
+  return Result.getOrThrow(resolveRun([projectLayer], {}));
+}
+
+/** The decoded layer keeps both adapter choices and the optional capability list. */
+function expectAdapterSelection(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** The diagnostic location names the declaring file and position. */
+function expectSelectionLocation(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** The launch preview attributes both runtime settings to the project entry. */
+function expectSelectionOrigins(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test(
+  "publish adapter selection and optional capabilities in the editor schema",
+  /** The editor offers the runtime list and the adapter of every stage variant. */
+  function publishAdapterSelection() {
+    expectRuntimeSelectionSchema(editorSchema, {
+      properties: {
+        runtime: {
+          properties: {
+            optionalCapabilities: {
+              type: "array",
+            },
+          },
+        },
+      },
+    });
+
+    expectStageAdapterSchema(JSON.stringify(editorSchema), '"harness":{"type":"string"');
+  },
+);
+
+/** The schema declares optional capabilities as a runtime list. */
+function expectRuntimeSelectionSchema(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** At least one harness stage variant in the schema also declares an adapter. */
+function expectStageAdapterSchema(observed: string, harnessProperty: string) {
+  // Every object variant closes with its required list, so each fragment holds one variant.
+  const variants = observed.split('"required"');
+
+  /** This fragment declares both a harness stage and its adapter. */
+  function declaresStageAdapter(fragment: string) {
+    return fragment.includes(harnessProperty) && fragment.includes('"adapter"');
+  }
+
+  expect(variants.some(declaresStageAdapter)).toBe(true);
 }
 
 test(

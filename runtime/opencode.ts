@@ -247,12 +247,24 @@ function sessionRestrictions(restriction?: Restriction) {
   return restrictedSession(restriction.agent, restriction.permissions);
 }
 
+/** Report whether the text is exactly an origin, with no credentials, path or query. */
+function isBareOrigin(baseUrl: string) {
+  // Parsing first matters: the URL constructor's own error would repeat the rejected text.
+  return URL.canParse(baseUrl) && new URL(baseUrl).origin === baseUrl;
+}
+
+/** Refuse a service URL that could carry a credential, without repeating it in the error. */
+function requireBareOrigin(baseUrl: string) {
+  if (!isBareOrigin(baseUrl)) {
+    throw Error("Expected a credential-free service origin");
+  }
+}
+
 /** Common service, project and operation fences for dedicated OpenCode sessions. */
 export function assignment(options: Options, sql: SqlClient.SqlClient, restriction?: Restriction) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
-  if (new URL(baseUrl).origin !== baseUrl) {
-    throw Error("Expected a credential-free service origin");
-  }
+
+  requireBareOrigin(baseUrl);
 
   const client = OpenCode.make({
     baseUrl,
@@ -845,9 +857,15 @@ function placeIdentity(place?: Place) {
   return place ? [place.directory, place.workspace] : [];
 }
 
-/** Register OpenCode 2.5.1 as an agent executor without contacting the service. */
+/**
+ * Register OpenCode 2.5.1 as an agent executor without contacting the service.
+ * It throws when the service URL is not a bare origin.
+ */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
   const { baseUrl, model } = options;
+
+  // Bindings persist a digest of this URL, so a credential must never reach the identity.
+  requireBareOrigin(baseUrl);
 
   /** Identify the service and model without credential headers. */
   function identity(place?: Place) {

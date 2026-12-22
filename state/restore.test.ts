@@ -113,13 +113,13 @@ const changeSchema = Effect.gen(function* () {
   yield* sql`update tessera_migrations set name='other' where migration_id=3`;
 });
 
-/** Create a host-specific observer for locating sessions and reconciling submitted prompts. */
-function observer(host: GuidedHost) {
+/** Create a service-specific observer for locating sessions and reconciling submitted prompts. */
+function observer(service: Options) {
   return (
-    /** Inspect the remote session using the host service and leased workspace. */
+    /** Inspect the remote session using the service options and leased workspace. */
     function observeWorkspaceSession(run: Run, work: Remote, submitted: boolean) {
       const layer = openCode({
-        ...host.service,
+        ...service,
         directory: work.lease.path,
         workspace: work.lease.identity,
       });
@@ -303,9 +303,9 @@ postgresSuite(
       expect(observed).toEqual(expected);
     }
 
-    /** Inspect a recovery point using the host's remote session observer. */
-    const inspect = (host: GuidedHost, point: RecoveryPoint) =>
-      database().runPromise(inspectRestore(point, observer(host)));
+    /** Inspect a recovery point using the service's remote session observer. */
+    const inspect = (service: Options, point: RecoveryPoint) =>
+      database().runPromise(inspectRestore(point, observer(service)));
 
     /**
      * Check that recovery uncertainty blocks the requested operation.
@@ -367,7 +367,7 @@ postgresSuite(
           async function retryStartsAfterRestore({ options, calls }) {
             const { host, ticket, proposal, point } = await approve(options);
 
-            await expectInspectionFailure(inspect(host, point), {
+            await expectInspectionFailure(inspect(options, point), {
               reason: "Uncertain",
             });
 
@@ -489,14 +489,11 @@ postgresSuite(
     }
 
     /** Retain the same service and credentials while revoking remote access. */
-    function withoutSessionAccess(host: GuidedHost) {
+    function withoutSessionAccess(service: Options) {
       return {
-        ...host,
-        service: {
-          ...host.service,
-          /** Deny every request to the session service. */
-          allow: () => false,
-        },
+        ...service,
+        /** Deny every request to the session service. */
+        allow: () => false,
       };
     }
 
@@ -560,7 +557,7 @@ postgresSuite(
               reason: "Uncertain",
             });
 
-            const located = await inspect(host, point);
+            const located = await inspect(options, point);
 
             expectRestoredSession(located, unsubmittedSession(attached.ticket, session));
 
@@ -569,7 +566,7 @@ postgresSuite(
               throw Error("Missing operation");
             }
 
-            const detached = await inspect(host, point);
+            const detached = await inspect(options, point);
 
             expectRestoreDetails(detached, detachedSession(lost.operation_id, session));
 
@@ -581,11 +578,11 @@ postgresSuite(
               reason: "Uncertain",
             });
 
-            const completed = await inspect(host, point);
+            const completed = await inspect(options, point);
 
             expectRestoredSession(completed, submittedSession(submitted.ticket, session));
 
-            const restricted = await inspect(withoutSessionAccess(host), point);
+            const restricted = await inspect(withoutSessionAccess(options), point);
 
             expectUnknownSessionAfterRevocation(restricted.sessions, [
               {
@@ -597,7 +594,7 @@ postgresSuite(
 
             await database().runPromise(loseInputPin);
 
-            const missing = await inspect(host, point);
+            const missing = await inspect(options, point);
 
             expectEvidenceAvailability(missing.evidence, "unavailable");
 
@@ -650,7 +647,7 @@ postgresSuite(
 
             await restore(intact);
 
-            expectEvidenceAvailability((await inspect(host, point)).evidence, "available");
+            expectEvidenceAvailability((await inspect(options, point)).evidence, "available");
 
             for (const { report } of reports) {
               await restore(intact);
@@ -659,7 +656,7 @@ postgresSuite(
 
               await restore(backup());
 
-              const damaged = await inspect(host, point);
+              const damaged = await inspect(options, point);
 
               expectRestoreDetails(damaged, {
                 evidence: "unavailable",
@@ -754,7 +751,7 @@ postgresSuite(
               },
             });
 
-            const repairedRun = await inspect(host, point);
+            const repairedRun = await inspect(options, point);
 
             expectRestoreDetails(repairedRun, {
               ticket: done.ticket,
@@ -768,11 +765,11 @@ postgresSuite(
               reason: "Uncertain",
             });
 
-            await expectInspectionFailure(inspect(host, foreignRegistration(point)), {
+            await expectInspectionFailure(inspect(options, foreignRegistration(point)), {
               reason: "snapshot",
             });
 
-            await expectInspectionFailure(inspect(host, foreignInvocation(point)), {
+            await expectInspectionFailure(inspect(options, foreignInvocation(point)), {
               reason: "workflow",
             });
 
@@ -787,7 +784,7 @@ postgresSuite(
 
               await restore(backup());
 
-              await expectInspectionFailure(inspect(host, point), {
+              await expectInspectionFailure(inspect(options, point), {
                 reason,
               });
 

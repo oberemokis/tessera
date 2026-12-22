@@ -353,10 +353,32 @@ function mismatchedStart(receipt: StartReceipt, start: Run["start"]) {
   return receipt.sequence !== 1 || receipt.eventId !== start.eventId;
 }
 
-/** Reuse the locked plan only if its exact serialized definition matches this submission. */
-function* existingLaunch(command: Key, digest: string) {
-  const prior = yield* loadLocked(command);
-  if (prior.ticket.digest !== digest) {
+/** Only compatibility with earlier runs selected this adapter. */
+function isLegacyChoice({ origin }: NonNullable<Launch["bindings"]>[number]) {
+  return origin._tag === "legacy";
+}
+
+/**
+ * Digest the launch as a host without bindings would have stored it.
+ * @param launch Submitted definition, whose registration formula has not changed.
+ * @returns Nothing when settings chose an adapter, because no earlier run could have recorded that.
+ */
+function digestBeforeBindings({ bindings, ...launch }: Launch) {
+  if (!bindings?.every(isLegacyChoice)) {
+    return undefined;
+  }
+
+  return sha256(JSON.stringify(launch));
+}
+
+/** Reuse the locked plan only if it matches this submission, as sent or as stored before bindings. */
+function* existingLaunch(definition: Launch, digest: string) {
+  const prior = yield* loadLocked(definition.command);
+
+  // A start repeated after an upgrade gains a binding that the original run never stored.
+  const accepted = [digest, digestBeforeBindings(definition)];
+
+  if (!accepted.includes(prior.ticket.digest)) {
     return yield* stale;
   }
 
@@ -400,7 +422,7 @@ const initialize = Effect.fn(function* (
  on conflict do nothing returning run_id`;
 
   if (!inserted.length) {
-    return yield* existingLaunch(command, digest);
+    return yield* existingLaunch(definition, digest);
   }
 
   const run = waitingForApproval(definition, start, digest);

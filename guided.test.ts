@@ -1,6 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Effect, Logger, type Redacted, type Result, Schedule } from "effect";
+import { Effect, Logger, type Redacted, Result, Schedule, Schema as S } from "effect";
 import { constant, identity } from "effect/Function";
 
 import { SqlClient, type SqlConnection } from "effect/sql";
@@ -8,8 +8,24 @@ import { expect, test } from "vitest";
 import type { Receipt } from "./api/operations.ts";
 import { expectWorkerExit } from "./workflow-assertions.ts";
 import { guidedWorkerExit, type GuidedCrash, workerExit } from "./workflow-fixture.ts";
-import { Blocked, type Progress, type Run, type Ticket } from "./core/guided.ts";
+import {
+  Blocked,
+  Launch,
+  LaunchInput,
+  type Progress,
+  type Run,
+  type Ticket,
+} from "./core/guided.ts";
+import { jsonDigest, sha256 } from "./digest.ts";
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "./guided.ts";
+import type { Layer } from "./orchestration/settings.ts";
+import {
+  agentContract,
+  createRegistry,
+  type Executor,
+  type Registration,
+} from "./runtime/adapters.ts";
+import { controlledRuntime } from "./runtime/controlled-fixture.ts";
 import {
   approverClient,
   operatorClient,
@@ -20,13 +36,13 @@ import {
   repository,
 } from "./guided-fixture.ts";
 import { changeDuringInsert, control, listen, owner, sessionGrant } from "./local-api-fixture.ts";
-import type { Options } from "./runtime/opencode.ts";
+import { openCodeExecutor, type Options } from "./runtime/opencode.ts";
 import { migrateOperations } from "./runtime/operations.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
-import { claimGuided, migrateGuided } from "./state/postgres-guided.ts";
+import { beginGuided, claimGuided, migrateGuided } from "./state/postgres-guided.ts";
 import { allocate, renew } from "./workspace/allocation.ts";
 import { git } from "./workspace/git-root.ts";
 
@@ -210,6 +226,7 @@ function guidedRuns({ database, connection, reconnect }: DatabaseFixture) {
     };
 
     return {
+      options,
       host,
       path,
       open,
@@ -379,13 +396,26 @@ async function changeCheckout(
   );
 }
 
+/** Rebuild the host's executor registry around the supplied registrations. */
+function withExecutors(host: GuidedHost, ...entries: Registration<Executor>[]): GuidedHost {
+  return {
+    ...host,
+    executors: Result.getOrThrow(createRegistry(entries)),
+  };
+}
+
+/** Rebuild the registry around OpenCode with changed service options. */
+function withService(host: GuidedHost, service: Options): GuidedHost {
+  return withExecutors(host, openCodeExecutor(service));
+}
+
 /** Return a host that applies a change after the first service lookup. */
-function duringLookup(host: GuidedHost, change: () => Promise<void>): GuidedHost {
+function duringLookup(host: GuidedHost, service: Options, change: () => Promise<void>): GuidedHost {
   let pending = true;
 
   /** Fetch the response and apply the pending change once before returning it. */
   const lookup: typeof fetch = async (input, init) => {
-    const response = await (host.service.fetch ?? fetch)(input, init);
+    const response = await (service.fetch ?? fetch)(input, init);
 
     if (pending) {
       pending = false;
@@ -396,21 +426,23 @@ function duringLookup(host: GuidedHost, change: () => Promise<void>): GuidedHost
     return response;
   };
 
-  return {
-    ...host,
-    service: {
-      ...host.service,
-      fetch: lookup,
-    },
-  };
+  return withService(host, {
+    ...service,
+    fetch: lookup,
+  });
 }
 
 /** Return a host that applies the change during retry authorization after lookup. */
-function duringGrant(host: GuidedHost, change: Effect.Effect<unknown, Blocked>): GuidedHost {
+function duringGrant(
+  host: GuidedHost,
+  service: Options,
+  change: Effect.Effect<unknown, Blocked>,
+): GuidedHost {
   let lookedUp = false;
 
   const remote = duringLookup(
     host,
+    service,
     /** Record that the runtime lookup has completed. */
     async function markLookupComplete() {
       lookedUp = true;
@@ -664,16 +696,13 @@ function workflowRecovery({
       },
     });
 
-    const changed = {
-      ...next,
-      service: {
-        ...next.service,
-        model: {
-          ...options.model,
-          id: "other",
-        },
+    const changed = withService(next, {
+      ...options,
+      model: {
+        ...options.model,
+        id: "other",
       },
-    };
+    });
 
     await expectTicketRejection(step(changed, resumed.ticket), {
       reason: "Drift",
@@ -1037,6 +1066,7 @@ function checkoutDrift({
 
           const changed = duringLookup(
             host,
+            service.options,
             /** Apply the selected commit or file edit to the external checkout. */
             function changeCheckoutAfterLookup() {
               return changeCheckout(path, change);
@@ -1077,7 +1107,7 @@ function checkoutDrift({
             },
           );
 
-    return duringGrant(run.host, edit);
+    return duringGrant(run.host, run.options, edit);
   }
 
   test.each(["HEAD", "contents", "generation"] as const)(
@@ -1506,7 +1536,7 @@ function checkoutSubmission({
 
     // Compete as soon as the outer transaction commits, before the adapter sends the prompt.
     return {
-      host: duringGrant(run.host, sql.afterCommit(compete)),
+      host: duringGrant(run.host, run.options, sql.afterCommit(compete)),
       outcomes,
     };
   }
@@ -1917,6 +1947,7 @@ function dispatchAuthorization({
   /** Return a host that restricts access or policy during grant resolution. */
   function restrictDuringGrant(
     host: GuidedHost,
+    service: Options,
     reason:
       /** Choose access to block advancement while preserving the original policy. */
       | "access"
@@ -1927,6 +1958,7 @@ function dispatchAuthorization({
 
     const remote = duringGrant(
       host,
+      service,
       Effect.sync(
         /** Activate the selected restriction during grant resolution. */
         function activateGrantRestriction() {
@@ -1973,7 +2005,7 @@ function dispatchAuthorization({
         async function restrictHostDuringGrant(service) {
           const { host, send } = await prepareSubmission(service.options);
 
-          const changed = restrictDuringGrant(host, reason);
+          const changed = restrictDuringGrant(host, service.options, reason);
 
           await expectTicketRejection(step(changed, send), {
             reason: "Denied",
@@ -1996,12 +2028,13 @@ function dispatchAuthorization({
   );
 
   /** Return a host that changes approvers between authority resolution and dispatch authorization. */
-  function changingAssignment(host: GuidedHost): GuidedHost {
+  function changingAssignment(host: GuidedHost, service: Options): GuidedHost {
     let revision = 0n;
     let resolved = false;
 
     const remote = duringLookup(
       host,
+      service,
       /** Set the authorization revision to one during runtime lookup. */
       async function advanceLookupRevision() {
         revision = 1n;
@@ -2069,7 +2102,9 @@ function dispatchAuthorization({
         async function switchApproverBeforeDispatch(service) {
           const { host, send } = await prepareSubmission(service.options);
 
-          await expectTicketRejection(step(changingAssignment(host), send), {
+          const changed = changingAssignment(host, service.options);
+
+          await expectTicketRejection(step(changed, send), {
             _tag: "RuntimeFailure",
             reason: "Denied",
           });
@@ -2119,6 +2154,7 @@ function dispatchIdentity({
 
           const refused = duringGrant(
             host,
+            service.options,
             Effect.fail(
               new Blocked({
                 reason: "Denied",
@@ -2163,6 +2199,7 @@ function dispatchIdentity({
 
           const failed = duringGrant(
             host,
+            service.options,
             Effect.fail(
               new Blocked({
                 reason: "Uncertain",
@@ -2273,8 +2310,21 @@ function dispatchExpiry({
 
           let revokedDuringLookup = false;
 
+          const remote = withService(host, {
+            ...service.options,
+
+            /** Use the service or default client, then revoke authorization before returning the response. */
+            fetch: async (input, init) => {
+              const response = await (service.options.fetch ?? fetch)(input, init);
+
+              revokedDuringLookup = true;
+
+              return response;
+            },
+          });
+
           const changed: GuidedHost = {
-            ...host,
+            ...remote,
 
             /** Return the original policy until lookup triggers revocation, then restrict capabilities. */
             policy: () => (revokedDuringLookup ? revoked(host) : host).policy(),
@@ -2282,18 +2332,6 @@ function dispatchExpiry({
             /** Resolve authority through the original host until revocation, then use the restricted host. */
             authority: (scope, event) =>
               (revokedDuringLookup ? revoked(host) : host).authority(scope, event),
-            service: {
-              ...host.service,
-
-              /** Use the service or default client, then revoke authorization before returning the response. */
-              fetch: async (input, init) => {
-                const response = await (host.service.fetch ?? fetch)(input, init);
-
-                revokedDuringLookup = true;
-
-                return response;
-              },
-            },
           };
 
           await expectTicketRejection(step(changed, send), {
@@ -2537,6 +2575,672 @@ function interruptRecovery({
   }
 }
 
+/** Match the host's strict launch decoding. */
+const strictLaunch = {
+  onExcessProperty: "error",
+} as const;
+
+/** A launch stored by a host without bindings. Key order is part of the digest. */
+const goldenLegacy = {
+  command: {
+    _tag: "StartExecution",
+    schemaVersion: 1,
+    runId: "RUN-guided",
+    executionId: "EXEC-one",
+    requestId: "REQUEST-first",
+    projectId: "PROJECT-a",
+    actorId: "ACTOR-owner",
+    expectedVersion: 0,
+    taskId: "TASK-a",
+  },
+  base: "0".repeat(40),
+  plan: "Keep the fixture file intact and answer Done.",
+  policy: "v1",
+  approverId: "ACTOR-lead",
+  expiresAt: Date.UTC(2099, 0, 1),
+  snapshot: {
+    name: "guided",
+    selection: "project:tessera.jsonc",
+    profile: {
+      orchestrator: {
+        use: "standard:orchestrator/sequential",
+        maxAttempts: 2,
+      },
+      stages: [
+        {
+          id: "plan",
+          harness: "planning",
+          produces: "plan",
+        },
+        {
+          id: "approve",
+          decision: "accept-plan",
+          requires: ["plan"],
+        },
+        {
+          id: "implement",
+          harness: "development",
+        },
+        {
+          id: "test",
+          harness: "testing",
+        },
+        {
+          id: "review",
+          harness: "review",
+        },
+      ],
+    },
+    values: {
+      "evaluation.checks": ["tracked"],
+      "output.responseLength": "short",
+    },
+    paths: {},
+    origins: {
+      "output.responseLength": ["platform"],
+      "evaluation.checks": ["project:tessera.jsonc"],
+      "orchestrator.use": ["profile:project:tessera.jsonc"],
+      "orchestrator.maxAttempts": ["profile:project:tessera.jsonc"],
+      profile: ["project:tessera.jsonc"],
+    },
+    rejected: [],
+  },
+  registration: "a".repeat(64),
+};
+
+/** Build the definition that a host without bindings stores for this proposal. */
+function legacyDefinition(input: unknown, registration: string) {
+  return {
+    ...S.decodeUnknownSync(LaunchInput, strictLaunch)(input),
+    registration,
+  };
+}
+
+test(
+  "keep the stored bytes of a launch definition without bindings",
+  /** Neither proposal nor stored decoding may change what a pre-upgrade digest covers. */
+  function keepLegacyBytes() {
+    const proposed = legacyDefinition(launch(goldenLegacy.base), goldenLegacy.registration);
+
+    const reread = S.decodeUnknownSync(Launch, strictLaunch)(goldenLegacy);
+
+    expectStoredBytes(JSON.stringify(proposed), JSON.stringify(goldenLegacy));
+
+    expectStoredBytes(JSON.stringify(reread), JSON.stringify(goldenLegacy));
+  },
+);
+
+/** The serialized definition matches the golden bytes exactly. */
+function expectStoredBytes(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Reproduce the registration digest that predates adapter bindings. */
+function legacyRegistration(
+  { root, common, device, inode }: GuidedHost["project"],
+  { baseUrl, model }: Options,
+) {
+  return jsonDigest([
+    root,
+    common,
+    String(device),
+    String(inode),
+    baseUrl,
+    model.providerID,
+    model.id,
+  ]);
+}
+
+/** Name the default runtime adapter in a run-scoped layer. */
+function runtimeDefault(adapter: string): Layer {
+  return {
+    kind: "run",
+    file: "default.jsonc",
+    config: {
+      version: 1,
+      runtime: {
+        adapter,
+      },
+    },
+  };
+}
+
+/** Declare the guided route again, naming an adapter on one stage. */
+function stageAdapter(base: string, id: string, adapter: string): Layer {
+  const { orchestrator, stages } = launch(base).snapshot.profile;
+
+  const [first, ...rest] = stages;
+
+  /** Add the adapter to the named stage only. */
+  function chooseAdapter(stage: (typeof stages)[number]) {
+    return stage.id === id
+      ? {
+          ...stage,
+          adapter,
+        }
+      : stage;
+  }
+
+  /** Keep the route order after its first stage. */
+  function laterStages() {
+    return rest.map(chooseAdapter);
+  }
+
+  return {
+    kind: "run",
+    file: "stage.jsonc",
+    config: {
+      version: 1,
+      profiles: {
+        guided: {
+          orchestrator,
+          stages: [chooseAdapter(first), ...laterStages()],
+        },
+      },
+    },
+  };
+}
+
+/** Identify a second run of the same task, resolved from the settings current at its start. */
+function nextLaunch(base: string) {
+  const proposal = launch(base);
+
+  return {
+    ...proposal,
+    command: {
+      ...proposal.command,
+      runId: "RUN-next",
+      requestId: "REQUEST-next",
+      executionId: "EXEC-next",
+    },
+  };
+}
+
+/** Read the exact bytes and digest of every stored launch. */
+const storedLaunches = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select definition,digest from tessera_guided`;
+});
+
+/** Read every OpenCode operation, submitted or not. */
+const openCodeOperations = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select operation_id from tessera_opencode`;
+});
+
+/** A finished controlled run has one session, one prompt and no OpenCode effect. */
+const oneDispatch = {
+  sessions: 1,
+  prompts: 1,
+  openCodeOperations: 0,
+  openCodeCalls: 0,
+};
+
+/** A run that reached its session has not submitted anything yet. */
+const attachedOnly = {
+  ...oneDispatch,
+  prompts: 0,
+};
+
+/** A refused or unstarted run leaves every external counter at zero. */
+const noEffects = {
+  ...attachedOnly,
+  sessions: 0,
+};
+
+/** Select each adapter source that a new run can record. */
+const selections = [
+  {
+    source: "the implementation stage over the default",
+    adapter: "controlled",
+    origin: {
+      _tag: "stage",
+      from: ["run:stage.jsonc"],
+    },
+    /** Name different adapters on the stage and in the default. */
+    layers: (base: string) => [
+      runtimeDefault("opencode"),
+      stageAdapter(base, "implement", "controlled"),
+    ],
+  },
+  {
+    source: "the runtime default",
+    adapter: "controlled",
+    origin: {
+      _tag: "default",
+      from: ["run:default.jsonc"],
+    },
+    /** Name the adapter only as the default. */
+    layers: () => [runtimeDefault("controlled")],
+  },
+  {
+    source: "legacy compatibility",
+    adapter: "opencode",
+    origin: {
+      _tag: "legacy",
+    },
+    /** Name no adapter at all. */
+    layers: () => [],
+  },
+];
+
+/** Check which adapter a run records, keeps and recovers through. */
+function adapterBinding({
+  database,
+  migrateDatabase,
+  read,
+  step,
+  act,
+  approve,
+  settle,
+}: GuidedContext) {
+  /** Prepare a repository and a host that trusts exactly the supplied executors. */
+  async function boundHost(options: Options, ...entries: Registration<Executor>[]) {
+    const base = repository(options.directory, "approved");
+
+    const host = withExecutors(await operatorClient(options), ...entries);
+
+    await migrateDatabase();
+
+    return {
+      base,
+      host,
+    };
+  }
+
+  /** Launch a guided run on the supplied host. */
+  const start = (host: GuidedHost, proposal: unknown) =>
+    database().runPromise(startGuided(host, proposal));
+
+  /** Step until the run records the requested phase. */
+  async function advanceUntil(
+    host: GuidedHost,
+    ticket: Ticket,
+    phase: Progress["_tag"],
+  ): Promise<Ticket> {
+    const run = await read(host, ticket);
+
+    if (run.progress._tag === phase) {
+      return run.ticket;
+    }
+
+    return advanceUntil(host, await step(host, run.ticket), phase);
+  }
+
+  /** Count controlled and OpenCode effects together, so a substitute cannot hide. */
+  async function countEffects(controlled: ReturnType<typeof controlledRuntime>, service: Service) {
+    const operations = await database().runPromise(openCodeOperations);
+
+    return {
+      sessions: controlled.sessions(),
+      prompts: controlled.prompts(),
+      openCodeOperations: operations.length,
+      openCodeCalls: service.calls(),
+    };
+  }
+
+  /** The external counters match the permitted effects. */
+  function expectEffects(observed: typeof noEffects, expected: typeof noEffects) {
+    expect(observed).toEqual(expected);
+  }
+
+  /** The run records exactly the expected bindings. */
+  function expectBindings(observed: unknown, expected: object[]) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** The stored value is unchanged. */
+  function expectUnchanged(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  /** Fingerprint the registration that the run should have recorded. */
+  function fingerprint(host: GuidedHost, adapter: string) {
+    const registrations = [...host.executors.entries.values()];
+
+    /** Select the registration with the recorded name. */
+    function isRecorded(entry: Registration<Executor>) {
+      return entry.adapter === adapter;
+    }
+
+    return jsonDigest(registrations.find(isRecorded)?.identity());
+  }
+
+  /** Refuse each substitute host and leave the saved run, including its lease, as it was. */
+  async function expectSubstitutesBlocked(
+    host: GuidedHost,
+    ticket: Ticket,
+    substitutes: readonly GuidedHost[],
+  ) {
+    const saved = await read(host, ticket);
+
+    for (const substitute of substitutes) {
+      await expectTicketRejection(step(substitute, ticket), {
+        reason: "Drift",
+      });
+    }
+
+    expectUnchanged(await read(host, ticket), saved);
+  }
+
+  test(
+    "finish a guided run on a controlled executor without OpenCode",
+    /** The registered executor serves every runtime step of an unchanged guided route. */
+    async function replaceExecutor() {
+      await fixture(
+        /** Prepare, approve, resume and complete using only the controlled executor. */
+        async function deliverOnControlled(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const paused = await act(host, ready.ticket, "pause");
+
+          const resumed = await act(host, paused.ticket, "resume");
+
+          const done = await settle(host, resumed.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  for (const { source, adapter, origin, layers } of selections) {
+    test(
+      `record the adapter chosen by ${source}`,
+      /** The run saves its choice, origin and target before any external effect. */
+      async function recordChoice() {
+        await fixture(
+          /** Start one run and compare its saved binding with the registration. */
+          async function inspectBinding(service) {
+            const { options } = service;
+
+            const controlled = controlledRuntime();
+
+            const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+            const { base, host } = await boundHost(options, ...entries);
+
+            const first = await start(host, launch(base, 2, ...layers(base)));
+
+            expectBindings(first.definition.bindings, [
+              {
+                stage: "implement",
+                contract: agentContract,
+                adapter,
+                origin,
+                settings: fingerprint(host, adapter),
+              },
+            ]);
+
+            expectEffects(await countEffects(controlled, service), noEffects);
+          },
+        );
+      },
+      60000,
+    );
+  }
+
+  test(
+    "refuse an unusable adapter before any run, worktree or session",
+    /** Unknown and incompatible choices fail closed, and only the agent stage accepts a choice. */
+    async function refuseUnusableChoice() {
+      await fixture(
+        /** Offer each refused launch and verify that nothing was created. */
+        async function launchRefused(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const outdated = withExecutors(host, openCodeExecutor(options), {
+            ...controlled.executor(),
+            contract: {
+              ...agentContract,
+              version: "2",
+            },
+          });
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          for (const [target, layer] of [
+            [host, stageAdapter(base, "implement", "missing")],
+            [host, runtimeDefault("missing")],
+            [outdated, stageAdapter(base, "implement", "controlled")],
+            [outdated, runtimeDefault("controlled")],
+          ] as const) {
+            await expectRunRejection(start(target, launch(base, 2, layer)), {
+              reason: "Invalid",
+            });
+          }
+
+          for (const id of ["plan", "approve", "review"]) {
+            const proposal = launch(base, 2, stageAdapter(base, id, "controlled"));
+
+            await expectRejectedKey(start(host, proposal), "adapter");
+          }
+
+          expectUnchanged(await database().runPromise(storedLaunches), []);
+
+          expectUnchanged((await database().runPromise(receipts)).journal, []);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Decoding names the rejected key. */
+  async function expectRejectedKey(observed: Promise<Run>, key: string) {
+    await expect(observed).rejects.toThrow(key);
+  }
+
+  test(
+    "return the original run for a repeated pre-upgrade start",
+    /** A start receipt replayed after the upgrade must not turn stale or rewrite its run. */
+    async function replayLegacyStart() {
+      await fixture(
+        /** Store a run without bindings, then submit the same proposal through the host. */
+        async function repeatLegacyStart({ options }) {
+          const { base, host } = await boundHost(options, openCodeExecutor(options));
+
+          const registration = legacyRegistration(host.project, options);
+
+          const definition = legacyDefinition(launch(base), registration);
+
+          const original = await database().runPromise(
+            beginGuided(definition, host.authorize, host.authority),
+          );
+
+          const bytes = JSON.stringify(definition);
+
+          const repeated = await start(host, launch(base));
+
+          expectUnchanged(repeated, original);
+
+          expectUnchanged(await database().runPromise(storedLaunches), [
+            {
+              definition: bytes,
+              digest: sha256(bytes),
+            },
+          ]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "block a removed or retargeted adapter without a substitute",
+    /** The saved binding blocks both before allocation and before dispatch. */
+    async function blockWithdrawnAdapter() {
+      await fixture(
+        /** Withdraw the adapter at two phases, then finish on the original registration. */
+        async function withdrawAdapter(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const moved = controlled.executor({
+            endpoint: "controlled://moved",
+          });
+
+          const substitutes = [
+            withService(host, options),
+            withExecutors(host, openCodeExecutor(options), moved),
+          ];
+
+          const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          await expectSubstitutesBlocked(host, ready.ticket, substitutes);
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+
+          const send = await advanceUntil(host, ready.ticket, "send");
+
+          await expectSubstitutesBlocked(host, send, substitutes);
+
+          expectEffects(await countEffects(controlled, service), attachedOnly);
+
+          const done = await settle(host, send);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep a waiting run on its binding after the default is removed",
+    /** Edited settings select for new runs only; the waiting run never consults them again. */
+    async function editWhileWaiting() {
+      await fixture(
+        /** Start a second run without the default, then complete the first. */
+        async function removeDefault(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          const next = await start(host, nextLaunch(base));
+
+          expectBindings(next.definition.bindings, [
+            {
+              adapter: "opencode",
+              origin: {
+                _tag: "legacy",
+              },
+            },
+          ]);
+
+          const ready = await approve(options, first.ticket);
+
+          const done = await settle(host, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectUnchanged(done.definition.bindings, first.definition.bindings);
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  for (const { lost, before, saved } of [
+    {
+      lost: "session",
+      before: "open",
+      saved: "locate",
+    },
+    {
+      lost: "prompt",
+      before: "send",
+      saved: "observe",
+    },
+  ] as const) {
+    test(
+      `resolve a lost ${lost} reply through the saved adapter`,
+      /** The recorded intent is looked up, never repeated. */
+      async function recoverLostReply() {
+        await fixture(
+          /** Lose one reply, then finish the run and count its effects. */
+          async function recoverThroughBinding(service) {
+            const { options } = service;
+
+            const controlled = controlledRuntime();
+
+            const faulty = controlled.executor({
+              lose: lost,
+            });
+
+            const entries = [openCodeExecutor(options), faulty] as const;
+
+            const { base, host } = await boundHost(options, ...entries);
+
+            const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+            const ready = await approve(options, first.ticket);
+
+            const pending = await advanceUntil(host, ready.ticket, before);
+
+            await expectTicketRejection(step(host, pending), {
+              reason: "UnknownOutcome",
+            });
+
+            const recorded = await read(host, pending);
+
+            expectGuidedStage(recorded.progress._tag, saved);
+
+            const done = await settle(host, recorded.ticket);
+
+            expectGuidedStage(done.progress._tag, "succeeded");
+
+            expectEffects(await countEffects(controlled, service), oneDispatch);
+          },
+        );
+      },
+      60000,
+    );
+  }
+}
+
 /** Exercise approvals, crash recovery, verification, and external checkout ownership on PostgreSQL. */
 function verifyGuidedDelivery(fixture: DatabaseFixture) {
   const context = createGuidedContext(fixture);
@@ -2564,6 +3268,8 @@ function verifyGuidedDelivery(fixture: DatabaseFixture) {
   sessionOwnership(context);
 
   interruptRecovery(context);
+
+  adapterBinding(context);
 }
 
 postgresSuite("guided delivery", verifyGuidedDelivery);

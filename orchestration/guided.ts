@@ -24,7 +24,8 @@ export class GuidedWriter extends Context.Service<
   }
 >()("tessera/GuidedWriter") {}
 
-const required = ["loadSession", "dispatch", "observe", "requestCancellation"];
+/** List what implementation work needs from its executor. Launch records the same list in the binding. */
+export const agentCapabilities = ["loadSession", "dispatch", "observe", "requestCancellation"];
 
 /** All prompt capabilities must still be allowed at the submission fence. */
 export function canSubmit(capabilities: readonly string[]) {
@@ -33,7 +34,7 @@ export function canSubmit(capabilities: readonly string[]) {
     return capabilities.includes(name);
   }
 
-  return required.every(hasSubmissionCapability);
+  return agentCapabilities.every(hasSubmissionCapability);
 }
 
 /** Require observation while stopping, add cancellation for interrupts, and require all submission capabilities otherwise. */
@@ -46,7 +47,7 @@ function requirements(work: Work) {
     return ["observe"];
   }
 
-  return required;
+  return agentCapabilities;
 }
 
 /** A later policy can narrow access but cannot silently add checks to the approved plan. */

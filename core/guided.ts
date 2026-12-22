@@ -1,4 +1,5 @@
 import { Data, Schema as S } from "effect";
+import { Bindings } from "./binding.ts";
 import { Command, DomainEvent, OperationId } from "./vocabulary.ts";
 
 /** Derive guided launch identities from the start command. */
@@ -75,6 +76,8 @@ const snapshot = S.Struct({
         id: S.Literal("implement"),
         /** Assign the development harness to implementation work. */
         harness: S.Literal("development"),
+        /** Optionally name the agent executor for implementation work. */
+        adapter: S.optionalKey(text),
       }),
 
       /** Pair the test stage with the testing harness. */
@@ -83,6 +86,8 @@ const snapshot = S.Struct({
         id: S.Literal("test"),
         /** Select the testing harness for the fourth stage. */
         harness: S.Literal("testing"),
+        /** Optionally name the adapter for the check operation. */
+        adapter: S.optionalKey(text),
       }),
 
       /** Pair the final review stage with the review harness. */
@@ -95,7 +100,7 @@ const snapshot = S.Struct({
     ]),
   }),
 
-  /** Specify evaluation checks and the desired response length. */
+  /** Specify evaluation checks, the response length, and any executor selection settings. */
   values: S.Struct({
     /** List at least one evaluation check using distinct, nonblank names. */
     "evaluation.checks": names,
@@ -109,6 +114,15 @@ const snapshot = S.Struct({
       /** Request a detailed response from the workflow. */
       "detailed",
     ]),
+
+    /** Optionally name the default agent executor for a stage that names none. */
+    "runtime.adapter": S.optionalKey(text),
+
+    /** Optionally list capabilities the executor must declare beyond the stage's own needs. */
+    "runtime.requiredCapabilities": S.optionalKey(S.Array(text)),
+
+    /** Optionally list capabilities whose absence the binding records as a gap. */
+    "runtime.optionalCapabilities": S.optionalKey(S.Array(text)),
   }),
 
   /** Supply a paths section with no required entries. */
@@ -182,9 +196,15 @@ export const Launch = S.Struct({
 
   /** Supply the registration digest for the launch. */
   registration: digest,
+
+  /**
+   * Receive the adapter choices fixed at launch. An absent key marks a run recorded before bindings.
+   * Keep it last: the digest covers the serialized key order.
+   */
+  bindings: S.optionalKey(Bindings),
 });
 
-/** Receive the proposal and registration digest, optionally with a resolved external target. */
+/** Receive the proposal and registration digest, optionally with an external target and adapter bindings. */
 export type Launch = typeof Launch.Type;
 
 /** A ticket is valid at exactly one committed workflow cursor. */
