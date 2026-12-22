@@ -15,12 +15,15 @@ import {
 import type { Ticket } from "./core/guided.ts";
 import {
   answer,
+  changeDuringInsert,
   control,
+  type HeldTable,
   initial,
   listen,
   owner,
   approverSession,
   operatorSession,
+  sessionGrant,
   setup,
   start,
   waitForQuery,
@@ -796,26 +799,6 @@ const replayAfterRestart = Effect.fn(function* (prior: PriorRun) {
     persisted,
   };
 });
-
-/** Report the current grant and withdraw it permanently for just one client. */
-function sessionGrant() {
-  let granted = true;
-
-  /** Resolve the current session grant on every call. */
-  function allow() {
-    return granted;
-  }
-
-  /** Withdraw the grant without replacing the listener or its credential. */
-  function revoke() {
-    granted = false;
-  }
-
-  return {
-    allow,
-    revoke,
-  };
-}
 
 /** Lose session access during launch or configuration resolution. */
 function revokeDuringPreparation(binding: ClientSession): ClientSession {
@@ -3224,6 +3207,11 @@ function auditRevocation({ inDatabase }: ScenarioContext) {
   );
 
   test(
+    "withhold a committed launch when its late refusal cannot be recorded",
+    inDatabase(Effect.gen(failLaunchDenial)),
+  );
+
+  test(
     "hide a version conflict when access ends during its audit",
     inDatabase(Effect.gen(withholdVersion)),
   );
@@ -3495,46 +3483,6 @@ const conflictRevocations: readonly {
   },
 ];
 
-/** Table whose insert the scenario holds open while access ends. */
-type HeldTable =
-  /** Written before a release or a decision. */
-  | "tessera_audit"
-  /** Written last, after every grant check inside the transaction. */
-  | "tessera_client_commands";
-
-/**
- * Change state while one insert waits for this transaction, then commit and let it finish.
- * @param request - Request whose insert must reach the lock.
- * @param change - Change applied in this transaction only after the insert is waiting.
- * @param table - Table that receives the insert.
- * @returns An effect yielding the reply sent after the lock is released.
- */
-const changeDuringInsert = Effect.fn(function* <E, R, F, Q>(
-  request: Effect.Effect<Reply, E, R>,
-  change: Effect.Effect<unknown, F, Q>,
-  table: HeldTable,
-) {
-  const sql = yield* SqlClient.SqlClient;
-
-  /** Block inserts but keep reads available to the request. */
-  function* holdInsert() {
-    yield* sql`lock table ${sql(table)} in share mode`;
-
-    const pending = yield* Effect.forkScoped(request);
-
-    yield* waitForQuery("blocked");
-
-    yield* change;
-
-    return pending;
-  }
-
-  // Joining inside the transaction would wait on the lock held by this very client.
-  const pending = yield* sql.withTransaction(Effect.gen(holdInsert));
-
-  return yield* Fiber.join(pending);
-});
-
 /** Withdraw access while one insert waits, by default the audit entry. */
 function revokeDuringInsert<E, R>(
   request: Effect.Effect<Reply, E, R>,
@@ -3723,6 +3671,50 @@ function* withholdLaunch() {
   const committed = yield* counts;
 
   expectPersistedCounts(committed, launchOnly);
+
+  const api = yield* listen(binding);
+
+  const claimed = yield* api.start({
+    payload: start,
+  });
+
+  expectReceiptCursor(claimed, 1);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, launchOnly);
+}
+
+/** Fail the audit of a late refusal, then claim the committed ticket once writes and access return. */
+function* failLaunchDenial() {
+  const binding = yield* setup;
+
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`alter table tessera_audit add constraint reject_denied
+    check(result <> 'denied') not valid`;
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdrawSession(binding, grant.allow));
+
+  const refused = yield* revokeDuringInsert(
+    post(caller.server, "/v1/start", start),
+    grant.revoke,
+    "tessera_client_commands",
+  );
+
+  expectDenialReply(refused, unavailable);
+
+  const committed = yield* counts;
+
+  expectPersistedCounts(committed, launchOnly);
+
+  yield* sql`alter table tessera_audit drop constraint reject_denied`;
+
+  const next = yield* post(caller.server, "/v1/start", start);
+
+  expectDenialReply(next, forbidden);
 
   const api = yield* listen(binding);
 

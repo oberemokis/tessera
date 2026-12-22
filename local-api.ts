@@ -849,6 +849,24 @@ function isCommittedCancellation(
   return !("conflict" in outcome) && cancelsExecution(input);
 }
 
+/** Expected failure of a cleanup that starts after its cancellation has committed. */
+type CleanupError = Effect.Error<ReturnType<typeof reconcileCancellation>>;
+
+/** Reduce a failure to a fixed category, because its details may quote private state. */
+function cleanupCategory(error: CleanupError) {
+  return error instanceof Blocked ? error.reason : error._tag;
+}
+
+/** Leave the operator a record, because the caller may be refused without learning the cause. */
+function reportHeldLease({ executionId }: Command, error: CleanupError) {
+  return Effect.logError("Cancellation committed, but its external lease may still be held").pipe(
+    Effect.annotateLogs({
+      executionId,
+      failure: cleanupCategory(error),
+    }),
+  );
+}
+
 /** Release the external lease of a committed cancellation. Other outcomes leave the runtime alone. */
 const retireCancelled = Effect.fn(function* (
   access: SessionAccess,
@@ -859,7 +877,12 @@ const retireCancelled = Effect.fn(function* (
     return;
   }
 
-  yield* reconcileCancellation(access.session.guided, outcome);
+  /** Name the cancelled execution, which the failure itself may omit. */
+  function report(error: CleanupError) {
+    return reportHeldLease(input, error);
+  }
+
+  yield* reconcileCancellation(access.session.guided, outcome).pipe(Effect.tapError(report));
 });
 
 /** Expose only the category of an authorized collision. */

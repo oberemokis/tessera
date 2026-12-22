@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { Effect, Schedule, Schema as S, Struct } from "effect";
+import { Effect, Fiber, Schedule, Schema as S, Struct } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { HttpApiClient } from "effect/http-api";
 import { SqlClient } from "effect/sql";
@@ -241,3 +241,63 @@ export const waitForQuery = Effect.fn(function* (
 
   expectLockState(row, blocked);
 });
+
+/** Table whose insert the scenario holds open while access ends. */
+export type HeldTable =
+  /** Written before a release or a decision. */
+  | "tessera_audit"
+  /** Written last, after every grant check inside the transaction. */
+  | "tessera_client_commands";
+
+/**
+ * Change state while one insert waits for this transaction, then commit and let it finish.
+ * @param request - Request whose insert must reach the lock.
+ * @param change - Change applied in this transaction only after the insert is waiting.
+ * @param table - Table that receives the insert.
+ * @returns An effect yielding the reply sent after the lock is released.
+ */
+export const changeDuringInsert = Effect.fn(function* <A, E, R, F, Q>(
+  request: Effect.Effect<A, E, R>,
+  change: Effect.Effect<unknown, F, Q>,
+  table: HeldTable,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  /** Block inserts but keep reads available to the request. */
+  function* holdInsert() {
+    yield* sql`lock table ${sql(table)} in share mode`;
+
+    const pending = yield* Effect.forkScoped(request);
+
+    yield* waitForQuery("blocked");
+
+    yield* change;
+
+    return pending;
+  }
+
+  // Joining inside the transaction would wait on the lock held by this very client.
+  const pending = yield* sql.withTransaction(Effect.gen(holdInsert));
+
+  return yield* Fiber.join(pending);
+});
+
+/** Report the current grant and withdraw it permanently for just one client. */
+export function sessionGrant() {
+  let granted = true;
+
+  /** Resolve the current session grant on every call. */
+  function allow() {
+    return granted;
+  }
+
+  /** Withdraw the grant without replacing the listener or its credential. */
+  function revoke() {
+    granted = false;
+  }
+
+  return {
+    allow,
+    revoke,
+  };
+}

@@ -87,7 +87,10 @@ A terminal step records the external writer generation. After commit,
 Tessera releases that reservation and keeps the checkout and its files.
 Cancellation of submitted work waits for a terminal runtime observation.
 If cleanup was interrupted, run `stepGuided` on the committed terminal
-ticket again. A replay cannot release a replacement writer.
+ticket again. A replay cannot release a replacement writer. When cleanup
+fails after a cancellation through the API, the server logs an error with
+the execution ID and a failure category. The caller may only see a 403 or
+503, so watch for this entry.
 
 A crash inside a filesystem operation can also leave a `.lock` directory.
 In that case a replay stays blocked. Reconcile it offline:

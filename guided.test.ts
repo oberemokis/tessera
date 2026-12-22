@@ -1,10 +1,11 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Effect, type Redacted, type Result, Schedule } from "effect";
-import { constant } from "effect/Function";
+import { Effect, Logger, type Redacted, type Result, Schedule } from "effect";
+import { constant, identity } from "effect/Function";
 
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
+import type { Receipt } from "./api/operations.ts";
 import { expectWorkerExit } from "./workflow-assertions.ts";
 import { guidedWorkerExit, type GuidedCrash, workerExit } from "./workflow-fixture.ts";
 import { Blocked, type Progress, type Run, type Ticket } from "./core/guided.ts";
@@ -18,7 +19,7 @@ import {
   launch,
   repository,
 } from "./guided-fixture.ts";
-import { control, listen, owner } from "./local-api-fixture.ts";
+import { changeDuringInsert, control, listen, owner, sessionGrant } from "./local-api-fixture.ts";
 import type { Options } from "./runtime/opencode.ts";
 import { migrateOperations } from "./runtime/operations.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
@@ -1264,7 +1265,146 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
   function expectOriginalCancellationReply(observed: unknown, expected: unknown) {
     expect(observed).toEqual(expected);
   }
+
+  test(
+    "report a held external lease when access ends before a committed cancellation is cleaned up",
+    /** The caller may only learn that access ended, so the operator needs a separate record. */
+    async function reportHeldLease() {
+      await fixture(
+        /** End host access between commit and cleanup, then repeat the cancellation with access. */
+        async function endAccessBeforeCleanup(service) {
+          const run = await externalRun(service.options);
+
+          const grant = sessionGrant();
+
+          const { entries, capture } = capturedLogs();
+
+          /** Hold the receipt, which is written after every grant check inside the transaction. */
+          function revokeBeforeCommit(request: Cancellation) {
+            return changeDuringInsert(
+              Effect.flip(request),
+              Effect.sync(grant.revoke),
+              "tessera_client_commands",
+            );
+          }
+
+          const denied = await database().runPromise(
+            cancelThroughApi(run, grant.allow, revokeBeforeCommit).pipe(Effect.provide(capture)),
+          );
+
+          expectLostAccess(denied);
+
+          expectHeldLeaseReport(entries, run.open.executionId);
+
+          const conflict = await Effect.runPromise(Effect.flip(run.acquire));
+
+          expectCompetingLeaseConflict(conflict, {
+            _tag: "LeaseConflict",
+          });
+
+          const { ticket } = await database().runPromise(
+            cancelThroughApi(run, run.host.allow, identity),
+          );
+
+          expectGuidedStage((await read(run.host, ticket)).progress._tag, "cancelled");
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectSameCheckoutPath(next.path, run.path);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Cancel the open run through a host with the supplied grant. The listener opens before the send. */
+  function cancelThroughApi<A, E, R>(
+    run: ExternalRun,
+    allow: GuidedHost["allow"],
+    send: (request: Cancellation) => Effect.Effect<A, E, R>,
+  ) {
+    const binding = {
+      ...owner,
+      guided: {
+        ...run.host,
+        allow,
+      },
+      /** Leave the session grant in place, so only the host refuses. */
+      allow: () => true,
+      /** Cancellation needs no launch settings. */
+      prepare: () => Effect.void,
+    };
+
+    return Effect.gen(
+      /** Send one cancellation and close its listener. */
+      function* cancelRun() {
+        const api = yield* listen(binding);
+
+        const request = api.control({
+          payload: control(run.open, "cancel"),
+        });
+
+        return yield* send(request);
+      },
+    ).pipe(Effect.scoped);
+  }
+
+  /** Keep structured server entries instead of printing them. */
+  function capturedLogs() {
+    const entries: LogEntry[] = [];
+
+    /** Keep the message, level and annotations that an operator would see. */
+    function keepEntry(options: Logger.Options<unknown>) {
+      const { level, message, annotations } = Logger.formatStructured.log(options);
+
+      entries.push({
+        level,
+        message,
+        annotations,
+      });
+    }
+
+    return {
+      entries,
+      capture: Logger.layer([Logger.make(keepEntry)]),
+    };
+  }
+
+  /** The former caller learns only that access was refused. */
+  function expectLostAccess(observed: unknown) {
+    expect(observed).toMatchObject({
+      _tag: "Forbidden",
+      message: "",
+    });
+  }
+
+  /** Require one entry naming the execution and failure category, with no other detail. */
+  function expectHeldLeaseReport(observed: readonly LogEntry[], executionId: string) {
+    expect(observed).toEqual([
+      {
+        level: "ERROR",
+        message: "Cancellation committed, but its external lease may still be held",
+        annotations: {
+          executionId,
+          failure: "Denied",
+        },
+      },
+    ]);
+  }
 }
+
+/** One control request that a scenario can delay or invert. */
+type Cancellation = Effect.Effect<typeof Receipt.Type, unknown>;
+
+/** Part of a server log entry that an operator can act on. */
+type LogEntry = {
+  /** Severity that an operator can filter by. */
+  level: string;
+  /** Fixed text without details of the failure. */
+  message: unknown;
+  /** Named values attached to the entry. */
+  annotations: Record<string, unknown>;
+};
 
 /** Hold the writer through submission, rollback and corrective edits. */
 function checkoutSubmission({
