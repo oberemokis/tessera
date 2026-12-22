@@ -466,18 +466,6 @@ function recallOperation({ operations }: GuidedHost, { bindings = [] }: Launch) 
   return Result.mapError(Result.gen(recallSaved), reportBindingDrift);
 }
 
-/** Require everything the next step may use: the executor always, the tool unless the run is stopping. */
-const requireBindings = Effect.fn(function* (host: GuidedHost, { definition, progress }: Run) {
-  yield* Effect.fromResult(recallExecutor(host, definition));
-
-  // A stopping run starts no check, so a removed tool must not keep its session from draining.
-  if (stopping(progress)) {
-    return;
-  }
-
-  yield* Effect.fromResult(recallOperation(host, definition));
-});
-
 /** Decode and return the run key only with explicit permission for the action. */
 const access = Effect.fn(function* (host: GuidedHost, input: unknown, action: Action) {
   const key = yield* S.decodeUnknownEffect(Key)(input);
@@ -762,14 +750,29 @@ function archive(project: Project, lease: Lease) {
   });
 }
 
+/** Pair the policy that one step decides with and the revision it was read under. */
+type CurrentPolicy = {
+  /** Supply the policy that every decision of the step uses. */
+  readonly policy: Policy;
+
+  /** Supply the authorization revision read before the policy and the authority behind it. */
+  readonly revision: bigint;
+};
+
 /** Require cancellation access when stopping; otherwise recheck authority and enforce current policy. */
 const currentPolicy = Effect.fn(function* (host: GuidedHost, run: Run) {
   const { ticket, progress, definition } = run;
 
+  // Read the revision first, so a change during any later read makes it outdated.
+  const revision = host.authorizationRevision();
+
   if (stopping(progress)) {
     yield* access(host, ticket, "cancel");
 
-    return host.policy();
+    return {
+      policy: host.policy(),
+      revision,
+    } satisfies CurrentPolicy;
   }
 
   // Persist any revocation even when the current policy also blocks the step.
@@ -782,7 +785,29 @@ const currentPolicy = Effect.fn(function* (host: GuidedHost, run: Run) {
     return yield* denied;
   }
 
-  return policy;
+  return {
+    policy,
+    revision,
+  } satisfies CurrentPolicy;
+});
+
+/** Require everything the next step may use, and return the policy it must decide with. */
+const admitStep = Effect.fn(function* (host: GuidedHost, run: Run) {
+  const { definition, progress } = run;
+
+  yield* Effect.fromResult(recallExecutor(host, definition));
+
+  // Recheck authority before the tool, so a removed tool cannot keep a revocation from being saved.
+  const current = yield* currentPolicy(host, run);
+
+  // A stopping run starts no check, so a removed tool must not keep its session from draining.
+  if (stopping(progress)) {
+    return current;
+  }
+
+  yield* Effect.fromResult(recallOperation(host, definition));
+
+  return current;
 });
 
 /** Reject any verdict on a workspace other than the one the check started against. */
@@ -944,19 +969,29 @@ function promptRefusal(host: GuidedHost, run: Run, attempt: number, revision: bi
     return "policy" as const;
   }
 
-  // Authority and capabilities must have been valid together across checkout inspection.
+  // Authority and capabilities must have been valid together from negotiation to this claim.
   return host.authorizationRevision() === revision ? undefined : ("stale" as const);
 }
 
-/** Claim pending prompts subject to authority, checkout, policy, and authorization revision checks. */
-const claimPrompt = Effect.fn(function* (host: GuidedHost, run: Run, lease: Lease) {
+/**
+ * Claim pending prompts subject to authority, checkout, policy, and authorization revision checks.
+ * @param host Host whose current authority and policy decide the claim.
+ * @param run Run whose pending prompt is claimed.
+ * @param lease Checkout that the prompt will work in.
+ * @param revision Authorization revision that the prompt was negotiated under.
+ * @returns An effect yielding whether the prompt may be sent.
+ */
+const claimPrompt = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  lease: Lease,
+  revision: bigint,
+) {
   if (run.progress._tag !== "send") {
     return false;
   }
 
   const { attempt } = run.progress;
-
-  const revision = host.authorizationRevision();
 
   const inspect = canAdvance(host, run)
     ? checkTarget(host, run, lease, attempt)
@@ -965,19 +1000,25 @@ const claimPrompt = Effect.fn(function* (host: GuidedHost, run: Run, lease: Leas
   return yield* claimGuided(run.ticket, host.authority, {
     inspect,
 
-    /** Reassess prompt refusal using the authorization revision captured before checkout inspection. */
+    /** Reassess prompt refusal using the authorization revision captured before negotiation. */
     refusal: () => promptRefusal(host, run, attempt, revision),
   });
 });
 
 /** Claim the prompt using the supplied SQL client, treating failures as unknown outcomes. */
-function submissionGuard(host: GuidedHost, run: Run, lease: Lease, sql: SqlClient.SqlClient) {
+function submissionGuard(
+  host: GuidedHost,
+  run: Run,
+  lease: Lease,
+  revision: bigint,
+  sql: SqlClient.SqlClient,
+) {
   /** Report an unknown runtime outcome when the prompt claim fails. */
   function reportUnknownClaimOutcome() {
     return unknownOutcome;
   }
 
-  return claimPrompt(host, run, lease).pipe(
+  return claimPrompt(host, run, lease, revision).pipe(
     Effect.provideService(SqlClient.SqlClient, sql),
     Effect.mapError(reportUnknownClaimOutcome),
   );
@@ -1022,7 +1063,7 @@ const runSession = Effect.fn(function* (
   run: Run,
   work: RuntimeWork,
   lease: Lease,
-  policy: Policy,
+  { policy, revision }: CurrentPolicy,
 ) {
   yield* withActiveCheckout(
     host.project,
@@ -1044,12 +1085,20 @@ const runSession = Effect.fn(function* (
     workspace: lease.identity,
   };
 
-  const layer = executor.implementation.bind(place, submissionGuard(host, run, lease, sql));
+  const permit = submissionGuard(host, run, lease, revision, sql);
+
+  const layer = executor.implementation.bind(place, permit);
+
+  /** Authority, access and policy are still those that this step was admitted with. */
+  function isCurrent() {
+    return host.authorizationRevision() === revision;
+  }
 
   const terms = {
     needs: binding,
     support: executor.support,
     granted: policy.capabilities,
+    isCurrent,
   };
 
   return yield* advanceRuntime(run, work, terms).pipe(
@@ -1059,7 +1108,12 @@ const runSession = Effect.fn(function* (
 });
 
 /** Capture revisions, verify work, or advance sessions; treat ongoing checks as uncertain. */
-const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work, policy: Policy) {
+const advanceWork = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  work: Work,
+  current: CurrentPolicy,
+) {
   const lease = restoreLease(run.definition, work.lease);
 
   switch (work._tag) {
@@ -1073,7 +1127,7 @@ const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work,
     case "verify":
       return yield* verify(host, run, work, lease);
     default:
-      return yield* runSession(host, run, work, lease, policy);
+      return yield* runSession(host, run, work, lease, current);
   }
 });
 
@@ -1082,7 +1136,7 @@ const startWork = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   grant: Work["grant"],
-  policy: Policy,
+  { policy }: CurrentPolicy,
 ) {
   const { binding, executor } = yield* Effect.fromResult(recallExecutor(host, run.definition));
 
@@ -1113,14 +1167,12 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
   }
 
   // Check before allocation: a run without its executor or tool must not gain a worktree.
-  yield* requireBindings(host, run);
-
-  const policy = yield* currentPolicy(host, run);
+  const current = yield* admitStep(host, run);
 
   const next =
     progress._tag === "ready"
-      ? yield* startWork(host, run, progress.grant, policy)
-      : yield* advanceWork(host, run, progress, policy);
+      ? yield* startWork(host, run, progress.grant, current)
+      : yield* advanceWork(host, run, progress, current);
 
   yield* retireCommitted(host, next);
 

@@ -58,6 +58,10 @@ identity without secrets. Launch selects one executor for each agent stage and
 saves the binding. Later steps recall it and refuse a missing or changed adapter
 without trying another.
 
+A withdrawn admission, an expired deadline or an ended execution stops a harness
+run even while a tool, another stage's executor or a native grant is missing. The
+pending agent stage's own executor must still be available to drain it.
+
 An executor that keeps operation records supplies a store with its tables,
 migration, schema check and reads. Launch checks only the selected executor's
 store and records nothing if the check fails. [Restore](../state/recovery.md)

@@ -24,6 +24,10 @@ const invalid = new HarnessBlocked({
   reason: "Invalid",
 });
 
+const denied = new HarnessBlocked({
+  reason: "Denied",
+});
+
 /** Supply the harness plan, its registration string, and the executors and tools chosen at launch. */
 const Definition = S.Struct({
   /** Supply the execution plan that defines the harness reservation tree. */
@@ -223,10 +227,12 @@ export const beginHarness = Effect.fn(function* (
   );
 });
 
-/** Supply a callback that allows, denies, or stops work based on run state. */
-type Guard = (run: HarnessRun) =>
+/** Supply a callback that allows, holds, denies, or stops work based on run state. */
+export type Guard = (run: HarnessRun) =>
   /** Permit the requested move unless execution status requires cancellation. */
   | "allow"
+  /** Refuse the move, but let an expired deadline or an ended execution stop the run. */
+  | "hold"
   /** Reject the requested move with a denial. */
   | "deny"
   /** Request cancellation instead of the move unless stopping has already begun. */
@@ -295,18 +301,34 @@ function cancellationMove(): Move {
   };
 }
 
+/** Report whether the computed progress ends a run that had no stop recorded. */
+function recordsStop({ progress }: HarnessRun, next: ReturnType<typeof moveHarness>) {
+  // An incompatible move computes no progress, so it cannot record a stop.
+  const stop = next?.stop ?? null;
+
+  return progress.stop === null && stop !== null;
+}
+
 /** Evaluate the guard only for a current ticket, then commit a real change at the database time. */
 function* advanceLocked(run: HarnessRun, running: boolean, move: Move, guard: Guard) {
   const decision = guard(run);
   if (decision === "deny") {
-    return yield* new HarnessBlocked({
-      reason: "Denied",
-    });
+    return yield* denied;
   }
 
   const action = nextMove(running, decision, run, move);
 
   const next = moveHarness(run, action, yield* clock);
+
+  /** The guard holds the run, and this move does not end it. */
+  function isHeld() {
+    return decision === "hold" && !recordsStop(run, next);
+  }
+
+  if (isHeld()) {
+    return yield* denied;
+  }
+
   if (!next) {
     return yield* invalid;
   }

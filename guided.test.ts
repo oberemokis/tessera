@@ -1,6 +1,15 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Effect, Logger, type Redacted, Result, Schedule, Schema as S } from "effect";
+import {
+  Context,
+  Effect,
+  Layer as ServiceLayer,
+  Logger,
+  type Redacted,
+  Result,
+  Schedule,
+  Schema as S,
+} from "effect";
 import { constant, identity } from "effect/Function";
 
 import { SqlClient, type SqlConnection } from "effect/sql";
@@ -44,6 +53,7 @@ import {
 import { changeDuringInsert, control, listen, owner, sessionGrant } from "./local-api-fixture.ts";
 import { openCodeExecutor, type Options } from "./runtime/opencode.ts";
 import { migrateOperations } from "./runtime/operations.ts";
+import { AgentRuntime } from "./runtime/runtime.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
@@ -2888,6 +2898,41 @@ function granting(host: GuidedHost, grants: ReadonlySet<string>): GuidedHost {
   };
 }
 
+/** Hold one grant that a case can withdraw, moving the authorization revision with it. */
+function revocable(host: GuidedHost, name: string) {
+  const grants = new Set([name]);
+
+  let revision = 0n;
+
+  /** Withdraw the grant and advance the revision together. */
+  function withdraw() {
+    grants.delete(name);
+
+    revision += 1n;
+  }
+
+  /** Return the grant and advance the revision together. */
+  function restore() {
+    grants.add(name);
+
+    revision += 1n;
+  }
+
+  /** Report the revision of the grants now held. */
+  function authorizationRevision() {
+    return revision;
+  }
+
+  return {
+    host: {
+      ...granting(host, grants),
+      authorizationRevision,
+    },
+    withdraw,
+    restore,
+  };
+}
+
 /** Report whether a prompt enabled the usage report. */
 function enablesReport(enabled: readonly string[]) {
   return enabled.includes(usageReportName);
@@ -3036,6 +3081,17 @@ function movedTool(entry: Registration<Bound>): Registration<Bound> {
   };
 }
 
+/** Keep the service identity but have the tool claim another capability. */
+function repurposedTool(entry: Registration<Bound>): Registration<Bound> {
+  return {
+    ...entry,
+    implementation: {
+      ...entry.implementation,
+      capability: "repurposed",
+    },
+  };
+}
+
 /** Accept a call and never answer it. */
 function neverAnswer() {
   return Effect.never;
@@ -3069,6 +3125,101 @@ const testStageOrigin = {
   from: ["run:stage.jsonc"],
 };
 
+/** Report that the run's approver assignment now names another actor. */
+function reassigned(host: GuidedHost): GuidedHost {
+  /** Replace the assigned approver in the live scope before resolving authority. */
+  const authority: GuidedHost["authority"] = (scope, event) =>
+    host.authority(
+      {
+        ...scope,
+        approverId: scope.actorId,
+      },
+      event,
+    );
+
+  return {
+    ...host,
+    authority,
+  };
+}
+
+/** Apply the queued change after negotiation, just before the next submission claim. */
+function changingAtClaim(
+  registration: Registration<Executor>,
+  changes: (() => void)[],
+): Registration<Executor> {
+  const { bind } = registration.implementation;
+
+  /** Bind the original services with a permit that first applies the queued change. */
+  function bindChanging(...[place, permit]: Parameters<Executor["bind"]>) {
+    /** Apply at most one queued change. */
+    function applyChange() {
+      changes.shift()?.();
+    }
+
+    return bind(place, Effect.andThen(Effect.sync(applyChange), permit));
+  }
+
+  return {
+    ...registration,
+    implementation: {
+      ...registration.implementation,
+      bind: bindChanging,
+    },
+  };
+}
+
+/** Apply the queued change while a probe answers, after the step has read its policy. */
+function changingAtProbe(
+  registration: Registration<Executor>,
+  changes: (() => void)[],
+): Registration<Executor> {
+  const { bind } = registration.implementation;
+
+  /** Bind the original services and replace only their probe. */
+  function bindChanging(...[place, permit]: Parameters<Executor["bind"]>) {
+    const bound = bind(place, permit);
+
+    /** Wrap the bound probe so that it applies at most one queued change. */
+    const services = Effect.gen(function* () {
+      const context = yield* ServiceLayer.build(bound);
+
+      const { probe } = Context.get(context, AgentRuntime);
+
+      /** Answer as the original runtime does, after applying the queued change. */
+      function probeAfterChange(...request: Parameters<typeof probe>) {
+        /** Apply at most one queued change. */
+        function applyChange() {
+          changes.shift()?.();
+        }
+
+        return Effect.andThen(Effect.sync(applyChange), probe(...request));
+      }
+
+      return Context.add(context, AgentRuntime, {
+        probe: probeAfterChange,
+      });
+    });
+
+    return ServiceLayer.effectContext(services);
+  }
+
+  return {
+    ...registration,
+    implementation: {
+      ...registration.implementation,
+      bind: bindChanging,
+    },
+  };
+}
+
+/** Read the status of every stored approval. */
+const approvalStatuses = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select status from tessera_approvals`;
+});
+
 /** Check which adapter a run records, keeps and recovers through. */
 function adapterBinding({
   database,
@@ -3079,6 +3230,7 @@ function adapterBinding({
   act,
   approve,
   settle,
+  denials,
 }: GuidedContext) {
   /** Prepare a repository and a host that trusts exactly the supplied executors. */
   async function boundHost(options: Options, ...entries: Registration<Executor>[]) {
@@ -3150,6 +3302,13 @@ function adapterBinding({
     }
 
     return jsonDigest(registrations.find(isRecorded)?.identity());
+  }
+
+  /** Fingerprint a sample tool from its contract and its service identity. */
+  function toolFingerprint(adapter: string) {
+    const { id, version, capability } = countedDigest(builtinDigest).registration.implementation;
+
+    return jsonDigest([id, version, capability, adapter]);
   }
 
   /** Refuse each substitute host and leave the saved run, including its lease, as it was. */
@@ -3740,6 +3899,116 @@ function adapterBinding({
   );
 
   test(
+    "send nothing when an optional grant is revoked while the submission is claimed",
+    /** The prompt was negotiated with the grant, so its claim must not outlive that grant. */
+    async function revokeAtClaim() {
+      await fixture(
+        /** Withdraw the grant between negotiation and claim, then finish without it. */
+        async function revokeThenDeliver(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const changes: (() => void)[] = [];
+
+          const extended = controlled.executor({
+            extension: true,
+          });
+
+          const { base, host } = await boundHost(options, changingAtClaim(extended, changes));
+
+          const granted = revocable(host, usageReportName);
+
+          const needs = controlledNeeding({
+            optionalCapabilities: [usageReportName],
+          });
+
+          const ready = await approvedRun(options, granted.host, base, needs);
+
+          const send = await advanceUntil(granted.host, ready.ticket, "send");
+
+          changes.push(granted.withdraw);
+
+          await expectTicketRejection(step(granted.host, send), {
+            _tag: "RuntimeFailure",
+            reason: "Denied",
+          });
+
+          expectEffects(await countEffects(controlled, service), attachedOnly);
+
+          expectGuidedStage((await read(granted.host, send)).progress._tag, "send");
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason: "stale",
+            },
+          ]);
+
+          const done = await settle(granted.host, send);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+
+          expectReportEnabled(controlled.enabled(), [false]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "open no session when the preparation grant is revoked during the probe",
+    /** The probe can take long enough for the grant that admitted it to disappear. */
+    async function revokeDuringProbe() {
+      await fixture(
+        /** Withdraw the grant while the open step probes, then restore it and finish. */
+        async function revokeThenRestore(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const changes: (() => void)[] = [];
+
+          const unproven = controlled.executor({
+            unverified: ["usage"],
+          });
+
+          const { base, host } = await boundHost(options, changingAtProbe(unproven, changes));
+
+          const granted = revocable(granting(host, new Set(["usage"])), "prepareSession");
+
+          const ready = await approvedRun(options, granted.host, base, needsUsage);
+
+          const open = await advanceUntil(granted.host, ready.ticket, "open");
+
+          const saved = await read(granted.host, open);
+
+          changes.push(granted.withdraw);
+
+          await expectTicketRejection(step(granted.host, open), {
+            reason: "Denied",
+          });
+
+          expectUnchanged(await read(granted.host, open), saved);
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+
+          granted.restore();
+
+          const done = await settle(granted.host, open);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
     "send nothing while the session has not proven the requirement",
     /** Admission to a session is not readiness to send. */
     async function withholdUnprovenPrompt() {
@@ -3968,7 +4237,7 @@ function adapterBinding({
               contract: digestContract,
               adapter: row.tool,
               origin: row.toolOrigin,
-              settings: jsonDigest([row.tool]),
+              settings: toolFingerprint(row.tool),
             },
           ]);
 
@@ -4084,6 +4353,7 @@ function adapterBinding({
             host,
             withOperations(host, [digest.webcrypto], "webcrypto-digest"),
             withOperations(host, [movedTool(digest.builtin), digest.webcrypto]),
+            withOperations(host, [repurposedTool(digest.builtin), digest.webcrypto]),
           ];
 
           const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
@@ -4112,6 +4382,63 @@ function adapterBinding({
           expectGuidedStage(done.progress._tag, "succeeded");
 
           expectUnchanged(results, [digestOutput]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      phase: "ready",
+      effects: noEffects,
+    },
+    {
+      phase: "send",
+      effects: attachedOnly,
+    },
+  ] as const)(
+    "record a revoked approval at $phase although the tool was removed too",
+    /** A missing tool must not hide that the approval no longer holds. */
+    async function recordRevocationBesideDrift({ phase, effects }) {
+      await fixture(
+        /** Remove the tool and reassign the approver together, then step once. */
+        async function revokeWithoutTool(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const operated = withOperations(host, digest.entries, "builtin-digest");
+
+          const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const pending = await advanceUntil(operated, ready.ticket, phase);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          // The bare host has no operations, so the saved tool is gone as well.
+          await expectTicketRejection(step(reassigned(host), pending), {
+            reason: "Denied",
+          });
+
+          expectUnchanged(await database().runPromise(approvalStatuses), [
+            {
+              status: "revoked",
+            },
+          ]);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), effects);
         },
       );
     },

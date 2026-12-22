@@ -182,14 +182,36 @@ function draining(work: Pending): Progress {
   };
 }
 
+/** Save the lookup boundary for a new session, unless authorization changed while the probe ran. */
+const recordOpening = Effect.fn(function* (run: Run, work: SessionStart, { isCurrent }: Terms) {
+  // An earlier step already started creation, and looking for its session opens nothing new.
+  if (work._tag !== "open") {
+    return run;
+  }
+
+  const writer = yield* GuidedWriter;
+
+  // Refuse before saving: once the cursor moves to lookup, no later step could create the session.
+  if (!isCurrent()) {
+    return yield* denied;
+  }
+
+  return yield* writer.save(run.ticket, locating(work));
+});
+
 /** Create or locate the session, saving it for dispatch or blocking if unavailable. */
-const startSession = Effect.fn(function* (run: Run, work: SessionStart, target: Target) {
+const startSession = Effect.fn(function* (
+  run: Run,
+  work: SessionStart,
+  target: Target,
+  terms: Terms,
+) {
   const writer = yield* GuidedWriter;
 
   const sessions = yield* Sessions;
 
   // Once creation starts, even a missing handle must go through lookup.
-  const pending = work._tag === "open" ? yield* writer.save(run.ticket, locating(work)) : run;
+  const pending = yield* recordOpening(run, work, terms);
 
   const session =
     work._tag === "open" ? yield* sessions.create(target) : yield* sessions.locate(target);
@@ -289,8 +311,11 @@ type Terms = {
   /** Supply how the recorded adapter prepares a session. */
   readonly support: Pick<Support, "preparation">;
 
-  /** List every name that policy grants now, including session preparation. */
+  /** List every name that policy granted when the step was admitted, including session preparation. */
   readonly granted: readonly string[];
+
+  /** Report whether authorization is unchanged since `granted` was read. Only opening a session asks. */
+  readonly isCurrent: () => boolean;
 };
 
 /** A failed request never rolls the durable cursor back to a dispatchable phase. */
@@ -316,7 +341,7 @@ export const advanceRuntime = Effect.fn(function* (run: Run, work: RuntimeWork, 
       return yield* denied;
     }
 
-    return yield* startSession(run, work, target);
+    return yield* startSession(run, work, target, terms);
   }
 
   // The session now exists, so anything it has not proven stays unavailable.

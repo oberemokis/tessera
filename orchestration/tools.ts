@@ -6,6 +6,8 @@ import {
   type BindingFailure,
   type BindingRequest,
   type Named,
+  type Place,
+  type Registration,
   type Registry,
 } from "../runtime/adapters.ts";
 
@@ -612,7 +614,12 @@ export type Operations = {
   /** Supply the default implementation for stages that name none. Only launch consults it. */
   readonly fallback?: Named;
 
-  /** Decide each call from tool metadata and parsed input. Binding and recall never ask it. */
+  /**
+   * Decide each call from tool metadata and parsed input. Binding and recall never ask it.
+   * The call learns neither the run nor the stage, so a grant covers every run this host serves.
+   * When those runs have different rights, a harness host's `admit` must inspect each stage's
+   * `needs` and `tool`.
+   */
   readonly authorize: Stage["authorize"];
 };
 
@@ -666,6 +673,34 @@ function requirePure(tool: Bound): Result.Result<Bound, ToolFailure> {
   );
 }
 
+/** Identify a tool by what authorization sees as well as by its service, so neither can change unnoticed. */
+function identifiedTool(registration: Registration<Bound>): Registration<Bound> {
+  const { id, version, capability } = registration.implementation;
+
+  /** List the tool's own metadata before its service. Saved fingerprints depend on this order. */
+  function identity(place?: Place) {
+    return [id, version, capability, ...registration.identity(place)];
+  }
+
+  return {
+    ...registration,
+    identity,
+  };
+}
+
+/** Offer the host's tools under the identity that binding records and recall compares. */
+function identifiedTools({ registry: { entries } }: Operations): Registry<Bound> {
+  const identified = new Map<string, Registration<Bound>>();
+
+  for (const [key, registration] of entries) {
+    identified.set(key, identifiedTool(registration));
+  }
+
+  return {
+    entries: identified,
+  };
+}
+
 /**
  * Return the tool a saved binding names, without calling it or consulting the host's default.
  * A missing, changed or impure tool fails without a substitute.
@@ -676,7 +711,7 @@ export function recallTool(
 ): Result.Result<Bound, ToolRefusal> {
   /** Check the recorded identity first, then whether the tool is still safe to repeat. */
   function* recallPure() {
-    const { implementation } = yield* recallBinding(operations.registry, saved);
+    const { implementation } = yield* recallBinding(identifiedTools(operations), saved);
 
     return yield* requirePure(implementation);
   }
@@ -694,7 +729,7 @@ export function bindTool(
 ): Result.Result<Binding, ToolRefusal> {
   /** Record the choice only if later steps could recall it. */
   function* bindPure() {
-    const binding = yield* resolveBinding(operations.registry, {
+    const binding = yield* resolveBinding(identifiedTools(operations), {
       ...request,
       ...defaultTool(operations),
       required: [],

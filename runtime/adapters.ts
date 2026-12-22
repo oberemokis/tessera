@@ -480,18 +480,19 @@ export const checkStore = Effect.fn(function* ({ implementation }: Registration<
   yield* sql.withTransaction(operationStore.check);
 });
 
-/** Read the execution's operations from every registered store, keyed by the adapter that owns them. */
+/** Read the execution's operations from every registered store, keyed by the registered adapter name. */
 export const savedOperations = Effect.fn(function* (
   executors: Registry<Executor>,
   key: ExecutionKey,
 ) {
   const records = new Map<string, readonly SavedOperation[]>();
 
-  for (const { implementation } of executors.entries.values()) {
+  for (const { adapter, implementation } of executors.entries.values()) {
     const operationStore = implementation.store;
 
     if (operationStore) {
-      records.set(operationStore.adapter, yield* operationStore.read(key));
+      // Two executors may share a store name, and the later one would hide the other's records.
+      records.set(adapter, yield* operationStore.read(key));
     }
   }
 

@@ -4114,10 +4114,207 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     60000,
   );
 
-  /** Refuse the plan under current policy. */
-  function refuseAdmission() {
-    return false;
-  }
+  test.each([
+    {
+      ending: "the deadline passes",
+      condition: "expiry",
+      stop: "timeout",
+    },
+    {
+      ending: "the execution ends",
+      condition: "outer",
+      stop: "cancelled",
+    },
+  ] as const)(
+    "stop and drain a run whose required native grant was revoked when $ending",
+    /** A revoked grant holds a live run, but cannot keep an ended run from stopping. */
+    async function stopAfterRevocation({ condition, stop }) {
+      await fixture(
+        /** Revoke after submission, end the run, then drain the original session. */
+        async function drainEndedRun(service) {
+          const { controlled, native, host } = grantedHost(service.options, {
+            unverified: ["usage"],
+          });
+
+          await start(neededPlan(usageNeeds), host);
+
+          const observing = await until(host, "observe");
+
+          native.delete("usage");
+
+          await database().runPromise(stopCondition(condition));
+
+          const stopping = await step(observing.ticket, host);
+
+          expectHarnessState(await read(host), {
+            ticket: stopping,
+            status: "stopping",
+            progress: {
+              stop,
+            },
+          });
+
+          expectHarnessState(await until(host, stop), {
+            spent: 1,
+            output: null,
+          });
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "stop a refused run without its later executor, but hold it without its pending one",
+    /** Stopping needs only the pending agent's executor, and nothing substitutes for it. */
+    async function stopWithoutLaterExecutor() {
+      await fixture(
+        /** Refuse admission during the first agent's observation on each reduced host. */
+        async function refuseOnReducedHosts(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          // The first stage chooses the controlled runtime, and the second keeps OpenCode.
+          const input = pairedPlan(
+            {
+              adapter: "controlled",
+            },
+            {},
+          );
+
+          await start(input, host);
+
+          const observing = await until(host, "observe");
+
+          const withoutPending = {
+            ...withExecutors(host, openCodeExecutor(options)),
+            admit: refuseAdmission,
+          };
+
+          await expectSubstitutesDenied(observing.ticket, [withoutPending]);
+
+          const withoutLater = {
+            ...withExecutors(host, controlled.executor()),
+            admit: refuseAdmission,
+          };
+
+          const stopping = await step(observing.ticket, withoutLater);
+
+          expectHarnessState(await read(withoutLater), {
+            ticket: stopping,
+            status: "stopping",
+            progress: {
+              stop: "cancelled",
+            },
+          });
+
+          const done = await until(withoutLater, "cancelled");
+
+          expectHarnessState(done, {
+            spent: 1,
+            output: null,
+          });
+
+          expectHarnessAttempts(done.progress.attempts, [
+            {
+              _tag: "done",
+              stageId: "STAGE-first",
+              stopped: "cancelled",
+            },
+          ]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "send nothing when an optional native grant is revoked while the submission is claimed",
+    /** A name negotiated as enabled must still be granted when the prompt is claimed. */
+    async function revokeOptionalGrantAtClaim() {
+      await fixture(
+        /** Revoke inside the claim, then let the next step negotiate again and finish. */
+        async function revokeThenContinue(service) {
+          const controlled = controlledRuntime();
+
+          const native = new Set([usageReportName]);
+
+          const claimChanges: (() => void)[] = [];
+
+          const executor = changingAtClaim(
+            controlled.executor({
+              extension: true,
+            }),
+            claimChanges,
+          );
+
+          const host = nativeHost(service.options, executor, native);
+
+          /** Withdraw the optional native grant. */
+          function revoke() {
+            native.delete(usageReportName);
+          }
+
+          const input = neededPlan({
+            required: [],
+            optional: [usageReportName],
+          });
+
+          await start(input, host);
+
+          const send = await until(host, "send");
+
+          claimChanges.push(revoke);
+
+          // The adapter decides how a refused claim is reported.
+          await expectHarnessRejection(step(send.ticket, host), {});
+
+          expectHarnessState(await read(host), {
+            pending: {
+              _tag: "send",
+            },
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...noEffects,
+            sessions: 1,
+          });
+
+          await until(host, "succeeded");
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+
+          expectReportEnabled(controlled.enabled(), [false]);
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** Refuse the plan under current policy. */
+function refuseAdmission() {
+  return false;
 }
 
 /** Register one sample implementation and record every call that reaches it. */
@@ -4226,6 +4423,9 @@ const planOrigin = {
 
 /** Build the binding that launch records for the check stage's tool. */
 function toolBinding(adapter: string, origin: object) {
+  // Both sample implementations share one contract, so either one supplies these three values.
+  const { id, version, capability } = countedDigest(builtinDigest).registration.implementation;
+
   return {
     stage: check.id,
     contract: digestContract,
@@ -4234,7 +4434,7 @@ function toolBinding(adapter: string, origin: object) {
     required: [],
     optional: [],
     gaps: [],
-    settings: jsonDigest([adapter]),
+    settings: jsonDigest([id, version, capability, adapter]),
   };
 }
 
@@ -4272,6 +4472,17 @@ function movedTool(entry: Registration<Bound>): Registration<Bound> {
   return {
     ...entry,
     identity,
+  };
+}
+
+/** Keep the name and service identity, but call the tool under another capability. */
+function repurposedTool(entry: Registration<Bound>): Registration<Bound> {
+  return {
+    ...entry,
+    implementation: {
+      ...entry.implementation,
+      capability: "content-digest-export",
+    },
   };
 }
 
@@ -4663,6 +4874,7 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
         client(),
         toolHost(client(), [other.registration], "webcrypto-digest"),
         toolHost(client(), [movedTool(digest.registration), other.registration]),
+        toolHost(client(), [repurposedTool(digest.registration), other.registration]),
       ];
 
       const first = await start(plan([toolCheck()]), host);
@@ -4709,6 +4921,95 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
               _tag: "done",
               stageId: agent.id,
               stopped: "cancelled",
+            },
+          ]);
+
+          expectRecorded(digest.calls, []);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      ending: "admission is refused",
+      condition: null,
+      admitted: false,
+      stop: "cancelled",
+    },
+    {
+      ending: "the deadline passes",
+      condition: "expiry",
+      admitted: true,
+      stop: "timeout",
+    },
+    {
+      ending: "the execution ends",
+      condition: "outer",
+      admitted: true,
+      stop: "cancelled",
+    },
+  ] as const)(
+    "stop and drain a run whose later tool was removed when $ending",
+    /** A missing later tool holds a live run, but cannot keep an ending run from stopping. */
+    async function stopWithoutLaterTool({ condition, admitted, stop }) {
+      await fixture(
+        /** Remove the tool during observation, end the run, then drain on the reduced host. */
+        async function endAndDrain(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const host = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          // While the run may still continue, the missing tool only holds it.
+          await expectToolSubstitutesDenied(observing.ticket, [reduced]);
+
+          if (condition) {
+            await database().runPromise(stopCondition(condition));
+          }
+
+          const refusing = {
+            ...reduced,
+            admit: refuseAdmission,
+          };
+
+          const ending = admitted ? reduced : refusing;
+
+          const stopping = await step(observing.ticket, ending);
+
+          expectHarnessState(await read(ending), {
+            ticket: stopping,
+            status: "stopping",
+            progress: {
+              stop,
+            },
+          });
+
+          const done = await until(ending, stop);
+
+          expectHarnessState(done, {
+            spent: 1,
+            output: null,
+          });
+
+          expectHarnessAttempts(done.progress.attempts, [
+            {
+              _tag: "done",
+              stageId: agent.id,
+              stopped: stop,
             },
           ]);
 

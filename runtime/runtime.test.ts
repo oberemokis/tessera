@@ -14,11 +14,15 @@ import {
   createRegistry,
   recallBinding,
   resolveBinding,
+  savedOperations,
   useExtension,
   type BindingRequest,
+  type Executor,
   type Named,
   type Registration,
 } from "./adapters.ts";
+import { controlledRuntime } from "./controlled-fixture.ts";
+import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
 import { admitPreparation, negotiate, type Stage } from "./negotiation.ts";
 import {
   AgentRuntime,
@@ -1426,3 +1430,91 @@ test.each<{
 function expectAssociation(observed: Association, expected: Association) {
   expect(observed).toBe(expected);
 }
+
+/** Register an executor whose store reports a shared name and holds one operation of its own. */
+function storedExecutor(adapter: string): Registration<Executor> {
+  const registered = controlledRuntime().executor();
+
+  const record = savedOperation({
+    operationId: `OP-${adapter}`,
+  });
+
+  /** Return the one operation this store holds. */
+  function readRecord() {
+    return Effect.succeed([record]);
+  }
+
+  return {
+    ...registered,
+    adapter,
+    implementation: {
+      ...registered.implementation,
+      store: {
+        adapter: "shared-store",
+        tables: [],
+        migrate: Effect.void,
+        check: Effect.void,
+        read: readRecord,
+      },
+    },
+  };
+}
+
+/** Register the named executors in the given order. */
+function storedExecutors(adapters: readonly string[]) {
+  return Result.getOrThrow(createRegistry(adapters.map(storedExecutor)));
+}
+
+/** Each registration name holds exactly its own records. */
+function expectSavedRecords(
+  observed: ReadonlyMap<string, readonly SavedOperation[]>,
+  expected: ReadonlyMap<string, readonly SavedOperation[]>,
+) {
+  expect(observed).toEqual(expected);
+}
+
+/** Read saved operations with a database client, which the store contract requires. */
+function separateOperationStores({ database }: DatabaseFixture) {
+  test.each([
+    {
+      order: "alpha first",
+      adapters: ["alpha", "beta"],
+    },
+    {
+      order: "beta first",
+      adapters: ["beta", "alpha"],
+    },
+  ])(
+    "keep each executor's records when stores share a name, registered $order",
+    /** A store's own name cannot replace or hide another registration's records. */
+    async function readSharedStoreNames({ adapters }) {
+      const executors = storedExecutors(adapters);
+
+      const records = await database().runPromise(savedOperations(executors, target));
+
+      const expected = new Map([
+        [
+          "alpha",
+          [
+            savedOperation({
+              operationId: "OP-alpha",
+            }),
+          ],
+        ],
+        [
+          "beta",
+          [
+            savedOperation({
+              operationId: "OP-beta",
+            }),
+          ],
+        ],
+      ]);
+
+      expectSavedRecords(records, expected);
+    },
+    60000,
+  );
+}
+
+postgresSuite("saved operation stores", separateOperationStores);

@@ -43,7 +43,7 @@ import {
   type Registry,
 } from "./runtime/adapters.ts";
 import { RuntimeFailure } from "./runtime/runtime.ts";
-import { beginHarness, loadHarness, writeHarness } from "./state/postgres-harness.ts";
+import { beginHarness, loadHarness, writeHarness, type Guard } from "./state/postgres-harness.ts";
 import { validRoute } from "./workflows/harness.ts";
 
 /** Trusted caller access, current plan policy and versioned, pure evaluators. */
@@ -62,7 +62,11 @@ export type HarnessHost = {
       | "cancel",
   ) => boolean;
 
-  /** Supply a rule deciding whether current policy admits a harness plan. */
+  /**
+   * Supply a rule deciding whether current policy admits a harness plan. Refusing stops a live run.
+   * When one host serves runs with different rights, this rule must inspect each stage's `needs`
+   * and `tool`: `nativeGrants` and `operations.authorize` learn neither the run nor the stage.
+   */
   admit: (plan: HarnessPlan) => boolean;
 
   /** Supply a nonblank evaluator version for the harness registration fingerprint. */
@@ -86,6 +90,8 @@ export type HarnessHost = {
   /**
    * Read the adapter capabilities that policy grants now, called at every step and submission.
    * Never derive them from adapter support. Names that a plan can grant are ignored here.
+   * The call learns neither the run nor the stage, so a grant covers every run this host serves.
+   * When those runs have different rights, `admit` must inspect each stage's `needs` and `tool`.
    */
   nativeGrants?: () => readonly string[];
 
@@ -450,36 +456,59 @@ function bindsAgentStage({ stages }: HarnessPlan, binding: Binding) {
   return stages.filter(isAgentStage).some(isOwner);
 }
 
-/** Report whether every saved choice the run still needs resolves, including those of later stages. */
-function recallsEvery(
-  host: HarnessHost,
-  { plan, progress }: HarnessRun,
-  bindings: readonly Binding[],
-) {
-  const stopping = progress.stop !== null;
+/** Find the agent stage whose attempt is pending. Other stages have no say in the current step. */
+function pendingAgentStage(run: HarnessRun) {
+  const stageId = projectHarness(run).pending?.stageId;
 
-  /** The host still supplies the recorded executor or tool, or the run no longer needs the tool. */
+  /** The pending attempt belongs to this stage. */
+  function isPending({ id }: Stage) {
+    return id === stageId;
+  }
+
+  return run.plan.stages.filter(isAgentStage).find(isPending);
+}
+
+/** Report whether the pending agent attempt, if there is one, keeps its recorded executor. */
+function recallsPending(host: HarnessHost, run: HarnessRun) {
+  const stage = pendingAgentStage(run);
+
+  if (!stage) {
+    return true;
+  }
+
+  return Result.isSuccess(recallExecutor(host, run, stage.id));
+}
+
+/** Report whether this host supplies what even a stopping run needs: its evaluator and pending executor. */
+function suppliesPending(host: HarnessHost, run: HarnessRun) {
+  // The earlier fingerprint covers the only executor that a run without bindings can use.
+  if (!run.bindings) {
+    return run.registration === legacyRegistration(host);
+  }
+
+  return run.registration === registration(host) && recallsPending(host, run);
+}
+
+/** Report whether every saved choice resolves, including those of later stages. */
+function recallsEvery(host: HarnessHost, { plan, bindings = [] }: HarnessRun) {
+  /** The host still supplies the recorded executor or tool. */
   function isRecalled(binding: Binding) {
-    if (bindsAgentStage(plan, binding)) {
-      return Result.isSuccess(recallSaved(host, binding));
-    }
-
-    // A stopping run starts no check, so a removed tool must not keep it from draining its agent.
-    return stopping || Result.isSuccess(recallSavedTool(host, binding));
+    return bindsAgentStage(plan, binding)
+      ? Result.isSuccess(recallSaved(host, binding))
+      : Result.isSuccess(recallSavedTool(host, binding));
   }
 
   return bindings.every(isRecalled);
 }
 
+/** Report whether the run only drains. It starts no other stage, so it needs no other executor or tool. */
+function isStopping({ progress }: HarnessRun) {
+  return progress.stop !== null;
+}
+
 /** Report whether this host still supplies the evaluator, executors and tools the run needs. */
 function suppliesRun(host: HarnessHost, run: HarnessRun) {
-  const { bindings } = run;
-
-  if (!bindings) {
-    return run.registration === legacyRegistration(host);
-  }
-
-  return run.registration === registration(host) && recallsEvery(host, run, bindings);
+  return suppliesPending(host, run) && (isStopping(run) || recallsEvery(host, run));
 }
 
 /** Collect the executors that agent stages selected, each once however many stages share it. */
@@ -592,16 +621,16 @@ function currentNativeGrants(host: HarnessHost) {
   return granted.filter(isNativeName);
 }
 
-/** Find the agent stage whose attempt is pending. Other stages have no say in the current step. */
-function pendingAgentStage(run: HarnessRun) {
-  const stageId = projectHarness(run).pending?.stageId;
+/** Report whether policy grants each of these native names now. */
+function grantsEvery(host: HarnessHost, names: readonly string[]) {
+  const granted = currentNativeGrants(host);
 
-  /** The pending attempt belongs to this stage. */
-  function isPending({ id }: Stage) {
-    return id === stageId;
+  /** Current policy grants this native name. */
+  function isGranted(name: string) {
+    return granted.includes(name);
   }
 
-  return run.plan.stages.filter(isAgentStage).find(isPending);
+  return names.every(isGranted);
 }
 
 /** Report whether policy still grants every native name that the pending agent stage requires. */
@@ -612,41 +641,88 @@ function grantsPendingNeeds(host: HarnessHost, run: HarnessRun) {
     return true;
   }
 
-  const granted = currentNativeGrants(host);
+  return grantsEvery(host, agentNeeds(stage).required.filter(isNativeName));
+}
 
-  /** Current policy grants this native name. */
-  function isGranted(name: string) {
-    return granted.includes(name);
+/** Report whether policy still grants the pending stage's optional names that this step negotiated with. */
+function grantsNegotiated(host: HarnessHost, run: HarnessRun, negotiated: readonly string[]) {
+  const stage = pendingAgentStage(run);
+
+  if (!stage) {
+    return true;
   }
 
-  return agentNeeds(stage).required.filter(isNativeName).every(isGranted);
+  /** Policy granted this name when the step negotiated. */
+  function wasGranted(name: string) {
+    return negotiated.includes(name);
+  }
+
+  return grantsEvery(host, agentNeeds(stage).optional.filter(wasGranted));
+}
+
+/** Report whether a live run has everything it needs to continue rather than only to stop. */
+function canContinue(host: HarnessHost, run: HarnessRun) {
+  return recallsEvery(host, run) && grantsPendingNeeds(host, run);
 }
 
 /** Revoked plan admission stops work; it does not revoke the driver's authority to clean up. */
-function authority(host: HarnessHost, run: HarnessRun) {
-  /** The host denies advancement or no longer supplies what the run was recorded with. */
-  function advanceDeniedOrRunUnsupplied() {
-    return !host.allow(run.ticket, "advance") || !suppliesRun(host, run);
+function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
+  /** The host denies advancement or lacks what even a stopping run needs. */
+  function advanceDeniedOrPendingUnsupplied() {
+    return !host.allow(run.ticket, "advance") || !suppliesPending(host, run);
   }
 
-  if (advanceDeniedOrRunUnsupplied()) {
+  if (advanceDeniedOrPendingUnsupplied()) {
     return "deny";
   }
 
-  if (run.progress.stop !== null) {
+  if (isStopping(run)) {
     return "allow";
   }
 
+  // Ask admission before looking for gaps, because a gap must not keep a refused run alive.
   if (!host.admit(run.plan)) {
     return "stop";
   }
 
-  // Denying keeps the attempt as it was, so a restored grant can continue the same run.
-  return grantsPendingNeeds(host, run) ? "allow" : "deny";
+  // Holding keeps the attempt as it was, so a restored tool, executor or grant can continue the run.
+  return canContinue(host, run) ? "allow" : "hold";
 }
 
-/** Bind harness writes to a host, default ticket, and SQL client. */
-function writer(host: HarnessHost, ticket: HarnessTicket, sql: SqlClient.SqlClient) {
+/** Guard a move with the authority the host gives the run when the move is written. */
+function moveGuard(host: HarnessHost): Guard {
+  /** Allow, hold, stop, or deny work according to the current run's authority. */
+  function decideMoveAuthority(run: HarnessRun) {
+    return authority(host, run);
+  }
+
+  return decideMoveAuthority;
+}
+
+/**
+ * Guard a submission claim, which must not outlive the grants its prompt was negotiated with.
+ * @param host Host whose current authority and grants decide the claim.
+ * @param negotiated Native names that policy granted when this step negotiated.
+ * @returns A guard that also holds the claim once one of those optional names is withdrawn.
+ */
+function claimGuard(host: HarnessHost, negotiated: readonly string[]): Guard {
+  /** Apply the usual authority first, so a stop or denial keeps its meaning. */
+  function decideClaimAuthority(run: HarnessRun) {
+    const decision = authority(host, run);
+
+    if (decision !== "allow") {
+      return decision;
+    }
+
+    // The prompt already names what it may use, so only a new negotiation can drop a name.
+    return grantsNegotiated(host, run, negotiated) ? "allow" : "hold";
+  }
+
+  return decideClaimAuthority;
+}
+
+/** Bind harness writes to a guard, default ticket, and SQL client. */
+function writer(guard: Guard, ticket: HarnessTicket, sql: SqlClient.SqlClient) {
   return (
     /** Write a move using the original ticket unless the caller supplies another. */
     function saveHarnessMove(move: Move, current = ticket) {
@@ -655,14 +731,10 @@ function writer(host: HarnessHost, ticket: HarnessTicket, sql: SqlClient.SqlClie
         return error instanceof HarnessBlocked ? error : uncertain;
       }
 
-      return writeHarness(
-        current,
-        move,
-        /** Allow, stop, or deny work according to the current run's authority. */
-        function decideMoveAuthority(run) {
-          return authority(host, run);
-        },
-      ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.mapError(classifyMoveFailure));
+      return writeHarness(current, move, guard).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.mapError(classifyMoveFailure),
+      );
     }
   );
 }
@@ -749,12 +821,21 @@ const runAgent = Effect.fn(function* (
 
   yield* requireOriginalOperation(executors, run, work);
 
-  const runtime = executor.implementation.bind(place, permit(save));
+  const sql = yield* SqlClient.SqlClient;
+
+  // Negotiation and the claim share one reading, so the claim notices a name withdrawn in between.
+  const nativeGrants = currentNativeGrants(host);
+
+  const guard = claimGuard(host, nativeGrants);
+
+  const claim = writer(guard, run.ticket, sql);
+
+  const runtime = executor.implementation.bind(place, permit(claim));
 
   const terms = {
     workspace: place.workspace,
     support: executor.support,
-    nativeGrants: currentNativeGrants(host),
+    nativeGrants,
   };
 
   const result = yield* advanceAgent(run, work, terms, save, host.evaluate).pipe(
@@ -820,7 +901,9 @@ const execute = Effect.fn(function* (host: HarnessHost, run: HarnessRun, sql: Sq
     return run;
   }
 
-  const save = writer(host, run.ticket, sql);
+  const guard = moveGuard(host);
+
+  const save = writer(guard, run.ticket, sql);
 
   if (pending._tag === "check") {
     return yield* runCheck(host, run, pending, save);
@@ -846,10 +929,7 @@ const advance = Effect.fn(function* (host: HarnessHost, input: unknown) {
     {
       type: "tick",
     },
-    /** Determine whether to allow, stop, or deny advancement of the stored run. */
-    function decideTickAuthority(state) {
-      return authority(host, state);
-    },
+    moveGuard(host),
   );
   if (run.ticket.cursor !== ticket.cursor) {
     return run;
