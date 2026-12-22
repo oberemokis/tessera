@@ -239,6 +239,20 @@ postgresSuite(
       expect(observed).toBe(expected);
     }
 
+    /** Crash the worker after its next prompt, then wait until that session has an outcome. */
+    async function submitAttempt(
+      options: Options,
+      host: GuidedHost,
+      ticket: Ticket,
+      signal: AbortSignal,
+    ) {
+      await runWorker(options, ticket, "after", signal);
+
+      const submitted = await database().runPromise(readGuided(host, ticket));
+
+      await database().runPromise(completedSession(host, submitted));
+    }
+
     /** Capture backups before and after submission, requiring session attachment and successful completion. */
     async function checkpoints(options: Options, signal: AbortSignal) {
       const { host, ticket, point } = await approve(options);
@@ -603,6 +617,11 @@ postgresSuite(
           /** Exhaust correction attempts, then test recovery with each report missing separately. */
           async function removeEachReviewReport({ options, calls }) {
             const { host, ticket, point } = await approve(options, "needs correction");
+
+            // A worker stops while a session is running. Settle both attempts before the last run.
+            await submitAttempt(options, host, ticket, signal);
+
+            await submitAttempt(options, host, ticket, signal);
 
             await runWorker(options, ticket, "never", signal);
 

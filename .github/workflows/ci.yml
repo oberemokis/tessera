@@ -42,6 +42,13 @@ jobs:
           npm install --global @opencode/cli@2.5.1
           opencode --version
 
+      # Literal retrieval runs rg, which the hosted image does not include.
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+          rg --version
+
       # Pull once so parallel suites do not spend their startup time on the download.
       - name: Verify Docker and the PostgreSQL image
         run: |

@@ -20,8 +20,9 @@ See the [implementation plan](docs/PLAN.md) for available work and proposals.
 ## Checks
 
 [CI](.github/workflows/ci.yml) runs on every push to `main` and on every pull
-request. It installs the locked dependencies and OpenCode 2.5.1, then runs the
-full check with PostgreSQL. Run the same check locally with Docker running:
+request. It installs the locked dependencies, OpenCode 2.5.1 and ripgrep, then
+runs the full check with PostgreSQL. To run the same check locally, start Docker
+and put `opencode` 2.5.1 and `rg` on `PATH`:
 
 ```sh
 TESSERA_TEST_POSTGRES=1 bun run check
