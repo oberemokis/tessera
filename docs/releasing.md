@@ -67,9 +67,10 @@ script then reads all three back and compares them with the preview. Afterwards 
 `git pull` to get the release commit.
 
 The clone takes your identity, signing settings, SSH command and hooks from the checkout,
-so the `pre-push` hook runs as for any other push. It does not copy credential helpers or
-URL rewrites. If only a conditional include or the checkout's own configuration sets them,
-the push cannot sign in: move them to your global configuration.
+so the `pre-push` hook runs as for any other push. The step that creates the GitHub
+Release runs no hooks, because it holds the token. The clone does not copy credential
+helpers or URL rewrites. If only a conditional include or the checkout's own configuration
+sets them, the push cannot sign in: move them to your global configuration.
 
 To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
 unconfirmed one.

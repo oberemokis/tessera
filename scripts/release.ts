@@ -1672,6 +1672,8 @@ function releaseSettings() {
       commit: false,
       tag: false,
       push: false,
+      // This step sets the remote of main to `.`, under which release-it would find no address.
+      pushRepo: "origin",
       // release-it runs this in a shell, so it stays constant and the notes stay in their file.
       changelog: "cat ../notes.md",
     },
@@ -1681,6 +1683,57 @@ function releaseSettings() {
       host: "github.com",
     },
   };
+}
+
+/** Settings for the step with the token: its Git commands run no hook and contact no remote. */
+const isolatedGit: readonly GitSetting[] = [
+  {
+    key: "core.hooksPath",
+    value: "/dev/null",
+  },
+  {
+    // The path above covers hook files only. The configuration can name hooks for this event too.
+    key: "hook.reference-transaction.enabled",
+    value: "false",
+  },
+  {
+    // Background maintenance has a hook of its own.
+    key: "maintenance.auto",
+    value: "false",
+  },
+  {
+    // The fetch then reads only the clone.
+    key: "branch.main.remote",
+    value: ".",
+  },
+  {
+    // The clone borrows objects from the checkout, and a fetch runs this program to list the
+    // references there. `true` lists none and takes the place of a program that the user named.
+    key: "core.alternateRefsCommand",
+    value: "true",
+  },
+];
+
+/**
+ * Describe Git settings as environment variables that outrank every configuration file and every
+ * setting that the script inherits from `git -c`.
+ * @param settings Settings in the order in which Git applies them.
+ * @returns The number of settings, a numbered pair of variables for each one and one to unset.
+ */
+function settingVariables(settings: readonly GitSetting[]): NodeJS.ProcessEnv {
+  const variables: NodeJS.ProcessEnv = {
+    // Git hands on the settings of `git -c` in this variable and applies them after numbered ones.
+    GIT_CONFIG_PARAMETERS: undefined,
+    GIT_CONFIG_COUNT: String(settings.length),
+  };
+
+  for (const [index, { key, value }] of settings.entries()) {
+    variables[`GIT_CONFIG_KEY_${index}`] = key;
+
+    variables[`GIT_CONFIG_VALUE_${index}`] = value;
+  }
+
+  return variables;
 }
 
 /** One start of release-it. */
@@ -2357,6 +2410,8 @@ async function releaseMissing(publication: Publication, observed: Observed) {
     args: [],
     env: {
       ...childEnvironment(),
+      // release-it fetches first, and Git would hand the token to the user's hooks and programs.
+      ...settingVariables(isolatedGit),
       GITHUB_TOKEN: access.token,
     },
   });

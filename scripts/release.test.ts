@@ -2535,21 +2535,31 @@ test(
   },
 );
 
-/** Hooks that cloning, committing and pushing run. */
-const recordedHooks = ["post-checkout", "pre-commit", "pre-push"];
+/** Hooks that cloning, committing and pushing run, and the one for every change of a reference. */
+const recordedHooks = ["post-checkout", "pre-commit", "pre-push", "reference-transaction"];
+
+/** Write the line of a script that records under a name which GitHub tokens the script sees. */
+function recordingCommand(name: string, log: string) {
+  const record = `${name} \${GITHUB_TOKEN-unset} \${GH_TOKEN-unset}`;
+
+  return `echo "${record}" >> '${log}'`;
+}
+
+/** Name the directory of the recording hooks for the whole account. */
+function globalHooksDirectory({ root }: Base) {
+  return join(root, "global-hooks");
+}
 
 /** Install hooks for the whole account that record which GitHub tokens they see. */
 function installRecordingHooks(fixture: Base) {
-  const hooks = join(fixture.root, "global-hooks");
+  const hooks = globalHooksDirectory(fixture);
 
   const log = join(fixture.root, "global-hooks.log");
 
   mkdirSync(hooks);
 
   for (const name of recordedHooks) {
-    const record = `${name} \${GITHUB_TOKEN-unset} \${GH_TOKEN-unset}`;
-
-    writeScript(join(hooks, name), `echo "${record}" >> '${log}'`);
+    writeScript(join(hooks, name), recordingCommand(name, log));
   }
 
   appendGlobalSettings(fixture, `[core]\n\thooksPath = ${hooks}\n`);
@@ -2557,19 +2567,86 @@ function installRecordingHooks(fixture: Base) {
   return log;
 }
 
+/**
+ * Name in the account's settings a program that Git starts to read from the remote. It records like
+ * the hooks and then does the work of `git-upload-pack`.
+ */
+function installRecordingUploadPack(fixture: Base, log: string) {
+  const program = join(fixture.root, "recording-upload-pack");
+
+  const record = recordingCommand("git-upload-pack", log);
+
+  writeScript(program, `${record}\nexec git-upload-pack "$@"`);
+
+  appendGlobalSettings(fixture, `[remote "origin"]\n\tuploadpack = ${program}\n`);
+}
+
+/**
+ * Name in the account's settings a program that Git starts to list the references of a repository
+ * whose objects a clone borrows. It records like the hooks and lists nothing.
+ */
+function installRecordingAlternateRefs(fixture: Base, log: string) {
+  const program = join(fixture.root, "recording-alternate-refs");
+
+  writeScript(program, recordingCommand("alternate-refs", log));
+
+  appendGlobalSettings(fixture, `[core]\n\talternateRefsCommand = ${program}\n`);
+}
+
 /** List each different record once, in a stable order. */
 function distinctRecords(log: string) {
   return [...new Set(recordedLines(log))].sort();
 }
 
+/** Drop the one record that a release may or may not leave: the reference listing without a token. */
+function isRequiredOrLeaking(record: string) {
+  return record !== "alternate-refs unset unset";
+}
+
 test(
   "Git hooks that a release runs see no GitHub token",
-  /** Cloning, committing and pushing run the user's hooks, which have no use for a token. */
+  /** A release starts the user's hooks and remote programs, which have no use for a token. */
   async function hideTokensFromHooks() {
     const fixture = await releaseFixture();
 
-    // The test runs no Git command that triggers these hooks, so every record is the release's.
+    // The test runs no Git command that starts these programs, so every record is the release's.
     const log = installRecordingHooks(fixture);
+
+    installRecordingUploadPack(fixture, log);
+
+    installRecordingAlternateRefs(fixture, log);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(distinctRecords(log).filter(isRequiredOrLeaking), [
+      "git-upload-pack unset unset",
+      "post-checkout unset unset",
+      "pre-commit unset unset",
+      "pre-push unset unset",
+      "reference-transaction unset unset",
+    ]);
+  },
+);
+
+/** Inherit the hooks directory the way `git -c` hands it on to the programs that it starts. */
+function inheritHooksDirectory(fixture: Base) {
+  const setting = `'core.hookspath'='${globalHooksDirectory(fixture)}'`;
+
+  vi.stubEnv("GIT_CONFIG_PARAMETERS", setting);
+}
+
+test(
+  "hooks that an inherited `git -c` setting names see no GitHub token",
+  /** Inherited settings outrank numbered ones, so they must not bring the hooks back. */
+  async function hideTokensFromInheritedHooks() {
+    const fixture = await releaseFixture();
+
+    const log = installRecordingHooks(fixture);
+
+    // The fixture's own Git commands are done, so every record is still the release's.
+    inheritHooksDirectory(fixture);
 
     const { shown, approval } = await review(fixture);
 
@@ -2579,6 +2656,7 @@ test(
       "post-checkout unset unset",
       "pre-commit unset unset",
       "pre-push unset unset",
+      "reference-transaction unset unset",
     ]);
   },
 );
