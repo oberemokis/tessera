@@ -1126,3 +1126,107 @@ test(
   "rejects attachment on open work without reading its session",
   guard93RejectsAttachmentWhileOpen,
 );
+
+/**
+ * Build a fresh run with three distinct retry verdicts and headroom below both retry limits.
+ * @returns The populated fixture; throws if fixture decoding or a setup move fails.
+ */
+function createRetryComparisonRun() {
+  const run = createRun(globalRetryBoundaryStage, 3);
+
+  completeRetry(run, "a");
+
+  completeRetry(run, "b");
+
+  completeRetry(run, "c");
+
+  return run;
+}
+
+/**
+ * Trace past and current references and record any unexpected bounds read.
+ * @param run Fixture with three completed retry verdicts; throws during setup if one is missing.
+ * @param reads Trace owned by the current scenario.
+ * @param readSecondCurrentReference Supplies the current reference from the second read onward and may throw.
+ * @returns Nothing; the probes stay installed on the scenario's own fixture.
+ */
+function traceRetryComparisons(
+  run: HarnessRun,
+  reads: string[],
+  readSecondCurrentReference: () => string,
+) {
+  const bounds = run.plan.bounds;
+  const current = retryVerdictAt(run, 2);
+  let currentReads = 0;
+
+  /** Supply fresh evidence on the first read and defer later reads to the scenario. */
+  function readCurrentReference() {
+    currentReads += 1;
+    reads.push(`now${currentReads}`);
+
+    return currentReads === 1 ? "c" : readSecondCurrentReference();
+  }
+
+  guard93ObservePastReferences(run, reads, {});
+
+  Object.defineProperty(current, "reference", {
+    get: readCurrentReference,
+  });
+
+  installRetryReadOrderGetter(run.plan, "bounds", reads, "bounds", bounds);
+}
+
+/** Re-read current evidence after each past reference and stop on the second match. */
+function rereadsCurrentReferenceAfterEachPastReference() {
+  const run = createRetryComparisonRun();
+  const reads: string[] = [];
+
+  /** Match the second past verdict only on the second comparison. */
+  function readSecondCurrentReference() {
+    return "b";
+  }
+
+  traceRetryComparisons(run, reads, readSecondCurrentReference);
+
+  const projection = projectHarness(run);
+
+  expectRetryLimitDecision(reads, projection, {
+    reads: ["past0", "now1", "past1", "now2"],
+    status: "failed",
+    spent: 3,
+    retries: 2,
+    next: undefined,
+  });
+}
+
+/** Propagate a failed second current read without redoing the comparison. */
+function propagatesSecondCurrentReferenceError() {
+  const run = createRetryComparisonRun();
+  const reads: string[] = [];
+  const sentinel = new Error("Second current reference is unavailable");
+
+  /** Fail on the second current reference read with a distinct error object. */
+  function readSecondCurrentReference(): never {
+    throw sentinel;
+  }
+
+  /** Project the instrumented run so the caller can capture the original thrown value. */
+  function projectRetryComparison() {
+    projectHarness(run);
+  }
+
+  traceRetryComparisons(run, reads, readSecondCurrentReference);
+
+  const failure = guard93CaptureThrownValue(projectRetryComparison);
+
+  expectGuard93ReadAbort(reads, failure, ["past0", "now1", "past1", "now2"], sentinel);
+}
+
+test(
+  "reads each past reference before re-reading the current one",
+  rereadsCurrentReferenceAfterEachPastReference,
+);
+test(
+  "propagates the second current reference error without repeating the comparison",
+  propagatesSecondCurrentReferenceError,
+);

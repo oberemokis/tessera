@@ -1,4 +1,4 @@
-import type { HarnessRun, Leaf, Output, Stage } from "./harness.ts";
+import type { Attempt, HarnessRun, Leaf, Output, Stage, Verdict } from "./harness.ts";
 
 type Status =
   | "active"
@@ -72,15 +72,40 @@ function inspectLeaf(run: HarnessRun, stage: Leaf, retries: number) {
     return { status: "succeeded", spent, output } satisfies Outcome;
   }
 
-  if (verdict.status === "failed" || spent >= Math.min(stage.units, stage.maxAttempts))
+  if (verdict.status === "failed") {
     return empty("failed", spent);
+  }
 
-  const repeated = history
-    .slice(0, -1)
-    .some((past) => past._tag === "done" && past.verdict?.reference === verdict.reference);
-  if (repeated) return empty("failed", spent);
+  return empty(
+    stopsRetries(run, stage, history, verdict, spent, retries) ? "failed" : "active",
+    spent,
+  );
+}
 
-  return empty(retries >= run.plan.bounds.retries ? "failed" : "active", spent);
+/** Detect whether an earlier completed attempt used the current verdict reference. */
+function repeatsVerdict(history: readonly Attempt[], verdict: Verdict) {
+  /** Compare a completed attempt's optional verdict reference with the current one. */
+  function matchesReference(past: Attempt) {
+    return past._tag === "done" && past.verdict?.reference === verdict.reference;
+  }
+
+  return history.slice(0, -1).some(matchesReference);
+}
+
+/** Stop a requested retry on an exhausted limit or a repeated verdict reference. */
+function stopsRetries(
+  run: HarnessRun,
+  stage: Leaf,
+  history: readonly Attempt[],
+  verdict: Verdict,
+  spent: number,
+  retries: number,
+) {
+  return (
+    spent >= Math.min(stage.units, stage.maxAttempts) ||
+    repeatsVerdict(history, verdict) ||
+    retries >= run.plan.bounds.retries
+  );
 }
 
 type Visit = (stage: Stage, input: Output | null, mode: Status) => Outcome;
