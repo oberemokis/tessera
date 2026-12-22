@@ -2891,6 +2891,67 @@ test(
   },
 );
 
+/** Write a program outside the repository that records which GitHub tokens it sees. */
+function installPackageHook({ root }: Base) {
+  const program = join(root, "package-hook");
+
+  const log = join(root, "package-hook.log");
+
+  writeScript(program, recordingCommand("package-hook", log));
+
+  return {
+    program,
+    log,
+  };
+}
+
+/**
+ * Push release-it settings in `package.json` that name a program for the first and the last step.
+ * @returns The fixture with the new commit as the source of the release.
+ */
+function pushPackageHooks(fixture: Fixture, program: string): Fixture {
+  const manifest = {
+    // The check of the clone runs this script, so it stays as the base release has it.
+    scripts: {
+      check: "bun check.ts",
+    },
+    "release-it": {
+      // release-it expands `${...}` in a hook itself, so a hook holds a path and not the command.
+      hooks: {
+        "before:init": program,
+        "after:release": program,
+      },
+    },
+  };
+
+  const source = pushCommit(fixture.directory, "chore: configure release-it", {
+    "package.json": `${JSON.stringify(manifest)}\n`,
+  });
+
+  return {
+    ...fixture,
+    source,
+  };
+}
+
+test(
+  "release-it settings in the repository's package.json do not take part in a release",
+  /** The released repository may not configure how it is released. */
+  async function ignorePackageSettings() {
+    const base = await releaseFixture();
+
+    const hook = installPackageHook(base);
+
+    const fixture = pushPackageHooks(base, hook.program);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(distinctRecords(hook.log), []);
+  },
+);
+
 /** Run the command line in the checkout while this process keeps serving the fake API. */
 async function runCommand({ directory, preload }: Base, ...args: string[]) {
   const child = spawn(

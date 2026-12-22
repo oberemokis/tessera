@@ -73,9 +73,10 @@ require permission for `bun scripts/release.ts publish` in OpenCode.
 The clone takes your identity, signing settings, SSH command and hooks from the checkout,
 so the `pre-push` hook runs as for any other push. The script pushes objects, so the hook
 reads their IDs where it would otherwise read the names of local refs. The step that
-creates the GitHub Release runs no hooks, because it holds the token. The clone does not
-copy credential helpers or URL rewrites. If only a conditional include or the checkout's
-own configuration sets them, the push cannot sign in: move them to your global
+creates the GitHub Release runs no hooks, because it holds the token. A `release-it` key
+in the repository's `package.json` has no effect on `scripts/release.ts`. The clone does
+not copy credential helpers or URL rewrites. If only a conditional include or the
+checkout's own configuration sets them, the push cannot sign in: move them to your global
 configuration.
 
 Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push.

@@ -625,7 +625,7 @@ type Files = {
   /** Test report of the check. */
   report: string;
 
-  /** Settings of the current release-it step. */
+  /** Directory with the package.json that configures the current release-it step. */
   settings: string;
 
   /** Marker that exists from the first publication attempt on. It holds the approval. */
@@ -644,7 +644,9 @@ function filesOf(directory: string): Files {
     preview: join(directory, "preview.json"),
     log: join(directory, "check.log"),
     report: join(directory, "report.json"),
-    settings: join(directory, "release-it.json"),
+    // `bun install` in the clone searches the directories above it for a workspace, so this
+    // package.json needs a directory of its own.
+    settings: join(directory, "release-it"),
     approved: join(directory, "approved"),
     result: join(directory, "result.json"),
   };
@@ -1756,11 +1758,27 @@ type Step = {
   env: NodeJS.ProcessEnv;
 };
 
-/** Run release-it in the clone with settings that lie next to it. */
-function runReleaseIt({ settings }: Store, files: Files, step: Step) {
-  writePrivate(files.settings, JSON.stringify(step.settings));
+/** Save the settings of a step in the form in which release-it reads them from a package.json. */
+function writeStepSettings(directory: string, settings: object) {
+  mkdirSync(directory, {
+    recursive: true,
+    mode: 0o700,
+  });
 
-  const command = [...settings.tool, ...step.args, "--ci", "--config", files.settings];
+  const content = {
+    "release-it": settings,
+  };
+
+  writePrivate(join(directory, "package.json"), JSON.stringify(content));
+}
+
+/** Run release-it in the clone with no other settings than those of the step. */
+function runReleaseIt({ settings }: Store, files: Files, step: Step) {
+  writeStepSettings(files.settings, step.settings);
+
+  // With `--config`, release-it would merge the `release-it` key of the clone's package.json into
+  // the settings, and hooks or plugins named there would run with the token.
+  const command = [...settings.tool, ...step.args, "--ci", "--configDir", files.settings];
 
   return run(command, {
     cwd: files.repository,
