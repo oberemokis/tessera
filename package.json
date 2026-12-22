@@ -54,9 +54,11 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
+    "@release-it/conventional-changelog": "12.0.2",
     "@types/node": "catalog:",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
+    "release-it": "21.3.0",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
