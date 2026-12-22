@@ -399,6 +399,23 @@ test(
 );
 
 test(
+  "refuse an unknown option instead of turning the hooks on",
+  /** Somebody who asks for help must not change the clone. */
+  function refuseUnknownOption() {
+    const clone = repository();
+
+    const original = settingsOf(clone.directory);
+
+    const refused = clone.run(process.execPath, ["scripts/setup-hooks.ts", "setup", "--help"]);
+
+    expectFailure(refused, "Unexpected argument: --help");
+
+    expectSame(settingsOf(clone.directory), original);
+  },
+  60000,
+);
+
+test(
   "refuse setup when Git would not run the hooks",
   /** An older Git ignores configured hooks, so setup must not claim that they are on. */
   function refuseUnsupportedGit() {

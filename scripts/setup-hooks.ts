@@ -165,10 +165,21 @@ function selectAction(name: string | undefined) {
   throw Error("Expected `setup` or `remove`");
 }
 
+/** Stop on anything after the action, so `--help` cannot change the clone. */
+function requireNoOptions(options: readonly string[]) {
+  if (options.length > 0) {
+    throw Error(`Unexpected argument: ${options.join(" ")}\nNothing was changed.`);
+  }
+}
+
 /** Print the reason instead of a stack trace, because the reader has to act on it. */
 function main() {
+  const [name, ...options] = process.argv.slice(2);
+
   try {
-    selectAction(process.argv[2])();
+    requireNoOptions(options);
+
+    selectAction(name)();
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
 
