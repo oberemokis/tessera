@@ -16,6 +16,8 @@
   "type": "module",
   "scripts": {
     "tasks": "node scripts/tasks.ts",
+    "hooks:setup": "node scripts/setup-hooks.ts setup",
+    "hooks:remove": "node scripts/setup-hooks.ts remove",
     "stack:setup": "node scripts/setup-stack.ts",
     "stack:up": "docker compose up -d --wait",
     "stack:down": "docker compose down",

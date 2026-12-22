@@ -33,6 +33,28 @@ stay skipped there: two need an Orca executable (`TESSERA_TEST_ORCA`), one needs
 a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`) and one needs macOS
 (`TESSERA_TEST_SANDBOX=1`). Each run summary lists them with the test counts.
 
+## Git hooks
+
+The hooks are optional and need Git 2.54 or newer. Turn them on for one clone and
+its linked worktrees, or off again:
+
+```sh
+bun run hooks:setup
+bun run hooks:remove
+```
+
+- `pre-commit` runs Oxlint and Oxfmt on the staged content of added, changed and
+  renamed files. It never edits or stages a file.
+- `pre-push` runs `bun run check` in the working tree and warns if that differs from
+  a commit you are pushing. The run with PostgreSQL stays in CI.
+
+A failed check or a missing tool stops the commit or push. Setup adds two named hooks
+to the clone's own Git configuration, next to the hooks you already have. It leaves
+`core.hooksPath` and global settings alone, and stops without changes if the names
+`hook.tessera-pre-commit` or `hook.tessera-pre-push` are taken. If your global
+`pre-push` hook already runs `.githooks/pre-push`, that check works without setup and
+runs once after it.
+
 ## License
 
 Copyright (c) 2026 Ilya Oberemok
