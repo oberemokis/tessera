@@ -1,7 +1,12 @@
 # Project MCP and agent context
 
 Status: research architecture accepted 2026-12-02; partial live validation.
-Pipeline control is a proposal. Product implementation is pending.
+The [restricted OpenCode reader](../runtime/README.md) handles one reviewed
+read per operation. General source activation and pipeline control are proposals.
+
+[GitHub and GitLab integration](git-hosting.md) defines the proposed shared
+host operations. A reviewed MCP read may supply cited evidence. It cannot
+authorize a push, a CI action, a comment or a merge.
 
 ## Decision
 
@@ -26,10 +31,10 @@ Two configurations have distinct owners:
 | `opencode.jsonc` | Native `mcp.servers` connection definitions: local commands or remote endpoints, authentication references and transport timeouts |
 | `tessera.jsonc` | Harness source aliases, search scope, required sources, agent tool profiles and context limits |
 
-`tessera.jsonc` is the selected project configuration file name, not an
-implemented schema. Define its exact Effect Schema contract before accepting
-project settings.
-Reference OpenCode server names rather than duplicating their connection fields.
+The [project decoder](../core/configuration.ts) accepts a defined subset of
+the [configuration design](specs/configuration.json). The source bindings
+above describe the proposed integration. Reference OpenCode server names
+rather than duplicating their connection fields.
 
 Each source identifies a server and its intended search scope, such as a
 YouTrack project or GitLab repository. Each research stage selects its sources,
@@ -72,8 +77,11 @@ one task. Connection pooling and account isolation require explicit validation.
 ## Research and context flow
 
 1. Orchestration resolves the stage's source and evidence requirements.
-2. Runtime checks required MCP availability in the execution directory.
-3. Runtime starts or resumes the research session with its selected profile.
+2. Before native setup, verify trust and isolation for plugins and MCP startup.
+   A connection check can start a process or contact a remote server.
+3. Under current authorization, prepare or locate the session. Verify the
+   effective source, account, scope and tool permissions in that worktree
+   before submitting research. A matching alias alone is insufficient.
 4. The agent gathers information through permitted MCP tools and resources.
 5. Evaluation checks the report schema and the stage's evidence requirements.
 6. Memory assembles a bounded context bundle from the accepted report and

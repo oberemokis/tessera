@@ -24,6 +24,7 @@
       "output": ["structuredSummary", "artifactReferences", "evidence", "revision"]
     },
     "implementations": "Prefer in-process TypeScript and Effect for platform operations. Adapt project scripts, external CLI, MCP and HTTP through explicit contracts. Keep SDK values inside adapters.",
+    "browser": "Use a separate browser service for target selection, navigation, inspection, interaction, capture and scoped cleanup. Adapters enforce host constraints and expose target identity, outcomes and protected output references. Apply the same assertion and evidence checks across hosts. A browser check need not create an agent session.",
     "toolsets": {
       "repository": ["repository.detect-stack", "git.diff", "changes.collect"],
       "code": ["code.references", "code.public-api", "code.impact"],
@@ -74,7 +75,8 @@
     "Replaying one observation twice after recovery cannot satisfy a requirement for two independent measurements.",
     "A model's success claim cannot bypass a missing test report.",
     "A check from an earlier revision cannot validate a changed candidate.",
-    "An agent sees only relevant optional tools, while required verification runs without agent initiative."
+    "An agent sees only relevant optional tools, while required verification runs without agent initiative.",
+    "Run a fixed browser assertion through two adapters. Match the same success and failure verdicts and protected capture schema. Lose the selected page before an action and verify the alternative page remains untouched."
   ],
   "openQuestions": [
     "Which toolsets belong in the first route?",

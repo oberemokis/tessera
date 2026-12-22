@@ -113,6 +113,9 @@
     },
     "trust": "Read declarative metadata without running project code. Resolve executable bindings, imports and symlinks against trusted roots and explicit grants before setup. A checkout cannot authorize its own scripts, native connections or policy changes.",
     "merge": "Override ordinary scalars; combine named components by ID. Require explicit replacement or extension of workflows, lists and instructions. Union mandatory checks and denials, intersect permissions and apply the tightest remaining limits.",
+    "nativeSettings": "Merge only Tessera settings here. The runtime resolves its own configuration in the assigned directory. Compare the effective result with the frozen stage requirements and current policy. Never rewrite personal settings, copy credentials or treat a native default as a Tessera grant.",
+    "runtimeBinding": "For new runs, use the agent stage's explicit adapter, otherwise the configured runtime default. Use OpenCode for legacy profiles with neither setting. Reject unknown or incompatible choices. Model fallback cannot switch adapters. Show the source of each binding. These rules describe resolution, not stage syntax.",
+    "capabilityBindings": "Select compatible, registered adapters per operation. Reject ambiguous identities and invalid explicit choices before activation. Record the source, contract version, adapter identity and non-secret settings fingerprint separately from transient client availability. An executor default does not choose a browser or grant access to native tools.",
     "paths": "Resolve each relative path from its declaring config. Distinguish project root, module root, execution workspace and user config. Reject unknown variables, alias cycles and ambiguous IDs. Resolve module-specific rules per affected path, then evaluate cross-module changes.",
     "settings": {
       "general": ["enabled", "language", "autonomy", "priority", "tags"],
@@ -207,8 +210,8 @@
     },
     "preflight": [
       "Decode and resolve imports, presets, aliases and profiles.",
-      "Build a dependency graph separate from workflow order. Resolve versions, contracts, options and runtime capabilities.",
-      "Apply policy and budget constraints. Reject missing requirements, unsupported hard limits and incompatible bindings.",
+      "Build a dependency graph separate from workflow order. Resolve versions, contracts, options and declared runtime capabilities. Identify any checks that need authorized native preparation under platform.runtime.",
+      "Apply policy and budget constraints. Reject missing requirements, unsupported hard limits and incompatible bindings. Pending live checks permit only separately authorized preparation, never work dispatch.",
       "Expose a preview with the source of each value. Lock external dependencies and snapshot resolved settings, versions and local content identities per run. Keep secrets as references."
     ],
     "retryAccounting": "In the examples maxAttempts includes the initial attempt per stage. Restart, reconnection and replay preserve counters. Correction loops and child runs also consume shared run limits.",
@@ -227,10 +230,12 @@
     "A guided run waits for plan approval before implementation and remains waiting after a profile edit and client switch.",
     "Disabling a producer of required input or bypassing mandatory review fails preflight with the affected stage ID.",
     "Two developers using the same commit choose different models and context budgets without changing tracked files. Both retain the project's mandatory checks.",
-    "The same developer sees identical effective run settings in OpenCode and Orca after reconnecting from a linked worktree.",
+    "The same developer sees the same frozen Tessera settings in the OpenCode plugin and the CLI in Orca. Report incompatible live worktree settings separately and block affected work.",
     "Moving a skill folder requires changing only its path binding.",
     "Changing a profile does not silently alter an active run.",
-    "Report the source of a conflicting rule before dispatch."
+    "Report the source of a conflicting rule before dispatch.",
+    "A profile edit changes the runtime for a new run only. A stricter live policy immediately prevents an incompatible action in the original run; relaxing it cannot widen the original grant.",
+    "Register two providers of one capability. Reverse registration order and retain the explicit selection. Reject duplicate identities and incompatible contracts. Remove the chosen provider after restart and block affected work without substituting the other provider."
   ],
   "openQuestions": [
     "Finalize syntax, SDK compatibility, distribution and lock format.",

@@ -1,6 +1,6 @@
 # Runtime
 
-Effect contracts for agent execution engines. OpenCode is the first planned adapter.
+Effect contracts for agent execution engines. OpenCode is the first adapter.
 
 ## Responsibilities
 
@@ -30,10 +30,11 @@ agent services. Session handles are opaque and local to their adapter.
 
 Call [negotiate](negotiation.ts) before dispatch and again on resume. Resolve
 the stage requirements, current policy allowlist and remaining budget first.
-The probe must measure effective support for that exact operation, workspace
-and snapshot without opening a session. Stale identifiers, invalid limits
-and probe errors block the route. Required names take precedence over optional
-duplicates. Report optional gaps even when a hard requirement blocks entry.
+The probe checks the adapter's advertised capabilities for that operation,
+workspace and snapshot without opening a session. It cannot certify a live
+agent or tool profile. Stale identifiers, invalid limits and probe errors
+block the route. Required names take precedence over optional duplicates.
+Report optional gaps even when a hard requirement blocks entry.
 
 A hard offer promises adjustable enforcement up to the stated maximum, in
 the same units as the resolved resource settings. Use the tighter ceiling.
@@ -56,6 +57,12 @@ in headers only, canonical directory and model. The trusted `allow` callback
 checks the current actor, assigned target, workspace lease and action. Bind a
 client per assignment, with exclusive control of its single-prompt session.
 Use a non-retrying transport. No tools or model ceilings are enforced here.
+
+The ordinary adapter relies on the host for those restrictions. The
+session-free probe covers only the capabilities it advertises. The restricted
+research path below also checks live tools after inbox initialization.
+The [proposed native checks](../docs/specs/runtime.json) do not extend either
+path's current guarantees.
 
 Persist workflow intent before calling `Sessions.create` outside a transaction.
 The adapter reserves the operation, records the returned session, then fences

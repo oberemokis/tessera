@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "2fcd891599d0c5366464686b4cd0e27cb42a94d0075f233f415ce57cd48ab336",
+  "contract_sha256": "7481e33b63f35ac33add8bdeba62110263824c5b2d8e3ff82920b38a24b19fd9",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -653,7 +653,7 @@
       "number": 45,
       "url": "https://github.com/oberemokis/tessera/issues/45",
       "parent_id": null,
-      "acceptance_ids": ["G-03:AC-01", "G-03:AC-02", "G-03:AC-03", "G-03:AC-04"],
+      "acceptance_ids": ["G-03:AC-01", "G-03:AC-02", "G-03:AC-03", "G-03:AC-04", "G-03:AC-05"],
       "source_depends_on": ["G-01"]
     },
     {
@@ -665,7 +665,14 @@
       "number": 46,
       "url": "https://github.com/oberemokis/tessera/issues/46",
       "parent_id": null,
-      "acceptance_ids": ["G-04:AC-01", "G-04:AC-02", "G-04:AC-03", "G-04:AC-04", "G-04:AC-05"],
+      "acceptance_ids": [
+        "G-04:AC-01",
+        "G-04:AC-02",
+        "G-04:AC-03",
+        "G-04:AC-04",
+        "G-04:AC-05",
+        "G-04:AC-06"
+      ],
       "source_depends_on": ["G-03", "B-03"]
     },
     {
@@ -819,6 +826,61 @@
       "source_depends_on": ["A-01"]
     },
     {
+      "id": "A-07",
+      "title": "Add staged pre-commit checks and a full pre-push check",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-01"],
+      "number": 58,
+      "url": "https://github.com/oberemokis/tessera/issues/58",
+      "parent_id": null,
+      "acceptance_ids": ["A-07:AC-01", "A-07:AC-02", "A-07:AC-03", "A-07:AC-04"],
+      "source_depends_on": ["A-01"]
+    },
+    {
+      "id": "A-08",
+      "title": "Run the full Tessera checks with PostgreSQL in GitHub Actions",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-01"],
+      "number": 59,
+      "url": "https://github.com/oberemokis/tessera/issues/59",
+      "parent_id": null,
+      "acceptance_ids": ["A-08:AC-01", "A-08:AC-02", "A-08:AC-03", "A-08:AC-04"],
+      "source_depends_on": ["A-01"]
+    },
+    {
+      "id": "A-09",
+      "title": "Propose the next SemVer version with release-it and agent review",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-01"],
+      "number": 60,
+      "url": "https://github.com/oberemokis/tessera/issues/60",
+      "parent_id": null,
+      "acceptance_ids": ["A-09:AC-01", "A-09:AC-02", "A-09:AC-03", "A-09:AC-04", "A-09:AC-05"],
+      "source_depends_on": ["A-01"]
+    },
+    {
+      "id": "A-10",
+      "title": "Prepare and publish a reviewed GitHub release from one /release command",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-08", "A-09"],
+      "number": 61,
+      "url": "https://github.com/oberemokis/tessera/issues/61",
+      "parent_id": null,
+      "acceptance_ids": [
+        "A-10:AC-01",
+        "A-10:AC-02",
+        "A-10:AC-03",
+        "A-10:AC-04",
+        "A-10:AC-05",
+        "A-10:AC-06"
+      ],
+      "source_depends_on": ["A-08", "A-09"]
+    },
+    {
       "id": "F-08",
       "title": "Fix read EPIPE on completed Windows named-pipe responses",
       "area": "F",
@@ -893,6 +955,413 @@
         "E-07:AC-06"
       ],
       "source_depends_on": ["E-02", "G-01", "D-07"]
+    },
+    {
+      "id": "E-08",
+      "title": "Verify stage portability with OpenCode and a second real agent runtime",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-05", "F-04", "F-07", "I-02"],
+      "number": 66,
+      "url": "https://github.com/oberemokis/tessera/issues/66",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-08:AC-01",
+        "E-08:AC-02",
+        "E-08:AC-03",
+        "E-08:AC-04",
+        "E-08:AC-05",
+        "E-08:AC-06",
+        "E-08:AC-07",
+        "E-08:AC-08",
+        "E-08:AC-09",
+        "E-08:AC-10",
+        "E-08:AC-11"
+      ],
+      "source_depends_on": ["E-05", "F-04", "F-07", "I-02"]
+    },
+    {
+      "id": "E-09",
+      "title": "Enforce stage restrictions against effective OpenCode settings",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["B-08", "D-05", "E-07"],
+      "number": 67,
+      "url": "https://github.com/oberemokis/tessera/issues/67",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-09:AC-01",
+        "E-09:AC-02",
+        "E-09:AC-03",
+        "E-09:AC-04",
+        "E-09:AC-05",
+        "E-09:AC-06",
+        "E-09:AC-07",
+        "E-09:AC-08",
+        "E-09:AC-09",
+        "E-09:AC-10"
+      ],
+      "source_depends_on": ["B-08", "D-05", "E-07"]
+    },
+    {
+      "id": "D-08",
+      "title": "Deliver verified image and document inputs to the selected model",
+      "area": "D",
+      "scope": "proposal",
+      "depends_on": ["B-10", "C-08", "D-05", "E-02", "F-07"],
+      "number": 68,
+      "url": "https://github.com/oberemokis/tessera/issues/68",
+      "parent_id": null,
+      "acceptance_ids": [
+        "D-08:AC-01",
+        "D-08:AC-02",
+        "D-08:AC-03",
+        "D-08:AC-04",
+        "D-08:AC-05",
+        "D-08:AC-06"
+      ],
+      "source_depends_on": ["B-10", "C-08", "D-05", "E-02", "F-07"]
+    },
+    {
+      "id": "E-10",
+      "title": "Reconcile OpenCode background work and Orca workers before advancing a stage",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-09", "F-07"],
+      "number": 70,
+      "url": "https://github.com/oberemokis/tessera/issues/70",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-10:AC-01",
+        "E-10:AC-02",
+        "E-10:AC-03",
+        "E-10:AC-04",
+        "E-10:AC-05",
+        "E-10:AC-06",
+        "E-10:AC-07"
+      ],
+      "source_depends_on": ["E-09", "F-07"]
+    },
+    {
+      "id": "E-11",
+      "title": "Import native outputs as private, verifiable stage evidence",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["B-10", "C-07", "E-07", "F-07"],
+      "number": 71,
+      "url": "https://github.com/oberemokis/tessera/issues/71",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-11:AC-01",
+        "E-11:AC-02",
+        "E-11:AC-03",
+        "E-11:AC-04",
+        "E-11:AC-05",
+        "E-11:AC-06"
+      ],
+      "source_depends_on": ["B-10", "C-07", "E-07", "F-07"]
+    },
+    {
+      "id": "F-10",
+      "title": "Resume native questions and approvals safely across clients",
+      "area": "F",
+      "scope": "proposal",
+      "depends_on": ["B-03", "E-07", "F-07", "F-09"],
+      "number": 69,
+      "url": "https://github.com/oberemokis/tessera/issues/69",
+      "parent_id": null,
+      "acceptance_ids": [
+        "F-10:AC-01",
+        "F-10:AC-02",
+        "F-10:AC-03",
+        "F-10:AC-04",
+        "F-10:AC-05",
+        "F-10:AC-06",
+        "F-10:AC-07"
+      ],
+      "source_depends_on": ["B-03", "E-07", "F-07", "F-09"]
+    },
+    {
+      "id": "F-11",
+      "title": "Verify browser checks in OpenCode Desktop and Orca worktrees",
+      "area": "F",
+      "scope": "proposal",
+      "depends_on": ["E-09", "E-11", "F-07"],
+      "number": 73,
+      "url": "https://github.com/oberemokis/tessera/issues/73",
+      "parent_id": null,
+      "acceptance_ids": [
+        "F-11:AC-01",
+        "F-11:AC-02",
+        "F-11:AC-03",
+        "F-11:AC-04",
+        "F-11:AC-05",
+        "F-11:AC-06"
+      ],
+      "source_depends_on": ["E-09", "E-11", "F-07"]
+    },
+    {
+      "id": "F-12",
+      "title": "Protect active runs from native session and worktree changes",
+      "area": "F",
+      "scope": "proposal",
+      "depends_on": ["B-09", "C-07", "E-10", "F-07"],
+      "number": 72,
+      "url": "https://github.com/oberemokis/tessera/issues/72",
+      "parent_id": null,
+      "acceptance_ids": [
+        "F-12:AC-01",
+        "F-12:AC-02",
+        "F-12:AC-03",
+        "F-12:AC-04",
+        "F-12:AC-05",
+        "F-12:AC-06",
+        "F-12:AC-07"
+      ],
+      "source_depends_on": ["B-09", "C-07", "E-10", "F-07"]
+    },
+    {
+      "id": "E-08.1",
+      "title": "Bind stage capabilities to independent adapters before dispatch",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-05", "F-04", "F-07", "I-02"],
+      "number": 74,
+      "url": "https://github.com/oberemokis/tessera/issues/74",
+      "parent_id": "E-08",
+      "acceptance_ids": [
+        "E-08.1:AC-01",
+        "E-08.1:AC-02",
+        "E-08.1:AC-03",
+        "E-08.1:AC-04",
+        "E-08.1:AC-05",
+        "E-08.1:AC-06",
+        "E-08.1:AC-07",
+        "E-08.1:AC-08"
+      ],
+      "source_depends_on": ["E-05", "F-04", "F-07", "I-02"]
+    },
+    {
+      "id": "G-05",
+      "title": "Bind GitHub and GitLab operations to trusted repository identities",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["E-08.1", "B-02", "B-04", "C-06"],
+      "number": 75,
+      "url": "https://github.com/oberemokis/tessera/issues/75",
+      "parent_id": null,
+      "acceptance_ids": ["G-05:AC-01", "G-05:AC-02", "G-05:AC-03", "G-05:AC-04", "G-05:AC-05"],
+      "source_depends_on": ["E-08.1", "B-02", "B-04", "C-06"]
+    },
+    {
+      "id": "G-06",
+      "title": "Inspect GitHub pull requests and CI evidence for the selected candidate",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "C-07", "B-10"],
+      "number": 76,
+      "url": "https://github.com/oberemokis/tessera/issues/76",
+      "parent_id": null,
+      "acceptance_ids": ["G-06:AC-01", "G-06:AC-02", "G-06:AC-03", "G-06:AC-04", "G-06:AC-05"],
+      "source_depends_on": ["G-05", "C-07", "B-10"]
+    },
+    {
+      "id": "G-07",
+      "title": "Run the same change and CI inspection on GitLab merge requests",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "G-03", "C-07", "B-10"],
+      "number": 77,
+      "url": "https://github.com/oberemokis/tessera/issues/77",
+      "parent_id": null,
+      "acceptance_ids": ["G-07:AC-01", "G-07:AC-02", "G-07:AC-03", "G-07:AC-04", "G-07:AC-05"],
+      "source_depends_on": ["G-05", "G-03", "C-07", "B-10"]
+    },
+    {
+      "id": "G-08",
+      "title": "Start and resume Tessera runs from GitHub and GitLab issues",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "D-05", "B-01", "F-02"],
+      "number": 78,
+      "url": "https://github.com/oberemokis/tessera/issues/78",
+      "parent_id": null,
+      "acceptance_ids": ["G-08:AC-01", "G-08:AC-02", "G-08:AC-03", "G-08:AC-04", "G-08:AC-05"],
+      "source_depends_on": ["G-05", "D-05", "B-01", "F-02"]
+    },
+    {
+      "id": "G-09",
+      "title": "Record and reconcile authorized host operations across restarts",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "B-01", "B-03", "F-02"],
+      "number": 79,
+      "url": "https://github.com/oberemokis/tessera/issues/79",
+      "parent_id": null,
+      "acceptance_ids": ["G-09:AC-01", "G-09:AC-02", "G-09:AC-03", "G-09:AC-04", "G-09:AC-05"],
+      "source_depends_on": ["G-05", "B-01", "B-03", "F-02"]
+    },
+    {
+      "id": "G-10",
+      "title": "Publish a verified commit to an explicitly authorized Git branch",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "E-06", "B-09"],
+      "number": 80,
+      "url": "https://github.com/oberemokis/tessera/issues/80",
+      "parent_id": null,
+      "acceptance_ids": ["G-10:AC-01", "G-10:AC-02", "G-10:AC-03", "G-10:AC-04", "G-10:AC-05"],
+      "source_depends_on": ["G-09", "E-06", "B-09"]
+    },
+    {
+      "id": "G-11",
+      "title": "Open or update the intended pull request or merge request",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "E-06"],
+      "number": 81,
+      "url": "https://github.com/oberemokis/tessera/issues/81",
+      "parent_id": null,
+      "acceptance_ids": ["G-11:AC-01", "G-11:AC-02", "G-11:AC-03", "G-11:AC-04", "G-11:AC-05"],
+      "source_depends_on": ["G-09", "E-06"]
+    },
+    {
+      "id": "G-12",
+      "title": "Publish approved run updates and review feedback on either host",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "G-08", "B-10", "C-07"],
+      "number": 82,
+      "url": "https://github.com/oberemokis/tessera/issues/82",
+      "parent_id": null,
+      "acceptance_ids": ["G-12:AC-01", "G-12:AC-02", "G-12:AC-03", "G-12:AC-04", "G-12:AC-05"],
+      "source_depends_on": ["G-09", "G-08", "B-10", "C-07"]
+    },
+    {
+      "id": "G-13",
+      "title": "Prove which GitHub Actions controls are safe to enable",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-06", "B-03"],
+      "number": 83,
+      "url": "https://github.com/oberemokis/tessera/issues/83",
+      "parent_id": null,
+      "acceptance_ids": ["G-13:AC-01", "G-13:AC-02", "G-13:AC-03", "G-13:AC-04", "G-13:AC-05"],
+      "source_depends_on": ["G-06", "B-03"]
+    },
+    {
+      "id": "G-14",
+      "title": "Control authorized GitHub Actions runs through the shared CI contract",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "G-13"],
+      "number": 84,
+      "url": "https://github.com/oberemokis/tessera/issues/84",
+      "parent_id": null,
+      "acceptance_ids": ["G-14:AC-01", "G-14:AC-02", "G-14:AC-03", "G-14:AC-04", "G-14:AC-05"],
+      "source_depends_on": ["G-09", "G-13"]
+    },
+    {
+      "id": "G-15",
+      "title": "Control authorized GitLab pipelines through the shared CI contract",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "G-04", "G-07"],
+      "number": 85,
+      "url": "https://github.com/oberemokis/tessera/issues/85",
+      "parent_id": null,
+      "acceptance_ids": ["G-15:AC-01", "G-15:AC-02", "G-15:AC-03", "G-15:AC-04", "G-15:AC-05"],
+      "source_depends_on": ["G-09", "G-04", "G-07"]
+    },
+    {
+      "id": "G-16",
+      "title": "Merge a verified GitHub pull request under current repository rules",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "G-06", "C-07"],
+      "number": 86,
+      "url": "https://github.com/oberemokis/tessera/issues/86",
+      "parent_id": null,
+      "acceptance_ids": ["G-16:AC-01", "G-16:AC-02", "G-16:AC-03", "G-16:AC-04", "G-16:AC-05"],
+      "source_depends_on": ["G-09", "G-06", "C-07"]
+    },
+    {
+      "id": "G-17",
+      "title": "Merge a verified GitLab merge request under current project rules",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09", "G-07", "C-07"],
+      "number": 87,
+      "url": "https://github.com/oberemokis/tessera/issues/87",
+      "parent_id": null,
+      "acceptance_ids": ["G-17:AC-01", "G-17:AC-02", "G-17:AC-03", "G-17:AC-04", "G-17:AC-05"],
+      "source_depends_on": ["G-09", "G-07", "C-07"]
+    },
+    {
+      "id": "G-18",
+      "title": "Receive authenticated GitHub and GitLab events without exposing the command API",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "B-01", "B-04", "F-01"],
+      "number": 88,
+      "url": "https://github.com/oberemokis/tessera/issues/88",
+      "parent_id": null,
+      "acceptance_ids": ["G-18:AC-01", "G-18:AC-02", "G-18:AC-03", "G-18:AC-04", "G-18:AC-05"],
+      "source_depends_on": ["G-05", "B-01", "B-04", "F-01"]
+    },
+    {
+      "id": "G-19",
+      "title": "Start or refresh a Tessera run once per authorized host event",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-18", "G-08", "E-05", "F-03"],
+      "number": 89,
+      "url": "https://github.com/oberemokis/tessera/issues/89",
+      "parent_id": null,
+      "acceptance_ids": ["G-19:AC-01", "G-19:AC-02", "G-19:AC-03", "G-19:AC-04", "G-19:AC-05"],
+      "source_depends_on": ["G-18", "G-08", "E-05", "F-03"]
+    },
+    {
+      "id": "G-20",
+      "title": "Verify the shared Git hosting operations on a live GitLab installation",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-05", "G-08", "G-10", "G-11", "G-12", "G-18", "G-19"],
+      "number": 95,
+      "url": "https://github.com/oberemokis/tessera/issues/95",
+      "parent_id": null,
+      "acceptance_ids": [
+        "G-20:AC-01",
+        "G-20:AC-02",
+        "G-20:AC-03",
+        "G-20:AC-04",
+        "G-20:AC-05",
+        "G-20:AC-06",
+        "G-20:AC-07",
+        "G-20:AC-08"
+      ],
+      "source_depends_on": ["G-05", "G-08", "G-10", "G-11", "G-12", "G-18", "G-19"]
+    },
+    {
+      "id": "A-11",
+      "title": "Assess compatibility and migrate Tessera to Bun as its only JavaScript runtime",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["F-05", "F-07", "I-03"],
+      "number": 90,
+      "url": "https://github.com/oberemokis/tessera/issues/90",
+      "parent_id": null,
+      "acceptance_ids": [
+        "A-11:AC-01",
+        "A-11:AC-02",
+        "A-11:AC-03",
+        "A-11:AC-04",
+        "A-11:AC-05",
+        "A-11:AC-06",
+        "A-11:AC-07",
+        "A-11:AC-08"
+      ],
+      "source_depends_on": ["F-05", "F-07", "I-03"]
     },
     {
       "id": "A-06.1",

@@ -23,14 +23,15 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
 | [platform.skills](specs/skills.json) | Base, technology and project skills, selection and compatibility |
 | [platform.tools](specs/tools.json) | Scripts, contracts, quality gates and model evaluation |
 | [platform.mcp](specs/mcp.json) | YouTrack task briefs, GitLab repository evidence, CI diagnosis and proposed pipeline control |
+| [platform.git-hosting](specs/git-hosting.json) | GitHub and GitLab issues, review, CI, publication, merge and events |
 | [platform.knowledge](specs/knowledge.json) | Spec-driven development, JSON queries, traceability and drift |
 | [platform.workspaces](specs/workspaces.json) | In-project worktrees, ownership, checkpoints and integration |
 | [platform.progress](specs/progress.json) | Local status files, transitions, evidence and recovery |
 
 ## Reading order
 
-1. [Architecture](architecture.md) — flat modules, responsibilities, dependency
-   boundaries and Effect composition.
+1. [Architecture](architecture.md) covers flat modules, dependency rules and
+   [capability contracts](architecture.md#capability-contracts) for new adapters.
 2. [Execution and recovery](execution.md) — the intended task lifecycle,
    persistence boundaries, cancellation and verification.
 3. [Decisions and open questions](decisions.md) — accepted choices, proposals
@@ -43,13 +44,17 @@ Use the stable ID and a JSON Pointer to discuss a specific choice, for example
    integration gates.
 7. [Implementation plan](PLAN.md) — milestones, [task contracts](tasks/README.md)
    and linked GitHub issues for the local platform and future proposals.
+8. [OpenCode and Orca capabilities](native-capabilities.md) compares host
+   features and lists the proposed integration checks.
+9. [GitHub and GitLab integration](git-hosting.md) traces a change from issue
+   intake to review, CI and an authorized merge.
 
 ## Status and ownership
 
-The implementation is being rewritten. The module directories currently contain
-documentation only; the repository has development tooling and a local
-server-stack setup but no working harness. These documents describe the
-intended design, not implemented guarantees.
+The [clients](../api/README.md) and [OpenCode adapter](../runtime/README.md)
+implement parts of this design. See the [plan](PLAN.md) for proposed changes
+and [verification reports](reports.json) for behavior checked at specific
+revisions. Design examples are not configuration schemas.
 
 This documentation owns product architecture. Module READMEs give local
 responsibility summaries.

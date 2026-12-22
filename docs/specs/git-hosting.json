@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "platform.git-hosting",
+  "title": "Git hosting, review and delivery",
+  "requirements": {
+    "boundary": "Use the same workflow and acceptance rules for GitHub and GitLab. Bind issue access, change inspection, CI evidence, publication, feedback, CI control, merge and event intake independently. Keep local Git operations, agent research and remote authorization separate.",
+    "identity": "Resolve a trusted instance, repository and acting account before using an external reference. Preserve provider object kind and stable identity, source and target repositories, refs and exact revisions. Reject ambiguous identities and unauthorized changes on resume.",
+    "evidence": "Make the required candidate, comparison base, check producers and coverage explicit. Retain the identity of the revision actually tested. Require fresh, attributable evidence for the configured gate. Keep a successful diagnosis separate from a passing gate.",
+    "issues": "Link an authorized issue snapshot to a Tessera run. Support explicit publication of selected progress and results. The external issue, a comment and a host event cannot authorize work or certify completion.",
+    "effects": "Authorize each remote action separately at dispatch. Bind approvals to precise inputs and enforceable preconditions. Record intent before effects and reconcile using the original binding. Block unsafe retries, disputed ownership and unsupported guarantees.",
+    "automation": "Accept only verified, scoped event deliveries. Apply trusted trigger rules under current permissions. Prevent duplicate starts, stale decisions and feedback loops. Preserve the authenticated local API boundary."
+  },
+  "design": {
+    "binding": "A configured host alias selects the provider family, allowed origin, API root, supported version range, repository mapping and credential reference. Authorize the configured scope before lookup. Resolve an immutable repository ID and principal, then authorize the resolved target. Persist non-secret identities, contract versions and policy inputs. A moved project, changed account or conflicting remote requires reconciliation. Never send credentials to a URL taken from a payload.",
+    "services": "Register small Effect services per operation. Share pure schemas and decision rules. Keep SDKs, page tokens, webhook headers, status codes and provider-specific features in adapters. Expose optional operations explicitly. Use one test suite for each shared contract and exercise each claimed route against a recorded provider version.",
+    "change": "Accept a configured repository reference or recognized PR or MR link. Identify both sides of a fork, the head, target tip, diff base and the candidate under test. Collect versioned diffs, threads, reviews, checks and attempts with coverage and citations. Revalidate at page boundaries and before release. Distinguish a source commit from a synthetic merge, merge group or train result.",
+    "checks": "Track required producer and check identity, job or context, pipeline or workflow run, attempt, revision, dependencies, observation time and terminal state. Include statuses outside the native CI service where required. Bound polling, retries and redacted excerpts. Preserve pending, skipped, manual, canceled, unavailable and superseded outcomes. Only an explicit gate policy can interpret them.",
+    "intake": "A scoped start command binds the issue, actor, snapshot identity, route version and caller key to a durable run. Retrying returns the same association. A deliberate new run has a new key. Retain conflicting statements, staleness and access gaps. Only approved fields may leave Tessera as status or review feedback.",
+    "operation": "Store the actor, grant, target identities, action, sanitized input digest, candidate, required conditions, approval and operation key in PostgreSQL. Fence competing clients. Recheck current policy, repository rules and target immediately before dispatch. Require the provider to enforce every mandatory race-sensitive condition at the effect. Record stable external receipts and independently observe the outcome. A timeout, rate limit or permission loss cannot justify repeating a possible write.",
+    "publication": "Send the verified commit to an explicitly authorized destination ref through Git. Require the expected old value or absence and a permitted fast-forward. Reconcile the ref before opening or updating a review. Persist a separate receipt for each action. Never redirect a fork contribution to the upstream branch. Publish issue comments, change comments and revision-bound reviews through distinct grants.",
+    "control": "Use separate operations for launching, retrying and canceling CI. Distinguish a run from a job and its attempts. A ref-only launch cannot satisfy an exact-SHA condition. An expressly approved moving ref records the observed revision and cannot validate a different candidate. Require a separate adoption decision for each proven write route.",
+    "merge": "Bind method, head, target and required checks and reviews to the decision. Recheck protections, draft state, conflicts and current policy. If the target must match an exact revision, a head-only condition is insufficient. Support queue or train submission only with an explicit contract for its own validation and final receipt. An enqueue response is not a merge verdict.",
+    "events": "Keep inbound webhooks off the general local command listener. Bind each subscription to a verified origin and repository. Check raw payload authentication and size before decoding. Persist a scoped delivery key and content digest before acknowledgment. Use a separate logical trigger key across deliveries and re-read authoritative state before dispatch. Ignore self-generated updates and repair missed events by an authorized rescan."
+  },
+  "verification": [
+    "Use the same project path and object number on two instances. Changing the active account or a URL must not redirect a saved operation or disclose cached content.",
+    "Read equivalent PR and MR fixtures. A fork, a thread on an older diff and two attempts stay distinguishable. An incomplete page, a stale green check or a green result for a different candidate cannot pass.",
+    "Start one issue twice with the same key, then explicitly request another run. Observe two runs in total. Withhold a result after access is revoked.",
+    "Lose a branch update response and then the review creation response. Reconcile each independently. Preserve an unrelated branch and never duplicate a change or overwrite a conflicting ref.",
+    "Reject a review on an obsolete diff and an issue comment that exposes a private artifact. A published comment cannot approve a merge.",
+    "Request CI on a pinned SHA through a branch-only endpoint. Observe zero dispatches. Reconnect after an ambiguous retry without creating another attempt.",
+    "Advance the target after approval while the head stays fixed. Reject an unguarded merge. For a supported queued route, wait for the checked candidate and the final provider outcome.",
+    "Replay a signed delivery after a crash, redeliver the same logical change under a different delivery ID and send a stale update. Start at most one eligible run. Reject invalid authentication and suppress the resulting feedback event."
+  ],
+  "openQuestions": [
+    "Which provider versions, account types and credentials can enforce each operation on hosted and self-managed instances?",
+    "Which CI actions and merge preconditions can be enforced atomically, and which installations must keep them disabled?",
+    "Which separately authorized ingress or relay can deliver authenticated events to a local deployment without exposing its control API?"
+  ]
+}

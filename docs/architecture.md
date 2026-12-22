@@ -1,6 +1,7 @@
 # Architecture
 
-Status: accepted flat module organization; implementation pending.
+Status: accepted module boundaries and capability contracts. The [plan](PLAN.md)
+tracks delivery.
 
 ## System boundary
 
@@ -15,15 +16,15 @@ Specialized harnesses compose existing module responsibilities: workflows
 describe the procedure, tools collect measurements, evaluation checks evidence
 and domain rules decide whether the result meets the objective.
 
-The first agent integration targets OpenCode 2.4.x in service mode. In this route a
-user directs work from the main OpenCode chat, while a separate long-lived
-Tessera process coordinates task sessions, workspaces, human decisions and recovery.
-The proposed plugin loads by directory path from the user's global OpenCode
-configuration. Orca is another client target for the same API. The diagram
-shows the OpenCode route; deterministic stages need no agent session.
+The [OpenCode plugin and Tessera CLI](../api/README.md) call the same API.
+Orca is an agent development environment (ADE). Its [terminal bridge](../api/orca.ts)
+checks the worktree and calls the CLI. The worktree can remain externally
+owned. Neither the client nor the workspace owner selects an executor.
+Tessera coordinates sessions, workspaces, decisions and recovery.
+The OpenCode service executes agent work; deterministic stages need no session.
 
 ```text
-User / OpenCode client
+OpenCode plugin or Tessera CLI (standalone or in Orca)
           |
      Tessera API
           |
@@ -48,9 +49,19 @@ Tessera owns mandatory inputs, durable context references, checks and
 cross-session coordination. A session transcript cannot replace those records.
 `runtime` means the execution adapter module, not the entire Tessera process.
 
+The [guided](../guided.ts) and [nested harness](../harness.ts) hosts currently
+bind OpenCode. [Restore](../state/restore.ts) reads its operation records
+directly. The target [binding rules](specs/runtime.json) allow a different
+runtime to review an authorized artifact from an OpenCode stage. Switching
+clients reconnects to the same run; it never transfers an executing session.
+
 [Project MCP and agent context](mcp.md) defines external information gathering:
 OpenCode owns project MCP connections, research agents collect evidence, and
 memory assembles cross-session context under harness workflow control.
+
+[Git hosting](git-hosting.md) applies the same capability rules to GitHub
+and GitLab. Keep local Git delivery, remote publication and event intake
+independent. Each remote operation needs its own authorized binding.
 
 ## Integration boundaries
 
@@ -63,6 +74,70 @@ memory assembles cross-session context under harness workflow control.
   API with OpenAPI. Events delivers SSE notifications backed by the state
   journal. CLI and MCP clients use the same application operations.
 
+## Capability contracts
+
+The [decision](decisions.md#accepted) applies to each operation a stage
+needs. A workflow declares the outcome and required controls. A trusted
+composition root registers implementations of small, typed services. An
+adapter translates one service to a particular host or protocol. A product
+can supply several services; selecting one never selects the others.
+
+| Responsibility | Contract owner | What can vary independently |
+| --- | --- | --- |
+| Submit a command or answer a question | `api` | CLI, OpenCode plugin, host-specific input |
+| Execute and observe agent work | `runtime` | Agent service and supported native extensions |
+| Run a browser check | `runtime` for browser operations, `orchestration` for the required check | Attached host or explicitly selected automation backend |
+| Allocate, identify and release a checkout | `workspace` | Managed worktree or external owner |
+| Inspect a hosted change or request a remote action | `runtime` for host operations, `workspace` for Git refs, `evaluation` for verdicts | GitHub or GitLab service for the registered repository |
+| Import and verify an output | `state` for protected objects, `evaluation` for verdicts | The adapter that reads the producer's output |
+
+### Binding a stage
+
+1. **Register.** Declare a stable adapter identity and the contracts and
+   versions it implements. Keep SDKs, host handles, credentials and error
+   translation inside the adapter. Use the existing service and schema for
+   each operation. Reject duplicate registrations. Loading a profile cannot
+   execute project code.
+2. **Select.** Resolve each requested capability from trusted configuration.
+   Report the source of the choice and any missing optional feature. A
+   required capability, approval, budget or isolation guarantee must be
+   enforceable for the whole operation. An advertised feature grants no
+   access. Follow [runtime admission](specs/runtime.json) for checks that
+   need an authorized, isolated session.
+3. **Record and execute.** Freeze the non-secret choices and requirements
+   at launch. Record intent before effects and bind each external operation
+   to its adapter, target and lease. A client can reconnect without owning
+   these bindings. Recheck current policy before use and release of results.
+4. **Recover.** Resolve the original binding before interpreting provider
+   records. An adapter reports observations; Tessera decides whether to
+   continue. On missing identity, incompatible state or an uncertain effect,
+   block affected work and retain its resources. A new default cannot
+   redirect pending work.
+
+### Adding an adapter
+
+For an existing capability, the implementation change belongs in the
+adapter, its registration and tests. Run the same contract tests against
+each implementation, then check the actual host, including lost responses
+and revocation. Keep workflow steps, permission decisions, recovery rules,
+evidence formats and acceptance criteria unchanged. Reuse an existing Git,
+CLI or MCP operation when it enforces the required controls. Give a genuinely
+new operation a contract in its owning module. A native-only feature can
+use a typed, namespaced extension with explicit support checks.
+
+For example, consider the proposed [browser check](native-capabilities.md).
+A CLI in Orca may start an OpenCode stage on an external worktree. A
+separately selected browser adapter opens or attaches to a page, navigates,
+inspects, interacts, captures and releases owned resources. It translates
+Desktop focus rules or Orca page handles. The same check verifies the
+target, imports a protected capture and evaluates an assertion. A headless
+adapter such as Playwright would implement that contract too. Its absence
+cannot trigger a switch to a user's signed-in browser.
+
+The [delivery plan](PLAN.md#capability-adapters) separates these contracts
+from proving a second real executor. Concrete browser providers and the
+second executor remain delivery choices.
+
 ## Flat modules
 
 Keep the existing directories at the repository root. They are functional
@@ -73,11 +148,11 @@ six-package layout.
 | --- | --- |
 | [core](../core/README.md) | Shared domain schemas, identifiers, commands, events and pure state transitions |
 | [orchestration](../orchestration/README.md) | Planning coordination, scheduling, stage progression, retries and reconciliation |
-| [runtime](../runtime/README.md) | Execution service contract and OpenCode adapter |
+| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter and proposed Git hosting services |
 | [state](../state/README.md) | Storage service contract and durable domain/recovery records |
 | [memory](../memory/README.md) | Reusable knowledge, provenance and cross-session context |
 | [policies](../policies/README.md) | Permission decisions, resource limits and approval rules |
-| [workspace](../workspace/README.md) | Workspace service contract, Git worktrees and artifact references |
+| [workspace](../workspace/README.md) | Workspace service contract, Git worktrees, verified ref updates and artifact references |
 | [events](../events/README.md) | Notification delivery and subscriber lifecycle |
 | [evaluation](../evaluation/README.md) | Acceptance checks and structured evidence |
 | [observability](../observability/README.md) | Logs, metrics and traces |
@@ -178,6 +253,6 @@ An in-process Fiber, Queue, PubSub or Ref is not durable state.
 - Direct TypeScript loading for OpenCode integration, without a package build
   step.
 
-These dependencies and local infrastructure are installed, but the harness
-and its adapters remain to be implemented. The stack smoke check establishes
-basic interoperability, not crash recovery or remote-session guarantees.
+The stack smoke check covers basic interoperability. Consult the
+[verification reports](reports.json) for the routes, revisions and recovery
+scenarios actually tested.

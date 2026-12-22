@@ -9,8 +9,31 @@ from experiments.
 Start with A-01. Run the independent proofs after A-02, then use their measured
 limits when implementing the sequential route E-03. The milestone letters group
 work by responsibility; the dependency graph determines execution order.
-I-04 is the local acceptance gate. G-04 and J-01 through J-03 are proposals,
-not prerequisites. A new infrastructure choice requires an explicit decision.
+I-04 is the local acceptance gate. Proposals do not block I-04.
+A new infrastructure choice requires an explicit decision.
+
+## Capability adapters
+
+[Capability contracts](architecture.md#capability-contracts) are an accepted
+design rule. The work below remains proposed. The links describe dependencies
+within this group. Each issue also lists its other prerequisites.
+
+1. [E-08.1](https://github.com/oberemokis/tessera/issues/74) binds the executor
+   and a separate tool. Prove selection, stable identity and recovery with
+   OpenCode and controlled alternatives. The child can run before its parent.
+2. On that basis, [effective restrictions](https://github.com/oberemokis/tessera/issues/67),
+   [input delivery](https://github.com/oberemokis/tessera/issues/68),
+   [decisions](https://github.com/oberemokis/tessera/issues/69) and
+   [output import](https://github.com/oberemokis/tessera/issues/71) can proceed
+   independently once their other prerequisites pass.
+3. [Background work](https://github.com/oberemokis/tessera/issues/70) needs
+   effective restrictions. [Session and workspace recovery](https://github.com/oberemokis/tessera/issues/72)
+   also needs background work tracking. [Browser checks](https://github.com/oberemokis/tessera/issues/73)
+   need effective restrictions and output import.
+4. After E-08.1, [E-08](https://github.com/oberemokis/tessera/issues/66)
+   can verify a second real executor in parallel with feature delivery.
+   Keep the same workflow and compare the results of a required check.
+   No feature above waits for this second executor.
 
 ## A. [Foundation and proofs](https://github.com/oberemokis/tessera/milestone/1)
 
@@ -24,6 +47,11 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [A-06.2](https://github.com/oberemokis/tessera/issues/92) Test unequal Harness attempt limits and the global retry boundary (proposal)
 - [A-06.3](https://github.com/oberemokis/tessera/issues/93) Verify Harness short-circuiting, error identity and test isolation (proposal)
 - [A-06.4](https://github.com/oberemokis/tessera/issues/94) Clarify Harness retry predicates and remove coupled fixture literals (proposal)
+- [A-07](https://github.com/oberemokis/tessera/issues/58) Add staged pre-commit checks and a full pre-push check (proposal)
+- [A-08](https://github.com/oberemokis/tessera/issues/59) Run the full Tessera checks with PostgreSQL in GitHub Actions (proposal)
+- [A-09](https://github.com/oberemokis/tessera/issues/60) Propose the next SemVer version with release-it and agent review (proposal)
+- [A-10](https://github.com/oberemokis/tessera/issues/61) Prepare and publish a reviewed GitHub release from one /release command (proposal)
+- [A-11](https://github.com/oberemokis/tessera/issues/90) Assess compatibility and migrate Tessera to Bun as its only JavaScript runtime (proposal)
 
 ## B. [State, security and workspaces](https://github.com/oberemokis/tessera/milestone/2)
 
@@ -58,6 +86,7 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [D-05](https://github.com/oberemokis/tessera/issues/28) Assemble role-specific context and reply instructions
 - [D-06](https://github.com/oberemokis/tessera/issues/29) Recover corrections and handoffs without chat history
 - [D-07](https://github.com/oberemokis/tessera/issues/64) Withhold revoked context and YouTrack reads before release (proposal)
+- [D-08](https://github.com/oberemokis/tessera/issues/68) Deliver verified image and document inputs to the selected model (proposal)
 
 ## E. [Execution and delivery](https://github.com/oberemokis/tessera/milestone/5)
 
@@ -68,6 +97,11 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [E-05](https://github.com/oberemokis/tessera/issues/34) Deliver configurable engineering stages
 - [E-06](https://github.com/oberemokis/tessera/issues/35) Integrate only the verified changeset
 - [E-07](https://github.com/oberemokis/tessera/issues/65) Enforce current OpenCode access before requests and result delivery (proposal)
+- [E-08](https://github.com/oberemokis/tessera/issues/66) Verify stage portability with OpenCode and a second real agent runtime (proposal)
+  - [E-08.1](https://github.com/oberemokis/tessera/issues/74) Bind stage capabilities to independent adapters before dispatch (proposal)
+- [E-09](https://github.com/oberemokis/tessera/issues/67) Enforce stage restrictions against effective OpenCode settings (proposal)
+- [E-10](https://github.com/oberemokis/tessera/issues/70) Reconcile OpenCode background work and Orca workers before advancing a stage (proposal)
+- [E-11](https://github.com/oberemokis/tessera/issues/71) Import native outputs as private, verifiable stage evidence (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 
@@ -80,13 +114,49 @@ not prerequisites. A new infrastructure choice requires an explicit decision.
 - [F-07](https://github.com/oberemokis/tessera/issues/42) Attach Orca to existing executions
 - [F-08](https://github.com/oberemokis/tessera/issues/62) Fix read EPIPE on completed Windows named-pipe responses (proposal)
 - [F-09](https://github.com/oberemokis/tessera/issues/63) Recheck access after audit and bind progress snapshots to the selected run (proposal)
+- [F-10](https://github.com/oberemokis/tessera/issues/69) Resume native questions and approvals safely across clients (proposal)
+- [F-11](https://github.com/oberemokis/tessera/issues/73) Verify browser checks in OpenCode Desktop and Orca worktrees (proposal)
+- [F-12](https://github.com/oberemokis/tessera/issues/72) Protect active runs from native session and worktree changes (proposal)
 
 ## G. [Project integrations](https://github.com/oberemokis/tessera/milestone/7)
 
 - [G-01](https://github.com/oberemokis/tessera/issues/43) Bind outbound research sources to OpenCode sessions
 - [G-02](https://github.com/oberemokis/tessera/issues/44) Build cited YouTrack task briefs
+
+### Git hosting
+
+[GitHub and GitLab integration](git-hosting.md) uses the capability contracts
+from E-08.1. G-03 remains the read-only GitLab check for I-04. G-05 verifies
+repository identity on both hosts. GitHub inspection (G-06) can proceed
+without the GitLab CI fixture required by G-03. G-07 reuses that GitLab
+evidence through the shared contract.
+
+After G-05, issue intake (G-08), durable operations (G-09) and event receipt
+(G-18) can proceed in parallel. Each write needs its own authorization.
+The pipeline experiments (G-04 and G-13) need separate adoption decisions
+before enabling controls. Receiving an event cannot authorize a run.
+
+The shared tasks check GitLab against controlled fixtures. G-20 repeats
+those checks on a live installation once access is available.
+
 - [G-03](https://github.com/oberemokis/tessera/issues/45) Collect GitLab repository and CI evidence
 - [G-04](https://github.com/oberemokis/tessera/issues/46) Prove guarded GitLab pipeline control (proposal)
+- [G-05](https://github.com/oberemokis/tessera/issues/75) Bind GitHub and GitLab operations to trusted repository identities (proposal)
+- [G-06](https://github.com/oberemokis/tessera/issues/76) Inspect GitHub pull requests and CI evidence for the selected candidate (proposal)
+- [G-07](https://github.com/oberemokis/tessera/issues/77) Run the same change and CI inspection on GitLab merge requests (proposal)
+- [G-08](https://github.com/oberemokis/tessera/issues/78) Start and resume Tessera runs from GitHub and GitLab issues (proposal)
+- [G-09](https://github.com/oberemokis/tessera/issues/79) Record and reconcile authorized host operations across restarts (proposal)
+- [G-10](https://github.com/oberemokis/tessera/issues/80) Publish a verified commit to an explicitly authorized Git branch (proposal)
+- [G-11](https://github.com/oberemokis/tessera/issues/81) Open or update the intended pull request or merge request (proposal)
+- [G-12](https://github.com/oberemokis/tessera/issues/82) Publish approved run updates and review feedback on either host (proposal)
+- [G-13](https://github.com/oberemokis/tessera/issues/83) Prove which GitHub Actions controls are safe to enable (proposal)
+- [G-14](https://github.com/oberemokis/tessera/issues/84) Control authorized GitHub Actions runs through the shared CI contract (proposal)
+- [G-15](https://github.com/oberemokis/tessera/issues/85) Control authorized GitLab pipelines through the shared CI contract (proposal)
+- [G-16](https://github.com/oberemokis/tessera/issues/86) Merge a verified GitHub pull request under current repository rules (proposal)
+- [G-17](https://github.com/oberemokis/tessera/issues/87) Merge a verified GitLab merge request under current project rules (proposal)
+- [G-18](https://github.com/oberemokis/tessera/issues/88) Receive authenticated GitHub and GitLab events without exposing the command API (proposal)
+- [G-19](https://github.com/oberemokis/tessera/issues/89) Start or refresh a Tessera run once per authorized host event (proposal)
+- [G-20](https://github.com/oberemokis/tessera/issues/95) Verify the shared Git hosting operations on a live GitLab installation (proposal)
 
 ## H. [Research and evaluation](https://github.com/oberemokis/tessera/milestone/8)
 

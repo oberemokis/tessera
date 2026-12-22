@@ -2,7 +2,8 @@
 
 Tessera is a local platform for composing engineering harnesses, from project
 specifications to verified code changes, research reports and measured comparisons.
-OpenCode and Orca are the first client targets. OpenCode is the first execution runtime.
+Use the [Tessera CLI or OpenCode plugin](api/README.md) to control a run.
+The CLI also works in an Orca terminal. The OpenCode service executes agent work.
 
 ## Documentation
 
@@ -13,9 +14,8 @@ OpenCode and Orca are the first client targets. OpenCode is the first execution 
 - [Decisions and open questions](docs/decisions.md)
 - [Local server stack](docs/development.md)
 
-The implementation is being rewritten. The module directories currently
-contain documentation only. The local server stack uses Node 24, Effect,
-PostgreSQL and DBOS; see the setup guide above for installation and smoke checks.
+The local server stack uses Node 24, Effect, PostgreSQL and DBOS.
+See the [implementation plan](docs/PLAN.md) for available work and proposals.
 
 ## License
 

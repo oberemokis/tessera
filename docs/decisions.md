@@ -1,11 +1,12 @@
 # Decisions and open questions
 
-Updated: 2026-12-13.
+Updated: 2026-12-22.
 
 ## Product direction
 
 Tessera is the platform. A harness defines a task and its acceptance criteria;
-an orchestrator coordinates execution. OpenCode and Orca are client targets.
+an orchestrator coordinates execution. The OpenCode plugin and Tessera CLI
+are clients. Orca can host the CLI.
 
 The [platform specifications](specs/manifest.json) record the requirements and
 design alternatives by topic. The following constraints guide the implementation:
@@ -13,7 +14,7 @@ design alternatives by topic. The following constraints guide the implementation
 - Prioritize [context continuity](specs/context.json) across compaction,
   restarts and handoffs. Missing mandatory inputs must be visible.
 - Support private developer settings across projects and per project. Target
-  OpenCode and Orca first as clients of the same execution and context.
+  the OpenCode plugin and the CLI in Orca for the same execution and context.
 - Let developers define multiple [workspace profiles](specs/configuration.json)
   for the same project. They choose the orchestrator, stages and evidence by
   the nature of the work. The orchestrator neither estimates difficulty nor
@@ -46,8 +47,10 @@ documents are proposals. They do not change this checkout's working practices.
 | Enforce [capability-based access](specs/security.json) | An Effect policy engine combines role grants and contextual restrictions. Deny by default, check each operation, retain approval and audit history and resolve secrets by reference |
 | Use [modular JSONC configuration](specs/configuration.json) | Parse with jsonc-parser, validate with Effect Schema, generate JSON Schema and expose a TypeScript SDK for trusted extensions |
 | Negotiate [runtime capabilities](specs/runtime.json) | Bind independent agent adapters by stage. Verify required controls before execution; ACP and native execution are later candidates |
+| [Bind each capability independently](architecture.md#capability-contracts) | Register typed adapters in the owning modules and compose them at startup. Adding a provider of an existing operation preserves workflow, policy, recovery and evidence contracts. A client or workspace choice cannot silently select an executor or browser. |
+| Apply the [capability contracts to Git hosting](git-hosting.md) | Share operations across GitHub and GitLab. Bind local Git, inspection, remote writes and event intake separately. Each action needs its own authority. The delivery routes remain proposals. |
 | Expose a [common client API](specs/api.json) | Effect HTTP API and OpenAPI, SSE with PostgreSQL replay, Effect CLI and an MCP server adapter share application operations |
-| Start with OpenCode as the execution runtime | OpenCode and Orca are the first client targets; supporting both does not require two execution engines |
+| Start with OpenCode as the execution runtime | The OpenCode service can execute work started from the plugin or the CLI, including in Orca |
 | Coordinate task sessions and worktrees outside OpenCode | OpenCode owns execution inside its sessions |
 | Establish a sequential workflow first | Recovery and verification are baseline concerns; DAG scheduling comes later |
 | Keep architecture in product documentation | Contributor instructions link here instead of describing the file structure |
@@ -77,6 +80,7 @@ These are design decisions, not a list of implemented features.
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
 | How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).

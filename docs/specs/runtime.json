@@ -4,20 +4,35 @@
   "title": "Agent runtime contracts and capability negotiation",
   "requirements": {
     "boundary": "Define independent Effect service contracts for agent execution. Keep the ADE client, model provider, workspace owner and workflow engine distinct. Use OpenCode in service mode first. Deterministic work needs no agent session.",
+    "portability": "Bind capabilities independently of the client, agent executor and workspace owner. Each contract has a single owner and a shared verification suite. Adding another adapter for the same contract must preserve workflow definitions, authorization and recovery decisions, evidence formats and acceptance criteria.",
     "negotiation": "Declare required and optional capabilities per stage. Compare with effective runtime capabilities in the assigned workspace before dispatch and on resume. Report optional gaps and block unsupported requirements. Capability support does not grant permission.",
     "recovery": "Preserve execution, attempt, operation and external session associations across client changes. Locate and observe existing work before redispatch. Reconcile uncertain outcomes or block; conversation history alone cannot prove completion."
   },
   "design": {
     "services": "Separate session creation and lookup, dispatch, observation, cancellation and reconciliation from optional context controls, model selection, tool management and usage reporting. Keep provider-specific errors and wire types inside adapters.",
+    "registration": "Compose trusted implementations at the process boundary. Resolve a stable adapter ID against the requested contract and version. Keep separately selectable tools outside the agent lifecycle. Require compatible implementations and translate native results and errors at the adapter boundary.",
+    "binding": "Persist the selected adapter, non-secret configuration identity and required capabilities per agent stage at launch. Bind each operation to its original service, session and workspace lease. Recover legacy work only from an unambiguous OpenCode association. Never reinterpret a missing saved binding as a new default.",
+    "nativeCapabilities": "Expose adapter-specific features through typed, namespaced capabilities. Allow a stage to require one without adding it to every adapter. Omit an unavailable optional feature with a diagnostic only if its absence leaves every mandatory control intact. Keep native UI and raw SDK calls out of the workflow contract.",
+    "admission": {
+      "probe": "Probe the selected adapter without creating a session, loading untrusted project code or submitting work. Reject known conflicts. Distinguish support for safe preparation from evidence about a live session. Unknown support never counts as a grant.",
+      "prepare": "Where live checks are needed, authorize and isolate setup before activating project code, plugins or automatic MCP connections. Record intent before session creation or inbox changes. Check the effective agent, model, tools, sources and restrictions required by the stage in the assigned worktree. If safe inspection is unavailable, block.",
+      "dispatch": "Check current authorization before each protected request and before releasing its result. Require evidence for mandatory capabilities and limits before sending work. Prevent incompatible reloads during execution or reject the route. An initialization request is an external effect even when it makes no model call.",
+      "resume": "Authorize lookup, locate the original operation and reconcile uncertain preparation or submission before any retry. Revalidate the live binding before continuing. Never replay initialization into an occupied session. Preserve the lease and block on unknown outcomes; do not infer termination from a cancellation receipt."
+    },
+    "handoff": "Pass authorized artifacts and a fresh role-specific packet between stages. Native compaction, forks and client messages cannot replace durable inputs, approvals or evidence. Treat an unexpected prompt in an exclusive session as a correlation failure.",
     "extensions": "Evaluate Agent Client Protocol (ACP) and a native Effect agent loop as later adapters. Negotiate ACP session loading explicitly; it is optional. Rebuild context from harness records when a new authorized session is needed."
   },
   "verification": [
-    "Switch from OpenCode to an Orca client while an operation is pending. Reattach without a second dispatch.",
+    "Switch from the OpenCode plugin to the Tessera CLI in Orca while an operation is pending. Reattach without a second dispatch.",
     "An adapter can load a conversation but cannot confirm termination. Reject a route requiring confirmed cancellation.",
-    "A missing optional usage report is visible and cannot satisfy a hard budget requirement."
+    "A missing optional usage report is visible and cannot satisfy a hard budget requirement.",
+    "A cold session reports live context without the expected agent. Do not send work until the effective binding is verified. Lose the preparation reply and recover or block without duplicating any request with uncertain effects.",
+    "Run implementation and review on different adapters. A native feature available only to the first is reported missing when optional on the second and blocks that stage when required. Never redirect the review to the first adapter.",
+    "Hold the workflow and executor fixed. Change just one tool adapter on a new run. Compare policy decisions, operation recovery and evidence against the same assertions, including a denied call and an uncertain result. Verify the previous run stays bound to its original provider."
   ],
   "openQuestions": [
     "Which guarantees can the remote OpenCode client demonstrate against the selected service build?",
-    "Which workloads justify an ACP or native adapter?"
+    "Which workloads justify an ACP or native adapter?",
+    "Which native settings can be verified and held stable in a shared service? Which require a dedicated service or stronger isolation?"
   ]
 }

@@ -39,7 +39,7 @@ unrun mandatory check blocks acceptance. Retain the original evidence when a
 changed candidate requires another check. GitHub closure alone proves nothing.
 
 A comparative experiment may produce a negative result. Adoption requires a
-decision. The four `proposal` issues do not block I-04. The other tasks describe
+decision. Issues with `proposal` scope do not block I-04. The other tasks describe
 target outcomes, not claims that all mechanisms in the design are final.
 
 Product run statuses, private workspace settings, logs and raw session data

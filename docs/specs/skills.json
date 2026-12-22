@@ -41,14 +41,17 @@
       "projectContext": "Read current module boundaries and testing rules through documentation tools. Scope additional migration rules to affected SQL paths."
     },
     "conflicts": "Specialize recommendations explicitly. Diagnose ambiguous prose; encode enforceable requirements in policies and checks. Discovering a script never grants execution permission. A disabled required skill is a configuration conflict, not a reason to omit its instructions.",
+    "nativeLoading": "Match the selected qualified skill and content identity to the instructions actually loaded for this role. A native name or catalog entry alone does not prove injection. Deduplicate confirmed copies only. If native loading cannot be verified, prevent conflicting injection and supply the authorized body once, or block the affected requirement.",
+    "inheritedInstructions": "Account for native instructions from personal, ancestor and worktree files in the role's context budget. They cannot change policy, override a recorded correction or grant access. Report conflicting mandatory instructions by source and block if they cannot be isolated.",
     "improvement": "Use recurring, confirmed findings to propose project skills or deterministic checks. Compare behavior on valid and defective examples before adoption."
   },
   "verification": [
     "A technology-specific skill is excluded for an incompatible major version.",
     "A reviewer receives shared protocol and role rules without unrelated instructions.",
-    "Removing a required skill blocks the affected stage with a source-specific diagnostic."
+    "Removing a required skill blocks the affected stage with a source-specific diagnostic.",
+    "Two sources publish the same native ID with different bodies. Report the conflict without disclosing either body. A matching catalog entry without loading evidence cannot suppress the required instructions."
   ],
   "openQuestions": [
-    "How should adapters avoid duplicate loading when the runtime discovers the same skill natively?"
+    "Which adapters can attest to the loaded skill body and source or prevent conflicting native injection?"
   ]
 }

@@ -30,6 +30,11 @@
       "path": "mcp.json"
     },
     {
+      "id": "platform.git-hosting",
+      "title": "Git hosting, review and delivery",
+      "path": "git-hosting.json"
+    },
+    {
       "id": "platform.context",
       "title": "Task context across compaction, restarts and client changes",
       "path": "context.json"
