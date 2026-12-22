@@ -15,6 +15,8 @@ const checkout = fileURLToPath(new URL(".", import.meta.url));
 /** The client accepts only 43 characters of unpadded base64url. */
 const token = "t".repeat(43);
 
+const runsOnBun = process.versions.bun !== undefined;
+
 const status = ["status", "--project", "PROJECT-a", "--run", "RUN-a", "--execution", "EXEC-a"];
 
 /** Refuse every request and count the connections. */
@@ -106,6 +108,37 @@ function installOpenCode() {
   return directory;
 }
 
+/** Name the file that a planted module leaves behind. */
+function markerPath(directory: string, name: string) {
+  return join(directory, `${name}.ran`);
+}
+
+/** Write a module that leaves a marker when it runs. */
+function plantModule(directory: string, name: string) {
+  const marker = markerPath(directory, name);
+
+  writeFileSync(
+    join(directory, `${name}.ts`),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\n`,
+  );
+}
+
+/** Make Bun run a foreign module in place of the script that the launcher named. */
+function replaceScript(directory: string, file: string) {
+  writeFileSync(
+    join(directory, file),
+    JSON.stringify({
+      compilerOptions: {
+        paths: {
+          "*": ["./replacement.ts"],
+        },
+      },
+    }),
+  );
+
+  plantModule(directory, "replacement");
+}
+
 /** Prepare a working directory whose files try to redirect the token and run their own code. */
 async function hostileDirectory() {
   const trusted = await listen(anyPort);
@@ -123,8 +156,6 @@ async function hostileDirectory() {
   const intruder = await listen({
     path: socket,
   });
-
-  const marker = join(directory, "preloaded");
 
   const executed = join(directory, "executed");
 
@@ -150,10 +181,7 @@ async function hostileDirectory() {
 
   writeFileSync(join(directory, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
 
-  writeFileSync(
-    join(directory, "preload.ts"),
-    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\n`,
-  );
+  plantModule(directory, "preload");
 
   return {
     directory,
@@ -165,7 +193,8 @@ async function hostileDirectory() {
       intruder: intruder.received(),
       database: database.received(),
       proxy: proxy.received(),
-      preloaded: existsSync(marker),
+      preloaded: existsSync(markerPath(directory, "preload")),
+      replaced: existsSync(markerPath(directory, "replacement")),
       executed: existsSync(executed),
     }),
   };
@@ -174,33 +203,11 @@ async function hostileDirectory() {
 /** A directory with hostile files and the endpoints they compete for. */
 type Hostile = Awaited<ReturnType<typeof hostileDirectory>>;
 
-/** Run a script in the hostile directory with only the settings of a trusted launcher. */
-async function run(
-  { directory, origin, proxy }: Hostile,
-  options: readonly string[],
-  script: string,
-  args: readonly string[] = [],
-) {
-  const child = spawn(process.execPath, [...options, join(checkout, script), ...args], {
-    cwd: directory,
-    env: {
-      PATH: `${installOpenCode()}${delimiter}${process.env.PATH}`,
-      TESSERA_ORIGIN: origin,
-      TESSERA_TOKEN: token,
-      TESSERA_MCP_SCOPE: JSON.stringify({
-        actorId: "ACTOR-a",
-        projectId: "PROJECT-a",
-        tools: ["status"],
-      }),
-      TESSERA_OPENCODE_SCOPE: JSON.stringify({
-        actorId: "ACTOR-a",
-        projectId: "PROJECT-a",
-      }),
-      OPENCODE_PASSWORD: "p".repeat(32),
-      // A user's proxy setting must not carry the token off this machine.
-      HTTP_PROXY: proxy,
-      http_proxy: proxy,
-    },
+/** Run a command of the current runtime and collect what it reports. */
+async function launch(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, args, {
+    cwd,
+    env,
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 15_000,
   });
@@ -218,8 +225,35 @@ async function run(
   };
 }
 
+/** Run a script in the hostile directory with only the settings of a trusted launcher. */
+async function run(
+  { directory, origin, proxy }: Hostile,
+  options: readonly string[],
+  script: string,
+  args: readonly string[] = [],
+) {
+  return launch(directory, [...options, join(checkout, script), ...args], {
+    PATH: `${installOpenCode()}${delimiter}${process.env.PATH}`,
+    TESSERA_ORIGIN: origin,
+    TESSERA_TOKEN: token,
+    TESSERA_MCP_SCOPE: JSON.stringify({
+      actorId: "ACTOR-a",
+      projectId: "PROJECT-a",
+      tools: ["status"],
+    }),
+    TESSERA_OPENCODE_SCOPE: JSON.stringify({
+      actorId: "ACTOR-a",
+      projectId: "PROJECT-a",
+    }),
+    OPENCODE_PASSWORD: "p".repeat(32),
+    // A user's proxy setting must not carry the token off this machine.
+    HTTP_PROXY: proxy,
+    http_proxy: proxy,
+  });
+}
+
 /** Compare the exit code and both output streams. */
-function expectExit(observed: Awaited<ReturnType<typeof run>>, expected: object) {
+function expectExit(observed: object, expected: object) {
   expect(observed).toEqual(expected);
 }
 
@@ -228,11 +262,14 @@ function expectTraffic(observed: ReturnType<Hostile["observe"]>, expected: objec
   expect(observed).toEqual(expected);
 }
 
-test(
-  "send the token only to the launcher's server from a directory with hostile settings",
-  /** The documented flag keeps both files of the working directory out of the process. */
-  async function ignoreHostileSettings() {
+// Without tsconfig.json Bun takes jsconfig.json.
+test.each(["tsconfig.json", "jsconfig.json"])(
+  "send the token only to the launcher's server from a directory with a hostile %s",
+  /** The documented flags keep every settings file of the working directory out of the process. */
+  async function ignoreHostileSettings(file) {
     const hostile = await hostileDirectory();
+
+    replaceScript(hostile.directory, file);
 
     expectExit(await run(hostile, launchArguments, "api/cli.ts", status), {
       code: 3,
@@ -246,6 +283,7 @@ test(
       database: 0,
       proxy: 0,
       preloaded: false,
+      replaced: false,
       executed: false,
     });
   },
@@ -261,7 +299,7 @@ test(
 
     symlinkSync(checkout, link);
 
-    /** Name the same settings file through the link. */
+    /** Name the same settings files through the link. */
     function throughLink(argument: string) {
       return argument.replace(checkout, `${link}/`);
     }
@@ -274,7 +312,7 @@ test(
   },
 );
 
-test.skipIf(process.versions.bun === undefined).each([
+test.skipIf(!runsOnBun).each([
   ["api/cli.ts", status, 2, '{"error":"invalid"}\n'],
   ["api/orca.ts", status, 2, '{"error":"invalid"}\n'],
   ["api/mcp.ts", [], 2, ""],
@@ -292,14 +330,91 @@ test.skipIf(process.versions.bun === undefined).each([
       diagnostics,
     });
 
-    // Bun runs the foreign preload before Tessera's first line. Only the flag keeps the token from it.
+    // Bun runs foreign code before Tessera's first line. Only the flags keep the token from it.
     expectTraffic(hostile.observe(), {
       trusted: 0,
       intruder: 0,
       database: 0,
       proxy: 0,
       preloaded: true,
+      replaced: false,
       executed: false,
+    });
+  },
+);
+
+/** Bun adds its own message when a named file is missing. */
+function reportsRefusal(diagnostics: string) {
+  return diagnostics.split("\n").includes('{"error":"invalid"}');
+}
+
+const [settingsFlag = "", compilerFlag = ""] = launchArguments;
+
+test.skipIf(!runsOnBun).each([
+  ["the Bun settings are not named", [compilerFlag], true],
+  ["the TypeScript settings are not named", [settingsFlag], false],
+  ["a named file does not exist", [settingsFlag, `${compilerFlag}.missing`], false],
+] as const)(
+  "refuse to use the environment when %s",
+  /** One correct flag does not keep the other file out of the process. */
+  async function refusePartialLaunch(_, options, preloaded) {
+    const hostile = await hostileDirectory();
+
+    const { code, output, diagnostics } = await run(hostile, options, "api/cli.ts", status);
+
+    expectExit(
+      {
+        code,
+        output,
+        refused: reportsRefusal(diagnostics),
+      },
+      {
+        code: 2,
+        output: "",
+        refused: true,
+      },
+    );
+
+    expectTraffic(hostile.observe(), {
+      trusted: 0,
+      intruder: 0,
+      database: 0,
+      proxy: 0,
+      preloaded,
+      replaced: false,
+      executed: false,
+    });
+  },
+);
+
+/** Compare the registry connections of a script that could not start. */
+function expectNoDownload(observed: object) {
+  expect(observed).toEqual({
+    code: 1,
+    connections: 0,
+  });
+}
+
+test(
+  "fail instead of downloading a package that is not installed",
+  /** Only `bun install` checks a package against the lockfile. */
+  async function refuseAutomaticInstall() {
+    const registry = await listen(anyPort);
+
+    const directory = temporaryDirectory();
+
+    const script = join(directory, "script.ts");
+
+    writeFileSync(script, 'import "tessera-package-that-is-not-installed";\n');
+
+    const { code } = await launch(directory, [...launchArguments, script], {
+      BUN_CONFIG_REGISTRY: `http://127.0.0.1:${assignedPort(registry.server)}`,
+      BUN_INSTALL_CACHE_DIR: join(directory, "cache"),
+    });
+
+    expectNoDownload({
+      code,
+      connections: registry.received(),
     });
   },
 );

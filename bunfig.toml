@@ -1,2 +1,9 @@
 # Bun reads .env from the working directory by default. Tessera takes settings only from its launcher.
 env = false
+
+# Bun uploads a report when it crashes on macOS or Windows. Tessera contacts only configured services.
+telemetry = false
+
+# Without node_modules Bun would download missing packages while a script runs, outside bun.lock.
+[install]
+auto = "disable"

@@ -725,13 +725,15 @@ it.effect(
           401,
         );
 
-        // Node passes any number of headers on; Bun refuses this many before the server sees them.
-        expectRefusal(
-          yield* status(server, {
-            extra: "X:x\r\n".repeat(1100) + duplicate,
-          }),
-          [401, 431],
-        );
+        // Bun refuses 200 headers and Node.js 1,000. Neither may drop the duplicate and go on.
+        for (const count of [180, 220, 980, 1100]) {
+          expectRefusal(
+            yield* status(server, {
+              extra: "X:x\r\n".repeat(count) + duplicate,
+            }),
+            [401, 431],
+          );
+        }
 
         expectResponseStatus(
           yield* status(server, {

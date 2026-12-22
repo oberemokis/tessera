@@ -70,7 +70,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: node scripts/check-test-report.ts "$RUNNER_TEMP/tests.json" "$GITHUB_SHA"
 
-  # Compares the Bun candidate with the Node.js job above on the same revision.
+  # Runs the same suite as the Node.js job above. Compare the two reports by their job summaries.
   bun:
     name: Full check on Bun without Node.js
     runs-on: ubuntu-24.04

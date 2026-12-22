@@ -4,49 +4,71 @@ import { fileURLToPath } from "node:url";
 
 const root = realpathSync(dirname(fileURLToPath(import.meta.url)));
 
-const settings = join(root, "bunfig.toml");
+/** Bun looks for these files in the working directory unless a flag names them. */
+const settings = [
+  {
+    option: "--config=",
+    path: join(root, "bunfig.toml"),
+  },
+  {
+    // `paths` in a foreign file can replace the Tessera script itself.
+    option: "--tsconfig-override=",
+    path: join(root, "tsconfig.json"),
+  },
+] as const;
 
-const option = "--config=";
+/** One settings file and the flag that selects it. */
+type Setting = (typeof settings)[number];
 
 /** Node.js reads neither `.env` nor startup scripts from the working directory. */
 const runsOnBun = process.versions.bun !== undefined;
 
+/** Name Tessera's own copy of a settings file. */
+function toArgument({ option, path }: Setting) {
+  return `${option}${path}`;
+}
+
+/** Node.js needs no flags and rejects the ones that Bun takes. */
+function currentArguments(): readonly string[] {
+  return runsOnBun ? settings.map(toArgument) : [];
+}
+
 /** Pass these before a Tessera script that starts in a directory Tessera does not control. */
-export const launchArguments: readonly string[] = runsOnBun ? [`${option}${settings}`] : [];
+export const launchArguments = currentArguments();
 
-/** Recognize the flag that selects a settings file. */
-function selectsSettings(argument: string) {
-  return argument.startsWith(option);
+/** Follow links before comparing. A path that cannot be read leads nowhere trusted. */
+function leadsTo(path: string, expected: string) {
+  try {
+    return realpathSync(path) === expected;
+  } catch {
+    return false;
+  }
 }
 
-/** Bun applies the last flag and refuses to start if its file is missing. */
-function selectedSettings() {
-  return process.execArgv.findLast(selectsSettings);
+/** Bun applies the last of several equal flags. */
+function selectedPath(option: string) {
+  /** Recognize the flag that selects this file. */
+  function selectsFile(argument: string) {
+    return argument.startsWith(option);
+  }
+
+  return process.execArgv.findLast(selectsFile)?.slice(option.length);
 }
 
-/** Follow links in the path that the launcher named. */
-function settingsFile(argument: string) {
-  return realpathSync(argument.slice(option.length));
-}
+/** Without a flag Bun takes the file from the working directory. */
+function usesTrustedFile({ option, path }: Setting) {
+  const selected = selectedPath(option);
 
-/** Without the flag Bun takes its settings from the working directory. */
-function startedFromCheckout() {
-  return realpathSync(process.cwd()) === root;
+  return selected === undefined ? leadsTo(".", root) : leadsTo(selected, path);
 }
 
 /**
- * Tell whether this process ignored the `.env` and `bunfig.toml` of a foreign working directory.
+ * Tell whether this process ignored the settings files of a foreign working directory.
  * A `.env` there could redirect the session token to another server.
- * This detects a forgotten flag but cannot undo it. A foreign `preload` has already run with the
- * token in its environment, so launchers must always pass `launchArguments`.
- * @returns False when Bun may have read either file. Stop before using the environment.
+ * This detects a forgotten flag but cannot undo it. Foreign code has already run with the token in
+ * its environment, so launchers must always pass `launchArguments`.
+ * @returns False when Bun may have read a foreign file. Stop before using the environment.
  */
 export function hasTrustedLaunch() {
-  if (!runsOnBun) {
-    return true;
-  }
-
-  const selected = selectedSettings();
-
-  return selected === undefined ? startedFromCheckout() : settingsFile(selected) === settings;
+  return !runsOnBun || settings.every(usesTrustedFile);
 }

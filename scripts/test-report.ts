@@ -1,25 +1,25 @@
 import { Schema as S } from "effect";
 
-/** Clients whose refusal of hostile settings can only be tested on Bun. */
-const guardedScripts = [
-  "api/cli.ts",
-  "api/orca.ts",
-  "api/mcp.ts",
-  "api/opencode-host.ts",
-  "api/install.ts",
+/** Launches that only Bun can get wrong, as the refusal tests name them. */
+const refusedLaunches = [
+  "api/cli.ts may have read hostile settings",
+  "api/orca.ts may have read hostile settings",
+  "api/mcp.ts may have read hostile settings",
+  "api/opencode-host.ts may have read hostile settings",
+  "api/install.ts may have read hostile settings",
+  "the Bun settings are not named",
+  "the TypeScript settings are not named",
+  "a named file does not exist",
 ];
 
 /** Pair the title of a refusal test with its prerequisite. */
-function bunTest(script: string): readonly [string, string] {
-  return [
-    `refuse to use the environment when ${script} may have read hostile settings`,
-    "Bun as the runtime",
-  ];
+function bunTest(launch: string): readonly [string, string] {
+  return [`refuse to use the environment when ${launch}`, "Bun as the runtime"];
 }
 
 /** Accept these skips only from Node.js. On Bun they are the tests that must run. */
 function bunTests() {
-  return process.versions.bun === undefined ? guardedScripts.map(bunTest) : [];
+  return process.versions.bun === undefined ? refusedLaunches.map(bunTest) : [];
 }
 
 /** Accept only these skips in CI, each with the prerequisite that a Linux job lacks. */
