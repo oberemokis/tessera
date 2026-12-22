@@ -1,4 +1,5 @@
 import { Effect, Record as Records, Schema as S } from "effect";
+import type { Support } from "./adapters.ts";
 import { AgentRuntime, Hard, Names, Offer, Phase, RuntimeFailure, Target } from "./runtime.ts";
 
 /** The stage specifies its target, required and optional capabilities, policy permissions, and hard budgets. */
@@ -51,9 +52,30 @@ function sameTarget(left: Target, right: Target) {
   return true;
 }
 
+/** List the capabilities the runtime offers without leaving them to a live session. */
+function supportedCapabilities({ capabilities: offered, unverified = [] }: Offer) {
+  /** The runtime left no doubt about this capability. */
+  function isProven(name: string) {
+    return !unverified.includes(name);
+  }
+
+  // A runtime can list one name both ways, and the doubt must win.
+  return offered.filter(isProven);
+}
+
+/** List the missing requirements that a live session can still prove, in the order they are missing. */
+function provableRequirements(missing: readonly string[], { unverified = [] }: Offer) {
+  /** The runtime left this requirement to a live session. */
+  function needsLiveSession(name: string) {
+    return unverified.includes(name);
+  }
+
+  return missing.filter(needsLiveSession);
+}
+
 /** Identify missing and denied requirements separately, then list enabled capabilities and optional gaps. */
 function capabilities(stage: Stage, offer: Offer) {
-  const supported = new Set(offer.capabilities);
+  const supported = new Set(supportedCapabilities(offer));
 
   const permitted = new Set(stage.permitted);
 
@@ -71,7 +93,7 @@ function capabilities(stage: Stage, offer: Offer) {
 
   const optional = new Set(optionalOnly());
 
-  /** The runtime's offer omits this required capability. */
+  /** The runtime's offer omits this required capability or leaves it unproven. */
   function lacksRuntimeSupport(name: string) {
     return !supported.has(name);
   }
@@ -121,6 +143,7 @@ function capabilities(stage: Stage, offer: Offer) {
 
   return {
     missing,
+    unverified: provableRequirements(missing, offer),
     denied,
     enabled,
     optionalGaps,
@@ -172,10 +195,11 @@ function offerContext(
   };
 }
 
-/** Separate absent capabilities from policy denials and unsupported ceilings. */
+/** Separate absent and unproven capabilities from policy denials and unsupported ceilings. */
 function refusedOffer(
   details: ReturnType<typeof offerContext>,
   missing: string[],
+  unverified: string[],
   denied: string[],
   unsupported: ReturnType<typeof ceilings>["unsupported"],
 ) {
@@ -183,6 +207,7 @@ function refusedOffer(
     ...details,
     ready: false as const,
     missing,
+    unverified,
     denied,
     unsupported,
   };
@@ -204,7 +229,7 @@ function usableOffer(
 
 /** Return enabled capabilities and hard limits when ready, or list unmet requirements. */
 function compare(stage: Stage, offer: Offer) {
-  const { missing, denied, enabled, optionalGaps } = capabilities(stage, offer);
+  const { missing, unverified, denied, enabled, optionalGaps } = capabilities(stage, offer);
 
   const { unsupported, hard } = ceilings(stage, offer);
 
@@ -216,10 +241,48 @@ function compare(stage: Stage, offer: Offer) {
   }
 
   if (hasCapabilityOrBudgetBlockers()) {
-    return refusedOffer(details, missing, denied, unsupported);
+    return refusedOffer(details, missing, unverified, denied, unsupported);
   }
 
   return usableOffer(details, enabled, hard);
+}
+
+/** Report whether a live session could prove everything that blocks the offer. */
+function lacksOnlyProof({
+  missing,
+  unverified,
+  denied,
+  unsupported,
+}: ReturnType<typeof refusedOffer>) {
+  /** A live session can prove this missing requirement. */
+  function isProvable(name: string) {
+    return unverified.includes(name);
+  }
+
+  // A session can prove support, but it cannot change policy or enforce a limit.
+  const lasting = [...denied, ...unsupported];
+
+  return lasting.length === 0 && missing.every(isProvable);
+}
+
+/**
+ * Decide whether the stage may open or locate its session. Dispatch still needs a ready offer.
+ * A refused offer is admitted only if policy permits an isolated session that could prove the rest.
+ */
+export function admitPreparation(
+  outcome: ReturnType<typeof compare>,
+  { preparation }: Pick<Support, "preparation">,
+  permitted: readonly string[],
+): boolean {
+  if (outcome.ready) {
+    return true;
+  }
+
+  if (preparation !== "isolated") {
+    return false;
+  }
+
+  return permitted.includes("prepareSession") && lacksOnlyProof(outcome);
 }
 
 /** Run independently for entry and resume. A successful comparison never dispatches work. */

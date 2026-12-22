@@ -1,4 +1,4 @@
-import { Effect, Layer, Result, Schema as S } from "effect";
+import { Context, Effect, Layer, Option, Result, Schema as S } from "effect";
 import { expect, test } from "vitest";
 import {
   classifyLegacy,
@@ -11,11 +11,12 @@ import {
   createRegistry,
   recallBinding,
   resolveBinding,
+  useExtension,
   type BindingRequest,
   type Named,
   type Registration,
 } from "./adapters.ts";
-import { negotiate, type Stage } from "./negotiation.ts";
+import { admitPreparation, negotiate, type Stage } from "./negotiation.ts";
 import {
   AgentRuntime,
   Cancellation,
@@ -378,6 +379,259 @@ test(
 /** Resume negotiation preserves runtime unavailability as the failure reason. */
 function expectRuntimeUnavailable(observed: unknown, expected: string) {
   expect(observed).toBe(expected);
+}
+
+test.each<{
+  /** Name the probe result in the case title. */
+  readonly probe: string;
+  /** Replace fields of the stage that requires tools. */
+  readonly request?: Partial<Stage>;
+  /** Replace fields of the default report. */
+  readonly report: Partial<Offer>;
+  /** Require these fields of the decision. */
+  readonly expected: object;
+}>([
+  {
+    probe: "leaves a requirement to a live session",
+    report: {
+      capabilities: [],
+      unverified: ["tools"],
+    },
+    expected: {
+      ready: false,
+      missing: ["tools"],
+      unverified: ["tools"],
+    },
+  },
+  {
+    probe: "lists a requirement as offered and unverified",
+    report: {
+      unverified: ["tools"],
+    },
+    expected: {
+      ready: false,
+      missing: ["tools"],
+      unverified: ["tools"],
+    },
+  },
+  {
+    probe: "lacks a requirement altogether",
+    report: {
+      capabilities: [],
+    },
+    expected: {
+      ready: false,
+      missing: ["tools"],
+      unverified: [],
+    },
+  },
+  {
+    probe: "can prove only some missing requirements",
+    request: {
+      required: ["tools", "usage", "write"],
+      permitted: ["tools", "usage", "write"],
+    },
+    report: {
+      capabilities: [],
+      unverified: ["write", "tools"],
+    },
+    expected: {
+      ready: false,
+      missing: ["tools", "usage", "write"],
+      unverified: ["tools", "write"],
+    },
+  },
+  {
+    probe: "lists an optional capability as offered and unverified",
+    report: {
+      capabilities: ["tools", "usage"],
+      unverified: ["usage"],
+    },
+    expected: {
+      ready: true,
+      enabled: ["tools"],
+      optionalGaps: ["usage"],
+    },
+  },
+])(
+  "count no unverified name as support when the runtime $probe",
+  /** A name that only a live session can prove is never enabled, and a refusal says which. */
+  async function separateUnverifiedNames({ request, report, expected }) {
+    const outcome = await check(
+      {
+        ...stage,
+        ...request,
+      },
+      {
+        ...offer(),
+        ...report,
+      },
+    );
+
+    expectNegotiation(outcome, expected);
+  },
+);
+
+test.each<{
+  /** Name the condition in the case title. */
+  readonly condition: string;
+  /** Replace fields of the stage that requires tools. */
+  readonly request?: Partial<Stage>;
+  /** Replace fields of the report that leaves tools to a live session. */
+  readonly report?: Partial<Offer>;
+  /** Supply the adapter's preparation, isolated unless the case changes it. */
+  readonly preparation?: "isolated" | "unsafe";
+  /** Supply the current grants, which allow preparation unless the case changes them. */
+  readonly grants?: readonly string[];
+  /** Require this admission decision. */
+  readonly admitted: boolean;
+}>([
+  {
+    condition: "the offer is already ready",
+    report: {
+      capabilities: ["tools"],
+      unverified: [],
+    },
+    preparation: "unsafe",
+    grants: [],
+    admitted: true,
+  },
+  {
+    condition: "a session can prove every missing requirement",
+    admitted: true,
+  },
+  {
+    condition: "policy does not permit preparing a session",
+    grants: ["tools"],
+    admitted: false,
+  },
+  {
+    condition: "preparation is not isolated",
+    preparation: "unsafe",
+    admitted: false,
+  },
+  {
+    condition: "policy denies a requirement",
+    request: {
+      permitted: [],
+    },
+    admitted: false,
+  },
+  {
+    condition: "a limit cannot be enforced",
+    request: {
+      hard: {
+        tokens: 100,
+      },
+    },
+    admitted: false,
+  },
+  {
+    condition: "no session can prove one requirement",
+    request: {
+      required: ["tools", "write"],
+      permitted: ["tools", "write"],
+    },
+    admitted: false,
+  },
+])(
+  "decide session preparation when $condition",
+  /** A refusal admits a session only when preparing it is safe, permitted and sufficient. */
+  async function decidePreparation({
+    request,
+    report,
+    preparation = "isolated",
+    grants = ["prepareSession"],
+    admitted,
+  }) {
+    const outcome = await check(
+      {
+        ...stage,
+        ...request,
+      },
+      {
+        ...offer(),
+        capabilities: [],
+        unverified: ["tools"],
+        ...report,
+      },
+    );
+
+    const decision = admitPreparation(
+      outcome,
+      {
+        preparation,
+      },
+      grants,
+    );
+
+    expectAdmission(decision, admitted);
+  },
+);
+
+/** The stage is admitted to session preparation only as the case requires. */
+function expectAdmission(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** Supply a typed feature outside the shared contract. */
+const Meter = Context.Service<{
+  /** Name the unit the meter counts. */
+  readonly unit: string;
+}>("test/Meter");
+
+const meter = {
+  capability: "test/meter",
+  service: Meter,
+} as const;
+
+const meterService = {
+  unit: "tokens",
+};
+
+test.each([
+  {
+    negotiation: "enabled",
+    enabled: ["test/meter"],
+    expected: Option.some(meterService),
+  },
+  {
+    negotiation: "left out",
+    enabled: ["tools"],
+    expected: Option.none(),
+  },
+])(
+  "resolve a supplied extension that negotiation $negotiation",
+  /** A service that is present stays unavailable until its capability is enabled. */
+  async function gateSuppliedExtension({ enabled, expected }) {
+    const found = await Effect.runPromise(
+      useExtension(meter, enabled).pipe(Effect.provideService(Meter, meterService)),
+    );
+
+    expectExtension(found, expected);
+  },
+);
+
+/** The lookup returns exactly the permitted service. */
+function expectExtension(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+test(
+  "report an enabled extension whose service is missing",
+  /** An adapter cannot offer a feature it does not supply. */
+  async function rejectMissingExtension() {
+    const lookup = Effect.runPromise(useExtension(meter, [meter.capability]));
+
+    await expectExtensionRejection(lookup, {
+      reason: "InvalidReport",
+    });
+  },
+);
+
+/** The lookup fails with the typed reason. */
+async function expectExtensionRejection(observed: Promise<unknown>, expected: object) {
+  await expect(observed).rejects.toMatchObject(expected);
 }
 
 // Two incompatible external session representations stay behind the same Effect keys.

@@ -1,4 +1,5 @@
 import { Context, Effect, Schema as S } from "effect";
+import type { Binding } from "../core/binding.ts";
 import {
   Blocked,
   observed,
@@ -8,9 +9,14 @@ import {
   type Ticket,
   type Work,
 } from "../core/guided.ts";
+import type { Support } from "../runtime/adapters.ts";
 import { Cancellation, Dispatch, Reconciliation, Sessions, Target } from "../runtime/runtime.ts";
-import { negotiate } from "../runtime/negotiation.ts";
+import { admitPreparation, negotiate } from "../runtime/negotiation.ts";
 import { inspectRun, type Policy } from "./preflight.ts";
+
+const denied = new Blocked({
+  reason: "Denied",
+});
 
 /** Each successful write commits before returning the new cursor. */
 export class GuidedWriter extends Context.Service<
@@ -27,27 +33,58 @@ export class GuidedWriter extends Context.Service<
 /** List what implementation work needs from its executor. Launch records the same list in the binding. */
 export const agentCapabilities = ["loadSession", "dispatch", "observe", "requestCancellation"];
 
-/** All prompt capabilities must still be allowed at the submission fence. */
-export function canSubmit(capabilities: readonly string[]) {
-  /** Return whether the available capabilities include this submission requirement. */
-  function hasSubmissionCapability(name: string) {
-    return capabilities.includes(name);
+/** Carry the capabilities fixed at launch. Edited settings never change them. */
+type Needs = Pick<
+  Binding,
+  /** List the capabilities the run cannot do without. */
+  | "required"
+  /** List the capabilities the run uses only when offered and granted. */
+  | "optional"
+>;
+
+/** Every capability the run was approved with must still be granted at the submission fence. */
+export function canSubmit({ required }: Pick<Needs, "required">, granted: readonly string[]) {
+  /** Return whether current policy still grants this requirement. */
+  function isGranted(name: string) {
+    return granted.includes(name);
   }
 
-  return agentCapabilities.every(hasSubmissionCapability);
+  return required.every(isGranted);
 }
 
-/** Require observation while stopping, add cancellation for interrupts, and require all submission capabilities otherwise. */
-function requirements(work: Work) {
+/** Report whether the run needs no session as proof, or policy permits preparing one. */
+export function canPrepare(
+  { required }: Pick<Needs, "required">,
+  { unverified }: Pick<Support, "unverified">,
+  granted: readonly string[],
+) {
+  /** Only a live session can prove this requirement. */
+  function needsLiveProof(name: string) {
+    return unverified.includes(name);
+  }
+
+  return !required.some(needsLiveProof) || granted.includes("prepareSession");
+}
+
+/** Limit cleanup to what it uses. A new requirement must not keep a stopping run from ending. */
+function cleanupNeeds(...required: readonly string[]): Needs {
+  return {
+    required,
+    optional: [],
+  };
+}
+
+/** Require observation while stopping, add cancellation for interrupts, and use the saved needs otherwise. */
+function currentNeeds(work: Work, saved: Needs) {
   if (work._tag === "interrupt") {
-    return ["observe", "requestCancellation"];
+    return cleanupNeeds("observe", "requestCancellation");
   }
 
   if (stopping(work)) {
-    return ["observe"];
+    return cleanupNeeds("observe");
   }
 
-  return agentCapabilities;
+  return saved;
 }
 
 /** A later policy can narrow access but cannot silently add checks to the approved plan. */
@@ -224,45 +261,70 @@ const settle = Effect.fn(function* (run: Run, work: Pending, target: Target) {
   return yield* writer.save(pending.ticket, draining(work));
 });
 
+/** Supply work that only the runtime can advance. */
+type RuntimeWork =
+  /** Supply a request to open or locate a runtime session. */
+  | SessionStart
+  /** Supply work to observe, interrupt, or track cancellation of an existing session. */
+  | Pending
+  /** Supply work ready to submit a prompt through its assigned session. */
+  | Extract<
+      Work,
+      {
+        /** Identify prompt submission as the next runtime action. */
+        _tag: "send";
+      }
+    >;
+
+/** The work still lacks its session, so a requirement may wait for that session's proof. */
+function lacksSession(work: RuntimeWork): work is SessionStart {
+  return work._tag === "open" || work._tag === "locate";
+}
+
+/** Keep needs, support and permission apart, because none of them implies another. */
+type Terms = {
+  /** Supply the needs recorded in the run's binding. */
+  readonly needs: Needs;
+
+  /** Supply how the recorded adapter prepares a session. */
+  readonly support: Pick<Support, "preparation">;
+
+  /** List every name that policy grants now, including session preparation. */
+  readonly granted: readonly string[];
+};
+
 /** A failed request never rolls the durable cursor back to a dispatchable phase. */
-export const advanceRuntime = Effect.fn(function* (
-  run: Run,
-  work:
-    /** Supply a request to open or locate a runtime session. */
-    | SessionStart
-    /** Supply work to observe, interrupt, or track cancellation of an existing session. */
-    | Pending
-    /** Supply work ready to submit a prompt through its assigned session. */
-    | Extract<
-        Work,
-        {
-          /** Identify prompt submission as the next runtime action. */
-          _tag: "send";
-        }
-      >,
-  capabilities: readonly string[],
-) {
+export const advanceRuntime = Effect.fn(function* (run: Run, work: RuntimeWork, terms: Terms) {
+  const { needs, support, granted } = terms;
+
   const target = yield* targetFor(run, work);
+
+  const { required, optional } = currentNeeds(work, needs);
 
   const stage = {
     target,
-    required: requirements(work),
-    optional: [],
-    permitted: capabilities,
+    required,
+    optional,
+    permitted: granted,
     hard: {},
   };
 
   const offer = yield* negotiate(stage, work._tag === "open" ? "entry" : "resume");
+
+  if (lacksSession(work)) {
+    if (!admitPreparation(offer, support, granted)) {
+      return yield* denied;
+    }
+
+    return yield* startSession(run, work, target);
+  }
+
+  // The session now exists, so anything it has not proven stays unavailable.
   if (!offer.ready) {
-    return yield* new Blocked({
-      reason: "Denied",
-    });
+    return yield* denied;
   }
 
   switch (work._tag) {
-    case "open":
-    case "locate":
-      return yield* startSession(run, work, target);
     case "observe":
     case "interrupt":
     case "cancelling":

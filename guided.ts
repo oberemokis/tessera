@@ -17,6 +17,7 @@ import {
 import {
   advanceRuntime,
   agentCapabilities,
+  canPrepare,
   canSubmit,
   GuidedWriter,
   permitted,
@@ -326,7 +327,7 @@ function savedBinding(
   return binding ? Result.succeed(binding) : Result.fail(drift);
 }
 
-/** Return the executor the run was approved with, or drift. No other adapter is ever tried. */
+/** Return the saved needs and the executor they were approved with, or drift. No other adapter is tried. */
 function recallExecutor(host: GuidedHost, definition: Launch) {
   const { executors } = host;
 
@@ -340,7 +341,10 @@ function recallExecutor(host: GuidedHost, definition: Launch) {
       return yield* Result.fail(drift);
     }
 
-    return executor;
+    return {
+      binding,
+      executor,
+    };
   }
 
   return Result.mapError(Result.gen(recallRegistered), reportExecutorDrift);
@@ -751,12 +755,20 @@ function store(sql: SqlClient.SqlClient) {
   });
 }
 
+/** Return the saved binding only when its executor is unchanged and the host explicitly permits advancement. */
+function advanceableBinding(host: GuidedHost, run: Run) {
+  const recalled = Result.getOrNull(recallExecutor(host, run.definition));
+
+  if (!recalled) {
+    return undefined;
+  }
+
+  return host.allow(run.ticket, "advance") === true ? recalled.binding : undefined;
+}
+
 /** Return true only when the recorded executor is unchanged and the host explicitly permits advancement. */
 function canAdvance(host: GuidedHost, run: Run) {
-  return (
-    Result.isSuccess(recallExecutor(host, run.definition)) &&
-    host.allow(run.ticket, "advance") === true
-  );
+  return advanceableBinding(host, run) !== undefined;
 }
 
 /** Distinguish denied advancement from checkout hold failure, returning no refusal on success. */
@@ -777,17 +789,19 @@ const checkTarget = Effect.fn(function* (
 
 /** Report prompt refusals caused by access restrictions, policy violations, or changed authorization. */
 function promptRefusal(host: GuidedHost, run: Run, attempt: number, revision: bigint) {
-  if (!canAdvance(host, run)) {
+  const binding = advanceableBinding(host, run);
+
+  if (!binding) {
     return "access" as const;
   }
 
   const policy = host.policy();
 
-  /** Policy disallows the plan for this attempt or capabilities prohibit prompt submission. */
+  const submittable = canSubmit(binding, policy.capabilities);
+
+  /** Policy disallows the plan for this attempt or no longer grants a saved requirement. */
   function policyOrCapabilitiesBlockSubmission() {
-    return (
-      !permitted(run.definition.snapshot, policy, attempt - 1) || !canSubmit(policy.capabilities)
-    );
+    return !permitted(run.definition.snapshot, policy, attempt - 1) || !submittable;
   }
 
   if (policyOrCapabilitiesBlockSubmission()) {
@@ -883,7 +897,7 @@ const runSession = Effect.fn(function* (
     },
   );
 
-  const executor = yield* Effect.fromResult(recallExecutor(host, run.definition));
+  const { binding, executor } = yield* Effect.fromResult(recallExecutor(host, run.definition));
 
   yield* requireOriginalOperation(host, run, work);
 
@@ -896,7 +910,13 @@ const runSession = Effect.fn(function* (
 
   const layer = executor.implementation.bind(place, submissionGuard(host, run, lease, sql));
 
-  return yield* advanceRuntime(run, work, policy.capabilities).pipe(
+  const terms = {
+    needs: binding,
+    support: executor.support,
+    granted: policy.capabilities,
+  };
+
+  return yield* advanceRuntime(run, work, terms).pipe(
     Effect.provideService(GuidedWriter, store(sql)),
     Effect.provide(layer),
   );
@@ -919,6 +939,23 @@ const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work,
     default:
       return yield* runSession(host, run, work, lease, policy);
   }
+});
+
+/** Allocate only when the run may later open the session that its unproven requirements need. */
+const startWork = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  grant: Work["grant"],
+  policy: Policy,
+) {
+  const { binding, executor } = yield* Effect.fromResult(recallExecutor(host, run.definition));
+
+  // Without this grant the open step would refuse anyway, after a worktree already exists.
+  if (!canPrepare(binding, executor.support, policy.capabilities)) {
+    return yield* denied;
+  }
+
+  return yield* provision(host, run, grant);
 });
 
 /** Retire committed work or advance one authorized step at the current cursor. */
@@ -946,7 +983,7 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
 
   const next =
     progress._tag === "ready"
-      ? yield* provision(host, run, progress.grant)
+      ? yield* startWork(host, run, progress.grant, policy)
       : yield* advanceWork(host, run, progress, policy);
 
   yield* retireCommitted(host, next);

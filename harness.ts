@@ -7,10 +7,12 @@ import { classifyLegacy, legacyAdapter, type Binding } from "./core/binding.ts";
 import { projectHarness } from "./core/composition.ts";
 import {
   agentGrants,
+  agentNeeds,
   HarnessBlocked,
   HarnessKey,
   HarnessPlan,
   HarnessTicket,
+  isNativeName,
   type Evaluation,
   type HarnessRun,
   type Stage,
@@ -70,6 +72,12 @@ export type HarnessHost = {
 
   /** Supply the default executor for agent stages that name none. Only launch consults it. */
   fallback?: Named;
+
+  /**
+   * Read the adapter capabilities that policy grants now, called at every step and submission.
+   * Never derive them from adapter support. Names that a plan can grant are ignored here.
+   */
+  nativeGrants?: () => readonly string[];
 };
 
 const strict = {
@@ -193,6 +201,7 @@ function bindStage(host: HarnessHost, stage: AgentStage) {
 
     const request = {
       ...agentRequest(stage.id),
+      ...agentNeeds(stage),
       ...stageChoice(stage),
       ...defaultChoice(host),
     };
@@ -416,6 +425,43 @@ export const cancelHarness = Effect.fn(function* (host: HarnessHost, input: unkn
   return run.ticket;
 });
 
+/** Read the native names policy grants now. A name the plan can grant counts only in the plan. */
+function currentNativeGrants(host: HarnessHost) {
+  const granted = host.nativeGrants?.() ?? [];
+
+  return granted.filter(isNativeName);
+}
+
+/** Find the agent stage whose attempt is pending. Other stages have no say in the current step. */
+function pendingAgentStage(run: HarnessRun) {
+  const stageId = projectHarness(run).pending?.stageId;
+
+  /** The pending attempt belongs to this stage. */
+  function isPending({ id }: Stage) {
+    return id === stageId;
+  }
+
+  return run.plan.stages.filter(isAgentStage).find(isPending);
+}
+
+/** Report whether policy still grants every native name that the pending agent stage requires. */
+function grantsPendingNeeds(host: HarnessHost, run: HarnessRun) {
+  const stage = pendingAgentStage(run);
+
+  if (!stage) {
+    return true;
+  }
+
+  const granted = currentNativeGrants(host);
+
+  /** Current policy grants this native name. */
+  function isGranted(name: string) {
+    return granted.includes(name);
+  }
+
+  return agentNeeds(stage).required.filter(isNativeName).every(isGranted);
+}
+
 /** Revoked plan admission stops work; it does not revoke the driver's authority to clean up. */
 function authority(host: HarnessHost, run: HarnessRun) {
   /** The host denies advancement or no longer supplies what the run was recorded with. */
@@ -431,7 +477,12 @@ function authority(host: HarnessHost, run: HarnessRun) {
     return "allow";
   }
 
-  return host.admit(run.plan) ? "allow" : "stop";
+  if (!host.admit(run.plan)) {
+    return "stop";
+  }
+
+  // Denying keeps the attempt as it was, so a restored grant can continue the same run.
+  return grantsPendingNeeds(host, run) ? "allow" : "deny";
 }
 
 /** Bind harness writes to a host, default ticket, and SQL client. */
@@ -540,7 +591,13 @@ const runAgent = Effect.fn(function* (
 
   const runtime = executor.implementation.bind(place, permit(save));
 
-  const result = yield* advanceAgent(run, work, place.workspace, save, host.evaluate).pipe(
+  const terms = {
+    workspace: place.workspace,
+    support: executor.support,
+    nativeGrants: currentNativeGrants(host),
+  };
+
+  const result = yield* advanceAgent(run, work, terms, save, host.evaluate).pipe(
     Effect.provide(runtime),
   );
 

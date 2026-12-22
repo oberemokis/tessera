@@ -2826,6 +2826,67 @@ const selections = [
   },
 ];
 
+/** Name the native extension of the controlled runtime as settings spell it. */
+const usageReportName = "controlled/usage-report";
+
+/** Choose how the controlled executor differs from the default one. */
+type ExecutorFaults = Parameters<ReturnType<typeof controlledRuntime>["executor"]>[0];
+
+/** Choose the controlled runtime and name what the run needs from it. */
+function controlledNeeding(needs: {
+  /** Name capabilities the run cannot do without. */
+  readonly requiredCapabilities?: readonly string[];
+  /** Name capabilities whose absence is only recorded. */
+  readonly optionalCapabilities?: readonly string[];
+}): Layer {
+  return {
+    kind: "run",
+    file: "needs.jsonc",
+    config: {
+      version: 1,
+      runtime: {
+        adapter: "controlled",
+        ...needs,
+      },
+    },
+  };
+}
+
+const needsUsage = controlledNeeding({
+  requiredCapabilities: ["usage"],
+});
+
+/** Add the grants held at each policy read, so a case can withdraw one mid-run. */
+function granting(host: GuidedHost, grants: ReadonlySet<string>): GuidedHost {
+  /** Append the current grants to the host's own policy. */
+  function grantedPolicy() {
+    const policy = host.policy();
+
+    return {
+      ...policy,
+      capabilities: [...policy.capabilities, ...grants],
+    };
+  }
+
+  return {
+    ...host,
+    policy: grantedPolicy,
+  };
+}
+
+/** Report whether a prompt enabled the usage report. */
+function enablesReport(enabled: readonly string[]) {
+  return enabled.includes(usageReportName);
+}
+
+/** Each accepted prompt, in order, did or did not enable the usage report. */
+function expectReportEnabled(
+  observed: readonly (readonly string[])[],
+  expected: readonly boolean[],
+) {
+  expect(observed.map(enablesReport)).toEqual(expected);
+}
+
 /** Check which adapter a run records, keeps and recovers through. */
 function adapterBinding({
   database,
@@ -3239,6 +3300,283 @@ function adapterBinding({
       60000,
     );
   }
+
+  /** Trust one controlled executor on a host that grants both needs and session preparation. */
+  async function grantedHost(options: Options, faults: ExecutorFaults) {
+    const controlled = controlledRuntime();
+
+    const { base, host } = await boundHost(options, controlled.executor(faults));
+
+    const grants = new Set(["usage", usageReportName, "prepareSession"]);
+
+    return {
+      base,
+      controlled,
+      grants,
+      host: granting(host, grants),
+    };
+  }
+
+  /** Start and approve a run with these needs, stopping before any allocation. */
+  async function approvedRun(options: Options, host: GuidedHost, base: string, needs: Layer) {
+    const first = await start(host, launch(base, 2, needs));
+
+    return approve(options, first.ticket);
+  }
+
+  test(
+    "finish a run whose requirement only a session can prove",
+    /** Permitted isolated preparation opens the session that then proves the requirement. */
+    async function proveThroughSession() {
+      await fixture(
+        /** Run to completion with one session and one prompt. */
+        async function finishProvenRun(service) {
+          const { options } = service;
+
+          const { base, controlled, host } = await grantedHost(options, {
+            unverified: ["usage"],
+          });
+
+          const ready = await approvedRun(options, host, base, needsUsage);
+
+          const done = await settle(host, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse an unpermitted preparation before any worktree",
+    /** Without the grant, the unproven requirement blocks the run ahead of allocation. */
+    async function refuseUnpermittedPreparation() {
+      await fixture(
+        /** Step a ready run that may not prepare a session. */
+        async function stepWithoutGrant(service) {
+          const { options } = service;
+
+          const { base, controlled, grants, host } = await grantedHost(options, {
+            unverified: ["usage"],
+          });
+
+          grants.delete("prepareSession");
+
+          const ready = await approvedRun(options, host, base, needsUsage);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          await expectTicketRejection(step(host, ready.ticket), {
+            reason: "Denied",
+          });
+
+          expectGuidedStage((await read(host, ready.ticket)).progress._tag, "ready");
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "open no session after the preparation grant is revoked",
+    /** A withdrawn grant leaves the saved run and lease alone until it returns. */
+    async function revokeBeforeSession() {
+      await fixture(
+        /** Revoke at the open step, then restore the grant and finish. */
+        async function revokeAndRestore(service) {
+          const { options } = service;
+
+          const { base, controlled, grants, host } = await grantedHost(options, {
+            unverified: ["usage"],
+          });
+
+          const ready = await approvedRun(options, host, base, needsUsage);
+
+          const open = await advanceUntil(host, ready.ticket, "open");
+
+          grants.delete("prepareSession");
+
+          const saved = await read(host, open);
+
+          await expectTicketRejection(step(host, open), {
+            reason: "Denied",
+          });
+
+          expectUnchanged(await read(host, open), saved);
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+
+          grants.add("prepareSession");
+
+          const done = await settle(host, open);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "send nothing while the session has not proven the requirement",
+    /** Admission to a session is not readiness to send. */
+    async function withholdUnprovenPrompt() {
+      await fixture(
+        /** Reach the send step and repeat it against a session that proves nothing. */
+        async function repeatUnprovenSend(service) {
+          const { options } = service;
+
+          const { base, controlled, host } = await grantedHost(options, {
+            unverified: ["usage"],
+            proves: false,
+          });
+
+          const ready = await approvedRun(options, host, base, needsUsage);
+
+          const send = await advanceUntil(host, ready.ticket, "send");
+
+          await expectTicketRejection(step(host, send), {
+            reason: "Denied",
+          });
+
+          await expectTicketRejection(step(host, send), {
+            reason: "Denied",
+          });
+
+          expectEffects(await countEffects(controlled, service), attachedOnly);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      need: "a requirement that only unsafe preparation could prove",
+      name: "usage",
+      faults: {
+        unverified: ["usage"],
+        preparation: "unsafe",
+      },
+    },
+    {
+      need: "a required extension the adapter lacks",
+      name: usageReportName,
+      faults: {},
+    },
+  ] as const)(
+    "refuse $need at launch",
+    /** A requirement that can never be proven creates nothing. */
+    async function refuseUnprovableNeed({ name, faults }) {
+      await fixture(
+        /** Offer the launch and verify that no record, worktree or effect exists. */
+        async function launchUnprovable(service) {
+          const { options } = service;
+
+          const { base, controlled, host } = await grantedHost(options, faults);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          const needs = controlledNeeding({
+            requiredCapabilities: [name],
+          });
+
+          await expectRunRejection(start(host, launch(base, 2, needs)), {
+            reason: "Invalid",
+          });
+
+          expectUnchanged(await database().runPromise(storedLaunches), []);
+
+          expectUnchanged((await database().runPromise(receipts)).journal, []);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      adapter: "lacks the extension",
+      faults: {},
+      granted: true,
+      gaps: [usageReportName],
+      delivered: false,
+    },
+    {
+      adapter: "supplies the permitted extension",
+      faults: {
+        extension: true,
+      },
+      granted: true,
+      gaps: [],
+      delivered: true,
+    },
+    {
+      adapter: "supplies an extension policy does not grant",
+      faults: {
+        extension: true,
+      },
+      granted: false,
+      gaps: [],
+      delivered: false,
+    },
+  ] as const)(
+    "finish a run with an optional extension when the adapter $adapter",
+    /** An optional extension never blocks, and is enabled only when supplied and granted. */
+    async function useOptionalExtension({ faults, granted, gaps, delivered }) {
+      await fixture(
+        /** Finish the run and compare its gaps with what the prompt enabled. */
+        async function finishWithOptionalNeed(service) {
+          const { options } = service;
+
+          const { base, controlled, grants, host } = await grantedHost(options, faults);
+
+          if (!granted) {
+            grants.delete(usageReportName);
+          }
+
+          const needs = controlledNeeding({
+            optionalCapabilities: [usageReportName],
+          });
+
+          const ready = await approvedRun(options, host, base, needs);
+
+          const done = await settle(host, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectBindings(done.definition.bindings, [
+            {
+              optional: [usageReportName],
+              gaps,
+            },
+          ]);
+
+          expectReportEnabled(controlled.enabled(), [delivered]);
+        },
+      );
+    },
+    60000,
+  );
 }
 
 /** Exercise approvals, crash recovery, verification, and external checkout ownership on PostgreSQL. */

@@ -2769,6 +2769,109 @@ function expectRejectedAdapter(input: unknown) {
   ).toThrow("adapter");
 }
 
+/** Name the native extension of the controlled runtime as a plan spells it. */
+const usageReportName = "controlled/usage-report";
+
+/** Allow an agent its lifecycle and the preparation of a session. */
+const preparingGrants = [...agentGrants, "prepareSession"];
+
+/** List what one agent stage needs from its adapter. */
+type Needs = {
+  /** Name capabilities the stage cannot run without. */
+  readonly required: readonly string[];
+  /** Name capabilities whose absence is only recorded. */
+  readonly optional: readonly string[];
+};
+
+const usageNeeds: Needs = {
+  required: ["usage"],
+  optional: [],
+};
+
+/** Plan one agent stage with these needs, which may prepare a session unless grants differ. */
+function neededPlan(needs: Needs, grants: readonly string[] = preparingGrants) {
+  return plan([
+    {
+      ...agent,
+      grants,
+      needs,
+    },
+  ]);
+}
+
+/** Declare these needs on the plain agent stage. */
+function agentNeeding(required: readonly string[], optional: readonly string[]) {
+  return {
+    ...agent,
+    needs: {
+      required,
+      optional,
+    },
+  };
+}
+
+test(
+  "accept declared needs and the preparation grant on an agent stage",
+  /** Both survive strict decoding. */
+  function acceptAgentNeeds() {
+    const decoded = S.decodeUnknownSync(HarnessPlan, strictPlan)(neededPlan(usageNeeds));
+
+    expectDecodedStage(decoded.stages[0], {
+      needs: usageNeeds,
+      grants: preparingGrants,
+    });
+  },
+);
+
+test.each([
+  {
+    refused: "a sequence",
+    stage: {
+      ...root,
+      needs: usageNeeds,
+    },
+  },
+  {
+    refused: "a check",
+    stage: {
+      ...check,
+      needs: usageNeeds,
+    },
+  },
+  {
+    refused: "a repeated required name",
+    stage: agentNeeding(["usage", "usage"], []),
+  },
+  {
+    refused: "a repeated optional name",
+    stage: agentNeeding([], ["usage", "usage"]),
+  },
+  {
+    refused: "a blank required name",
+    stage: agentNeeding([" "], []),
+  },
+  {
+    refused: "a blank optional name",
+    stage: agentNeeding([], [" "]),
+  },
+])(
+  "reject needs on $refused",
+  /** Only agent work has needs, and each name must be unique and nonblank. */
+  function rejectNeeds({ stage }) {
+    expectRejectedNeeds(plan([stage]));
+  },
+);
+
+/** Strict decoding fails and names the rejected key. */
+function expectRejectedNeeds(input: unknown) {
+  expect(
+    /** Decode the plan that must be refused. */
+    function decodeRefusedNeeds() {
+      return S.decodeUnknownSync(HarnessPlan, strictPlan)(input);
+    },
+  ).toThrow("needs");
+}
+
 /** Trust exactly these executors, keeping the rest of the host's policy. */
 function withExecutors(host: HarnessHost, ...entries: Registration<Executor>[]): HarnessHost {
   return {
@@ -2995,6 +3098,76 @@ function substituteHosts(
       place: movedPlace,
     },
   ];
+}
+
+/** Choose how the controlled executor differs from the default one. */
+type ExecutorFaults = Parameters<ReturnType<typeof controlledRuntime>["executor"]>[0];
+
+/** Trust one controlled executor and grant native names from a set a case can change. */
+function nativeHost(
+  options: Options,
+  controlled: Registration<Executor>,
+  native: ReadonlySet<string>,
+): HarnessHost {
+  /** Read the native names current policy grants. */
+  function currentNativeGrants() {
+    return [...native];
+  }
+
+  return {
+    ...controlledHost(options, controlled),
+    nativeGrants: currentNativeGrants,
+  };
+}
+
+/** Apply the next queued change inside the submission claim, after the probe has passed. */
+function changingAtClaim(
+  registration: Registration<Executor>,
+  changes: (() => void)[],
+): Registration<Executor> {
+  /** Apply at most one queued change. */
+  function applyNextChange() {
+    changes.shift()?.();
+  }
+
+  /** Bind the executor with a permit that applies the change first. */
+  function bindChanging(...[place, permit]: Parameters<Executor["bind"]>) {
+    return registration.implementation.bind(
+      place,
+      Effect.andThen(Effect.sync(applyNextChange), permit),
+    );
+  }
+
+  return {
+    ...registration,
+    implementation: {
+      ...registration.implementation,
+      bind: bindChanging,
+    },
+  };
+}
+
+/** Build the binding of the single agent stage on the controlled default. */
+function controlledAgentBinding() {
+  const origin = {
+    _tag: "default",
+    from: controlledDefault.from,
+  };
+
+  return agentBinding(agent.id, "controlled", origin, jsonDigest(["controlled://default"]));
+}
+
+/** Report whether a prompt enabled the usage report. */
+function enablesReport(enabled: readonly string[]) {
+  return enabled.includes(usageReportName);
+}
+
+/** Each accepted prompt, in order, did or did not enable the usage report. */
+function expectReportEnabled(
+  observed: readonly (readonly string[])[],
+  expected: readonly boolean[],
+) {
+  expect(observed.map(enablesReport)).toEqual(expected);
 }
 
 /** Choose, keep and recover one executor binding for each agent stage. */
@@ -3356,6 +3529,308 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
             await database().runPromise(countEffects(controlled, service)),
             controlledFinished,
           );
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Trust one controlled executor on a host that natively grants both needs. */
+  function grantedHost(options: Options, faults: ExecutorFaults) {
+    const controlled = controlledRuntime();
+
+    const native = new Set(["usage", usageReportName]);
+
+    return {
+      controlled,
+      native,
+      host: nativeHost(options, controlled.executor(faults), native),
+    };
+  }
+
+  test(
+    "finish a stage whose need only a session can prove",
+    /** Permitted isolated preparation opens the session that then proves the need. */
+    async function proveStageNeed() {
+      await fixture(
+        /** Run to completion and compare the recorded requirements. */
+        async function finishProvenStage(service) {
+          const { controlled, host } = grantedHost(service.options, {
+            unverified: ["usage"],
+          });
+
+          await start(neededPlan(usageNeeds), host);
+
+          await until(host, "succeeded");
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectStoredValue(definition.bindings, [
+            {
+              ...controlledAgentBinding(),
+              required: [...agentGrants, "usage"],
+            },
+          ]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      policy: "grants no preparation",
+      extra: [],
+    },
+    {
+      policy: "names the plan grant as a native one",
+      extra: ["prepareSession"],
+    },
+  ])(
+    "open no session when policy $policy",
+    /** Only the plan grant permits preparation, so a native source cannot supply it. */
+    async function withholdSession({ extra }) {
+      await fixture(
+        /** Step the opening of a stage that lacks the plan grant. */
+        async function openWithoutGrant(service) {
+          const controlled = controlledRuntime();
+
+          const executor = controlled.executor({
+            unverified: ["usage"],
+          });
+
+          const host = nativeHost(service.options, executor, new Set(["usage", ...extra]));
+
+          await start(neededPlan(usageNeeds, agentGrants), host);
+
+          const open = await until(host, "open");
+
+          await expectHarnessRejection(step(open.ticket, host), {
+            reason: "Denied",
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "send nothing while the session has not proven the need",
+    /** Admission to a session is not readiness to send. */
+    async function withholdUnprovenStagePrompt() {
+      await fixture(
+        /** Reach the send step and repeat it against a session that proves nothing. */
+        async function repeatUnprovenSend(service) {
+          const { controlled, host } = grantedHost(service.options, {
+            unverified: ["usage"],
+            proves: false,
+          });
+
+          await start(neededPlan(usageNeeds), host);
+
+          const send = await until(host, "send");
+
+          await expectHarnessRejection(step(send.ticket, host), {
+            reason: "Denied",
+          });
+
+          await expectHarnessRejection(step((await read(host)).ticket, host), {
+            reason: "Denied",
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...noEffects,
+            sessions: 1,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      need: "a need that only unsafe preparation could prove",
+      name: "usage",
+      faults: {
+        unverified: ["usage"],
+        preparation: "unsafe",
+      },
+    },
+    {
+      need: "a required extension the adapter lacks",
+      name: usageReportName,
+      faults: {},
+    },
+  ] as const)(
+    "refuse $need before any harness record",
+    /** A need that can never be proven creates nothing. */
+    async function refuseUnprovableStageNeed({ name, faults }) {
+      await fixture(
+        /** Offer the launch and verify that no record or effect exists. */
+        async function launchUnprovable(service) {
+          const { controlled, host } = grantedHost(service.options, faults);
+
+          const input = neededPlan({
+            required: [name],
+            optional: [],
+          });
+
+          await expectHarnessRejection(start(input, host), {
+            reason: "Invalid",
+          });
+
+          expectStoredValue(await database().runPromise(storedDefinitions), []);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      moment: "before the send step",
+      claimed: false,
+      first: {
+        reason: "Denied",
+      },
+    },
+    {
+      moment: "while the submission is claimed",
+      claimed: true,
+      // The adapter decides how a refused claim is reported; the next step names the denial.
+      first: {},
+    },
+  ])(
+    "send nothing after a native grant is revoked $moment",
+    /** Current native grants gate every step, including the submission transaction. */
+    async function revokeNativeGrant({ claimed, first }) {
+      await fixture(
+        /** Revoke at the send step, then restore the grant and finish. */
+        async function revokeAndRestore(service) {
+          const controlled = controlledRuntime();
+
+          const native = new Set(["usage"]);
+
+          const claimChanges: (() => void)[] = [];
+
+          const executor = changingAtClaim(
+            controlled.executor({
+              unverified: ["usage"],
+            }),
+            claimChanges,
+          );
+
+          const host = nativeHost(service.options, executor, native);
+
+          /** Withdraw the native grant. */
+          function revoke() {
+            native.delete("usage");
+          }
+
+          await start(neededPlan(usageNeeds), host);
+
+          const send = await until(host, "send");
+
+          if (claimed) {
+            claimChanges.push(revoke);
+          } else {
+            revoke();
+          }
+
+          await expectHarnessRejection(step(send.ticket, host), first);
+
+          await expectHarnessRejection(step((await read(host)).ticket, host), {
+            reason: "Denied",
+          });
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), {
+            ...noEffects,
+            sessions: 1,
+          });
+
+          native.add("usage");
+
+          await until(host, "succeeded");
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([
+    {
+      adapter: "lacks the extension",
+      faults: {},
+      granted: true,
+      gaps: [usageReportName],
+      delivered: false,
+    },
+    {
+      adapter: "supplies the permitted extension",
+      faults: {
+        extension: true,
+      },
+      granted: true,
+      gaps: [],
+      delivered: true,
+    },
+    {
+      adapter: "supplies an extension policy does not grant",
+      faults: {
+        extension: true,
+      },
+      granted: false,
+      gaps: [],
+      delivered: false,
+    },
+  ] as const)(
+    "finish a stage with an optional extension when the adapter $adapter",
+    /** An optional extension never blocks, and is enabled only when supplied and granted. */
+    async function useOptionalStageExtension({ faults, granted, gaps, delivered }) {
+      await fixture(
+        /** Finish the stage and compare its gaps with what the prompt enabled. */
+        async function finishWithOptionalNeed(service) {
+          const { controlled, native, host } = grantedHost(service.options, faults);
+
+          if (!granted) {
+            native.delete(usageReportName);
+          }
+
+          const input = neededPlan({
+            required: [],
+            optional: [usageReportName],
+          });
+
+          await start(input, host);
+
+          await until(host, "succeeded");
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectStoredValue(definition.bindings, [
+            {
+              ...controlledAgentBinding(),
+              optional: [usageReportName],
+              gaps,
+            },
+          ]);
+
+          expectReportEnabled(controlled.enabled(), [delivered]);
         },
       );
     },

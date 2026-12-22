@@ -1,16 +1,22 @@
 import { Effect, Option, Schema as S } from "effect";
 import {
-  agentGrants,
+  agentNeeds,
   HarnessBlocked,
   Verdict,
+  type AgentNeeds,
   type Evaluation,
   type HarnessRun,
   type HarnessTicket,
   type Pending,
 } from "../core/harness.ts";
 import type { Move } from "../core/harness-moves.ts";
+import type { Support } from "../runtime/adapters.ts";
 import { Cancellation, Dispatch, Reconciliation, Sessions, Target } from "../runtime/runtime.ts";
-import { negotiate } from "../runtime/negotiation.ts";
+import { admitPreparation, negotiate } from "../runtime/negotiation.ts";
+
+const denied = new HarnessBlocked({
+  reason: "Denied",
+});
 
 const uncertain = new HarnessBlocked({
   reason: "Uncertain",
@@ -214,21 +220,29 @@ const settle = Effect.fn(function* (
   );
 });
 
-/** Require all agent grants normally; when stopping, require lookup, observation, or observation with cancellation. */
-function required(work: Pending, stopping: boolean) {
+/** Limit cleanup to what it uses. A stage's own needs must not keep a stopping run from ending. */
+function cleanupNeeds(...required: readonly string[]): AgentNeeds {
+  return {
+    required,
+    optional: [],
+  };
+}
+
+/** Use the stage's needs normally; when stopping, require lookup, observation, or observation with cancellation. */
+function currentNeeds(work: Pending, stopping: boolean, needs: AgentNeeds) {
   if (!stopping) {
-    return agentGrants;
+    return needs;
   }
 
   if (work._tag === "locate") {
-    return ["loadSession"];
+    return cleanupNeeds("loadSession");
   }
 
   if (work._tag === "interrupt") {
-    return ["observe", "requestCancellation"];
+    return cleanupNeeds("observe", "requestCancellation");
   }
 
-  return ["observe"];
+  return cleanupNeeds("observe");
 }
 
 /** Deterministic work needs neither a runtime session nor an agent service. */
@@ -268,44 +282,92 @@ export const evaluateCheck = Effect.fn(function* (
   });
 });
 
-/** Negotiate agent capabilities within stage grants and deny access unless the offer is ready. */
+/** Supply a pending attempt that needs an agent. */
+type AgentWork = Exclude<
+  Pending,
+  {
+    /** Exclude deterministic checks, which run without an agent. */
+    _tag: "check";
+  }
+>;
+
+/** The attempt still lacks its session, so a requirement may wait for that session's proof. */
+function lacksSession(work: AgentWork) {
+  return work._tag === "open" || work._tag === "locate";
+}
+
+/** Keep the place, support and host policy apart, because none of them implies another. */
+type Terms = {
+  /** Supply the workspace assigned to agent stages. */
+  readonly workspace: string;
+
+  /** Supply how the recorded adapter prepares a session. */
+  readonly support: Pick<Support, "preparation">;
+
+  /** List the names host policy grants now that no plan grant covers. */
+  readonly nativeGrants: readonly string[];
+};
+
+/**
+ * Negotiate what this step needs and refuse it unless the offer allows the step.
+ * Without a session, permitted preparation is enough. With one, only a ready offer is.
+ */
 const authorizeAgent = Effect.fn(function* (
   run: HarnessRun,
-  work: Pending,
-  workspace: string,
-  grants: Evaluation["stage"]["grants"],
+  work: AgentWork,
+  stage: Extract<
+    Evaluation["stage"],
+    {
+      /** Only agent stages have needs and negotiate with a runtime. */
+      _tag: "agent";
+    }
+  >,
+  terms: Terms,
 ) {
+  const { workspace, support, nativeGrants } = terms;
+
   const target = yield* harnessTarget(run, work, workspace);
+
+  const { required, optional } = currentNeeds(work, run.progress.stop !== null, agentNeeds(stage));
+
+  const permitted = [...stage.grants, ...nativeGrants];
 
   const request = {
     target,
-    required: required(work, run.progress.stop !== null),
-    permitted: grants,
-    optional: [],
+    required,
+    permitted,
+    optional,
     hard: {},
   };
 
   const offer = yield* negotiate(request, work._tag === "open" ? "entry" : "resume");
-  if (!offer.ready) {
-    return yield* new HarnessBlocked({
-      reason: "Denied",
-    });
+
+  /** The step only prepares a session, which policy and the adapter's isolation allow. */
+  function mayPrepareSession() {
+    return lacksSession(work) && admitPreparation(offer, support, permitted);
   }
 
-  return offer;
+  if (offer.ready) {
+    return offer;
+  }
+
+  if (!mayPrepareSession()) {
+    return yield* denied;
+  }
+
+  // Preparation enables nothing: the next step must negotiate again before it can submit.
+  return {
+    target: offer.target,
+    hard: {},
+    enabled: [],
+  };
 });
 
 /** Coordinate one durable intent. Submission and acknowledgement advance different cursors. */
 export const advanceAgent = Effect.fn(function* (
   run: HarnessRun,
-  work: Exclude<
-    Pending,
-    {
-      /** Exclude deterministic checks when supplying pending work for the agent. */
-      _tag: "check";
-    }
-  >,
-  workspace: string,
+  work: AgentWork,
+  terms: Terms,
   save: Save,
   evaluate: Evaluate,
 ) {
@@ -333,7 +395,7 @@ export const advanceAgent = Effect.fn(function* (
     observation: null,
   };
 
-  const { target, hard, enabled } = yield* authorizeAgent(run, work, workspace, stage.grants);
+  const { target, hard, enabled } = yield* authorizeAgent(run, work, stage, terms);
 
   switch (work._tag) {
     case "open":

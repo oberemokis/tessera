@@ -77,13 +77,57 @@ export const agentGrants = [
   "requestCancellation",
 ] as const;
 
-/** Choose permission to check, load sessions, dispatch, observe, or request cancellation. */
-const grant = S.Literals([
+/** List every permission a plan can grant. The host cannot grant one of these in the plan's place. */
+const planGrants = [
   /** Grant permission to perform a rule check. */
   "check",
   /** Authorize session loading, dispatch, observation, or cancellation requests. */
   ...agentGrants,
-]);
+  /** Allow opening an isolated session to prove what the adapter cannot declare. No stage must hold it. */
+  "prepareSession",
+] as const;
+
+/** Choose permission to check, run an agent through its lifecycle, or prepare a session. */
+const grant = S.Literals(planGrants);
+
+const planGrantNames = new Set<string>(planGrants);
+
+/** Report whether a capability is outside the plan's grants, so only current host policy can grant it. */
+export function isNativeName(name: string) {
+  return !planGrantNames.has(name);
+}
+
+/** Supply what an agent stage needs from its adapter besides the lifecycle grants. */
+const AgentNeeds = S.Struct({
+  /** List the capabilities the stage cannot run without. */
+  required: Binding.fields.required,
+
+  /** List the capabilities the stage uses only when offered and granted. */
+  optional: Binding.fields.optional,
+});
+
+/** Receive the required and optional capabilities of one agent stage. */
+export type AgentNeeds = typeof AgentNeeds.Type;
+
+/** Combine the lifecycle that every agent stage uses with the stage's own needs, without repeats. */
+export function agentNeeds({
+  needs,
+}: {
+  /** Supply the stage's own needs, or omit them when the lifecycle is enough. */
+  readonly needs?: AgentNeeds;
+}): AgentNeeds {
+  if (!needs) {
+    return {
+      required: agentGrants,
+      optional: [],
+    };
+  }
+
+  return {
+    required: [...new Set([...agentGrants, ...needs.required])],
+    optional: needs.optional,
+  };
+}
 
 /** Supply stage identity, parent, input, selection policy, failure policy, units, and permissions. */
 const node = {
@@ -153,6 +197,8 @@ const Stage = S.Union([
     instructions: text,
     /** Optionally name the agent executor for this stage. */
     adapter: S.optionalKey(Binding.fields.adapter),
+    /** Optionally list what the stage needs besides the lifecycle grants. */
+    needs: S.optionalKey(AgentNeeds),
   }),
 ]);
 
