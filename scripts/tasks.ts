@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { deepStrictEqual } from "node:assert";
+import { availableParallelism } from "node:os";
 import { Schema as S } from "effect";
 import { sha256 } from "../digest.ts";
-import { queueFilter } from "./task-selection.ts";
+import { queueRequest } from "./parallel-selection.ts";
 import {
   Backlog,
   Issue,
@@ -212,11 +213,11 @@ function inventory(tasks: Tasks) {
 
 /** Report a next task only after checking closed tasks against their published evidence. */
 function verifiedNext(tasks: Tasks, map: typeof IssueMap.Type, reports: typeof Reports.Type) {
-  const matches = queueFilter(process.argv.slice(3), map);
+  const { matches, parallel } = queueRequest(process.argv.slice(3), map, availableParallelism());
 
   const live = github();
 
-  const next = nextTask(tasks, map, live, matches);
+  const next = nextTask(tasks, map, live, matches, parallel);
 
   checkPublication(tasks, map, reports, live);
 

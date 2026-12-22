@@ -8,7 +8,14 @@ description: "Hand a bounded development or review stage to a subagent and verif
 The controller keeps ownership of the issue, scheduling, acceptance, Git
 commits, publication and closure. Delegate only authorized work. Check the
 [route](../tessera-agent-routing/SKILL.md) and [effective access](../tessera-security/SKILL.md)
-before sending any task material. No recursive delegation.
+before sending any task material. Specialists cannot delegate.
+
+Only in [parallel delivery](../../../.opencode/handbook.md#parallel-delivery)
+may a named lead dispatch one reserved specialist per turn. Require the
+controller's verified worktree, stage, scope, child role, provider and budget
+before dispatch. Keep depth at two below the controller. Return child IDs
+and outcomes to the controller for independent inspection. No review,
+acceptance or delivery work passes through the lead.
 
 ## Handoff
 

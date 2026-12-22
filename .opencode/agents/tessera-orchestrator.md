@@ -95,9 +95,19 @@ invalid input, conflicting claims or missing owner approval. Do not start
 timers or claim extra issues. Confirm checkout, operator, scope, model
 and provider access first. Stop on conflicting ownership or unknown effects.
 
+For an explicit `loop [selector] --parallel 1..4|auto` use tessera-loop and
+[parallel delivery](../handbook.md#parallel-delivery). Never combine it with
+a direct issue. Reconcile all owned claims before filling slots. Start each
+`tessera-lead` as a named primary session in its own verified worktree.
+Reserve capacity globally, inspect each handoff and run `bun run check:parallel`
+on frozen candidates. You own independent reviews and serial integration.
+Keep serial requests and manually approved pairs on their existing routes.
+
 ## Dispatch
 
-Use the native subagent tool with the exact IDs below, configured models and
+For a parallel lane, route stages 1 and 2 through its lead, one specialist
+per turn. Launch leads via the handbook CLI in their own worktrees. For
+specialists use the native subagent tool with the exact IDs, configured models and
 fresh child contexts. Apply tessera-agent-routing and tessera-delegation.
 Before dispatch inspect the effective profiles with `opencode debug agents`
 and check provider grants, budget and time remaining. Verify the selected

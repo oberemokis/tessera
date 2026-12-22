@@ -1,4 +1,5 @@
 import { Schema as S } from "effect";
+import { parallelSelection, type ParallelRun } from "./parallel-selection.ts";
 import { labeled, planned, priorityRank, type QueueFilter } from "./task-selection.ts";
 
 /** Supply text containing at least one character. */
@@ -912,7 +913,7 @@ function taskSelection(
   }
 
   /** Stop on conflicting ownership before choosing or declaring the selected queue done. */
-  function choose(tasks: readonly Contract[]) {
+  function choose(tasks: readonly Contract[], parallel?: ParallelRun) {
     /** Look outside the filter to prevent concurrent claims. */
     function activeClaims() {
       return tasks.filter(active);
@@ -925,16 +926,25 @@ function taskSelection(
       return claims.length > 1 && !isApprovedPair(claims);
     }
 
-    if (hasCompetingClaims()) {
-      throw Error("Multiple active tasks");
-    }
-
     /** Retain the full graph for completion checks even for a single issue. */
     function unfinishedTasks() {
       return tasks.filter(unfinished);
     }
 
     const remaining = unfinishedTasks();
+
+    /** Resolve dependencies against the full graph before ranking parallel candidates. */
+    function readyTasks() {
+      return remaining.filter(eligible);
+    }
+
+    if (parallel) {
+      return parallelSelection(parallel, claims, readyTasks(), remaining.length, issueFor);
+    }
+
+    if (hasCompetingClaims()) {
+      throw Error("Multiple active tasks");
+    }
 
     /** The selected queue contains this claim. */
     function isRequested(claim: Contract) {
@@ -975,12 +985,13 @@ function taskSelection(
   return choose;
 }
 
-/** Select one eligible task or reject a conflicting active claim without changing GitHub. */
+/** Preview one task or an explicit parallel batch without changing GitHub. */
 export function nextTask(
   tasks: readonly Contract[],
   map: typeof IssueMap.Type,
   live: readonly Live[],
   matches: QueueFilter = planned,
+  parallel?: ParallelRun,
 ) {
   validate(tasks, map);
 
@@ -990,5 +1001,5 @@ export function nextTask(
 
   const choose = taskSelection(issues, graph, complete, matches);
 
-  return choose(tasks);
+  return choose(tasks, parallel);
 }

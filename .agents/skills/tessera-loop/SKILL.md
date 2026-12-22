@@ -1,12 +1,13 @@
 ---
 name: tessera-loop
-description: "Run or resume an explicitly authorized serial Tessera delivery queue. Excludes planning, issue creation and isolated tasks."
+description: "Run or resume an authorized serial or parallel Tessera queue. Excludes planning, issue creation and isolated tasks."
 ---
 
-# Serial delivery loop
+# Delivery loop
 
 Use one controller session per checkout. A timer only wakes that session. Never
-dispatch parallel writers to one worktree. Work on two tasks at once only as an
+dispatch parallel writers to one worktree. Without an explicit parallel
+request, work on two tasks at once only as an
 [approved pair](../../../docs/tasks/README.md#two-tasks-at-once). Before each iteration confirm authorization, branch,
 origin, clean ownership and current remote refs. Stop on revoked authorization.
 Read [queue rules](../../../docs/tasks/README.md#serial-execution).
@@ -36,6 +37,48 @@ Recheck labels and prerequisites before claiming. On selection errors stop.
 - blocked: report any conflicting `activeIssue`, missing evidence, decisions
   or inputs and pause the scheduler.
 - done: verify acceptance for the selected scope, report totals and stop.
+
+## Parallel claims
+
+Use [parallel delivery](../../../.opencode/handbook.md#parallel-delivery)
+only on an explicit `loop [batch selector] --parallel 1..4|auto`. Reject a
+direct issue, unknown flags or caller-supplied `--owned`. Keep the original
+selector and limit across wakes. Never silently adopt a serial claim.
+
+1. Record a private checkpoint with run and controller identity, grants,
+   selector, capacity, budget, base and each lead's issue, worktree, session,
+   stage, writer, reserved paths, costs, attempts, checks and operation IDs.
+   Record intent before effects and observed outcomes after them. Reconcile
+   on every wake; never infer ownership from a label or matching number.
+2. Preview with the requested arguments after `bun run tasks next`. Start
+   without `--owned`. Save the returned numeric `limit` before claiming.
+   Replace `auto` with that number on every later preview, including
+   wakes with no claims. Stop if the saved limit is missing. On recovery
+   verify each recorded claim against the live issue, assignee, run
+   record, worktree and outstanding operations. Append
+   `--owned` and the comma-separated verified numbers only when nonempty.
+   Stop the run on missing or foreign claims or an uncertain result.
+3. Verify [base support](../../../.opencode/handbook.md#reserve-and-dispatch)
+   before claiming. Reconcile every `resume` lane first. Check each `ready`
+   lane for shared contracts, resources, output aliases, ownership and
+   current approvals.
+   Defer competing work. Claim **one** issue at a time, recording the run
+   and lead on the issue. Verify the update, include that number in the
+   checkpoint and preview again. Require the same lead and issue as
+   `resume` before dispatch. Recompute free slots after every transition.
+4. Use [the launcher](../../../.opencode/handbook.md#reserve-and-dispatch)
+   for up to four assignments in separate worktrees. At most three pairs
+   run together. Include a fourth only if the first free slot can be reused
+   without another grant or review. Wait for the round and reconcile each
+   result before starting another. Apply all stage, correction and
+   evidence rules per issue. The controller alone
+   serializes integration and shared writes. After verified closure remove
+   just that number and refill from fresh selection. For a safe deferral
+   apply the clean checkout and release checks to that lane; every other
+   claim must still reconcile. A global blocker stops new dispatches.
+5. On a scheduled wake reconcile all lanes, advance only the authorized
+   round and checkpoint before returning. Report each lead, issue, checks,
+   revision, pending effects and blockers. Never race another wake.
 
 ## Stage ownership
 
@@ -112,7 +155,7 @@ active issue, widen the filter or poll. Reconcile any `resume` first.
 ## Next iteration
 
 After each task report ID, checks, revision and blocker briefly. Re-read the live
-queue. In scheduled mode return after one task; the next wake continues. In an unscheduled
+queue. In scheduled serial mode return after one task; the next wake continues. In an unscheduled
 batch continue while eligible. Route newly discovered work through
 [creation](../tessera-task-creation/SKILL.md) as proposals only.
 

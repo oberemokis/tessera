@@ -43,6 +43,7 @@ previews and label conventions. A preview never claims a task.
 | One authorized issue, including `loop #90` | Use `tessera-task` for that number only. Quote `'#90'` in the shell. Stop after that issue. |
 | `loop`, `loop milestone:A`, `loop priority:high` | Use `tessera-loop` for an explicitly authorized serial batch. |
 | `loop --all` | Also verify current owner approval for each `proposal:approved` proposal before acting. |
+| Batch plus `--parallel 1..4` or `--parallel auto` | Follow [parallel delivery](#parallel-delivery). Keep the selector and capacity on every check. |
 
 Reject unknown or combined selectors. Keep the same selector for every
 claim check, wake and recovery. Never expand an empty or blocked selection
@@ -62,7 +63,8 @@ or start a dependency outside it.
 The owner can authorize both Git actions once in the queue request.
 For example: “Run `loop milestone:A`. Commit implementation and evidence
 and push each reviewed, accepted task to `origin/main` for this run.”
-Record the selector separately. Pass only the selector to `tasks next`.
+Record the selector separately. Include the parallel arguments only for an
+explicit parallel run. Never send publication grants to `tasks next`.
 
 Follow [Git authority](../.agents/skills/tessera-git/SKILL.md#queue-authorization)
 on every iteration and resume. Reuse verified authority without asking again.
@@ -72,6 +74,113 @@ and proposal checks independent. A new run requires its own authority.
 When an owned task hits a local blocker, follow
 [task deferral](../.agents/skills/tessera-loop/SKILL.md#defer-one-task)
 before selecting again. A blocked selector result still stops the queue.
+
+## Parallel delivery
+
+Only an explicit `--parallel` queue authorizes this route. Apply the
+[selection rules](../docs/tasks/README.md#parallel-execution) and
+[loop procedure](../.agents/skills/tessera-loop/SKILL.md#parallel-claims).
+The controller alone owns the queue. A [lead](agents/tessera-lead.md)
+is a primary session bound to one worktree, with one active issue at a
+time. The same module can have several independent leads; the issue number
+keeps their names distinct. Refill with a fresh session for the next issue.
+
+### Reserve and dispatch
+
+1. Reserve at most the requested leads, eight running agents including the
+   controller, four top-level check processes and one integration at a time
+   across the run. Count each lead and its specialist separately. Reduce
+   concurrency to fit provider, time, cost, CPU and memory limits. Do not
+   multiply allowances per worktree. Reserve a slot before each dispatch.
+2. Before claiming, verify that the trusted base contains the tracked
+   [lead profile](agents/tessera-lead.md), [parallel checks](../scripts/parallel-check.ts)
+   and the matching `check:parallel` script in [package.json](../package.json).
+   Stop if the base predates their publication. Never copy a local role
+   into a worktree or fall back to another agent.
+   After a verified claim, use a fresh detached Git worktree under the
+   ignored `.worktrees/<lead>` at the recorded, trusted `origin/main` SHA.
+   Check the resolved path, Git common directory, HEAD, status, worktree
+   registry and ownership. Refuse aliases, links and unexpected files.
+   Install with `bun install --frozen-lockfile` inside each worktree.
+   Confirm `pwd`, project instructions, MCP root, effective OpenCode roles
+   and grants there. A worktree alone cannot isolate credentials or processes.
+3. Prepare private, ignored `.handoff/` directories in the controller
+   checkout and each worktree. Use native edit to write a fresh
+   `.handoff/turn.md` in each assigned worktree. Include the
+   [assignment](#controller-to-worker), run ID, lead, unique turn ID,
+   one specialist, reservations and stop conditions. Keep the controller's
+   checkpoint and other leads' packets outside that worktree. Inspect the
+   exact bytes and record the lowercase SHA-256 digest. Never replace a
+   packet until the previous turn and its writer are reconciled.
+4. From the controller root, run [the launcher](../scripts/parallel-leads.ts)
+   once per round with one to four `lead-module-number:base:digest[:session]`
+   arguments. Use the full 40-character base SHA and 64-character packet
+   digest for each assignment. For example, with verified values:
+
+   ```sh
+   bun run leads "lead-api-42:${base}:${api_digest}" \
+     "lead-core-57:${base}:${core_digest}:${core_session}"
+   ```
+
+   Each turn starts a separate `opencode run --agent tessera-lead` in its
+   worktree so the specialist inherits that checkout. Reserve two agent
+   slots per running turn. Submit four only when three pairs fit and
+   the fourth may start independently on the first successful process
+   exit. A failed first exit cancels the waiting turn. The launcher
+   rechecks the waiting assignment before starting it and releases an
+   unused receipt on cancellation or failed revalidation. Wait for all
+   started processes before another round.
+5. Never interpolate issue text or add OpenCode flags. Bind the returned
+   session ID to the run, lead and worktree. Append only the verified ID
+   from the checkpoint. OpenCode can create a missing session on resume.
+   Before dispatch the launcher checks every worktree's base, packet,
+   unchanged support files, effective primary role, instructions and model.
+   It matches resumed IDs to the lead title and exact checkout directory
+   among the latest 1,000 primary sessions. Stop if a session is missing,
+   renamed or moved. Keep sessions stable between validation and launch;
+   the CLI cannot check and resume atomically.
+6. The launcher records private `events.jsonl` and `stderr.log` files under
+   `.handoff/<lead>-<digest>/` in the controller checkout. Never reuse a
+   receipt. Verify each transcript, session, child and actual diff even on
+   exit zero. Stop on timeout, missing evidence or unexpected access. A
+   concurrent or interrupted round can leave `.handoff/leads.lock`. Remove
+   that empty directory only after confirming the launcher and all workers
+   have stopped and reconciling outstanding effects. Issue a new packet
+   only for an authorized next turn.
+7. Only the lead may delegate its reserved turn one level further, using
+   one fresh planner, architect, tester or implementer. No child may
+   delegate. The controller inspects each actual handoff and changed path,
+   runs the regression, and confirms the intended failure before assigning
+   production work. Revoke the writer before switching stages. Escalate
+   undeclared paths, shared contracts and resource collisions immediately.
+
+### Verify and integrate
+
+Freeze the entire candidate in its worktree. Run `bun run check:parallel`
+there with all four check slots reserved. It launches task validation,
+lint, type checking and Vitest concurrently, waits for all results and
+fails on any failed group. Vitest uses up to four workers. Account for
+nested workers when sizing the host. Serialize full suites across leads;
+other leads can continue unrelated stages. Use isolated disposable databases
+for enabled integration tests and serialize shared services. Record skipped
+tests; run required integration coverage explicitly before acceptance.
+Keep the repository's required `bun run check` gate on the integrated tree.
+
+Only the controller dispatches independent reviewers in parallel on a
+[frozen bundle](#immutable-review-bundle), then acceptance and delivery.
+Never let lead sessions see peer verdicts or approve their own changes.
+After a correction repeat checks and every required review.
+
+Integrate one issue at a time. Fetch and verify the base, live dependencies,
+scope, grants and actual diff including new files. If main advanced, move
+the candidate onto that base in isolation, resolve conflicts through the
+assigned writer and invalidate old checks, reviews and acceptance. Repeat
+them on the new candidate. Verify that only its reviewed changes reach a
+clean main checkout. Serialize all writes to shared plans, backlog, reports,
+Git refs and GitHub. Follow the normal commit, acceptance, publication and
+closure gates. Verify the remote and checklist before releasing a claim.
+Remove a worktree only after verifying no writer, pending operation or
+unpublished work remains. Preserve it on uncertainty.
 
 ## All roles
 
@@ -104,7 +213,7 @@ files in a browser, packet, log or commit.
 
 | Operation | Boundary |
 | --- | --- |
-| Commands, Git, GitHub, dispatch and publication | Controller only. A tool grant does not authorize an operation. |
+| Commands, Git, GitHub and publication | Controller only. A lead can dispatch only its reserved specialist. |
 | `docs/PLAN.md`, `docs/reports.json`, `docs/tasks/backlog.json`, `docs/tasks/github-issues.json` | Controller only, using native `edit` without confirmation. Stop if unavailable. Never substitute shell, patch or another tool. |
 | `.opencode/handbook.md` and `.opencode/agents/tessera-*.md` | Controller may read for profile checks. Change these files only on explicit owner request. |
 | Production, documentation and tests | Assign one writer and exact paths. See [boundaries](#boundaries). |
@@ -212,7 +321,7 @@ For example, `ctx_read` is `lean-ctx_ctx_read` in permissions.
 
 | Role | Research tools |
 | --- | --- |
-| Orchestrator, planner, architect, implementer and tester | `ctx_read`, `ctx_search`, `ctx_callgraph`, `ctx_compose`, `ctx_tree`, `ctx_glob` |
+| Orchestrator, lead, planner, architect, implementer and tester | `ctx_read`, `ctx_search`, `ctx_callgraph`, `ctx_compose`, `ctx_tree`, `ctx_glob` |
 | Correctness, quality, security and test reviewers | None. The controller supplies the complete evidence inline. |
 | Acceptance and delivery (supplied evidence only) | `ctx_read`, `ctx_search`, `ctx_tree`, `ctx_glob` |
 
@@ -388,7 +497,8 @@ the material cannot fit.
 Return task and stage IDs, role, input revision and snapshot, result, paths
 read or changed, findings with locations, observations, missing checks, pending
 effects and blockers. Distinguish observed results from checks requested of
-the controller. Never delegate, run commands, claim issues, commit or publish.
+the controller. Specialists never delegate. Only a lead may dispatch its
+reserved specialist. Neither may run commands, claim issues, commit or publish.
 Only the assigned writer may edit and only in the packet's scope.
 
 For independent review load `tessera-review` and `tessera-code-quality`,

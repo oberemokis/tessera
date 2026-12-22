@@ -12,7 +12,10 @@ Review the exact staged content. Run git diff --cached --check and relevant chec
 ## Queue authorization
 
 One explicit owner request can cover commits and pushes throughout a
-single serial run. Record the request reference, run, repository, original
+single run. In [parallel delivery](../../../.opencode/handbook.md#parallel-delivery)
+record the capacity and worktree assignments. The controller integrates one
+reviewed candidate at a time. Recheck a changed base before publication.
+Record the request reference, run, repository, original
 selector, branch, remote ref, permitted actions and limits. Track commit
 and push separately. Include implementation and evidence commits only
 within the authorized scope. Neither a selector nor commit authority

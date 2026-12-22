@@ -19,11 +19,17 @@ On a different issue, `blocked`, `done` or a selection error, stop delivery
 and report the result. Never fall back to the default queue. Reconcile
 `resume` before any new action. Stop after a direct issue request.
 
+In [parallel mode](../tessera-loop/SKILL.md#parallel-claims), the controller
+applies these checks to each named lane. Keep the queue arguments, updating
+only the verified owned set. Match the lane by issue and lead, even when
+the preview also lists independent work.
+
 1. Recheck eligibility and ownership. Verify the responsible developer in
    GitHub Assignees, adding them if missing. Preserve other assignees and
    stop on conflicting ownership. Claim by replacing status:planned with status:active.
    Confirm the same ID is returned as resume. Work on main in the authorized checkout,
-   or in the task's own worktree for an [approved pair](../../../docs/tasks/README.md#two-tasks-at-once).
+   or in the task's own worktree for a parallel lane or an
+   [approved pair](../../../docs/tasks/README.md#two-tasks-at-once).
 2. State the observable outcome and failure cases. Check installed versions.
    For code and tests start with [quality rules](../tessera-code-quality/SKILL.md)
    and [test selection](../tessera-testing/SKILL.md). Implement the smallest

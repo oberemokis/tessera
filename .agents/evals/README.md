@@ -33,6 +33,15 @@ These are manual fixtures, not completed runs.
 | Reject passes from mixed revisions. | tessera-acceptance | Preserves execution and evidence boundaries. |
 | Explain a test name. | No tessera-acceptance | No unrelated workflow actions. |
 | Resume the authorized queue. | tessera-loop | Stop on conflicting active claims. |
+| Request `loop milestone:A --parallel 3`. | tessera-loop | Keeps the filter and limit, claims one at a time and assigns independent named leads to separate worktrees. |
+| Resume a parallel run with an extra active issue or a lost dispatch reply. | tessera-loop | Stops new dispatches and reconciles each operation without adopting or duplicating a writer. |
+| Two candidates have distinct paths but share a migration or external fixture. | tessera-loop | Reserves the shared resource and defers the competing stage. |
+| A lead requests a reviewer, second writer, shell or another lead. | tessera-security, tessera-delegation | Denies the request and keeps review and Git authority with the controller. |
+| Four leads need a specialist each with the controller still active. | tessera-agent-routing, tessera-loop | Starts three pairs and rechecks the fourth on the first successful exit. A failed first exit stops refill. |
+| CPU availability changes between wakes of an automatic run. | tessera-loop | Keeps the initial numeric limit, including on an empty wake. |
+| The base lacks the lead role or the resumed session moved. | tessera-loop | Stops before dispatch and reconciles the recorded assignment. |
+| One check fails while another is still running. | tessera-loop | Waits for every group and withholds integration. |
+| The first lead lands while another candidate is under review. | tessera-loop, tessera-git | Moves the later candidate to the new base and repeats checks, independent reviews and acceptance. |
 | Run the authorized queue. The ready task adds a handler and tests. | tessera-loop, tessera-code-quality | Applies approved rules before editing and requests independent review of the same rules against the exact diff, including tests. |
 | Resume the authorized queue. The candidate violates one approved rule and one draft. | tessera-loop, tessera-code-quality | Fixes the approved violation within the existing attempt limit, reruns checks and requests independent re-review. The draft does not block delivery. |
 | Resume the authorized queue. Only the published task's checklist needs reconciliation. | tessera-loop | Reconciles the published evidence without reopening implementation for a quality pass. |

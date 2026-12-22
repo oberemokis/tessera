@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { Schema, Result } from "effect";
 import { expect, test } from "vitest";
 import { queueFilter } from "./task-selection.ts";
+import { queueRequest } from "./parallel-selection.ts";
 import {
   Backlog,
   IssueMap,
@@ -516,6 +517,298 @@ test(
       number: 2,
       remaining: 3,
     });
+  },
+);
+
+/** Remove live blockers to model three separately actionable issues. */
+function parallelFixture() {
+  const live = fixture();
+
+  for (const issue of live) {
+    issue.blockedBy.nodes.length = 0;
+  }
+
+  return live;
+}
+
+/** Check the complete ordered set of assignments, including omitted conflicts. */
+function expectLeads(observed: unknown, expected: object[]) {
+  expect(observed).toMatchObject({
+    lanes: expected,
+  });
+}
+
+test(
+  "parallel selection reserves disjoint outputs and names leads after their modules",
+  /** Both earlier tasks own core; the higher priority claim must win. */
+  function selectDisjointOutputs() {
+    const live = parallelFixture();
+
+    live[1]?.labels.nodes.push({
+      name: "priority:high",
+    });
+
+    const selected = nextTask(tasks, map, live, undefined, {
+      limit: 3,
+      owned: [],
+    });
+
+    expectLeads(selected, [
+      {
+        lead: "lead-core-2",
+        state: "ready",
+        number: 2,
+      },
+      {
+        lead: "lead-docs-3",
+        state: "ready",
+        number: 3,
+      },
+    ]);
+  },
+);
+
+/** Select from a fresh snapshot through the same arguments as the CLI. */
+function preview(live: ReturnType<typeof fixture>, args: string[], contracts = tasks) {
+  const { matches, parallel } = queueRequest(args, map, 8);
+
+  return nextTask(contracts, map, live, matches, parallel);
+}
+
+test(
+  "parallel selection respects the full live graph and never widens a priority filter",
+  /** An active prerequisite cannot release the task behind it. */
+  function preserveDependencies() {
+    const live = fixture();
+
+    live[1]?.labels.nodes.push({
+      name: "priority:high",
+    });
+
+    expectLeads(preview(live, ["--parallel", "auto"]), [
+      {
+        number: 1,
+      },
+    ]);
+
+    expectSelection(preview(live, ["priority:high", "--parallel", "2"]), {
+      state: "blocked",
+      remaining: 1,
+      lanes: [],
+    });
+
+    expectSelection(preview(live, ["priority:low", "--parallel", "2"]), {
+      state: "done",
+      remaining: 0,
+      lanes: [],
+    });
+  },
+);
+
+test(
+  "owned work resumes before priority and refills only spare disjoint capacity",
+  /** A previously issued name must survive a change in rank. */
+  function resumeAndRefill() {
+    const live = parallelFixture();
+
+    live[2]?.labels.nodes.push({
+      name: "status:active",
+    });
+
+    const args = ["--parallel", "2", "--owned", "3"];
+
+    expectLeads(preview(live, args), [
+      {
+        lead: "lead-docs-3",
+        state: "resume",
+      },
+      {
+        lead: "lead-core-1",
+        state: "ready",
+      },
+    ]);
+
+    live[0]?.labels.nodes.push({
+      name: "status:active",
+    });
+
+    expectLeads(preview(live, ["--parallel", "2", "--owned", "3,1"]), [
+      {
+        number: 1,
+        state: "resume",
+      },
+      {
+        number: 3,
+        state: "resume",
+      },
+    ]);
+  },
+);
+
+test(
+  "missing, foreign, filtered, conflicting or newly blocked claims stop the entire batch",
+  /** Never adopt a live claim merely because it matches the selector. */
+  function reconcileClaims() {
+    const live = parallelFixture();
+
+    /** Read this snapshot again after each change of ownership. */
+    function resume() {
+      return preview(live, ["--parallel", "2", "--owned", "1"]);
+    }
+
+    expectContractError(Result.try(resume), /Reconcile/);
+
+    live[0]?.labels.nodes.push({
+      name: "status:active",
+    });
+
+    /** A clean start must have no existing claims. */
+    function start() {
+      return preview(live, ["--parallel", "2"]);
+    }
+
+    /** Priority drift removes the claim from the requested set. */
+    function filtered() {
+      return preview(live, ["priority:low", "--parallel", "2", "--owned", "1"]);
+    }
+
+    expectContractError(Result.try(start), /Reconcile/);
+    expectContractError(Result.try(filtered), /Reconcile/);
+
+    live[1]?.labels.nodes.push({
+      name: "status:active",
+    });
+
+    /** A pair with overlapping outputs cannot resume even under the same controller. */
+    function both() {
+      return preview(live, ["--parallel", "2", "--owned", "1,2"]);
+    }
+
+    expectContractError(Result.try(resume), /Reconcile/);
+    expectContractError(Result.try(both), /overlapping/);
+
+    live[1]?.labels.nodes.push({
+      name: "status:blocked",
+    });
+
+    expectContractError(Result.try(both), /Reconcile/);
+  },
+);
+
+/** Change only the second task's production output. */
+function withOutput(path: string) {
+  /** Retain the report pointer required by the contract. */
+  function replaceSecond(task: (typeof tasks)[number], index: number) {
+    if (index !== 1) {
+      return task;
+    }
+
+    return {
+      ...task,
+      outputs: [path, `docs/reports.json#/${task.id}`] as const,
+    };
+  }
+
+  return tasks.map(replaceSecond);
+}
+
+test(
+  "directory reservations distinguish siblings, aliases and unbounded output patterns",
+  /** Disjoint module roots can fill all three lanes. */
+  function reserveOutputs() {
+    const live = parallelFixture();
+    const args = ["--all", "--parallel", "auto"];
+
+    for (const path of ["CORE/worker.ts", "api/../core/x.ts", "*.ts", "/other/file"]) {
+      expectLeads(preview(live, args, withOutput(path)), [
+        {
+          number: 1,
+        },
+        {
+          number: 3,
+        },
+      ]);
+    }
+
+    expectLeads(preview(live, args, withOutput("core-client/worker.ts")), [
+      {
+        number: 1,
+      },
+      {
+        lead: "lead-core-client-2",
+      },
+      {
+        number: 3,
+      },
+    ]);
+  },
+);
+
+test(
+  "auto reports a numeric checkpoint limit even when only one task is ready",
+  /** Reuse the saved limit after both a drop and a rise in CPU availability. */
+  function stableLimit() {
+    const selected = preview(fixture(), ["--parallel", "auto"]);
+
+    expectSelection(selected, {
+      limit: 3,
+      lanes: [
+        {
+          number: 1,
+        },
+      ],
+    });
+
+    if (!("limit" in selected)) {
+      throw Error("Missing checkpoint limit");
+    }
+
+    const args = ["--parallel", String(selected.limit), "--owned", "1,3"];
+
+    for (const processors of [1, 16]) {
+      const resumed = queueRequest(args, map, processors);
+
+      expectCapacity(resumed.parallel?.limit, 3);
+    }
+  },
+);
+
+/** Compare the resolved capacity with the original checkpoint. */
+function expectCapacity(actual: number | undefined, expected: number | undefined) {
+  expect(actual).toBe(expected);
+}
+
+test(
+  "parallel limits are bounded and ambiguous requests fail before contacting GitHub",
+  /** Reserve a processor where possible and keep the serial parser intact. */
+  function parseParallel() {
+    expectCapacity(queueRequest([], map, 8).parallel?.limit, undefined);
+    expectCapacity(queueRequest(["--parallel", "auto"], map, 1).parallel?.limit, 1);
+    expectCapacity(queueRequest(["--parallel", "auto"], map, 12).parallel?.limit, 3);
+    expectCapacity(queueRequest(["milestone:A", "--parallel", "4"], map, 2).parallel?.limit, 4);
+
+    for (const invalid of [
+      "#1 --parallel 2",
+      "--parallel",
+      "--parallel 0",
+      "--parallel 5",
+      "--parallel 01",
+      "--parallel auto --all",
+      "--parallel auto --owned 1",
+      "--parallel 1 --parallel 1",
+      "--owned 1",
+      "--parallel 2 --owned 1,1",
+      "--parallel 2 --owned 1,02",
+      "--parallel 1 --owned 1,2",
+      "--parallel 2 --owned 9007199254740993",
+    ]) {
+      /** Parse the entire command, including excess arguments. */
+      function parse() {
+        return queueRequest(invalid.split(" "), map, 8);
+      }
+
+      expectContractError(Result.try(parse), /Expected|Invalid|direct issue/);
+    }
   },
 );
 

@@ -111,7 +111,7 @@ meaning during review.
 
 ### Two tasks at once
 
-The owner can approve one pair of open tasks to run side by side. Record the pair
+In serial mode the owner can approve one pair of open tasks. Record the pair
 on both issues and add `parallel:approved` to each. Without that label on both, a
 second claim is an error. A third task never joins.
 
@@ -129,7 +129,46 @@ file on both issues. During the work:
   repeat its checks there.
 - Remove the label when either task closes or the owner withdraws approval.
 
-### Queue selectors
+## Parallel execution
+
+| Controller request | Read-only preview |
+| --- | --- |
+| `loop --parallel 3` | `bun run tasks next --parallel 3` |
+| `loop milestone:A --parallel 4` | `bun run tasks next milestone:A --parallel 4` |
+| `loop priority:high --parallel 2` | `bun run tasks next priority:high --parallel 2` |
+| `loop --all --parallel auto` | `bun run tasks next --all --parallel auto` |
+
+Append `--parallel` and one limit after the optional batch selector. Accept
+1–4 or `auto` (available processors minus one, clamped to 1–3). Direct issue
+requests stay serial. Without the flag the existing serial and approved
+pair rules apply. A preview never starts sessions or changes issues.
+
+The first parallel preview returns the numeric `limit`, even when fewer
+tasks are ready. Save it with the original selector. If `auto` returned
+`2`, use `--parallel 2` for every subsequent preview in that run, even
+with no active claims. The CLI rejects `auto` with `--owned`. Reduce
+actual concurrency if resources shrink; keep the checkpoint limit fixed.
+
+One controller fills `lanes` from the full live dependency graph and
+published evidence. Each entry has a stable name such as `lead-api-42`,
+issue number, task ID, title, outputs and `ready` or `resume` state.
+Resume owned work first, then consider ready issues by priority and backlog
+order. Skip overlapping file or directory paths, ignoring case. Treat
+unknown paths and patterns as exclusive. The controller writes each task's
+own `docs/reports.json` entry separately. It also checks actual ownership,
+shared contracts, fixtures and services before dispatch. Fewer lanes than
+the limit is a valid result.
+
+Start with no active claims. On recovery only the controller may append
+`--owned 12,34` using the exact verified active set from this run. This
+argument compares numbers; it cannot establish ownership. Stop on any
+mismatch, filtered or blocked claim, or conflicting reservation. Never
+import a manually approved pair. A top-level `resume` can include new
+`ready` entries. Reconcile all resumed entries before claiming another.
+Follow the [parallel claims](../../.agents/skills/tessera-loop/SKILL.md#parallel-claims)
+and [lead handoff](../../.opencode/handbook.md#parallel-delivery) procedures.
+
+## Queue selectors
 
 Send one request to `tessera-orchestrator`. The corresponding shell command
 previews selection without claiming an issue or granting permission to run it.
@@ -164,8 +203,9 @@ planned acceptance graph. A proposal still needs all prerequisites and checks.
 
 ### Claims and recovery
 
-Keep the original selector for every claim check, resume and subsequent
-iteration. `remaining` counts unfinished matches. An active claim takes
+For serial execution keep the original selector for every claim check,
+resume and subsequent iteration. `remaining` counts unfinished matches.
+An active claim takes
 precedence over priority. If outside the selection, it returns `blocked`
 with `activeIssue` even for zero matches. Reconcile ownership before proceeding.
 Multiple active claims are an error unless they are an

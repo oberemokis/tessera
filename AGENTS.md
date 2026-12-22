@@ -34,7 +34,8 @@
   and verify the checklist and assignee on GitHub.
 - For [implementation issues](docs/tasks/README.md), use tessera-task-creation
   for new contracts, tessera-task for delivery and tessera-acceptance for
-  evidence. Run tessera-loop only for an explicitly authorized serial queue.
+  evidence. Run tessera-loop only for an explicitly authorized queue. Keep
+  serial execution unless the owner requests [parallel delivery](.opencode/handbook.md#parallel-delivery).
 - For OpenCode delivery select the [Tessera orchestrator](.opencode/agents/tessera-orchestrator.md).
   Follow the [role and handoff rules](.opencode/handbook.md). Selecting the
   profile alone does not authorize a queue, provider transfer or push.
