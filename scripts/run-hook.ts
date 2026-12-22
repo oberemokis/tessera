@@ -80,10 +80,16 @@ function checkEnvironment() {
 function checkPush() {
   reportOtherContent();
 
-  const { status } = spawnSync(process.execPath, ["run", "check"], {
+  const { error, status } = spawnSync(process.execPath, ["run", "check"], {
     env: checkEnvironment(),
     stdio: ["ignore", "inherit", "inherit"],
   });
+
+  if (error) {
+    throw Error(
+      `bun run check did not start (${error.message}). Install the Bun version named in package.json, then push again.`,
+    );
+  }
 
   return status === 0;
 }
