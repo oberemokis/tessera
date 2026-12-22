@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { existsSync, realpathSync } from "node:fs";
 import { setImmediate as immediate } from "node:timers/promises";
 import { Effect, Result, Schedule, Schema as S } from "effect";
-import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { migrate } from "../state/migrations.ts";
@@ -20,6 +19,7 @@ import {
 import { negotiate } from "./negotiation.ts";
 import {
   type Boundary,
+  changeWhileQueued,
   controlledAccess,
   expectCrossing,
   failPolicy,
@@ -663,7 +663,7 @@ postgresSuite(
             const locked = Promise.withResolvers<void>();
 
             const holder = database().runPromise(
-              withdrawWhileLocked(locked.resolve, access.withdraw),
+              changeWhileQueued(locked.resolve, Effect.sync(access.withdraw)),
             );
 
             await locked.promise;
@@ -701,7 +701,7 @@ postgresSuite(
             const locked = Promise.withResolvers<void>();
 
             const holder = database().runPromise(
-              withdrawWhileLocked(locked.resolve, access.withdraw),
+              changeWhileQueued(locked.resolve, Effect.sync(access.withdraw)),
             );
 
             await locked.promise;
@@ -1008,52 +1008,6 @@ function settled<E, R>(
       schedule: Schedule.spaced(100),
     }),
   );
-}
-
-/** Lock the operation table, wait until a lookup queues behind the lock, then end access. */
-function withdrawWhileLocked(announce: () => void, withdraw: () => void) {
-  /** Keep the lock until the waiting lookup is visible, so the order never depends on timing. */
-  return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-
-    const queued = sql`select 1 from pg_locks where not granted
-      and relation='tessera_opencode'::regclass`;
-
-    /** Release the lookup only after access has ended. */
-    const hold = Effect.gen(function* () {
-      yield* sql`lock table tessera_opencode in access exclusive mode`;
-
-      announce();
-
-      yield* queued.pipe(
-        Effect.repeat({
-          while: hasNoRows,
-          times: 100,
-          schedule: Schedule.spaced(50),
-        }),
-        Effect.tap(requireRow),
-      );
-
-      withdraw();
-    });
-
-    yield* sql.withTransaction(hold);
-  });
-}
-
-/** Keep waiting while no lookup is queued. */
-function hasNoRows(rows: readonly unknown[]) {
-  return rows.length === 0;
-}
-
-/** Stop the test if the lookup never reached the lock. */
-function requireRow(rows: readonly unknown[]) {
-  /** Check the last poll. */
-  function verifyQueue() {
-    assert.equal(rows.length, 1);
-  }
-
-  return Effect.sync(verifyQueue);
 }
 
 /** Check the public name of an outcome or state. */

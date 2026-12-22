@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Effect } from "effect";
+import { Effect, Schedule } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Options } from "./opencode.ts";
 
@@ -325,6 +325,80 @@ export function controlledAccess(options: Options) {
     /** Copy the trace, so a later request cannot change an earlier observation. */
     trace: () => [...requests],
   };
+}
+
+/** Run an action after one kind of reply arrives and before the adapter sees it. */
+export function actAfterReply(
+  send: typeof fetch,
+  awaited: Operation,
+  action: () => Promise<unknown>,
+) {
+  /** Send every request, then finish the action if this is the awaited reply. */
+  const transport: typeof fetch = async (...args) => {
+    const operation = operationOf(...args);
+
+    const response = await send(...args);
+    if (operation === awaited) {
+      await action();
+    }
+
+    return response;
+  };
+
+  return transport;
+}
+
+/**
+ * Lock the operation table, wait until a statement queues behind the lock, then apply a change.
+ * @param announce - Runs once the lock is held, so the call under test can start.
+ * @param change - Runs in the locking transaction while the statement still waits.
+ */
+export function changeWhileQueued<E>(
+  announce: () => void,
+  change: Effect.Effect<unknown, E, SqlClient.SqlClient>,
+) {
+  /** Keep the lock until the waiting statement is visible, so the order never depends on timing. */
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    const queued = sql`select 1 from pg_locks where not granted
+      and relation='tessera_opencode'::regclass`;
+
+    /** Release the statement only after the change. */
+    const hold = Effect.gen(function* () {
+      yield* sql`lock table tessera_opencode in access exclusive mode`;
+
+      announce();
+
+      yield* queued.pipe(
+        Effect.repeat({
+          while: hasNoRows,
+          times: 100,
+          schedule: Schedule.spaced(50),
+        }),
+        Effect.tap(requireRow),
+      );
+
+      yield* change;
+    });
+
+    yield* sql.withTransaction(hold);
+  });
+}
+
+/** Keep waiting while no statement is queued. */
+function hasNoRows(rows: readonly unknown[]) {
+  return rows.length === 0;
+}
+
+/** Stop the test if the statement never reached the lock. */
+function requireRow(rows: readonly unknown[]) {
+  /** Check the last poll. */
+  function verifyQueue() {
+    assert.equal(rows.length, 1);
+  }
+
+  return Effect.sync(verifyQueue);
 }
 
 /** Read the durable identity of every operation in a fixed order. */

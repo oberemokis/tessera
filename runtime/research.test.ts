@@ -10,17 +10,20 @@ import { postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
 import {
+  actAfterReply,
   type Boundary,
+  changeWhileQueued,
   controlledAccess,
   expectCrossing,
   failPolicy,
   keepConnection,
+  nameOutcome,
   type Operation,
   replaceReply,
   savedOperations,
 } from "./access-fixture.ts";
 import { type Options, openCode } from "./opencode.ts";
-import { migrateOperations } from "./operations.ts";
+import { migrateOperations, type SubmissionGuard, uncertain } from "./operations.ts";
 import { accessUri, fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
 import { profile, scenario } from "./research-fixture.ts";
 import { openCodeResearch, Research } from "./research.ts";
@@ -64,8 +67,8 @@ const start = startExecution(
 );
 
 /** Prepare read submission, one grant attempt, grant polling, one observation and completion polling. */
-function read(options: Options, source = profile(), task = target) {
-  const layer = openCodeResearch(options, source);
+function read(options: Options, source = profile(), task = target, guard?: SubmissionGuard) {
+  const layer = openCodeResearch(options, source, guard);
 
   const submit = Research.use(
     /** Submit the selected read target to the research service. */
@@ -1701,6 +1704,111 @@ postgresSuite(
     );
 
     test(
+      "withhold a failed claim when access ends inside the submission guard",
+      /** The same guard failure is uncertain for a permitted caller and a denial for a removed one. */
+      async function withholdFailedClaim() {
+        const native = scenario();
+
+        await fixture(
+          /** Fail the claim of two reads, ending access only for the second. */
+          async function failTwoClaims({ options }) {
+            const access = controlledAccess(options);
+
+            /** Submit a new read whose guard makes a change and then fails. */
+            function submitWithFailingGuard(id: string, change: () => void) {
+              const guard = Effect.suspend(
+                /** Make the change here, where only a later question can notice it. */
+                function changeAndFail() {
+                  change();
+
+                  return Effect.fail(uncertain);
+                },
+              );
+
+              const { submit } = read(access.options, profile(), work(id), guard);
+
+              return database().runPromise(nameOutcome(submit));
+            }
+
+            expectOutcome(await submitWithFailingGuard("guarded", keepAccess), "UnknownOutcome");
+
+            expectOutcome(await submitWithFailingGuard("withdrawn", access.withdraw), "Denied");
+
+            // Each session got its marker before the claim, and neither got the research prompt.
+            expectSends(access, {
+              created: 2,
+              prompts: 2,
+              approvals: 0,
+            });
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold a rival grant when access ends while this grant waits to be saved",
+      /** An uncertain outcome would confirm that somebody else has already granted the read. */
+      async function withholdRivalGrant() {
+        const native = scenario();
+
+        await fixture(
+          /** Lose the race for two pending reads, ending access only during the second. */
+          async function loseTwoRaces({ options }) {
+            const access = controlledAccess(options);
+
+            /** Let a rival save its grant while this one is queued, then make one more change. */
+            async function loseRace(id: string, change: () => void) {
+              native.request(profile());
+
+              const task = work(id);
+
+              const { submit } = read(access.options, profile(), task);
+
+              await pendingRead(options, await database().runPromise(submit));
+
+              const rival = Effect.tap(saveRivalGrant(task), Effect.sync(change));
+
+              const locked = Promise.withResolvers<void>();
+
+              let holder = Promise.resolve();
+
+              /** Take the lock once the adapter has nothing left to look up. */
+              function holdSaving() {
+                holder = database().runPromise(changeWhileQueued(locked.resolve, rival));
+
+                return locked.promise;
+              }
+
+              const send = actAfterReply(options.fetch ?? fetch, "list permissions", holdSaving);
+
+              const { grantOnce } = read(access.connect(send), profile(), task);
+
+              const outcome = await database().runPromise(nameOutcome(grantOnce));
+
+              await holder;
+
+              return outcome;
+            }
+
+            expectOutcome(await loseRace("rival", keepAccess), "UnknownOutcome");
+
+            expectOutcome(await loseRace("withdrawn", access.withdraw), "Denied");
+
+            expectSends(access, {
+              created: 2,
+              prompts: 4,
+              approvals: 0,
+            });
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
       "keep the original policy when the callback is replaced or fails during a read",
       /** Neither a replaced callback nor a failing policy can release a completed read. */
       async function keepOriginalPolicy() {
@@ -2034,6 +2142,21 @@ function expectSends(
     prompts: count("send prompt"),
     approvals: count("reply to permission"),
   }).toEqual(expected);
+}
+
+/** Leave access as it is. */
+function keepAccess() {}
+
+/** Record a grant as another controller of the same operation would. */
+const saveRivalGrant = Effect.fn(function* ({ operationId }: Target) {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`update tessera_opencode set read_grant='rival' where operation_id=${operationId}`;
+});
+
+/** Check the public name of an outcome. */
+function expectOutcome(observed: string, expected: string) {
+  expect(observed).toBe(expected);
 }
 
 /** Require the same durable operations, sessions and grants as before. */

@@ -912,6 +912,50 @@ postgresSuite(
       },
     );
 
+    test(
+      "fail recovery without naming gaps when both grants end during assembly",
+      /** An incomplete packet is reported early, and its gaps still name private work. */
+      async function failWithoutAssemblyGaps() {
+        await settleWithEvidence("verified route");
+
+        const { authority, policy } = endingGrants(
+          keepGrants,
+          /** End both grants after the first answer about the artifact. */
+          function endBothGrants(grants) {
+            grants.history = false;
+
+            grants.artifact = false;
+          },
+        );
+
+        await expectHandoffFailure(
+          database().runPromise(recover(plan, authority, policy)),
+          "InvalidHandoff",
+        );
+      },
+    );
+
+    test(
+      "fail recovery without naming unfinished work when access ends during the history read",
+      /** The operation to reconcile comes from the private history as well. */
+      async function failWithoutPendingOperation() {
+        await save(1, begin);
+
+        const { authority, policy } = endingGrants(
+          /** End the history grant while the first history read is still running. */
+          function endHistoryGrant(grants) {
+            grants.history = false;
+          },
+          keepGrants,
+        );
+
+        await expectHandoffFailure(
+          database().runPromise(recover(plan, authority, policy)),
+          "InvalidHandoff",
+        );
+      },
+    );
+
     /** Compare the whole result so that no part of the packet can remain unnoticed. */
     function expectWithheldRecovery(observed: unknown, expected: object) {
       expect(observed).toEqual(expected);

@@ -172,8 +172,8 @@ function recoveredContext(
 export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, provider?: Provider) {
   const read = createHistoryReader(allow);
 
-  /** Rebuild the session unless work awaits reconciliation, assembly fails, the version changes or access ends. */
-  return Effect.gen(function* () {
+  /** Rebuild the session unless work awaits reconciliation, assembly fails or the version changes. */
+  const rebuild = Effect.gen(function* () {
     const state = yield* read(plan.scope);
 
     const { version, revision, pending } = state;
@@ -196,14 +196,19 @@ export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, pr
 
     // An artifact grant can end during the history read above, after assembly asked about it.
     const revoked = yield* revokedArtifacts(plan.scope, packet.plan.needs, access);
-
-    // The packet and its gaps both quote the private history. This answer is synchronous and last.
-    yield* authorizeHistory(allow, plan.scope, "restore");
-
     if (revoked.length > 0) {
       return blocked(revoked);
     }
 
     return recoveredContext(result, version, revision, packet.outstanding);
   });
+
+  /** Fail unless the caller may still read the history. */
+  function confirmHistory() {
+    return authorizeHistory(allow, plan.scope, "restore");
+  }
+
+  // A packet, its gaps and an unfinished operation all quote the private history, so ask before
+  // releasing any outcome. This answer is synchronous and last.
+  return Effect.tap(rebuild, confirmHistory);
 }

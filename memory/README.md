@@ -217,8 +217,10 @@ Leave uncertainty pending. The transaction verifies and pins the reference
 to the execution's start row. A late observation belongs to the revision
 that started it. Restore after conflicts or ambiguous acknowledgments.
 Recovery reads the history a second time to compare versions. It then asks
-again about every artifact in the packet and about the history itself. A lost
-artifact grant returns its gap without a payload. A lost history grant fails.
+again about every artifact in the packet. A lost artifact grant returns its
+gap without a payload. Recovery asks about the history last, before it
+releases any outcome. A lost history grant fails without naming the
+unfinished operation or a gap.
 
 Rebuild a fresh packet with current grants, model and role. Reconcile
 workspace and session ownership separately. Fence dispatch with the returned
