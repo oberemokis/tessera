@@ -4421,7 +4421,129 @@
       ],
       "review_focus": "Follow a successful request, a denied replay and an interrupted workflow across layers. Compare the audited files with the inventory. Cite the rule, path, consequence and verified correction for each finding.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-06:AC-01",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Compare the tracked source files at the baseline and the revision and count changed, added and removed files by area.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-02",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Run the replay, access and recovery cases in guided.test.ts, harness.test.ts and the local API suites with PostgreSQL and compare their outcomes with the baseline.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-03",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count nonempty objects that are not fully expanded at the baseline and the revision with the syntax-tree audit.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-04",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count branches without braces and compound test conditions at both revisions with the audit, then read the extracted conditions.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-05",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count functions without JSDoc at both revisions with the audit, including nested helpers and callbacks.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-06",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count schema fields, type members, types and union variants without JSDoc at both revisions with the audit.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-07",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Read the notes beside the repeated revision check in guided.ts and the waiting check in harness.ts and compare them with the code.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-08",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Trace how workspace variants are selected and built in local-views.ts and guided.ts at both revisions.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-09",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Trace the guided scenario through its entry point, pure decisions, bound dependencies and adapters, then scan the imports between them.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-10",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Inspect the shared utilities with their tests and count parameter and return documentation at both revisions.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-11",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count inline callbacks and variables that hold a transformation at both revisions, then list the remaining arrow functions.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-12",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Read the shared workflow and both decision functions, then apply two deliberate changes to a copy and run the affected suites.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-13",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Change the policy between lookup and dispatch in policies/access.test.ts and between two reads in orchestration/tools.test.ts.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-14",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Count assertions written outside expectation functions at both revisions and run the earlier published tests against the restructured code.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-15",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Find every place that formats a layer origin and compare the origins of accepted and rejected settings in orchestration/settings.test.ts.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-16",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Run bun run check with PostgreSQL on Linux, the Windows server job and the same command on macOS.",
+          "artifact": "docs/reports.json#/A-06/01"
+        },
+        {
+          "acceptance_id": "A-06:AC-17",
+          "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+          "result": "pass",
+          "check": "Compare the audit counts by area at the baseline and the revision and check the published report for all 17 criteria.",
+          "artifact": "docs/reports.json#/A-06/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-06/01",
+      "verified_revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
       "scope": "proposal",
       "area": "A"
     },
@@ -4488,7 +4610,38 @@
       ],
       "review_focus": "Compare the staged tree, unstaged edits and remote refs before and after each failure. Verify that pre-existing hooks still run exactly once.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-07:AC-01",
+          "revision": "561672295d2000a5c50a494a18bee25af7b024ef",
+          "result": "pass",
+          "check": "Set the hooks up twice, remove them twice and compare the settings file and earlier hooks after each step.",
+          "artifact": "docs/reports.json#/A-07/01"
+        },
+        {
+          "acceptance_id": "A-07:AC-02",
+          "revision": "561672295d2000a5c50a494a18bee25af7b024ef",
+          "result": "pass",
+          "check": "Commit renamed, deleted, excluded and oddly named files, by path and with --all, and compare each verdict with the staged content.",
+          "artifact": "docs/reports.json#/A-07/01"
+        },
+        {
+          "acceptance_id": "A-07:AC-03",
+          "revision": "561672295d2000a5c50a494a18bee25af7b024ef",
+          "result": "pass",
+          "check": "Stage one debugger statement and one formatting error in turn and compare HEAD, the index and the working copy before and after the refused commit.",
+          "artifact": "docs/reports.json#/A-07/01"
+        },
+        {
+          "acceptance_id": "A-07:AC-04",
+          "revision": "561672295d2000a5c50a494a18bee25af7b024ef",
+          "result": "pass",
+          "check": "Push with a failing check, correct it and push again, then repeat the hooks without Node.js, Bun and Oxlint.",
+          "artifact": "docs/reports.json#/A-07/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-07/01",
+      "verified_revision": "561672295d2000a5c50a494a18bee25af7b024ef",
       "scope": "proposal",
       "area": "A"
     },
@@ -4560,7 +4713,38 @@
       ],
       "review_focus": "Inspect triggers, runner permissions, check exit statuses and the PostgreSQL test counts on both event types. A green run with skipped PostgreSQL coverage is insufficient.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-08:AC-01",
+          "revision": "067f5e392e76db752b12774b1db90e023d48220a",
+          "result": "pass",
+          "check": "Inspect the workflow triggers and the runs for a direct push and for an opened, updated and reopened pull request.",
+          "artifact": "docs/reports.json#/A-08/01"
+        },
+        {
+          "acceptance_id": "A-08:AC-02",
+          "revision": "067f5e392e76db752b12774b1db90e023d48220a",
+          "result": "pass",
+          "check": "Read the workflow and the run logs for permissions, pinned tools, the frozen install and the PostgreSQL image.",
+          "artifact": "docs/reports.json#/A-08/01"
+        },
+        {
+          "acceptance_id": "A-08:AC-03",
+          "revision": "067f5e392e76db752b12774b1db90e023d48220a",
+          "result": "pass",
+          "check": "Read the test accounting of each run and exercise its refusal of failures, unexplained skips and missing PostgreSQL tests.",
+          "artifact": "docs/reports.json#/A-08/01"
+        },
+        {
+          "acceptance_id": "A-08:AC-04",
+          "revision": "067f5e392e76db752b12774b1db90e023d48220a",
+          "result": "pass",
+          "check": "Run a failing candidate, its correction and a run without Docker, then compare the reported outcomes.",
+          "artifact": "docs/reports.json#/A-08/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-08/01",
+      "verified_revision": "067f5e392e76db752b12774b1db90e023d48220a",
       "scope": "proposal",
       "area": "A"
     },
@@ -4628,7 +4812,45 @@
       ],
       "review_focus": "Compare the raw package output to the reviewed decision on the same tag and SHA. Check both the evidence for an override and the absence of writes.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-09:AC-01",
+          "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+          "result": "pass",
+          "check": "Run scripts/release-version.test.ts on tagged fixtures and propose a version for the range from v0.1.0 in this repository.",
+          "artifact": "docs/reports.json#/A-09/01"
+        },
+        {
+          "acceptance_id": "A-09:AC-02",
+          "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+          "result": "pass",
+          "check": "Run the pinned packages in the disposable repository and compare refs, index, files and configuration before and after.",
+          "artifact": "docs/reports.json#/A-09/01"
+        },
+        {
+          "acceptance_id": "A-09:AC-03",
+          "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+          "result": "pass",
+          "check": "Submit accepted, overriding and agent-only decisions with and without evidence, then review one live decision about this repository.",
+          "artifact": "docs/reports.json#/A-09/01"
+        },
+        {
+          "acceptance_id": "A-09:AC-04",
+          "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+          "result": "pass",
+          "check": "Compare the suggested versions for fixes, features and incompatible changes above and below 1.0.0.",
+          "artifact": "docs/reports.json#/A-09/01"
+        },
+        {
+          "acceptance_id": "A-09:AC-05",
+          "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+          "result": "pass",
+          "check": "Submit malformed, stale and mismatched decisions and repeat the proposal on a shallow clone and on a clone without tags.",
+          "artifact": "docs/reports.json#/A-09/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-09/01",
+      "verified_revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
       "scope": "proposal",
       "area": "A"
     },
@@ -4805,7 +5027,52 @@
       ],
       "review_focus": "Trace normal completion, partial delivery, a stalled reader and rotation through the same pipe instance. Verify response integrity, single ownership, cleanup and lack of cross-client data, including after reconnect.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "F-08:AC-01",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Run api/local-server.test.ts on Windows on the baseline and the revision and compare the failures.",
+          "artifact": "docs/reports.json#/F-08/01"
+        },
+        {
+          "acceptance_id": "F-08:AC-02",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Request four bodies below and above the pipe buffer through one relay and compare status, headers, length and bytes.",
+          "artifact": "docs/reports.json#/F-08/01"
+        },
+        {
+          "acceptance_id": "F-08:AC-03",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Read the access rules of the live pipe from a second process and try to create a listener under the same name.",
+          "artifact": "docs/reports.json#/F-08/01"
+        },
+        {
+          "acceptance_id": "F-08:AC-04",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Rotate the credential during an active and a stalled stream on both transports and send the old and the new bearer.",
+          "artifact": "docs/reports.json#/F-08/01"
+        },
+        {
+          "acceptance_id": "F-08:AC-05",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Run the CLI against the server through the pipe with a whole receipt, a truncated receipt and a missing pipe.",
+          "artifact": "docs/reports.json#/F-08/01"
+        },
+        {
+          "acceptance_id": "F-08:AC-06",
+          "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+          "result": "pass",
+          "check": "Run the server and CLI suites on Windows and bun run check with PostgreSQL on Linux on the same revision.",
+          "artifact": "docs/reports.json#/F-08/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/F-08/01",
+      "verified_revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
       "scope": "proposal",
       "area": "F"
     },
@@ -4911,7 +5178,52 @@
       ],
       "review_focus": "Trace every protected return after an asynchronous audit, including both targets of a replay. Check denial persistence and command effects across rollback and retry. Compare the full run key at both the SQL projection and snapshot reuse decisions.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "F-09:AC-01",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "Hold the audit insert with a table lock, withdraw the grant, release the lock and compare the replies on both revisions.",
+          "artifact": "docs/reports.json#/F-09/01"
+        },
+        {
+          "acceptance_id": "F-09:AC-02",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "End each of the recorded, submitted and host grants in turn during a replay and a key conflict.",
+          "artifact": "docs/reports.json#/F-09/01"
+        },
+        {
+          "acceptance_id": "F-09:AC-03",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "Restore access, repeat the start and compare the stored records, then reject the audit insert.",
+          "artifact": "docs/reports.json#/F-09/01"
+        },
+        {
+          "acceptance_id": "F-09:AC-04",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "Call storage directly with a snapshot from another run and another project at the same sequence on both revisions.",
+          "artifact": "docs/reports.json#/F-09/01"
+        },
+        {
+          "acceptance_id": "F-09:AC-05",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "Reuse and advance a snapshot, then read, replay, reconnect and revoke access through the real API.",
+          "artifact": "docs/reports.json#/F-09/01"
+        },
+        {
+          "acceptance_id": "F-09:AC-06",
+          "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+          "result": "pass",
+          "check": "Run bun run check with PostgreSQL and one worker and list the skipped cases.",
+          "artifact": "docs/reports.json#/F-09/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/F-09/01",
+      "verified_revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
       "scope": "proposal",
       "area": "F"
     },
@@ -5019,7 +5331,52 @@
       ],
       "review_focus": "Trace the last suspension and the actual release of each item, batch, packet, header, page and full brief. Verify failures and retry effects independently of the policy call count.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "D-07:AC-01",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "End access during the last read of each file, artifact, packet and YouTrack case on the baseline and the revision.",
+          "artifact": "docs/reports.json#/D-07/01"
+        },
+        {
+          "acceptance_id": "D-07:AC-02",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "End the grant for the first item while the second is read and search the result for its text and digest.",
+          "artifact": "docs/reports.json#/D-07/01"
+        },
+        {
+          "acceptance_id": "D-07:AC-03",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "Revoke a required and an optional input during a later read and inspect the packet and its references.",
+          "artifact": "docs/reports.json#/D-07/01"
+        },
+        {
+          "acceptance_id": "D-07:AC-04",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "End access during isolated header and comment reads and count the source calls of the retry.",
+          "artifact": "docs/reports.json#/D-07/01"
+        },
+        {
+          "acceptance_id": "D-07:AC-05",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "Make the policy throw, change the recipient and remove a route, then restore access and repeat.",
+          "artifact": "docs/reports.json#/D-07/01"
+        },
+        {
+          "acceptance_id": "D-07:AC-06",
+          "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+          "result": "pass",
+          "check": "Run bun run check with PostgreSQL and one worker and list the skipped cases.",
+          "artifact": "docs/reports.json#/D-07/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/D-07/01",
+      "verified_revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
       "scope": "proposal",
       "area": "D"
     },
@@ -5128,7 +5485,52 @@
       ],
       "review_focus": "Check the policy source and the last asynchronous boundary before each request and disclosure. Compare attempts, responses, durable state and retry behavior on both client instances.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-07:AC-01",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "End access at each session lookup reply on the baseline and the revision and count the further requests.",
+          "artifact": "docs/reports.json#/E-07/01"
+        },
+        {
+          "acceptance_id": "E-07:AC-02",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "End access at the first page, the last page and the activity reply of observation and reconciliation, before and after a reconnect.",
+          "artifact": "docs/reports.json#/E-07/01"
+        },
+        {
+          "acceptance_id": "E-07:AC-03",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "End access at each of the 14 replies of a completed native read, before and after a reconnect.",
+          "artifact": "docs/reports.json#/E-07/01"
+        },
+        {
+          "acceptance_id": "E-07:AC-04",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "Replace the options callback during a pending read while the original policy ends access, and repeat with a throwing policy.",
+          "artifact": "docs/reports.json#/E-07/01"
+        },
+        {
+          "acceptance_id": "E-07:AC-05",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "End access during session creation, prompt submission and permission replies, restore it and count the effects.",
+          "artifact": "docs/reports.json#/E-07/01"
+        },
+        {
+          "acceptance_id": "E-07:AC-06",
+          "revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
+          "result": "pass",
+          "check": "Run bun run check with PostgreSQL and one worker and list the skipped cases.",
+          "artifact": "docs/reports.json#/E-07/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-07/01",
+      "verified_revision": "bc69319367987cdaf83c90d9e6505979de05c7f4",
       "scope": "proposal",
       "area": "E"
     },
@@ -7669,7 +8071,66 @@
       ],
       "review_focus": "Trace the actual executable through child processes. Compare the authorization outcome, persisted operation count and recoverability with Node.js. Check that rollback cannot redispatch unfinished work and that deferral leaves installation unchanged.",
       "verification_refs": ["docs/specs/progress.json#/verification/6"],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-11:AC-01",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Read the comparison in docs/decisions.md and the full test runs on Node.js and Bun on macOS and Linux.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-02",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Run the extension suite on the pinned Node.js and Bun versions.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-03",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Run stack:check and the recovery probe at both crash points on disposable PostgreSQL with both runtimes.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-04",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Run the local server, CLI, MCP and OpenCode suites as separate Bun processes and the Orca handoff on this revision.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-05",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Install from a clean clone and run the full check with Node.js execution denied by the system sandbox.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-06",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Compare the commit order of the published decision and the change of the default.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-07",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Follow the runbook in api/README.md on disposable volumes from the last Node.js release to Bun and back.",
+          "artifact": "docs/reports.json#/A-11/01"
+        },
+        {
+          "acceptance_id": "A-11:AC-08",
+          "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+          "result": "pass",
+          "check": "Run the full check without Node.js on macOS and Linux and the server job on Windows on the same revision.",
+          "artifact": "docs/reports.json#/A-11/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-11/01",
+      "verified_revision": "f42511922422b8581706143ffaf9ae55dec5137e",
       "scope": "proposal",
       "area": "A"
     },
