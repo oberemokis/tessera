@@ -1,0 +1,184 @@
+import { Schema as S } from "effect";
+
+/** Accept only these skips in CI, each with the prerequisite a hosted Linux runner lacks. */
+export const gatedTests: ReadonlyMap<string, string> = new Map([
+  [
+    "Orca client handoff switch clients at approval and during a single dispatch (managed tree)",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca client handoff switch clients at approval and during a single dispatch (external tree)",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "checks a denied mount write before listing the real container workspace",
+    "TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image",
+  ],
+  ["checks a denied sandbox write before host execution", "TESSERA_TEST_SANDBOX=1 on macOS"],
+]);
+
+/** Read the fields that show whether a test ran and which database it used. */
+const TestCase = S.Struct({
+  /** Suite and test titles joined by spaces. */
+  fullName: S.String,
+
+  /** Final state assigned by Vitest. */
+  status: S.Literals(["passed", "failed", "skipped", "pending", "todo"]),
+
+  /** Facts recorded by fixtures while the test was running. */
+  meta: S.Struct({
+    /** The PostgreSQL fixture opened a fresh database for this test. */
+    postgres: S.optional(S.Boolean),
+  }),
+});
+
+type TestCase = typeof TestCase.Type;
+
+/** Read the outcome of one test file, including files that failed before registering tests. */
+const TestFile = S.Struct({
+  /** Absolute path of the test file. */
+  name: S.String,
+
+  /** A failed import or suite hook marks the file as failed without failing a test. */
+  status: S.Literals(["passed", "failed"]),
+
+  /** Every test registered by the file. */
+  assertionResults: S.Array(TestCase),
+});
+
+type TestFile = typeof TestFile.Type;
+
+/** Decode the part of a Vitest JSON report needed to account for every test. */
+export const TestReport = S.Struct({
+  /** Results grouped by test file. */
+  testResults: S.Array(TestFile),
+});
+
+/** Count what ran and name every gap that a green exit status could hide. */
+export type TestAccount = {
+  /** Tests that finished successfully. */
+  readonly passed: number;
+
+  /** Tests that reached a failed assertion or error. */
+  readonly failed: number;
+
+  /** Passed tests that used a fresh PostgreSQL database. */
+  readonly postgres: number;
+
+  /** Files that failed, including failures before their first test. */
+  readonly failedFiles: readonly string[];
+
+  /** Skipped tests with a known platform prerequisite. */
+  readonly gated: readonly string[];
+
+  /** Tests that did not run and have no accepted reason. */
+  readonly unexplained: readonly string[];
+};
+
+/** Expose the tests registered by one file. */
+function fileTests(file: TestFile) {
+  return file.assertionResults;
+}
+
+/** Recognize a file failure even when none of its tests ran. */
+function hasFailed(file: TestFile) {
+  return file.status === "failed";
+}
+
+/** Identify a file by its reported path. */
+function fileName(file: TestFile) {
+  return file.name;
+}
+
+/** Recognize a successful test. */
+function isPassed(test: TestCase) {
+  return test.status === "passed";
+}
+
+/** Recognize a failed test. */
+function isFailed(test: TestCase) {
+  return test.status === "failed";
+}
+
+/** Treat skipped, pending and todo tests alike: none of them ran. */
+function didNotRun(test: TestCase) {
+  return !isPassed(test) && !isFailed(test);
+}
+
+/** Require both a successful result and the fixture's own database record. */
+function passedOnPostgres(test: TestCase) {
+  return isPassed(test) && test.meta.postgres === true;
+}
+
+/** Identify a test by its complete title. */
+function testName(test: TestCase) {
+  return test.fullName;
+}
+
+/** Recognize an accepted platform gate by the exact test title. */
+function isGated(name: string) {
+  return gatedTests.has(name);
+}
+
+/** Recognize a test that should have run on this machine. */
+function isUnexplained(name: string) {
+  return !isGated(name);
+}
+
+/** Separate executed tests from accepted and unexplained skips. */
+export function accountTests(report: typeof TestReport.Type): TestAccount {
+  const tests = report.testResults.flatMap(fileTests);
+
+  const skipped = tests.filter(didNotRun).map(testName);
+
+  return {
+    passed: tests.filter(isPassed).length,
+    failed: tests.filter(isFailed).length,
+    postgres: tests.filter(passedOnPostgres).length,
+    failedFiles: report.testResults.filter(hasFailed).map(fileName),
+    gated: skipped.filter(isGated),
+    unexplained: skipped.filter(isUnexplained),
+  };
+}
+
+/** Accept a run only when every ungated test passed and PostgreSQL was used. */
+export function isComplete(account: TestAccount) {
+  return (
+    account.failed === 0 &&
+    account.failedFiles.length === 0 &&
+    account.unexplained.length === 0 &&
+    account.postgres > 0
+  );
+}
+
+/** Show the missing prerequisite beside each gated test. */
+function gatedLine(name: string) {
+  return `- ${name}. Requires ${gatedTests.get(name)}.`;
+}
+
+/** List a file or test by name. */
+function nameLine(name: string) {
+  return `- ${name}`;
+}
+
+/** Omit the heading when the section has no entries. */
+function section(title: string, lines: readonly string[]) {
+  return lines.length === 0 ? [] : ["", `### ${title}`, "", ...lines];
+}
+
+/** Describe the checked revision in Markdown for the job log and summary. */
+export function describeAccount(account: TestAccount, revision: string) {
+  const skipped = account.gated.length + account.unexplained.length;
+
+  return [
+    `## Tests at ${revision}`,
+    "",
+    "| Passed | Passed on PostgreSQL | Failed | Skipped |",
+    "| --- | --- | --- | --- |",
+    `| ${account.passed} | ${account.postgres} | ${account.failed} | ${skipped} |`,
+    ...section("Failed files", account.failedFiles.map(nameLine)),
+    ...section("Skipped without an accepted reason", account.unexplained.map(nameLine)),
+    ...section("Skipped platform tests", account.gated.map(gatedLine)),
+    "",
+  ].join("\n");
+}

@@ -5,6 +5,14 @@ import { ManagedRuntime, Redacted } from "effect";
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
 
+declare module "vitest" {
+  /** Carry fixture facts into the JSON report. */
+  interface TaskMeta {
+    /** The test received a fresh PostgreSQL database. */
+    postgres?: boolean;
+  }
+}
+
 /** The test runtime provides PostgreSQL and SQL clients and can report SQL errors. */
 type Database = ManagedRuntime.ManagedRuntime<
   /** Tests can use the PostgreSQL client for database-specific operations. */
@@ -168,11 +176,13 @@ export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) =>
       }
 
       beforeEach(
-        /** Create a fresh database and connect a new runtime before each test. */
-        function openTestDatabase() {
+        /** Create a fresh database, connect a new runtime and record its use in the test report. */
+        function openTestDatabase({ task }) {
           database = freshDatabase();
 
           db = connect(port, database);
+
+          task.meta.postgres = true;
         },
       );
 

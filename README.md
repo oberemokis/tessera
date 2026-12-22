@@ -17,6 +17,21 @@ The CLI also works in an Orca terminal. The OpenCode service executes agent work
 The local server stack uses Node 24, Effect, PostgreSQL and DBOS.
 See the [implementation plan](docs/PLAN.md) for available work and proposals.
 
+## Checks
+
+[CI](.github/workflows/ci.yml) runs on every push to `main` and on every pull
+request. It installs the locked dependencies and OpenCode 2.5.1, then runs the
+full check with PostgreSQL. Run the same check locally with Docker running:
+
+```sh
+TESSERA_TEST_POSTGRES=1 bun run check
+```
+
+CI fails when a test is skipped without an accepted reason. Four platform tests
+stay skipped there: two need an Orca executable (`TESSERA_TEST_ORCA`), one needs
+a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`) and one needs macOS
+(`TESSERA_TEST_SANDBOX=1`). Each run summary lists them with the test counts.
+
 ## License
 
 Copyright (c) 2026 Ilya Oberemok
