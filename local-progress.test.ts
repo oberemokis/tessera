@@ -17,6 +17,8 @@ import {
 import type { ClientSession } from "./local-api.ts";
 import { startExecution } from "./state/postgres.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
+import { progressHead } from "./state/postgres-progress.ts";
+import { allowTestStart } from "./state/start-fixture.ts";
 
 const target = Struct.pick(start, ["projectId", "runId"]);
 
@@ -872,6 +874,159 @@ const verifyWindow = Effect.gen(function* () {
     expectProgress(frame, burstStart(sequence));
   }
 });
+
+/** Address a run by its decoded identity, keeping the fixture's value for each omitted part. */
+function addressRun(identity: Partial<Record<keyof typeof target, string>>) {
+  const command = S.decodeUnknownSync(Start)({
+    ...start,
+    ...identity,
+  });
+
+  return Struct.pick(command, ["projectId", "runId"]);
+}
+
+const foreignRuns = [
+  {
+    name: "another run in the project",
+    elsewhere: addressRun({
+      runId: "RUN-elsewhere",
+    }),
+  },
+  {
+    name: "the same run ID in another project",
+    elsewhere: addressRun({
+      projectId: "PROJECT-elsewhere",
+    }),
+  },
+];
+
+const absentRun = addressRun({
+  runId: "RUN-absent",
+});
+
+/** Commit the first execution of a run without opening a guided session. */
+function startFirst(run: typeof target, requestId = start.requestId) {
+  const command = {
+    ...anotherStart(0),
+    ...run,
+    requestId,
+  };
+
+  return startExecution(command, allowTestStart);
+}
+
+/** One actor's request keys are shared by all runs of a project. */
+const foreignRequest = anotherStart(1).requestId;
+
+/** Offer a foreign snapshot at the selected run's sequence and require the selected run's own view. */
+const verifyHeadIdentity = Effect.fn(function* (elsewhere: typeof target) {
+  yield* setup;
+
+  yield* startFirst(target);
+
+  yield* startFirst(elsewhere, foreignRequest);
+
+  const foreign = yield* progressHead(elsewhere);
+
+  const uncached = yield* progressHead(target);
+
+  expectSharedSequence(foreign, uncached);
+
+  const observed = yield* progressHead(target, foreign);
+
+  expectSelectedRun(observed, uncached);
+
+  const missing = yield* progressHead(absentRun, foreign);
+
+  expectNoSnapshot(missing);
+});
+
+/** Snapshot returned by storage, or undefined when the run does not exist. */
+type Head = Effect.Success<ReturnType<typeof progressHead>>;
+
+/** Without equal sequences the foreign snapshot could never be mistaken for this run. */
+function expectSharedSequence(foreign: Head, selected: Head) {
+  expect([foreign?.sequence, selected?.sequence]).toEqual([1, 1]);
+
+  expect(foreign?.cursor).not.toBe(selected?.cursor);
+}
+
+/** Compare the whole view, including its cursor and executions. */
+function expectSelectedRun(observed: Head, uncached: Head) {
+  expect(observed).toEqual(uncached);
+}
+
+/** An absent run must not borrow the snapshot supplied by its caller. */
+function expectNoSnapshot(observed: Head) {
+  expect(observed).toBeUndefined();
+}
+
+/** Reuse one run's snapshot until another execution advances its sequence. */
+const verifyHeadReuse = Effect.gen(function* () {
+  yield* setup;
+
+  yield* startFirst(target);
+
+  const initial = yield* progressHead(target);
+
+  const unchanged = yield* progressHead(target, initial);
+
+  expectReusedSnapshot(unchanged, initial);
+
+  yield* startExecution(anotherStart(1), allowTestStart);
+
+  const advanced = yield* progressHead(target, initial);
+
+  const uncached = yield* progressHead(target);
+
+  expectSelectedRun(advanced, uncached);
+
+  expectAdvancedExecutions(advanced);
+});
+
+/** Require the same object, so an unchanged run costs no new projection. */
+function expectReusedSnapshot(observed: Head, previous: Head) {
+  expect(previous).toBeDefined();
+
+  expect(observed).toBe(previous);
+}
+
+/** The new view lists both executions at the second sequence. */
+function expectAdvancedExecutions(observed: Head) {
+  expect(observed).toMatchObject({
+    sequence: 2,
+    executions: [
+      {
+        executionId: "EXEC-0",
+      },
+      {
+        executionId: "EXEC-1",
+      },
+    ],
+  });
+}
+
+postgresSuite(
+  "Stored progress snapshots",
+  /** Storage reuses a snapshot only for the run and sequence that produced it. */
+  function selectStoredProgress({ database }) {
+    test.each(foreignRuns)(
+      "ignore a snapshot from $name at the same sequence",
+      /** Bind the foreign run to this test's database. */
+      function selectOwnSnapshot({ elsewhere }) {
+        return database().runPromise(Effect.scoped(verifyHeadIdentity(elsewhere)));
+      },
+    );
+
+    test(
+      "reuse an unchanged snapshot and project the run again after it advances",
+      /** Reuse ends as soon as the run commits another execution. */
+      function refreshAdvancedSnapshot() {
+        return database().runPromise(Effect.scoped(verifyHeadReuse));
+      },
+    );
+  },
+);
 
 postgresSuite(
   "Run progress over SSE",

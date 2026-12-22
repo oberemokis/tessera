@@ -8,11 +8,19 @@ const decodeSnapshot = S.decodeUnknownEffect(Snapshot);
 /** Decode a complete page of journal changes before advancing the cursor. */
 const decodePage = S.decodeUnknownEffect(S.Array(Change));
 
-/** Read one projection atomically. If supplied, previous must be an immutable view of this run. */
-export const progressHead = Effect.fn(function* (run: RunKey, previous?: Snapshot) {
+/** A sequence only orders versions of one run, so match the whole key before comparing it. */
+function belongsTo(run: RunKey, view: Snapshot) {
+  return view.projectId === run.projectId && view.runId === run.runId;
+}
+
+/** Read one projection atomically. Reuse a supplied immutable view only if it shows this run unchanged. */
+export const progressHead = Effect.fn(function* (run: RunKey, cached?: Snapshot) {
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, runId } = run;
+
+  // Drop a foreign view here so that neither the query nor the reuse below can see its sequence.
+  const previous = cached && belongsTo(run, cached) ? cached : undefined;
 
   const [row] = yield* sql<{
     /** Receive the current run version as the snapshot sequence number. */

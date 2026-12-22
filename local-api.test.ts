@@ -31,6 +31,7 @@ import { startExecution } from "./state/postgres.ts";
 import { auditHistory } from "./state/postgres-approvals.ts";
 import { collectArtifacts, setReader, storeArtifact } from "./state/postgres-artifacts.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
+import { allowTestStart } from "./state/start-fixture.ts";
 
 const key = Struct.pick(start, ["projectId", "runId", "executionId"]);
 
@@ -960,8 +961,20 @@ function withoutCapabilities(policy: ReturnType<ClientSession["guided"]["policy"
   };
 }
 
-/** Have the host withdraw write capability only once it starts loading approval facts. */
-function changeProfileDuringLookup(binding: ClientSession): ClientSession {
+/** Apply a withdrawal from the first lookup unless the scenario delays it. */
+function atOnce() {
+  return true;
+}
+
+/**
+ * Have the host withdraw write capability only once it starts loading approval facts.
+ * @param binding - Session whose policy loses the capability.
+ * @param isDue - Asked on every lookup until it reports the loss.
+ */
+function changeProfileDuringLookup(
+  binding: ClientSession,
+  isDue: () => boolean = atOnce,
+): ClientSession {
   const { guided } = binding;
   let changed = false;
 
@@ -974,7 +987,7 @@ function changeProfileDuringLookup(binding: ClientSession): ClientSession {
 
   /** Mark the transition before the host returns the authority facts. */
   const authority: ClientSession["guided"]["authority"] = (scope, event) => {
-    changed = true;
+    changed ||= isDue();
 
     return guided.authority(scope, event);
   };
@@ -2118,6 +2131,14 @@ function sessionRevocation({ inDatabase }: ScenarioContext) {
     "hide absent runs and executions after role loss",
     inDatabase(Effect.gen(hideExecutionAfterRoleLoss)),
   );
+
+  test.each(ledgerRefusals)(
+    "keep the approval ledger's refusal of $name",
+    /** Bind the refused action to this test's database. */
+    function refuseAction(refusal) {
+      return inDatabase(keepLedgerRefusal(refusal))();
+    },
+  );
 }
 
 /** Try the same launch before and after restoring session access. */
@@ -2263,6 +2284,85 @@ function expectIndistinguishableDenials(
       event: action,
     });
   }
+}
+
+const ledgerRefusals = [
+  {
+    name: "an approval",
+    action: "approve",
+    isApproved: false,
+    event: "approve",
+  },
+  {
+    name: "a cancellation of a waiting plan",
+    action: "cancel",
+    isApproved: false,
+    event: "cancel",
+  },
+  {
+    name: "a cancellation of approved work",
+    action: "cancel",
+    isApproved: true,
+    event: "cancel",
+  },
+  {
+    name: "a pause of approved work",
+    action: "pause",
+    isApproved: true,
+    event: "retry",
+  },
+] as const;
+
+/** Refuse an action after its caller loses the role, then look for the approval ledger's own entry. */
+const keepLedgerRefusal = Effect.fn(function* ({
+  action,
+  isApproved,
+  event,
+}: (typeof ledgerRefusals)[number]) {
+  const operator = yield* setup;
+
+  const approver = yield* approverSession();
+
+  const api = yield* listen(operator);
+
+  const lead = yield* listen(approver);
+
+  const launch = yield* api.start({
+    payload: start,
+  });
+
+  const { ticket } = isApproved
+    ? yield* lead.decide({
+        payload: answer(launch.ticket, "approve"),
+      })
+    : launch;
+
+  const [binding, route, payload] =
+    action === "approve"
+      ? [approver, "/v1/decisions", answer(ticket, action)]
+      : [operator, "/v1/control", control(ticket, action)];
+
+  const former = yield* listen(changeAuthority(binding, "role"));
+
+  const refused = yield* post(former.server, route, payload);
+
+  expectDenialReply(refused, forbidden);
+
+  // The ledger files its entry under the launch key, apart from the refusal of this command.
+  const denials = yield* denialHistory(start.requestId);
+
+  expectLedgerRefusal(denials, payload.actorId, event);
+});
+
+/** A rolled back refusal would leave no trace of the approval check. */
+function expectLedgerRefusal(denials: History, actor: string, event: string) {
+  expect(denials).toMatchObject([
+    {
+      actor_id: actor,
+      event,
+      reason: "forbidden",
+    },
+  ]);
 }
 
 /** Compare committed identities with changed live assignments after reconnect. */
@@ -3080,6 +3180,945 @@ function* failReplayAudit() {
   const persisted = yield* counts;
 
   expectPersistedCounts(persisted, launchOnly);
+}
+
+/** Withdraw one grant while the database still holds the audit entry of an allowed release. */
+function auditRevocation({ inDatabase }: ScenarioContext) {
+  test.each(protectedReads)(
+    "withhold $name when access ends during its audit",
+    /** Bind the selected route to this test's database. */
+    function revokeRead({ target }) {
+      return inDatabase(withholdRead(target))();
+    },
+  );
+
+  test.each(replayRevocations)(
+    "withhold a replay when $name ends during its audit",
+    /** Bind the selected grant to this test's database. */
+    function revokeReplay({ withdraw }) {
+      return inDatabase(withholdReplay(withdraw))();
+    },
+  );
+
+  test.each(conflictRevocations)(
+    "hide a key conflict when $name",
+    /** Bind the selected grant to this test's database. */
+    function revokeConflict({ withdraw, reason }) {
+      return inDatabase(withholdConflict(withdraw, reason))();
+    },
+  );
+
+  test(
+    "withhold an artifact when access ends during its audit",
+    inDatabase(Effect.gen(withholdArtifact)),
+  );
+
+  test(
+    "withhold a status when its audit or the late refusal cannot be recorded",
+    inDatabase(Effect.gen(failReadAudit)),
+  );
+
+  test(
+    "withhold a committed launch when access ends before its receipt is stored",
+    inDatabase(Effect.gen(withholdLaunch)),
+  );
+
+  test(
+    "hide a version conflict when access ends during its audit",
+    inDatabase(Effect.gen(withholdVersion)),
+  );
+
+  test(
+    "hide a version conflict when another command takes its key before the reply",
+    inDatabase(Effect.gen(withholdReusedVersion)),
+  );
+
+  test.each(decisionRevocations)(
+    "roll back a decision when $name",
+    /** Bind the selected grant to this test's database. */
+    function revokeDecision({ withdraw, reason }) {
+      return inDatabase(withholdDecision(withdraw, reason))();
+    },
+  );
+
+  test.each(["cancel", "pause"] as const)(
+    "roll back a %s when access ends during its audit",
+    /** Bind the selected control to this test's database. */
+    function revokeControl(action) {
+      return inDatabase(withholdControl(action))();
+    },
+  );
+
+  test(
+    "hide a missing profile when access ends after the lookup's last check",
+    inDatabase(Effect.gen(withholdMissing)),
+  );
+
+  test(
+    "withhold a committed decision when access ends before its receipt is stored",
+    inDatabase(Effect.gen(withholdDecisionReceipt)),
+  );
+}
+
+const protectedReads = [
+  {
+    name: "a loaded status",
+    target: path + "/status",
+  },
+  {
+    name: "a plan",
+    target: path + "/plan",
+  },
+  {
+    name: "a configuration",
+    target: config,
+  },
+  {
+    name: "a missing execution",
+    target: path.replace("EXEC-one", "EXEC-missing") + "/status",
+  },
+];
+
+/** Bind one kind of permission to a grant that the scenario can withdraw. */
+type Withdrawal = (binding: ClientSession, granted: () => boolean) => ClientSession;
+
+/** Withdraw the permission attached to the credential. */
+function withdrawSession(binding: ClientSession, granted: () => boolean): ClientSession {
+  return {
+    ...binding,
+    allow: granted,
+  };
+}
+
+/** Withdraw the host's permission for the execution. */
+function withdrawHost(binding: ClientSession, granted: () => boolean): ClientSession {
+  return {
+    ...binding,
+    guided: {
+      ...binding.guided,
+      allow: granted,
+    },
+  };
+}
+
+/** Withdraw the grant on one task and leave other tasks available. */
+function withdrawTask(
+  binding: ClientSession,
+  granted: () => boolean,
+  taskId: string = start.taskId,
+): ClientSession {
+  /** Report the task as lost once the scenario withdraws its grant. */
+  function isRevoked() {
+    return !granted();
+  }
+
+  return {
+    ...binding,
+    guided: {
+      ...binding.guided,
+      authorize: taskGrant(binding.guided, taskId, isRevoked),
+    },
+  };
+}
+
+/** Report the loss only after the host has answered this many further lookups. */
+function lossAfter(granted: () => boolean, lookups: number) {
+  let lookupsLeft = lookups;
+
+  /** Spend one lookup on every question asked after the withdrawal. */
+  function isLost() {
+    if (granted()) {
+      return false;
+    }
+
+    lookupsLeft -= 1;
+
+    return lookupsLeft < 0;
+  }
+
+  return isLost;
+}
+
+/**
+ * Change one approval fact in the live lookup.
+ * @param change - Fact that no longer matches the approval.
+ * @param lookups - Lookups still answered with the old facts, whose ledger queries then rely on them.
+ */
+function withdrawAuthority(change: AuthorityChange, lookups = 0): Withdrawal {
+  /** Count the lookups of each binding separately. */
+  function withdraw(binding: ClientSession, granted: () => boolean) {
+    const isLost = lossAfter(granted, lookups);
+
+    /** Keep the resolved facts until the loss is due. */
+    function currentFacts(facts: Facts) {
+      return isLost() ? changedFacts(facts, change) : facts;
+    }
+
+    return transformAuthority(binding, currentFacts);
+  }
+
+  return withdraw;
+}
+
+/** Withdraw the launch profile during the final approval lookup, after its ledger check has passed. */
+function withdrawProfile(binding: ClientSession, granted: () => boolean) {
+  return changeProfileDuringLookup(binding, lossAfter(granted, 1));
+}
+
+const replayRevocations: readonly {
+  /** Permission named in the test title. */
+  name: string;
+  /** Binding that loses this permission. */
+  withdraw: Withdrawal;
+}[] = [
+  {
+    name: "session access",
+    withdraw: withdrawSession,
+  },
+  {
+    name: "host access",
+    withdraw: withdrawHost,
+  },
+  {
+    name: "the task grant",
+    withdraw: withdrawTask,
+  },
+  {
+    name: "the caller's role",
+    withdraw: withdrawAuthority("role"),
+  },
+  {
+    name: "the launch profile",
+    withdraw: withdrawProfile,
+  },
+];
+
+/** The host now answers for another approval of the same request. */
+const replacement = {
+  approvalId: "APPROVAL-replacement",
+};
+
+const decisionRevocations: readonly {
+  /** Moment of the loss named in the test title. */
+  name: string;
+  /** Binding that loses the approver's permission. */
+  withdraw: Withdrawal;
+  /** Reason that survives the rollback of the decision. */
+  reason: string;
+}[] = [
+  {
+    name: "access ends during its audit",
+    withdraw: withdrawSession,
+    reason: "forbidden",
+  },
+  {
+    name: "the role ends after the last ledger check begins",
+    withdraw: withdrawAuthority("role", 1),
+    reason: "forbidden",
+  },
+  {
+    name: "the approval is replaced during its audit",
+    withdraw: withdrawAuthority(replacement),
+    reason: "stale",
+  },
+  {
+    name: "the approval is replaced after the last ledger check begins",
+    withdraw: withdrawAuthority(replacement, 1),
+    reason: "stale",
+  },
+];
+
+/** Withdraw the task of the command already stored under the key. */
+function withdrawRecorded(binding: ClientSession, granted: () => boolean) {
+  return withdrawTask(binding, granted, start.taskId);
+}
+
+/** Withdraw the task named by the command that reuses the key. */
+function withdrawSubmitted(binding: ClientSession, granted: () => boolean) {
+  return withdrawTask(binding, granted, otherTask.taskId);
+}
+
+/** Withdraw the submitted command while the host still answers for the recorded one. */
+function withdrawBetweenAnswers(binding: ClientSession, granted: () => boolean): ClientSession {
+  let submittedAnswered = false;
+
+  let withdrawn = false;
+
+  /** Track which command the host considers once the scenario withdraws access. */
+  const authorize: ClientSession["guided"]["authorize"] = (command) => {
+    if (!granted()) {
+      withdrawn ||= submittedAnswered && command.taskId === start.taskId;
+
+      submittedAnswered ||= command.taskId === otherTask.taskId;
+    }
+
+    return binding.guided.authorize(command);
+  };
+
+  return {
+    ...binding,
+    guided: {
+      ...binding.guided,
+      authorize,
+      /** Refuse the submitted task from the moment its answer became stale. */
+      allow: (resource, action) => {
+        const submitted = "taskId" in resource && resource.taskId === otherTask.taskId;
+
+        return !(withdrawn && submitted) && binding.guided.allow(resource, action);
+      },
+    },
+  };
+}
+
+const conflictRevocations: readonly {
+  /** Lost grant and moment named in the test title. */
+  name: string;
+  /** Binding that loses this grant. */
+  withdraw: Withdrawal;
+  /** Reason stored with the late denial. */
+  reason: string;
+}[] = [
+  {
+    name: "the recorded grant ends during its audit",
+    withdraw: withdrawRecorded,
+    reason: "grant",
+  },
+  {
+    name: "the submitted grant ends during its audit",
+    withdraw: withdrawSubmitted,
+    reason: "grant",
+  },
+  {
+    name: "access ends during the host's last answer",
+    withdraw: withdrawBetweenAnswers,
+    reason: "forbidden",
+  },
+];
+
+/** Table whose insert the scenario holds open while access ends. */
+type HeldTable =
+  /** Written before a release or a decision. */
+  | "tessera_audit"
+  /** Written last, after every grant check inside the transaction. */
+  | "tessera_client_commands";
+
+/**
+ * Change state while one insert waits for this transaction, then commit and let it finish.
+ * @param request - Request whose insert must reach the lock.
+ * @param change - Change applied in this transaction only after the insert is waiting.
+ * @param table - Table that receives the insert.
+ * @returns An effect yielding the reply sent after the lock is released.
+ */
+const changeDuringInsert = Effect.fn(function* <E, R, F, Q>(
+  request: Effect.Effect<Reply, E, R>,
+  change: Effect.Effect<unknown, F, Q>,
+  table: HeldTable,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  /** Block inserts but keep reads available to the request. */
+  function* holdInsert() {
+    yield* sql`lock table ${sql(table)} in share mode`;
+
+    const pending = yield* Effect.forkScoped(request);
+
+    yield* waitForQuery("blocked");
+
+    yield* change;
+
+    return pending;
+  }
+
+  // Joining inside the transaction would wait on the lock held by this very client.
+  const pending = yield* sql.withTransaction(Effect.gen(holdInsert));
+
+  return yield* Fiber.join(pending);
+});
+
+/** Withdraw access while one insert waits, by default the audit entry. */
+function revokeDuringInsert<E, R>(
+  request: Effect.Effect<Reply, E, R>,
+  revoke: () => void,
+  table: HeldTable = "tessera_audit",
+) {
+  return changeDuringInsert(request, Effect.sync(revoke), table);
+}
+
+/** Select the two latest entries, in the order PostgreSQL recorded them. */
+const latestAudits = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql<Pick<Entry, "result" | "reason">>`select result,reason from tessera_audit
+    order by id desc limit 2`;
+
+  return rows.toReversed();
+});
+
+/** Require the allowed entry to be followed by the refusal that stopped the release. */
+function expectLateDenial(rows: Effect.Success<typeof latestAudits>, reason: string) {
+  expect(rows).toMatchObject([
+    {
+      result: "allowed",
+      reason: "allow",
+    },
+    {
+      result: "denied",
+      reason,
+    },
+  ]);
+}
+
+/** Protect one route of a started execution. */
+const withholdRead = Effect.fn(function* (target: string) {
+  const binding = yield* setup;
+
+  const api = yield* listen(binding);
+
+  yield* api.start({
+    payload: start,
+  });
+
+  yield* loseReadAccess(binding, target);
+});
+
+/** Protect stored bytes that their owner could read a moment earlier. */
+function* withholdArtifact() {
+  const binding = yield* setup;
+
+  const reference = yield* storeArtifact(owner, Uint8Array.of(7, 42), 60);
+
+  const target = "/v1/projects/PROJECT-a/artifacts/ACTOR-owner/" + reference.digest;
+
+  const api = yield* listen(binding);
+
+  const readable = yield* raw(api.server, target);
+
+  expectResponseStatus(readable, 200);
+
+  yield* loseReadAccess(binding, target);
+}
+
+/** Fail each audit write of a read in turn, then read the same status once writes succeed. */
+function* failReadAudit() {
+  const binding = yield* setup;
+
+  const api = yield* listen(binding);
+
+  yield* api.start({
+    payload: start,
+  });
+
+  const target = path + "/status";
+
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`alter table tessera_audit add constraint reject_allowed
+    check(result <> 'allowed') not valid`;
+
+  const unrecorded = yield* raw(api.server, target);
+
+  expectDenialReply(unrecorded, unavailable);
+
+  yield* sql`alter table tessera_audit drop constraint reject_allowed`;
+
+  yield* sql`alter table tessera_audit add constraint reject_denied
+    check(result <> 'denied') not valid`;
+
+  const grant = sessionGrant();
+
+  const reader = yield* listen(withdrawHost(binding, grant.allow));
+
+  const refused = yield* revokeDuringInsert(raw(reader.server, target), grant.revoke);
+
+  expectDenialReply(refused, unavailable);
+
+  yield* sql`alter table tessera_audit drop constraint reject_denied`;
+
+  const restored = yield* raw(api.server, target);
+
+  expectResponseStatus(restored, 200);
+}
+
+/** Read one route while its access ends, then repeat the read without access. */
+const loseReadAccess = Effect.fn(function* (binding: ClientSession, target: string) {
+  const grant = sessionGrant();
+
+  const reader = yield* listen(withdrawHostAndSession(binding, grant.allow));
+
+  const waiting = yield* revokeDuringInsert(raw(reader.server, target), grant.revoke);
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectLateDenial(audits, "forbidden");
+
+  const next = yield* raw(reader.server, target);
+
+  expectDenialReply(next, forbidden);
+});
+
+/** Configuration has no execution, so only the session grant protects it. */
+function withdrawHostAndSession(binding: ClientSession, granted: () => boolean) {
+  return withdrawSession(withdrawHost(binding, granted), granted);
+}
+
+/** Replay a launch while one grant ends, then restore access and read the first ticket again. */
+const withholdReplay = Effect.fn(function* (withdraw: Withdrawal) {
+  const binding = yield* setup;
+
+  const api = yield* listen(binding);
+
+  const first = yield* api.start({
+    payload: start,
+  });
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdraw(binding, grant.allow));
+
+  const waiting = yield* revokeDuringInsert(post(caller.server, "/v1/start", start), grant.revoke);
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectDeniedRelease(audits);
+
+  const next = yield* post(caller.server, "/v1/start", start);
+
+  expectDenialReply(next, forbidden);
+
+  const restored = yield* api.start({
+    payload: start,
+  });
+
+  expectReceipt(restored, first);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, launchOnly);
+});
+
+/** Lose access after a new launch passes its last check, then claim its ticket once access returns. */
+function* withholdLaunch() {
+  const binding = yield* setup;
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdrawSession(binding, grant.allow));
+
+  const waiting = yield* revokeDuringInsert(
+    post(caller.server, "/v1/start", start),
+    grant.revoke,
+    "tessera_client_commands",
+  );
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectDeniedLaunch(audits);
+
+  const committed = yield* counts;
+
+  expectPersistedCounts(committed, launchOnly);
+
+  const api = yield* listen(binding);
+
+  const claimed = yield* api.start({
+    payload: start,
+  });
+
+  expectReceiptCursor(claimed, 1);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, launchOnly);
+}
+
+/** A launch ends its own audit by requesting approval, so the refusal follows a pending entry. */
+function expectDeniedLaunch(rows: Effect.Success<typeof latestAudits>) {
+  expect(rows).toMatchObject([
+    {
+      result: "pending",
+    },
+    {
+      result: "denied",
+      reason: "forbidden",
+    },
+  ]);
+}
+
+/** Require a refusal after the allowed disclosure, whichever grant was lost. */
+function expectDeniedRelease(rows: Effect.Success<typeof latestAudits>) {
+  expect(rows).toMatchObject([
+    {
+      result: "allowed",
+    },
+    {
+      result: "denied",
+    },
+  ]);
+}
+
+/** Reuse a key for another task while either task loses its grant. */
+const withholdConflict = Effect.fn(function* (withdraw: Withdrawal, reason: string) {
+  const binding = yield* setup;
+
+  const api = yield* listen(binding);
+
+  yield* api.start({
+    payload: start,
+  });
+
+  const authorized = yield* post(api.server, "/v1/start", otherTask);
+
+  expectConflict(authorized, "request");
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdraw(binding, grant.allow));
+
+  const request = post(caller.server, "/v1/start", otherTask);
+
+  const waiting = yield* revokeDuringInsert(request, grant.revoke);
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectLateDenial(audits, reason);
+
+  const next = yield* request;
+
+  expectDenialReply(next, forbidden);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, launchOnly);
+});
+
+/** Send a stale decision while access ends, so that the caller cannot learn that the plan advanced. */
+function* withholdVersion() {
+  const api = yield* listen(yield* setup);
+
+  const approver = yield* approverSession();
+
+  const lead = yield* listen(approver);
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
+
+  yield* lead.decide({
+    payload: answer(ticket, "approve"),
+  });
+
+  const stale = {
+    ...answer(ticket, "reject"),
+    requestId: "REQUEST-stale",
+  };
+
+  const authorized = yield* post(lead.server, "/v1/decisions", stale);
+
+  expectConflict(authorized, "version");
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdrawSession(approver, grant.allow));
+
+  const request = post(caller.server, "/v1/decisions", stale);
+
+  const waiting = yield* revokeDuringInsert(request, grant.revoke);
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectDeniedRelease(audits);
+
+  const next = yield* request;
+
+  expectDenialReply(next, forbidden);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, approvedPlan);
+}
+
+/** The approver's launch in another run, which has no plan of its own. */
+const unrelatedStart = S.decodeUnknownSync(Start)({
+  ...start,
+  actorId: initial.approverId,
+  requestId: "REQUEST-unrelated",
+  runId: "RUN-unrelated",
+  executionId: "EXEC-unrelated",
+});
+
+/** Lose the role on a plan while another command takes the key that the stale decision left unused. */
+function* withholdReusedVersion() {
+  const api = yield* listen(yield* setup);
+
+  const approver = yield* approverSession();
+
+  const lead = yield* listen(approver);
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
+
+  yield* lead.decide({
+    payload: answer(ticket, "approve"),
+  });
+
+  const stale = {
+    ...answer(ticket, "reject"),
+    requestId: "REQUEST-stale",
+  };
+
+  yield* startExecution(unrelatedStart, allowTestStart);
+
+  const sql = yield* SqlClient.SqlClient;
+
+  const grant = sessionGrant();
+
+  /** End the role and move the other command to this key, which the waiting request still locks. */
+  const takeKey = Effect.gen(function* () {
+    grant.revoke();
+
+    yield* sql`update tessera_receipts set request_id=${stale.requestId}
+      where request_id=${unrelatedStart.requestId}`;
+  });
+
+  const caller = yield* listen(withdrawAuthority("role")(approver, grant.allow));
+
+  const request = post(caller.server, "/v1/decisions", stale);
+
+  const waiting = yield* changeDuringInsert(request, takeKey, "tessera_audit");
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectLateDenial(audits, "forbidden");
+}
+
+/** Lose access before an approval commits, then approve the same plan once access returns. */
+const withholdDecision = Effect.fn(function* (withdraw: Withdrawal, reason: string) {
+  const api = yield* listen(yield* setup);
+
+  const approver = yield* approverSession();
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdraw(approver, grant.allow));
+
+  const payload = answer(ticket, "approve");
+
+  const waiting = yield* revokeDuringInsert(
+    post(caller.server, "/v1/decisions", payload),
+    grant.revoke,
+  );
+
+  expectDenialReply(waiting, forbidden);
+
+  const denials = yield* denialHistory(payload.requestId);
+
+  expectDeniedApproval(denials, initial.approverId);
+
+  expectRevokedPlan(denials, reason);
+
+  const pending = yield* counts;
+
+  expectPersistedCounts(pending, launchOnly);
+
+  const lead = yield* listen(approver);
+
+  const approved = yield* lead.decide({
+    payload,
+  });
+
+  expectReceiptCursor(approved, 2);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, approvedPlan);
+});
+
+/** Lose access while a control of approved work is audited, then repeat it once access returns. */
+const withholdControl = Effect.fn(function* (action: "cancel" | "pause") {
+  const operator = yield* setup;
+
+  const api = yield* listen(operator);
+
+  const lead = yield* listen(yield* approverSession());
+
+  const launch = yield* api.start({
+    payload: start,
+  });
+
+  const { ticket } = yield* lead.decide({
+    payload: answer(launch.ticket, "approve"),
+  });
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdrawSession(operator, grant.allow));
+
+  const payload = control(ticket, action);
+
+  const waiting = yield* revokeDuringInsert(
+    post(caller.server, "/v1/control", payload),
+    grant.revoke,
+  );
+
+  expectDenialReply(waiting, forbidden);
+
+  const denials = yield* denialHistory(payload.requestId);
+
+  expectRevokedPlan(denials, "forbidden");
+
+  const pending = yield* counts;
+
+  expectPersistedCounts(pending, approvedPlan);
+
+  const applied = yield* api.control({
+    payload,
+  });
+
+  expectReceiptCursor(applied, 3);
+});
+
+/** The rollback removes the allowed entry, so the denial alone must name the plan and the cause. */
+function expectRevokedPlan(denials: History, reason: string) {
+  expect(denials).toMatchObject([
+    {
+      approval_id: expect.stringMatching(/^APPROVAL-/u),
+      target: start.executionId,
+      reason,
+    },
+  ]);
+}
+
+/** Withdraw access with the last answer of the check that follows profile resolution. */
+function revokeAfterMissing(binding: ClientSession): ClientSession {
+  const grant = sessionGrant();
+
+  let isResolved = false;
+
+  let isChecked = false;
+
+  /** Leave the profile unresolved, so only the following check stands before the error. */
+  function prepare() {
+    isResolved = true;
+
+    return Effect.succeed(undefined);
+  }
+
+  /** Notice the task check that follows the lookup. */
+  const authorize: ClientSession["guided"]["authorize"] = (command) => {
+    isChecked = isResolved;
+
+    return binding.guided.authorize(command);
+  };
+
+  /** Answer that check from the old grant and withdraw it immediately afterwards. */
+  const allow: ClientSession["guided"]["allow"] = (resource, action) => {
+    const allowed = grant.allow() && binding.guided.allow(resource, action);
+
+    if (isChecked) {
+      grant.revoke();
+    }
+
+    return allowed;
+  };
+
+  return {
+    ...binding,
+    prepare,
+    guided: {
+      ...binding.guided,
+      allow,
+      authorize,
+    },
+  };
+}
+
+/** Compare an unknown profile with and without access, then launch under the same key. */
+function* withholdMissing() {
+  const binding = yield* setup;
+
+  const api = yield* listen(binding);
+
+  const authorized = yield* post(api.server, "/v1/start", missingProfile());
+
+  expectEmptyResponse(authorized, 404);
+
+  const caller = yield* listen(revokeAfterMissing(binding));
+
+  const withheld = yield* post(caller.server, "/v1/start", missingProfile());
+
+  expectDenialReply(withheld, forbidden);
+
+  const denials = yield* denialHistory(start.requestId);
+
+  expectForbiddenStart(denials, owner.actorId);
+
+  const rejected = yield* counts;
+
+  expectPersistedCounts(rejected, noWrites);
+
+  const launched = yield* api.start({
+    payload: start,
+  });
+
+  expectReceiptCursor(launched, 1);
+}
+
+/** Lose access after an approval passes its last check, then claim its ticket once access returns. */
+function* withholdDecisionReceipt() {
+  const api = yield* listen(yield* setup);
+
+  const approver = yield* approverSession();
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
+
+  const grant = sessionGrant();
+
+  const caller = yield* listen(withdrawSession(approver, grant.allow));
+
+  const payload = answer(ticket, "approve");
+
+  const waiting = yield* revokeDuringInsert(
+    post(caller.server, "/v1/decisions", payload),
+    grant.revoke,
+    "tessera_client_commands",
+  );
+
+  expectDenialReply(waiting, forbidden);
+
+  const audits = yield* latestAudits;
+
+  expectDeniedRelease(audits);
+
+  const lead = yield* listen(approver);
+
+  const claimed = yield* lead.decide({
+    payload,
+  });
+
+  expectReceiptCursor(claimed, 2);
+
+  const persisted = yield* counts;
+
+  expectPersistedCounts(persisted, approvedPlan);
 }
 
 /** Check which request and version details an unauthorized caller can see. */
@@ -4192,6 +5231,8 @@ function authenticatedApi(fixture: DatabaseFixture) {
   startConflicts(context);
 
   replayGrants(context);
+
+  auditRevocation(context);
 
   concealedConflicts(context);
 

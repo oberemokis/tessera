@@ -1,4 +1,4 @@
-import { Effect, Layer, Schema as S, Struct } from "effect";
+import { Data, Effect, Layer, Schema as S, Struct } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Artifact, Control, Decision, Failure, Selection } from "./api/operations.ts";
 import { Operations, Plan } from "./api/operations.ts";
@@ -26,6 +26,7 @@ import {
 } from "./local-access.ts";
 import { progressSource } from "./local-progress.ts";
 import { plan, publicSettings, status } from "./local-views.ts";
+import { type Approval, currentDenial } from "./policies/approval.ts";
 import { scopeFor } from "./state/guided-journal.ts";
 import { disclosure, loadGuided, RecordedDenial } from "./state/postgres-guided.ts";
 import { readArtifact } from "./state/postgres-artifacts.ts";
@@ -34,6 +35,7 @@ import {
   auditRead,
   denyCommand,
   type Previous,
+  priorCommand,
   replayOutcome,
   submitOnce,
 } from "./state/postgres-commands.ts";
@@ -176,15 +178,36 @@ const guardedRead = Effect.fn(function* <A>(access: SessionAccess, query: Query,
   return yield* Effect.fromResult(result);
 });
 
+/** Attribute one read decision to the session, hiding storage errors from the caller. */
+function recordRead(access: SessionAccess, query: Query, reason: Parameters<typeof auditRead>[3]) {
+  return auditRead(access.session, query.operation, readTarget(query), reason).pipe(
+    Effect.mapError(serviceFailure),
+  );
+}
+
+/** The audit insert may have waited past the grant, so record a refusal and withhold the result. */
+const confirmRead = Effect.fn(function* (access: SessionAccess, query: Query) {
+  if (access.canRead(query)) {
+    return;
+  }
+
+  yield* recordRead(access, query, "forbidden");
+
+  return yield* Effect.fail(denied);
+});
+
 /** Record the host's decision before releasing any response, including a refusal. */
 const read = Effect.fn(function* <A>(access: SessionAccess, query: Query, load: Load<A>) {
   const result = yield* Effect.result(guardedRead(access, query, load));
 
   const reason = result._tag === "Success" ? "allow" : readReason(query, result.failure);
 
-  yield* auditRead(access.session, query.operation, readTarget(query), reason).pipe(
-    Effect.mapError(serviceFailure),
-  );
+  yield* recordRead(access, query, reason);
+
+  // A refusal discloses nothing. Every other outcome, including absence, needs a current grant.
+  if (reason !== "forbidden") {
+    yield* confirmRead(access, query);
+  }
 
   return yield* Effect.fromResult(result);
 });
@@ -224,9 +247,9 @@ function commandFailure(error: {
   return error._tag === "Missing" ? missing : unavailable;
 }
 
-/** Attribute the denial to the authenticated session even for a forged payload. */
-function refuse(access: SessionAccess, input: Command, reason: string) {
-  return denyCommand(access.session, input.requestId, actionOf(input), reason);
+/** Attribute the denial to the authenticated session, naming the plan only once its scope is known. */
+function refuse(access: SessionAccess, input: Command, reason: string, scope?: Approval["scope"]) {
+  return denyCommand(access.session, input.requestId, actionOf(input), reason, scope);
 }
 
 /** Distinguish the preliminary grant from a journal-only disclosure that requires its own audit. */
@@ -285,6 +308,11 @@ function lostProfile(access: SessionAccess, input: Command, run: Run) {
   return actionOf(input) === "start" && profileRevoked(access.session, run.definition.snapshot);
 }
 
+/** Refuse a start whose frozen profile has lost a permission. Other commands pass. */
+const requireProfile = Effect.fn(function* (access: SessionAccess, input: Command, run: Run) {
+  return !lostProfile(access, input, run) || (yield* refuse(access, input, "forbidden"));
+});
+
 /** Prove the caller can see the original operation before exposing either replay or conflict. */
 const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, ticket?: Ticket) {
   const run = yield* loadGuided(input).pipe(Effect.catchTag("GuidedBlocked", absentPlan));
@@ -296,11 +324,13 @@ const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, t
     return yield* refuse(access, input, "mismatch");
   }
 
-  const action = actionOf(input);
-
-  const { scope, reason } = yield* disclosure(run, action, access.bindAuthority(input));
+  const { scope, event, reason } = yield* disclosure(
+    run,
+    actionOf(input),
+    access.bindAuthority(input),
+  );
   if (reason) {
-    return yield* denyCommand(access.session, input.requestId, action, reason, scope);
+    return yield* refuse(access, input, reason, scope);
   }
 
   // The host can withdraw either grant while resolving the approval.
@@ -309,13 +339,15 @@ const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, t
     return false;
   }
 
-  if (lostProfile(access, input, run)) {
-    return yield* refuse(access, input, "forbidden");
+  const permitted = yield* requireProfile(access, input, run);
+  if (!permitted) {
+    return false;
   }
 
   return {
     scope,
-    operationId: run.start.operationId,
+    event,
+    run,
   };
 });
 
@@ -325,17 +357,24 @@ function lacksPlan(prior: Previous) {
 }
 
 /** Both grants matter even if a changed payload targets a different task. */
-const journalConflict = Effect.fn(function* (
+const authorizeBoth = Effect.fn(function* (
   access: SessionAccess,
   submitted: Command,
   original: Command,
+  purpose: Purpose,
 ) {
   const allowed = yield* authorize(access, submitted);
   if (!allowed) {
     return false;
   }
 
-  return yield* authorize(access, original, "journalConflict");
+  const recorded = yield* authorize(access, original, purpose);
+  if (!recorded) {
+    return false;
+  }
+
+  // Waiting for the host's answer on the original may have outlasted the submitted grant.
+  return access.canSubmit(submitted) || (yield* refuse(access, submitted, "forbidden"));
 });
 
 /** Recheck the recorded command and its run before revealing an earlier receipt or conflict. */
@@ -350,8 +389,8 @@ const replayScope = Effect.fn(function* (access: SessionAccess, input: Command, 
   return yield* visibleRun(access, input, ticket);
 });
 
-/** Disclose a saved decision only under the current grant for the original command. */
-function* authorizeRecordedCommand(
+/** Check the grants for a saved decision. Record refusals only, leaving the allowed entry to the caller. */
+const recordedGrant = Effect.fn(function* (
   access: SessionAccess,
   submitted: Command,
   input: Command,
@@ -375,12 +414,30 @@ function* authorizeRecordedCommand(
     }
   }
 
-  const disclosure = outcome === "conflict" ? "conflict" : "replay";
+  return {
+    ...visible,
+    disclosure: outcome === "conflict" ? "conflict" : "replay",
+  } as const;
+});
 
-  yield* auditCommandGrant(input, actionOf(input), visible.scope, visible.operationId, disclosure);
+/** Disclose a saved decision only under the current grant for the original command. */
+const authorizeRecordedCommand = Effect.fn(function* (
+  access: SessionAccess,
+  submitted: Command,
+  input: Command,
+  prior: Previous,
+) {
+  const grant = yield* recordedGrant(access, submitted, input, prior);
+  if (!grant) {
+    return false;
+  }
+
+  const { scope, run, disclosure } = grant;
+
+  yield* auditCommandGrant(input, actionOf(input), scope, run.start.operationId, disclosure);
 
   return true;
-}
+});
 
 /** Check both command identities under the request lock without applying the command again. */
 const canReplay = Effect.fn(function* (access: SessionAccess, submitted: Command, prior: Previous) {
@@ -392,21 +449,133 @@ const canReplay = Effect.fn(function* (access: SessionAccess, submitted: Command
   const input = decoded.value;
 
   if (lacksPlan(prior)) {
-    return yield* journalConflict(access, submitted, input);
+    return yield* authorizeBoth(access, submitted, input, "journalConflict");
   }
 
   return yield* authorizeRecordedCommand(access, submitted, input, prior);
 });
 
-/** Apply one versioned decision or control and audit it using this command's own key. */
-const applyAction = Effect.fn(function* (
-  host: GuidedHost,
-  input:
-    /** An approval or rejection for the current gate. */
-    | typeof Decision.Type
-    /** A pause, resume or cancellation of the current attempt. */
-    | typeof Control.Type,
+/** A refused identity means a lost grant. An unreachable host remains a separate failure. */
+function refusedAuthority(error: Blocked) {
+  return error.reason === "Denied" ? Effect.succeed(undefined) : Effect.fail(error);
+}
+
+/** Ask the host alone, because a ledger query may have waited past its previous answer. */
+const lateDenial = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  { scope, event }: Approval,
 ) {
+  const authority = access.bindAuthority(input);
+
+  const facts = yield* authority(scope, event).pipe(
+    Effect.catchTag("GuidedBlocked", refusedAuthority),
+  );
+  if (!facts) {
+    return "forbidden";
+  }
+
+  return yield* currentDenial(
+    {
+      scope,
+      event,
+    },
+    facts,
+  );
+});
+
+/** Recheck a plan that may have changed hands since the command's audit was written. */
+const planRelease = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  grant:
+    /** The approval just verified against the ledger. */
+    | Approval
+    /** The ledger check has already recorded a refusal. */
+    | false,
+) {
+  if (!grant) {
+    return false;
+  }
+
+  const reason = yield* lateDenial(access, input, grant);
+
+  return reason === undefined || (yield* refuse(access, input, reason, grant.scope));
+});
+
+/** Without a stored command only a version conflict remains, and it concerns the submitted target. */
+const unrecordedRelease = Effect.fn(function* (access: SessionAccess, input: Command) {
+  if (!("action" in input)) {
+    return yield* authorize(access, input);
+  }
+
+  const visible = yield* visibleRun(access, input);
+
+  return yield* planRelease(access, input, visible);
+});
+
+/** Repeat the disclosure checks for the command stored under this key. */
+const recordedRelease = Effect.fn(function* (
+  access: SessionAccess,
+  submitted: Command,
+  prior: Previous,
+) {
+  const input = yield* decodeCommand(prior.command);
+
+  if (lacksPlan(prior)) {
+    return yield* authorizeBoth(access, submitted, input, "preflight");
+  }
+
+  const grant = yield* recordedGrant(access, submitted, input, prior);
+  if (!grant) {
+    return false;
+  }
+
+  const released = yield* planRelease(access, input, grant);
+  if (!released) {
+    return false;
+  }
+
+  // The ledger queries above ran after the first task grants. Only the host is asked from here on.
+  const allowed = yield* authorizeBoth(access, submitted, input, "preflight");
+  if (!allowed) {
+    return false;
+  }
+
+  // Those answers may have outlasted the launch profile, which is read without waiting.
+  return yield* requireProfile(access, input, grant.run);
+});
+
+/**
+ * Decide the release after the audit, commit and cleanup, any of which can outlive a grant.
+ * Run outside a transaction so that a commit cannot wait after the host's last answer.
+ */
+const mayRelease = Effect.fn(function* (
+  access: SessionAccess,
+  submitted: Command,
+  outcome: Settled,
+) {
+  // A version conflict stores nothing, so another command may have taken this key since.
+  const prior = isVersionConflict(outcome)
+    ? undefined
+    : yield* priorCommand(submitted, commandDigest(submitted));
+
+  if (!prior) {
+    return yield* unrecordedRelease(access, submitted);
+  }
+
+  return yield* recordedRelease(access, submitted, prior);
+});
+
+/** A versioned decision or control for an existing plan. */
+type PlanAction =
+  /** An approval or rejection for the current gate. */
+  | typeof Decision.Type
+  /** A pause, resume or cancellation of the current attempt. */
+  | typeof Control.Type;
+
+/** Apply one versioned decision or control and audit it using this command's own key. */
+const recordAction = Effect.fn(function* (host: GuidedHost, input: PlanAction) {
   const { projectId, runId, executionId, digest, expectedVersion: cursor, action } = input;
 
   const ticket = {
@@ -425,6 +594,62 @@ const applyAction = Effect.fn(function* (
   yield* auditCommandGrant(input, action, scope, run.start.operationId);
 
   return run;
+});
+
+/** The caller lost access after the action was audited but before it committed. */
+class RevokedAction extends Data.TaggedError("RevokedAction")<{
+  /** Cause to record once the rollback has removed the allowed entry. */
+  readonly reason: string;
+  /** Plan that the refused action addressed. */
+  readonly scope: Approval["scope"];
+}> {}
+
+/** Check the last grant before commit, when the transition can still be undone. */
+const confirmAction = Effect.fn(function* (access: SessionAccess, input: PlanAction, run: Run) {
+  const { reason, ...approval } = yield* disclosure(run, input.action, access.bindAuthority(input));
+
+  // The ledger queries ran after the first authority lookup, so ask the host once more.
+  const lost = reason ?? (yield* lateDenial(access, input, approval));
+  if (lost !== undefined) {
+    return yield* new RevokedAction({
+      reason: lost,
+      scope: approval.scope,
+    });
+  }
+});
+
+/** Single out a refusal, whose audit must survive. Any other failure leaves nothing to keep. */
+function isRefusal(error: unknown): error is Blocked {
+  return error instanceof Blocked && error.reason === "Denied";
+}
+
+/** Undo an action whose grant ended during its audit, then record the refusal outside the savepoint. */
+const applyAction = Effect.fn(function* (access: SessionAccess, input: PlanAction) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const host = access.bindHost(input);
+
+  /** Ask for the grant once the action and its audit are written. A refusal has no grant to lose. */
+  function confirm(result: Run | Blocked) {
+    return result instanceof Blocked ? Effect.void : confirmAction(access, input, result);
+  }
+
+  /** Report the late loss like any other denial that is already in the audit. */
+  const reject = Effect.fn(function* ({ reason, scope }: RevokedAction) {
+    yield* refuse(access, input, reason, scope);
+
+    return yield* new RecordedDenial();
+  });
+
+  // Keep a refusal as data. Failing here would roll back the audit it has written.
+  const attempt = recordAction(host, input).pipe(
+    Effect.catchIf(isRefusal, Effect.succeed),
+    Effect.tap(confirm),
+  );
+
+  const result = yield* sql.withTransaction(attempt).pipe(Effect.catchTag("RevokedAction", reject));
+
+  return result instanceof Blocked ? yield* result : result;
 });
 
 /** Both public and internal key collisions require a fresh grant before disclosure. */
@@ -465,7 +690,7 @@ const launchRun = Effect.fn(function* (host: GuidedHost, launch: typeof LaunchIn
 /** Recheck access after preparation, before exposing a settings error or entering the savepoint. */
 const execute = Effect.fn(function* (access: SessionAccess, input: Command) {
   if ("action" in input) {
-    return yield* applyAction(access.bindHost(input), input);
+    return yield* applyAction(access, input);
   }
 
   const command = Struct.omit(input, ["profile"]);
@@ -505,7 +730,9 @@ const discloseConflict = Effect.fn(function* (access: SessionAccess, input: Comm
     return undefined;
   }
 
-  yield* auditCommandGrant(input, input.action, visible.scope, visible.operationId, "conflict");
+  const { scope, run } = visible;
+
+  yield* auditCommandGrant(input, input.action, scope, run.start.operationId, "conflict");
 
   return versionConflict;
 });
@@ -600,6 +827,27 @@ function cancelsExecution(input: Command) {
   return "action" in input && input.action === "cancel";
 }
 
+/** Settled command, holding either a ticket or the category of its conflict. */
+type Settled = NonNullable<Effect.Success<ReturnType<typeof submitCommand>>>;
+
+/** Recognize a refusal about the submitted target, which leaves its request key unused. */
+function isVersionConflict(outcome: Settled) {
+  return "conflict" in outcome && outcome.conflict === "version";
+}
+
+/** Release the external lease of a committed cancellation. Other outcomes leave the runtime alone. */
+const retireCancelled = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  outcome: Settled,
+) {
+  if ("conflict" in outcome || !cancelsExecution(input)) {
+    return;
+  }
+
+  yield* reconcileCancellation(access.session.guided, outcome);
+});
+
 /** Expose only the category of an authorized collision. */
 function conflictFailure(
   reason:
@@ -614,8 +862,23 @@ function conflictFailure(
   } as const;
 }
 
+/** Reveal an unknown profile only under a grant that outlived the rollback. */
+const discloseMissing = Effect.fn(function* (access: SessionAccess, input: Command) {
+  const allowed = yield* authorize(access, input);
+  if (!allowed) {
+    return undefined;
+  }
+
+  return yield* Effect.fail(missing);
+});
+
 /** Commit one authenticated request or return its original receipt under a fresh grant. */
 const submit = Effect.fn(function* (access: SessionAccess, input: Command) {
+  /** Hold the lookup failure until the caller's access is confirmed. */
+  function onMissing() {
+    return discloseMissing(access, input);
+  }
+
   // Reject a forged key before it can even contend for another principal's lock.
   if (!sameCaller(access.session, input)) {
     yield* refuse(access, input, "identity").pipe(Effect.mapError(commandFailure));
@@ -623,25 +886,32 @@ const submit = Effect.fn(function* (access: SessionAccess, input: Command) {
     return yield* Effect.fail(denied);
   }
 
-  const ticket = yield* submitCommand(access, input).pipe(Effect.mapError(commandFailure));
-  if (!ticket) {
+  const outcome = yield* submitCommand(access, input).pipe(
+    Effect.catchTag("Missing", onMissing),
+    Effect.mapError(commandFailure),
+  );
+  if (!outcome) {
     return yield* Effect.fail(denied);
   }
 
-  if ("conflict" in ticket) {
-    return yield* Effect.fail(conflictFailure(ticket.conflict));
+  // Wait for commit so a rollback cannot trigger cleanup. A replay repairs interrupted cleanup.
+  const cleanup = yield* Effect.result(retireCancelled(access, input, outcome));
+
+  // Decide before reporting anything, including a cleanup that failed because access ended.
+  const released = yield* mayRelease(access, input, outcome).pipe(Effect.mapError(commandFailure));
+  if (!released) {
+    return yield* Effect.fail(denied);
   }
 
-  // Wait for commit so a rollback cannot trigger cleanup. A replay repairs interrupted cleanup.
-  if (cancelsExecution(input)) {
-    yield* reconcileCancellation(access.session.guided, ticket).pipe(
-      Effect.mapError(commandFailure),
-    );
+  if ("conflict" in outcome) {
+    return yield* Effect.fail(conflictFailure(outcome.conflict));
   }
+
+  yield* Effect.fromResult(cleanup).pipe(Effect.mapError(commandFailure));
 
   return {
     requestId: input.requestId,
-    ticket,
+    ticket: outcome,
   };
 });
 

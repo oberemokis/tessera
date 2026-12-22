@@ -265,8 +265,13 @@ function clientRecord(prior: ClientRow, digest: string, ticket: Ticket) {
   } satisfies Previous;
 }
 
-/** Compare digests, reject invalid client tickets, and consult the journal for missing receipts. */
-const priorCommand = Effect.fn(function* (
+/**
+ * Find the command that owns a request key, consulting the journal if no client receipt exists.
+ * @param input - Project, actor and request ID that form the key.
+ * @param digest - Digest of the submitted command, compared with the stored one.
+ * @returns The stored command, or undefined for an unused key. An invalid stored ticket fails.
+ */
+export const priorCommand = Effect.fn(function* (
   { projectId, actorId, requestId }: Identity,
   digest: string,
 ) {

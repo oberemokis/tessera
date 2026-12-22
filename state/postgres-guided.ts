@@ -589,7 +589,7 @@ function approvalEvent(
     | Action
     /** Select the initial approval request for a new launch. */
     | "start",
-) {
+): Approval["event"] {
   if (action === "start") {
     return "request";
   }
@@ -635,6 +635,7 @@ export const disclosure = Effect.fn(function* (
 
   return {
     scope,
+    event,
     reason,
   };
 });

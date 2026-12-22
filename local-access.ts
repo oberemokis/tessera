@@ -195,9 +195,9 @@ export function createSessionAccess(session: ClientSession) {
   }
 
   /** Resolve approval facts under the lock without letting a mismatched caller supply an audit ID. */
-  function bindAuthority(command: Command): GuidedHost["authority"] {
+  function bindAuthority(command: Command) {
     /** Reject invalid facts before consulting permissions for the submitted command. */
-    const resolve: GuidedHost["authority"] = Effect.fn(function* (scope, event) {
+    const resolve = Effect.fn(function* (...[scope, event]: Parameters<GuidedHost["authority"]>) {
       const input = yield* session.guided.authority(scope, event);
 
       const facts = yield* decodeAuthority(input).pipe(Effect.option);

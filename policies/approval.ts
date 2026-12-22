@@ -244,6 +244,20 @@ const accessContext = S.Struct({
 /** Return a validation failure for incomplete or invalid access context. */
 const decodeContext = S.decodeUnknownResult(accessContext);
 
+/**
+ * Judge fresh facts without the ledger, for a release that cannot wait on the database again.
+ * @param input - Approval whose stored status and expiry the caller has just verified.
+ * @param facts - Authority resolved after that verification.
+ * @returns The reason the grant no longer holds, or undefined while it does.
+ */
+export const currentDenial = Effect.fn(function* (input: Approval, facts: Facts) {
+  if (!permitted(input, facts)) {
+    return "forbidden";
+  }
+
+  return yield* invalidation(input, facts, false);
+});
+
 /** Prior approval never replaces a current grant for the original actor. */
 export const invalidation = Effect.fn(function* (input: Approval, facts: Facts, expired: boolean) {
   const { scope, event } = input;

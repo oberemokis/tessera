@@ -68,6 +68,23 @@ entry before returning the original ticket. These entries refer to the
 consumed approval intent when present, otherwise to the start operation.
 An audit failure rolls back the command and withholds the ticket.
 
+An audit write can outlast the grant it records. After auditing a decision or
+control, check access again and undo it if the grant ended. Storing the receipt
+and committing come later, so a grant lost by then no longer undoes the command.
+After the commit and any cleanup, repeat the disclosure checks for the recorded
+and submitted commands, asking the host last. A lost grant returns an empty 403
+and adds a denial after the allowed entry. A command that has already committed
+stays in place, and a retry returns its first ticket once access is restored.
+If that late denial cannot be recorded, the command also stays. The caller
+gets a service failure without the ticket.
+
+The host answers these last checks one at a time. A role or task grant lost
+after its own answer takes effect on the next request. The session grant and
+the launch profile are read last, without waiting.
+
+Two commands meet in a key conflict. The recorded one needs its full grant,
+including the role. The submitted one needs access to its task and action.
+
 The initial start grant precedes the journal and guided savepoint. Before
 committing, check the task grant and frozen profile again. A late denial
 rolls back the journal and approval together. Record the denial outside
@@ -88,15 +105,17 @@ Unverified targets and policy references are redacted.
 Each client read gets a separate audit request ID. Record the decision
 under the session's project and actor before returning data. A hidden
 artifact and a missing one both record an unavailable read with a
-redacted target.
+redacted target. Check the grant again after the write. If it ended, record
+a denial and withhold the result, even if the resource is missing.
 
 ## Progress reads
 
 [progressHead](postgres-progress.ts) reads the run version and the execution
 projection in one PostgreSQL snapshot. Writers update both with the journal
 in the same transaction. An unchanged version lets the reader reuse its
-view. `progressPage` reads an ordered run range, checking journal identities
-and outbox membership without consuming delivery flags. The
+view of the same project and run. A view of any other run is ignored.
+`progressPage` reads an ordered run range, checking journal identities and
+outbox membership without consuming delivery flags. The
 [subscriber](../events/README.md) detects gaps before advancing.
 
 Each `read.progress` release has an audit entry under the session actor.
