@@ -1350,5 +1350,38 @@
         }
       }
     }
+  },
+  "D-07": {
+    "01": {
+      "title": "Recheck access after the last read before releasing retrieved context and YouTrack reads",
+      "revision": "a3f8ae1ac9e188d2910126f44ca4a41cb9724a32",
+      "context": "macOS arm64, Node 24.22.2, Bun 1.3.5, OpenCode 2.5.1 and PostgreSQL 18.7 in a disposable container, on an exact git archive export of the revision. The baseline is its parent 74d64f70f9d90197bee999f5c2c527b6dbc0e998, which already contains the merged A-06 refactor and F-09, so this one commit holds every D-07 change: memory/retrieval.ts, memory/youtrack-source.ts, memory/recover.ts, memory/continuity.ts, memory/packet.ts, their tests and memory/README.md. Baseline runs use the test files of the revision with these five production files from the parent. Grants change inside the file open, artifact read, provider call or policy answer; no sleeps or timers are involved. All data is synthetic.",
+      "criteria": {
+        "D-07:AC-01": {
+          "result": "pass",
+          "observations": "The six late releases fail on the baseline: a file whose grant ends during its last read without a provider and with a matching provider, an earlier artifact, an assembled packet, an issue header and a comment page. On the revision each file case is unready, has no item and holds exactly the required Denied gap. A retry while denied opens no file: the count stays at one open without a provider and two with one. After the grant returns, the exact file text, digest, path, origin and scope are released."
+        },
+        "D-07:AC-02": {
+          "result": "pass",
+          "observations": "The grant for the first artifact ends while the second is read. The complete result holds only the second item and a Denied gap for the first, whose text and digest appear nowhere. It is not ready when the first item was required and ready when it was optional. Earlier literal hits and caller lines are withheld in the same way when a route they relied on is lost, and the provider is not called again."
+        },
+        "D-07:AC-03": {
+          "result": "pass",
+          "observations": "A required input revoked during a later read blocks the packet, which then has only its gap and no payload. An optional one is left out of the payload and references and listed as Denied; neither its text nor its digest remains. After the last read, retrieval asks again about every route of every item, using a copy of the request and a frozen copy of the recipient that a provider cannot change. Recovery adds one more history read after assembly, so it asks again about each artifact and then about the history: a lost artifact grant returns one gap without a payload and without another artifact read, and a lost history grant fails."
+        },
+        "D-07:AC-04": {
+          "result": "pass",
+          "observations": "Access ends during an isolated issue header read and an isolated comment page read. Each returns Denied without a receipt or content. The retry is denied before the source is called, so one source call is recorded in total. The same revocation also blocks the complete brief. A separate case ends access after the last read has passed both of its checks, and only the retained final check of the brief denies it. Removing that check makes exactly this case fail."
+        },
+        "D-07:AC-05": {
+          "result": "pass",
+          "observations": "A policy failure before release becomes a Denied gap without the private error text. A different recipient is denied before any file open or provider request. Loss of the provider route or the search route withholds the hits without falling back to the other route. After access returns, fresh file and artifact items, the packet with its references, the header, the page and the reviewed brief with its citations equal independently written text, digests and scope."
+        },
+        "D-07:AC-06": {
+          "result": "pass",
+          "observations": "TESSERA_TEST_POSTGRES=1 bun run check --maxWorkers=1 exited 0: task data, lint, formatting and types clean, 841 passed, 0 failed, 4 skipped of 845. Skipped and not counted as passes: two live Orca handoffs in local-orca.test.ts, and the container and macOS sandbox cases in workspace/execution.test.ts. The focused run of continuity.test.ts, retrieval.test.ts, packet.test.ts and youtrack.test.ts in memory passed 72 of 72 with PostgreSQL and one worker. On the baseline code the same files gave 18 failed and 54 passed. Removing each of four checks one at a time made only the case for that check fail. In each of two rounds, an independent security reviewer and an independent correctness reviewer judged the same immutable bundle in fresh contexts, without commands or access to source files; they reported the model Opus 5.6. The first round on c63d9c8 returned WARN with the same medium finding: recovery read the history after assembly and released artifacts whose grant ended during that read. The revision fixes it and adds two PostgreSQL cases. The second round on the exact revision returned APPROVE from both, each with the same low finding: if the artifact and history grants end together during the last history read, recovery returns a gap that names the operation instead of InvalidHandoff. No evidence text, digest or payload is released. It stays open for the next change to memory/recover.ts, together with the older pending, stale and failed-assembly exits. Code quality and tests were checked by the controller, not by separate reviewers. Accepted limits: policy answers arrive one at a time, so a grant can end after its own last answer; a provider is trusted code; a throwing policy stops retrieval without releasing data."
+        }
+      }
+    }
   }
 }
