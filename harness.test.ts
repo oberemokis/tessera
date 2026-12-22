@@ -3197,9 +3197,22 @@ function expectStoredValue(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
 }
 
-/** Fingerprint the OpenCode settings that a binding covers. */
+/** Fingerprint the OpenCode settings and the assigned place that a binding covers. */
 function openCodeSettings({ baseUrl, directory, workspace, model }: Options) {
-  return jsonDigest([baseUrl, directory, workspace, model.providerID, model.id]);
+  const identity = [baseUrl, directory, workspace, model.providerID, model.id];
+
+  const place = [directory, workspace];
+
+  return jsonDigest([identity, place]);
+}
+
+/** Fingerprint the controlled endpoint and the assigned place that a binding covers. */
+function controlledSettings({ directory, workspace }: Options) {
+  const identity = ["controlled://default"];
+
+  const place = [directory, workspace];
+
+  return jsonDigest([identity, place]);
 }
 
 /** Build the binding that launch records for an agent stage without optional capabilities. */
@@ -3385,13 +3398,13 @@ function changingAtClaim(
 }
 
 /** Build the binding of the single agent stage on the controlled default. */
-function controlledAgentBinding() {
+function controlledAgentBinding(options: Options) {
   const origin = {
     _tag: "default",
     from: controlledDefault.from,
   };
 
-  return agentBinding(agent.id, "controlled", origin, jsonDigest(["controlled://default"]));
+  return agentBinding(agent.id, "controlled", origin, controlledSettings(options));
 }
 
 /** Report whether a prompt enabled the usage report. */
@@ -3466,12 +3479,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
 
           expectStoredValue(definition.bindings, [
             agentBinding("STAGE-first", "opencode", firstOrigin, openCodeSettings(options)),
-            agentBinding(
-              "STAGE-second",
-              "controlled",
-              secondOrigin,
-              jsonDigest(["controlled://default"]),
-            ),
+            agentBinding("STAGE-second", "controlled", secondOrigin, controlledSettings(options)),
           ]);
 
           const [openCodeAttempt, controlledAttempt] = done.progress.attempts;
@@ -4213,6 +4221,62 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     120000,
   );
 
+  /** Offer the same executors from hosts that differ only in where the work is assigned. */
+  function relocatedHosts(host: HarnessHost, { directory, workspace }: Options): HarnessHost[] {
+    const otherDirectory = {
+      directory: `${directory}-moved`,
+      workspace,
+    };
+
+    const otherWorkspace = {
+      directory,
+      workspace: "another-workspace",
+    };
+
+    return [
+      {
+        ...host,
+        place: otherDirectory,
+      },
+      {
+        ...host,
+        place: otherWorkspace,
+      },
+    ];
+  }
+
+  test(
+    "open no session from another directory or workspace",
+    /** The saved binding covers the place even when the executor's identity omits it. */
+    async function refuseRelocatedOpening() {
+      await fixture(
+        /** Offer the waiting run to relocated hosts, then finish it on the original one. */
+        async function openOnOriginalPlace(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = controlledHost(options, controlled.executor());
+
+          await start(plan([agent]), host);
+
+          const open = await until(host, "open");
+
+          await expectSubstitutesDenied(open.ticket, relocatedHosts(host, options));
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+
+          const done = await drain(open.ticket, host);
+
+          expectHarnessState(done, {
+            status: "succeeded",
+          });
+        },
+      );
+    },
+    60000,
+  );
+
   test(
     "cancel a run whose executor was removed",
     /** Stopping needs no executor, so a withdrawn binding cannot trap the run. */
@@ -4338,7 +4402,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
 
           expectStoredValue(definition.bindings, [
             {
-              ...controlledAgentBinding(),
+              ...controlledAgentBinding(service.options),
               required: [...agentGrants, "usage"],
             },
           ]);
@@ -4595,7 +4659,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
 
           expectStoredValue(definition.bindings, [
             {
-              ...controlledAgentBinding(),
+              ...controlledAgentBinding(service.options),
               optional: [usageReportName],
               gaps,
             },
@@ -5376,9 +5440,7 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
           const done = await until(host, "succeeded");
 
           const settings =
-            row.executor === "controlled"
-              ? jsonDigest(["controlled://default"])
-              : openCodeSettings(options);
+            row.executor === "controlled" ? controlledSettings(options) : openCodeSettings(options);
 
           const bindings = [
             agentBinding(agent.id, row.executor, row.executorOrigin, settings),

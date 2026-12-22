@@ -19,6 +19,7 @@ import {
   type BindingRequest,
   type Executor,
   type Named,
+  type Place,
   type Registration,
 } from "./adapters.ts";
 import { controlledRuntime } from "./controlled-fixture.ts";
@@ -1312,6 +1313,73 @@ test.each([
     expectBindingRefusal(refusal(result), {
       _tag: "BindingFailure",
       reason,
+      adapter: "alpha",
+    });
+  },
+);
+
+/** Assign the work that a placed binding covers. */
+const assignedPlace: Place = {
+  directory: "/projects/assigned",
+  workspace: "assigned-workspace",
+};
+
+/** Bind the default alpha adapter, whose identity omits the place, at the assigned place. */
+function placedBinding() {
+  const request = selection({
+    fallback: defaultAlpha,
+  });
+
+  return Result.getOrThrow(resolveBinding(registryOf(alpha), request, assignedPlace));
+}
+
+test(
+  "recall a placed binding at its original place",
+  /** The unchanged directory and workspace select the saved adapter again. */
+  function recallAtOriginalPlace() {
+    const saved = placedBinding();
+
+    const recalled = Result.getOrThrow(recallBinding(registryOf(alpha), saved, assignedPlace));
+
+    expectSavedAdapter([recalled.implementation], ["alpha-service"]);
+  },
+);
+
+test.each<{
+  /** Name the difference from the assigned place in the case title. */
+  readonly change: string;
+  /** Supply the place at recall, or nothing when the host names none. */
+  readonly place: Place | undefined;
+}>([
+  {
+    change: "another directory",
+    place: {
+      ...assignedPlace,
+      directory: "/projects/other",
+    },
+  },
+  {
+    change: "another workspace",
+    place: {
+      ...assignedPlace,
+      workspace: "other-workspace",
+    },
+  },
+  {
+    change: "no place",
+    place: undefined,
+  },
+])(
+  "refuse to recall a placed binding with $change",
+  /** The binding covers the place even when the adapter's identity does not list it. */
+  function refuseMovedRecall({ place }) {
+    const saved = placedBinding();
+
+    const result = recallBinding(registryOf(alpha), saved, place);
+
+    expectBindingRefusal(refusal(result), {
+      _tag: "BindingFailure",
+      reason: "Changed",
       adapter: "alpha",
     });
   },

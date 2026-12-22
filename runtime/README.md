@@ -55,10 +55,11 @@ replace acceptance checks.
 A host registers every executor it trusts in the [adapter registry](adapters.ts).
 A registration declares the adapter ID, contract version, support and a service
 identity without secrets. Launch selects one executor for each agent stage and
-saves the binding. Later steps recall it and refuse a missing or changed adapter
-without trying another. A harness host's `admit` receives the name of the executor each
-stage really uses, after launch from the saved binding. A rule that restricts services
-must judge that name, because the plan can leave the choice to the host's default.
+saves the binding. A binding made for an assigned place covers its directory and
+workspace. Later steps recall it and refuse a missing or changed adapter without trying
+another. A harness host's `admit` receives the name of the executor each stage really
+uses, after launch from the saved binding. A rule that restricts services must judge
+that name, because the plan can leave the choice to the host's default.
 
 A withdrawn admission, an expired deadline or an ended execution stops a harness
 run even while a tool, another stage's executor or a native grant is missing. The
@@ -68,7 +69,10 @@ and the run then holds before its next stage. A withdrawn native grant that the 
 stage requires holds it before the prompt and stops it afterwards.
 
 A revocation between the last authorization check and session creation can still leave
-one session. It stays without a prompt, because the prompt needs its own claim.
+one session. It stays without a prompt, because the prompt needs its own claim. With
+OpenCode, creating that session first reads the project location, which runs the
+project's plugins. The executor's `allow` callback must therefore read the same current
+permissions as the host.
 
 An executor that keeps operation records supplies a store with its tables,
 migration, schema check and reads. Launch checks only the selected executor's

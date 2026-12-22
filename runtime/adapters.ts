@@ -68,6 +68,7 @@ export type Registration<I> = {
   /**
    * List the values that identify the configured service, in a stable order.
    * Exclude secrets: bindings persist a digest of this list. Omit the place while it is unknown.
+   * Listing an assigned place is optional, because the binding covers it by itself.
    */
   readonly identity: (place?: Place) => readonly string[];
 
@@ -327,10 +328,18 @@ function admitAdapter<I>(
  * Fingerprint the configured service so that a changed target cannot pass as the original.
  * @param registration Adapter whose ordered, non-secret identity is hashed.
  * @param place Assigned directory and workspace, when the binding covers them.
- * @returns Lowercase SHA-256 hex of the identity list as JSON text.
+ * @returns Lowercase SHA-256 hex of the identity list as JSON text, paired with any assigned place.
  */
 function settingsFingerprint<I>(registration: Registration<I>, place?: Place) {
-  return jsonDigest(registration.identity(place));
+  const identity = registration.identity(place);
+
+  if (!place) {
+    return jsonDigest(identity);
+  }
+
+  // Cover the place here, so an adapter that leaves it out of its identity cannot move a saved run
+  // to another workspace.
+  return jsonDigest([identity, [place.directory, place.workspace]]);
 }
 
 /**
