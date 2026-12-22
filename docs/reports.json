@@ -1416,5 +1416,38 @@
         }
       }
     }
+  },
+  "F-08": {
+    "01": {
+      "title": "Read local responses to their HTTP boundary over the Windows owner pipe",
+      "revision": "a4bc1b3e21f43d42bc7539db922ac1fd3ac66fcb",
+      "context": "Windows: GitHub-hosted windows-2025, Windows Server 2025, Windows PowerShell 5.1 relay, Node 24.22.2 and Bun 1.3.5. Unix: GitHub-hosted ubuntu-24.04 with PostgreSQL 18.7 in a disposable container, and macOS arm64, both with the same Node and Bun. The baseline is 61ab75d71151726fa7e9e65bd6b89346b884e658, which adds only the Windows CI job to 88d815050a2519fe6044ff21e41b56dcdfe64895. The cause is in the test client. The relay keeps one pipe instance and disconnects it after each exchange, so a client that reads past a whole response gets EPIPE instead of an end of stream. The fixture used to read until the end of stream; now it stops at the declared length or the final chunk and reports an earlier close as a lost response. Production clients use Node's HTTP parser and already stopped there. The production files changed only by a comment in api/owner-pipe.ps1 and a paragraph in api/README.md. Terminal events below: complete means the HTTP boundary was reached; EPIPE and end mean that the connection closed first.",
+      "criteria": {
+        "F-08:AC-01": {
+          "result": "pass",
+          "observations": "bun run test api/local-server.test.ts --maxWorkers=1 --reporter=verbose on the baseline, on Windows, exited 1: exclusive startup and restart, rotation on both transports, rotation with a stalled reader, and the identity check before a body each stopped at Error: read EPIPE. The two TCP controls passed. On the revision all six reach their assertions and pass. The seven Unix-only cases for stale sockets, directories and file replacement are skipped in both runs and are not counted as passes."
+        },
+        "F-08:AC-02": {
+          "result": "pass",
+          "observations": "Four successive clients on one relay requested bodies of 64, 262144, 64 and 262144 bytes; the pipe buffer is 16384 bytes. Each got status 200, exactly the expected headers and an identical body, with terminal event complete. The large response was 262231 bytes, 87 of them the head. The server handled each request once, in order. A forced early close is recorded separately: a response declared as 64 bytes and sent as 63 delivers those 63 and ends in EPIPE on Windows, or end on Unix, and never counts as complete. The next client then gets its own whole response."
+        },
+        "F-08:AC-03": {
+          "result": "pass",
+          "observations": "A second process read the access rules from the live pipe after one exchange and one rotation. The owner is the current user, and the only two rules deny the network group and allow that user. The same process tried to create a listener under the same name, both as a first and as an additional instance; both attempts were refused, while both succeed on an unused name. A network logon of the owner's own account gets UnauthorizedAccessException, and an interactive logon of the same account is admitted. For this check CI gives the disposable runner account a random password, masked in the log. A client that leaves during a large response passes none of it to the next one. After shutdown the pipe name no longer exists. A restart uses the same configured host and port, rejects the previous bearer with 401 and accepts the new one. The pipe name itself is random at every start, so the same endpoint means the same configured address."
+        },
+        "F-08:AC-04": {
+          "result": "pass",
+          "observations": "Rotation during an active stream: the client keeps the first chunk only, without a final one, and ends in EPIPE over the pipe and end over TCP. After that a missing bearer and the previous bearer get 401, and a fresh one gets 200, on both transports. Rotation while the client has stopped reading an 8388608-byte response: the client later drains less than the whole response and ends in EPIPE. Shutdown with a stopped reader also withholds the rest and releases the pipe. On Windows these cases took 314, 364 and 232 ms. The existing limits are unchanged: 2 s for a drain, 2 s for pending copies, 10 s for relay readiness and 5 s for each of these tests."
+        },
+        "F-08:AC-05": {
+          "result": "pass",
+          "observations": "The CLI of the revision was run against its server through the Windows pipe. A whole receipt is printed after exactly one request. With a missing pipe the CLI exits 1 with unavailable, and the TCP listener of the same server gets no request. If the receipt lacks its last byte, the CLI sends exactly two identical requests, prints nothing from the response and exits 1 with unavailable. The server in these cases returns a fixed receipt and stores nothing, because the Windows host has no PostgreSQL. That a repeated command has no second effect is shown on Unix by the PostgreSQL case in local-cli.test.ts that recovers a lost receipt. It passes on the revision; on Windows it is skipped."
+        },
+        "F-08:AC-06": {
+          "result": "pass",
+          "observations": "Windows: bun run test api/local-server.test.ts local-cli.test.ts --maxWorkers=1 --reporter=verbose exited 0 with 14 passed and 16 skipped of 30: seven Unix-only cases and nine CLI cases that need PostgreSQL. The log holds no EPIPE or unhandled error. Linux, same revision: bun run check with PostgreSQL succeeded, 858 passed, 0 failed, 6 skipped of 864, including 17 passed and 2 skipped in api/local-server.test.ts. Skipped there and not counted as passes: two live Orca handoffs, the container and macOS sandbox cases, and the two Windows cases for access rules and the network logon, which passed on Windows. Runs: https://github.com/oberemokis/tessera/actions/runs/51061942182 for the revision and https://github.com/oberemokis/tessera/actions/runs/51059933906 for the baseline. On macOS the local-server suite passed three times in a row. Five deliberate changes, one at a time, each fail at least one case: accepting a body one byte short, treating any chunk as the last, treating every orderly close as complete, and a CLI with no retry or with two. An independent correctness reviewer and an independent security reviewer judged the same immutable bundle in fresh contexts, without commands or access to source files; they reported the model Opus 5.6. Both returned APPROVE on the exact revision. Open low findings: the Windows job stays green if the variable with the account password stops reaching the network logon case, which is then skipped; the skip message in scripts/test-report.ts should ask for a disposable account; and the client stops at the HTTP boundary, so bytes that a relay might send after a whole response would go unnoticed. These stay for the next change to the CI job and the fixture. Code quality and tests were checked by the controller, not by separate reviewers. Accepted limits: a client that needs more than 2 s to read the last buffered bytes loses the response and sees EPIPE before the boundary; bytes already in the client's own buffers at rotation can still be read; any process of the same user can occupy the single pipe slot, but gets no data without the bearer."
+        }
+      }
+    }
   }
 }
