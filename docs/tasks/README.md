@@ -121,7 +121,9 @@ file on both issues. During the work:
 
 - Start the second task with a direct request such as `loop #74`. Each task then
   resumes under its own number.
-- Give each task its own worktree, with one writer in it.
+- Give each task its own worktree, with one writer in it. Create it under the
+  ignored `.worktrees/` directory and run `bun install --frozen-lockfile` there.
+  Checks of the main checkout skip that directory.
 - Take turns for the shared steps: the PostgreSQL run, `docs/reports.json`, commits
   to `main` and pushes. Before the later task lands, move it onto the new `main` and
   repeat its checks there.
