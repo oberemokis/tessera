@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { Effect, Redacted, Schedule, Schema as S } from "effect";
+import { launchArguments } from "../launch.ts";
 import { type Connection, stopChild } from "./cli-fixture.ts";
 import { fixture, stop } from "./local-fixture.ts";
 
@@ -183,7 +184,9 @@ function quote(value: string) {
 function create(runtime: Runtime, root: string, path: string) {
   /** Quote the runtime, driver and file path separately. */
   function driverArguments() {
-    return [process.execPath, join(import.meta.dirname, "orca-driver.ts"), path].map(quote);
+    const driver = join(import.meta.dirname, "orca-driver.ts");
+
+    return [process.execPath, ...launchArguments, driver, path].map(quote);
   }
 
   const command = driverArguments().join(" ");

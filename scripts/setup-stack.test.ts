@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -28,11 +28,12 @@ async function fixture() {
   await copyFile(new URL("./setup-stack.ts", import.meta.url), script);
 
   return {
+    root,
     file: join(root, ".env"),
 
-    /** Run setup in the temporary directory with supplied Node flags and an empty environment. */
-    run: (...flags: string[]) =>
-      exec(process.execPath, [...flags, script], {
+    /** Run setup in the temporary directory with an empty environment. */
+    run: () =>
+      exec(process.execPath, [script], {
         cwd: root,
         env: {},
       }),
@@ -125,24 +126,33 @@ function expectCompleteStackConfiguration(observed: string, expected: RegExp) {
   expect(observed).toMatch(expected);
 }
 
-it(
+/** Windows ignores the mode of a directory, and root may write to any of them. */
+const ignoresDirectoryMode = process.platform === "win32" || process.getuid?.() === 0;
+
+it.skipIf(ignoresDirectoryMode)(
   "exits with a failure if file creation is denied",
   /** Setup fails without leaving a file when permissions prevent configuration creation. */
   async function failWithoutWritePermission() {
-    const { file, run } = await fixture();
+    const { root, file, run } = await fixture();
 
-    await expectAccessDeniedExit(run("--permission", "--allow-fs-read=*"), {
-      code: 1,
-      stderr: expect.stringContaining("ERR_ACCESS_DENIED"),
-    });
+    await chmod(root, 0o500);
 
-    await expectNoConfigurationFile(stat(file), {
-      code: "ENOENT",
-    });
+    try {
+      await expectAccessDeniedExit(run(), {
+        code: 1,
+        stderr: expect.stringContaining("EACCES"),
+      });
+
+      await expectNoConfigurationFile(stat(file), {
+        code: "ENOENT",
+      });
+    } finally {
+      await chmod(root, 0o700);
+    }
   },
 );
 
-/** Setup exits with code 1 and reports ERR_ACCESS_DENIED on standard error. */
+/** Setup exits with code 1 and reports EACCES on standard error. */
 async function expectAccessDeniedExit(observed: Promise<unknown>, expected: object) {
   await expect(observed).rejects.toMatchObject(expected);
 }

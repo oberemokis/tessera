@@ -117,6 +117,22 @@ it.each(["skipped", "pending", "todo"] as const)(
   },
 );
 
+it(
+  "accepts skipped Bun tests only from Node.js",
+  /** The Bun job is the only one that can run them, so it must not lose them silently. */
+  function requireBunTestsOnBun() {
+    const report = reportOf([
+      passedOnPostgres,
+      testCase(
+        "refuse to use the environment when api/cli.ts may have read hostile settings",
+        "skipped",
+      ),
+    ]);
+
+    expectCompletion(isComplete(accountTests(report)), process.versions.bun === undefined);
+  },
+);
+
 it.each([
   ["no test used PostgreSQL", reportOf([passedLocally])],
   ["a test failed", reportOf([passedOnPostgres, testCase("breaks", "failed")], "failed")],

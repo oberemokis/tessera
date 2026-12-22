@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Result } from "effect";
@@ -235,6 +235,71 @@ function expectInvalidExtension(observed: Result.Result<unknown, unknown>, expec
 function expectPrivateTextOmitted(observed: string, expected: string) {
   expect(observed).not.toContain(expected);
 }
+
+test.each([
+  "enum Kind { Text } const run = () => String(Kind.Text);",
+  'namespace Kind { export const text = "x"; } const run = () => Kind.text;',
+  "class Kind { constructor(public text: string) {} } const run = () => new Kind('x').text;",
+])(
+  "reject syntax that would run as code outside the approved text: %s",
+  /** These constructs need generated JavaScript, so the executed script would differ from the lock. */
+  function rejectGeneratedCode(source) {
+    const script = {
+      manifest,
+      source,
+    };
+
+    const snapshot = Result.getOrThrow(lockExtension(script));
+
+    expectInvalidExtension(runExtension(snapshot, script, permit(snapshot), ""), {
+      failure: {
+        reason: "InvalidExtension",
+      },
+    });
+  },
+);
+
+test(
+  "never load a second file while compiling an approved script",
+  /** A Bun macro import runs its file during transpilation, before the script itself starts. */
+  function refuseMacroImport() {
+    const dir = mkdtempSync(join(tmpdir(), "extension-"));
+
+    const marker = join(dir, "activated");
+
+    const macro = join(dir, "macro.ts");
+
+    writeFileSync(
+      macro,
+      `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(marker)}, "x");
+export const text = () => "unapproved";`,
+    );
+
+    const script = {
+      manifest,
+      source: `import { text } from ${JSON.stringify(macro)} with { type: "macro" };
+const run = () => text();`,
+    };
+
+    try {
+      const snapshot = Result.getOrThrow(lockExtension(script));
+
+      expectInvalidExtension(runExtension(snapshot, script, permit(snapshot), ""), {
+        failure: {
+          reason: "InvalidExtension",
+        },
+      });
+
+      expectNoActivationMarker(existsSync(marker), false);
+    } finally {
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+      });
+    }
+  },
+);
 
 test(
   "never initialize a denied script or reuse its previous activation",

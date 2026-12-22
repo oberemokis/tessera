@@ -10,6 +10,7 @@ import { PgClient } from "@effect/sql-pg";
 import { ManagedRuntime, Redacted, Schema as S } from "effect";
 import type { Ticket } from "./core/guided.ts";
 import type { HarnessTicket } from "./core/harness.ts";
+import { launchArguments } from "./launch.ts";
 
 /** Both restart workers use an isolated OpenCode endpoint and an explicit fixture model. */
 export const WorkerService = S.Struct({
@@ -122,7 +123,7 @@ export function bindRestartWorker(entry: URL, stdio: StdioOptions) {
     signal: AbortSignal,
     request: RestartRequest,
   ) {
-    const child = spawn(process.execPath, [script], {
+    const child = spawn(process.execPath, [...launchArguments, script], {
       cwd: service.directory,
       env: {
         HOME: dirname(service.directory),

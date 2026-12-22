@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Schema as S } from "effect";
+import { launchArguments } from "../launch.ts";
 import { fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
 import type { Scenario } from "./service-fixture.ts";
 
@@ -177,7 +178,7 @@ function configure(
   mode: string,
   defaults: object = {},
 ) {
-  const command = [process.execPath, peer, credential, audit, mode];
+  const command = [process.execPath, ...launchArguments, peer, credential, audit, mode];
 
   const YouTrack = {
     type: "local",

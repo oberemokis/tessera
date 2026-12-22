@@ -695,6 +695,11 @@ it.effect(
   },
 );
 
+/** The request never reached the handler, whichever layer refused it. */
+function expectRefusal(observed: number, expected: readonly number[]) {
+  expect(expected).toContain(observed);
+}
+
 it.effect(
   "checks identity before inviting a body and rejects hidden duplicate credentials",
   /** The server authenticates before inviting uploads and rejects hidden duplicate credentials. */
@@ -716,9 +721,17 @@ it.effect(
 
         expectResponseStatus(
           yield* status(server, {
-            extra: "X:x\r\n".repeat(1100) + duplicate,
+            extra: "X:x\r\n".repeat(90) + duplicate,
           }),
           401,
+        );
+
+        // Node passes any number of headers on; Bun refuses this many before the server sees them.
+        expectRefusal(
+          yield* status(server, {
+            extra: "X:x\r\n".repeat(1100) + duplicate,
+          }),
+          [401, 431],
         );
 
         expectResponseStatus(

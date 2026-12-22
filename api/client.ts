@@ -2,19 +2,19 @@ import { NodeHttpClient } from "@effect/platform-node";
 import { Effect, Predicate, Redacted, Schema as S } from "effect";
 import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import { HttpApiClient, HttpApiError } from "effect/http-api";
+import { hasTrustedLaunch } from "../launch.ts";
 import { ClientApi } from "./contract.ts";
 import { type Artifact, Conflict } from "./operations.ts";
 
 const socketPath = process.env.TESSERA_SOCKET;
 
-/** Bind one dispatcher to the host's transport. A failed IPC connection must not fall back to TCP. */
+/** Bind one HTTP agent to the host's transport. A failed IPC connection must not fall back to TCP. */
+// Bun replaces Undici with its own version, which ignores the socket path and dials TCP.
 export const transport =
   socketPath === undefined
-    ? NodeHttpClient.layerUndici
-    : NodeHttpClient.layerUndiciOptions({
-        connect: {
-          socketPath,
-        },
+    ? NodeHttpClient.layerNodeHttp
+    : NodeHttpClient.layerNodeHttpOptions({
+        socketPath,
       });
 
 /** Require HTTP at 127.0.0.1 on ports 1024-65535 and validate any configured socket path. */
@@ -49,6 +49,11 @@ function localEndpoint(origin: string) {
 
 /** Bind the host's session once. No bearer, URL or transport override comes from client inputs. */
 export const client = Effect.gen(function* () {
+  // Checked before any connection, because the address may come from a foreign `.env`.
+  if (!hasTrustedLaunch()) {
+    return yield* Effect.fail("invalid");
+  }
+
   const { TESSERA_ORIGIN: origin, TESSERA_TOKEN: token } = process.env;
 
   /** Accept credentials only when bound to a local origin. */

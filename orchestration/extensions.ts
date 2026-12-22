@@ -1,6 +1,6 @@
 import { sha256 as hashSource } from "../digest.ts";
-import { stripTypeScriptTypes } from "node:module";
 import { compileFunction } from "node:vm";
+import { transformSync } from "amaro";
 import { Result, Schema as S } from "effect";
 
 /** SDK 1: a synchronous text transform supplied as a local binding named run. */
@@ -124,10 +124,25 @@ function checkTrust(
   return null;
 }
 
+/**
+ * Blank out the types and leave every other character of the approved source in place.
+ * @param source Exact text whose digest passed the trust check.
+ * @returns JavaScript with the original positions, or a thrown error for syntax that needs a rewrite.
+ */
+function stripTypes(source: string) {
+  // Bun's own transpiler rewrites the text and runs macros from files outside the lock.
+  // This package is the stripper that Node.js bundles, so both runtimes run the same script.
+  const { code } = transformSync(source, {
+    mode: "strip-only",
+  });
+
+  return code;
+}
+
 /** Compile and run the source, returning undefined for invalid entry points or nonstring output. */
 function execute(source: string, text: string) {
   // Compile the checked string, never reopen a path or reuse a module by name.
-  const script = stripTypeScriptTypes(source);
+  const script = stripTypes(source);
 
   // Shadow any ambient run binding when the script omits its entry point.
   const initialize = compileFunction(

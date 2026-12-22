@@ -3,6 +3,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Schema as S } from "effect";
+import { launchArguments } from "../launch.ts";
 
 /** Validate the CLI arguments and private connection details before launching the driver. */
 const request = S.decodeUnknownSync(
@@ -35,7 +36,9 @@ function invoke(line: string) {
 
   const { HOME, PATH, ORCA_TERMINAL_HANDLE } = process.env;
 
-  const result = spawnSync(process.execPath, [join(import.meta.dirname, "orca.ts"), ...args], {
+  const command = [...launchArguments, join(import.meta.dirname, "orca.ts"), ...args];
+
+  const result = spawnSync(process.execPath, command, {
     env: {
       HOME,
       PATH,

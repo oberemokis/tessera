@@ -1,0 +1,2 @@
+# Bun reads .env from the working directory by default. Tessera takes settings only from its launcher.
+env = false

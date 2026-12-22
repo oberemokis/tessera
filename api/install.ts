@@ -1,6 +1,7 @@
 import { PgClient } from "@effect/sql-pg";
 import { Config, ConfigProvider, Effect, Exit, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
+import { hasTrustedLaunch } from "../launch.ts";
 import { migrateContinuity } from "../memory/continuity.ts";
 import { migrateKnowledge } from "../memory/knowledge.ts";
 import { migrateOperations } from "../runtime/operations.ts";
@@ -219,6 +220,11 @@ function complete(
 function* main() {
   if (process.argv.length !== 3) {
     return yield* Effect.fail("usage");
+  }
+
+  // Checked before any connection, because the settings may come from a foreign `.env`.
+  if (!hasTrustedLaunch()) {
+    return yield* Effect.fail("launch");
   }
 
   const settings = yield* readSettings();

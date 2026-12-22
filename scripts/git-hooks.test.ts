@@ -25,6 +25,8 @@ const shipped = [
   ".githooks/pre-push",
   ".oxfmtrc.json",
   ".oxlintrc.json",
+  "bunfig.toml",
+  "launch.ts",
   "scripts/check-staged.ts",
   "scripts/hook-settings.ts",
   "scripts/run-hook.ts",

@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { Effect, Schema as S } from "effect";
+import { hasTrustedLaunch } from "../launch.ts";
 import { runCli } from "./cli.ts";
 
 const execute = promisify(execFile);
@@ -27,6 +28,11 @@ const discovery = S.fromJsonString(
 
 /** Verify Orca's worktree matches Tessera's root and the current directory without sharing Tessera's credential. */
 const verifyTerminal = Effect.gen(function* () {
+  // Checked before discovery, because a foreign `.env` could name the program to run.
+  if (!hasTrustedLaunch()) {
+    return yield* Effect.fail("invalid");
+  }
+
   const {
     HOME,
     PATH,

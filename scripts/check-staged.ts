@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { launchArguments } from "../launch.ts";
 import { git } from "./hook-settings.ts";
 
 /** One checker from the `lint` script. */
@@ -71,7 +72,8 @@ function locate({ name }: Checker) {
 function passes(checker: Checker, directory: string, exclusions: readonly string[]) {
   const { status } = spawnSync(
     process.execPath,
-    [locate(checker), ...checker.options, ...exclusions],
+    // The export may hold a staged `bunfig.toml`, which must not run code in this hook.
+    [...launchArguments, locate(checker), ...checker.options, ...exclusions],
     {
       cwd: directory,
       stdio: "inherit",

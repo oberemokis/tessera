@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Effect, Redacted } from "effect";
+import { launchArguments } from "../launch.ts";
 import { type Connection, stopChild } from "./cli-fixture.ts";
 
 const directory = Effect.acquireRelease(
@@ -137,23 +138,27 @@ function start(
 ) {
   const fallback = configure(home);
 
-  return spawn(process.execPath, [join(import.meta.dirname, "opencode-host.ts")], {
-    cwd: checkout ?? fallback,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      PATH: process.env.PATH,
-      HOME: home,
-      XDG_CONFIG_HOME: join(home, "config"),
-      XDG_DATA_HOME: join(home, "data"),
-      XDG_CACHE_HOME: join(home, "cache"),
-      XDG_STATE_HOME: join(home, "state"),
-      OPENCODE_PASSWORD: password,
-      TESSERA_ORIGIN: server.origin,
-      TESSERA_TOKEN: Redacted.value(server.token),
-      TESSERA_SOCKET: server.socket,
-      TESSERA_OPENCODE_SCOPE: JSON.stringify(scope),
+  return spawn(
+    process.execPath,
+    [...launchArguments, join(import.meta.dirname, "opencode-host.ts")],
+    {
+      cwd: checkout ?? fallback,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, "config"),
+        XDG_DATA_HOME: join(home, "data"),
+        XDG_CACHE_HOME: join(home, "cache"),
+        XDG_STATE_HOME: join(home, "state"),
+        OPENCODE_PASSWORD: password,
+        TESSERA_ORIGIN: server.origin,
+        TESSERA_TOKEN: Redacted.value(server.token),
+        TESSERA_SOCKET: server.socket,
+        TESSERA_OPENCODE_SCOPE: JSON.stringify(scope),
+      },
     },
-  });
+  );
 }
 
 /** Receive the host process with separate output and error streams. */

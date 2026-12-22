@@ -1,6 +1,28 @@
 import { Schema as S } from "effect";
 
-/** Accept only these skips in CI, each with the prerequisite a hosted Linux runner lacks. */
+/** Clients whose refusal of hostile settings can only be tested on Bun. */
+const guardedScripts = [
+  "api/cli.ts",
+  "api/orca.ts",
+  "api/mcp.ts",
+  "api/opencode-host.ts",
+  "api/install.ts",
+];
+
+/** Pair the title of a refusal test with its prerequisite. */
+function bunTest(script: string): readonly [string, string] {
+  return [
+    `refuse to use the environment when ${script} may have read hostile settings`,
+    "Bun as the runtime",
+  ];
+}
+
+/** Accept these skips only from Node.js. On Bun they are the tests that must run. */
+function bunTests() {
+  return process.versions.bun === undefined ? guardedScripts.map(bunTest) : [];
+}
+
+/** Accept only these skips in CI, each with the prerequisite that a Linux job lacks. */
 export const gatedTests: ReadonlyMap<string, string> = new Map([
   [
     "Orca client handoff switch clients at approval and during a single dispatch (managed tree)",
@@ -20,6 +42,7 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "a network logon of the Windows pipe owner is denied",
     "TESSERA_TEST_OWNER_PASSWORD for a disposable Windows account running the tests",
   ],
+  ...bunTests(),
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */
