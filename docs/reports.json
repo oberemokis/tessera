@@ -1292,5 +1292,30 @@
         }
       }
     }
+  },
+  "A-08": {
+    "01": {
+      "title": "Run the full check with PostgreSQL on pushes and pull requests",
+      "revision": "067f5e392e76db752b12774b1db90e023d48220a",
+      "context": "GitHub-hosted ubuntu-24.04 runners with Node 24.22.2, Bun 1.3.5, Docker 28.0.4, postgres:18.7-alpine, OpenCode 2.5.1 and ripgrep 14.1.0. Two commits follow f2cccfa69633a7a06a508484043843f10e5457e6: 91cc88d7 adds the workflow and the test accounting, and the verified revision installs ripgrep on the runner and fixes a race in the state/restore.test.ts scenario setup, both exposed by the first run. For pull_request events GITHUB_SHA is GitHub's merge commit, so those entries name both the head and the merge commit. The two temporary branches and pull requests #96 and #97 were closed without merging. No independent review was requested because the change touches no product access, secret or storage path. Live Orca, container and macOS sandbox cases did not run in CI.",
+      "criteria": {
+        "A-08:AC-01": {
+          "result": "pass",
+          "observations": "The workflow runs on pushes to main and on opened, synchronized and reopened pull requests, with no path or target-branch filter. Direct push to main at 067f5e3: https://github.com/oberemokis/tessera/actions/runs/51025029157 (success). Opened at head 91cc88d, merge 0d0a8d821ba1b616a3bae7be53b5f6fa21359496: https://github.com/oberemokis/tessera/actions/runs/51021756159 (failure, see AC-04). Updated at head 067f5e3, merge 0f0e4fabf56b4d0bd279ed20944fccd21efa7497: https://github.com/oberemokis/tessera/actions/runs/51023019138 (success). Reopened at the same head and merge: https://github.com/oberemokis/tessera/actions/runs/51024132308 (success). Branch protection is unchanged, and the commits reached main by direct push."
+        },
+        "A-08:AC-02": {
+          "result": "pass",
+          "observations": "Each run checks out the repository on a fresh runner with read-only contents permission and no repository secrets. It reads Node from .node-version and Bun from package.json, runs bun install --frozen-lockfile, then docker version and docker pull postgres:18.7-alpine. The check step sets TESSERA_TEST_POSTGRES=1 and runs bun run check with reporter options only, so test discovery is not narrowed."
+        },
+        "A-08:AC-03": {
+          "result": "pass",
+          "observations": "The accounting step reads the JSON test report and prints the tested commit. The push, updated and reopened runs each recorded 790 passed, 0 failed and 4 skipped; 213 of the passed tests ran on PostgreSQL. The step fails on any failed test, on a skip without an accepted reason and when no PostgreSQL test ran. It lists the four accepted skips with their prerequisites: two live Orca handoffs need TESSERA_TEST_ORCA with an installed executable, the container case needs TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image and the sandbox case needs TESSERA_TEST_SANDBOX=1 on macOS. These four are not counted as passes."
+        },
+        "A-08:AC-04": {
+          "result": "pass",
+          "observations": "Failing check: the opened run 51021756159 recorded 787 passed, 212 of them on PostgreSQL, 3 failed and 4 skipped, and the job failed. Corrected candidate: the updated run 51023019138 passed with 213 PostgreSQL tests. Docker unavailable, at head 95d0c1d0e13f22efda42b4cfbed04ca45babc5f6: https://github.com/oberemokis/tessera/actions/runs/51023114684 failed in the Docker verification step, skipped the full check and also failed the accounting step. PostgreSQL suites disabled, at head d1ed75e7d5bbca5369d67215901baa9aa8237c61, merge 046ae0f3b288e56500cb2541df94563f82aa0506: https://github.com/oberemokis/tessera/actions/runs/51023484657 recorded 577 passed, 0 on PostgreSQL, 0 failed and 217 skipped. Its check step succeeded, but the accounting step failed the job. The two deliberate failures ran only on the temporary validation branch."
+        }
+      }
+    }
   }
 }
