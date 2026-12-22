@@ -95,14 +95,19 @@ function checkExported(directory: string, exclusions: readonly string[]) {
   return linted && formatted;
 }
 
-/** Export the staged files with their configuration and check them outside the checkout. */
-function checkPaths(paths: readonly string[]) {
-  /** A configuration file that this commit leaves alone. */
+/** List the staged configuration files that this commit leaves alone. */
+function unchangedConfiguration(paths: readonly string[]) {
+  /** The commit records no change to this file. */
   function isUnchanged(path: string) {
     return !paths.includes(path);
   }
 
-  const support = readPaths("ls-files", "-z", "--", ...configuration).filter(isUnchanged);
+  return readPaths("ls-files", "-z", "--", ...configuration).filter(isUnchanged);
+}
+
+/** Export the staged files with their configuration and check them outside the checkout. */
+function checkPaths(paths: readonly string[]) {
+  const support = unchangedConfiguration(paths);
 
   const directory = mkdtempSync(join(tmpdir(), "tessera-staged-"));
 

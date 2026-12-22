@@ -45,14 +45,19 @@ appendFileSync(process.env.HOOK_LOG, \`check git=\${process.env.GIT_DIR ?? "unse
 process.exitCode = existsSync("fail") ? 1 : 0;
 `;
 
-/** Find the executable that this test run already uses. */
-function findExecutable(name: string) {
+/** Look for an executable in each PATH directory in order. */
+function searchPath(name: string) {
   /** Point at the executable in one PATH directory. */
   function inDirectory(directory: string) {
     return join(directory, name);
   }
 
-  const path = (process.env.PATH ?? "").split(delimiter).map(inDirectory).find(existsSync);
+  return (process.env.PATH ?? "").split(delimiter).map(inDirectory).find(existsSync);
+}
+
+/** Find the executable that this test run already uses. */
+function findExecutable(name: string) {
+  const path = searchPath(name);
   if (!path) {
     throw Error(`${name} is not on PATH`);
   }
@@ -207,9 +212,14 @@ function repository() {
     git("add", "--", path);
   }
 
+  /** Read one entry for each hook or check that ran. */
+  function readLog() {
+    return readFileSync(log, "utf8").split("\n").filter(Boolean);
+  }
+
   /** Read what the hooks recorded and start a new record. */
   function takeLog() {
-    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean);
+    const lines = readLog();
 
     writeFileSync(log, "");
 

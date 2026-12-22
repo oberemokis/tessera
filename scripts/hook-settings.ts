@@ -62,7 +62,7 @@ export function git(...args: readonly string[]) {
  * @returns False for a disabled hook and for a Git without configured hooks.
  */
 export function runsHook(event: HookEvent, name: string, settings: readonly Setting[] = []) {
-  const { stdout } = spawnSync("git", [...settings.flatMap(asOption), "hook", "list", event], {
+  const { stdout } = spawnSync("git", [...asOptions(settings), "hook", "list", event], {
     encoding: "utf8",
   });
 
@@ -73,4 +73,9 @@ export function runsHook(event: HookEvent, name: string, settings: readonly Sett
 /** Pass one setting to a single Git command without saving it. */
 function asOption({ key, value }: Setting) {
   return ["-c", `${key}=${value}`];
+}
+
+/** Pass several settings to a single Git command without saving them. */
+function asOptions(settings: readonly Setting[]) {
+  return settings.flatMap(asOption);
 }

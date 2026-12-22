@@ -44,15 +44,23 @@ function differsFromCheckout(commit: string) {
   return status !== 0;
 }
 
+/** Read the commits that this push sends from the refs on standard input. */
+function pushedCommits() {
+  return readFileSync(0, "utf8").split("\n").map(localCommit).filter(hasContent);
+}
+
 /** Warn when the check reads other content than the push sends. */
 function reportOtherContent() {
-  const commits = readFileSync(0, "utf8").split("\n").map(localCommit).filter(hasContent);
-
-  if (commits.some(differsFromCheckout)) {
+  if (pushedCommits().some(differsFromCheckout)) {
     console.error(
       "pre-push: the check reads your working files, which differ from a commit you are pushing.",
     );
   }
+}
+
+/** Ask Git which variables tie a command to one repository. */
+function repositoryVariables() {
+  return git("rev-parse", "--local-env-vars").split("\n").filter(Boolean);
 }
 
 /** Drop the variables that would point Git commands in the tests at this repository. */
@@ -61,9 +69,7 @@ function checkEnvironment() {
     ...process.env,
   };
 
-  const names = git("rev-parse", "--local-env-vars").split("\n").filter(Boolean);
-
-  for (const name of [...names, marker.name]) {
+  for (const name of [...repositoryVariables(), marker.name]) {
     delete environment[name];
   }
 

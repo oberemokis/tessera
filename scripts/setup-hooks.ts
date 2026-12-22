@@ -64,14 +64,19 @@ function conflictsIn(event: HookEvent, scope: Scope) {
   return savedSettings(event, scope).filter(isForeign);
 }
 
-/** Stop before the first write if any name is already taken. */
-function requireNoConflicts(scope: Scope) {
+/** Describe every taken setting of both hooks. */
+function describeConflicts(scope: Scope) {
   /** Describe the taken settings of one hook. */
-  function describeConflicts(event: HookEvent) {
+  function describeEvent(event: HookEvent) {
     return conflictsIn(event, scope).map(describeSetting);
   }
 
-  const conflicts = hookEvents.flatMap(describeConflicts);
+  return hookEvents.flatMap(describeEvent);
+}
+
+/** Stop before the first write if any name is already taken. */
+function requireNoConflicts(scope: Scope) {
+  const conflicts = describeConflicts(scope);
   if (conflicts.length > 0) {
     throw Error(
       `These Git settings already use the names of the Tessera hooks:\n${conflicts.join("\n")}\n` +

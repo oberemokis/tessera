@@ -920,7 +920,12 @@ function taskSelection(
 
     const claims = activeClaims();
 
-    if (claims.length > 1 && !isApprovedPair(claims)) {
+    /** One writer is always allowed, and two only as an approved pair. */
+    function hasCompetingClaims() {
+      return claims.length > 1 && !isApprovedPair(claims);
+    }
+
+    if (hasCompetingClaims()) {
       throw Error("Multiple active tasks");
     }
 
@@ -931,12 +936,17 @@ function taskSelection(
 
     const remaining = unfinishedTasks();
 
-    /** A request resumes its own claim and leaves the other one of a pair alone. */
+    /** The selected queue contains this claim. */
     function isRequested(claim: Contract) {
       return remaining.includes(claim);
     }
 
-    const requested = claims.filter(isRequested);
+    /** A request resumes its own claim and leaves the other one of a pair alone. */
+    function requestedClaims() {
+      return claims.filter(isRequested);
+    }
+
+    const requested = requestedClaims();
 
     const ready = highestPriority(requested.length ? requested : remaining);
 
