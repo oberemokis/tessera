@@ -1326,6 +1326,8 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
 
           const { failure, entries } = await cancelThenRevoke(run, answerOrThrow, revoke);
 
+          expectGenericFailure(failure);
+
           expectNoPolicyText([failure, entries], "private-policy");
 
           expectHeldLeaseReport(entries, run.open.executionId, "Defect");
@@ -1340,6 +1342,13 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
     },
     60000,
   );
+
+  /** A broken host gives the caller a plain 500 with no reason. */
+  function expectGenericFailure(observed: unknown) {
+    expect(observed).toMatchObject({
+      _tag: "InternalServerError",
+    });
+  }
 
   /** Neither the caller nor the operator may see the text of a private error. */
   function expectNoPolicyText(observed: unknown, forbidden: string) {
