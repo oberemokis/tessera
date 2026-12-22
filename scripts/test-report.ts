@@ -18,7 +18,7 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
   ["a Windows pipe in service admits only its owner and no second listener", "Windows"],
   [
     "a network logon of the Windows pipe owner is denied",
-    "TESSERA_TEST_OWNER_PASSWORD with the current user's password on Windows",
+    "TESSERA_TEST_OWNER_PASSWORD for a disposable Windows account running the tests",
   ],
 ]);
 
@@ -37,6 +37,7 @@ const TestCase = S.Struct({
   }),
 });
 
+/** One decoded test with its final state and fixture record. */
 type TestCase = typeof TestCase.Type;
 
 /** Read the outcome of one test file, including files that failed before registering tests. */
@@ -51,6 +52,7 @@ const TestFile = S.Struct({
   assertionResults: S.Array(TestCase),
 });
 
+/** One decoded test file with its own outcome and tests. */
 type TestFile = typeof TestFile.Type;
 
 /** Decode the part of a Vitest JSON report needed to account for every test. */
@@ -130,11 +132,21 @@ function isUnexplained(name: string) {
   return !isGated(name);
 }
 
+/** Collect the tests of every file in report order. */
+function reportedTests(report: typeof TestReport.Type) {
+  return report.testResults.flatMap(fileTests);
+}
+
+/** Name every test that did not run, whatever the reason. */
+function skippedNames(tests: readonly TestCase[]) {
+  return tests.filter(didNotRun).map(testName);
+}
+
 /** Separate executed tests from accepted and unexplained skips. */
 export function accountTests(report: typeof TestReport.Type): TestAccount {
-  const tests = report.testResults.flatMap(fileTests);
+  const tests = reportedTests(report);
 
-  const skipped = tests.filter(didNotRun).map(testName);
+  const skipped = skippedNames(tests);
 
   return {
     passed: tests.filter(isPassed).length,

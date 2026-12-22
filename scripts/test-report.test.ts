@@ -8,10 +8,13 @@ import {
   type TestReport,
 } from "./test-report.ts";
 
+/** A report in the shape the accounting script decodes. */
 type Report = typeof TestReport.Type;
 
+/** One file of that report. */
 type TestFile = Report["testResults"][number];
 
+/** One test of that file. */
 type TestCase = TestFile["assertionResults"][number];
 
 const [gatedName = ""] = gatedTests.keys();
@@ -20,12 +23,27 @@ const passedOnPostgres = testCase("stores a run", "passed", true);
 
 const passedLocally = testCase("parses a run", "passed");
 
+const emptyReport: Report = {
+  testResults: [],
+};
+
 /** Build one test result with an optional database record. */
 function testCase(fullName: string, status: TestCase["status"], postgres?: boolean): TestCase {
   return {
     fullName,
     status,
-    meta: postgres === undefined ? {} : { postgres },
+    meta: databaseRecord(postgres),
+  };
+}
+
+/** Leave the record out entirely when the fixture never reported a database. */
+function databaseRecord(postgres?: boolean) {
+  if (postgres === undefined) {
+    return {};
+  }
+
+  return {
+    postgres,
   };
 }
 
@@ -103,7 +121,7 @@ it.each([
   ["no test used PostgreSQL", reportOf([passedLocally])],
   ["a test failed", reportOf([passedOnPostgres, testCase("breaks", "failed")], "failed")],
   ["a file failed before its first test", reportOf([passedOnPostgres], "failed")],
-  ["the report is empty", { testResults: [] }],
+  ["the report is empty", emptyReport],
 ])(
   "rejects a run when %s",
   /** Each condition alone makes the run incomplete. */

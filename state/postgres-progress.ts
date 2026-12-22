@@ -13,6 +13,15 @@ function belongsTo(run: RunKey, view: Snapshot) {
   return view.projectId === run.projectId && view.runId === run.runId;
 }
 
+/** Keep a cached view only when it shows this run; a missing or foreign one counts as absent. */
+function viewOf(run: RunKey, cached?: Snapshot) {
+  if (!cached) {
+    return undefined;
+  }
+
+  return belongsTo(run, cached) ? cached : undefined;
+}
+
 /** Read one projection atomically. Reuse a supplied immutable view only if it shows this run unchanged. */
 export const progressHead = Effect.fn(function* (run: RunKey, cached?: Snapshot) {
   const sql = yield* SqlClient.SqlClient;
@@ -20,7 +29,7 @@ export const progressHead = Effect.fn(function* (run: RunKey, cached?: Snapshot)
   const { projectId, runId } = run;
 
   // Drop a foreign view here so that neither the query nor the reuse below can see its sequence.
-  const previous = cached && belongsTo(run, cached) ? cached : undefined;
+  const previous = viewOf(run, cached);
 
   const [row] = yield* sql<{
     /** Receive the current run version as the snapshot sequence number. */

@@ -1791,11 +1791,9 @@ postgresSuite(
 
             const again = read(access.options);
 
-            const denials = await database().runPromise(
-              Effect.all([again.grant, again.observe, lost.grant].map(discardResult)),
-            );
+            for (const call of [again.grant, again.observe, lost.grant]) {
+              const denial = await database().runPromise(discardResult(call));
 
-            for (const denial of denials) {
               expectRedactedDenial(denial, "Denied", privateMarkers);
             }
 
@@ -1974,6 +1972,11 @@ const sends: readonly Operation[] = [
   "reply to permission",
 ];
 
+/** Grant every scope and action, as a compromised or misconfigured caller might. */
+function allowEverything() {
+  return true;
+}
+
 /** Replace the callback after the first reply, once the client has already been bound. */
 function replacePolicy(options: Options) {
   const send = options.fetch ?? fetch;
@@ -1985,7 +1988,7 @@ function replacePolicy(options: Options) {
     fetch: async (...args) => {
       const response = await send(...args);
 
-      changed.allow = () => true;
+      changed.allow = allowEverything;
 
       return response;
     },

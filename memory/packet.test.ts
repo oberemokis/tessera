@@ -602,7 +602,12 @@ function endingDuringReport() {
 
   /** End the grant only after the later item's bytes were requested. */
   function endGrant(requested: string) {
-    if (grant.ends && requested === digestOf("verified report")) {
+    /** The report is read last, after the earlier item was already accepted. */
+    function isLaterItem() {
+      return grant.ends && requested === digestOf("verified report");
+    }
+
+    if (isLaterItem()) {
       grant.allowed = false;
     }
   }

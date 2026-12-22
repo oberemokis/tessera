@@ -692,6 +692,7 @@ export function revokedArtifacts<R>(
   needs: readonly ArtifactNeed[],
   access: Access<R>,
 ) {
+  /** Ask about every artifact, even after the first ended grant, so the caller can report them all. */
   return Effect.gen(function* () {
     const gaps: ReturnType<typeof retrievalGap>[] = [];
 
@@ -763,10 +764,15 @@ export function retrieve<R>(
 
     const gaps: ReturnType<typeof retrievalGap>[] = [];
 
+    /** Ask the live policy again before the held item reaches its recipient. */
+    function releaseHeld(held: HeldEvidence) {
+      return release(recipient, held);
+    }
+
     // All reads are finished. From here on only the policy can keep an item waiting.
     for (const { id, required, evidence, retrievedAt } of collected) {
       const released = yield* Effect.fromResult(evidence).pipe(
-        Effect.flatMap((held) => release(recipient, held)),
+        Effect.flatMap(releaseHeld),
         Effect.result,
       );
 

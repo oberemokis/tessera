@@ -222,6 +222,7 @@ it(
     await runWorkflow("first", execute, decide);
 
     const [firstStep] = boundary.steps;
+
     const lateResult = await firstStep?.();
 
     expectStartingTicketResult(lateResult, "first result");
@@ -232,6 +233,36 @@ it(
 function expectStartingTicketResult(observed: unknown, expected: string) {
   expect(observed).toBe(expected);
 }
+
+it(
+  "runs a new step when a decision repeats the ticket",
+  /** Waiting for outside progress starts another step with the unchanged ticket. */
+  async function verifyRepeatedTicket() {
+    const waits: NextStep<string>[] = [
+      {
+        ticket: "observing",
+        delay: 500,
+      },
+    ];
+
+    /** Wait once with the same ticket, then stop. */
+    function decide() {
+      return waits.shift();
+    }
+
+    await runWorkflow("observing", execute, decide);
+
+    expectEffects(boundary.trace, [
+      stepStarted,
+      ["execute", "observing"],
+      stepFinished,
+      ["sleep", 500],
+      stepStarted,
+      ["execute", "observing"],
+      stepFinished,
+    ]);
+  },
+);
 
 it(
   "rejects with the step failure and performs no further effects",

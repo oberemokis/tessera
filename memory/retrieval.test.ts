@@ -26,6 +26,8 @@ const workspace = vi.hoisted(
   function observeWorkspace() {
     return {
       reads: 0,
+
+      /** Do nothing until a test replaces the barrier. */
       onRead: (): void => {},
     };
   },

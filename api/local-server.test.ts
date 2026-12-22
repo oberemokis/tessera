@@ -239,7 +239,12 @@ function severed(
     /** The Windows relay disconnects its pipe instance instead of closing it. */
     | "ipc",
 ) {
-  return transport === "ipc" && onWindows ? "EPIPE" : "end";
+  /** Only the relay cuts a connection by disconnecting a pipe that stays open. */
+  function isCutByRelay() {
+    return transport === "ipc" && onWindows;
+  }
+
+  return isCutByRelay() ? "EPIPE" : "end";
 }
 
 /**
@@ -364,6 +369,7 @@ it.effect(
 
 /** Pause an IPC client once the server has queued a response larger than every buffer. */
 function stallIpcClient() {
+  /** Return the server and the paused client without reading any of the response. */
   return Effect.gen(function* () {
     const { server, writing } = blockedResponse();
 
@@ -570,6 +576,75 @@ it.effect(
         );
 
         expectWholeResponse(yield* requestMarkedBody(server, "/small/b"), "/small/b");
+      },
+    );
+  },
+);
+
+/** Keep reading after the whole response, so only the server side can end the connection. */
+function receivePastBoundary(client: Socket) {
+  const closed = Promise.withResolvers<Exchange>();
+
+  const chunks: Buffer[] = [];
+
+  let terminal = "end";
+
+  /** Keep every byte, including any that follow the declared body. */
+  function keepChunk(chunk: Buffer) {
+    chunks.push(chunk);
+  }
+
+  /** Keep the system error that a disconnected pipe raises. */
+  function recordFailure(error: NodeJS.ErrnoException) {
+    terminal = error.code ?? error.message;
+  }
+
+  /** Report only after the socket has released its handle. */
+  function reportExchange() {
+    closed.resolve({
+      bytes: Buffer.concat(chunks),
+      terminal,
+    });
+  }
+
+  client.on("data", keepChunk);
+
+  client.once("error", recordFailure);
+
+  client.once("close", reportExchange);
+
+  return closed.promise;
+}
+
+it.effect(
+  "an IPC client that reads on after a whole response receives nothing more",
+  /** The server side ends the connection right after the declared body. */
+  function endAfterDeclaredBody() {
+    return Effect.gen(
+      /** Read one large response past its declared length. */
+      function* readPastDeclaredBody() {
+        const server = yield* serveMarkedBodies([]);
+
+        const { bytes, terminal } = yield* Effect.promise(
+          /** Connect and let the server decide when the exchange is over. */
+          async function readUntilServerEnds() {
+            const client = await connect(server, {
+              transport: "ipc",
+              target: "/large/a",
+            });
+
+            return receivePastBoundary(client);
+          },
+        );
+
+        expectSeveredConnection(terminal, severed("ipc"));
+
+        /** Nothing follows the declared body. */
+        function expectNothingAfterBody(observed: unknown, expected: boolean) {
+          expect(observed).toBe(expected);
+        }
+
+        expectNothingAfterBody(splitResponse(bytes)?.body.equals(markedBody("/large/a")), true);
       },
     );
   },
@@ -833,7 +908,11 @@ it.effect.runIf(onWindows)(
       function* inspectPipeInService() {
         const server = yield* open(context.settings);
 
-        expectResponseStatus(yield* status(server, { transport: "ipc" }), 200);
+        const overPipe = {
+          transport: "ipc",
+        } as const;
+
+        expectResponseStatus(yield* status(server, overPipe), 200);
 
         yield* server.rotate();
 
@@ -871,14 +950,19 @@ it.effect.runIf(onWindows)(
 
         expectRefusedListener(live, "accepted");
 
-        expectResponseStatus(yield* status(server, { transport: "ipc" }), 200);
+        expectResponseStatus(yield* status(server, overPipe), 200);
       },
     );
   },
   30000,
 );
 
-it.effect.runIf(onWindows && Boolean(process.env.TESSERA_TEST_OWNER_PASSWORD))(
+/** A hosted job always runs this check, so losing its password setup fails instead of skipping. */
+function canTryOwnerLogon() {
+  return onWindows && Boolean(process.env.CI || process.env.TESSERA_TEST_OWNER_PASSWORD);
+}
+
+it.effect.runIf(canTryOwnerLogon())(
   "a network logon of the Windows pipe owner is denied",
   /** The owner's identity alone does not admit a remote session. */
   function denyOwnerNetworkLogon() {

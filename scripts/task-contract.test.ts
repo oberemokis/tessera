@@ -522,7 +522,7 @@ test(
 /** Use a proposal as the last independent issue without changing the repository backlog. */
 function proposalQueue() {
   /** Keep the task and its stable mapping in the same scope. */
-  function proposeLast<T extends { id: string }>(entry: T) {
+  function proposeLast<T extends Pick<(typeof tasks)[number], "id">>(entry: T) {
     if (entry.id !== "A-03") {
       return entry;
     }
@@ -545,11 +545,22 @@ function proposalQueue() {
 
   const live = fixture();
 
-  const [first, second, proposal] = live;
+  /** Fail the setup clearly if the fixture has fewer issues than the scenario needs. */
+  function issueAt(index: number) {
+    const issue = live[index];
 
-  if (!first || !second || !proposal) {
-    throw Error("Expected three fixture issues");
+    if (!issue) {
+      throw Error("Expected three fixture issues");
+    }
+
+    return issue;
   }
+
+  const first = issueAt(0);
+
+  const second = issueAt(1);
+
+  const proposal = issueAt(2);
 
   first.labels.nodes.push({
     name: "status:blocked",

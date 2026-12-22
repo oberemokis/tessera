@@ -18,7 +18,8 @@ export function sha256(
 /**
  * Hash the serialized JSON representation in its existing property order.
  * @param value JSON data with an established serialization order.
- * @returns Lowercase SHA-256 hex of the JSON text; serialization failures propagate.
+ * @returns Lowercase SHA-256 hex of the JSON text. Serialization failures propagate, and a value
+ * without JSON text, such as undefined or a function, throws a TypeError.
  */
 export function jsonDigest(value: unknown) {
   return sha256(JSON.stringify(value));

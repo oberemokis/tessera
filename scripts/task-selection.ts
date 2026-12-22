@@ -1,6 +1,9 @@
 import type { Issue, IssueMap, Task } from "./task-contract.ts";
 
+/** An issue as GitHub reports it now. */
 type Live = typeof Issue.Type;
+
+/** The saved link between each contract and its issue number. */
 type Mapping = typeof IssueMap.Type;
 
 /** Limit the queue without changing the graph used to verify prerequisites. */

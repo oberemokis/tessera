@@ -71,6 +71,8 @@ it.each<[string, unknown]>([
       code: "ENOENT",
     },
   ],
+  ["undefined", undefined],
+  ["null", null],
 ])(
   "rethrows %s unchanged",
   /** Every failure except a real ENOENT error reaches the caller as the same value. */

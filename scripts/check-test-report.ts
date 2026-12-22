@@ -5,17 +5,22 @@ import { accountTests, describeAccount, isComplete, TestReport } from "./test-re
 /** Reject a report that Vitest did not finish writing. */
 const decodeReport = S.decodeUnknownSync(S.fromJsonString(TestReport));
 
+/** Reject a missing or empty argument, since neither has a safe default. */
+function required(argument: string | undefined) {
+  if (!argument) {
+    throw Error("Expected a Vitest JSON report path and the tested revision");
+  }
+
+  return argument;
+}
+
 /** Read the report path and revision supplied by the workflow. */
 function readArguments() {
   const [path, revision] = process.argv.slice(2);
 
-  if (!path || !revision) {
-    throw Error("Expected a Vitest JSON report path and the tested revision");
-  }
-
   return {
-    path,
-    revision,
+    path: required(path),
+    revision: required(revision),
   };
 }
 

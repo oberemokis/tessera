@@ -924,14 +924,12 @@ function taskSelection(
     const [claim] = claims;
 
     /** A different queue cannot displace an existing writer, even with no matches. */
-    function conflictingClaim() {
-      return claim && !remaining.includes(claim) ? issueFor(claim).number : undefined;
+    function isOutsideQueue(candidate: Contract | undefined): candidate is Contract {
+      return candidate !== undefined && !remaining.includes(candidate);
     }
 
-    const activeIssue = conflictingClaim();
-
-    if (activeIssue !== undefined) {
-      return outsideQueue(remaining.length, activeIssue);
+    if (isOutsideQueue(claim)) {
+      return outsideQueue(remaining.length, issueFor(claim).number);
     }
 
     const ready = highestPriority(claim ? claims : remaining);

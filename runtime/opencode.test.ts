@@ -607,9 +607,15 @@ postgresSuite(
 
             for (const refusal of [refuseAccess, failPolicy]) {
               for (const on of ["read service", "read location", "read session"] as const) {
-                const crossing = await database().runPromise(access.cross({ on }, locate, refusal));
+                const boundary = {
+                  on,
+                };
 
-                expectCrossing({ on }, crossing);
+                const crossing = await database().runPromise(
+                  access.cross(boundary, locate, refusal),
+                );
+
+                expectCrossing(boundary, crossing);
               }
             }
 
@@ -913,6 +919,7 @@ function settled<E, R>(
 
 /** Lock the operation table, wait until a lookup queues behind the lock, then end access. */
 function withdrawWhileLocked(announce: () => void, withdraw: () => void) {
+  /** Keep the lock until the waiting lookup is visible, so the order never depends on timing. */
   return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 

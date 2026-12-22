@@ -45,11 +45,11 @@ it(
 
 it(
   "hashes text without normalizing or trimming it",
-  /** A decomposed character and a trailing space keep their original bytes. */
+  /** A decomposed character and the spaces around it keep their original bytes. */
   function verifyUnchangedText() {
-    const fromText = sha256("e\u0301 ");
+    const fromText = sha256(" e\u0301 ");
 
-    const fromBytes = sha256(new Uint8Array([0x65, 0xcc, 0x81, 0x20]));
+    const fromBytes = sha256(new Uint8Array([0x20, 0x65, 0xcc, 0x81, 0x20]));
 
     expectDigest(fromText, fromBytes);
   },

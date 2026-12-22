@@ -101,11 +101,17 @@ const failure = {
 
 /** Supply one event in the shape a history holds before decoding. */
 type RawEvent =
+  /** The execution begins with its first operation. */
   | typeof start
+  /** The execution pauses until its candidate is approved. */
   | typeof request
+  /** The requested approval is granted. */
   | typeof grant
+  /** The approved candidate completes the execution. */
   | typeof success
+  /** A user ends the execution. */
   | typeof cancel
+  /** A failed check ends the execution. */
   | typeof failure;
 
 /** Receive the outcome of one replay. */
@@ -137,9 +143,13 @@ type Rejection = {
 
 /** Decode one kind of execution record. */
 type Decoder =
+  /** Read a request to change an execution. */
   | typeof decodeCommand
+  /** Read one recorded change. */
   | typeof decodeEvent
+  /** Read a public domain error. */
   | typeof decodeError
+  /** Read the complete record of one execution. */
   | typeof decodeHistory;
 
 /** Name one defect, the decoder that reads the record, and the defective record itself. */

@@ -835,13 +835,27 @@ function isVersionConflict(outcome: Settled) {
   return "conflict" in outcome && outcome.conflict === "version";
 }
 
+/** A conflict carries no ticket, so nothing was cancelled even if the command asked for it. */
+function isCommittedCancellation(
+  input: Command,
+  outcome: Settled,
+): outcome is Exclude<
+  Settled,
+  {
+    /** Select the refused outcomes. */
+    conflict: unknown;
+  }
+> {
+  return !("conflict" in outcome) && cancelsExecution(input);
+}
+
 /** Release the external lease of a committed cancellation. Other outcomes leave the runtime alone. */
 const retireCancelled = Effect.fn(function* (
   access: SessionAccess,
   input: Command,
   outcome: Settled,
 ) {
-  if ("conflict" in outcome || !cancelsExecution(input)) {
+  if (!isCommittedCancellation(input, outcome)) {
     return;
   }
 

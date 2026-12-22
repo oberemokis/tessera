@@ -99,18 +99,21 @@ export function replaceReply(send: typeof fetch, replaced: Operation, data: unkn
   return transport;
 }
 
-/** Refuse a request the trace cannot name instead of leaving it out of the count. */
-function operationOf(...args: Parameters<typeof fetch>) {
-  const request = new Request(...args);
-
-  const line = `${request.method} ${new URL(request.url).pathname}`;
-
+/** Find the known operation for a method and path, if there is one. */
+function describeRequest(line: string) {
   /** Match the method and path of this request. */
   function describesRequest([, pattern]: (typeof operations)[number]) {
     return pattern.test(line);
   }
 
-  const operation = operations.find(describesRequest);
+  return operations.find(describesRequest);
+}
+
+/** Refuse a request the trace cannot name instead of leaving it out of the count. */
+function operationOf(...args: Parameters<typeof fetch>) {
+  const request = new Request(...args);
+
+  const operation = describeRequest(`${request.method} ${new URL(request.url).pathname}`);
 
   assert(operation, "The adapter made an unnamed request");
 

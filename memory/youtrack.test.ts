@@ -1303,7 +1303,12 @@ it.effect.each<BoundRead>([
           f,
           /** End access once the source has produced the selected result. */
           function endAccess(query) {
-            if (isEnding && query.kind === kind) {
+            /** Leave other reads and the later fresh read untouched. */
+            function isSelectedRead() {
+              return isEnding && query.kind === kind;
+            }
+
+            if (isSelectedRead()) {
               f.state.allowed = false;
             }
           },

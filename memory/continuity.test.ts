@@ -818,7 +818,12 @@ postgresSuite(
         const { grant, observed, authority, policy } = endingGrants(
           /** End the artifact grant when the second history read begins. */
           function endArtifactGrant(grants, histories) {
-            if (isEnding && histories === 2) {
+            /** The first read must succeed, and the recovery after the block keeps its grant. */
+            function isLastRead() {
+              return isEnding && histories === 2;
+            }
+
+            if (isLastRead()) {
               grants.artifact = false;
             }
           },

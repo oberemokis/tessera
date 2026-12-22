@@ -30,7 +30,7 @@ export function continueWith<Ticket>(ticket: Ticket) {
  */
 function runStepWithoutRetry<Result>(step: () => Promise<Result>) {
   return DBOS.runStep(step, {
-    // Recovery matches recorded steps by this name. Renaming it breaks runs already in flight.
+    // DBOS checks a recorded step against this name, so renaming it breaks recovery of older runs.
     name: "advance",
     retriesAllowed: false,
   });
@@ -69,7 +69,7 @@ export async function runWorkflow<Ticket, Result>(
   let ticket = initial;
 
   for (;;) {
-    // The loop moves its cursor later, so bind this step's callback and decision to one ticket.
+    // The loop replaces its ticket later, so bind this step's callback and decision to the current one.
     const current = ticket;
 
     /** Execute the step with the ticket that started it. */
