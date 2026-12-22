@@ -1,0 +1,255 @@
+import { expect, it } from "@effect/vitest";
+import { Effect, type Exit } from "effect";
+import {
+  type Approval,
+  decodeApproval,
+  decodeAuthority,
+  type Facts,
+  guard,
+  invalidation,
+  permitted,
+  type Stored,
+} from "./approval.ts";
+
+const operator = {
+  actorId: "ACTOR-operator",
+  projectId: "PROJECT-a",
+  role: "operator",
+} as const;
+
+const approver = {
+  actorId: "ACTOR-approver",
+  projectId: "PROJECT-a",
+  role: "approver",
+} as const;
+
+const scope = {
+  projectId: "PROJECT-a",
+  requestId: "REQUEST-1",
+  approvalId: "APPROVAL-1",
+  actorId: operator.actorId,
+  approverId: approver.actorId,
+  action: "repository.write",
+  stageId: "STAGE-publish",
+  environment: "preview",
+  target: "repo-a",
+  candidate: "revision-a",
+  policy: "policy-v1",
+  inputDigest: "a".repeat(64),
+  expiresAt: 1000,
+};
+
+const access = {
+  actorId: operator.actorId,
+  projectId: "PROJECT-a",
+  resource: {
+    projectId: "PROJECT-a",
+    target: "repo-a",
+  },
+  action: "repository.write",
+  stageId: "STAGE-publish",
+  environment: "preview",
+  lineage: [
+    {
+      actorId: operator.actorId,
+      projectId: "PROJECT-a",
+      stageId: "STAGE-publish",
+      environment: "preview",
+      target: "repo-a",
+      role: "implementer",
+    },
+  ],
+  tools: ["repository.write"],
+};
+
+const pending: Stored = {
+  status: "pending",
+  matches: true,
+  operation_id: null,
+};
+
+/** Decode one event for the default scope, optionally changed by the scenario. */
+function approvalOf(event: Approval["event"], changes: object = {}) {
+  return decodeApproval({
+    event,
+    scope: {
+      ...scope,
+      ...changes,
+    },
+  });
+}
+
+/** Decode trusted facts whose current plan and access match the default scope. */
+function factsOf(
+  caller: Facts["caller"] | typeof operator | typeof approver,
+  changes: object = {},
+) {
+  return decodeAuthority({
+    caller,
+    live: scope,
+    access,
+    ...changes,
+  });
+}
+
+it.effect.each<[string, Approval["event"], object, typeof operator | typeof approver, boolean]>([
+  ["the assigned approver approves", "approve", {}, approver, true],
+  ["the original operator cancels", "cancel", {}, operator, true],
+  [
+    "the submitted scope names another project",
+    "cancel",
+    {
+      projectId: "PROJECT-b",
+    },
+    operator,
+    false,
+  ],
+  [
+    "the frozen scope assigned another approver",
+    "approve",
+    {
+      approverId: "ACTOR-former",
+    },
+    approver,
+    false,
+  ],
+  [
+    "another operator owns the request",
+    "cancel",
+    {
+      actorId: "ACTOR-other",
+    },
+    operator,
+    false,
+  ],
+  ["the original operator overrides", "override", {}, operator, false],
+  ["the assigned approver overrides", "override", {}, approver, false],
+])(
+  "permission follows the frozen and current assignment: %s",
+  /** Judge one caller and event against otherwise matching facts. */
+  function judgePermission([, event, changes, caller, expected]) {
+    return Effect.gen(
+      /** Decode both sides as the ledger does before asking the policy. */
+      function* decodeAndJudge() {
+        const allowed = permitted(yield* approvalOf(event, changes), yield* factsOf(caller));
+
+        expectPermission(allowed, expected);
+      },
+    );
+  },
+);
+
+/** The policy admits only the caller and event that both scopes allow. */
+function expectPermission(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+it.effect(
+  "a request with an existing record conflicts instead of starting over",
+  /** An approval ID holds one request, even when the repeated scope is identical. */
+  function rejectRepeatedRequest() {
+    return Effect.gen(
+      /** Submit the same request without a record and then against a pending one. */
+      function* repeatRequest() {
+        const request = yield* approvalOf("request");
+
+        const facts = yield* factsOf(operator);
+
+        expectGuard(guard(request, facts, undefined), undefined);
+
+        expectGuard(guard(request, facts, pending), "conflict");
+      },
+    );
+  },
+);
+
+/** The guard names the first obstacle, or none for an acceptable event. */
+function expectGuard(observed: unknown, expected: unknown) {
+  expect(observed).toBe(expected);
+}
+
+it.effect.each<[string, Approval["event"], object, boolean, unknown]>([
+  ["a current grant still covers the retry", "retry", {}, false, undefined],
+  ["an expired approval cannot be retried", "retry", {}, true, "expired"],
+  ["an expired request can still be cancelled", "cancel", {}, true, undefined],
+  ["an expired request can still be rejected", "reject", {}, true, undefined],
+  [
+    "the actor now works at another stage",
+    "retry",
+    {
+      stageId: "STAGE-review",
+    },
+    false,
+    "invalid",
+  ],
+  [
+    "the actor now works in another environment",
+    "retry",
+    {
+      environment: "production",
+    },
+    false,
+    "invalid",
+  ],
+])(
+  "current facts can invalidate an approval: %s",
+  /** Change only the live access context, so the scope itself stays current. */
+  function judgeInvalidation([, event, context, expired, expected]) {
+    return Effect.gen(
+      /** Resolve access whose own grant always matches its changed context. */
+      function* resolveChangedAccess() {
+        const [grant] = access.lineage;
+
+        const facts = yield* factsOf(event === "reject" ? approver : operator, {
+          access: {
+            ...access,
+            ...context,
+            lineage: [
+              {
+                ...grant,
+                ...context,
+              },
+            ],
+          },
+        });
+
+        expectInvalidation(yield* invalidation(yield* approvalOf(event), facts, expired), expected);
+      },
+    );
+  },
+);
+
+/** The approval ends for exactly this reason, or remains valid. */
+function expectInvalidation(observed: unknown, expected: unknown) {
+  expect(observed).toBe(expected);
+}
+
+it.effect(
+  "unknown fields never pass as part of a command or its authority",
+  /** A misspelled or injected field fails decoding instead of being dropped silently. */
+  function rejectExcessFields() {
+    return Effect.gen(
+      /** Add one field to an otherwise valid command and to otherwise valid facts. */
+      function* addUnknownFields() {
+        const command = decodeApproval({
+          event: "request",
+          scope,
+          approved: true,
+        });
+
+        const authority = factsOf(operator, {
+          approved: true,
+        });
+
+        expectDecodingFailure(yield* Effect.exit(command), "Failure");
+
+        expectDecodingFailure(yield* Effect.exit(authority), "Failure");
+      },
+    );
+  },
+);
+
+/** Decoding fails before any policy can run. */
+function expectDecodingFailure(observed: Exit.Exit<unknown, unknown>, expected: "Failure") {
+  expect(observed._tag).toBe(expected);
+}

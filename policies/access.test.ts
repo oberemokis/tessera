@@ -88,10 +88,55 @@ it.effect(
           })).reason,
           "identity",
         );
+
+        // The resource still matches here, so only the actor's own project can refuse.
+        expectAccessReason(
+          (yield* denial({
+            ...current,
+            projectId: "PROJECT-b",
+          })).reason,
+          "identity",
+        );
       },
     );
   },
 );
+
+it.effect(
+  "a malformed request is refused before any current fact is read",
+  /** Invalid input must not cause a lookup of private policy data. */
+  function validateRequestFirst() {
+    return Effect.gen(
+      /** Count resolutions while the request names an unknown action. */
+      function* submitMalformedRequest() {
+        let resolutions = 0;
+
+        const resolve = Effect.sync(
+          /** Record that the policy facts were read. */
+          function resolveFacts() {
+            resolutions += 1;
+
+            return current;
+          },
+        );
+
+        const malformed = {
+          ...request,
+          action: "shell",
+        };
+
+        expectAccessReason((yield* Effect.flip(authorize(malformed, resolve))).reason, "invalid");
+
+        expectNoResolution(resolutions, 0);
+      },
+    );
+  },
+);
+
+/** The resolver never ran. */
+function expectNoResolution(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
 
 /** Authorization returns the matching read request unchanged. */
 function expectMatchingReadAllowed(observed: unknown, expected: unknown) {
@@ -206,6 +251,22 @@ it.effect(
             "profile",
           );
         }
+
+        const editorScope = {
+          ...current,
+          lineage: [editor],
+          tools: ["repository.write"],
+        };
+
+        // Every listed tool is permitted, but none of them is the requested read.
+        expectAccessReason((yield* denial(editorScope)).reason, "profile");
+
+        const unknownFact = {
+          ...current,
+          unrestricted: true,
+        };
+
+        expectAccessReason((yield* denial(unknownFact)).reason, "invalid");
 
         for (const action of ["shell", "terminal", "unknown", "toString"]) {
           expectAccessReason(
