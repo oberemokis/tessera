@@ -14,10 +14,13 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      # The first start runs a temporary server that listens only on the Unix socket.
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 2s
       timeout: 5s
       retries: 20
+      # Creating the cluster can outlast the retries on a slow disk.
+      start_period: 60s
     restart: unless-stopped
 
 volumes:
