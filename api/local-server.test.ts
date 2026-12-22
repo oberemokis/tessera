@@ -194,6 +194,9 @@ function revokeStream(
       },
     );
 
+    // Record from the first byte: only then does a finished response differ from a severed one.
+    const closed = receive(stream);
+
     const [chunk] = yield* Effect.promise(
       /** Wait for the stream to deliver its first response chunk. */
       function readFirstStreamChunk() {
@@ -208,11 +211,9 @@ function revokeStream(
 
     expectSuccessfulStreamStart(String(chunk), "200 OK");
 
-    const closed = receive(stream);
-
     yield* server.rotate();
 
-    const { terminal } = yield* Effect.promise(
+    const { bytes, terminal } = yield* Effect.promise(
       /** Wait for the original stream to close after credential rotation. */
       function awaitStreamClosure() {
         return closed;
@@ -220,6 +221,13 @@ function revokeStream(
     );
 
     expectSeveredConnection(terminal, severed(transport));
+
+    /** The stream carries its first chunk and neither more data nor a final chunk. */
+    function expectOnlyFirstChunk(observed: string | undefined, expected: string) {
+      expect(observed).toBe(expected);
+    }
+
+    expectOnlyFirstChunk(splitResponse(bytes)?.body.toString(), "8\r\naccepted\r\n");
   });
 }
 
