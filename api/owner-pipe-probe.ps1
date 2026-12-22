@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 $sidType = [Security.Principal.SecurityIdentifier]
 
+# Connect to the live pipe as a local client and leave closing it to the caller.
 function Open-Client {
     $client = [IO.Pipes.NamedPipeClientStream]::new('.', $Name, [IO.Pipes.PipeDirection]::InOut)
     $client.Connect(5000)
@@ -35,7 +36,10 @@ function Get-PipeAccess {
         "$($rule.AccessControlType) $($rule.IdentityReference) $($rule.PipeAccessRights)"
     }
 
-    return @{ owner = $acl.GetOwner($sidType).Value; rules = @($rules) }
+    return @{
+        owner = $acl.GetOwner($sidType).Value
+        rules = @($rules)
+    }
 }
 
 # Claim the name as its first instance, then ask to add one more instance to it.
