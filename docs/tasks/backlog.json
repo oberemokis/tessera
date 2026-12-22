@@ -4599,8 +4599,8 @@
         },
         {
           "kind": "observation",
-          "statement": "Node compatibility for the release tools must fit the repository engine range.",
-          "source_ref": "package.json#/engines/node"
+          "statement": "The release tools must run on the pinned Bun version without Node.js.",
+          "source_ref": "package.json#/engines/bun"
         }
       ],
       "assumptions": [
@@ -4623,7 +4623,6 @@
       "context_refs": [
         "package.json",
         "bun.lock",
-        ".node-version",
         ".agents/skills/tessera-git/SKILL.md",
         ".agents/skills/tessera-skill-development/SKILL.md"
       ],
