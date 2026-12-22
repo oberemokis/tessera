@@ -1132,31 +1132,27 @@ test(
  * @returns The populated fixture; throws if fixture decoding or a setup move fails.
  */
 function createRetryComparisonRun() {
-  const run = createRun(globalRetryBoundaryStage, 3);
-
-  completeRetry(run, "a");
-
-  completeRetry(run, "b");
-
-  completeRetry(run, "c");
-
-  return run;
+  return guard93CompleteThreeAttempts("first past evidence", "second past evidence");
 }
 
 /**
- * Trace past and current references and record any unexpected bounds read.
+ * Install synthetic getters to trace comparison operands and any unexpected bounds read.
  * @param run Fixture with three completed retry verdicts; throws during setup if one is missing.
  * @param reads Trace owned by the current scenario.
- * @param readSecondCurrentReference Supplies the current reference from the second read onward and may throw.
+ * @param readLaterCurrentReference Supplies the current reference from the second read onward and may throw.
  * @returns Nothing; the probes stay installed on the scenario's own fixture.
  */
 function traceRetryComparisons(
   run: HarnessRun,
   reads: string[],
-  readSecondCurrentReference: () => string,
+  readLaterCurrentReference: () => Verdict["reference"],
 ) {
   const bounds = run.plan.bounds;
   const current = retryVerdictAt(run, 2);
+
+  // Capture the fixture's fresh reference before any probes can log setup reads.
+  const freshCurrentReference = current.reference;
+
   let currentReads = 0;
 
   /** Supply fresh evidence on the first read and defer later reads to the scenario. */
@@ -1164,7 +1160,8 @@ function traceRetryComparisons(
     currentReads += 1;
     reads.push(`now${currentReads}`);
 
-    return currentReads === 1 ? "c" : readSecondCurrentReference();
+    // The fresh reference differs from the first past one; later reads follow the scenario.
+    return currentReads === 1 ? freshCurrentReference : readLaterCurrentReference();
   }
 
   guard93ObservePastReferences(run, reads, {});
@@ -1176,14 +1173,17 @@ function traceRetryComparisons(
   installRetryReadOrderGetter(run.plan, "bounds", reads, "bounds", bounds);
 }
 
-/** Re-read current evidence after each past reference and stop on the second match. */
+/** A match on the second comparison blocks the retry before the budget is read. */
 function rereadsCurrentReferenceAfterEachPastReference() {
   const run = createRetryComparisonRun();
   const reads: string[] = [];
 
-  /** Match the second past verdict only on the second comparison. */
+  // Capture the match target before its getter could add a past1 event to the trace.
+  const secondPastReference = retryVerdictAt(run, 1).reference;
+
+  /** Supply the second past verdict's reference when current evidence is re-read. */
   function readSecondCurrentReference() {
-    return "b";
+    return secondPastReference;
   }
 
   traceRetryComparisons(run, reads, readSecondCurrentReference);

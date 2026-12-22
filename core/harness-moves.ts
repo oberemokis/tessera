@@ -53,14 +53,17 @@ function reserve(run: HarnessRun, next: NonNullable<ReturnType<typeof projectHar
   return { ...progress, attempts: [...progress.attempts, attempt] };
 }
 
+/** Apply a move to pending work, or return undefined if its current phase does not accept it. */
 function transition(progress: Progress, work: Pending, move: Move): Progress | undefined {
   switch (move.type) {
     case "opening":
       if (work._tag === "open") return replace(progress, { ...work, _tag: "locate" });
       break;
     case "attached": {
+      // Only work awaiting a session may accept an attachment.
       if (work._tag !== "locate") break;
 
+      // If a synthetic feedback getter throws during this copy, move.session must remain unread.
       const assigned = { ...work, _tag: "send", session: move.session } as const;
 
       return progress.stop ? finish(progress, assigned, null, null) : replace(progress, assigned);

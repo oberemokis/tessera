@@ -48,6 +48,7 @@ function node(run: HarnessRun, stage: Stage, outcome: Outcome): Node {
   };
 }
 
+/** Derive a leaf's status, output and spent attempts from its history and the retry limits. */
 function inspectLeaf(run: HarnessRun, stage: Leaf, retries: number) {
   const { attempts, stop } = run.progress;
   const history = attempts.filter((item) => item.stageId === stage.id);
@@ -84,15 +85,17 @@ function inspectLeaf(run: HarnessRun, stage: Leaf, retries: number) {
 
 /** Detect whether an earlier completed attempt used the current verdict reference. */
 function repeatsVerdict(history: readonly Attempt[], verdict: Verdict) {
-  /** Compare a completed attempt's optional verdict reference with the current one. */
+  /** True stops retries: a completed attempt's optional verdict reference equals the current one. */
   function matchesReference(past: Attempt) {
+    // Synthetic getters can change values or throw, unlike persisted plain data.
+    // Read the past reference first, then re-read the current one for each comparison.
     return past._tag === "done" && past.verdict?.reference === verdict.reference;
   }
 
   return history.slice(0, -1).some(matchesReference);
 }
 
-/** Stop a requested retry on an exhausted limit or a repeated verdict reference. */
+/** True if a local limit, repeated reference or exhausted global budget blocks a requested retry. */
 function stopsRetries(
   run: HarnessRun,
   stage: Leaf,
@@ -104,6 +107,7 @@ function stopsRetries(
   return (
     spent >= Math.min(stage.units, stage.maxAttempts) ||
     repeatsVerdict(history, verdict) ||
+    // A synthetic budget getter that throws must not mask a local limit or repeated reference.
     retries >= run.plan.bounds.retries
   );
 }
@@ -150,6 +154,7 @@ function childMode(parent: Status): Status {
 
 /** Replay the same ordered tree for standalone and nested work. Only one leaf owns the slot. */
 export function projectHarness(run: HarnessRun) {
+  // This initial plan read is for traversal, not the global retry budget.
   const { plan, progress } = run;
   const retries = progress.attempts.filter((a) => a.number > 1).length;
   const nodes: Node[] = [];
