@@ -1317,5 +1317,38 @@
         }
       }
     }
+  },
+  "F-09": {
+    "01": {
+      "title": "Recheck access after audit and bind progress snapshots to the selected run",
+      "revision": "b3cf55b4d88c86f5ef878eaf9a27e43138a993f3",
+      "context": "macOS arm64, Node 24.22.2, Bun 1.3.5, OpenCode 2.5.1 and PostgreSQL 18.7 in a disposable container, on an exact git archive export of the revision. The baseline is its parent 329c4ebf17487b20e06cdf6a9acc4771bc800dd2, which already contains the merged A-06 refactor, so this one commit holds every F-09 behavior change: local-api.ts, local-access.ts, policies/approval.ts, state/postgres-commands.ts, state/postgres-guided.ts, state/postgres-progress.ts, their tests and state/README.md. The API cases use a real local server. The progressHead cases call the storage function directly. All data is synthetic. A later commit clarifies the version conflict check in state/README.md and changes no code.",
+      "criteria": {
+        "F-09:AC-01": {
+          "result": "pass",
+          "observations": "A PostgreSQL table lock held the audit insert while the test withdrew the grant, then released it; no sleeps are involved. On the baseline both the replay and the loaded status answered 200 after the grant had ended. On the revision the waiting request and the next one answer 403 with an empty body, and the audit holds the original allowed entry followed by a denial. Cases: withhold a loaded status, withhold a replay when session access or host access ends during its audit."
+        },
+        "F-09:AC-02": {
+          "result": "pass",
+          "observations": "A replay is withheld separately for lost session access, host access, task grant, role and launch profile. A key conflict is hidden when the recorded grant, the submitted grant or access during the last host answer ends, and the caller sees the same empty 403 as for a ticket. With valid grants the conflict still returns the documented 409. The plan, configuration, missing execution and artifact reads are withheld the same way. A version conflict is hidden after its audit and also when another command takes the key before the reply. Every withheld or hidden case above fails on the baseline."
+        },
+        "F-09:AC-03": {
+          "result": "pass",
+          "observations": "After access is restored the same start returns the exact first ticket with cursor 1. The single-start fixture holds one execution, one command receipt, one guided step and zero intents before and after the replay. With a rejected audit insert the replay and the status return a service failure without data, new commands roll back and a retry succeeds. A decision, pause or cancel whose grant ends during its audit is undone, its denial stays in the audit and the key remains free. A command that has already committed stays in place and only its answer is withheld. Audit rows are read from PostgreSQL separately from the HTTP results."
+        },
+        "F-09:AC-04": {
+          "result": "pass",
+          "observations": "Direct storage calls with an immutable snapshot at the same sequence. The baseline returned the foreign snapshot both for another run in the project and for the same run ID in another project. The revision returns a result equal in every field, including cursor and executions, to an uncached read of the selected run. An absent run returns no snapshot. local-progress.test.ts: 12 of 12 passed."
+        },
+        "F-09:AC-05": {
+          "result": "pass",
+          "observations": "The unchanged snapshot of the same run is reused, and a new projection is built after its sequence advances. On the real API the authorized snapshot, ordered replay and reconnect pass, a foreign project, run or cursor is rejected, and revocation closes the stream without another protected event. Disconnecting a client leaves the execution running for authorized clients."
+        },
+        "F-09:AC-06": {
+          "result": "pass",
+          "observations": "TESSERA_TEST_POSTGRES=1 bun run check --maxWorkers=1 exited 0: task data, lint, formatting and types clean, 822 passed, 0 failed, 4 skipped of 826. Skipped and not counted as passes: two live Orca handoffs in local-orca.test.ts, and the container and macOS sandbox cases in workspace/execution.test.ts. The new local-api.test.ts on the baseline code: 25 failed, 45 passed of 70; the 25 are the late-release cases. Independent review in fresh contexts without source or command access: tessera-correctness-reviewer and tessera-security-reviewer, both reporting claude-opus-5-6, received the identical bundle F09-R4-v1, SHA-256 fbd6524c9efcdb9c7d147743ddddba64dd3ee99d10b65e45d04abf1200cfd07c, and both returned APPROVE. Three earlier candidates, 6bec0f9, 3bf896d and 119a234, were reviewed the same way; no finding was above low, and requests for context were answered with a new bundle for both reviewers. Code quality and test sensitivity were checked by the controller, not by an independent role. Accepted low findings: a cancellation whose external cleanup fails while access also ends returns 403 without a separate operator record of the failed cleanup; a version conflict on a start repeats the session, host and task checks but not the launch profile, and exposes no ticket; a withheld read leaves an allowed entry and a denial with different request IDs; a failed late denial for a committed command and a failed cleanup combined with lost access were traced but have no dedicated test. Accepted limits described in state/README.md: the host answers the last checks one at a time, so a grant lost after its own answer takes effect on the next request, and a command stays committed if its late denial cannot be stored."
+        }
+      }
+    }
   }
 }
