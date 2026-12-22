@@ -43,6 +43,11 @@ function fixture(cleanup: (release: () => void) => void, withProfile = true) {
         HOME: root,
         PATH: "/usr/bin:/bin",
         GIT_CONFIG_NOSYSTEM: "1",
+        // `worktree add` needs one too. Without it Git asks DNS for a host name, up to 5 seconds.
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.org",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.org",
       },
     }).trim();
   }
@@ -65,16 +70,7 @@ function fixture(cleanup: (release: () => void) => void, withProfile = true) {
     '{"scripts":{"check:parallel":"bun scripts/parallel-check.ts"}}',
   );
   git("add", ".");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@example.org",
-    "commit",
-    "-qm",
-    "base",
-    "--no-gpg-sign",
-  );
+  git("commit", "-qm", "base", "--no-gpg-sign");
 
   const base = git("rev-parse", "HEAD");
   const bin = join(root, "bin");
