@@ -330,20 +330,44 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     return remote(load);
   }
 
-  /** Verify access and project details before returning the project ID and target's operation store. */
+  /** Verify access and the service version without opening the project. */
+  function checkService(target: Target, action: string) {
+    const whileAllowed = guard(target, action);
+
+    /** Report any service other than OpenCode 2.5.1 as uncertain. */
+    async function requireSupportedVersion(signal: AbortSignal) {
+      /** Request the version of the running service. */
+      function requestServerInfo() {
+        return client.server.info({
+          signal,
+        });
+      }
+
+      const info = await whileAllowed(requestServerInfo);
+
+      /** The service reports a version other than the one this adapter supports. */
+      function hasUnsupportedVersion() {
+        return info.version !== "2.5.1";
+      }
+
+      if (hasUnsupportedVersion()) {
+        throw uncertain;
+      }
+    }
+
+    return remote(requireSupportedVersion);
+  }
+
+  /** Verify access, the service version and the project, then return its ID and the target's store. */
   const check = Effect.fn(function* (target: Target, action: string) {
+    // Reading the location runs the project's plugins, so refuse an unsupported service first.
+    yield* checkService(target, action);
+
     const whileAllowed = guard(target, action);
 
     const project = yield* remote(
-      /** Return the project identifier after verifying OpenCode 2.5.1 and the configured directory. */
+      /** Return the project identifier after verifying the configured directory. */
       async function resolveProjectId(signal) {
-        /** Request the version of the running service. */
-        function requestServerInfo() {
-          return client.server.info({
-            signal,
-          });
-        }
-
         /** Request the project that owns the configured directory. */
         function requestLocation() {
           return client.location.get(
@@ -358,18 +382,14 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
           );
         }
 
-        const info = await whileAllowed(requestServerInfo);
-
         const location = await whileAllowed(requestLocation);
 
-        /** OpenCode reports a version other than 2.5.1, a mismatched directory, or no project ID. */
-        function hasInvalidProjectEnvironment() {
-          return (
-            info.version !== "2.5.1" || location.directory !== directory || !location.project.id
-          );
+        /** OpenCode reports another directory or no project ID. */
+        function hasInvalidProjectLocation() {
+          return location.directory !== directory || !location.project.id;
         }
 
-        if (hasInvalidProjectEnvironment()) {
+        if (hasInvalidProjectLocation()) {
           throw uncertain;
         }
 
@@ -513,7 +533,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
 
   return {
     client,
-    check,
+    checkService,
     authorize,
     guard,
     confirm,
@@ -681,7 +701,7 @@ export function canSubmitSession(
 function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
   const assigned = assignment(options, sql);
 
-  const { client, check, authorize, guard, withholdFailure, create, locate, readHistory } =
+  const { client, checkService, authorize, guard, withholdFailure, create, locate, readHistory } =
     assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
@@ -803,9 +823,14 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
   }
 
   return Context.make(AgentRuntime, {
-    /** Verify phase access and project details, then report capabilities without hard requirements or estimates. */
+    /**
+     * Verify phase access and the service version, then report capabilities without hard
+     * requirements or estimates.
+     */
     probe: (target, phase) =>
-      check(target, phase).pipe(
+      // Reading the location makes OpenCode run the project's plugins, and a probe precedes any
+      // recorded intent. Creating or locating the session verifies the project.
+      checkService(target, phase).pipe(
         Effect.as({
           target,
           phase,

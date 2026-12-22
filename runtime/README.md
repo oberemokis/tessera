@@ -96,10 +96,13 @@ and its error is not reported. A session created as access ends is still saved.
 Its creator can `locate` it when access returns.
 
 The ordinary adapter relies on the host for those restrictions. The
-session-free probe covers only the capabilities it advertises. The restricted
-research path below also checks live tools after inbox initialization.
-The [proposed native checks](../docs/specs/runtime.json) do not extend either
-path's current guarantees.
+session-free probe covers only the capabilities it advertises. It reads only the
+service version, because reading the project location makes OpenCode 2.5.1 run
+the project's plugins. A wrong directory or project is therefore found when the
+session is created or located, after the intent is saved, and blocks the run.
+The restricted research path below also checks live tools after inbox
+initialization. The [proposed native checks](../docs/specs/runtime.json) do not
+extend either path's current guarantees.
 
 Persist workflow intent before calling `Sessions.create` outside a transaction.
 The adapter reserves the operation, records the returned session, then fences

@@ -154,6 +154,9 @@ export type GuidedHost = {
   /**
    * Supply the operation that the check of every new run calls, or omit it when the check needs none.
    * Launch selects one implementation from the test stage or the default, and later steps accept only that one.
+   *
+   * The operation's `authorize` receives no run, so withdrawing the run's approval while a check is
+   * running stops the next step, not the calls that this check still makes.
    */
   operations?: CheckOperations;
 

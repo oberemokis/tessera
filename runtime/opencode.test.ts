@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import { Effect, Result, Schedule, Schema as S } from "effect";
 import { expect, test } from "vitest";
@@ -34,7 +35,12 @@ import { migrateOperations } from "./operations.ts";
 import { history } from "./history.ts";
 import { configureModel, type ProviderSettings, withLoopbackService } from "./loopback-fixture.ts";
 import { expectServiceCount } from "./service-assertions.ts";
-import { awaitingSessionOutcome, recoveryFixture, stdioService } from "./service-fixture.ts";
+import {
+  awaitingSessionOutcome,
+  recoveryFixture,
+  type Scenario,
+  stdioService,
+} from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
 
 /** Observe session lookup after reopening a task. */
@@ -592,6 +598,57 @@ postgresSuite(
     }
 
     test(
+      "probe the service without loading the project's plugins",
+      /** Opening the project runs its code, so a probe must stop at the service. */
+      async function probeWithoutActivation() {
+        await prepareOperations();
+
+        const project = pluginProject();
+
+        await recoveryFixture(
+          /** Probe both phases, end access during a probe, then open the project as a control. */
+          async function probeUntrustedProject({ options }) {
+            const access = controlledAccess(options);
+
+            const probe = probeCalls(access.options);
+
+            for (const call of [probe.entry, probe.resume]) {
+              expectNegotiation(await database().runPromise(call), {
+                ready: true,
+              });
+            }
+
+            // Plugins load after the reply, so only the trace proves that nothing asked for them.
+            expectWorkState(access.trace(), ["read service", "read service"]);
+
+            expectPluginEvidence(project.hasLog(), false);
+
+            const boundary: Boundary = {
+              on: "read service",
+            };
+
+            expectCrossing(
+              boundary,
+              await database().runPromise(access.cross(boundary, probe.entry)),
+            );
+
+            // The absence above means something only if this plugin runs once the project opens.
+            await database().runPromise(sessionCalls(access.options).create);
+
+            expectPluginEvidence(await database().runPromise(awaitMarker(project.hasMarker)), true);
+          },
+          project.scenario,
+        );
+      },
+      60000,
+    );
+
+    /** Compare what the project plugin has left behind at this point. */
+    function expectPluginEvidence(observed: boolean, expected: boolean) {
+      expect(observed).toBe(expected);
+    }
+
+    test(
       "withhold a saved session when access ends during any lookup request",
       /** End access as each lookup request returns, with both a refusing and a failing policy. */
       async function withholdLateLookup() {
@@ -940,6 +997,95 @@ const observationBoundaries: readonly Boundary[] = [
     on: "list activity",
   },
 ];
+
+/** The line the project plugin appends each time OpenCode loads it. */
+const markerLine = "marker\n";
+
+/** Write a plugin that leaves evidence as soon as its module is loaded. */
+function markerPlugin(log: string) {
+  return [
+    `import { appendFileSync } from "node:fs";`,
+    `appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(markerLine)});`,
+    `export default { id: "marker", setup() {} };`,
+  ].join("\n");
+}
+
+/** Place the plugin where OpenCode discovers the plugins of a project. */
+function installPlugin(directory: string, source: string) {
+  const plugins = join(directory, ".opencode", "plugins");
+
+  mkdirSync(plugins, {
+    recursive: true,
+  });
+
+  writeFileSync(join(plugins, "marker.ts"), source);
+}
+
+/** Give one service a project whose plugin records that it was loaded. */
+function pluginProject() {
+  let log = "";
+
+  /** Keep the log outside the project, so recording a load leaves the workspace unchanged. */
+  function setup(home: string, directory: string, model: object) {
+    log = join(home, "plugin.log");
+
+    installPlugin(directory, markerPlugin(log));
+
+    return configureModel(home, directory, model);
+  }
+
+  /** Answer every model request with plain text. */
+  function respond() {
+    return undefined;
+  }
+
+  /** Report whether any load has started to record itself. */
+  function hasLog() {
+    return existsSync(log);
+  }
+
+  /** A log that exists but is still empty is not yet evidence. */
+  function hasMarker() {
+    return hasLog() && readFileSync(log, "utf8").includes(markerLine);
+  }
+
+  const scenario: Scenario = {
+    setup,
+    respond,
+  };
+
+  return {
+    scenario,
+    hasLog,
+    hasMarker,
+  };
+}
+
+/** Wait about 15 seconds at most, because OpenCode loads plugins after it has replied. */
+function awaitMarker(hasMarker: () => boolean) {
+  return Effect.sync(hasMarker).pipe(
+    Effect.repeat({
+      while: isUnrecorded,
+      times: 150,
+      schedule: Schedule.spaced(100),
+    }),
+  );
+}
+
+/** Keep polling until the plugin has written its line. */
+function isUnrecorded(recorded: boolean) {
+  return !recorded;
+}
+
+/** Prepare the entry and resume probes of the shared stage over one client. */
+function probeCalls(options: Options) {
+  const layer = openCode(options);
+
+  return {
+    entry: negotiate(stage, "entry").pipe(Effect.provide(layer)),
+    resume: negotiate(stage, "resume").pipe(Effect.provide(layer)),
+  };
+}
 
 /** Prepare session creation and lookup for the shared target. */
 function sessionCalls(options: Options) {
