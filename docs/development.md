@@ -43,7 +43,8 @@ bun run check
 permissions, preserving an existing file. [.env.example](../.env.example)
 lists the supported variables. Keep the generated credentials local. If you set
 your own password with a `$`, write it as `\$` inside double quotes
-(`"pa\$word"`): both Bun and Compose expand `$NAME`.
+(`"pa\$word"`): both Bun and Compose expand `$NAME`. Do this before the first
+`stack:up`: editing `.env` later does not change the password of an existing database.
 
 The PostgreSQL container is named `tessera`. It listens on `127.0.0.1:55432`
 by default. Change `POSTGRES_PORT` in `.env` if needed.

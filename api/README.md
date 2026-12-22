@@ -260,15 +260,23 @@ take both flags from `launchArguments` in [launch.ts](../launch.ts).
 The flags do not cover the cache where Bun keeps compiled code. Give every launcher
 an absolute `HOME` that only its user can write to, and the same for
 `XDG_CACHE_HOME` if it is set. Bun resolves an empty or relative value against the
-working directory and could run compiled code planted there.
+working directory and could run compiled code planted there. If
+`BUN_RUNTIME_TRANSPILER_CACHE_PATH` is set, it replaces both and needs the same care.
+Its value `0` turns the cache off, the safest choice where you cannot vouch for `HOME`.
 
 The clients, the installer and the stack check refuse to use their environment if
 a flag is missing or names another file, or if the Bun version is not the pinned
 one. The terminal client then reports `invalid`. This finds a mistake but is not a
 protection: by then foreign code may already have run, or replaced the script
-altogether, and then nothing is reported. After a launch in an untrusted directory
-without the flags or with an empty or relative cache path, rotate the bearer or
-database password it carried.
+altogether, and then nothing is reported.
+
+After a launch in an untrusted directory without the flags, or with a cache path that
+is empty, relative or writable by others, assume that foreign code ran as your user
+and may still be running. Stop the Tessera host and do not enter new credentials from
+that account. Treat everything it could reach as compromised, including the database.
+Cleaning the cache or the checkout does not undo this. Neither does a new password in
+the settings file: PostgreSQL keeps the old password and its open sessions. Recovery
+of a compromised machine is outside this guide.
 
 ## Incoming MCP over stdio
 
@@ -609,6 +617,8 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    inside single quotes. If you set your own password with a `$`, write it as `\$`
    inside double quotes (`"pa\$word"`), which Bun and Compose read the same way.
    Node.js keeps the backslash, so restore the old form with an old release.
+   The file must name the database's current password: editing it does not change
+   the password in an existing database.
    A changed Compose service recreates the container and keeps the volume.
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
