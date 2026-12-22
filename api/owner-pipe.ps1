@@ -41,6 +41,14 @@ function Wait-ForDrain {
     return $drain
 }
 
+# A write cut off by the disconnect marks the stream broken once it settles. .NET then
+# refuses the next client, although the pipe itself is disconnected and ready for one.
+function Restore-Disconnected {
+    # Only the base class can set the state. A second disconnect would fail in Windows.
+    $state = [IO.Pipes.PipeStream].GetProperty('IsConnected')
+    $state.SetValue($pipe, $false)
+}
+
 # Settle all previous operations before accepting another connection.
 function Stop-Copy([Threading.Tasks.Task[]] $pending) {
     # The client sees EPIPE even after a whole response. Closing the handle would signal
@@ -55,6 +63,8 @@ function Stop-Copy([Threading.Tasks.Task[]] $pending) {
     } catch [AggregateException] {
         # Disconnecting can fault both copy tasks and a pending drain.
     }
+
+    Restore-Disconnected
 }
 
 # Only a completed download to a live client warrants a drain.

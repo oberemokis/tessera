@@ -309,18 +309,17 @@ function expectTokenAbsentFromJson(observed: boolean, expected: boolean) {
 // Exceed both the pipe buffer and the relay's TCP buffer.
 const blockedLength = 8 * 1024 * 1024;
 
-/** Provide a server and a signal that its large response write has begun. */
-function blockedResponse() {
-  const started = Promise.withResolvers<void>();
+// Read past the headers and several copy buffers, so the relay is always writing the body.
+const stalledLength = 256 * 1024;
 
-  const server = serveLocal(
+/** Provide a server with one response that is larger than every buffer on its way. */
+function blockedResponse() {
+  return serveLocal(
     context.settings,
-    /** Queue 8 MiB and signal the write for the blocked route; return 204 elsewhere. */
+    /** Queue 8 MiB for the blocked route; return 204 elsewhere. */
     function serveBlockingResponse(request, response) {
       if (request.url === "/blocked") {
         response.end(Buffer.alloc(blockedLength));
-
-        started.resolve();
 
         return;
       }
@@ -328,11 +327,6 @@ function blockedResponse() {
       response.writeHead(204).end();
     },
   );
-
-  return {
-    server,
-    writing: started.promise,
-  };
 }
 
 it.effect(
@@ -367,13 +361,25 @@ it.effect(
   },
 );
 
-/** Pause an IPC client once the server has queued a response larger than every buffer. */
-function stallIpcClient() {
-  /** Return the server and the paused client without reading any of the response. */
-  return Effect.gen(function* () {
-    const { server, writing } = blockedResponse();
+/** Stop reading in the middle of the body, while a write to this client is unfinished. */
+function pauseDuringBody(client: Socket) {
+  return Effect.promise(
+    /** Pause right after the chunk that reaches the limit, before the next one can arrive. */
+    async function pauseAtStalledLength() {
+      while (client.bytesRead < stalledLength) {
+        await once(client, "data");
+      }
 
-    const local = yield* server;
+      client.pause();
+    },
+  );
+}
+
+/** Pause an IPC client that has read only the beginning of a very large response. */
+function stallIpcClient() {
+  /** Return the server, the paused client and its unfinished exchange. */
+  return Effect.gen(function* () {
+    const local = yield* blockedResponse();
 
     const client = yield* Effect.promise(
       /** Connect over IPC to request the server's large response. */
@@ -385,16 +391,9 @@ function stallIpcClient() {
       },
     );
 
-    client.pause();
-
     const stalled = receive(client);
 
-    yield* Effect.promise(
-      /** Wait for the server to signal that the large write has started. */
-      function awaitLargeResponseWrite() {
-        return writing;
-      },
-    );
+    yield* pauseDuringBody(client);
 
     return {
       local,
