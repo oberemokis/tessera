@@ -6,9 +6,54 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as FileSystem from "node:fs/promises";
 import { Effect } from "effect";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { leanContext, retrieve, type ContextScope, type Need, type Access } from "./retrieval.ts";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  leanContext,
+  retrieve,
+  type ContextScope,
+  type Need,
+  type Access,
+  type Provider,
+} from "./retrieval.ts";
+
+/** Leave the opened file alone unless the scenario needs to act during the read. */
+function continueReading() {}
+
+const workspace = vi.hoisted(
+  /** Share the read counter and barrier with the hoisted module mock. */
+  function observeWorkspace() {
+    return {
+      reads: 0,
+      onRead: (): void => {},
+    };
+  },
+);
+
+vi.mock(
+  "node:fs/promises",
+  /** Pause each workspace read after its file is open and before its bytes arrive. */
+  async function interceptReads(importOriginal) {
+    const files = await importOriginal<typeof FileSystem>();
+
+    /** Open the real file, then let the scenario act while the read is in flight. */
+    async function open(...input: Parameters<typeof files.open>) {
+      const handle = await files.open(...input);
+
+      workspace.reads += 1;
+
+      workspace.onRead();
+
+      return handle;
+    }
+
+    return {
+      ...files,
+      open,
+    };
+  },
+);
 
 /** Observe the first piece of evidence returned for a request. */
 type EvidenceText =
@@ -71,6 +116,10 @@ beforeEach(
     root = realpathSync(mkdtempSync(join(tmpdir(), "context-")));
 
     writeFileSync(join(root, file.path), source);
+
+    workspace.reads = 0;
+
+    workspace.onRead = continueReading;
 
     scope = {
       root,
@@ -653,6 +702,561 @@ it(
     );
 
     expectBlockedRetrieval(result, [requiredGap("pin", "Denied")]);
+  },
+);
+
+/** Select the requests and routes whose grant the scenario can withdraw. */
+type Coverage = (need: Need, route: string) => boolean;
+
+/** Withdraw the grant from every request. */
+function everyRequest() {
+  return true;
+}
+
+/**
+ * Build a policy whose grant can end while retrieval is still running.
+ * @param covers - Requests that depend on the grant. All others stay allowed.
+ * @returns The mutable grant and the access that consults it on every question.
+ */
+function withdrawable(covers: Coverage = everyRequest) {
+  const grant = {
+    allowed: true,
+  };
+
+  const permissions: Access = {
+    ...access,
+
+    /** Answer from the current grant rather than from the one that started the read. */
+    allow: (_, need, route) =>
+      Effect.sync(
+        /** Refuse a covered request once the grant has ended. */
+        function readGrant() {
+          return grant.allowed || !covers(need, route);
+        },
+      ),
+  };
+
+  return {
+    grant,
+    permissions,
+  };
+}
+
+/** Return the exact workspace text, so that only the grant can block the item. */
+const matching = leanContext({
+  /** Attest to the bytes that retrieval verifies locally. */
+  ctx_read: async () => source,
+});
+
+const lastReads: {
+  /** Provider configuration named in the test title. */
+  name: string;
+  /** Provider bound to the retrieval. */
+  provider: Provider | undefined;
+  /** Position of the last workspace read for this configuration. */
+  reads: number;
+  /** Provenance of the item once access is restored. */
+  origin: string;
+}[] = [
+  {
+    name: "no provider",
+    provider: undefined,
+    reads: 1,
+    origin: "file",
+  },
+  {
+    name: "a matching provider",
+    provider: matching,
+    reads: 2,
+    origin: "lean-ctx",
+  },
+];
+
+it.each(lastReads)(
+  "withhold a file when its grant ends during the last read with $name",
+  /** Compare the late refusal, a denied retry and a fresh read under the restored grant. */
+  async function withholdLastRead({ provider, reads, origin }) {
+    const { grant, permissions } = withdrawable();
+
+    /** End the grant while the last read holds the file open. */
+    workspace.onRead = function endGrant() {
+      grant.allowed = workspace.reads < reads;
+    };
+
+    const withheld = await collect([file], permissions, provider);
+
+    expectBlockedRetrieval(withheld, [requiredGap("pin", "Denied")]);
+
+    expectWorkspaceReads(workspace.reads, reads);
+
+    const retry = await collect([file], permissions, provider);
+
+    expectBlockedRetrieval(retry, [requiredGap("pin", "Denied")]);
+
+    expectWorkspaceReads(workspace.reads, reads);
+
+    workspace.onRead = continueReading;
+
+    grant.allowed = true;
+
+    const restored = await collect([file], permissions, provider);
+
+    expectReleasedItems(restored, [
+      {
+        ...evidenceOf(file, source),
+        path: file.path,
+        origin,
+      },
+    ]);
+  },
+);
+
+/** A denied request must not reopen the protected file. */
+function expectWorkspaceReads(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** Describe an item from its request and independently hashed source bytes. */
+function evidenceOf(need: Need, text: string) {
+  return {
+    id: need.id,
+    required: need.required,
+    text,
+    digest: createHash("sha256").update(text).digest("hex"),
+    retrievedAt: expect.any(Number),
+    scope,
+  };
+}
+
+/** Require complete items in request order, without gaps. */
+function expectReleasedItems(observed: Awaited<ReturnType<typeof collect>>, items: object[]) {
+  expect(observed).toEqual({
+    ready: true,
+    items,
+    gaps: [],
+  });
+}
+
+const notes = Buffer.from("later notes");
+
+const laterArtifact = {
+  id: "notes",
+  kind: "artifact",
+  required: true,
+  ref: {
+    ownerId: "ACTOR-owner",
+    digest: createHash("sha256").update(notes).digest("hex"),
+  },
+} as const;
+
+/** Serve both artifacts and act while the later one is being read. */
+function readingLater(permissions: Access, duringRead: () => void): Access {
+  return {
+    ...permissions,
+
+    /** Let the scenario act before the later bytes are returned. */
+    readArtifact: (_, ref) =>
+      Effect.sync(
+        /** Select the bytes by the requested digest. */
+        function readBytes() {
+          if (ref.digest !== laterArtifact.ref.digest) {
+            return bytes;
+          }
+
+          duringRead();
+
+          return notes;
+        },
+      ),
+  };
+}
+
+/** Describe the later artifact, which stays authorized in every scenario. */
+function laterEvidence() {
+  return {
+    ...evidenceOf(laterArtifact, "later notes"),
+    origin: "artifact",
+    ref: laterArtifact.ref,
+  };
+}
+
+it.each([
+  {
+    importance: "a required",
+    required: true,
+  },
+  {
+    importance: "an optional",
+    required: false,
+  },
+])(
+  "omit $importance artifact when its grant ends during the next read",
+  /** Keep the authorized item and block readiness only for a required gap. */
+  async function omitEarlierArtifact({ required }) {
+    const { grant, permissions } = withdrawable(
+      /** Withdraw only the item that has already been read. */
+      function isEarlier(need) {
+        return need.id === artifact.id;
+      },
+    );
+
+    const earlier = {
+      ...artifact,
+      required,
+    };
+
+    const result = await collect(
+      [earlier, laterArtifact],
+      readingLater(
+        permissions,
+        /** End the first grant while the second artifact is loading. */
+        function endGrant() {
+          grant.allowed = false;
+        },
+      ),
+    );
+
+    expectPartialRelease(result, {
+      ready: !required,
+      items: [laterEvidence()],
+      gaps: [
+        {
+          id: "report",
+          required,
+          reason: "Denied",
+        },
+      ],
+    });
+
+    expectProtectedTextHidden(JSON.stringify(result), "protected text");
+
+    expectArtifactDigestHidden(JSON.stringify(result), digest);
+  },
+);
+
+/** Compare the entire result so that no revoked field can remain unnoticed. */
+function expectPartialRelease(observed: unknown, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+it.each([
+  {
+    name: "the provider grant",
+    revoked: "provider",
+  },
+  {
+    name: "the search grant",
+    revoked: "ripgrep",
+  },
+])(
+  "withhold earlier literal hits when $name ends during the next read",
+  /** One remaining route must not release hits that also needed the other. */
+  async function withholdEarlierHits({ revoked }) {
+    const { grant, permissions } = withdrawable(
+      /** Withdraw one of the two routes behind the search. */
+      function isRevokedRoute(_, route) {
+        return route === revoked;
+      },
+    );
+
+    let requests = 0;
+
+    const result = await collect(
+      [literal, laterArtifact],
+      readingLater(
+        permissions,
+        /** End the route's grant after the search has finished. */
+        function endGrant() {
+          grant.allowed = false;
+        },
+      ),
+      leanContext({
+        /** Count provider requests to detect a repeated or alternative read. */
+        async ctx_read() {
+          requests++;
+
+          return source;
+        },
+      }),
+    );
+
+    expectPartialRelease(result, {
+      ready: false,
+      items: [laterEvidence()],
+      gaps: [requiredGap("hits", "Denied")],
+    });
+
+    expectProviderRequests(requests, 1);
+
+    expectWorkspaceReads(workspace.reads, 2);
+  },
+);
+
+it(
+  "withhold earlier caller lines when the provider grant ends during the next read",
+  /** Caller lines rely on the provider alone, so losing that route must withhold them. */
+  async function withholdEarlierCallers() {
+    const { grant, permissions } = withdrawable(
+      /** Withdraw the only route behind the caller lines. */
+      function isProviderRoute(_, route) {
+        return route === "provider";
+      },
+    );
+
+    let requests = 0;
+
+    const result = await collect(
+      [callers, laterArtifact],
+      readingLater(
+        permissions,
+        /** End the grant after the caller lines have been verified. */
+        function endGrant() {
+          grant.allowed = false;
+        },
+      ),
+      leanContext({
+        /** Reject a file read, which cannot establish caller coverage. */
+        ctx_read: async () => {
+          throw Error("Unexpected file read");
+        },
+
+        /** Attest complete coverage and count requests to detect a repeated one. */
+        ctx_callgraph: async () => {
+          requests++;
+
+          return {
+            complete: true,
+            root,
+            snapshot: scope.snapshot,
+            path: file.path,
+            symbol: callers.symbol,
+            digest: createHash("sha256").update(source).digest("hex"),
+            lines: [1, 3],
+          };
+        },
+      }),
+    );
+
+    expectPartialRelease(result, {
+      ready: false,
+      items: [laterEvidence()],
+      gaps: [requiredGap("calls", "Denied")],
+    });
+
+    expectProviderRequests(requests, 1);
+  },
+);
+
+it(
+  "withhold an item whose grant ends while an earlier one is confirmed",
+  /** The final answers arrive one at a time, so each item depends on its own answer. */
+  async function withholdDuringConfirmation() {
+    let questions = 0;
+
+    const permissions: Access = {
+      ...access,
+
+      /** End the later grant with the final question about the earlier artifact. */
+      allow: (_, need) =>
+        Effect.sync(
+          /** Ask twice while reading each artifact and once more before release. */
+          function answerInOrder() {
+            questions++;
+
+            return need.id === artifact.id || questions < 5;
+          },
+        ),
+    };
+
+    const result = await collect(
+      [artifact, laterArtifact],
+      readingLater(permissions, continueReading),
+    );
+
+    expectPartialRelease(result, {
+      ready: false,
+      items: [
+        {
+          ...evidenceOf(artifact, "protected text"),
+          origin: "artifact",
+          ref: artifact.ref,
+        },
+      ],
+      gaps: [requiredGap("notes", "Denied")],
+    });
+  },
+);
+
+it(
+  "confirm the request that was read after its provider rewrites it",
+  /** A provider keeps its request and later points it at a permitted file. */
+  async function confirmOriginalRequest() {
+    const { grant, permissions } = withdrawable(
+      /** Protect only the path that the first request read. */
+      function isProtectedPath(need) {
+        return need.kind === "file" && need.path === file.path;
+      },
+    );
+
+    writeFileSync(join(root, "public.ts"), source);
+
+    const received: object[] = [];
+
+    const result = await collect(
+      [
+        {
+          ...file,
+        },
+        {
+          ...file,
+          id: "open",
+          path: "public.ts",
+        },
+      ],
+      permissions,
+      {
+        name: "retaining",
+        /** Rewrite the first request while answering the second. */
+        async fetch(_, request) {
+          const [first] = received;
+
+          if (first) {
+            Object.assign(first, {
+              path: "public.ts",
+            });
+
+            grant.allowed = false;
+          }
+
+          received.push(request);
+
+          return {
+            text: source,
+          };
+        },
+      },
+    );
+
+    expectPartialRelease(result, {
+      ready: false,
+      items: [
+        {
+          ...evidenceOf(file, source),
+          id: "open",
+          path: "public.ts",
+          origin: "retaining",
+        },
+      ],
+      gaps: [requiredGap("pin", "Denied")],
+    });
+  },
+);
+
+it(
+  "keep the recipient when a provider rewrites the scope",
+  /** Another actor's grant must not open an artifact that is read later. */
+  async function keepRecipient() {
+    const permissions: Access = {
+      ...access,
+
+      /** Reserve the artifact for another actor. */
+      allow: (recipient, need) =>
+        Effect.succeed(need.id !== artifact.id || recipient.actorId === "ACTOR-b"),
+    };
+
+    const result = await collect([file, artifact], permissions, {
+      name: "rewriting",
+      /** Try to become the other actor before the artifact is requested. */
+      async fetch(recipient) {
+        Reflect.set(recipient, "actorId", "ACTOR-b");
+
+        return {
+          text: source,
+        };
+      },
+    });
+
+    expectPartialRelease(result, {
+      ready: false,
+      items: [
+        {
+          ...evidenceOf(file, source),
+          path: file.path,
+          origin: "rewriting",
+        },
+      ],
+      gaps: [requiredGap("report", "Denied")],
+    });
+  },
+);
+
+it(
+  "treat a policy failure before release as a denial without its details",
+  /** The policy answers during the read and fails when asked again. */
+  async function hidePolicyFailure() {
+    let isReachable = true;
+
+    /** Lose the policy service while the file is open. */
+    workspace.onRead = function losePolicy() {
+      isReachable = false;
+    };
+
+    const result = await collect([file], {
+      ...access,
+
+      /** Fail with a private message once the service is lost. */
+      allow: () =>
+        Effect.suspend(
+          /** Consult the service at the moment of the question. */
+          function askPolicy() {
+            return isReachable ? Effect.succeed(true) : Effect.fail(Error("private policy detail"));
+          },
+        ),
+    });
+
+    expectBlockedRetrieval(result, [requiredGap("pin", "Denied")]);
+  },
+);
+
+it(
+  "deny a different recipient before reading or contacting the provider",
+  /** A grant for one actor never covers another in the same workspace. */
+  async function denyOtherRecipient() {
+    let requests = 0;
+
+    const permissions: Access = {
+      ...access,
+      /** Allow only the actor for whom the grant was issued. */
+      allow: (recipient) => Effect.succeed(recipient.actorId === "ACTOR-a"),
+    };
+
+    scope = {
+      ...scope,
+      actorId: "ACTOR-b",
+    };
+
+    const result = await collect(
+      [file, literal, artifact],
+      permissions,
+      leanContext({
+        /** Count any request made for the unauthorized actor. */
+        async ctx_read() {
+          requests++;
+
+          return source;
+        },
+      }),
+    );
+
+    expectBlockedRetrieval(result, [
+      requiredGap("pin", "Denied"),
+      requiredGap("hits", "Denied"),
+      requiredGap("report", "Denied"),
+    ]);
+
+    expectProviderRequests(requests, 0);
+
+    expectWorkspaceReads(workspace.reads, 0);
   },
 );
 

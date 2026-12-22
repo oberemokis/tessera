@@ -477,6 +477,21 @@ function lacksCallerProvider(need: Repository, provider?: Provider) {
   return !provider && need.kind === "callers";
 }
 
+/**
+ * Tie evidence to every grant it relied on, so that release can ask for them again.
+ * @param item - Verified evidence that is not yet disclosed.
+ * @param need - Request as it was read, which a provider can no longer change.
+ * @param routes - Grants checked while reading, in the order they were checked.
+ * @returns The evidence with the questions that decide its release.
+ */
+function hold<Item>(item: Item, need: Need, routes: readonly Route[]) {
+  return {
+    item,
+    need,
+    routes,
+  };
+}
+
 /** Bind repository grants and transport once, never a previous request's authorization. */
 function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
   /** A provider lookup can outlive a grant or an entire source revision. */
@@ -494,19 +509,24 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
   });
 
   /** Authorize the requested source before reading it and revalidate it after a provider call. */
-  const acquire = Effect.fn(function* (scope: ContextScope, need: Need & Repository) {
-    const fallback = localRoute(need);
+  const acquire = Effect.fn(function* (scope: ContextScope, request: Need & Repository) {
+    const fallback = localRoute(request);
 
-    if (lacksCallerProvider(need, provider)) {
+    if (lacksCallerProvider(request, provider)) {
       return yield* Effect.fail("Coverage" as const);
     }
 
-    yield* authorize(access, scope, need, provider ? "provider" : fallback);
+    yield* authorize(access, scope, request, provider ? "provider" : fallback);
 
     // Reject invalid local paths before disclosing the request to a provider.
-    const local = yield* source(scope.root, need.path);
+    const local = yield* source(scope.root, request.path);
 
-    const reply = provider ? yield* answer(provider, scope, need) : undefined;
+    const reply = provider ? yield* answer(provider, scope, request) : undefined;
+
+    // The provider may have changed the request and can still hold it. Bind every later check to a copy.
+    const need = {
+      ...request,
+    };
 
     const route = chooseRoute(need, reply);
     if (route === "denied") {
@@ -523,6 +543,7 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
     }
 
     return {
+      need,
       local,
       reply,
       route,
@@ -542,32 +563,29 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
     >,
     local: ReturnType<typeof material>,
   ) {
-    const { path } = need;
-
-    // The provider may have changed the request. Bind the operation before checking its grant.
-    if (need.kind === "file") {
-      if (provider) {
-        yield* authorize(access, scope, need, "file");
-      }
-
-      return fileEvidence(local, path, "file");
-    }
-
-    const { query } = need;
+    const route = localRoute(need);
 
     // Even an attested file does not grant permission to search its contents.
     if (provider) {
-      yield* authorize(access, scope, need, "ripgrep");
+      yield* authorize(access, scope, need, route);
     }
 
-    const text = yield* literal(local.text, query);
+    const routes: readonly Route[] = provider ? ["provider", route] : [route];
 
-    return lineEvidence("ripgrep", text, local.digest, path);
+    if (need.kind === "file") {
+      return hold(fileEvidence(local, need.path, "file"), need, routes);
+    }
+
+    const text = yield* literal(local.text, need.query);
+
+    return hold(lineEvidence("ripgrep", text, local.digest, need.path), need, routes);
   }
 
   /** Read under a live grant and accept only evidence about the verified source. */
-  const read = Effect.fn(function* (scope: ContextScope, need: Need & Repository) {
-    const { local, reply, route, fallback } = yield* acquire(scope, need);
+  const read = Effect.fn(function* (scope: ContextScope, request: Need & Repository) {
+    const { need, local, reply, route, fallback } = yield* acquire(scope, request);
+
+    const origin = provider?.name ?? fallback;
 
     if (need.kind === "callers") {
       if (!reply) {
@@ -576,7 +594,7 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
 
       const text = yield* callerLines(scope, need, local, reply);
 
-      return lineEvidence(provider?.name ?? fallback, text, local.digest, need.path);
+      return hold(lineEvidence(origin, text, local.digest, need.path), need, ["provider"]);
     }
 
     if (route === "provider") {
@@ -585,7 +603,7 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
       }
 
       if (need.kind === "file") {
-        return fileEvidence(local, need.path, provider?.name ?? fallback);
+        return hold(fileEvidence(local, need.path, origin), need, ["provider"]);
       }
     }
 
@@ -596,6 +614,18 @@ function createRepositoryReader<R>(access: Access<R>, provider?: Provider) {
     read,
   };
 }
+
+/** Evidence that was read successfully but is not yet disclosed. */
+type HeldEvidence = ReturnType<
+  typeof hold<
+    /** Text of a complete file or a stored artifact. */
+    | ReturnType<typeof fileEvidence>
+    /** Selected lines of a verified file. */
+    | ReturnType<typeof lineEvidence>
+    /** Stored artifact together with its reference. */
+    | Effect.Success<ReturnType<typeof artifact>>
+  >
+>;
 
 /** Bind repository access and recheck artifact grants after reading the bytes. */
 function createResolver<R>(access: Access<R>, provider?: Provider) {
@@ -614,11 +644,21 @@ function createResolver<R>(access: Access<R>, provider?: Provider) {
     // Access can be revoked while the artifact store is reading the bytes.
     yield* authorize(access, scope, need, "artifact");
 
+    return hold(item, need, ["artifact"]);
+  });
+
+  /** One lost route withholds the item, even if another could still read the same source. */
+  const release = Effect.fn(function* (scope: ContextScope, { item, need, routes }: HeldEvidence) {
+    for (const route of routes) {
+      yield* authorize(access, scope, need, route);
+    }
+
     return item;
   });
 
   return {
     resolve,
+    release,
   };
 }
 
@@ -631,12 +671,45 @@ function retrievalGap(id: string, required: boolean, reason: Gap) {
   };
 }
 
-/** Evidence returned before adding the request identity and collection time. */
-type ResolvedEvidence = Effect.Success<ReturnType<ReturnType<typeof createResolver>["resolve"]>>;
+/** Request for one stored artifact, which needs no provider and only its own grant. */
+type ArtifactNeed = Extract<
+  Need,
+  {
+    /** Exclude repository requests, whose routes depend on the provider's reply. */
+    kind: "artifact";
+  }
+>;
+
+/**
+ * Ask again about artifacts that are already in a packet, without reading them.
+ * @param scope - Recipient the packet was built for.
+ * @param needs - Artifact requests behind the packet.
+ * @param access - Live policy, asked once per artifact in request order.
+ * @returns A `Denied` gap for each artifact whose grant has ended. Empty when all may be released.
+ */
+export function revokedArtifacts<R>(
+  scope: ContextScope,
+  needs: readonly ArtifactNeed[],
+  access: Access<R>,
+) {
+  return Effect.gen(function* () {
+    const gaps: ReturnType<typeof retrievalGap>[] = [];
+
+    for (const need of needs) {
+      const grant = yield* Effect.result(authorize(access, scope, need, "artifact"));
+
+      if (grant._tag === "Failure") {
+        gaps.push(retrievalGap(need.id, need.required, grant.failure));
+      }
+    }
+
+    return gaps;
+  });
+}
 
 /** Preserve source provenance alongside the request identity captured before retrieval. */
 function collectedEvidence(
-  evidence: ResolvedEvidence,
+  evidence: HeldEvidence["item"],
   id: string,
   required: boolean,
   retrievedAt: number,
@@ -660,26 +733,50 @@ export function retrieve<R>(
 ) {
   /** Collect scoped items with millisecond timestamps; only required gaps block readiness. */
   return Effect.gen(function* () {
-    const { resolve } = createResolver(access, provider);
+    const { resolve, release } = createResolver(access, provider);
+
+    // The provider receives this object and must not be able to change who the context is for.
+    const recipient = Object.freeze({
+      ...scope,
+    });
+
+    /** Read one request without disclosing it, since a later read can outlast its grant. */
+    const collect = Effect.fn(function* (need: Need) {
+      // Keep the identity first, because a provider can rewrite the request.
+      const { id, required } = need;
+
+      const evidence = yield* Effect.result(resolve(recipient, need));
+
+      const retrievedAt = yield* Clock.currentTimeMillis;
+
+      return {
+        id,
+        required,
+        evidence,
+        retrievedAt,
+      };
+    });
+
+    const collected = yield* Effect.forEach(needs, collect);
 
     const items = [];
 
     const gaps: ReturnType<typeof retrievalGap>[] = [];
 
-    for (const need of needs) {
-      const { id, required } = need;
+    // All reads are finished. From here on only the policy can keep an item waiting.
+    for (const { id, required, evidence, retrievedAt } of collected) {
+      const released = yield* Effect.fromResult(evidence).pipe(
+        Effect.flatMap((held) => release(recipient, held)),
+        Effect.result,
+      );
 
-      const result = yield* Effect.result(resolve(scope, need));
-
-      if (result._tag === "Failure") {
-        gaps.push(retrievalGap(id, required, result.failure));
+      if (released._tag === "Failure") {
+        gaps.push(retrievalGap(id, required, released.failure));
 
         continue;
       }
 
-      const retrievedAt = yield* Clock.currentTimeMillis;
-
-      items.push(collectedEvidence(result.success, id, required, retrievedAt, scope));
+      items.push(collectedEvidence(released.success, id, required, retrievedAt, recipient));
     }
 
     /** Missing optional context does not block the stage. */

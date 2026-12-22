@@ -58,6 +58,17 @@ export const migrateContinuity = Effect.gen(function* () {
 });
 
 /**
+ * Ask the live policy about a private stream without reading it.
+ * @param allow - Policy for the requested execution.
+ * @param scope - Current actor, role and execution coordinates.
+ * @param action - Restore request or the proposed event.
+ * @returns An effect that fails with InvalidHandoff unless the policy answered exactly `true`.
+ */
+export function authorizeHistory(allow: Authority, scope: Scope, action: Parameters<Authority>[1]) {
+  return allow(scope, action) === true ? Effect.void : invalid;
+}
+
+/**
  * Check the live grant before replaying a private stream.
  * @param allow - Policy for the requested execution.
  * @param scope - Current actor, role and execution coordinates.
@@ -65,9 +76,7 @@ export const migrateContinuity = Effect.gen(function* () {
  * @returns The replayed handoff or a failure without its private content.
  */
 function* readAuthorizedHistory(allow: Authority, scope: Scope, action: Parameters<Authority>[1]) {
-  const permission = allow(scope, action) === true ? Effect.void : invalid;
-
-  yield* permission;
+  yield* authorizeHistory(allow, scope, action);
 
   return yield* history(scope);
 }

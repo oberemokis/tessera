@@ -104,6 +104,14 @@ const access = {
   readArtifact,
 };
 
+/** Decide separately about the private history and the artifacts it cites. */
+type Grants = {
+  /** Allow restoring the private history. */
+  history: boolean;
+  /** Allow reading and releasing stored artifacts. */
+  artifact: boolean;
+};
+
 /** Start the owner's test execution with an expected version of zero. */
 function start() {
   const command = {
@@ -719,6 +727,179 @@ postgresSuite(
     /** Recovery reports stale context instead of returning a ready packet. */
     function expectStaleRecovery(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
+    }
+
+    /** Settle the first operation so that recovery has to quote one stored artifact. */
+    async function settleWithEvidence(text: string) {
+      await save(1, begin);
+
+      const ref = await database().runPromise(storeArtifact(owner, Buffer.from(text), 60));
+
+      await save(2, {
+        kind: "settle",
+        operation: begin.operation,
+        outcome: "passed",
+        ref,
+      });
+    }
+
+    /**
+     * Build policies whose grants can end between two steps of one recovery.
+     * @param onHistory - Runs whenever recovery asks about the history, with the count so far.
+     * @param onArtifact - Runs whenever recovery asks about an artifact, with the same count.
+     * @returns Mutable grants, both policies and the number of artifact reads.
+     */
+    function endingGrants(
+      onHistory: (grant: Grants, histories: number) => void,
+      onArtifact: (grant: Grants, histories: number) => void,
+    ) {
+      const grant: Grants = {
+        history: true,
+        artifact: true,
+      };
+
+      const observed = {
+        histories: 0,
+        reads: 0,
+      };
+
+      /** Answer from the current grant, then let the scenario change the others. */
+      function authority() {
+        observed.histories++;
+
+        const answer = grant.history;
+
+        onHistory(grant, observed.histories);
+
+        return answer;
+      }
+
+      const policy: typeof access = {
+        /** Answer from the current grant, then let the scenario change the others. */
+        allow: () =>
+          Effect.sync(
+            /** Read the grant before the scenario's change applies. */
+            function readGrant() {
+              const answer = grant.artifact;
+
+              onArtifact(grant, observed.histories);
+
+              return answer;
+            },
+          ),
+
+        /** Count reads to show that a final check never loads the artifact again. */
+        readArtifact: (who, ref) => {
+          observed.reads++;
+
+          return readArtifact(who, ref);
+        },
+      };
+
+      return {
+        grant,
+        observed,
+        authority,
+        policy,
+      };
+    }
+
+    /** Leave every grant as it is. */
+    function keepGrants() {}
+
+    test(
+      "block recovery when an artifact grant ends during the last history read",
+      /** The packet is already assembled, so only a later question can notice the lost grant. */
+      async function blockLateArtifactRevocation() {
+        await settleWithEvidence("verified route");
+
+        let isEnding = true;
+
+        const { grant, observed, authority, policy } = endingGrants(
+          /** End the artifact grant when the second history read begins. */
+          function endArtifactGrant(grants, histories) {
+            if (isEnding && histories === 2) {
+              grants.artifact = false;
+            }
+          },
+          keepGrants,
+        );
+
+        const recovery = recover(plan, authority, policy);
+
+        const revoked = await database().runPromise(recovery);
+
+        expectWithheldRecovery(revoked, {
+          ready: false,
+          gaps: [
+            {
+              id: begin.operation,
+              required: true,
+              reason: "Denied",
+            },
+          ],
+        });
+
+        expectArtifactReads(observed.reads, 1);
+
+        isEnding = false;
+
+        grant.artifact = true;
+
+        const restored = await database().runPromise(recovery);
+
+        expectReadyPacket(restored, true);
+
+        expectRecoveredEvidence(restored, 3, [
+          {
+            id: begin.operation,
+            text: "verified route",
+          },
+        ]);
+      },
+    );
+
+    test(
+      "fail recovery when the history grant ends during the last artifact check",
+      /** The packet quotes private history, so its own grant decides last. */
+      async function failLateHistoryRevocation() {
+        await settleWithEvidence("verified route");
+
+        const { authority, policy } = endingGrants(
+          keepGrants,
+          /** End the history grant once both history reads are over. */
+          function endHistoryGrant(grants, histories) {
+            if (histories === 2) {
+              grants.history = false;
+            }
+          },
+        );
+
+        await expectHandoffFailure(
+          database().runPromise(recover(plan, authority, policy)),
+          "InvalidHandoff",
+        );
+      },
+    );
+
+    /** Compare the whole result so that no part of the packet can remain unnoticed. */
+    function expectWithheldRecovery(observed: unknown, expected: object) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Confirming access must not load the artifact again. */
+    function expectArtifactReads(observed: number, expected: number) {
+      expect(observed).toBe(expected);
+    }
+
+    /** Compare the version and the evidence that the next session would receive. */
+    function expectRecoveredEvidence(
+      observed: Extract<Recovery, Record<"ready", true>>,
+      version: number,
+      evidence: object[],
+    ) {
+      expect(observed.version).toBe(version);
+      expect(JSON.parse(observed.payload).evidence).toEqual(evidence);
     }
 
     test(

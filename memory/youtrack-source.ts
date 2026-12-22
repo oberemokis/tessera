@@ -290,7 +290,12 @@ function checkedRead<R>(
       .read(scope, Object.freeze(query))
       .pipe(Effect.mapError(markReadUnavailable));
 
-    return yield* verify(scope, query, receipt, started);
+    const verified = yield* verify(scope, query, receipt, started);
+
+    // Access can end during the read, and a caller may use this result without the brief's final check.
+    yield* authorize;
+
+    return verified;
   });
 }
 

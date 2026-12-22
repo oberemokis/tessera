@@ -585,6 +585,188 @@ function expectBlockedPacket(observed: Awaited<ReturnType<typeof run>>, gap: obj
   expect(observed).not.toHaveProperty("payload");
 }
 
+/** Hash fixture text independently of the retrieval that reports its digest. */
+function digestOf(text: string) {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/**
+ * End the grant for the private note while the report is still being read.
+ * @returns The mutable grant and the access that consults it on every question.
+ */
+function endingDuringReport() {
+  const grant = {
+    allowed: true,
+    ends: true,
+  };
+
+  /** End the grant only after the later item's bytes were requested. */
+  function endGrant(requested: string) {
+    if (grant.ends && requested === digestOf("verified report")) {
+      grant.allowed = false;
+    }
+  }
+
+  const permissions: Access = {
+    /** Answer from the current grant rather than from the one that started the read. */
+    allow: (_, need) =>
+      Effect.sync(
+        /** Keep every item except the private note authorized. */
+        function readGrant() {
+          return grant.allowed || need.id !== "private";
+        },
+      ),
+
+    /** Return the stored bytes after the scenario has had its chance to act. */
+    readArtifact: (who, ref) =>
+      Effect.suspend(
+        /** Act once the read has started. */
+        function readDuringRevocation() {
+          endGrant(ref.digest);
+
+          return access.readArtifact(who, ref);
+        },
+      ),
+  };
+
+  return {
+    grant,
+    permissions,
+  };
+}
+
+/** Describe the manifest entry for a text artifact in this fixture. */
+function referenceTo(id: string, text: string, required: boolean) {
+  const digest = digestOf(text);
+
+  return {
+    id,
+    required,
+    origin: "artifact",
+    digest,
+    ref: {
+      ownerId: "ACTOR-dev",
+      digest,
+    },
+    retrievedAt: expect.any(Number),
+    scope,
+  };
+}
+
+/** Compare the evidence sent to the agent and its private provenance in full. */
+function expectAssembledEvidence(
+  observed: Awaited<ReturnType<typeof run>>,
+  expected: {
+    /** Evidence allowed on the wire, in delivery order. */
+    evidence: object[];
+    /** Provenance kept in the manifest, in request order. */
+    references: object[];
+    /** Inputs reported as missing from the packet. */
+    omitted: object[];
+  },
+) {
+  if (!observed.ready) {
+    throw Error(JSON.stringify(observed.gaps));
+  }
+
+  const { evidence: sent } = JSON.parse(observed.payload);
+
+  const { references, omitted } = observed.manifest;
+
+  expect({
+    evidence: sent,
+    references,
+    omitted,
+  }).toEqual(expected);
+}
+
+/** Find no trace of the private note in the payload, manifest or diagnostics. */
+function expectNoPrivateNote(observed: Awaited<ReturnType<typeof run>>) {
+  const released = JSON.stringify(observed);
+
+  expect(released).not.toContain("restricted notes");
+  expect(released).not.toContain(digestOf("restricted notes"));
+}
+
+it(
+  "block the packet when a required item is revoked during a later read",
+  /** The earlier item was read successfully but may no longer be used. */
+  async function blockRevokedRequirement() {
+    const { grant, permissions } = endingDuringReport();
+
+    const plan = {
+      ...base,
+      needs: [privateNote, evidence],
+    };
+
+    const revoked = await Effect.runPromise(assemble(plan, permissions));
+
+    expectBlockedPacket(revoked, {
+      id: "private",
+      required: true,
+      reason: "Denied",
+    });
+
+    grant.ends = false;
+
+    grant.allowed = true;
+
+    const restored = await Effect.runPromise(assemble(plan, permissions));
+
+    expectAssembledEvidence(restored, {
+      evidence: [
+        {
+          id: "private",
+          text: "restricted notes",
+        },
+        {
+          id: "report",
+          text: "verified report",
+        },
+      ],
+      references: [
+        referenceTo("private", "restricted notes", true),
+        referenceTo("report", "verified report", true),
+      ],
+      omitted: [],
+    });
+  },
+);
+
+it(
+  "omit an optional item revoked during a later read without its provenance",
+  /** The packet stays ready but must not mention what the recipient lost. */
+  async function omitRevokedOption() {
+    const { permissions } = endingDuringReport();
+
+    const plan = {
+      ...base,
+      needs: [item("private", "restricted notes", false), evidence],
+    };
+
+    const result = await Effect.runPromise(assemble(plan, permissions));
+
+    expectAssembledEvidence(result, {
+      evidence: [
+        {
+          id: "report",
+          text: "verified report",
+        },
+      ],
+      references: [referenceTo("report", "verified report", true)],
+      omitted: [
+        {
+          id: "private",
+          required: false,
+          reason: "Denied",
+        },
+      ],
+    });
+
+    expectNoPrivateNote(result);
+  },
+);
+
 /** Supply two ordered pins with metadata that must stay on the host. */
 function privatePins() {
   return [

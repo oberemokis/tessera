@@ -1,8 +1,13 @@
 import { Effect } from "effect";
-import { createHistoryReader, type restore, type Authority } from "./continuity.ts";
+import {
+  authorizeHistory,
+  createHistoryReader,
+  type restore,
+  type Authority,
+} from "./continuity.ts";
 import { current } from "./handoff.ts";
-import { assemble, type Plan } from "./packet.ts";
-import type { Access, Provider } from "./retrieval.ts";
+import { assemble, blocked, type Plan } from "./packet.ts";
+import { revokedArtifacts, type Access, type Provider } from "./retrieval.ts";
 
 /** Supply an authorization scope and plan settings without pins or evidence requests. */
 type Resume = Omit<
@@ -167,7 +172,7 @@ function recoveredContext(
 export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, provider?: Provider) {
   const read = createHistoryReader(allow);
 
-  /** Rebuild the session unless operations await reconciliation, assembly fails, or the version changes. */
+  /** Rebuild the session unless work awaits reconciliation, assembly fails, the version changes or access ends. */
   return Effect.gen(function* () {
     const state = yield* read(plan.scope);
 
@@ -188,6 +193,15 @@ export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, pr
     if (latest.version !== version) {
       return stalePacket();
     }
+
+    // An artifact grant can end during the history read above, after assembly asked about it.
+    const revoked = yield* revokedArtifacts(plan.scope, packet.plan.needs, access);
+    if (revoked.length > 0) {
+      return blocked(revoked);
+    }
+
+    // The packet also quotes the private history. This answer is synchronous, so nothing follows it.
+    yield* authorizeHistory(allow, plan.scope, "restore");
 
     return recoveredContext(result, version, revision, packet.outstanding);
   });

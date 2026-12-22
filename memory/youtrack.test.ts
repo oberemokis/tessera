@@ -3,7 +3,7 @@ import { Clock, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { createHash } from "node:crypto";
 import { youTrackBrief } from "./youtrack.ts";
-import type { YouTrackQuery, YouTrackSource } from "./youtrack-source.ts";
+import { bind, type YouTrackQuery, type YouTrackSource } from "./youtrack-source.ts";
 import type { Reading } from "./task-brief.ts";
 
 /** Inspect a comment by its position in the brief. */
@@ -484,26 +484,36 @@ it.effect(
       function* verifyReviewedBrief() {
         const f = fixture();
 
-        const draft = yield* youTrackBrief(request, f.source);
-
-        expectDraftNotReady(draft.ready, false);
-
-        const brief = yield* youTrackBrief(request, f.source, {
-          version: draft.version,
-          entries: readings,
-        });
-
-        expectReviewedBriefReady(brief.ready, true);
-
-        checkIssue(brief, f);
-
-        checkComments(brief, f);
-
-        checkReview(brief, f);
+        yield* verifyCitedBrief(f, f.source);
       },
     );
   },
 );
+
+/**
+ * Collect and review the sample issue, then compare every cited part with it.
+ * @param f - Issue and comments that the brief must cite.
+ * @param source - Source under test, which reads the same fixture.
+ * @returns An effect that fails the test if the brief is incomplete or misattributed.
+ */
+const verifyCitedBrief = Effect.fn(function* (f: Fixture, source: YouTrackSource) {
+  const draft = yield* youTrackBrief(request, source);
+
+  expectDraftNotReady(draft.ready, false);
+
+  const brief = yield* youTrackBrief(request, source, {
+    version: draft.version,
+    entries: readings,
+  });
+
+  expectReviewedBriefReady(brief.ready, true);
+
+  checkIssue(brief, f);
+
+  checkComments(brief, f);
+
+  checkReview(brief, f);
+});
 
 /** The fully reviewed brief is ready for a decision. */
 function expectReviewedBriefReady(observed: boolean, expected: boolean) {
@@ -1239,6 +1249,109 @@ function expectSingleAccountMismatchRead(observed: readonly YouTrackQuery[], exp
   expect(observed).toHaveLength(expected);
 }
 
+/** Describe one read that a caller can make without collecting a brief. */
+type BoundRead = {
+  /** Name the read in the test title. */
+  readonly label: string;
+
+  /** Query that ends the grant once the source has answered it. */
+  readonly kind: YouTrackQuery["kind"];
+
+  /** Select the read from a bound reader. */
+  readonly select: (reader: BoundReader) => BoundReader["header"];
+
+  /** Select the wire data that an authorized caller receives. */
+  readonly data: (f: Fixture) => unknown;
+};
+
+/** Reader bound to one issue, without the brief's final access check. */
+type BoundReader = Effect.Success<ReturnType<typeof bind<never>>>;
+
+it.effect.each<BoundRead>([
+  {
+    label: "issue header",
+    kind: "issue",
+
+    /** Read the issue once. */
+    select: (reader) => reader.header,
+
+    /** Expect the complete issue record. */
+    data: (f) => f.task,
+  },
+  {
+    label: "comment page",
+    kind: "comments",
+
+    /** Read the page that holds the first comment. */
+    select: (reader) => reader.page(0),
+
+    /** Expect the first comment alone. */
+    data: (f) => f.comments.slice(0, 1),
+  },
+])(
+  "withhold the $label when access ends during its read",
+  /** Compare the late refusal, a denied retry and brief, then a read and brief under restored access. */
+  function withholdBoundRead({ kind, select, data }) {
+    return Effect.gen(
+      /** End access inside one read, then restore it for a fresh one. */
+      function* verifyBoundRead() {
+        const f = fixture();
+
+        let isEnding = true;
+
+        const source = afterRead(
+          f,
+          /** End access once the source has produced the selected result. */
+          function endAccess(query) {
+            if (isEnding && query.kind === kind) {
+              f.state.allowed = false;
+            }
+          },
+        );
+
+        const read = select(yield* bind(request, source));
+
+        expectBriefFailure(yield* Effect.flip(read), "Denied");
+
+        expectSourceReads(f.calls, 1);
+
+        expectBriefFailure(yield* Effect.flip(read), "Denied");
+
+        expectSourceReads(f.calls, 1);
+
+        f.state.allowed = true;
+
+        expectBriefFailure(yield* Effect.flip(youTrackBrief(request, source)), "Denied");
+
+        f.state.allowed = true;
+
+        isEnding = false;
+
+        const expected = data(f);
+
+        expectVerifiedRead(yield* read, {
+          data: expected,
+          hash: hash(expected),
+          bytes: Buffer.byteLength(JSON.stringify(expected)),
+          observedAt: yield* Clock.currentTimeMillis,
+        });
+
+        yield* verifyCitedBrief(f, source);
+      },
+    );
+  },
+);
+
+/** A denied retry must not reach the source again. */
+function expectSourceReads(observed: readonly YouTrackQuery[], expected: number) {
+  expect(observed).toHaveLength(expected);
+}
+
+/** Compare the whole result with the fixture's own data, hash and clock. */
+function expectVerifiedRead(observed: unknown, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
 it.effect(
   "do not expose cached data after revocation on the final issue check",
   /** Withhold cached data when access ends after the final issue read. */
@@ -1269,6 +1382,51 @@ it.effect(
         const cachedBriefDenied = yield* Effect.flip(youTrackBrief(request, source));
 
         expectBriefFailure(cachedBriefDenied, "Denied");
+      },
+    );
+  },
+);
+
+it.effect(
+  "withhold the brief when access ends after its last read was confirmed",
+  /** Only the brief's own final check can notice a grant that ends after the last read. */
+  function withholdConfirmedBrief() {
+    return Effect.gen(
+      /** Let the third issue read pass both of its checks, then end access. */
+      function* verifyFinalBriefCheck() {
+        const f = fixture();
+
+        let issues = 0;
+
+        const counted = afterRead(
+          f,
+          /** Count issue reads to recognize the last one of an undisturbed brief. */
+          function countIssueReads(query) {
+            if (query.kind === "issue") {
+              issues++;
+            }
+          },
+        );
+
+        const source: YouTrackSource = {
+          ...counted,
+          /** Confirm the third issue read, then deny every later question. */
+          authorize: () =>
+            Effect.sync(
+              /** Answer from the current grant before ending it. */
+              function confirmThenDeny() {
+                const answer = f.state.allowed;
+
+                if (issues === 3) {
+                  f.state.allowed = false;
+                }
+
+                return answer;
+              },
+            ),
+        };
+
+        expectBriefFailure(yield* Effect.flip(youTrackBrief(request, source)), "Denied");
       },
     );
   },

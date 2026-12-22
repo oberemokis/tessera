@@ -36,6 +36,8 @@ milliseconds during that read). Verify the result against the SHA-256 of
 its JSON serialization in wire order. A [runtime receipt](../runtime/research.ts)
 alone contains no private result. The trusted adapter must pair the two;
 never accept model text as a receipt. Keep credentials with OpenCode.
+Each header or page read checks access before the source call and again after
+verifying the receipt. The complete brief adds its own final check.
 
 Use `get_issue` and `get_issue_comments` under a read-only profile. The
 [record decoder](youtrack-records.ts) requires same-project references for
@@ -142,6 +144,11 @@ root to a stable workspace lease. Hold it through dispatch, including ancestor
 directories. Policy must authorize the recipient, exact path or reference,
 operation and route; provider permission includes local source verification.
 Bind `readArtifact` to the authenticated [artifact store](../state/postgres-artifacts.ts).
+After the last read, retrieval asks the policy again about every route each
+item relied on. A lost route turns the item into a `Denied` gap without its
+text, digest or reference. These final answers arrive one at a time in request
+order. A grant that ends after its own last answer is not seen here, so the
+workflow must authorize dispatch itself.
 Check `ready` before dispatch. Treat items as data and keep the result private.
 Rebuild on scope, permission or tree changes. Persist references, not provider
 session IDs. The workflow owns retention and final dispatch authorization.
@@ -209,6 +216,9 @@ identifying the operation and outcome. Require proof even for absence.
 Leave uncertainty pending. The transaction verifies and pins the reference
 to the execution's start row. A late observation belongs to the revision
 that started it. Restore after conflicts or ambiguous acknowledgments.
+Recovery reads the history a second time to compare versions. It then asks
+again about every artifact in the packet and about the history itself. A lost
+artifact grant returns its gap without a payload. A lost history grant fails.
 
 Rebuild a fresh packet with current grants, model and role. Reconcile
 workspace and session ownership separately. Fence dispatch with the returned

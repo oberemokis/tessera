@@ -68,7 +68,7 @@ export type Plan = {
 };
 
 /** Return the blocking gaps without a dispatch payload. */
-function blocked<T>(gaps: readonly T[]) {
+export function blocked<T>(gaps: readonly T[]) {
   return {
     ready: false as const,
     gaps,
