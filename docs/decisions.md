@@ -172,15 +172,22 @@ package scripts. The database needs no change, because this migration adds none.
 
 ### Remaining risks
 
-- A launcher that forgets the flags in a hostile directory can hand its token to
-  foreign code. The refusal reports this mistake but cannot prevent it.
+- A launcher that forgets the flags in a hostile directory can hand its session
+  token or database password to foreign code. That code can also replace the script,
+  and then no refusal appears. A refusal reports the mistake, but silence does not
+  show that the launch was safe.
 - DBOS hashes function source when no version is set, and the two runtimes give
   different hashes. A host must set `applicationVersion`, or work in progress
   stays pending after the switch.
 - For package scripts Bun puts a `node` link in a private directory under `/tmp`.
-  Another local user can occupy that path. Bun then ignores it and the script stops
-  with `node: command not found`; the planted program never ran. A direct launch with
-  the two flags does not use the link.
+  Another local user can occupy that path. In trials on Ubuntu without Node.js, Bun
+  ignored it and the script stopped with `node: command not found`; the planted
+  program never ran. On a host that still has Node.js, package executables would run
+  on it instead. A direct launch with the two flags does not use the link.
+- Bun runs compiled code of large files from a cache in the home directory. Version
+  1.5.0 has no cache without `HOME`, but 1.3.5 used the shared `/tmp/bun`. It also
+  resolves a relative `HOME` or `XDG_CACHE_HOME` against the working directory.
+  Set absolute private paths, and check this again before changing the version.
 - Bun refuses a request with about 200 headers, Node.js with about 1,000. The
   clients send far fewer.
 - Bun implements the `node:` modules itself. Repeat the full check with PostgreSQL,
