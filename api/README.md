@@ -257,12 +257,18 @@ Write each flag with `=`, before the script. Any launcher must do the same: an M
 client configuration, an Orca command or a service unit. TypeScript launchers can
 take both flags from `launchArguments` in [launch.ts](../launch.ts).
 
+The flags do not cover the cache where Bun keeps compiled code. Give every launcher
+an absolute `HOME` that only its user can write to, and the same for
+`XDG_CACHE_HOME` if it is set. Bun resolves an empty or relative value against the
+working directory and could run compiled code planted there.
+
 The clients, the installer and the stack check refuse to use their environment if
 a flag is missing or names another file, or if the Bun version is not the pinned
 one. The terminal client then reports `invalid`. This finds a mistake but is not a
 protection: by then foreign code may already have run, or replaced the script
-altogether, and then nothing is reported. After a launch without the flags in an
-untrusted directory rotate the bearer or database password it carried.
+altogether, and then nothing is reported. After a launch in an untrusted directory
+without the flags or with an empty or relative cache path, rotate the bearer or
+database password it carried.
 
 ## Incoming MCP over stdio
 
@@ -599,7 +605,11 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    its Bun. A launcher from a Node.js release also needs both
    [launch flags](#launch-flags): replacing `node` with `bun` alone can hand its
    bearer to foreign code. To return to such a release, use `node` and remove the
-   flags. A changed Compose service recreates the container and keeps the volume.
+   flags. Unlike Node.js, Bun expands `$NAME` in the private settings file, even
+   inside single quotes. If you set your own password with a `$`, write it as `\$`
+   inside double quotes (`"pa\$word"`), which Bun and Compose read the same way.
+   Node.js keeps the backslash, so restore the old form with an old release.
+   A changed Compose service recreates the container and keeps the volume.
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact

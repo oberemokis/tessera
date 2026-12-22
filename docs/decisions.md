@@ -186,8 +186,10 @@ package scripts. The database needs no change, because this migration adds none.
   on it instead. A direct launch with the two flags does not use the link.
 - Bun runs compiled code of large files from a cache in the home directory. Version
   1.5.0 has no cache without `HOME`, but 1.3.5 used the shared `/tmp/bun`. It also
-  resolves a relative `HOME` or `XDG_CACHE_HOME` against the working directory.
-  Set absolute private paths, and check this again before changing the version.
+  resolves an empty or relative `HOME` or `XDG_CACHE_HOME` against the working
+  directory. Whoever can write to the cache could run code there before Tessera's
+  own check, with the session token in reach. Set absolute private paths, and check
+  this again before changing the version.
 - Bun refuses a request with about 200 headers, Node.js with about 1,000. The
   clients send far fewer.
 - Bun implements the `node:` modules itself. Repeat the full check with PostgreSQL,
