@@ -519,6 +519,43 @@ function revoked(host: GuidedHost): GuidedHost {
   };
 }
 
+/** Return a host whose policy grants no capability. */
+function withoutCapabilities(host: GuidedHost): GuidedHost {
+  /** Keep the current policy and withdraw every capability. */
+  function emptiedPolicy() {
+    return {
+      ...host.policy(),
+      capabilities: [],
+    };
+  }
+
+  return {
+    ...host,
+    policy: emptiedPolicy,
+  };
+}
+
+/** Record every interrupt sent to OpenCode, then send it through the original transport. */
+function recordingInterrupts(service: Options, interrupts: string[]): Options {
+  const send = service.fetch ?? fetch;
+
+  /** Record an interrupt command before it leaves. */
+  async function recordInterrupt(request: Parameters<typeof fetch>[0], init?: RequestInit) {
+    const { pathname } = new URL(request instanceof Request ? request.url : request);
+
+    if (pathname.endsWith("/interrupt")) {
+      interrupts.push(pathname);
+    }
+
+    return send(request, init);
+  }
+
+  return {
+    ...service,
+    fetch: recordInterrupt,
+  };
+}
+
 /** An unconsumed send ticket must survive restart without a local or remote submission. */
 function expectUnsent(
   observed: Awaited<ReturnType<GuidedContext["dispatchState"]>>,
@@ -2585,6 +2622,53 @@ function interruptRecovery({
           expectLastJournalEvent(proof.journal.at(-1), "ExecutionCancelled");
 
           expectNoReports(proof.reports, []);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "hold a requested stop while policy grants no capability to drain it",
+    /** The operator's command is recorded, but the driver cannot interrupt without the grants. */
+    async function holdStopWithoutCapabilities() {
+      await fixture(
+        /** Cancel and step under an empty policy, then restore the policy and drain. */
+        async function cancelWithoutCapabilities(service) {
+          const interrupts: string[] = [];
+
+          const { host, observe } = await submitPrompt(
+            recordingInterrupts(service.options, interrupts),
+          );
+
+          await service.waitForRequest();
+
+          const restricted = withoutCapabilities(host);
+
+          const requested = await act(restricted, observe, "cancel");
+
+          expectGuidedStage(requested.progress._tag, "interrupt");
+
+          const pending = await read(restricted, observe);
+
+          await expectTicketRejection(step(restricted, requested.ticket), {
+            reason: "Denied",
+          });
+
+          expectPendingCancellationUnchanged(await read(restricted, observe), pending);
+
+          expectServiceCount(interrupts.length, 0);
+
+          const done = await settle(host, requested.ticket);
+
+          expectGuidedProgress(done.progress, {
+            _tag: "cancelled",
+            late: null,
+          });
+
+          expectServiceCount(interrupts.length, 1);
 
           expectServiceCount(service.prompts(), 1);
         },

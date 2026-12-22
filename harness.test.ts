@@ -3040,6 +3040,21 @@ const controlledDefault = {
   from: ["run:default.jsonc"],
 } as const;
 
+/** Name OpenCode as the configured default. */
+const openCodeDefault = {
+  adapter: "opencode",
+  from: ["run:default.jsonc"],
+} as const;
+
+/** Name the implementation that one stage uses, as admission receives it. */
+type AdmittedChoice = {
+  /** Identify the stage. */
+  readonly stage: string;
+
+  /** Name the adapter that serves the stage. */
+  readonly adapter: string;
+};
+
 /** Trust OpenCode and the supplied controlled registration, with the controlled one as default. */
 function controlledHost(options: Options, controlled: Registration<Executor>): HarnessHost {
   const host = withExecutors(client(options), openCodeExecutor(options), controlled);
@@ -3708,6 +3723,324 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     60000,
   );
 
+  /** Admit a plan unless one of its stages would be served by the controlled adapter. */
+  function admitWithoutControlled(_plan: HarnessPlan, choices: readonly AdmittedChoice[] = []) {
+    /** The controlled adapter would serve this stage. */
+    function choosesControlled({ adapter }: AdmittedChoice) {
+      return adapter === "controlled";
+    }
+
+    return !choices.some(choosesControlled);
+  }
+
+  /** Record every request sent to OpenCode, then send it through the original transport. */
+  function recordingRequests(options: Options, requests: string[]): Options {
+    const send = options.fetch ?? fetch;
+
+    /** Record the target before the request leaves. */
+    async function recordRequest(request: Parameters<typeof fetch>[0], init?: RequestInit) {
+      requests.push(String(request instanceof Request ? request.url : request));
+
+      return send(request, init);
+    }
+
+    return {
+      ...options,
+      fetch: recordRequest,
+    };
+  }
+
+  test.each([
+    {
+      phase: "send",
+      interrupts: 0,
+      effects: {
+        ...noEffects,
+        sessions: 1,
+      },
+    },
+    {
+      phase: "observe",
+      interrupts: 1,
+      effects: controlledFinished,
+    },
+  ] as const)(
+    "stop a run at $phase when admission refuses the executor its binding saved",
+    /** Admission judges the adapter that really serves the run, not the host's current default. */
+    async function refuseSavedExecutor({ phase, interrupts, effects }) {
+      await fixture(
+        /** Move the default, refuse the saved executor, and follow the stop. */
+        async function withdrawSavedExecutor(service) {
+          const controlled = controlledRuntime();
+
+          const runtime = runningUntilCancelled(controlled.executor());
+
+          const requests: string[] = [];
+
+          const host = controlledHost(
+            recordingRequests(service.options, requests),
+            runtime.registration,
+          );
+
+          await start(plan([agent]), host);
+
+          const pending = await until(host, phase);
+
+          const withdrawn = {
+            ...host,
+            fallback: openCodeDefault,
+            admit: admitWithoutControlled,
+          };
+
+          const stopping = await step(pending.ticket, withdrawn);
+
+          expectHarnessState(await read(withdrawn), {
+            ticket: stopping,
+            progress: {
+              stop: "cancelled",
+            },
+          });
+
+          expectHarnessState(await until(withdrawn, "cancelled"), {
+            spent: 1,
+            output: null,
+          });
+
+          expectServiceCount(runtime.interrupts(), interrupts);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), effects);
+
+          expectStoredValue(requests, []);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Keep the choices of every admission question and answer all of them the same way. */
+  function recordingAdmission(
+    host: HarnessHost,
+    received: (readonly AdmittedChoice[])[],
+    admitted: boolean,
+  ): HarnessHost {
+    /** Record the choices, which are absent when the caller passes none. */
+    function recordAdmission(_plan: HarnessPlan, choices: readonly AdmittedChoice[] = []) {
+      received.push(choices);
+
+      return admitted;
+    }
+
+    return {
+      ...host,
+      admit: recordAdmission,
+    };
+  }
+
+  /** Put the given stages under the root, one unit each, with the last one as the result. */
+  function sequencePlan(
+    stages: readonly {
+      /** Identify the stage, so the root can name its result. */
+      readonly id: string;
+    }[],
+  ) {
+    const children: unknown[] = [];
+
+    for (const stage of stages) {
+      children.push({
+        ...stage,
+        parent: root.id,
+      });
+    }
+
+    return plan([
+      {
+        ...root,
+        units: stages.length,
+        result: stages.at(-1)?.id,
+      },
+      ...children,
+    ]);
+  }
+
+  /** Name both defaults of a host, neither of which any registry holds. */
+  function unregisteredDefaults(host: HarnessHost): HarnessHost {
+    const { registration } = countedDigest(builtinDigest);
+
+    return {
+      ...toolHost(host, [registration], "host-tool"),
+      fallback: {
+        adapter: "host-executor",
+        from: ["run:default.jsonc"],
+      },
+    };
+  }
+
+  /** Offer the digest tool without any default, and leave the executor default unset. */
+  function withoutDefaults(host: HarnessHost): HarnessHost {
+    const { registration } = countedDigest(builtinDigest);
+
+    return toolHost(host, [registration]);
+  }
+
+  test.each([
+    {
+      naming: "stages and both defaults",
+      configure: unregisteredDefaults,
+      stages: [
+        {
+          ...agent,
+          id: "STAGE-chosen-agent",
+          adapter: "stage-executor",
+        },
+        {
+          ...agent,
+          id: "STAGE-default-agent",
+        },
+        {
+          ...toolCheck({
+            adapter: "stage-tool",
+          }),
+          id: "STAGE-chosen-check",
+        },
+        {
+          ...toolCheck(),
+          id: "STAGE-default-check",
+        },
+      ],
+      choices: [
+        {
+          stage: "STAGE-chosen-agent",
+          adapter: "stage-executor",
+        },
+        {
+          stage: "STAGE-default-agent",
+          adapter: "host-executor",
+        },
+        {
+          stage: "STAGE-chosen-check",
+          adapter: "stage-tool",
+        },
+        {
+          stage: "STAGE-default-check",
+          adapter: "host-tool",
+        },
+      ],
+    },
+    {
+      naming: "nothing",
+      configure: withoutDefaults,
+      stages: [agent, toolCheck()],
+      choices: [
+        {
+          stage: agent.id,
+          adapter: "opencode",
+        },
+      ],
+    },
+  ])(
+    "give admission the implementation names at launch, with $naming",
+    /** Names follow precedence alone, so a refused plan never consults a registry. */
+    async function admitLaunchChoices({ configure, stages, choices }) {
+      const received: (readonly AdmittedChoice[])[] = [];
+
+      const host = recordingAdmission(configure(client()), received, false);
+
+      await expectHarnessRejection(start(sequencePlan(stages), host), {
+        reason: "Denied",
+      });
+
+      expectStoredValue(received, [choices]);
+
+      expectStoredValue(await database().runPromise(storedDefinitions), []);
+    },
+    60000,
+  );
+
+  /** At least one admission question was asked, and every one carried these choices. */
+  function expectEveryAdmission(
+    observed: readonly (readonly AdmittedChoice[])[],
+    expected: readonly AdmittedChoice[],
+  ) {
+    expect(observed.length).toBeGreaterThan(0);
+
+    for (const choices of observed) {
+      expect(choices).toEqual(expected);
+    }
+  }
+
+  test(
+    "give admission the legacy adapter for a run stored without bindings",
+    /** Such a run can only use OpenCode, whatever default the host names now. */
+    async function admitLegacyChoice() {
+      await fixture(
+        /** Continue a seeded run beside a controlled default until its prompt is due. */
+        async function continueSeededRun(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          await database().runPromise(seedLegacyRun(legacyDefinition(plan([agent]), options)));
+
+          const received: (readonly AdmittedChoice[])[] = [];
+
+          const host = recordingAdmission(
+            controlledHost(options, controlled.executor()),
+            received,
+            true,
+          );
+
+          await until(host, "send");
+
+          expectEveryAdmission(received, [
+            {
+              stage: agent.id,
+              adapter: "opencode",
+            },
+          ]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "give admission the saved tool name after the host default changes",
+    /** A check keeps its saved tool, so admission must judge that one and not the new default. */
+    async function admitSavedTool() {
+      const digest = digestPair();
+
+      await start(plan([toolCheck()]), toolHost(client(), digest.entries, "builtin-digest"));
+
+      const received: (readonly AdmittedChoice[])[] = [];
+
+      const changed = recordingAdmission(
+        toolHost(client(), digest.entries, "webcrypto-digest"),
+        received,
+        true,
+      );
+
+      // One step reserves the check and another calls its tool, both on the changed host.
+      const done = await until(changed, "succeeded");
+
+      expectHarnessState(done, {
+        spent: 1,
+      });
+
+      expectRecorded(digest.calls, {
+        "builtin-digest": ["reply"],
+        "webcrypto-digest": [],
+      });
+
+      expectEveryAdmission(received, [
+        {
+          stage: check.id,
+          adapter: "builtin-digest",
+        },
+      ]);
+    },
+    60000,
+  );
+
   test(
     "keep the OpenCode target captured at registration",
     /** A later change to the caller's options cannot redirect the bound service or its model. */
@@ -4259,6 +4592,11 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
       return ServiceLayer.effectContext(services);
     }
 
+    /** Count the interrupts that reached the runtime so far. */
+    function interrupts() {
+      return interrupted.length;
+    }
+
     return {
       registration: {
         ...registration,
@@ -4267,7 +4605,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
           bind: bindRunning,
         },
       },
-      interrupts: () => interrupted.length,
+      interrupts,
     };
   }
 

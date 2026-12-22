@@ -31,7 +31,14 @@ export type Place = {
   readonly workspace: string;
 };
 
-/** Declare an adapter's support without contacting its service. It never grants permission. */
+/**
+ * Declare an adapter's support without contacting its service. It never grants permission.
+ *
+ * Recall checks the capabilities that a saved binding requires against the current declaration.
+ * Dropping one, or leaving its proof to unsafe preparation, therefore refuses every such binding,
+ * even when the run only has to drain a running prompt. Finish those runs before narrowing it.
+ * Losing a capability that a binding recorded as optional refuses no recall.
+ */
 export type Support = {
   /** List the capabilities the adapter always provides. */
   readonly capabilities: readonly string[];
@@ -226,8 +233,11 @@ function allowsLegacy({ legacy, contract }: BindingRequest) {
   return legacy === legacyAdapter && contract.id === agentContract.id;
 }
 
-/** Select by precedence alone, before checking whether the winner is usable. */
-function chooseAdapter(request: BindingRequest): Result.Result<Choice, BindingFailure> {
+/**
+ * Select by precedence alone, before checking whether the winner is usable.
+ * No registry is read, so the winner may not exist.
+ */
+export function chooseAdapter(request: BindingRequest): Result.Result<Choice, BindingFailure> {
   if (request.explicit) {
     return Result.succeed(stageChoice(request.explicit));
   }

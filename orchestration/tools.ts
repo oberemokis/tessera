@@ -1,6 +1,7 @@
 import { Data, Effect, Result, Schema as S } from "effect";
 import type { Binding } from "../core/binding.ts";
 import {
+  chooseAdapter,
   recallBinding,
   resolveBinding,
   type BindingFailure,
@@ -606,7 +607,11 @@ export function startStage(sets: readonly (readonly Bound[])[], stage: Stage) {
   });
 }
 
-/** Supply the tools a host trusts. Registering a tool never permits a call to it. */
+/**
+ * Supply the tools a host trusts. Registering a tool never permits a call to it.
+ * A harness stores the validated output of each call with its run and shows it to everyone who may
+ * read that run, so a tool must not return secrets.
+ */
 export type Operations = {
   /** Supply every implementation this host trusts. Launch selects one for each stage that calls a tool. */
   readonly registry: Registry<Bound>;
@@ -648,8 +653,10 @@ type DefaultChoice = Pick<
   "fallback"
 >;
 
-/** Read the host's default, or nothing when it names no implementation. */
-function defaultTool({ fallback }: Operations): DefaultChoice {
+/** Read the host's default, or nothing when it names no implementation or offers no tools. */
+function defaultTool(operations: Operations | undefined): DefaultChoice {
+  const fallback = operations?.fallback;
+
   if (!fallback) {
     return {};
   }
@@ -657,6 +664,27 @@ function defaultTool({ fallback }: Operations): DefaultChoice {
   return {
     fallback,
   };
+}
+
+/** Add the host's default to a stage's request. A tool declares no capabilities to require. */
+function selectionRequest(
+  operations: Operations | undefined,
+  request: ToolRequest,
+): BindingRequest {
+  return {
+    ...request,
+    ...defaultTool(operations),
+    required: [],
+    optional: [],
+  };
+}
+
+/**
+ * Select a stage's tool by the precedence that binding uses, without reading the registry.
+ * The winner may not exist. It fails only when neither the stage nor the host names a tool.
+ */
+export function chooseTool(operations: Operations | undefined, request: ToolRequest) {
+  return chooseAdapter(selectionRequest(operations, request));
 }
 
 /** Accept only a pure tool, because a later step may repeat a call whose result was never saved. */
@@ -729,12 +757,10 @@ export function bindTool(
 ): Result.Result<Binding, ToolRefusal> {
   /** Record the choice only if later steps could recall it. */
   function* bindPure() {
-    const binding = yield* resolveBinding(identifiedTools(operations), {
-      ...request,
-      ...defaultTool(operations),
-      required: [],
-      optional: [],
-    });
+    const binding = yield* resolveBinding(
+      identifiedTools(operations),
+      selectionRequest(operations, request),
+    );
 
     // Recall applies the purity rule, so launch refuses exactly what later steps would refuse.
     yield* recallTool(operations, binding);

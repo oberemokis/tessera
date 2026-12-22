@@ -123,8 +123,12 @@ export type GuidedHost = {
   /**
    * Supply a function that retrieves the current guided execution policy.
    * A policy that no longer permits the run, like a revoked approval, refuses every further step
-   * but does not interrupt a session that is already running. Only the `cancel` command interrupts
-   * it, and that needs only the operator's `cancel` access.
+   * but does not interrupt a session that is already running. Only the `cancel` command does.
+   *
+   * That command needs the operator's `cancel` access. Each step that carries it out needs the same
+   * access again, the driver's `advance` access and the same registered executor. This policy must
+   * still grant `observe` and `requestCancellation`. While one of them is missing, the stop is saved
+   * but the session keeps running, so leave both capabilities in place until the run has drained.
    */
   policy: () => Policy;
 
@@ -139,6 +143,11 @@ export type GuidedHost = {
   /**
    * Supply every agent executor this host trusts.
    * Launch selects one from the proposal's settings, and later steps accept only that one.
+   *
+   * The approval authorizes that choice, and therefore the service that receives the plan: its
+   * digest covers the settings and the saved binding, while `policy` never judges the adapter.
+   * Show the approver the adapter in `definition.bindings`, which `readGuided` returns, because the
+   * settings can leave it to a default.
    */
   executors: Registry<Executor>;
 

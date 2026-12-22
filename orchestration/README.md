@@ -79,12 +79,14 @@ and start the workflow with the ticket from `startHarness`. See the local
 [worker](../harness-worker.ts) and [recovery tests](../harness.test.ts).
 
 The host authorizes each command, admits the plan under current policy and
-supplies a versioned, synchronous, pure evaluator. Use only approved inputs
-and references. For agents, provide a restricted OpenCode service with
-current workspace and operation checks. The snapshot binds the execution,
-plan, evaluator version, service origin, workspace, directory and model.
-Credentials stay in the adapter. A service observation identifies evidence;
-only a checked verdict can release an output.
+supplies a versioned, synchronous, pure evaluator. Besides the plan, `admit`
+receives the name of the executor or tool that each stage really uses: the
+selected one at launch, the saved one afterwards. Use only approved inputs and
+references. For agents, provide a restricted OpenCode service with current
+workspace and operation checks. The snapshot binds the execution, plan,
+evaluator version, service origin, workspace, directory and model. Credentials
+stay in the adapter. A service observation identifies evidence; only a checked
+verdict can release an output.
 
 [PostgreSQL](../state/postgres-harness.ts) stores the frozen tree, deadline
 and attempt ledger together. `readHarness` projects each child ID, reservation,

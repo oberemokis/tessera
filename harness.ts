@@ -23,6 +23,7 @@ import { advanceAgent, evaluateCheck } from "./orchestration/harness.ts";
 import {
   bindTool,
   callTool,
+  chooseTool,
   recallTool,
   type Operations,
   type ToolFailure,
@@ -31,6 +32,7 @@ import {
 import {
   agentContract,
   checkStore,
+  chooseAdapter,
   recallBinding,
   resolveBinding,
   savedOperations,
@@ -45,6 +47,15 @@ import {
 import { RuntimeFailure } from "./runtime/runtime.ts";
 import { beginHarness, loadHarness, writeHarness, type Guard } from "./state/postgres-harness.ts";
 import { validRoute } from "./workflows/harness.ts";
+
+/** Tell admission which implementation one stage really uses. */
+export type StageChoice = {
+  /** Identify the agent stage, or the check that calls a tool. */
+  readonly stage: Stage["id"];
+
+  /** Name the stage's executor or tool. At launch nothing has checked yet that it is registered. */
+  readonly adapter: string;
+};
 
 /** Trusted caller access, current plan policy and versioned, pure evaluators. */
 export type HarnessHost = {
@@ -66,11 +77,14 @@ export type HarnessHost = {
    * Supply a rule deciding whether current policy admits a harness plan. Refusing stops a live run.
    * When one host serves runs with different rights, this rule must inspect each stage's `needs`
    * and `tool`: `nativeGrants` and `operations.authorize` learn neither the run nor the stage.
-   * It must also inspect each agent stage's `adapter`. No other callback authorizes the choice of
-   * an executor, and therefore of the service that receives the objective. A stage that names none
-   * uses this host's `fallback`, or OpenCode when the host sets none.
+   *
+   * `choices` lists, in plan order, what each agent stage and each check with a tool really uses:
+   * the selected name at launch and the saved one at every later step. The plan's own `adapter` can
+   * be absent, so a rule that restricts services must judge `choices`. No other callback authorizes
+   * the choice of an executor, and therefore of the service that receives the objective.
+   * A stage without any name is left out, and nothing can run it.
    */
-  admit: (plan: HarnessPlan) => boolean;
+  admit: (plan: HarnessPlan, choices: readonly StageChoice[]) => boolean;
 
   /** Supply a nonblank evaluator version for the harness registration fingerprint. */
   evaluatorVersion: string;
@@ -221,7 +235,7 @@ function placedExecutors({
 }
 
 /** Carry the configured choices into selection, omitting a level that names no adapter. */
-type Choices = Pick<
+type ConfiguredChoices = Pick<
   BindingRequest,
   /** Use the stage's own choice. */
   | "explicit"
@@ -230,7 +244,7 @@ type Choices = Pick<
 >;
 
 /** Read the choice that an agent stage or a check's tool makes, or nothing when it names no adapter. */
-function stageChoice({ adapter }: AgentStage | CheckTool): Choices {
+function explicitChoice({ adapter }: AgentStage | CheckTool): ConfiguredChoices {
   if (adapter === undefined) {
     return {};
   }
@@ -244,7 +258,7 @@ function stageChoice({ adapter }: AgentStage | CheckTool): Choices {
 }
 
 /** Read the host's default, or nothing when it names no adapter. */
-function defaultChoice({ fallback }: HarnessHost): Choices {
+function defaultChoice({ fallback }: HarnessHost): ConfiguredChoices {
   if (!fallback) {
     return {};
   }
@@ -265,6 +279,25 @@ function agentRequest(stage: string): BindingRequest {
   };
 }
 
+/** Request an agent stage's executor. Binding and admission share it, so both see the same choice. */
+function executorRequest(host: HarnessHost, stage: AgentStage): BindingRequest {
+  return {
+    ...agentRequest(stage.id),
+    ...agentNeeds(stage),
+    ...explicitChoice(stage),
+    ...defaultChoice(host),
+  };
+}
+
+/** Request a check's tool. The host's operations add their own default to it. */
+function toolRequest({ id, tool }: ToolStage) {
+  return {
+    ...explicitChoice(tool),
+    stage: id,
+    contract: tool.contract,
+  };
+}
+
 /** Explain a refused choice. The caller learns only that the launch or step was refused. */
 type Refusal =
   /** The named implementation is missing, changed or unusable. */
@@ -278,14 +311,7 @@ function bindExecutor(host: HarnessHost, stage: AgentStage): Result.Result<Bindi
   function* chooseExecutor() {
     const { executors, place } = yield* placedExecutors(host);
 
-    const request = {
-      ...agentRequest(stage.id),
-      ...agentNeeds(stage),
-      ...stageChoice(stage),
-      ...defaultChoice(host),
-    };
-
-    return yield* resolveBinding(executors, request, place);
+    return yield* resolveBinding(executors, executorRequest(host, stage), place);
   }
 
   return Result.gen(chooseExecutor);
@@ -294,17 +320,13 @@ function bindExecutor(host: HarnessHost, stage: AgentStage): Result.Result<Bindi
 /** Choose one check's tool by precedence, without calling it. A tool needs no executor or place. */
 function bindCheckTool(
   { operations }: HarnessHost,
-  { id, tool }: ToolStage,
+  stage: ToolStage,
 ): Result.Result<Binding, Refusal> {
   if (!operations) {
     return Result.fail(invalid);
   }
 
-  return bindTool(operations, {
-    ...stageChoice(tool),
-    stage: id,
-    contract: tool.contract,
-  });
+  return bindTool(operations, toolRequest(stage));
 }
 
 /** Choose the implementation that this kind of stage needs. */
@@ -326,6 +348,44 @@ function bindStages(host: HarnessHost, { stages }: HarnessPlan) {
   }
 
   return Result.mapError(Result.gen(bindInOrder), refuseLaunch);
+}
+
+/** Pair each stage that needs an implementation with its name, leaving out a stage without one. */
+function listChoices(
+  { stages }: HarnessPlan,
+  nameFor: (stage: BoundStage) => string | undefined,
+): readonly StageChoice[] {
+  const choices: StageChoice[] = [];
+
+  for (const stage of stages.filter(needsBinding)) {
+    const adapter = nameFor(stage);
+
+    if (adapter !== undefined) {
+      choices.push({
+        stage: stage.id,
+        adapter,
+      });
+    }
+  }
+
+  return choices;
+}
+
+/** Select a stage's implementation by precedence alone, without a registry, place or service. */
+function selectImplementation(host: HarnessHost, stage: BoundStage) {
+  return isAgentStage(stage)
+    ? chooseAdapter(executorRequest(host, stage))
+    : chooseTool(host.operations, toolRequest(stage));
+}
+
+/** List what binding would select now, so admission can refuse it before any registry is read. */
+function launchChoices(host: HarnessHost, plan: HarnessPlan) {
+  /** Return nothing when no level names an implementation. Binding then refuses the launch. */
+  function selectedName(stage: BoundStage) {
+    return Result.getOrNull(selectImplementation(host, stage))?.adapter;
+  }
+
+  return listChoices(plan, selectedName);
 }
 
 /** Receive a stage's executor, or the reason this host cannot supply it. */
@@ -372,6 +432,21 @@ function stageBinding(bindings: readonly Binding[], stageId: Stage["id"]) {
   }
 
   return bindings.find(bindsStage);
+}
+
+/** List what the run saved at launch. The host's current defaults have no say in it. */
+function savedChoices({ plan, bindings }: HarnessRun) {
+  /** Return nothing for a stage that recall would refuse for lack of a saved choice. */
+  function savedName(stage: BoundStage) {
+    if (bindings) {
+      return stageBinding(bindings, stage.id)?.adapter;
+    }
+
+    // Before bindings only agent work needed an implementation, and only this adapter served it.
+    return isAgentStage(stage) ? legacyAdapter : undefined;
+  }
+
+  return listChoices(plan, savedName);
 }
 
 /** Find the recorded executor of an agent stage. A run without bindings can only use the legacy one. */
@@ -571,7 +646,7 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
   }
 
   // Ask admission first, so a refused plan never learns which adapters and tools are registered.
-  if (!host.admit(plan)) {
+  if (!host.admit(plan, launchChoices(host, plan))) {
     return yield* denied;
   }
 
@@ -703,7 +778,7 @@ function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
   }
 
   // Ask admission before looking for gaps, because a gap must not keep a refused run alive.
-  if (!host.admit(run.plan)) {
+  if (!host.admit(run.plan, savedChoices(run))) {
     return "stop";
   }
 
