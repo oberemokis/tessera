@@ -11,6 +11,7 @@ import { Control, Decision, Start } from "./api/operations.ts";
 import type { Ticket } from "./core/guided.ts";
 import { approverClient, launch, operatorClient } from "./guided-fixture.ts";
 import { type ClientSession, localOperations } from "./local-api.ts";
+import { migrateOperations } from "./runtime/operations.ts";
 import { migrate } from "./state/migrations.ts";
 import { migrateGuided } from "./state/postgres-guided.ts";
 
@@ -180,9 +181,12 @@ export const listen = Effect.fn(function* (binding: ClientSession) {
   };
 });
 
-/** Install the command and guided journals before opening an operator session. */
+/** Install the command, operation and guided journals before opening an operator session. */
 export const setup = Effect.gen(function* () {
   yield* migrate;
+
+  // A launch is refused when its executor's store is missing.
+  yield* migrateOperations;
 
   yield* migrateGuided;
 

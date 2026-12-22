@@ -23,7 +23,7 @@
       ],
       "output": ["structuredSummary", "artifactReferences", "evidence", "revision"]
     },
-    "implementations": "Prefer in-process TypeScript and Effect for platform operations. Adapt project scripts, external CLI, MCP and HTTP through explicit contracts. Keep SDK values inside adapters.",
+    "implementations": "Prefer in-process TypeScript and Effect for platform operations. Adapt project scripts, external CLI, MCP and HTTP through explicit contracts. Keep SDK values inside adapters. A host registers tools by contract and adapter ID, separately from agent executors. The guided test stage and harness check stages can bind one at launch and save the choice with the run. Later steps accept only the saved tool and never substitute another. Only a tool declared pure can be bound, because a later step may repeat a call whose result was not saved. Report a lost reply as uncertain, not as a failed execution.",
     "browser": "Use a separate browser service for target selection, navigation, inspection, interaction, capture and scoped cleanup. Adapters enforce host constraints and expose target identity, outcomes and protected output references. Apply the same assertion and evidence checks across hosts. A browser check need not create an agent session.",
     "toolsets": {
       "repository": ["repository.detect-stack", "git.diff", "changes.collect"],

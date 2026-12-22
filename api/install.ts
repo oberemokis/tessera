@@ -4,7 +4,7 @@ import { SqlClient } from "effect/sql";
 import { hasTrustedLaunch } from "../launch.ts";
 import { migrateContinuity } from "../memory/continuity.ts";
 import { migrateKnowledge } from "../memory/knowledge.ts";
-import { migrateOperations } from "../runtime/operations.ts";
+import { openCodeStore } from "../runtime/operations.ts";
 import { migrate } from "../state/migrations.ts";
 import { migrateGuided } from "../state/postgres-guided.ts";
 import { migrateHarness } from "../state/postgres-harness.ts";
@@ -28,7 +28,7 @@ const tables = [
   "tessera_guided",
   "tessera_guided_steps",
   "tessera_harness",
-  "tessera_opencode",
+  ...openCodeStore.tables,
   "tessera_handoffs",
   "tessera_knowledge",
 ];
@@ -94,7 +94,7 @@ function useInstallation(sql: SqlClient.SqlClient) {
     }
   }
 
-  /** Check the live table inventory and the operation read grant without writing. */
+  /** Check the live table inventory and the executor's own store without writing. */
   function* requireTables() {
     const found = yield* sql`
       select tablename from pg_tables
@@ -104,8 +104,8 @@ function useInstallation(sql: SqlClient.SqlClient) {
       return yield* Effect.fail("tables");
     }
 
-    // This column was added outside the numbered journal migrations.
-    yield* sql`select read_grant from public.tessera_opencode limit 0`;
+    // The numbered journal migrations do not cover the store's own schema.
+    yield* openCodeStore.check;
   }
 
   /** Check the journal and the application table inventory without creating missing objects. */
@@ -127,7 +127,7 @@ function useInstallation(sql: SqlClient.SqlClient) {
 
     yield* migrateHarness;
 
-    yield* migrateOperations;
+    yield* openCodeStore.migrate;
 
     yield* migrateContinuity;
 

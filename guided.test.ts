@@ -49,8 +49,9 @@ import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { beginGuided, claimGuided, migrateGuided } from "./state/postgres-guided.ts";
-import { allocate, renew } from "./workspace/allocation.ts";
+import { allocate, leaseReceiptPath, renew } from "./workspace/allocation.ts";
 import { git } from "./workspace/git-root.ts";
+import { provision as provisionRoots } from "./workspace/roots.ts";
 
 /** Observe the durable tail of the guided execution. */
 type LastJournalEvent =
@@ -122,6 +123,13 @@ const receipts = Effect.gen(function* () {
     reports: collectEvidenceDigests(),
     submissions,
   };
+});
+
+/** Remove the column that the OpenCode store's own check requires. */
+const outdateLedger = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`alter table tessera_opencode drop column read_grant`;
 });
 
 /** Bind run operations to the active database accessor so reconnects replace the pool. */
@@ -3064,6 +3072,7 @@ const testStageOrigin = {
 /** Check which adapter a run records, keeps and recovers through. */
 function adapterBinding({
   database,
+  reconnect,
   migrateDatabase,
   read,
   step,
@@ -3280,6 +3289,133 @@ function adapterBinding({
           );
 
           expectEffects(await countEffects(controlled, service), noEffects);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse a launch whose executor store is unusable before any run, worktree or session",
+    /** Only the selected adapter's store is checked, and it is checked before anything is recorded. */
+    async function refuseUnusableStore() {
+      await fixture(
+        /** Outdate the OpenCode ledger, then launch on each executor of the same host. */
+        async function launchOnOutdatedLedger(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          await database().runPromise(outdateLedger);
+
+          const worktrees = await git(options.directory, "worktree", "list", "--porcelain");
+
+          await expectRunRejection(start(host, launch(base)), {
+            reason: "Invalid",
+          });
+
+          expectUnchanged(await database().runPromise(storedLaunches), []);
+
+          expectUnchanged((await database().runPromise(receipts)).journal, []);
+
+          expectUnchanged(
+            await git(options.directory, "worktree", "list", "--porcelain"),
+            worktrees,
+          );
+
+          expectEffects(await countEffects(controlled, service), noEffects);
+
+          const passed = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          expectGuidedStage(passed.progress._tag, "waiting");
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Read the durable receipt that names the current writer of a leased checkout. */
+  async function writerReceipt({ project }: GuidedHost, path: string) {
+    const { state } = await Effect.runPromise(provisionRoots(project, project.root));
+
+    return readFile(leaseReceiptPath(state, path), "utf8");
+  }
+
+  /** Collect what a client switch must keep: operation, session, lease, writer and bindings. */
+  async function heldWork(host: GuidedHost, ticket: Ticket) {
+    const { definition, progress } = await read(host, ticket);
+
+    if (!("session" in progress)) {
+      throw Error("Missing attached session");
+    }
+
+    return {
+      operation: progress.grant,
+      session: progress.session,
+      lease: progress.lease,
+      writer: await writerReceipt(host, progress.lease.path),
+      bindings: definition.bindings,
+    };
+  }
+
+  test(
+    "keep the operation, session and lease when another client continues the run",
+    /** Success retains a managed lease, so its writer receipt is compared after completion too. */
+    async function switchClient() {
+      await fixture(
+        /** Attach a session on one client, reconnect, and finish the same ticket on another. */
+        async function continueOnSecondClient(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const entries = [openCodeExecutor(options), controlled.executor()] as const;
+
+          const { base, host } = await boundHost(options, ...entries);
+
+          const first = await start(host, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const send = await advanceUntil(host, ready.ticket, "send");
+
+          const held = await heldWork(host, send);
+
+          const saved = await database().runPromise(storedLaunches);
+
+          expectEffects(await countEffects(controlled, service), attachedOnly);
+
+          await reconnect();
+
+          const reversed = [controlled.executor(), openCodeExecutor(options)] as const;
+
+          const next = withExecutors(await operatorClient(options), ...reversed);
+
+          // Only launch settings name a default executor, and they cannot rebind a saved run.
+          await expectRunRejection(start(next, launch(base, 2, runtimeDefault("opencode"))), {
+            reason: "Stale",
+          });
+
+          expectUnchanged(await heldWork(next, send), held);
+
+          // The controlled runtime completes only an operation whose prompt it accepted.
+          const capture = await advanceUntil(next, send, "capture");
+
+          expectUnchanged(await heldWork(next, capture), held);
+
+          const done = await settle(next, capture);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectUnchanged(await writerReceipt(next, held.lease.path), held.writer);
+
+          expectUnchanged(await database().runPromise(storedLaunches), saved);
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
         },
       );
     },

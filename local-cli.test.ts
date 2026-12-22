@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { Effect, type Scope, Struct } from "effect";
-import type { SqlClient } from "effect/sql";
+import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { fixture } from "./api/local-fixture.ts";
@@ -376,6 +376,20 @@ const cancel = Effect.fn(function* (api: Api, ticket: Ticket) {
   );
 });
 
+/** Report whether the saved definition binds its agent work to OpenCode. */
+const savedExecutor = Effect.fn(function* (digest: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`
+    select definition::jsonb->'bindings' @> '[{"adapter":"opencode"}]' as bound
+    from tessera_guided where digest=${digest}`;
+});
+
+/** The record under the clients' ticket names the launch's executor. */
+function expectSavedExecutor(observed: readonly object[], expected: readonly object[]) {
+  expect(observed).toEqual(expected);
+}
+
 /** Verify start recovery, approval permissions, cancellation cursors, and decision retries after cancellation. */
 const verifyCommands = Effect.gen(function* () {
   const api = yield* listen(yield* setup);
@@ -389,6 +403,13 @@ const verifyCommands = Effect.gen(function* () {
   const approved = yield* approve(api, lead, ticket);
 
   yield* cancel(api, ticket);
+
+  // Both clients acted on the record under this digest, so its executor choice survived the switch.
+  expectSavedExecutor(yield* savedExecutor(ticket.digest), [
+    {
+      bound: true,
+    },
+  ]);
 
   // The original approval receipt survives cancellation. A changed action is not a retry.
 

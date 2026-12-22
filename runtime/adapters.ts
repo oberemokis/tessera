@@ -1,6 +1,7 @@
 import { Data, Effect, Option, Result, type Context, type Layer } from "effect";
-import type { SqlClient } from "effect/sql";
+import { SqlClient } from "effect/sql";
 import {
+  agentContract,
   legacyAdapter,
   type Binding,
   type ContractRef,
@@ -19,11 +20,7 @@ import {
   type Target,
 } from "./runtime.ts";
 
-/** Identify the contract that every agent executor implements. */
-export const agentContract = {
-  id: "agent-execution",
-  version: "1",
-} as const;
+export { agentContract } from "../core/binding.ts";
 
 /** Locate the assigned work, which may be unknown until the host allocates it. */
 export type Place = {
@@ -465,6 +462,23 @@ export type Executor = {
   /** Supply the adapter's operation records. Omit it when the adapter keeps none. */
   readonly store?: OperationStore;
 };
+
+/**
+ * Confirm that a selected executor's store is usable, so launch can refuse before recording anything.
+ * An executor that keeps no store passes.
+ */
+export const checkStore = Effect.fn(function* ({ implementation }: Registration<Executor>) {
+  const operationStore = implementation.store;
+
+  if (!operationStore) {
+    return;
+  }
+
+  const sql = yield* SqlClient.SqlClient;
+
+  // A failed statement would otherwise abort the caller's transaction along with the launch.
+  yield* sql.withTransaction(operationStore.check);
+});
 
 /** Read the execution's operations from every registered store, keyed by the adapter that owns them. */
 export const savedOperations = Effect.fn(function* (

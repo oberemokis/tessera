@@ -3,7 +3,14 @@ import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import { classifyLegacy, legacyAdapter, type Binding, type ContractRef } from "./core/binding.ts";
+import {
+  agentBinding,
+  agentStage,
+  classifyLegacy,
+  legacyAdapter,
+  type Binding,
+  type ContractRef,
+} from "./core/binding.ts";
 import {
   Blocked,
   Key,
@@ -35,6 +42,7 @@ import {
 } from "./orchestration/tools.ts";
 import {
   agentContract,
+  checkStore,
   recallBinding,
   resolveBinding,
   savedOperations,
@@ -172,9 +180,6 @@ const unknownOutcome = new RuntimeFailure({
 const strict = {
   onExcessProperty: "error",
 } as const;
-
-/** Name the only stage that runs an agent in the guided route. */
-const agentStage = "implement";
 
 /** Name the only stage whose check can call an operation in the guided route. */
 const checkStage = "test";
@@ -375,16 +380,6 @@ function legacyBinding(executors: Registry<Executor>) {
   });
 }
 
-/** The binding selects the executor for agent work. */
-function bindsAgentStage({ stage, contract }: Binding) {
-  return stage === agentStage && contract.id === agentContract.id;
-}
-
-/** Find the recorded choice of executor for agent work. */
-function agentBinding(bindings: readonly Binding[]) {
-  return bindings.find(bindsAgentStage);
-}
-
 /** Read the choice fixed at launch. The proposal's settings are not consulted again. */
 function savedBinding(
   executors: Registry<Executor>,
@@ -524,6 +519,9 @@ export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown
   const { binding, executor } = yield* Effect.fromResult(bindExecutor(host, launch.snapshot));
 
   const toolBindings = yield* Effect.fromResult(bindCheckTool(host, launch.snapshot));
+
+  // Later the same failure would surface only after approval and allocation.
+  yield* checkStore(executor).pipe(Effect.mapError(refuseLaunch));
 
   /** Report external checkout inspection failures as drift. */
   function reportExternalCheckoutDrift() {

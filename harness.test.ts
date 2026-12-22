@@ -194,6 +194,35 @@ const setup = Effect.gen(function* () {
   );
 });
 
+/** Identify a second execution, because each execution holds one harness. */
+const secondKey = {
+  projectId: "PROJECT-local",
+  runId: "RUN-two",
+  executionId: "EXEC-two",
+};
+
+/** Start the second execution for the same owner. */
+const startSecondExecution = startExecution(
+  {
+    ...secondKey,
+    actorId: "ACTOR-owner",
+    taskId: "TASK-second",
+    requestId: "REQUEST-second",
+    schemaVersion: 1,
+    expectedVersion: 0,
+    _tag: "StartExecution",
+  },
+
+  allowTestStart,
+);
+
+/** Remove the whole OpenCode ledger, as on a host that never installed it. */
+const dropLedger = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`drop table tessera_opencode`;
+});
+
 // Force either boundary before the next database tick, independently of the host policy.
 
 /** Force the harness deadline to expire or cancel the enclosing execution. */
@@ -3496,6 +3525,67 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     },
     60000,
   );
+
+  test(
+    "check only the selected executor's store before a harness is recorded",
+    /** A plan on an unusable store is refused, and plans that do not use it still run. */
+    async function refuseUnusableStore() {
+      await fixture(
+        /** Drop the OpenCode ledger, then launch each kind of plan on the same host. */
+        async function launchWithoutLedger(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const host = withExecutors(
+            client(options),
+            openCodeExecutor(options),
+            controlled.executor(),
+          );
+
+          await database().runPromise(dropLedger);
+
+          await expectHarnessRejection(start(plan([agent]), host), {
+            reason: "Invalid",
+          });
+
+          expectStoredValue(await database().runPromise(storedDefinitions), []);
+
+          expectServiceCount(controlled.sessions(), 0);
+
+          const chosen = plan([
+            {
+              ...agent,
+              adapter: "controlled",
+            },
+          ]);
+
+          await start(chosen, host);
+
+          expectHarnessState(await until(host, "succeeded"), {
+            status: "succeeded",
+          });
+
+          await database().runPromise(startSecondExecution);
+
+          const checkOnly = {
+            ...plan([check]),
+            ...secondKey,
+          };
+
+          expectStartedExecution(await start(checkOnly, host), secondKey);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** The launch returns a ticket for the requested execution. */
+  function expectStartedExecution(observed: HarnessTicket, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
 
   test(
     "block a removed or moved executor without a substitute",

@@ -49,11 +49,14 @@ Tessera owns mandatory inputs, durable context references, checks and
 cross-session coordination. A session transcript cannot replace those records.
 `runtime` means the execution adapter module, not the entire Tessera process.
 
-The [guided](../guided.ts) and [nested harness](../harness.ts) hosts currently
-bind OpenCode. [Restore](../state/restore.ts) reads its operation records
-directly. The target [binding rules](specs/runtime.json) allow a different
-runtime to review an authorized artifact from an OpenCode stage. Switching
-clients reconnects to the same run; it never transfers an executing session.
+The [guided](../guided.ts) and [nested harness](../harness.ts) hosts receive a
+registry of trusted executors. Launch selects one for each agent stage and saves
+the choice with the run. [Restore](../state/restore.ts) reads operation records
+through one reader per adapter. OpenCode is the only production executor; the
+controlled runtime is a test fixture. The [binding rules](specs/runtime.json)
+allow a different runtime to review an authorized artifact from an OpenCode
+stage. Switching clients reconnects to the same run; it never transfers an
+executing session.
 
 [Project MCP and agent context](mcp.md) defines external information gathering:
 OpenCode owns project MCP connections, research agents collect evidence, and
@@ -124,6 +127,15 @@ evidence formats and acceptance criteria unchanged. Reuse an existing Git,
 CLI or MCP operation when it enforces the required controls. Give a genuinely
 new operation a contract in its owning module. A native-only feature can
 use a typed, namespaced extension with explicit support checks.
+
+An agent executor registers its adapter ID, contract version, declared support,
+non-secret service identity and implementation in the
+[adapter registry](../runtime/adapters.ts). [Saved bindings](../core/binding.ts)
+record the choice. An executor that keeps operation records also supplies a store
+with its tables, migration, schema check and reads. Launch checks only the
+selected executor's store. Restore inspection needs a reader for every installed
+store. [Installation](../api/install.ts) currently sets up only the OpenCode store,
+so another store must be added there.
 
 For example, consider the proposed [browser check](native-capabilities.md).
 A CLI in Orca may start an OpenCode stage on an external worktree. A

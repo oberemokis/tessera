@@ -22,6 +22,15 @@ export const ContractRef = S.Struct({
   version: text,
 });
 
+/** Identify the contract that every agent executor implements. */
+export const agentContract = {
+  id: "agent-execution",
+  version: "1",
+} as const;
+
+/** Name the only stage that runs an agent in the guided route. */
+export const agentStage = "implement";
+
 /** Record why this adapter won, so a later settings edit cannot rewrite the reason. */
 export const Origin = S.Union([
   /** The stage itself named the adapter. */
@@ -82,6 +91,16 @@ function hasDistinctSlots(bindings: readonly Binding[]) {
 
 /** Supply at most one binding for each pair of stage and contract identifier. */
 export const Bindings = S.Array(Binding).check(S.makeFilter(hasDistinctSlots));
+
+/** The binding selects the executor for the guided route's agent work. */
+function bindsAgentStage({ stage, contract }: Binding) {
+  return stage === agentStage && contract.id === agentContract.id;
+}
+
+/** Find a guided run's recorded choice of executor. A tool's binding never matches. */
+export function agentBinding(bindings: readonly Binding[]) {
+  return bindings.find(bindsAgentStage);
+}
 
 /** Receive one operation from an adapter's own store, without provider-specific fields. */
 export type SavedOperation = {

@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Context, Effect, Layer, Option, Result, Schema as S } from "effect";
 import { expect, test } from "vitest";
 import {
@@ -80,6 +83,113 @@ function check(request: Stage, report: Offer) {
     ),
   );
 }
+
+const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
+
+/** Name OpenCode's own modules as repository paths without an extension. */
+const openCodeModules = new Set(["runtime/opencode", "runtime/operations"]);
+
+/** Match the relative specifier of a static, dynamic or side-effect import, or of a re-export. */
+const relativeImport = /(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g;
+
+/** Skip installed packages and dot directories, which hold other checkouts. */
+function isSkippedEntry(name: string) {
+  return name === "node_modules" || name.startsWith(".");
+}
+
+/** List the TypeScript files under one directory as absolute paths. */
+function sourceFiles(directory: string): string[] {
+  const found: string[] = [];
+
+  const entries = readdirSync(directory, {
+    withFileTypes: true,
+  });
+
+  for (const entry of entries) {
+    if (isSkippedEntry(entry.name)) {
+      continue;
+    }
+
+    const path = join(directory, entry.name);
+
+    if (entry.isDirectory()) {
+      found.push(...sourceFiles(path));
+    } else if (entry.name.endsWith(".ts")) {
+      found.push(path);
+    }
+  }
+
+  return found;
+}
+
+/** Allow adapters, installation, fixtures, workers and tests to use OpenCode directly. */
+function mayUseOpenCode(file: string) {
+  return (
+    file.startsWith("runtime/") ||
+    file === "api/install.ts" ||
+    /(-fixture|-worker|\.test)\.ts$/.test(file)
+  );
+}
+
+/** Spell an absolute path as a repository path with forward slashes on every platform. */
+function repositoryPath(path: string) {
+  return relative(repositoryRoot, path).split(sep).join("/");
+}
+
+/** Resolve a specifier from its file into a repository path without an extension. */
+function importedPath(file: string, specifier: string) {
+  const target = resolve(repositoryRoot, dirname(file), specifier);
+
+  return repositoryPath(target).replace(/\.[jt]s$/, "");
+}
+
+/** List the OpenCode modules that one repository file imports. */
+function openCodeImports(file: string) {
+  const source = readFileSync(join(repositoryRoot, file), "utf8");
+
+  const imports: string[] = [];
+
+  for (const [, specifier = ""] of source.matchAll(relativeImport)) {
+    const imported = importedPath(file, specifier);
+
+    if (openCodeModules.has(imported)) {
+      imports.push(`${file} imports ${imported}`);
+    }
+  }
+
+  return imports;
+}
+
+/** List every import of OpenCode's modules from a file outside the boundary. */
+function boundaryViolations() {
+  const violations: string[] = [];
+
+  for (const path of sourceFiles(repositoryRoot)) {
+    const file = repositoryPath(path);
+
+    if (!mayUseOpenCode(file)) {
+      violations.push(...openCodeImports(file));
+    }
+  }
+
+  return violations;
+}
+
+/** The scan reports exactly these imports. */
+function expectImports(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+test(
+  "keep OpenCode modules behind the adapter boundary",
+  /** Domain, state and host code reach OpenCode only through the adapter contract. */
+  function keepImportBoundary() {
+    // Installation is a permitted importer, so finding it shows that the scan sees imports.
+    expectImports(openCodeImports("api/install.ts"), ["api/install.ts imports runtime/operations"]);
+
+    expectImports(boundaryViolations(), []);
+  },
+);
 
 test(
   "expose missing usage and refuse to turn estimates or reports into enforceable budgets",

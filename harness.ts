@@ -30,6 +30,7 @@ import {
 } from "./orchestration/tools.ts";
 import {
   agentContract,
+  checkStore,
   recallBinding,
   resolveBinding,
   savedOperations,
@@ -481,6 +482,37 @@ function suppliesRun(host: HarnessHost, run: HarnessRun) {
   return run.registration === registration(host) && recallsEvery(host, run, bindings);
 }
 
+/** Collect the executors that agent stages selected, each once however many stages share it. */
+function selectedExecutors(host: HarnessHost, plan: HarnessPlan, bindings: readonly Binding[]) {
+  /** Skip tool bindings, because a tool keeps no operation store. */
+  function* recallSelected() {
+    const selected = new Set<Registration<Executor>>();
+
+    for (const binding of bindings) {
+      if (bindsAgentStage(plan, binding)) {
+        selected.add(yield* recallSaved(host, binding));
+      }
+    }
+
+    return selected;
+  }
+
+  return Result.gen(recallSelected);
+}
+
+/** Require a usable store for every selected executor. Stores the plan does not use are never checked. */
+const checkStores = Effect.fn(function* (
+  host: HarnessHost,
+  plan: HarnessPlan,
+  bindings: readonly Binding[],
+) {
+  const selected = yield* Effect.fromResult(selectedExecutors(host, plan, bindings));
+
+  for (const executor of selected) {
+    yield* checkStore(executor);
+  }
+});
+
 /** Bind one validated harness to an existing execution. Replays reuse the exact plan. */
 export const startHarness = Effect.fn(function* (host: HarnessHost, input: unknown) {
   const plan = yield* S.decodeUnknownEffect(HarnessPlan, strict)(input);
@@ -502,6 +534,8 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
   if (!host.admit(plan)) {
     return yield* denied;
   }
+
+  yield* checkStores(host, plan, bindings).pipe(Effect.mapError(refuseLaunch));
 
   const definition = {
     plan,

@@ -88,14 +88,15 @@ and repeat on a new copy from a verified backup.
   repeat to check there is no further work. This is a forward-only change:
   two operators can now reuse a request ID. Never edit migration history
   or roll records back to the old uniqueness rule.
-- The [inspector](restore.ts) requires the full 001–005 sequence, guided and
-  OpenCode tables, DBOS 5.7.0 schema version 136, `tessera-guided-v1`,
-  application version `v1` and the matching `js_superjson` ticket envelope.
-  Missing tables, conflicting inputs, unknown versions or decode failures
-  stop inspection. Keep the matching worker, step order and codecs for
-  pending invocations. Give incompatible workflows a new version and
-  rehearse old records in isolation before rollout. No engine conversion,
-  downgrade or automatic replay across versions is supported.
+- The [inspector](restore.ts) requires the full 001–005 sequence, the guided
+  tables, the operation tables that the supplied readers query, DBOS 5.7.0
+  schema version 136, `tessera-guided-v1`, application version `v1` and the
+  matching `js_superjson` ticket envelope. Missing tables, conflicting inputs,
+  unknown versions or decode failures stop inspection. Keep the matching
+  worker, step order and codecs for pending invocations. Give incompatible
+  workflows a new version and rehearse old records in isolation before
+  rollout. No engine conversion, downgrade or automatic replay across
+  versions is supported.
 - Compare the original project registration with the current trusted host,
   including root, common Git directory, device, inode, service and model.
   Check the lease generation and workspace identity. Verify retained Git
@@ -114,6 +115,12 @@ replays the journal, verifies the frozen launch and reads the step history.
 The host supplies a read-only probe; the [rehearsal](restore.test.ts) shows
 the binding to the [OpenCode adapter](../runtime/opencode.ts).
 
+- Supply one operation reader for every installed adapter, keyed by adapter ID.
+  The run belongs to the adapter in its saved executor binding, or to OpenCode
+  if it was saved before bindings existed. Inspection fails if that adapter's
+  reader is missing or any supplied store cannot be read. Operations found in
+  other stores always appear in `unmatchedOperations`. If the owner's store
+  holds the same operation, its session stays `unknown` and is not observed.
 - Compare every external operation with the independent inventory, including
   operations newer than the dump. Investigate `unmatchedOperations`, unknown
   outcomes, missing records and delivery gaps with their owners. No recorded

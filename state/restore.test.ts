@@ -1,7 +1,9 @@
-import { Effect } from "effect";
+import { Effect, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import type { Remote, Run, Ticket } from "../core/guided.ts";
+import type { SavedOperation } from "../core/binding.ts";
+import { LaunchInput, type Remote, type Run, type Ticket } from "../core/guided.ts";
+import { jsonDigest } from "../digest.ts";
 import {
   approverClient,
   operatorClient,
@@ -11,9 +13,12 @@ import {
 } from "../guided-fixture.ts";
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "../guided.ts";
 import { targetFor } from "../orchestration/guided.ts";
+import type { Layer } from "../orchestration/settings.ts";
+import { createRegistry, type OperationStore } from "../runtime/adapters.ts";
+import { controlledRuntime } from "../runtime/controlled-fixture.ts";
 import { openCode, type Options } from "../runtime/opencode.ts";
-import { migrateOperations } from "../runtime/operations.ts";
-import { Reconciliation, Sessions } from "../runtime/runtime.ts";
+import { migrateOperations, openCodeStore } from "../runtime/operations.ts";
+import { Reconciliation, RuntimeFailure, Sessions } from "../runtime/runtime.ts";
 import { expectServiceCount } from "../runtime/service-assertions.ts";
 import { fixture } from "../runtime/service-fixture.ts";
 import { guidedWorkerExit } from "../workflow-fixture.ts";
@@ -22,7 +27,7 @@ import { provision } from "../workspace/roots.ts";
 import { beforeClientCommands, migrate } from "./migrations.ts";
 import { readArtifact, storeArtifact } from "./postgres-artifacts.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
-import { migrateGuided } from "./postgres-guided.ts";
+import { beginGuided, migrateGuided } from "./postgres-guided.ts";
 import { readStatus, repairStatus } from "./postgres-status.ts";
 import { holdRestore } from "./restore-hold.ts";
 import { inspectRestore, type RecoveryPoint } from "./restore.ts";
@@ -153,6 +158,285 @@ function observer(service: Options) {
   );
 }
 
+/** Pair an adapter ID with the reader of its operation store. */
+type Reader = readonly [string, OperationStore["read"]];
+
+const openCodeReader: Reader = [openCodeStore.adapter, openCodeStore.read];
+
+/** Collect readers in the order inspection receives them. */
+function readersOf(...entries: readonly Reader[]) {
+  return new Map(entries);
+}
+
+/** Stand in for another adapter's store that holds exactly these records. */
+function storeHolding(...saved: readonly SavedOperation[]): OperationStore["read"] {
+  /** Answer the same records for every execution. */
+  function readSaved() {
+    return Effect.succeed(saved);
+  }
+
+  return readSaved;
+}
+
+/** A store that cannot say what it holds. */
+function unreadableStore() {
+  return Effect.fail(
+    new RuntimeFailure({
+      reason: "UnknownOutcome",
+    }),
+  );
+}
+
+/** Answer every probe with a located session and count the probes. */
+function countingObserver() {
+  let probes = 0;
+
+  /** Count the probe without contacting a service. */
+  function locate() {
+    probes += 1;
+
+    return Effect.succeed("located" as const);
+  }
+
+  /** Report how many sessions inspection observed. */
+  function count() {
+    return probes;
+  }
+
+  return {
+    locate,
+    count,
+  };
+}
+
+/** Describe the only session of a restored run and the operations left unmatched. */
+function recovered(
+  session: string,
+  submitted: boolean | null,
+  state: "located" | "unknown",
+  ...unmatchedOperations: string[]
+) {
+  return {
+    sessions: [
+      {
+        session,
+        submitted,
+        state,
+      },
+    ],
+    unmatchedOperations,
+  };
+}
+
+/** Reproduce the registration digest that predates adapter bindings. */
+function legacyRegistration(
+  { root, common, device, inode }: GuidedHost["project"],
+  { baseUrl, model }: Options,
+) {
+  return jsonDigest([
+    root,
+    common,
+    String(device),
+    String(inode),
+    baseUrl,
+    model.providerID,
+    model.id,
+  ]);
+}
+
+/** Name the controlled executor as the runtime default. */
+const controlledDefault: Layer = {
+  kind: "run",
+  file: "default.jsonc",
+  config: {
+    version: 1,
+    runtime: {
+      adapter: "controlled",
+    },
+  },
+};
+
+/** Repeat the proposal as another run that selects the controlled executor. */
+function controlledProposal(proposal: ReturnType<typeof launch>) {
+  return {
+    ...proposal,
+    command: {
+      ...proposal.command,
+      runId: "RUN-bound",
+      requestId: "REQUEST-bound",
+      executionId: "EXEC-bound",
+      taskId: "TASK-bound",
+    },
+    snapshot: launch(proposal.base, 2, controlledDefault).snapshot,
+  };
+}
+
+/** Delete every reservation from the OpenCode ledger. */
+const loseOperation = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`delete from tessera_opencode`;
+});
+
+/** Read the identifier of the only reservation in the OpenCode ledger. */
+const reservedOperation = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const [row] = yield* sql<{
+    /** Receive the reserved operation identifier. */
+    operation_id: string;
+  }>`select operation_id from tessera_opencode`;
+
+  if (!row) {
+    return yield* Effect.die(Error("Missing operation"));
+  }
+
+  return row.operation_id;
+});
+
+/** Point the recorded recovery workflow at another run, as that run's own worker would have. */
+const retargetWorkflow = Effect.fn(function* (ticket: Ticket) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const inputs = JSON.stringify({
+    json: [ticket],
+    __dbos_serializer: "superjson",
+  });
+
+  yield* sql`update dbos.workflow_input set inputs=${inputs} where workflow_uuid='guided-restart'`;
+
+  yield* sql`update dbos.workflow_status set inputs=null where workflow_uuid='guided-restart'`;
+});
+
+/** Supply a restore point and the session its run attached. */
+type Saved = {
+  /** Identify the restored run. */
+  readonly point: RecoveryPoint;
+
+  /** Supply the session saved by the run's cursor. */
+  readonly session: string;
+};
+
+/** Add the reservation that the legacy run made in the OpenCode ledger. */
+type LegacySaved = Saved & {
+  /** Identify the reserved operation. */
+  readonly operationId: string;
+};
+
+/** Describe the records one inspection reads and what they allow it to conclude. */
+type Association = {
+  /** Name the row in a failed comparison. */
+  readonly records: string;
+
+  /** Identify the restored run. */
+  readonly point: RecoveryPoint;
+
+  /** Change the restored copy before inspection. */
+  readonly damage: Effect.Effect<unknown, unknown, SqlClient.SqlClient>;
+
+  /** Supply the operation readers in the order inspection receives them. */
+  readonly readers: ReadonlyMap<string, OperationStore["read"]>;
+
+  /** Require these sessions and unmatched operations. */
+  readonly expected: ReturnType<typeof recovered>;
+
+  /** Count the sessions that may be observed. */
+  readonly probes: number;
+};
+
+/** Claim an operation for a session that no restored cursor saved. */
+function foreignClaim(operationId: string): SavedOperation {
+  return {
+    operationId,
+    session: "SESSION-foreign",
+    submitted: true,
+  };
+}
+
+/** List the records behind each inspection and the most they allow it to conclude. */
+function associations(legacy: LegacySaved, bound: Saved): Association[] {
+  const own = legacy.operationId;
+
+  const boundRecord = {
+    operationId: "OP-bound",
+    session: bound.session,
+    submitted: false,
+  };
+
+  return [
+    {
+      records: "legacy: the owning store alone",
+      point: legacy.point,
+      damage: Effect.void,
+      readers: readersOf(openCodeReader),
+      expected: recovered(legacy.session, false, "located"),
+      probes: 1,
+    },
+    {
+      records: "legacy: another store holds another operation",
+      point: legacy.point,
+      damage: Effect.void,
+      readers: readersOf(openCodeReader, ["controlled", storeHolding(foreignClaim("OP-other"))]),
+      expected: recovered(legacy.session, false, "located", "OP-other"),
+      probes: 1,
+    },
+    {
+      records: "legacy: no record",
+      point: legacy.point,
+      damage: loseOperation,
+      readers: readersOf(openCodeReader),
+      expected: recovered(legacy.session, null, "unknown"),
+      probes: 0,
+    },
+    {
+      records: "legacy: a record without its session",
+      point: legacy.point,
+      damage: loseAttachment,
+      readers: readersOf(openCodeReader),
+      expected: recovered(legacy.session, null, "unknown", own),
+      probes: 0,
+    },
+    {
+      records: "legacy: owner entries precede other stores in reader order",
+      point: legacy.point,
+      damage: loseAttachment,
+      readers: readersOf(["second", storeHolding(foreignClaim("OP-second"))], openCodeReader, [
+        "third",
+        storeHolding(foreignClaim("OP-third")),
+      ]),
+      expected: recovered(legacy.session, null, "unknown", own, "OP-second", "OP-third"),
+      probes: 0,
+    },
+    {
+      records: "legacy: a second store claims the same operation",
+      point: legacy.point,
+      damage: Effect.void,
+      readers: readersOf(openCodeReader, ["controlled", storeHolding(foreignClaim(own))]),
+      expected: recovered(legacy.session, null, "unknown", own),
+      probes: 0,
+    },
+    {
+      records: "bound: the bound adapter's store holds the session",
+      point: bound.point,
+      damage: retargetWorkflow(bound.point.ticket),
+      readers: readersOf(openCodeReader, ["controlled", storeHolding(boundRecord)]),
+      expected: recovered(bound.session, false, "located"),
+      probes: 1,
+    },
+    {
+      records: "bound: the OpenCode store claims the same operation",
+      point: bound.point,
+      damage: retargetWorkflow(bound.point.ticket),
+      readers: readersOf(
+        ["opencode", storeHolding(foreignClaim("OP-bound"))],
+        ["controlled", storeHolding(boundRecord)],
+      ),
+      expected: recovered(bound.session, null, "unknown", "OP-bound"),
+      probes: 0,
+    },
+  ];
+}
+
 postgresSuite(
   "guided recovery",
   /** Recovery inspects restored guided runs while keeping dispatch on hold. */
@@ -166,8 +450,28 @@ postgresSuite(
       await reconnect();
     }
 
+    /** Start a run the way a current host does. */
+    function startBound(host: GuidedHost, proposal: unknown) {
+      return database().runPromise(startGuided(host, proposal));
+    }
+
+    /** Store the proposal as a host without bindings did, before any client approves it. */
+    function startLegacy(options: Options) {
+      return (
+        /** Record the launch without a bindings key and open its approval. */
+        function startWithoutBindings(host: GuidedHost, proposal: unknown) {
+          const definition = {
+            ...S.decodeUnknownSync(LaunchInput)(proposal),
+            registration: legacyRegistration(host.project, options),
+          };
+
+          return database().runPromise(beginGuided(definition, host.authorize, host.authority));
+        }
+      );
+    }
+
     /** Approve a guided run and return its host, ticket, proposal, and recovery point. */
-    async function approve(options: Options, contents = "approved") {
+    async function approve(options: Options, contents = "approved", start = startBound) {
       const base = repository(options.directory, contents);
 
       const host = await operatorClient(options);
@@ -189,7 +493,7 @@ postgresSuite(
         inputEvidence: ref.digest,
       };
 
-      const first = await database().runPromise(startGuided(host, proposal));
+      const first = await start(host, proposal);
 
       const { ticket, definition } = await database().runPromise(
         actGuided(lead, first.ticket, "approve"),
@@ -303,9 +607,182 @@ postgresSuite(
       expect(observed).toEqual(expected);
     }
 
+    /** Inspect a recovery point with these session probes and operation readers. */
+    const inspectWith = (
+      point: RecoveryPoint,
+      observe: ReturnType<typeof observer>,
+      readers: ReadonlyMap<string, OperationStore["read"]>,
+    ) => database().runPromise(inspectRestore(point, observe, readers));
+
     /** Inspect a recovery point using the service's remote session observer. */
     const inspect = (service: Options, point: RecoveryPoint) =>
-      database().runPromise(inspectRestore(point, observer(service)));
+      inspectWith(point, observer(service), readersOf(openCodeReader));
+
+    /** Step until the run has a session and has not yet submitted its prompt. */
+    async function attachedSession(host: GuidedHost, ticket: Ticket): Promise<string> {
+      const { progress } = await database().runPromise(readGuided(host, ticket));
+      if (progress._tag === "send") {
+        return progress.session;
+      }
+
+      return attachedSession(host, await database().runPromise(stepGuided(host, ticket)));
+    }
+
+    /** Open a second run on the controlled executor and stop it before its prompt. */
+    async function attachControlled(
+      options: Options,
+      host: GuidedHost,
+      controlled: ReturnType<typeof controlledRuntime>,
+      proposal: ReturnType<typeof launch>,
+    ) {
+      const serving = {
+        ...host,
+        executors: Result.getOrThrow(createRegistry([controlled.executor()])),
+      };
+
+      const first = await startBound(serving, controlledProposal(proposal));
+
+      const lead = await approverClient(options);
+
+      const { ticket } = await database().runPromise(actGuided(lead, first.ticket, "approve"));
+
+      return {
+        point: {
+          ticket,
+          registration: first.definition.registration,
+          workflowId: "guided-restart",
+        },
+        session: await attachedSession(serving, ticket),
+      };
+    }
+
+    /** Attach a session to a legacy run and to a bound run, then keep one backup of both. */
+    async function savedRecords(options: Options, signal: AbortSignal) {
+      const { host, proposal, point } = await approve(options, "approved", startLegacy(options));
+
+      await runWorker(options, point.ticket, "before", signal);
+
+      const legacy = {
+        point,
+        session: await attachedSession(host, point.ticket),
+        operationId: await database().runPromise(reservedOperation),
+      };
+
+      const controlled = controlledRuntime();
+
+      const bound = await attachControlled(options, host, controlled, proposal);
+
+      return {
+        legacy,
+        bound,
+        controlled,
+        intact: backup(),
+      };
+    }
+
+    /** Inspection observes only unambiguous work, orders the leftovers and never dispatches. */
+    function expectAssociation(observed: object, expected: object) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Inspection leaves the controlled runtime with its one session and no prompt. */
+    function expectNoNewEffects(observed: ReturnType<typeof controlledRuntime>) {
+      expect(observed.sessions()).toBe(1);
+      expect(observed.prompts()).toBe(0);
+    }
+
+    test(
+      "conclude about a restored session only what every supplied store agrees on",
+      /** Legacy and bound records are observed only when their owner alone identifies the work. */
+      async function classifyRestoredSessions({ signal }) {
+        await fixture(
+          /** Damage one copy of the same backup per row and compare what inspection concludes. */
+          async function inspectEveryAssociation({ options, calls }) {
+            const { legacy, bound, controlled, intact } = await savedRecords(options, signal);
+
+            for (const row of associations(legacy, bound)) {
+              await restore(intact);
+
+              await database().runPromise(row.damage);
+
+              const probe = countingObserver();
+
+              const found = await inspectWith(row.point, probe.locate, row.readers);
+
+              expectAssociation(
+                {
+                  records: row.records,
+                  probes: probe.count(),
+                  dispatch: found.dispatch,
+                  sessions: found.sessions,
+                  unmatchedOperations: found.unmatchedOperations,
+                },
+                {
+                  records: row.records,
+                  probes: row.probes,
+                  dispatch: false,
+                  ...row.expected,
+                },
+              );
+            }
+
+            expectServiceCount(calls(), 0);
+
+            expectNoNewEffects(controlled);
+          },
+        );
+      },
+      90000,
+    );
+
+    test(
+      "refuse inspection without the owning store or with an unreadable one",
+      /** Neither a missing reader nor a failed read may mean that no operation exists. */
+      async function refuseIncompleteStores({ signal }) {
+        await fixture(
+          /** Inspect the same backup with each incomplete set of readers. */
+          async function inspectWithoutEvidence({ options, calls }) {
+            const { legacy, bound, controlled, intact } = await savedRecords(options, signal);
+
+            const missingOwner = {
+              _tag: "RestoreMismatch",
+              reason: "adapter",
+            };
+
+            const unreadable = {
+              _tag: "RuntimeFailure",
+              reason: "UnknownOutcome",
+            };
+
+            for (const [point, readers, failure] of [
+              [legacy.point, readersOf(["controlled", storeHolding()]), missingOwner],
+              [legacy.point, readersOf(["opencode", unreadableStore]), unreadable],
+              [
+                legacy.point,
+                readersOf(openCodeReader, ["controlled", unreadableStore]),
+                unreadable,
+              ],
+              [bound.point, readersOf(openCodeReader), missingOwner],
+            ] as const) {
+              await restore(intact);
+
+              await database().runPromise(retargetWorkflow(point.ticket));
+
+              const probe = countingObserver();
+
+              await expectInspectionFailure(inspectWith(point, probe.locate, readers), failure);
+
+              expectServiceCount(probe.count(), 0);
+            }
+
+            expectServiceCount(calls(), 0);
+
+            expectNoNewEffects(controlled);
+          },
+        );
+      },
+      90000,
+    );
 
     /**
      * Check that recovery uncertainty blocks the requested operation.

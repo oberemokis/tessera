@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { Data, Effect, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
+import { agentBinding, legacyAdapter, type SavedOperation } from "../core/binding.ts";
 import { Progress, Ticket, type Remote, type Run } from "../core/guided.ts";
 import { requireEvidence } from "./postgres-artifacts.ts";
 import { readHeldGuided } from "./postgres-guided.ts";
@@ -27,14 +28,16 @@ export type RecoveryPoint = typeof point.Type;
 
 /** Receive a restore error identifying why the held copy failed validation. */
 class RestoreMismatch extends Data.TaggedError("RestoreMismatch")<{
-  /** The reason distinguishes schema, workflow, and snapshot mismatches. */
+  /** The reason distinguishes schema, workflow, snapshot, and adapter mismatches. */
   readonly reason:
     /** The Tessera migration history or DBOS version conflicts with restore requirements. */
     | "schema"
     /** Inspection cannot find the expected workflow or verify its launch inputs. */
     | "workflow"
     /** The stored run, approval request, or step history conflicts with recovery expectations. */
-    | "snapshot";
+    | "snapshot"
+    /** The run records no executor, or the host supplied no reader for the one it records. */
+    | "adapter";
 }> {}
 
 const migrations = ["journal", "pending", "approvals", "artifacts", "client_commands"];
@@ -367,22 +370,94 @@ const checkEvidence = Effect.fn(function* (record: RecordSet, reports: Reports) 
   );
 });
 
-/** A reserved operation may still be waiting for its session attachment. */
-type SubmissionRow = {
-  /** Each operation supplies its ID for tracking unmatched operations. */
-  operation_id: string;
-  /** Receive the operation's remote session ID, if present. */
-  session_id:
-    /** The identifier names the remote session associated with this operation. */
-    | string
-    /** The operation has no recorded remote session ID. */
-    | null;
-  /** The flag distinguishes submitted operations from unsubmitted ones. */
-  submitted: boolean;
+/** Identify the execution whose saved operations a reader returns. */
+type ExecutionKey = Pick<
+  Ticket,
+  /** Specify the project that scopes the run. */
+  | "projectId"
+  /** Specify the run that contains the execution. */
+  | "runId"
+  /** Select one execution within the run. */
+  | "executionId"
+>;
+
+/** Receive an adapter's own failure, known here only by its tag. */
+type ReadFailure = {
+  /** The tag names the kind of failure the adapter reported. */
+  readonly _tag: string;
 };
 
-/** Keep flags for recovered sessions and retain unmatched operations in the order read. */
-function pairSessions(rows: readonly SubmissionRow[], sessions: ReadonlyMap<string, Remote>) {
+/** Read one execution's operations from an adapter's store. A failed read never means that none exist. */
+type ReadOperations = (
+  key: ExecutionKey,
+) => Effect.Effect<readonly SavedOperation[], ReadFailure, SqlClient.SqlClient>;
+
+/** Supply one reader for each installed store, keyed by the adapter that owns it. */
+type Readers = ReadonlyMap<string, ReadOperations>;
+
+/** Treat an unnamed executor and an absent reader as the same restore mismatch. */
+function adapterMismatch() {
+  return new RestoreMismatch({
+    reason: "adapter",
+  });
+}
+
+/** Name the adapter whose store must hold the run's work. Only the legacy one predates bindings. */
+function owningAdapter({ bindings }: Run["definition"]) {
+  return bindings ? agentBinding(bindings)?.adapter : legacyAdapter;
+}
+
+/** Require the owner's reader, because without it submitted work would look as if it never started. */
+const requireOwner = Effect.fn(function* (definition: Run["definition"], readers: Readers) {
+  const owner = owningAdapter(definition);
+
+  if (owner === undefined) {
+    return yield* adapterMismatch();
+  }
+
+  if (!readers.has(owner)) {
+    return yield* adapterMismatch();
+  }
+
+  return owner;
+});
+
+/** Read every supplied store in order, separating the owner's records from all others. */
+const readStores = Effect.fn(function* (key: ExecutionKey, owner: string, readers: Readers) {
+  const owned: SavedOperation[] = [];
+
+  const foreign: SavedOperation[] = [];
+
+  for (const [adapter, read] of readers) {
+    const saved = yield* read(key);
+
+    const records = adapter === owner ? owned : foreign;
+
+    records.push(...saved);
+  }
+
+  return {
+    owned,
+    foreign,
+  };
+});
+
+/** List each operation that a store other than the owner's claims, in the order read. */
+function claimedOperations(foreign: readonly SavedOperation[]): ReadonlySet<string> {
+  /** Compare claims by operation, whatever session they name. */
+  function operationKey({ operationId }: SavedOperation) {
+    return operationId;
+  }
+
+  return new Set(foreign.map(operationKey));
+}
+
+/** Keep flags for sessions that only the owner identifies, and list every other operation once. */
+function pairSessions(
+  owned: readonly SavedOperation[],
+  claims: ReadonlySet<string>,
+  sessions: ReadonlyMap<string, Remote>,
+) {
   /** Ignore empty identifiers even when a damaged copy contains a matching session. */
   function isKnownSession(id: string) {
     return id !== "" && sessions.has(id);
@@ -390,49 +465,50 @@ function pairSessions(rows: readonly SubmissionRow[], sessions: ReadonlyMap<stri
 
   const submissions = new Map<string, boolean>();
 
-  const unmatchedOperations = [];
+  const unmatched: string[] = [];
 
   // A reservation or attachment may predate the workflow's next committed step.
-  for (const row of rows) {
-    const session = row.session_id;
-
+  for (const { operationId, session, submitted } of owned) {
     if (session === null) {
-      unmatchedOperations.push(row.operation_id);
+      unmatched.push(operationId);
+      continue;
+    }
+
+    // Either store could hold the real work, so a second claim outweighs a matching session.
+    if (claims.has(operationId)) {
+      unmatched.push(operationId);
       continue;
     }
 
     if (!isKnownSession(session)) {
-      unmatchedOperations.push(row.operation_id);
+      unmatched.push(operationId);
       continue;
     }
 
-    submissions.set(session, row.submitted);
+    submissions.set(session, submitted);
   }
 
   return {
     submissions,
-    unmatchedOperations,
+    unmatchedOperations: [...new Set([...unmatched, ...claims])],
   };
 }
 
-/** Read this execution's reservations in operation order before matching the restored sessions. */
-const readSubmissions = Effect.fn(function* (
-  ticket: Ticket,
+/** Match the restored sessions with the operations that every supplied store holds for the run. */
+const readLedger = Effect.fn(function* (
+  { ticket, definition }: Run,
   sessions: ReadonlyMap<string, Remote>,
+  readers: Readers,
 ) {
-  const sql = yield* SqlClient.SqlClient;
+  const owner = yield* requireOwner(definition, readers);
 
-  const { projectId, runId, executionId } = ticket;
+  const { owned, foreign } = yield* readStores(ticket, owner, readers);
 
-  const rows = yield* sql<SubmissionRow>`
-    select operation_id,session_id,submitted from tessera_opencode where project_id=${projectId}
-    and run_id=${runId} and execution_id=${executionId} order by operation_id`;
-
-  return pairSessions(rows, sessions);
+  return pairSessions(owned, claimedOperations(foreign), sessions);
 });
 
 /** Reject inconsistent held copies before returning run, evidence, session, and submission details. */
-const readCopy = Effect.fn(function* (expected: RecoveryPoint) {
+const readCopy = Effect.fn(function* (expected: RecoveryPoint, readers: Readers) {
   yield* requireDatabase("held");
 
   yield* checkSchema;
@@ -452,7 +528,7 @@ const readCopy = Effect.fn(function* (expected: RecoveryPoint) {
 
   const evidence = yield* checkEvidence(record, reports);
 
-  const ledger = yield* readSubmissions(run.ticket, sessions);
+  const ledger = yield* readLedger(run, sessions, readers);
 
   return {
     run,
@@ -514,13 +590,20 @@ const reconcile = Effect.fn(function* (copy: Copy, observe: Observe) {
   return sessions;
 });
 
-/** Inspect an isolated copy. The host must authorize the run and supply read-only, binding-checked probes. */
-export const inspectRestore = Effect.fn(function* (input: RecoveryPoint, observe: Observe) {
+/**
+ * Inspect an isolated copy. The host must authorize the run and supply read-only, binding-checked probes.
+ * Supply a reader for every installed operation store: a store left out cannot reveal a conflicting claim.
+ */
+export const inspectRestore = Effect.fn(function* (
+  input: RecoveryPoint,
+  observe: Observe,
+  readers: Readers,
+) {
   const expected = yield* S.decodeUnknownEffect(point, strict)(input);
 
   const sql = yield* recoveryClient;
 
-  const copy = yield* sql.withTransaction(readCopy(expected));
+  const copy = yield* sql.withTransaction(readCopy(expected, readers));
 
   // Release journal locks before contacting the live service. No observation authorizes a retry.
   const sessions = yield* reconcile(copy, observe);

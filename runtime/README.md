@@ -1,6 +1,7 @@
 # Runtime
 
-Effect contracts for agent execution engines. OpenCode is the first adapter.
+Effect contracts for agent execution engines. OpenCode is the first adapter and
+the only production executor. The controlled runtime is a test fixture.
 
 ## Responsibilities
 
@@ -18,7 +19,7 @@ runtime handles the engine interaction for each attempt. A timeout or lost
 connection requires status reconciliation before assuming execution stopped.
 
 This logical layer covers execution adapters; the long-lived Tessera process
-composes multiple layers. Additional engine adapters are a future extension.
+composes multiple layers. Additional production adapters are a future extension.
 
 ## Stage negotiation
 
@@ -49,14 +50,31 @@ operation ID. A missing session or a cancellation request does not establish
 termination. Unknown outcomes block repeat submission. Observations do not
 replace acceptance checks.
 
+## Executor registry
+
+A host registers every executor it trusts in the [adapter registry](adapters.ts).
+A registration declares the adapter ID, contract version, support and a service
+identity without secrets. Launch selects one executor for each agent stage and
+saves the binding. Later steps recall it and refuse a missing or changed adapter
+without trying another.
+
+An executor that keeps operation records supplies a store with its tables,
+migration, schema check and reads. Launch checks only the selected executor's
+store and records nothing if the check fails. [Restore](../state/recovery.md)
+reads operations through the same stores.
+
 ## OpenCode service
 
-Run [migrateOperations](operations.ts) after the state migrations. Provide
-[openCode](opencode.ts) with the pinned 2.5.1 service origin, credentials
-in headers only, canonical directory and model. The trusted `allow` callback
-checks the current actor, assigned target, workspace lease and action. Bind a
-client per assignment, with exclusive control of its single-prompt session.
-Use a non-retrying transport. No tools or model ceilings are enforced here.
+[openCodeStore](operations.ts) owns the operation table. Run its `migrate` after
+the state migrations, as the [installer](../api/install.ts) does. Register the
+service in a guided or harness host with [openCodeExecutor](opencode.ts), which
+binds `openCode` to each assigned directory and workspace. Supply the pinned
+2.5.1 service origin, credentials in headers only and the model. A direct
+`openCode` call also needs the canonical directory and workspace. The trusted
+`allow` callback checks the current actor, assigned target, workspace lease and
+action. Bind a client per assignment, with exclusive control of its
+single-prompt session. Use a non-retrying transport. No tools or model ceilings
+are enforced here.
 
 The adapter binds the `allow` callback once, when its layer is built. Replacing
 it in the options later has no effect on that layer. It is asked before each

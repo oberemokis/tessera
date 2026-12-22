@@ -221,6 +221,27 @@ function installation({ database, connection }: DatabaseFixture) {
     refused(invoke(target, "upgrade"));
   }
 
+  /** Every table exists, but one ledger lacks a column until the installer upgrades it. */
+  async function outdated() {
+    const db = database();
+
+    const target = connection();
+
+    const sql = await db.runPromise(SqlClient.SqlClient);
+
+    ready(invoke(target, "init"));
+
+    await db.runPromise(sql`alter table tessera_opencode drop column read_grant`);
+
+    refused(invoke(target, "check"));
+
+    ready(invoke(target, "upgrade"));
+
+    ready(invoke(target, "check"));
+  }
+
+  test("refuses an outdated OpenCode ledger until it is upgraded", outdated, 30_000);
+
   test("requires explicit initialization before the first successful check", fresh, 30_000);
 
   test("refuses initialization when an enum is the only public object", occupied, 30_000);
