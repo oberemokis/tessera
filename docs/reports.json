@@ -1551,5 +1551,46 @@
         }
       }
     }
+  },
+  "A-11": {
+    "01": {
+      "title": "Bun as the only JavaScript runtime",
+      "revision": "f42511922422b8581706143ffaf9ae55dec5137e",
+      "context": "macOS arm64 (Darwin 27.2.0), GitHub-hosted ubuntu-24.04 and windows-2025, all with Bun 1.5.0 and PostgreSQL 18.7 where stated. The earlier comparison used Node.js 24.22.2 and Bun 1.3.5 as the baseline. Independent reviews by claude-opus-5-6 covered correctness of the migration and security of launch, secrets and stored data. Their blocking and warning findings were corrected, and the final security review approved this revision with one low wording note about changing the database password in PostgreSQL. Remaining risks are listed in docs/decisions.md.",
+      "criteria": {
+        "A-11:AC-01": {
+          "result": "pass",
+          "observations": "docs/decisions.md compares both setups on revision f9151f4: 919 passed and 11 skipped on Node.js, 924 passed and 6 skipped on Bun, the same on macOS and on Linux. Both discovered the same 930 tests, and the five that differ cover Bun's own settings files. It also lists built-in modules, package executables, child processes, native packages, the failures found and what had to change. The Linux comparison with commands and counts: https://github.com/oberemokis/tessera/actions/runs/51128109626."
+        },
+        "A-11:AC-02": {
+          "result": "pass",
+          "observations": "Bun 1.3.5 failed 3 of the 13 original extension tests because node:module there has no stripTypeScriptTypes. The loader now strips types with the pinned amaro package. The suite then passed 17 of 17 on Node.js 24.22.2 and on Bun 1.5.0. It executes the exact approved source, keeps the locked identity, rejects changed, revoked and invalid extensions, and shows that denied code never starts. Syntax that would run as code outside the approved text is rejected too."
+        },
+        "A-11:AC-03": {
+          "result": "pass",
+          "observations": "stack:check on disposable PostgreSQL passed on both runtimes with a DBOS workflow, an Effect SQL query, an exported span and a clean shutdown. The recovery probe stopped the process after external submission and before the session ID was stored, with both engines and at both crash points: each operation had one effect after restart. A guided run that crashed twice and changed runtime at every restart also dispatched once. The PostgreSQL suites cover blocked uncertain results, cancellation and cleanup."
+        },
+        "A-11:AC-04": {
+          "result": "pass",
+          "observations": "The suites start the local server, the CLI and stdio MCP as separate Bun processes and use the real OpenCode 2.5.1 service with a controlled model endpoint. On this revision the Orca handoff passed for a managed and an external worktree: clients changed at approval and during the single dispatch. Unauthorized requests were refused. From a directory with a hostile .env, bunfig.toml, tsconfig.json or jsconfig.json the token went only to the launcher's own server. Without the two launch flags, or on another Bun version, every entry point refused to use its environment."
+        },
+        "A-11:AC-05": {
+          "result": "pass",
+          "observations": "A clean clone on macOS with Node.js execution denied by the system sandbox installed with bun install --frozen-lockfile and ran bun run check with TESSERA_TEST_POSTGRES=1: 952 passed, 0 failed and 6 skipped of 958. The six need Orca, Windows, a container image or a macOS sandbox and passed on those hosts, listed under AC-08. The 28 tests added since the comparison explain the higher total. A test worker reported Bun 1.5.0 as its process. On 287d020, whose code is identical, an injected failing test and an injected lint error each ended bun run check with exit code 1."
+        },
+        "A-11:AC-06": {
+          "result": "pass",
+          "observations": "The comparison, the decision to adopt Bun 1.5.0, the remaining risks and the rollback path were published in a91f1d2 while Node.js was still the default. The default changed only later, in 7e889ba. The compatibility checks had passed on both runtimes by then."
+        },
+        "A-11:AC-07": {
+          "result": "pass",
+          "observations": "package.json pins Bun 1.5.0; the Node.js engine range, .node-version and the Node.js setup in CI are gone. A rehearsal followed the runbook in api/README.md with disposable volumes and a run recorded by the last Node.js release 32db2a2: install, start, upgrade, stop and return with Node.js 24.22.2 and Bun 1.3.5. The run journal, evidence, DBOS history, private settings, volume and cluster identifier stayed the same. With a different application version the other release left the unfinished workflow PENDING and sent nothing. The rehearsal used ea2b4a3; later commits change documents and one error message of the push check."
+        },
+        "A-11:AC-08": {
+          "result": "pass",
+          "observations": "On this revision macOS arm64 without Node.js gave 952 passed, 0 failed and 6 skipped of 958, and Ubuntu 24.04 x86-64 with Node.js removed gave the same counts. Windows Server 2025 without Node.js passed 15 local server and CLI tests, including the refused network logon: https://github.com/oberemokis/tessera/actions/runs/51141236798. The container and sandbox cases (9 of 9) and the Orca handoff (2 of 2) passed on macOS without Node.js on PATH. The push hook repeated bun run check there: 684 passed, 274 skipped because PostgreSQL runs separately. Setup and recovery commands were run as documented. No bundled Node.js or extra runtime installer is used."
+        }
+      }
+    }
   }
 }
