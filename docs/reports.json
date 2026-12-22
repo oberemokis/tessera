@@ -1526,5 +1526,30 @@
         }
       }
     }
+  },
+  "A-07": {
+    "01": {
+      "title": "Check staged files before a commit and the whole project before a push",
+      "revision": "561672295d2000a5c50a494a18bee25af7b024ef",
+      "context": "macOS arm64 (Darwin 27.2.0) with Git 2.55.0 and GitHub-hosted ubuntu-24.04 with Git 2.56.1, both with Node 24.22.2 and Bun 1.3.5. scripts/git-hooks.test.ts runs real git commit and git push commands in disposable repositories, each with its own bare remote and private Git settings. A global core.hooksPath there already holds pre-commit, commit-msg and pre-push hooks that log every run. The repositories use the real Oxlint, Oxfmt and hook scripts and a short stand-in for bun run check. Setup needs Git 2.54 or newer, which can run several configured hooks for one event. The hooks have no Windows run. No independent review was requested: the owner limits it to access, secrets and stored data.",
+      "criteria": {
+        "A-07:AC-01": {
+          "result": "pass",
+          "observations": "README.md documents setup and removal. A second setup left the settings file identical to the first one, and removal restored the original file byte for byte; a second removal succeeded too. With the hooks on, each earlier hook ran exactly once, and the earlier pre-push still received the remote name and the pushed refs. core.hooksPath kept its value. Setup and removal both refused when hook.tessera-pre-push already held another command, naming it and changing nothing. Setup also refused a simulated Git without support for configured hooks. A global hook that already calls .githooks/pre-push gave one check before setup and one after. While preparing this report, setup --help was found to turn the hooks on; it now stops with the unexpected argument named and the settings unchanged."
+        },
+        "A-07:AC-02": {
+          "result": "pass",
+          "observations": "Accepted: new files with spaces, brackets and a leading dash in the name, a deletion, a commit of excluded Markdown only, an empty commit and a file in the ignored node_modules. Rejected: a renamed file with a staged debugger statement, reported under its new name. git commit --all and a commit by path were judged on the content they would record, not on the default index. A staged change to .oxlintrc.json applied to the same commit, while a different unstaged copy did not."
+        },
+        "A-07:AC-03": {
+          "result": "pass",
+          "observations": "One staged debugger statement and one staged formatting error each stopped git commit while the working copy was already clean. HEAD, the index, git status, the unstaged diff and the file were the same before and after. Staging the clean copy let the commit through. A valid staged file was committed despite unstaged edits to it, unstaged edits to another file and an untracked file that all broke the rules; the unstaged diff did not change."
+        },
+        "A-07:AC-04": {
+          "result": "pass",
+          "observations": "With a failing check git push reported failure and the remote branch kept its commit. After the correction the same hooks let the push through and the remote moved to HEAD. Without node on PATH the commit stopped with \"node is not on PATH\", without Bun the push stopped with \"bun did not start\", and without Oxlint the commit asked for bun install; no commit or remote branch appeared. A push from a linked worktree ran the check without GIT_DIR, so tests cannot reach the developer's repository. In this repository the hook ran the real bun run check when this revision was pushed: 644 passed and 274 skipped of 918, because PostgreSQL cases run only in CI. The full run on Linux gave 912 passed, 0 failed and 6 skipped of 918: https://github.com/oberemokis/tessera/actions/runs/51081609730."
+        }
+      }
+    }
   }
 }
