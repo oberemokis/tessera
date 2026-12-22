@@ -1275,26 +1275,13 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
         async function endAccessBeforeCleanup(service) {
           const run = await externalRun(service.options);
 
-          const grant = sessionGrant();
+          const { allow, revoke } = sessionGrant();
 
-          const { entries, capture } = capturedLogs();
+          const { failure, entries } = await cancelThenRevoke(run, allow, revoke);
 
-          /** Hold the receipt, which is written after every grant check inside the transaction. */
-          function revokeBeforeCommit(request: Cancellation) {
-            return changeDuringInsert(
-              Effect.flip(request),
-              Effect.sync(grant.revoke),
-              "tessera_client_commands",
-            );
-          }
+          expectLostAccess(failure);
 
-          const denied = await database().runPromise(
-            cancelThroughApi(run, grant.allow, revokeBeforeCommit).pipe(Effect.provide(capture)),
-          );
-
-          expectLostAccess(denied);
-
-          expectHeldLeaseReport(entries, run.open.executionId);
+          expectHeldLeaseReport(entries, run.open.executionId, "Denied");
 
           const conflict = await Effect.runPromise(Effect.flip(run.acquire));
 
@@ -1316,6 +1303,78 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
     },
     60000,
   );
+
+  test(
+    "report a held external lease when the host policy breaks during cleanup",
+    /** An unexpected error holds the lease just like a refusal, and its text stays private. */
+    async function reportBrokenCleanup() {
+      await fixture(
+        /** Let the policy answer inside the transaction and throw from the cleanup on. */
+        async function breakPolicyBeforeCleanup(service) {
+          const run = await externalRun(service.options);
+
+          const { allow, revoke } = sessionGrant();
+
+          /** Throw private text once the grant has ended, as a broken host could. */
+          function answerOrThrow() {
+            if (!allow()) {
+              throw Error("private-policy");
+            }
+
+            return true;
+          }
+
+          const { failure, entries } = await cancelThenRevoke(run, answerOrThrow, revoke);
+
+          expectNoPolicyText([failure, entries], "private-policy");
+
+          expectHeldLeaseReport(entries, run.open.executionId, "Defect");
+
+          const conflict = await Effect.runPromise(Effect.flip(run.acquire));
+
+          expectCompetingLeaseConflict(conflict, {
+            _tag: "LeaseConflict",
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Neither the caller nor the operator may see the text of a private error. */
+  function expectNoPolicyText(observed: unknown, forbidden: string) {
+    expect(JSON.stringify(observed)).not.toContain(forbidden);
+  }
+
+  /**
+   * Cancel through the API and end the grant after its last check inside the transaction.
+   * @returns The failure the caller got and the entries the server logged.
+   */
+  async function cancelThenRevoke(
+    run: ExternalRun,
+    allow: GuidedHost["allow"],
+    revoke: () => void,
+  ) {
+    const { entries, capture } = capturedLogs();
+
+    /** Hold the receipt, which is written after every grant check inside the transaction. */
+    function revokeBeforeCommit(request: Cancellation) {
+      return changeDuringInsert(
+        Effect.flip(request),
+        Effect.sync(revoke),
+        "tessera_client_commands",
+      );
+    }
+
+    const failure = await database().runPromise(
+      cancelThroughApi(run, allow, revokeBeforeCommit).pipe(Effect.provide(capture)),
+    );
+
+    return {
+      failure,
+      entries,
+    };
+  }
 
   /** Cancel the open run through a host with the supplied grant. The listener opens before the send. */
   function cancelThroughApi<A, E, R>(
@@ -1379,14 +1438,18 @@ function checkoutCancellation({ database, reconnect, read, step, externalRun }: 
   }
 
   /** Require one entry naming the execution and failure category, with no other detail. */
-  function expectHeldLeaseReport(observed: readonly LogEntry[], executionId: string) {
+  function expectHeldLeaseReport(
+    observed: readonly LogEntry[],
+    executionId: string,
+    failure: string,
+  ) {
     expect(observed).toEqual([
       {
         level: "ERROR",
         message: "Cancellation committed, but its external lease may still be held",
         annotations: {
           executionId,
-          failure: "Denied",
+          failure,
         },
       },
     ]);

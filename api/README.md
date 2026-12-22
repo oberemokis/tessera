@@ -90,7 +90,8 @@ If cleanup was interrupted, run `stepGuided` on the committed terminal
 ticket again. A replay cannot release a replacement writer. When cleanup
 fails after a cancellation through the API, the server logs an error with
 the execution ID and a failure category. The caller may only see a 403 or
-503, so watch for this entry.
+503, so watch for this entry. A server that stops before cleanup ends may
+leave none.
 
 A crash inside a filesystem operation can also leave a `.lock` directory.
 In that case a replay stays blocked. Reconcile it offline:

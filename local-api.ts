@@ -1,4 +1,4 @@
-import { Data, Effect, Layer, Schema as S, Struct } from "effect";
+import { Cause, Data, Effect, Layer, Option, Schema as S, Struct } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Artifact, Control, Decision, Failure, Selection } from "./api/operations.ts";
 import { Operations, Plan } from "./api/operations.ts";
@@ -852,17 +852,29 @@ function isCommittedCancellation(
 /** Expected failure of a cleanup that starts after its cancellation has committed. */
 type CleanupError = Effect.Error<ReturnType<typeof reconcileCancellation>>;
 
-/** Reduce a failure to a fixed category, because its details may quote private state. */
-function cleanupCategory(error: CleanupError) {
+/** Name an expected failure without its details. */
+function failureCategory(error: CleanupError) {
   return error instanceof Blocked ? error.reason : error._tag;
 }
 
+/** Tell a request that was stopped from a cleanup that broke. */
+function unexpectedCategory(cause: Cause.Cause<CleanupError>) {
+  return Cause.hasInterruptsOnly(cause) ? "Interrupted" : "Defect";
+}
+
+/** Reduce any ending to a fixed category, because its details may quote private state. */
+function cleanupCategory(cause: Cause.Cause<CleanupError>) {
+  const error = Cause.findErrorOption(cause);
+
+  return Option.isSome(error) ? failureCategory(error.value) : unexpectedCategory(cause);
+}
+
 /** Leave the operator a record, because the caller may be refused without learning the cause. */
-function reportHeldLease({ executionId }: Command, error: CleanupError) {
+function reportHeldLease({ executionId }: Command, cause: Cause.Cause<CleanupError>) {
   return Effect.logError("Cancellation committed, but its external lease may still be held").pipe(
     Effect.annotateLogs({
       executionId,
-      failure: cleanupCategory(error),
+      failure: cleanupCategory(cause),
     }),
   );
 }
@@ -878,11 +890,12 @@ const retireCancelled = Effect.fn(function* (
   }
 
   /** Name the cancelled execution, which the failure itself may omit. */
-  function report(error: CleanupError) {
-    return reportHeldLease(input, error);
+  function report(cause: Cause.Cause<CleanupError>) {
+    return reportHeldLease(input, cause);
   }
 
-  yield* reconcileCancellation(access.session.guided, outcome).pipe(Effect.tapError(report));
+  // An interrupted request or a throwing policy holds the lease too, so expected errors are not enough.
+  yield* reconcileCancellation(access.session.guided, outcome).pipe(Effect.onError(report));
 });
 
 /** Expose only the category of an authorized collision. */
