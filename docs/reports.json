@@ -1592,5 +1592,34 @@
         }
       }
     }
+  },
+  "A-09": {
+    "01": {
+      "title": "Release version proposal and agent decision",
+      "revision": "48cf8bdd1c49244eceb3cacc4473ce53cda44e3d",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, release-it 21.3.0 and @release-it/conventional-changelog 12.0.2 from the lockfile. bun run check exited 0 with 720 passed, 0 failed and 274 skipped of 994; the skipped cases need PostgreSQL or a host that this change does not touch. The 36 cases in scripts/release-version.test.ts also passed with Node.js execution denied by the system sandbox. The controller checked this revision itself. No separate reviewer took part, because the change touches neither access, secrets nor stored data.",
+      "criteria": {
+        "A-09:AC-01": {
+          "result": "pass",
+          "observations": "Tagged fixtures select v1.10.0 over v1.9.0 and ignore a prerelease, an incomplete tag, a tag without the v prefix and a tag that the candidate cannot reach. Each proposal names the full candidate SHA and lists every commit, including merged branches and subjects without a prefix, and every changed file with renames as a removal and an addition. A candidate equal to the base returns no-release without starting the tool. On this repository the range from v0.1.0 held 222 commits and 443 files."
+        },
+        "A-09:AC-02": {
+          "result": "pass",
+          "observations": "The installed packages suggest the version in a disposable bare repository with only the base tag, the candidate and no remote. The result holds the base tag, candidate SHA, suggestion, package versions, commits and files. The case for side effects compares refs, index, files and configuration before and after, with a remote that must not be contacted. Free-form or maintenance subjects return no-signal, while a tool that fails, cannot start or prints another version throws. On this repository the refs and the working tree stayed the same and no temporary directory remained."
+        },
+        "A-09:AC-03": {
+          "result": "pass",
+          "observations": "decide returned accepted for a fix, overridden for a fix that removes an export and agent-only for free-form history, each with the original suggestion, final version, rationale and cited lines. An override or agent-only version without evidence, with an unchanged file or with a missing line was refused. In a live run on this repository the tool had no signal. The controlling agent read the change, found that the opencode-orchestrator command and plugin were removed and Node.js was replaced by Bun, and cited three lines for 0.2.0. The command accepted it as agent-only. No tag was created."
+        },
+        "A-09:AC-04": {
+          "result": "pass",
+          "observations": "From v1.2.3 the packages gave 1.2.4 for a fix, 1.3.0 for a feature and 2.0.0 for an incompatible fix. A feature among free-form commits also gave 1.3.0. A subject starting with fix that hides a removed export was overridden to 2.0.0. From v0.1.0 a fix and a feature gave 0.1.1 and an incompatible change gave 0.2.0; the same misleading subject was overridden to 0.2.0. docs/releasing.md states this policy. Moving to 1.0.0 stays with the owner, and decide refuses it."
+        },
+        "A-09:AC-05": {
+          "result": "pass",
+          "observations": "Refused cases cover malformed decisions, eight invalid versions, an existing tag outside the range, a stale digest, a shallow clone and a clone without tags. The shallow clone and the clone without tags worked after the history was fetched. A decision about an earlier candidate was refused until it named a fresh proposal. Two proposals for this repository were byte-identical and left its refs unchanged. A hook variable that points Git at another repository no longer changes which one is read; that case failed before the correction."
+        }
+      }
+    }
   }
 }
