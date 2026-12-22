@@ -1,7 +1,7 @@
 ---
 description: "Independently review regression sensitivity and test isolation."
 mode: subagent
-model: claude-agent/sonnet
+model: claude-agent/sonnet#high
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "read", resource: "AGENTS.md", effect: allow }

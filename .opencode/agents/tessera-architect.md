@@ -1,7 +1,7 @@
 ---
 description: "Assess architecture and contract changes for a planned issue."
 mode: subagent
-model: claude-agent/opus
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

@@ -1,7 +1,7 @@
 ---
 description: "Implement the assigned production or documentation change as sole writer."
 mode: subagent
-model: openai/gpt-6.3-astra
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

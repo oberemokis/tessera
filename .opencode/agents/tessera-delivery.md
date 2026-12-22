@@ -1,7 +1,7 @@
 ---
 description: "Check a reviewed outgoing range and publication prerequisites without mutation."
 mode: subagent
-model: openai/gpt-6-luna
+model: claude-agent/sonnet#medium
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

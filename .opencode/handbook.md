@@ -8,7 +8,7 @@ the active session model separately from the profile.
 For an instruction-only smoke test:
 
 ```sh
-opencode run --agent tessera-orchestrator --model openai/gpt-6.3-astra \
+opencode run --agent tessera-orchestrator --model claude-agent/opus#xhigh \
   "Read the local delivery instructions and list the roles. Do not delegate, run commands, edit or access GitHub."
 ```
 

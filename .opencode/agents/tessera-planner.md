@@ -1,7 +1,7 @@
 ---
 description: "Map an authorized issue to outcomes, risks and ordered work."
 mode: subagent
-model: openai/gpt-6.2-sol
+model: claude-agent/sonnet#high
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

@@ -1,7 +1,7 @@
 ---
 description: "Assess criterion evidence for one immutable implementation revision."
 mode: subagent
-model: openai/gpt-6.2-sol
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

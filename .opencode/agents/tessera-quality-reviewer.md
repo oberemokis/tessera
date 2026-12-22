@@ -1,7 +1,7 @@
 ---
 description: "Independently check approved code quality rules and documentation."
 mode: subagent
-model: claude-agent/sonnet
+model: claude-agent/sonnet#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "read", resource: "AGENTS.md", effect: allow }

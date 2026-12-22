@@ -1,7 +1,7 @@
 ---
 description: "Coordinate authorized Tessera delivery, independent reviews and verified publication."
 mode: primary
-model: openai/gpt-6.3-astra
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "lean-ctx_ctx_read", resource: "*", effect: allow }

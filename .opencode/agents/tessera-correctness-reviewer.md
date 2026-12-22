@@ -1,7 +1,7 @@
 ---
 description: "Independently review behavior, lifetimes, races and recovery."
 mode: subagent
-model: claude-agent/opus
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "read", resource: "AGENTS.md", effect: allow }

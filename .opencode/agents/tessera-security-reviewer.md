@@ -1,7 +1,7 @@
 ---
 description: "Independently assess permissions, data exposure and trust boundaries."
 mode: subagent
-model: openai/gpt-6.3-astra
+model: claude-agent/opus#xhigh
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: "read", resource: "AGENTS.md", effect: allow }
