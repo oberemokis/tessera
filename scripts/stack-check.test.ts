@@ -3,17 +3,36 @@ import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { checkQuery, runStackCheck } from "./stack-check.ts";
 
-it.effect("times out a stalled query at ten seconds", () =>
-  Effect.gen(function* () {
-    const fiber = yield* checkQuery(Effect.never).pipe(Effect.flip, Effect.forkChild);
+it.effect(
+  "times out a stalled query at ten seconds",
+  /** A stalled query times out at exactly ten seconds. */
+  function timeOutStalledQuery() {
+    return Effect.gen(
+      /** Probe a stalled query one millisecond before and at its ten-second deadline. */
+      function* probeQueryDeadline() {
+        const fiber = yield* checkQuery(Effect.never).pipe(Effect.flip, Effect.forkChild);
 
-    yield* TestClock.adjust(9999);
-    expect(fiber.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust(9999);
 
-    yield* TestClock.adjust(1);
-    expect((yield* Fiber.join(fiber))._tag).toBe("TimeoutError");
-  }),
+        expectQueryStillPending(fiber.pollUnsafe(), undefined);
+
+        yield* TestClock.adjust(1);
+
+        expectTenSecondTimeout((yield* Fiber.join(fiber))._tag, "TimeoutError");
+      },
+    );
+  },
 );
+
+/** The stalled query remains pending after 9,999 milliseconds. */
+function expectQueryStillPending(observed: unknown, expected: undefined) {
+  expect(observed).toBe(expected);
+}
+
+/** The query reports a timeout error at exactly ten seconds. */
+function expectTenSecondTimeout(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
 it.each([
   [true, false, false],
@@ -23,59 +42,152 @@ it.each([
   [false, true, true],
   [false, true, false],
   [false, false, true],
-])("preserves failures in order (check %s, shutdown %s, dispose %s)", async (a, b, c) => {
-  const errors = [a, b, c].map((fail, i) => (fail ? new Error(String(i)) : undefined));
-  const phases: number[] = [];
+])(
+  "preserves failures in order (check %s, shutdown %s, dispose %s)",
+  /** The stack check preserves individual failures and orders multiple failures by phase. */
+  async function preservePhaseFailureOrder(a, b, c) {
+    /** Return an error bearing the phase index only for failing phases. */
+    function makeIndexedPhaseError(fail: boolean, i: number) {
+      return fail ? new Error(String(i)) : undefined;
+    }
 
-  const phase = (i: number) => async () => {
-    phases.push(i);
-    if (errors[i]) throw errors[i];
-  };
+    /** Assign errors to failing phases while preserving positions for successful phases. */
+    function buildPhaseErrors() {
+      return [a, b, c].map(makeIndexedPhaseError);
+    }
 
-  const result = runStackCheck({ check: phase(0), shutdown: phase(1), dispose: phase(2) });
-  const expected = errors.filter(Boolean);
+    const errors = buildPhaseErrors();
 
-  if (expected.length === 1) await expect(result).rejects.toBe(expected[0]);
-  else await expect(result).rejects.toMatchObject({ name: "AggregateError", errors: expected });
+    const phases: number[] = [];
 
-  expect(phases).toEqual([0, 1, 2]);
-});
+    /** Create a phase that records its index and throws any assigned error. */
+    const phase = (i: number) =>
+      /** Record the phase index before throwing any error assigned to that phase. */
+      async function recordPhaseAttempt() {
+        phases.push(i);
 
-it.each([true, false])("clears the deadline (cleanup fails: %s)", async (fail) => {
-  vi.useFakeTimers();
+        if (errors[i]) {
+          throw errors[i];
+        }
+      };
 
-  try {
-    const pass = async () => {};
     const result = runStackCheck({
-      check: pass,
-      shutdown: pass,
-      dispose: async () => {
-        if (fail) throw new Error("dispose");
-      },
+      check: phase(0),
+      shutdown: phase(1),
+      dispose: phase(2),
     });
 
-    if (fail) await expect(result).rejects.toThrow("dispose");
-    else await result;
+    /** Discard successful phases without a recorded error. */
+    function phaseFailed(error: (typeof errors)[number]) {
+      return Boolean(error);
+    }
 
-    expect(vi.getTimerCount()).toBe(0);
-  } finally {
-    vi.useRealTimers();
-  }
-});
+    /** Keep errors in execution order and omit successful phases. */
+    function phaseFailures() {
+      return errors.filter(phaseFailed);
+    }
 
-it.each(["check", "shutdown", "dispose"])(
-  "bounds a stalled %s including cleanup",
-  async (phase) => {
+    const expected = phaseFailures();
+
+    if (expected.length === 1) {
+      await expectOriginalPhaseError(result, expected[0]);
+    } else {
+      await expectOrderedAggregateError(result, {
+        name: "AggregateError",
+        errors: expected,
+      });
+    }
+
+    expectAllPhasesInOrder(phases, [0, 1, 2]);
+  },
+);
+
+/** A single failure rejects the stack check with the original error object. */
+async function expectOriginalPhaseError(observed: Promise<void>, expected: unknown) {
+  await expect(observed).rejects.toBe(expected);
+}
+
+/** Multiple failures produce one aggregate error containing the original errors in phase order. */
+async function expectOrderedAggregateError(observed: Promise<void>, expected: object) {
+  await expect(observed).rejects.toMatchObject(expected);
+}
+
+/** The check, shutdown, and disposal each run once in that order despite failures. */
+function expectAllPhasesInOrder(observed: readonly number[], expected: readonly number[]) {
+  expect(observed).toEqual(expected);
+}
+
+it.each([true, false])(
+  "clears the deadline (cleanup fails: %s)",
+  /** The stack check clears its deadline whether disposal succeeds or fails. */
+  async function clearDeadlineAfterDisposal(fail) {
     vi.useFakeTimers();
 
     try {
-      const exit = vi.spyOn(process, "exit").mockImplementation(() => {
-        throw new Error("exit");
+      /** Simulate a successful check or shutdown without doing any work. */
+      const pass = async () => {};
+
+      const result = runStackCheck({
+        check: pass,
+        shutdown: pass,
+
+        /** Fail disposal only when the test requests a cleanup failure. */
+        dispose: async () => {
+          if (fail) {
+            throw new Error("dispose");
+          }
+        },
       });
-      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      if (fail) {
+        await expectDisposalFailure(result, "dispose");
+      } else {
+        await result;
+      }
+
+      expectDeadlineCleared(vi.getTimerCount(), 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+/** The stack check reports the disposal error when cleanup fails. */
+async function expectDisposalFailure(observed: Promise<void>, expected: string) {
+  await expect(observed).rejects.toThrow(expected);
+}
+
+/** The stack check leaves no timers after successful or failed disposal. */
+function expectDeadlineCleared(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+it.each(["check", "shutdown", "dispose"])(
+  "bounds a stalled %s including cleanup",
+
+  /** A stall during checking, shutdown, or disposal triggers exit after 60 seconds. */
+  async function enforceStackDeadline(phase) {
+    vi.useFakeTimers();
+
+    try {
+      const exit = vi.spyOn(process, "exit").mockImplementation(
+        /** Throw an exit error instead of terminating the test process. */
+        function simulateProcessExit() {
+          throw new Error("exit");
+        },
+      );
+
+      vi.spyOn(console, "error").mockImplementation(
+        /** Suppress console error output during the stalled phase test. */
+        function suppressDeadlineErrors() {},
+      );
 
       const gate = Promise.withResolvers<void>();
+
+      /** Simulate success for each phase that does not stall. */
       const pass = async () => {};
+
+      /** Keep the selected phase pending until the test releases it. */
       const wait = () => gate.promise;
 
       const result = runStackCheck({
@@ -85,17 +197,40 @@ it.each(["check", "shutdown", "dispose"])(
       });
 
       await vi.advanceTimersByTimeAsync(59999);
-      expect(exit).not.toHaveBeenCalled();
 
-      await expect(vi.advanceTimersByTimeAsync(1)).rejects.toThrow("exit");
-      expect(exit).toHaveBeenCalledWith(1);
+      expectNoEarlyExit(exit, 0);
+
+      await expectExitAtDeadline(vi.advanceTimersByTimeAsync(1), "exit");
+
+      expectFailureExitCode(exit, 1);
 
       gate.resolve();
+
       await result;
 
-      expect(vi.getTimerCount()).toBe(0);
+      expectNoTimersAfterRelease(vi.getTimerCount(), 0);
     } finally {
       vi.useRealTimers();
     }
   },
 );
+
+/** The process receives no exit request during the first 59,999 milliseconds. */
+function expectNoEarlyExit(observed: unknown, expected: number) {
+  expect(observed).toHaveBeenCalledTimes(expected);
+}
+
+/** Advancing the clock to 60 seconds triggers the simulated exit error. */
+async function expectExitAtDeadline(observed: Promise<unknown>, expected: string) {
+  await expect(observed).rejects.toThrow(expected);
+}
+
+/** The stack check requests exit code 1 when the deadline expires. */
+function expectFailureExitCode(observed: unknown, expected: number) {
+  expect(observed).toHaveBeenCalledWith(expected);
+}
+
+/** The stack check leaves no timers after the stalled phase finishes. */
+function expectNoTimersAfterRelease(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}

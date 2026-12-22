@@ -18,12 +18,18 @@ const reviewer = {
   role: "reviewer",
 };
 
-const editor = { ...reviewer, role: "implementer" };
+const editor = {
+  ...reviewer,
+  role: "implementer",
+};
 
 const current = {
   actorId: request.actorId,
   projectId: request.projectId,
-  resource: { projectId: request.projectId, target: request.target },
+  resource: {
+    projectId: request.projectId,
+    target: request.target,
+  },
   action: request.action,
   stageId: reviewer.stageId,
   environment: reviewer.environment,
@@ -31,119 +37,342 @@ const current = {
   tools: ["repository.read"],
 };
 
+/** Return denial details or fail on approval, using the original request by default. */
 function denial(scope: unknown, input: unknown = request) {
   return Effect.flip(authorize(input, Effect.succeed(scope)));
 }
 
-it.effect("bind a decision to the authenticated actor and the resolved operation", () =>
-  Effect.gen(function* () {
-    const allowed = yield* authorize(request, Effect.succeed(current));
+it.effect(
+  "bind a decision to the authenticated actor and the resolved operation",
+  /** Authorization requires the authenticated actor, project, target, and action to match the request. */
+  function matchRequestToScope() {
+    return Effect.gen(
+      /** Try a matching request, then vary request details and resource ownership. */
+      function* varyRequestAndResourceIdentity() {
+        const allowed = yield* authorize(request, Effect.succeed(current));
 
-    expect(allowed).toEqual(request);
+        expectMatchingReadAllowed(allowed, request);
 
-    for (const override of [
-      { actorId: "ACTOR-other" },
-      { projectId: "PROJECT-b" },
-      { target: "repo-b" },
-      { action: "repository.write" },
-    ]) {
-      expect((yield* denial(current, { ...request, ...override })).reason).toBe("identity");
-    }
+        for (const override of [
+          {
+            actorId: "ACTOR-other",
+          },
+          {
+            projectId: "PROJECT-b",
+          },
+          {
+            target: "repo-b",
+          },
+          {
+            action: "repository.write",
+          },
+        ]) {
+          expectAccessReason(
+            (yield* denial(current, {
+              ...request,
+              ...override,
+            })).reason,
+            "identity",
+          );
+        }
 
-    const foreign = { ...current.resource, projectId: "PROJECT-b" };
-    expect((yield* denial({ ...current, resource: foreign })).reason).toBe("identity");
-  }),
-);
+        const foreign = {
+          ...current.resource,
+          projectId: "PROJECT-b",
+        };
 
-it.effect("intersect every ancestor role with its exact context", () =>
-  Effect.gen(function* () {
-    const write = { ...request, action: "repository.write" };
-    const route = { ...current, action: write.action, tools: [write.action], lineage: [editor] };
-
-    expect(yield* authorize(write, Effect.succeed(route))).toEqual(write);
-
-    for (const lineage of [[reviewer, editor, editor], [editor, reviewer], [reviewer]]) {
-      expect((yield* denial({ ...route, lineage }, write)).reason).toBe("grant");
-    }
-
-    for (const restriction of [
-      { stageId: "STAGE-plan" },
-      { environment: "production" },
-      { target: "repo-b" },
-      { actorId: "ACTOR-peer" },
-      { projectId: "PROJECT-b" },
-    ]) {
-      const lineage = [{ ...editor, ...restriction }, editor];
-      expect((yield* denial({ ...route, lineage }, write)).reason).toBe("grant");
-    }
-  }),
-);
-
-it.effect("reject the entire read profile when another tool can escape it", () =>
-  Effect.gen(function* () {
-    for (const path of ["shell", "terminal", "repository.write", "unknown-tool"]) {
-      const tools = [...current.tools, path];
-      expect((yield* denial({ ...current, tools })).reason).toBe("profile");
-    }
-
-    for (const action of ["shell", "terminal", "unknown", "toString"]) {
-      expect((yield* denial({ ...current, action }, { ...request, action })).reason).toBe(
-        "invalid",
-      );
-    }
-
-    expect((yield* denial({ ...current, lineage: [] })).reason).toBe("invalid");
-    expect((yield* denial(current, { ...request, role: "implementer" })).reason).toBe("invalid");
-  }),
-);
-
-it.effect("recheck lookup, dispatch and retry without reusing an earlier allow", () =>
-  Effect.gen(function* () {
-    let policy = current;
-    const read = authorize(
-      request,
-      Effect.sync(() => policy),
+        expectAccessReason(
+          (yield* denial({
+            ...current,
+            resource: foreign,
+          })).reason,
+          "identity",
+        );
+      },
     );
-    const disclosed: string[] = [];
-
-    const lookup = Effect.andThen(read, () => Effect.sync(() => disclosed.push("history")));
-    const dispatch = Effect.andThen(read, () => Effect.sync(() => disclosed.push("result")));
-
-    policy = { ...current, environment: "production" };
-    expect((yield* Effect.flip(lookup)).reason).toBe("grant");
-
-    policy = current;
-    yield* lookup;
-
-    policy = { ...current, tools: ["repository.read", "shell"] };
-    expect((yield* Effect.flip(dispatch)).reason).toBe("profile");
-
-    policy = current;
-    yield* dispatch;
-
-    expect(disclosed).toEqual(["history", "result"]);
-  }),
+  },
 );
 
-it.effect("downgrading an ancestor prevents a previously allowed write on retry", () =>
-  Effect.gen(function* () {
-    const write = { ...request, action: "repository.write" };
-    let parent = editor;
-    let revision = 0;
+/** Authorization returns the matching read request unchanged. */
+function expectMatchingReadAllowed(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
-    const resolve = Effect.sync(() => ({
-      ...current,
-      action: write.action,
-      lineage: [parent, editor],
-      tools: [write.action],
-    }));
+/**
+ * Check why the requested operation lacks authorization.
+ * @param observed - Access decision reason.
+ * @param expected - Required reason.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectAccessReason(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
-    const publish = Effect.andThen(authorize(write, resolve), () => Effect.sync(() => ++revision));
-    yield* publish;
+it.effect(
+  "intersect every ancestor role with its exact context",
+  /** Every ancestor must permit the write in the exact request context. */
+  function requireEveryAncestorGrant() {
+    return Effect.gen(
+      /** Try an authorized write, then vary ancestor roles and individual context details. */
+      function* varyWriteAncestry() {
+        const write = {
+          ...request,
+          action: "repository.write",
+        };
 
-    parent = reviewer;
+        const route = {
+          ...current,
+          action: write.action,
+          tools: [write.action],
+          lineage: [editor],
+        };
 
-    expect((yield* Effect.flip(publish)).reason).toBe("grant");
-    expect(revision).toBe(1);
-  }),
+        expectImplementerWriteAllowed(yield* authorize(write, Effect.succeed(route)), write);
+
+        for (const lineage of [[reviewer, editor, editor], [editor, reviewer], [reviewer]]) {
+          expectAccessReason(
+            (yield* denial(
+              {
+                ...route,
+                lineage,
+              },
+              write,
+            )).reason,
+            "grant",
+          );
+        }
+
+        for (const restriction of [
+          {
+            stageId: "STAGE-plan",
+          },
+          {
+            environment: "production",
+          },
+          {
+            target: "repo-b",
+          },
+          {
+            actorId: "ACTOR-peer",
+          },
+          {
+            projectId: "PROJECT-b",
+          },
+        ]) {
+          const lineage = [
+            {
+              ...editor,
+              ...restriction,
+            },
+            editor,
+          ];
+
+          expectAccessReason(
+            (yield* denial(
+              {
+                ...route,
+                lineage,
+              },
+              write,
+            )).reason,
+            "grant",
+          );
+        }
+      },
+    );
+  },
 );
+
+/** Authorization returns the write request unchanged for a matching implementer. */
+function expectImplementerWriteAllowed(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+it.effect(
+  "reject the entire read profile when another tool can escape it",
+  /** Adding an unsafe or unknown tool invalidates the entire read profile. */
+  function rejectUnsafeReadProfiles() {
+    return Effect.gen(
+      /** Try unsafe tool combinations, unsupported actions, empty lineage, and a caller-supplied role. */
+      function* varyReadAccessInputs() {
+        for (const path of ["shell", "terminal", "repository.write", "unknown-tool"]) {
+          const tools = [...current.tools, path];
+
+          expectAccessReason(
+            (yield* denial({
+              ...current,
+              tools,
+            })).reason,
+            "profile",
+          );
+        }
+
+        for (const action of ["shell", "terminal", "unknown", "toString"]) {
+          expectAccessReason(
+            (yield* denial(
+              {
+                ...current,
+                action,
+              },
+              {
+                ...request,
+                action,
+              },
+            )).reason,
+            "invalid",
+          );
+        }
+
+        expectAccessReason(
+          (yield* denial({
+            ...current,
+            lineage: [],
+          })).reason,
+          "invalid",
+        );
+
+        expectAccessReason(
+          (yield* denial(current, {
+            ...request,
+            role: "implementer",
+          })).reason,
+          "invalid",
+        );
+      },
+    );
+  },
+);
+
+it.effect(
+  "recheck lookup, dispatch and retry without reusing an earlier allow",
+  /** Lookup, dispatch, and retries each require approval under the current policy. */
+  function reauthorizeLookupAndDispatch() {
+    return Effect.gen(
+      /** Change and restore policy around lookup and dispatch, recording successful disclosures. */
+      function* varyDisclosurePolicy() {
+        let policy = current;
+
+        const read = authorize(
+          request,
+          Effect.sync(
+            /** Return the policy in effect when the read runs. */
+            function currentReadPolicy() {
+              return policy;
+            },
+          ),
+        );
+
+        const disclosed: string[] = [];
+
+        /** Prepare to record history disclosure after lookup authorization succeeds. */
+        function prepareHistoryDisclosure() {
+          return Effect.sync(
+            /** Record history disclosure and return the updated disclosure count. */
+            function recordHistoryDisclosure() {
+              return disclosed.push("history");
+            },
+          );
+        }
+
+        const lookup = Effect.andThen(read, prepareHistoryDisclosure);
+
+        /** Prepare to record output disclosure after dispatch authorization succeeds. */
+        function prepareOutputDisclosure() {
+          return Effect.sync(
+            /** Record output disclosure and return the updated disclosure count. */
+            function recordOutputDisclosure() {
+              return disclosed.push("result");
+            },
+          );
+        }
+
+        const dispatch = Effect.andThen(read, prepareOutputDisclosure);
+
+        policy = {
+          ...current,
+          environment: "production",
+        };
+
+        expectAccessReason((yield* Effect.flip(lookup)).reason, "grant");
+
+        policy = current;
+
+        yield* lookup;
+
+        policy = {
+          ...current,
+          tools: ["repository.read", "shell"],
+        };
+
+        expectAccessReason((yield* Effect.flip(dispatch)).reason, "profile");
+
+        policy = current;
+
+        yield* dispatch;
+
+        expectOrderedDisclosures(disclosed, ["history", "result"]);
+      },
+    );
+  },
+);
+
+/** The log records exactly one history disclosure followed by one result disclosure. */
+function expectOrderedDisclosures(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+it.effect(
+  "downgrading an ancestor prevents a previously allowed write on retry",
+  /** Downgrading the parent to reviewer blocks a previously authorized write on retry. */
+  function blockWriteAfterDowngrade() {
+    return Effect.gen(
+      /** Publish once, downgrade the parent to reviewer, then retry the write. */
+      function* retryWithReviewerParent() {
+        const write = {
+          ...request,
+          action: "repository.write",
+        };
+
+        let parent = editor;
+        let revision = 0;
+
+        const resolve = Effect.sync(
+          /** Build the repository write scope with the current parent and implementer. */
+          function currentWriteScope() {
+            return {
+              ...current,
+              action: write.action,
+              lineage: [parent, editor],
+              tools: [write.action],
+            };
+          },
+        );
+
+        /** Prepare to advance the revision only after write authorization succeeds. */
+        function prepareRevisionIncrement() {
+          return Effect.sync(
+            /** Increment the revision by one and return its new value. */
+            function advancePublicationRevision() {
+              return ++revision;
+            },
+          );
+        }
+
+        const publish = Effect.andThen(authorize(write, resolve), prepareRevisionIncrement);
+
+        yield* publish;
+
+        parent = reviewer;
+
+        expectAccessReason((yield* Effect.flip(publish)).reason, "grant");
+
+        expectSingleRevision(revision, 1);
+      },
+    );
+  },
+);
+
+/** The denied retry leaves the revision at one. */
+function expectSingleRevision(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}

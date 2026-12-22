@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { fixtureGit } from "./workspace/git-fixture.ts";
 import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -8,55 +8,79 @@ import type { GuidedHost } from "./guided.ts";
 import { targetFor } from "./orchestration/guided.ts";
 import { resolveRun, type Layer } from "./orchestration/settings.ts";
 import type { Authority } from "./state/postgres-guided.ts";
+import { allowTestStart, denyTestStart } from "./state/start-fixture.ts";
 import { resolveConfiguration } from "./workspace/configuration.ts";
 import { registerProject } from "./workspace/roots.ts";
 import { openCode, type Options } from "./runtime/opencode.ts";
 import { Reconciliation } from "./runtime/runtime.ts";
+import { awaitingSessionOutcome } from "./runtime/service-fixture.ts";
+
+/** A guided run is settled only after it succeeds, fails, or confirms cancellation. */
+export function guidedInProgress(run: Run) {
+  return !["succeeded", "failed", "cancelled"].includes(run.progress._tag);
+}
 
 /** Wait for the runtime outcome and idle history to agree without advancing the run. */
 export const completedSession = Effect.fn(function* (host: GuidedHost, run: Run) {
   const work = run.progress;
-  if (work._tag !== "interrupt" && work._tag !== "observe") throw Error("Expected pending work");
+
+  /** The current work involves neither interruption nor observation. */
+  function isNeitherInterruptNorObservation(candidate: typeof work) {
+    return candidate._tag !== "interrupt" && candidate._tag !== "observe";
+  }
+
+  if (isNeitherInterruptNorObservation(work)) {
+    throw Error("Expected pending work");
+  }
 
   const target = yield* targetFor(run, work);
+
   const layer = openCode({
     ...host.service,
     directory: work.lease.path,
     workspace: work.lease.identity,
   });
+
+  /** Reconcile the pending session against the run's resolved target. */
   const query = Effect.gen(function* () {
     const resolver = yield* Reconciliation;
 
-    return yield* resolver.reconcile({ target, session: work.session });
+    return yield* resolver.reconcile({
+      target,
+      session: work.session,
+    });
   });
 
   const result = yield* query.pipe(
     Effect.repeat({
-      while: (r) => r.state === "running" || r.state === "unknown",
+      while: awaitingSessionOutcome,
       times: 50,
       schedule: Schedule.spaced(100),
     }),
     Effect.provide(layer),
   );
-  if (result.state !== "completed") throw Error(`Expected completed session, got ${result.state}`);
+  if (result.state !== "completed") {
+    throw Error(`Expected completed session, got ${result.state}`);
+  }
 
   return result.reference;
 });
 
 /** Initialize the isolated OpenCode service checkout at a known clean revision. */
 export function repository(cwd: string, contents: string) {
-  const git = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd,
-      env: { PATH: process.env.PATH, HOME: dirname(cwd), GIT_CONFIG_NOSYSTEM: "1" },
-      encoding: "utf8",
-    }).trim();
+  /** Run Git in the fixture directory, returning trimmed output or throwing on failure. */
+  function git(...args: string[]) {
+    return fixtureGit(dirname(cwd), cwd, ...args).trim();
+  }
 
   git("init", "-q");
+
   writeFileSync(join(cwd, ".gitignore"), "/.tessera/local/\n");
+
   writeFileSync(join(cwd, "fixture.txt"), contents);
 
   git("add", ".gitignore", "fixture.txt", "opencode.jsonc");
+
   git(
     "-c",
     "user.name=Fixture",
@@ -70,30 +94,66 @@ export function repository(cwd: string, contents: string) {
   return git("rev-parse", "HEAD");
 }
 
+/** Build guided launch settings, defaulting to two attempts and throwing on configuration errors. */
 export function launch(base: string, maxAttempts = 2, ...preferences: Layer[]) {
   const config = {
     version: 1,
     defaultProfile: "guided",
     profiles: {
       guided: {
-        orchestrator: { use: "standard:orchestrator/sequential", maxAttempts },
+        orchestrator: {
+          use: "standard:orchestrator/sequential",
+          maxAttempts,
+        },
         stages: [
-          { id: "plan", harness: "planning", produces: "plan" },
-          { id: "approve", decision: "accept-plan", requires: ["plan"] },
-          { id: "implement", harness: "development" },
-          { id: "test", harness: "testing" },
-          { id: "review", harness: "review" },
+          {
+            id: "plan",
+            harness: "planning",
+            produces: "plan",
+          },
+          {
+            id: "approve",
+            decision: "accept-plan",
+            requires: ["plan"],
+          },
+          {
+            id: "implement",
+            harness: "development",
+          },
+          {
+            id: "test",
+            harness: "testing",
+          },
+          {
+            id: "review",
+            harness: "review",
+          },
         ],
       },
     },
-    evaluation: { checks: ["tracked"] },
+    evaluation: {
+      checks: ["tracked"],
+    },
   };
+
   const files = new Map([["tessera.jsonc", JSON.stringify(config)]]);
+
   const [source] = Result.getOrThrow(resolveConfiguration(files));
-  if (!source) throw Error("Missing test configuration");
+  if (!source) {
+    throw Error("Missing test configuration");
+  }
 
   const snapshot = Result.getOrThrow(
-    resolveRun([{ ...source, kind: "project" }, ...preferences], {}),
+    resolveRun(
+      [
+        {
+          ...source,
+          kind: "project",
+        },
+        ...preferences,
+      ],
+      {},
+    ),
   );
 
   return {
@@ -117,36 +177,112 @@ export function launch(base: string, maxAttempts = 2, ...preferences: Layer[]) {
   };
 }
 
-function authority(approver: boolean): Authority {
-  return (scope) => {
-    const { actorId, projectId, target, stageId, environment, action } = scope;
-    const context = { actorId, projectId, stageId, environment };
-    const caller = approver
-      ? { actorId: "ACTOR-lead", projectId, role: "approver" }
-      : { actorId: "ACTOR-owner", projectId, role: "operator" };
-
-    return Effect.succeed({
-      caller,
-      live: scope,
-      access: {
-        ...context,
-        action,
-        resource: { projectId, target },
-        lineage: [{ ...context, target, role: "implementer" }],
-        tools: [action],
-      },
-    });
-  };
+/** Grant review authority to the lead for this project. */
+function lead(projectId: Parameters<Authority>[0]["projectId"]) {
+  return {
+    actorId: "ACTOR-lead",
+    projectId,
+    role: "approver",
+  } as const;
 }
 
+/** Give the execution owner operator privileges for this project. */
+function owner(projectId: Parameters<Authority>[0]["projectId"]) {
+  return {
+    actorId: "ACTOR-owner",
+    projectId,
+    role: "operator",
+  } as const;
+}
+
+/** Select a project caller without coupling host creation to a particular role. */
+type Caller =
+  /** Resolve the project's reviewer. */
+  | typeof lead
+  /** Resolve its operator. */
+  | typeof owner;
+
+/** Resolve the selected principal against each incoming approval scope. */
+function authority(callerFor: Caller): Authority {
+  return (
+    /** Return the selected caller, original scope, and access for the requested action. */
+    function buildScopedAccess(scope) {
+      const { actorId, projectId, target, stageId, environment, action } = scope;
+
+      const context = {
+        actorId,
+        projectId,
+        stageId,
+        environment,
+      };
+
+      const caller = callerFor(projectId);
+
+      return Effect.succeed({
+        caller,
+        live: scope,
+        access: {
+          ...context,
+          action,
+          resource: {
+            projectId,
+            target,
+          },
+          lineage: [
+            {
+              ...context,
+              target,
+              role: "implementer",
+            },
+          ],
+          tools: [action],
+        },
+      });
+    }
+  );
+}
+
+/** Allow development writes, require the tracked check, and limit attempts to two. */
 const policy: GuidedHost["policy"] = () => ({
   bindings: new Map([
-    ["orchestrator:standard:orchestrator/sequential", { capabilities: [] }],
-    ["harness:planning", { capabilities: [] }],
-    ["decision:accept-plan", { capabilities: [] }],
-    ["harness:development", { capabilities: ["write"], mutates: true }],
-    ["harness:testing", { capabilities: [], checks: ["tracked"] }],
-    ["harness:review", { capabilities: [] }],
+    [
+      "orchestrator:standard:orchestrator/sequential",
+      {
+        capabilities: [],
+      },
+    ],
+    [
+      "harness:planning",
+      {
+        capabilities: [],
+      },
+    ],
+    [
+      "decision:accept-plan",
+      {
+        capabilities: [],
+      },
+    ],
+    [
+      "harness:development",
+      {
+        capabilities: ["write"],
+        mutates: true,
+      },
+    ],
+    [
+      "harness:testing",
+      {
+        capabilities: [],
+        checks: ["tracked"],
+      },
+    ],
+    [
+      "harness:review",
+      {
+        capabilities: [],
+      },
+    ],
   ]),
   capabilities: ["write", "loadSession", "dispatch", "observe", "requestCancellation"],
   requiredChecks: ["tracked"],
@@ -156,6 +292,7 @@ const policy: GuidedHost["policy"] = () => ({
   paths: new Map(),
 });
 
+/** Pass only when fixture.txt contains exactly the word approved; propagate read failures. */
 async function check({ candidate, trial, directory }: Parameters<GuidedHost["test"]>[0]) {
   const actual = await readFile(join(directory, "fixture.txt"), "utf8");
 
@@ -175,7 +312,16 @@ async function check({ candidate, trial, directory }: Parameters<GuidedHost["tes
   ];
 }
 
-export async function client(service: Options, approver = false): Promise<GuidedHost> {
+/** Keep the same host permissions and project while denying the start grant. */
+export function denyGuidedStart(host: GuidedHost): GuidedHost {
+  return {
+    ...host,
+    authorize: denyTestStart,
+  };
+}
+
+/** Bind the supplied principal to a newly registered project. */
+async function registerHost(service: Options, callerFor: Caller): Promise<GuidedHost> {
   const project = await Effect.runPromise(registerProject(service.directory));
 
   return {
@@ -183,16 +329,29 @@ export async function client(service: Options, approver = false): Promise<Guided
     service,
     policy,
     test: check,
-    authority: authority(approver),
+    authority: authority(callerFor),
+
+    /** Always return zero as the fixture's authorization revision. */
     authorizationRevision: () => 0n,
+
+    /** Allow access only for keys belonging to project PROJECT-a. */
     allow: (key) => key.projectId === "PROJECT-a",
-    authorize: ({ actorId, projectId, taskId }) =>
-      Effect.succeed({
-        actorId,
-        projectId,
-        target: taskId,
-        policy: "v1",
-        reason: "allow",
-      }),
+
+    authorize: allowTestStart,
   };
+}
+
+/** Register the service with execution-owner permissions. */
+export function operatorClient(service: Options) {
+  return registerHost(service, owner);
+}
+
+/** Register the service with approval permissions. */
+export function approverClient(service: Options) {
+  return registerHost(service, lead);
+}
+
+/** Preserve the original fixture entry point for callers selecting a role by flag. */
+export function client(service: Options, approver = false): Promise<GuidedHost> {
+  return approver ? approverClient(service) : operatorClient(service);
 }

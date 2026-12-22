@@ -17,40 +17,126 @@ import { checkpoint, compareCandidate, restore, dispose } from "./checkpoint.ts"
 
 let root: string;
 let parent: string;
-beforeEach(async () => {
-  parent = realpathSync(mkdtempSync(join(tmpdir(), "checkpoint-")));
-  root = join(parent, "project");
-  await git(parent, "init", "-q", root);
-  writeFileSync(join(root, ".gitignore"), "/.tessera/local/\nignored\n");
-  writeFileSync(join(root, "source"), "base");
-  await git(root, "add", "source", ".gitignore");
-  await git(
-    root,
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@example.invalid",
-    "commit",
-    "-qm",
-    "fixture",
-  );
-});
-afterEach(() => rmSync(parent, { recursive: true, force: true }));
 
-async function fixture(external = false) {
-  const project = await Effect.runPromise(registerProject(root));
-  const base = (await git(root, "rev-parse", "HEAD")).trim();
-  const request = { taskId: "TASK-a", executionId: "EXEC-one", base, dirty: "reject", setup: [] };
-  const path = join(parent, "external");
-  if (external) await git(root, "worktree", "add", "--detach", path, base);
+beforeEach(
+  /** Create a temporary Git repository with committed source and ignore rules. */
+  async function createCheckpointRepository() {
+    parent = realpathSync(mkdtempSync(join(tmpdir(), "checkpoint-")));
 
-  const owner = external ? { ownership: "external", path } : { ownership: "managed" };
-  const lease = await Effect.runPromise(allocate(project, { ...request, ...owner }, {}));
-  return { project, lease };
+    root = join(parent, "project");
+
+    await git(parent, "init", "-q", root);
+
+    writeFileSync(join(root, ".gitignore"), "/.tessera/local/\nignored\n");
+
+    writeFileSync(join(root, "source"), "base");
+
+    await git(root, "add", "source", ".gitignore");
+
+    await git(
+      root,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "fixture",
+    );
+  },
+);
+
+afterEach(
+  /** Remove the entire temporary workspace after each checkpoint test. */
+  function removeCheckpointWorkspace() {
+    return rmSync(parent, {
+      recursive: true,
+      force: true,
+    });
+  },
+);
+
+/** Pin the caller's worktree so checkpoint cleanup cannot take ownership. */
+function suppliedWorktree(path: string) {
+  return {
+    ownership: "external",
+    path,
+  };
 }
 
-const slow = { timeout: 60000 };
-const inputs = { nextStage: "review", approved: ["new"], artifacts: ["a".repeat(64)] };
+/** Let the allocator choose and manage the checkout location. */
+function allocatedWorktree() {
+  return {
+    ownership: "managed",
+  };
+}
+
+/** Pin the repository revision before preparing either kind of checkout. */
+async function checkoutBase() {
+  const project = await Effect.runPromise(registerProject(root));
+
+  const base = (await git(root, "rev-parse", "HEAD")).trim();
+
+  return {
+    project,
+    base,
+  };
+}
+
+/** Lease the selected checkout at the pinned revision. */
+async function leaseCheckout(
+  { project, base }: Awaited<ReturnType<typeof checkoutBase>>,
+  owner:
+    /** A project-local worktree owned by the allocator. */
+    | ReturnType<typeof allocatedWorktree>
+    /** A caller-owned path that must survive disposal. */
+    | ReturnType<typeof suppliedWorktree>,
+) {
+  const request = {
+    taskId: "TASK-a",
+    executionId: "EXEC-one",
+    base,
+    dirty: "reject",
+    setup: [],
+    ...owner,
+  };
+
+  const lease = await Effect.runPromise(allocate(project, request, {}));
+
+  return {
+    project,
+    lease,
+  };
+}
+
+/** Let allocation create the managed checkout. */
+async function managedFixture() {
+  const checkout = await checkoutBase();
+
+  return leaseCheckout(checkout, allocatedWorktree());
+}
+
+/** Give allocation an existing detached checkout that the caller owns. */
+async function externalFixture() {
+  const checkout = await checkoutBase();
+
+  const path = join(parent, "external");
+
+  await git(root, "worktree", "add", "--detach", path, checkout.base);
+
+  return leaseCheckout(checkout, suppliedWorktree(path));
+}
+
+const slow = {
+  timeout: 60000,
+};
+
+const inputs = {
+  nextStage: "review",
+  approved: ["new"],
+  artifacts: ["a".repeat(64)],
+};
+
 const done = {
   session: "stopped",
   retentionExpired: true,
@@ -61,104 +147,297 @@ const done = {
 it(
   "restores approved bytes separately and invalidates a pass on source or artifact drift",
   slow,
-  async () => {
-    const { project, lease } = await fixture();
+
+  /** Source or artifact changes invalidate matches, but restoration still recovers approved files separately. */
+  async function restoreApprovedFilesSeparately() {
+    const { project, lease } = await managedFixture();
+
     const source = join(lease.path, "source");
+
     writeFileSync(source, "candidate");
+
     writeFileSync(join(lease.path, "new"), "approved");
+
     const index = await git(lease.path, "ls-files", "--stage");
+
     const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
+    /** Compare the active checkout against its checkpoint, defaulting to the original artifact digests. */
     const compare = (artifacts = inputs.artifacts) =>
       Effect.runPromise(compareCandidate(project, lease, saved, artifacts));
 
-    expect((await compare()).matches).toBe(true);
-    expect((await compare(["b".repeat(64)])).matches).toBe(false);
+    expectCandidateMatch((await compare()).matches, true);
+
+    expectCandidateMatch((await compare(["b".repeat(64)])).matches, false);
+
     writeFileSync(source, "user edit");
-    expect(await compare()).toMatchObject({ matches: false, changed: ["source"] });
+
+    expectCandidateChanges(await compare(), {
+      matches: false,
+      changed: ["source"],
+    });
 
     const restored = await Effect.runPromise(restore(project, saved));
-    expect(restored.nextStage).toBe("review");
-    expect(readFileSync(join(restored.path, "source"), "utf8")).toBe("candidate");
-    expect(readFileSync(join(restored.path, "new"), "utf8")).toBe("approved");
-    expect(readFileSync(source, "utf8")).toBe("user edit");
-    expect(await git(lease.path, "ls-files", "--stage")).toBe(index);
+
+    expectNextStage(restored.nextStage, "review");
+
+    expectCheckpointFile(readFileSync(join(restored.path, "source"), "utf8"), "candidate");
+
+    expectCheckpointFile(readFileSync(join(restored.path, "new"), "utf8"), "approved");
+
+    expectCheckpointFile(readFileSync(source, "utf8"), "user edit");
+
+    expectIndexContents(await git(lease.path, "ls-files", "--stage"), index);
 
     await Effect.runPromise(release(project, lease));
-    expect(await Effect.runPromise(dispose(project, lease, saved, done))).toBe("retained");
-    expect(existsSync(source)).toBe(true);
+
+    expectDisposalResult(await Effect.runPromise(dispose(project, lease, saved, done)), "retained");
+
+    expectEditedSourcePresent(existsSync(source), true);
   },
 );
+
+/**
+ * Check whether the current candidate still matches the approved checkpoint.
+ * @param observed - Match decision after comparing the candidate.
+ * @param expected - Whether the earlier approval still applies.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectCandidateMatch(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Check that the candidate comparison reports the changed paths.
+ * @param observed - Comparison result.
+ * @param expected - Match flag and paths invalidating the approval.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectCandidateChanges(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/**
+ * Check where a restored checkout resumes.
+ * @param observed - Stage recorded by restoration.
+ * @param expected - Stage required by the checkpoint.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectNextStage(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Check file contents after checkpoint recovery or cleanup.
+ * @param observed - Text read from the checkout.
+ * @param expected - Contents required at that path.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectCheckpointFile(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Check which entries the checkpoint or live index retained.
+ * @param observed - Stored or live Git index entries.
+ * @param expected - Index entries captured before the operation.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectIndexContents(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Check how the allocator disposed of a checkout.
+ * @param observed - Disposition reported by cleanup.
+ * @param expected - Disposition required by ownership, policy and local changes.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectDisposalResult(
+  observed: Effect.Success<ReturnType<typeof dispose>>,
+  expected: Effect.Success<ReturnType<typeof dispose>>,
+) {
+  expect(observed).toBe(expected);
+}
+
+/** The edited source file remains on disk after attempted cleanup. */
+function expectEditedSourcePresent(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
 
 it(
   "requires the released generation, confirmed stop and retention expiry before cleanup",
   slow,
-  async () => {
-    const { project, lease } = await fixture();
+
+  /** Cleanup requires release of the current lease generation, confirmed stop, and expired retention. */
+  async function enforceLeaseCleanupRules() {
+    const { project, lease } = await managedFixture();
+
     const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
     const next = await Effect.runPromise(renew(project, lease));
+
+    /** Apply the supplied disposal policy to the renewed lease and saved checkpoint. */
     const cleanup = (policy: unknown) => Effect.runPromise(dispose(project, next, saved, policy));
 
-    expect(await cleanup(done)).toBe("retained");
+    expectDisposalResult(await cleanup(done), "retained");
+
     await Effect.runPromise(release(project, next));
-    expect(await Effect.runPromise(dispose(project, lease, saved, done))).toBe("retained");
+
+    expectDisposalResult(await Effect.runPromise(dispose(project, lease, saved, done)), "retained");
 
     for (const change of [
-      { session: "active" },
-      { session: "cancelling" },
-      { session: "cancelled" },
-      { blocked: true },
-      { retentionExpired: false },
-      { action: "retain" },
+      {
+        session: "active",
+      },
+      {
+        session: "cancelling",
+      },
+      {
+        session: "cancelled",
+      },
+      {
+        blocked: true,
+      },
+      {
+        retentionExpired: false,
+      },
+      {
+        action: "retain",
+      },
     ]) {
-      expect(await cleanup({ ...done, ...change })).toBe("retained");
+      expectDisposalResult(
+        await cleanup({
+          ...done,
+          ...change,
+        }),
+        "retained",
+      );
     }
-    expect(await cleanup({ ...done, action: "archive" })).toBe("archived");
-    expect(existsSync(next.path)).toBe(true);
-    expect(await cleanup(done)).toBe("removed");
-    expect(existsSync(next.path)).toBe(false);
-    expect((await Effect.runPromise(restore(project, saved))).nextStage).toBe("review");
+
+    expectDisposalResult(
+      await cleanup({
+        ...done,
+        action: "archive",
+      }),
+      "archived",
+    );
+
+    expectCheckoutPresent(existsSync(next.path), true);
+
+    expectDisposalResult(await cleanup(done), "removed");
+
+    expectCheckoutPresent(existsSync(next.path), false);
+
+    expectNextStage((await Effect.runPromise(restore(project, saved))).nextStage, "review");
   },
 );
 
-it("retains unexpected ignored files and edits hidden from Git status", slow, async () => {
-  const { project, lease } = await fixture();
-  const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
-  await Effect.runPromise(release(project, lease));
-  const clean = () => Effect.runPromise(dispose(project, lease, saved, done));
-  const ignored = join(lease.path, "ignored");
-  writeFileSync(ignored, "private");
-  expect(await clean()).toBe("retained");
-  expect(readFileSync(ignored, "utf8")).toBe("private");
+/**
+ * Check whether the checkout still exists after cleanup.
+ * @param observed - Presence of the checkout directory.
+ * @param expected - Whether the directory must remain on disk.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectCheckoutPresent(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
 
-  rmSync(ignored);
-  await git(lease.path, "update-index", "--assume-unchanged", "source");
-  writeFileSync(join(lease.path, "source"), "hidden");
-  expect(await git(lease.path, "status", "--porcelain")).toBe("");
-  expect(await clean()).toBe("retained");
-  expect(existsSync(lease.path)).toBe(true);
-});
+it(
+  "retains unexpected ignored files and edits hidden from Git status",
+  slow,
+  /** Cleanup preserves unexpected ignored files and edits that Git status misses. */
+  async function preserveHiddenCheckoutChanges() {
+    const { project, lease } = await managedFixture();
 
-it("never removes an external checkout", slow, async () => {
-  const { project, lease } = await fixture(true);
-  const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
-  await Effect.runPromise(release(project, lease));
-  expect(await Effect.runPromise(dispose(project, lease, saved, done))).toBe("retained");
-  expect(existsSync(lease.path)).toBe(true);
-});
+    const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
 
-it("reports index-only drift and restores the original stage metadata", slow, async () => {
-  const { project, lease } = await fixture();
-  writeFileSync(join(lease.path, "source"), "same bytes");
-  const original = await git(lease.path, "ls-files", "--stage", "-z");
-  const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+    await Effect.runPromise(release(project, lease));
 
-  await git(lease.path, "add", "source");
-  const staged = await git(lease.path, "ls-files", "--stage", "-z");
-  expect(staged).not.toBe(original);
-  const result = await Effect.runPromise(compareCandidate(project, lease, saved, inputs.artifacts));
-  expect(result).toMatchObject({ matches: false, changed: ["source"] });
+    /** Request cleanup of the released checkout after session stop and retention expiry. */
+    const clean = () => Effect.runPromise(dispose(project, lease, saved, done));
 
-  const restored = await Effect.runPromise(restore(project, saved));
-  expect(restored.index).toBe(original);
-  expect(await git(lease.path, "ls-files", "--stage", "-z")).toBe(staged);
-});
+    const ignored = join(lease.path, "ignored");
+
+    writeFileSync(ignored, "private");
+
+    expectDisposalResult(await clean(), "retained");
+
+    expectCheckpointFile(readFileSync(ignored, "utf8"), "private");
+
+    rmSync(ignored);
+
+    await git(lease.path, "update-index", "--assume-unchanged", "source");
+
+    writeFileSync(join(lease.path, "source"), "hidden");
+
+    expectCleanGitStatus(await git(lease.path, "status", "--porcelain"), "");
+
+    expectDisposalResult(await clean(), "retained");
+
+    expectCheckoutPresent(existsSync(lease.path), true);
+  },
+);
+
+/** Git status reports no changes despite the hidden source edit. */
+function expectCleanGitStatus(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+it(
+  "never removes an external checkout",
+  slow,
+  /** Cleanup never removes a checkout under external ownership. */
+  async function protectExternalCheckout() {
+    const { project, lease } = await externalFixture();
+
+    const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
+    await Effect.runPromise(release(project, lease));
+
+    expectDisposalResult(await Effect.runPromise(dispose(project, lease, saved, done)), "retained");
+
+    expectCheckoutPresent(existsSync(lease.path), true);
+  },
+);
+
+it(
+  "reports index-only drift and restores the original stage metadata",
+  slow,
+  /** Staging alone invalidates the match, while restoration returns the original index metadata. */
+  async function detectIndexOnlyChanges() {
+    const { project, lease } = await managedFixture();
+
+    writeFileSync(join(lease.path, "source"), "same bytes");
+
+    const original = await git(lease.path, "ls-files", "--stage", "-z");
+
+    const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
+    await git(lease.path, "add", "source");
+
+    const staged = await git(lease.path, "ls-files", "--stage", "-z");
+
+    expectStagingChangesIndex(staged, original);
+
+    const result = await Effect.runPromise(
+      compareCandidate(project, lease, saved, inputs.artifacts),
+    );
+
+    expectCandidateChanges(result, {
+      matches: false,
+      changed: ["source"],
+    });
+
+    const restored = await Effect.runPromise(restore(project, saved));
+
+    expectIndexContents(restored.index, original);
+
+    expectIndexContents(await git(lease.path, "ls-files", "--stage", "-z"), staged);
+  },
+);
+
+/** Staging the source changes its Git index entry. */
+function expectStagingChangesIndex(observed: string, expected: string) {
+  expect(observed).not.toBe(expected);
+}

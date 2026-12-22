@@ -1,9 +1,32 @@
+import { Result } from "effect";
 import { expect, it } from "vitest";
 import { evaluate } from "./evidence.ts";
 
-const candidate = { project: "project", revision: "snapshot-4", inputs: "a".repeat(64) };
-const report = { ownerId: "ACTOR-ci", digest: "b".repeat(64) };
-const tests = { id: "tests", tool: "vitest", trials: ["unit"], metric: null };
+/** Observe the first criterion evaluated for this trial. */
+type TrialStatus =
+  /** Verdict derived from the submitted records. */
+  | ReturnType<typeof assess>["verdicts"][number]["status"]
+  /** Evaluation produced no verdict for the criterion. */
+  | undefined;
+
+const candidate = {
+  project: "project",
+  revision: "snapshot-4",
+  inputs: "a".repeat(64),
+};
+
+const report = {
+  ownerId: "ACTOR-ci",
+  digest: "b".repeat(64),
+};
+
+const tests = {
+  id: "tests",
+  tool: "vitest",
+  trials: ["unit"],
+  metric: null,
+};
+
 const run = {
   candidate,
   criterion: "tests",
@@ -19,127 +42,445 @@ const run = {
   report,
 };
 
+/** Evaluate records for the fixed candidate, defaulting to the test criterion and verified report. */
 function assess(records: unknown[], criteria: unknown[] = [tests], verified: unknown[] = [report]) {
-  return evaluate({ candidate, criteria, verified, records });
+  return evaluate({
+    candidate,
+    criteria,
+    verified,
+    records,
+  });
 }
 
-it("preserves nested failure paths and evaluates unaffected criteria independently", () => {
-  const failure = { path: ["collect", "read"], required: true, code: "Unavailable" };
-  const partial = { ...run, failures: [failure] };
-  const lint = { ...tests, id: "lint", tool: "oxlint" };
-  const clean = {
-    ...run,
-    criterion: "lint",
-    tool: "oxlint",
-    observation: "lint-1",
-    command: ["oxlint"],
-  };
+it(
+  "preserves nested failure paths and evaluates unaffected criteria independently",
+  /** Preserve the nested failure path while evaluating tests and lint independently. */
+  function isolateNestedFailures() {
+    const failure = {
+      path: ["collect", "read"],
+      required: true,
+      code: "Unavailable",
+    };
 
-  const result = assess([partial, clean], [tests, lint]);
+    const partial = {
+      ...run,
+      failures: [failure],
+    };
 
-  expect(result.verdicts.map((v) => v.status)).toEqual(["inconclusive", "passed"]);
-  expect(result.records[0]).toEqual(partial);
-});
+    const lint = {
+      ...tests,
+      id: "lint",
+      tool: "oxlint",
+    };
+
+    const clean = {
+      ...run,
+      criterion: "lint",
+      tool: "oxlint",
+      observation: "lint-1",
+      command: ["oxlint"],
+    };
+
+    const result = assess([partial, clean], [tests, lint]);
+
+    /** Return the status assigned to this criterion. */
+    function verdictStatus(v: NonNullable<typeof result.verdicts>[number]) {
+      return v.status;
+    }
+
+    /** Return verdict statuses in evaluation order. */
+    function recordedVerdicts() {
+      return result.verdicts.map(verdictStatus);
+    }
+
+    expectOnlyLintPasses(recordedVerdicts(), ["inconclusive", "passed"]);
+
+    expectNestedFailurePreserved(result.records[0], partial);
+  },
+);
+
+/** The nested failure leaves tests inconclusive while lint passes. */
+function expectOnlyLintPasses(observed: unknown, expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** The first record retains the entire observation, including its nested failure path. */
+function expectNestedFailurePreserved(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
 it.each([
   ["completed", "failed", "failed"],
   ["completed", "skipped", "skipped"],
   ["completed", "inconclusive", "inconclusive"],
   ["failed", "passed", "inconclusive"],
-])("distinguishes operation %s from check %s", (operation, check, status) => {
-  expect(assess([{ ...run, operation, check }]).verdicts[0]?.status).toBe(status);
-});
+])(
+  "distinguishes operation %s from check %s",
+  /** Separate the operation's completion status from the check's reported outcome. */
+  function distinguishExecutionFromCheck(operation, check, status) {
+    expectTrialStatus(
+      assess([
+        {
+          ...run,
+          operation,
+          check,
+        },
+      ]).verdicts[0]?.status,
+      status,
+    );
+  },
+);
 
-it("never hides a failed test behind a passing retry", () => {
-  const failed = { ...run, check: "failed", observation: "previous" };
+/**
+ * Check the reported verdict for a single trial.
+ * @param observed - Trial verdict status.
+ * @param expected - Required trial status.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectTrialStatus(observed: TrialStatus, expected: string) {
+  expect(observed).toBe(expected);
+}
 
-  expect(assess([failed, run]).verdicts[0]?.status).toBe("failed");
-});
+it(
+  "never hides a failed test behind a passing retry",
+  /** A passing retry cannot erase an earlier test failure. */
+  function retainFailureAfterRetry() {
+    const failed = {
+      ...run,
+      check: "failed",
+      observation: "previous",
+    };
 
-it("requires a verified owner and digest even with a model claim", () => {
-  const claim = { ...run, source: "model" };
+    expectTrialStatus(assess([failed, run]).verdicts[0]?.status, "failed");
+  },
+);
 
-  for (const records of [[claim], [{ ...run, report: null }], []]) {
-    expect(assess(records).verdicts[0]?.status).toBe("inconclusive");
-  }
+it(
+  "requires a verified owner and digest even with a model claim",
+  /** A model claim cannot replace evidence with a verified report owner and digest. */
+  function requireVerifiedReportIdentity() {
+    const claim = {
+      ...run,
+      source: "model",
+    };
 
-  for (const refs of [
-    [],
-    [{ ...report, ownerId: "ACTOR-other" }],
-    [{ ...report, digest: "c".repeat(64) }],
-  ]) {
-    expect(assess([run], [tests], refs).verdicts[0]?.status).toBe("inconclusive");
-  }
-});
+    for (const records of [
+      [claim],
+      [
+        {
+          ...run,
+          report: null,
+        },
+      ],
+      [],
+    ]) {
+      expectTrialStatus(assess(records).verdicts[0]?.status, "inconclusive");
+    }
 
-it("invalidates observations on candidate or tool changes", () => {
-  for (const changed of [
-    { revision: "snapshot-5" },
-    { inputs: "0".repeat(64) },
-    { project: "other" },
-  ]) {
-    const stale = { ...run, candidate: { ...candidate, ...changed } };
+    for (const refs of [
+      [],
+      [
+        {
+          ...report,
+          ownerId: "ACTOR-other",
+        },
+      ],
+      [
+        {
+          ...report,
+          digest: "c".repeat(64),
+        },
+      ],
+    ]) {
+      expectTrialStatus(assess([run], [tests], refs).verdicts[0]?.status, "inconclusive");
+    }
+  },
+);
 
-    expect(assess([stale]).verdicts[0]?.status).toBe("inconclusive");
-  }
+it(
+  "invalidates observations on candidate or tool changes",
+  /** Changes to the candidate or tool invalidate earlier observations. */
+  function invalidateMismatchedObservations() {
+    for (const changed of [
+      {
+        revision: "snapshot-5",
+      },
+      {
+        inputs: "0".repeat(64),
+      },
+      {
+        project: "other",
+      },
+    ]) {
+      const stale = {
+        ...run,
+        candidate: {
+          ...candidate,
+          ...changed,
+        },
+      };
 
-  expect(assess([{ ...run, tool: "echo" }]).verdicts[0]?.status).toBe("inconclusive");
-});
+      expectTrialStatus(assess([stale]).verdicts[0]?.status, "inconclusive");
+    }
 
-const speed = { ...tests, trials: ["one", "two"], metric: "latency-ms" };
-const first = { ...run, trial: "one", measurement: { metric: "latency-ms", value: 12 } };
-const second = { ...first, trial: "two", observation: "run-2" };
-
-it("replays stored observations without counting retries or cache hits as new trials", () => {
-  const saved = JSON.stringify(assess([first], [speed]).records);
-  const recovered: unknown[] = JSON.parse(saved);
-  const retry = { ...first, observation: "retry" };
-  const cached = { ...second, observation: "cache-1", source: "cache" };
-
-  const result = assess([...recovered, ...recovered, retry, cached], [speed]);
-
-  expect(result.verdicts[0]).toMatchObject({ status: "inconclusive", samples: ["run-1"] });
-  expect(result.records).toHaveLength(3);
-
-  const complete = assess([...result.records, second], [speed]);
-  expect(complete.verdicts[0]).toMatchObject({ status: "passed", samples: ["run-1", "run-2"] });
-});
-
-it("rejects conflicting reuse of one observation and duplicate planned trials", () => {
-  expect(() => assess([first, { ...first, trial: "two" }], [speed])).toThrow();
-  expect(() => assess([first], [{ ...speed, trials: ["one", "one"] }])).toThrow();
-});
-
-it("requires matching finite measurements from planned trials", () => {
-  for (const bad of [
-    { measurement: null },
-    { measurement: { metric: "seconds", value: 1 } },
-    { trial: "other" },
-  ]) {
-    expect(assess([first, { ...second, ...bad }], [speed]).verdicts[0]?.status).toBe(
+    expectTrialStatus(
+      assess([
+        {
+          ...run,
+          tool: "echo",
+        },
+      ]).verdicts[0]?.status,
       "inconclusive",
     );
-  }
+  },
+);
 
-  expect(() =>
-    assess([{ ...first, measurement: { metric: "latency-ms", value: Infinity } }], [speed]),
-  ).toThrow();
-  expect(() => assess([{ ...run, report: { ...report, digest: "invalid" } }])).toThrow();
-});
+const speed = {
+  ...tests,
+  trials: ["one", "two"],
+  metric: "latency-ms",
+};
 
-it("keeps a frozen snapshot separate from incoming mutable data", () => {
-  const copy = structuredClone(run);
-  const snapshot = assess([copy]);
+const first = {
+  ...run,
+  trial: "one",
+  measurement: {
+    metric: "latency-ms",
+    value: 12,
+  },
+};
 
-  copy.candidate.revision = "changed";
-  copy.command.push("--changed");
+const second = {
+  ...first,
+  trial: "two",
+  observation: "run-2",
+};
 
-  expect(snapshot.records[0]).toEqual(run);
-  expect(Object.isFrozen(snapshot.records[0]?.candidate)).toBe(true);
-  expect(Object.isFrozen(snapshot.verdicts[0]?.samples)).toBe(true);
-});
+it(
+  "replays stored observations without counting retries or cache hits as new trials",
+  /** Replaying stored observations preserves trial coverage without counting retries or cache hits as new trials. */
+  function replayStoredObservations() {
+    const saved = JSON.stringify(assess([first], [speed]).records);
 
-it("rejects ambiguous plans and unrecognized fields on replay", () => {
-  expect(() => assess([run], [tests, tests])).toThrow();
-  expect(() => assess([{ ...run, override: true }])).toThrow();
-});
+    const recovered: unknown[] = JSON.parse(saved);
+
+    const retry = {
+      ...first,
+      observation: "retry",
+    };
+
+    const cached = {
+      ...second,
+      observation: "cache-1",
+      source: "cache",
+    };
+
+    const result = assess([...recovered, ...recovered, retry, cached], [speed]);
+
+    expectStoredVerdicts(
+      result,
+      {
+        status: "inconclusive",
+        samples: ["run-1"],
+      },
+      3,
+    );
+
+    const complete = assess([...result.records, second], [speed]);
+
+    expectBothFreshSamples(complete.verdicts[0], {
+      status: "passed",
+      samples: ["run-1", "run-2"],
+    });
+
+    /** Replay retains the original sample and all distinct records. */
+    function expectStoredVerdicts(
+      observed: typeof result,
+      expectedFirst: object,
+      expectedSampleCount: number,
+    ) {
+      expect(observed.verdicts[0]).toMatchObject(expectedFirst);
+      expect(observed.records).toHaveLength(expectedSampleCount);
+    }
+  },
+);
+
+/** The latency criterion passes with both fresh trial observations as its only samples. */
+function expectBothFreshSamples(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+it(
+  "rejects conflicting reuse of one observation and duplicate planned trials",
+  /** Reject reused observation identifiers across trials and duplicate trial identifiers within a criterion. */
+  function rejectConflictingTrialIdentifiers() {
+    /** Evaluate two latency trials that share one observation identifier. */
+    function assessConflictingObservations() {
+      return assess(
+        [
+          first,
+          {
+            ...first,
+            trial: "two",
+          },
+        ],
+        [speed],
+      );
+    }
+
+    expectInvalidEvidence(Result.try(assessConflictingObservations), "Failure");
+
+    /** Evaluate one observation against a plan that repeats a trial identifier. */
+    function assessDuplicateTrialPlan() {
+      return assess(
+        [first],
+        [
+          {
+            ...speed,
+            trials: ["one", "one"],
+          },
+        ],
+      );
+    }
+
+    expectInvalidEvidence(Result.try(assessDuplicateTrialPlan), "Failure");
+  },
+);
+
+/**
+ * Require inconsistent evidence to fail validation.
+ * @param observed - Attempt to validate the evidence.
+ * @param expected - Failure tag.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectInvalidEvidence(observed: Result.Result<unknown, unknown>, expected: "Failure") {
+  expect(observed._tag).toBe(expected);
+}
+
+it(
+  "requires matching finite measurements from planned trials",
+  /** Require matching finite measurements from planned trials and reject malformed report digests. */
+  function requireValidTrialMeasurements() {
+    for (const bad of [
+      {
+        measurement: null,
+      },
+      {
+        measurement: {
+          metric: "seconds",
+          value: 1,
+        },
+      },
+      {
+        trial: "other",
+      },
+    ]) {
+      expectTrialStatus(
+        assess(
+          [
+            first,
+            {
+              ...second,
+              ...bad,
+            },
+          ],
+          [speed],
+        ).verdicts[0]?.status,
+        "inconclusive",
+      );
+    }
+
+    /** Evaluate a trial reporting infinite latency in milliseconds. */
+    function assessInfiniteLatency() {
+      return assess(
+        [
+          {
+            ...first,
+            measurement: {
+              metric: "latency-ms",
+              value: Infinity,
+            },
+          },
+        ],
+        [speed],
+      );
+    }
+
+    expectInvalidEvidence(Result.try(assessInfiniteLatency), "Failure");
+
+    /** Evaluate an observation whose report contains an invalid digest. */
+    function assessMalformedReportDigest() {
+      return assess([
+        {
+          ...run,
+          report: {
+            ...report,
+            digest: "invalid",
+          },
+        },
+      ]);
+    }
+
+    expectInvalidEvidence(Result.try(assessMalformedReportDigest), "Failure");
+  },
+);
+
+it(
+  "keeps a frozen snapshot separate from incoming mutable data",
+  /** Evaluation freezes nested snapshot data and isolates it from later input changes. */
+  function isolateFrozenSnapshot() {
+    const copy = structuredClone(run);
+
+    const snapshot = assess([copy]);
+
+    copy.candidate.revision = "changed";
+
+    copy.command.push("--changed");
+
+    expectOriginalObservationPreserved(snapshot.records[0], run);
+
+    expectFrozenCandidate(Object.isFrozen(snapshot.records[0]?.candidate), true);
+
+    expectFrozenSamples(Object.isFrozen(snapshot.verdicts[0]?.samples), true);
+  },
+);
+
+/** Changing the input revision and command leaves the stored observation unchanged. */
+function expectOriginalObservationPreserved(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Evaluation freezes the first stored observation's candidate identity. */
+function expectFrozenCandidate(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** Evaluation freezes the first verdict's list of sample identifiers. */
+function expectFrozenSamples(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+it(
+  "rejects ambiguous plans and unrecognized fields on replay",
+  /** Replay rejects duplicate criteria and unexpected observation fields. */
+  function rejectAmbiguousReplay() {
+    /** Evaluate a run against a plan containing the same test criterion twice. */
+    function assessDuplicateCriteria() {
+      return assess([run], [tests, tests]);
+    }
+
+    expectInvalidEvidence(Result.try(assessDuplicateCriteria), "Failure");
+
+    /** Evaluate a test observation that includes an unrecognized override field. */
+    function assessUnexpectedOverride() {
+      return assess([
+        {
+          ...run,
+          override: true,
+        },
+      ]);
+    }
+
+    expectInvalidEvidence(Result.try(assessUnexpectedOverride), "Failure");
+  },
+);

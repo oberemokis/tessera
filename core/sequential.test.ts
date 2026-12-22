@@ -1,9 +1,20 @@
 import { Result } from "effect";
 import { expect, test } from "vitest";
-import { decodeCommand, decodeError, decodeEvent, decodeHistory } from "./vocabulary.ts";
+import {
+  decodeCommand,
+  decodeError,
+  decodeEvent,
+  decodeHistory,
+  type DomainError,
+} from "./vocabulary.ts";
 import { replaySequential } from "./sequential.ts";
 
-const target = { schemaVersion: 1, runId: "RUN-1", executionId: "EXEC-2" };
+const target = {
+  schemaVersion: 1,
+  runId: "RUN-1",
+  executionId: "EXEC-2",
+};
+
 const actorId = "ACTOR-owner";
 
 const command = {
@@ -16,16 +27,36 @@ const command = {
   taskId: "TASK-a",
 };
 
-const work = { stageId: "STAGE-build", attemptId: "ATTEMPT-1", operationId: "OP-1" };
-
-const event = (sequence: number) => ({
+const conflict = {
   ...target,
-  actorId,
-  sequence,
-  eventId: `EVENT-${sequence}`,
-});
+  _tag: "VersionConflict",
+  expectedVersion: 0,
+  actualVersion: 1,
+};
 
-const start = { ...event(1), ...work, _tag: "ExecutionStarted", taskId: "TASK-a" };
+const work = {
+  stageId: "STAGE-build",
+  attemptId: "ATTEMPT-1",
+  operationId: "OP-1",
+};
+
+/** Build event metadata for the fixed run, execution, and actor using a sequence-derived ID. */
+function event(sequence: number) {
+  return {
+    ...target,
+    actorId,
+    sequence,
+    eventId: `EVENT-${sequence}`,
+  };
+}
+
+const start = {
+  ...event(1),
+  ...work,
+  _tag: "ExecutionStarted",
+  taskId: "TASK-a",
+};
+
 const approvalId = "APPROVAL-1";
 const candidate = "revision-a";
 
@@ -41,7 +72,12 @@ const request = {
   policy: "release-v1",
 };
 
-const grant = { ...event(3), _tag: "ApprovalGranted", approvalId };
+const grant = {
+  ...event(3),
+  _tag: "ApprovalGranted",
+  approvalId,
+};
+
 const success = {
   ...event(4),
   ...work,
@@ -51,67 +87,423 @@ const success = {
   evidence: "report-a",
 };
 
-const cancel = { ...event(5), _tag: "ExecutionCancelled", reason: "user request" };
-const failure = { ...event(5), _tag: "ExecutionFailed", reason: "check failed" };
+const cancel = {
+  ...event(5),
+  _tag: "ExecutionCancelled",
+  reason: "user request",
+};
 
-function replay(...events: unknown[]) {
+const failure = {
+  ...event(5),
+  _tag: "ExecutionFailed",
+  reason: "check failed",
+};
+
+/** Supply one event in the shape a history holds before decoding. */
+type RawEvent =
+  | typeof start
+  | typeof request
+  | typeof grant
+  | typeof success
+  | typeof cancel
+  | typeof failure;
+
+/** Receive the outcome of one replay. */
+type Replay = ReturnType<typeof replaySequential>;
+
+/** Name the state that a valid history reaches. */
+type Status = Result.Result.Success<Replay>;
+
+/** Name the rule that an invalid history breaks. */
+type Reason = Extract<
+  typeof DomainError.Type,
+  {
+    /** Select the invalid history error. */
+    _tag: "InvalidHistory";
+  }
+>["reason"];
+
+/** Describe the part of a rejected replay that names the broken rule. */
+type Rejection = {
+  /** Mark the replay as rejected. */
+  readonly _tag: "Failure";
+
+  /** Carry the error of the rejection. */
+  readonly failure: {
+    /** Name the broken rule. */
+    readonly reason: Reason;
+  };
+};
+
+/** Decode one kind of execution record. */
+type Decoder =
+  | typeof decodeCommand
+  | typeof decodeEvent
+  | typeof decodeError
+  | typeof decodeHistory;
+
+/** Name one defect, the decoder that reads the record, and the defective record itself. */
+type MalformedRecord = [defect: string, decode: Decoder, input: object];
+
+/** Decode and replay the supplied events, throwing if history decoding fails. */
+function replay(...events: RawEvent[]) {
   return replaySequential(Result.getOrThrow(decodeHistory(events)));
 }
 
-test("commands, events and failures reject mixed identities, unsupported versions and unknown fields", () => {
-  const conflict = { ...target, _tag: "VersionConflict", expectedVersion: 0, actualVersion: 1 };
+test(
+  "preserve every field of a decoded start command",
+  /** Decoding a valid command drops and changes nothing. */
+  function preserveStartCommand() {
+    const decoded = Result.getOrThrow(decodeCommand(command));
 
-  expect(Result.getOrThrow(decodeCommand(command))).toEqual(command);
-  expect(Result.getOrThrow(decodeError(conflict))).toEqual(conflict);
+    expectStartCommandPreserved(decoded, command);
+  },
+);
 
-  for (const result of [
-    decodeCommand({ ...command, runId: target.executionId }),
-    decodeCommand({ ...command, expectedVersion: -1 }),
-    decodeCommand({ ...command, schemaVersion: 2 }),
-    decodeEvent({ ...start, attemptId: "SESSION-1" }),
-    decodeEvent({ ...start, operationId: "OP-" }),
-    decodeEvent({ ...start, schemaVersion: 2 }),
-    decodeEvent({ ...grant, decision: "deny" }),
-    decodeError({ ...conflict, schemaVersion: 2 }),
-    decodeError({ ...conflict, executionId: "RUN-1" }),
-    decodeHistory([]),
-  ])
-    expect(result._tag).toBe("Failure");
-});
+/** Decoding preserves every detail of the valid execution start command. */
+function expectStartCommandPreserved(
+  observed: Result.Result.Success<ReturnType<typeof decodeCommand>>,
+  expected: typeof command,
+) {
+  expect(observed).toEqual(expected);
+}
 
-test("valid history: one scoped approval permits a verified terminal result", () => {
-  expect(Result.getOrThrow(replay(start, request))).toBe("waiting");
-  expect(Result.getOrThrow(replay(start, request, grant, success))).toBe("succeeded");
-});
+test(
+  "preserve the identity and both versions of a decoded version conflict",
+  /** Decoding a valid error keeps what a caller needs to resolve the conflict. */
+  function preserveVersionConflict() {
+    const decoded = Result.getOrThrow(decodeError(conflict));
 
-test("invalid history: a late success cannot replace cancellation", () => {
-  const result = replay(start, request, grant, cancel, { ...success, ...event(6) });
+    expectVersionConflictPreserved(decoded, conflict);
+  },
+);
 
-  if (Result.isSuccess(result)) throw Error("Expected terminal rejection");
+/** Decoding preserves the execution identity and both conflicting versions. */
+function expectVersionConflictPreserved(
+  observed: Result.Result.Success<ReturnType<typeof decodeError>>,
+  expected: typeof conflict,
+) {
+  expect(observed).toEqual(expected);
+}
 
-  expect(Result.getOrThrow(decodeError(result.failure))).toEqual({
-    ...target,
-    _tag: "InvalidHistory",
-    eventId: "EVENT-6",
-    reason: "terminal",
-  });
+test.each<MalformedRecord>([
+  [
+    "a command whose run ID is an execution ID",
+    decodeCommand,
+    {
+      ...command,
+      runId: target.executionId,
+    },
+  ],
+  [
+    "a command with a negative expected version",
+    decodeCommand,
+    {
+      ...command,
+      expectedVersion: -1,
+    },
+  ],
+  [
+    "a command of an unsupported schema version",
+    decodeCommand,
+    {
+      ...command,
+      schemaVersion: 2,
+    },
+  ],
+  [
+    "an event whose attempt ID is a session ID",
+    decodeEvent,
+    {
+      ...start,
+      attemptId: "SESSION-1",
+    },
+  ],
+  [
+    "an event with an operation ID that has no suffix",
+    decodeEvent,
+    {
+      ...start,
+      operationId: "OP-",
+    },
+  ],
+  [
+    "an event of an unsupported schema version",
+    decodeEvent,
+    {
+      ...start,
+      schemaVersion: 2,
+    },
+  ],
+  [
+    "a grant with an unknown field",
+    decodeEvent,
+    {
+      ...grant,
+      decision: "deny",
+    },
+  ],
+  [
+    "an error of an unsupported schema version",
+    decodeError,
+    {
+      ...conflict,
+      schemaVersion: 2,
+    },
+  ],
+  [
+    "an error whose execution ID is a run ID",
+    decodeError,
+    {
+      ...conflict,
+      executionId: "RUN-1",
+    },
+  ],
+  ["an empty history", decodeHistory, []],
+])(
+  "reject %s",
+  /** A decoder refuses a record with mixed identities, a wrong version or unknown content. */
+  function rejectMalformedRecord(_defect, decode, input) {
+    const result = decode(input);
 
-  expect(Result.getOrThrow(replay(start, request, grant, cancel))).toBe("cancelled");
-  expect(Result.getOrThrow(replay(start, failure))).toBe("failed");
-});
+    expectMalformedRecordRejected(result._tag, "Failure");
+  },
+);
 
-test.each([
-  ["terminal", start, request, grant, success, cancel],
-  ["terminal", start, failure, { ...cancel, ...event(6) }],
-  ["approval", start, request, success],
-  ["approval", start, request, { ...grant, approvalId: "APPROVAL-other" }],
-  ["approval", start, request, grant, { ...grant, ...event(4) }],
-  ["approval", start, request, grant, { ...success, candidate: "revision-b" }],
-  ["identity", start, { ...request, attemptId: "ATTEMPT-2" }],
-  ["identity", start, { ...request, executionId: "EXEC-3" }],
-  ["order", start, { ...request, sequence: 1 }],
-  ["order", start, { ...request, eventId: start.eventId }],
-  ["transition", grant],
-])("reject %s violations", (reason, ...events) => {
-  expect(replay(...events)).toMatchObject({ _tag: "Failure", failure: { reason } });
-});
+/** The decoder rejects the malformed record. */
+function expectMalformedRecordRejected(
+  observed: ReturnType<Decoder>["_tag"],
+  expected: ReturnType<Decoder>["_tag"],
+) {
+  expect(observed).toBe(expected);
+}
+
+test(
+  "invalid history: a late success cannot replace cancellation",
+  /** Replay rejects the whole history and names the later success as the terminal violation. */
+  function rejectSuccessAfterCancellation() {
+    const result = replay(start, request, grant, cancel, {
+      ...success,
+      ...event(6),
+    });
+
+    if (Result.isSuccess(result)) {
+      throw Error("Expected terminal rejection");
+    }
+
+    expectLateSuccessRejection(Result.getOrThrow(decodeError(result.failure)), {
+      ...target,
+      _tag: "InvalidHistory",
+      eventId: "EVENT-6",
+      reason: "terminal",
+    });
+  },
+);
+
+/** The invalid history error identifies event six as a terminal state violation. */
+function expectLateSuccessRejection(
+  observed: Result.Result.Success<ReturnType<typeof decodeError>>,
+  expected: object,
+) {
+  expect(observed).toEqual(expected);
+}
+
+test.each<[Reason, string, ...RawEvent[]]>([
+  ["terminal", "cancellation after success", start, request, grant, success, cancel],
+  [
+    "terminal",
+    "cancellation after failure",
+    start,
+    failure,
+    {
+      ...cancel,
+      ...event(6),
+    },
+  ],
+  ["approval", "success before the grant", start, request, success],
+  [
+    "approval",
+    "a grant for another approval",
+    start,
+    request,
+    {
+      ...grant,
+      approvalId: "APPROVAL-other",
+    },
+  ],
+  [
+    "approval",
+    "a repeated grant",
+    start,
+    request,
+    grant,
+    {
+      ...grant,
+      ...event(4),
+    },
+  ],
+  [
+    "approval",
+    "success for another candidate",
+    start,
+    request,
+    grant,
+    {
+      ...success,
+      candidate: "revision-b",
+    },
+  ],
+  [
+    "approval",
+    "success naming another approval",
+    start,
+    request,
+    grant,
+    {
+      ...success,
+      approvalId: "APPROVAL-other",
+    },
+  ],
+  ["approval", "a grant without a request", start, grant],
+  [
+    "approval",
+    "a second request while waiting",
+    start,
+    request,
+    {
+      ...request,
+      ...event(3),
+    },
+  ],
+  [
+    "identity",
+    "another attempt",
+    start,
+    {
+      ...request,
+      attemptId: "ATTEMPT-2",
+    },
+  ],
+  [
+    "identity",
+    "another execution",
+    start,
+    {
+      ...request,
+      executionId: "EXEC-3",
+    },
+  ],
+  [
+    "identity",
+    "another run",
+    start,
+    {
+      ...request,
+      runId: "RUN-2",
+    },
+  ],
+  [
+    "identity",
+    "another operation",
+    start,
+    {
+      ...request,
+      operationId: "OP-2",
+    },
+  ],
+  [
+    "identity",
+    "another stage",
+    start,
+    {
+      ...request,
+      stageId: "STAGE-other",
+    },
+  ],
+  [
+    "order",
+    "a repeated sequence",
+    start,
+    {
+      ...request,
+      sequence: 1,
+    },
+  ],
+  [
+    "order",
+    "a sequence repeated from the request",
+    start,
+    request,
+    {
+      ...grant,
+      sequence: request.sequence,
+    },
+  ],
+  [
+    "order",
+    "a reused event ID",
+    start,
+    {
+      ...request,
+      eventId: start.eventId,
+    },
+  ],
+  [
+    "order",
+    "an event ID reused from the request",
+    start,
+    request,
+    {
+      ...grant,
+      eventId: request.eventId,
+    },
+  ],
+  ["transition", "a history without a start", grant],
+  [
+    "transition",
+    "a second start",
+    start,
+    {
+      ...start,
+      ...event(2),
+    },
+  ],
+])(
+  "reject %s violations: %s",
+  /** Replay rejects violations of finality, approval, identity, ordering, and transition rules. */
+  function rejectInvalidExecutionHistories(reason, _violation, ...events) {
+    expectMatchingViolationReason(replay(...events), {
+      _tag: "Failure",
+      failure: {
+        reason,
+      },
+    });
+  },
+);
+
+/** Each replay failure identifies the corresponding history violation. */
+function expectMatchingViolationReason(observed: Replay, expected: Rejection) {
+  expect(observed).toMatchObject(expected);
+}
+
+test.each<[string, Status, RawEvent[]]>([
+  ["a start alone", "running", [start]],
+  ["an unanswered request", "waiting", [start, request]],
+  ["a granted request", "approved", [start, request, grant]],
+  ["success of the approved candidate", "succeeded", [start, request, grant, success]],
+  ["cancellation after approval", "cancelled", [start, request, grant, cancel]],
+  ["failure before any request", "failed", [start, failure]],
+])(
+  "report %s as %s",
+  /** Replay reports the state that a valid history reaches. */
+  function reportExecutionStatus(_history, expected, events) {
+    const status = Result.getOrThrow(replay(...events));
+
+    expectExecutionStatus(status, expected);
+  },
+);
+
+/** The execution reports the state that its history reaches. */
+function expectExecutionStatus(observed: Status, expected: Status) {
+  expect(observed).toBe(expected);
+}

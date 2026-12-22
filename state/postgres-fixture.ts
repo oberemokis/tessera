@@ -5,149 +5,227 @@ import { ManagedRuntime, Redacted } from "effect";
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
 
-// Never accept a database URL from the caller: these tests inject destructive faults.
+/** The test runtime provides PostgreSQL and SQL clients and can report SQL errors. */
 type Database = ManagedRuntime.ManagedRuntime<
-  PgClient.PgClient | import("effect/sql").SqlClient.SqlClient,
+  /** Tests can use the PostgreSQL client for database-specific operations. */
+  | PgClient.PgClient
+  /** Tests can use the general SQL client to run queries. */
+  | import("effect/sql").SqlClient.SqlClient,
   import("effect/sql/SqlError").SqlError
 >;
 
-export function postgresSuite(
-  name: string,
-  suite: (fixture: {
-    database: () => Database;
-    connection: () => Redacted.Redacted<string>;
-    backup: () => () => Promise<void>;
-    reconnect: () => Promise<void>;
-    disconnectDatabase: () => void;
-  }) => void,
+/** Suite-scoped accessors resolve the current test database even after a reconnect. */
+export type DatabaseFixture = {
+  /** Tests can retrieve the current database runtime. */
+  database: () => Database;
+
+  /** Tests can retrieve a redacted connection URL for the current database. */
+  connection: () => Redacted.Redacted<string>;
+
+  /** Tests can save a backup and receive a function that restores it. */
+  backup: () => () => Promise<void>;
+
+  /** Tests can replace the current runtime without switching databases. */
+  reconnect: () => Promise<void>;
+
+  /** Tests can block new connections and terminate existing database sessions. */
+  disconnectDatabase: () => void;
+};
+
+/** Only the explicit opt-in enables tests that start a database container. */
+function postgresRequested(
+  setting:
+    /** The caller supplied an environment value, which must be exactly "1". */
+    | string
+    /** An absent setting leaves PostgreSQL tests disabled. */
+    | undefined,
 ) {
-  describe.runIf(process.env.TESSERA_TEST_POSTGRES === "1")(name, () => {
-    const password = randomUUID();
+  return setting === "1";
+}
 
-    const docker = (...args: string[]) =>
-      execFileSync("docker", args, {
-        encoding: "utf8",
-        timeout: 45000,
-        env: { ...process.env, POSTGRES_PASSWORD: password },
-        stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
+/** Register opt-in PostgreSQL tests with a fresh database per test in a disposable container. */
+export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) => void) {
+  describe.runIf(postgresRequested(process.env.TESSERA_TEST_POSTGRES))(
+    name,
+    /** Register database setup and cleanup hooks and provide backup and connection controls. */
+    function configurePostgresSuite() {
+      // Never accept a database URL from the caller: these tests inject destructive faults.
 
-    const connect = (port: number, database: string) =>
-      ManagedRuntime.make(
-        PgClient.layer({
-          host: "127.0.0.1",
-          port,
-          username: "postgres",
-          database,
-          password: Redacted.make(password),
-        }),
-      );
+      const password = randomUUID();
 
-    let db: ReturnType<typeof connect>;
-    let container: string;
-    let port: number;
+      /** Run Docker with a 45-second timeout, returning trimmed output or throwing on failure. */
+      const docker = (...args: string[]) =>
+        execFileSync("docker", args, {
+          encoding: "utf8",
+          timeout: 45000,
+          env: {
+            ...process.env,
+            POSTGRES_PASSWORD: password,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
 
-    beforeAll(() => {
-      container = docker(
-        "run",
-        "--rm",
-        "--name",
-        `tessera-test-postgres-${randomUUID().slice(-12)}`,
-        "-d",
-        "-e",
-        "POSTGRES_PASSWORD",
-        "-p",
-        "127.0.0.1::5432",
-        "postgres:18.7-alpine",
-      );
-
-      const address = docker("port", container, "5432/tcp");
-      expect(address).toMatch(/^127\.0\.0\.1:\d+$/u);
-
-      docker(
-        "exec",
-        container,
-        "sh",
-        "-ec",
-        "until pg_isready -h 127.0.0.1 -U postgres; do sleep 0.1; done",
-      );
-
-      port = Number(address.split(":")[1]);
-    }, 60000);
-
-    let database: string;
-
-    function freshDatabase() {
-      const name = "journal_" + randomUUID().replaceAll("-", "");
-      docker("exec", container, "createdb", "-U", "postgres", "-T", "template0", name);
-
-      return name;
-    }
-
-    // Keep archives and every restored copy inside the disposable container.
-    function backup() {
-      const archive = "/tmp/" + randomUUID();
-      docker("exec", container, "pg_dump", "-U", "postgres", "-Fc", "-f", archive, database);
-
-      return async () => {
-        const copy = freshDatabase();
-        docker(
-          "exec",
-          container,
-          "pg_restore",
-          "-U",
-          "postgres",
-          "--exit-on-error",
-          "--single-transaction",
-          "--no-owner",
-          "--no-acl",
-          "-d",
-          copy,
-          archive,
+      /** Create a PostgreSQL runtime for the named database on the specified loopback port. */
+      const connect = (port: number, database: string) =>
+        ManagedRuntime.make(
+          PgClient.layer({
+            host: "127.0.0.1",
+            port,
+            username: "postgres",
+            database,
+            password: Redacted.make(password),
+          }),
         );
 
-        await db.dispose();
-        database = copy;
-        db = connect(port, database);
-      };
-    }
+      let db: ReturnType<typeof connect>;
+      let container: string;
+      let port: number;
 
-    beforeEach(() => {
-      database = freshDatabase();
-      db = connect(port, database);
-    });
+      beforeAll(
+        /** Start PostgreSQL on loopback, verify its port mapping, and wait for readiness. */
+        function startPostgresContainer() {
+          container = docker(
+            "run",
+            "--rm",
+            "--name",
+            `tessera-test-postgres-${randomUUID().slice(-12)}`,
+            "-d",
+            "-e",
+            "POSTGRES_PASSWORD",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:18.7-alpine",
+          );
 
-    afterEach(() => db?.dispose());
+          const address = docker("port", container, "5432/tcp");
 
-    afterAll(() => {
-      if (container) docker("rm", "-f", container);
-    });
+          /** Docker reports 127.0.0.1 followed by a colon and decimal port digits. */
+          function expectLoopbackPort(observed: unknown, expected: RegExp) {
+            expect(observed).toMatch(expected);
+          }
 
-    suite({
-      backup,
-      database: () => db,
-      connection: () =>
-        Redacted.make(`postgresql://postgres:${password}@127.0.0.1:${port}/${database}`),
-      disconnectDatabase() {
-        docker(
-          "exec",
-          container,
-          "psql",
-          "-U",
-          "postgres",
-          "-v",
-          "ON_ERROR_STOP=1",
-          "-c",
-          `alter database ${database} allow_connections false`,
-          "-c",
-          `select pg_terminate_backend(pid) from pg_stat_activity where datname='${database}'`,
+          expectLoopbackPort(address, /^127\.0\.0\.1:\d+$/u);
+
+          docker(
+            "exec",
+            container,
+            "sh",
+            "-ec",
+            "until pg_isready -h 127.0.0.1 -U postgres; do sleep 0.1; done",
+          );
+
+          port = Number(address.split(":")[1]);
+        },
+        60000,
+      );
+
+      let database: string;
+
+      /** Create a randomly named database from PostgreSQL's pristine template and return its name. */
+      function freshDatabase() {
+        const name = "journal_" + randomUUID().replaceAll("-", "");
+
+        docker("exec", container, "createdb", "-U", "postgres", "-T", "template0", name);
+
+        return name;
+      }
+
+      // Keep archives and every restored copy inside the disposable container.
+
+      /** Archive the current database inside the container and return a restore function. */
+      function backup() {
+        const archive = "/tmp/" + randomUUID();
+
+        docker("exec", container, "pg_dump", "-U", "postgres", "-Fc", "-f", archive, database);
+
+        return (
+          /** Restore the archive into a fresh database before switching the test runtime. */
+          async function restoreDatabaseCopy() {
+            const copy = freshDatabase();
+
+            docker(
+              "exec",
+              container,
+              "pg_restore",
+              "-U",
+              "postgres",
+              "--exit-on-error",
+              "--single-transaction",
+              "--no-owner",
+              "--no-acl",
+              "-d",
+              copy,
+              archive,
+            );
+
+            await db.dispose();
+
+            database = copy;
+
+            db = connect(port, database);
+          }
         );
-      },
+      }
 
-      async reconnect() {
-        await db.dispose();
-        db = connect(port, database);
-      },
-    });
-  });
+      beforeEach(
+        /** Create a fresh database and connect a new runtime before each test. */
+        function openTestDatabase() {
+          database = freshDatabase();
+
+          db = connect(port, database);
+        },
+      );
+
+      afterEach(
+        /** Release the current database runtime after each test if present. */
+        function disposeTestRuntime() {
+          return db?.dispose();
+        },
+      );
+
+      afterAll(
+        /** Forcibly remove the suite's PostgreSQL container if one exists. */
+        function removePostgresContainer() {
+          if (container) {
+            docker("rm", "-f", container);
+          }
+        },
+      );
+
+      suite({
+        backup,
+
+        /** Return the runtime for the current test database. */
+        database: () => db,
+
+        /** Return a redacted loopback URL for the current test database. */
+        connection: () =>
+          Redacted.make(`postgresql://postgres:${password}@127.0.0.1:${port}/${database}`),
+
+        /** Block new connections to the current database and terminate its existing sessions. */
+        disconnectDatabase() {
+          docker(
+            "exec",
+            container,
+            "psql",
+            "-U",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            `alter database ${database} allow_connections false`,
+            "-c",
+            `select pg_terminate_backend(pid) from pg_stat_activity where datname='${database}'`,
+          );
+        },
+
+        /** Dispose of the current runtime and create another for the same database. */
+        async reconnect() {
+          await db.dispose();
+
+          db = connect(port, database);
+        },
+      });
+    },
+  );
 }

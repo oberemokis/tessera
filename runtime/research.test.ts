@@ -8,14 +8,20 @@ import { beforeEach, expect, test } from "vitest";
 import { migrate } from "../state/migrations.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
+import { allowTestStart } from "../state/start-fixture.ts";
 import { type Options, openCode } from "./opencode.ts";
 import { migrateOperations } from "./operations.ts";
-import { fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
+import { accessUri, fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
 import { profile, scenario } from "./research-fixture.ts";
 import { openCodeResearch, Research } from "./research.ts";
 import { Sessions, Target } from "./runtime.ts";
-import { fixture } from "./service-fixture.ts";
+import { awaitingSessionOutcome, fixture, recoveryFixture } from "./service-fixture.ts";
+import { expectCommandTraffic } from "./command-transport-fixture.ts";
 
+/** Pending requests for one session on the running OpenCode server. */
+type PendingRequests = Awaited<ReturnType<typeof pendingRequests>>;
+
+/** Build and validate a read target using one suffix for attempt and operation IDs. */
 function work(id: string) {
   return S.decodeUnknownSync(Target)({
     projectId: "PROJECT-a",
@@ -43,25 +49,43 @@ const start = startExecution(
     schemaVersion: 1,
     _tag: "StartExecution",
   },
-  (command) =>
-    Effect.succeed({
-      projectId: command.projectId,
-      actorId: command.actorId,
-      target: command.taskId,
-      policy: "v1",
-      reason: "allow",
-    }),
+
+  allowTestStart,
 );
 
+/** Prepare read submission, grant polling, single observation, and completion polling. */
 function read(options: Options, source = profile(), task = target) {
   const layer = openCodeResearch(options, source);
-  const submit = Research.use((service) => service.submit(task));
-  const grant = Research.use((service) => service.grant(task));
-  const observe = Research.use((service) => service.observe(task));
+
+  const submit = Research.use(
+    /** Submit the selected read target to the research service. */
+    function submitResearchTarget(service) {
+      return service.submit(task);
+    },
+  );
+
+  const grant = Research.use(
+    /** Request a read grant for the selected research target. */
+    function requestReadGrant(service) {
+      return service.grant(task);
+    },
+  );
+
+  const observe = Research.use(
+    /** Retrieve the current research state for the selected target. */
+    function observeResearchTarget(service) {
+      return service.observe(task);
+    },
+  );
+
+  /** Continue polling only while the grant status indicates waiting. */
+  function waitingForGrant(value: Effect.Success<typeof grant>) {
+    return value === "waiting";
+  }
 
   const permit = grant.pipe(
     Effect.repeat({
-      while: (value) => value === "waiting",
+      while: waitingForGrant,
       times: 40,
       schedule: Schedule.spaced(100),
     }),
@@ -69,7 +93,7 @@ function read(options: Options, source = profile(), task = target) {
 
   const finish = observe.pipe(
     Effect.repeat({
-      while: (result) => result.state === "running" || result.state === "unknown",
+      while: awaitingSessionOutcome,
       times: 40,
       schedule: Schedule.spaced(100),
     }),
@@ -83,37 +107,46 @@ function read(options: Options, source = profile(), task = target) {
   };
 }
 
-function denied<A, E extends { reason: string }, R>(
-  program: Effect.Effect<A, E, R>,
-  reason: string,
+const privateMarkers = /private-|fixture-(alice|bob)/u;
+
+/** A rejected operation must specify its reason without exposing private data or fixture credentials. */
+function expectRedactedDenial(
+  observed: {
+    /** The public reason returned for this rejected request. */
+    readonly reason: string;
+  },
+  expected: string,
+  forbidden: RegExp,
 ) {
-  return Effect.gen(function* () {
-    const error = yield* Effect.flip(program);
-    expect(error.reason).toBe(reason);
-    expect(JSON.stringify(error)).not.toMatch(/private-|fixture-(alice|bob)/u);
-  });
+  expect(observed.reason).toBe(expected);
+  expect(JSON.stringify(observed)).not.toMatch(forbidden);
 }
 
-/** Drop only the acknowledgement after OpenCode has handled the permission reply. */
-const loseGrant: typeof fetch = async (input, init) => {
-  const request = new Request(input, init);
-  const response = await fetch(request);
-
-  if (request.method === "POST" && response.ok && response.url.includes("/permission")) {
-    await response.arrayBuffer();
-    throw Error("lost permission reply");
-  }
-
-  return response;
-};
-
+/** Poll session permissions every 100 milliseconds, allowing 40 retries within 10 seconds. */
 function pendingRequests(client: OpenCodeClient, sessionID: string) {
-  const pending = Effect.tryPromise((signal) => client.permission.list({ sessionID }, { signal }));
+  const pending = Effect.tryPromise(
+    /** List pending session permission requests using the supplied cancellation signal. */
+    function listSessionPermissions(signal) {
+      return client.permission.list(
+        {
+          sessionID,
+        },
+        {
+          signal,
+        },
+      );
+    },
+  );
+
+  /** Continue polling only while the session has no pending permission requests. */
+  function permissionsPending(requests: Effect.Success<typeof pending>) {
+    return requests.length === 0;
+  }
 
   return Effect.runPromise(
     pending.pipe(
       Effect.repeat({
-        while: (requests) => requests.length === 0,
+        while: permissionsPending,
         schedule: Schedule.spaced(100),
         times: 40,
       }),
@@ -122,497 +155,1326 @@ function pendingRequests(client: OpenCodeClient, sessionID: string) {
   );
 }
 
+/** Connect to the running service and collect the pending permission requests for one session. */
 async function pendingRead(options: Options, sessionID: string) {
-  const client = OpenCode.make({ baseUrl: options.baseUrl, headers: options.headers });
-  const requests = await pendingRequests(client, sessionID);
-  expect(requests).toHaveLength(1);
+  const client = OpenCode.make({
+    baseUrl: options.baseUrl,
+    headers: options.headers,
+  });
 
-  return { client, requests };
+  const requests = await pendingRequests(client, sessionID);
+
+  return {
+    client,
+    requests,
+  };
+}
+
+/** The session must be waiting on exactly the expected number of requests. */
+function expectPendingCount(observed: PendingRequests, expected: number) {
+  expect(observed).toHaveLength(expected);
 }
 
 // Keep the live request pending, but expose a stricter native policy to the reconnecting client.
+
+/** Simulate stricter issue approval on reconnect without altering the pending request. */
 async function requireNativeApproval(client: OpenCodeClient, options: Options) {
-  const location = { directory: options.directory };
-  const agent = await client.agent.get({ agentID: "build", location });
-  const ask = { action: "YouTrack_get_issue", resource: "*", effect: "ask" };
+  const location = {
+    directory: options.directory,
+  };
+
+  const agent = await client.agent.get({
+    agentID: "build",
+    location,
+  });
+
+  const ask = {
+    action: "YouTrack_get_issue",
+    resource: "*",
+    effect: "ask",
+  };
+
   const permissions = [...agent.data.permissions, ask];
 
+  /** Add an issue lookup approval rule to build agent responses and forward other requests. */
   const transport: typeof fetch = (input, init) => {
     const request = new Request(input, init);
 
-    if (new URL(request.url).pathname === "/api/agent/build")
-      return Promise.resolve(Response.json({ ...agent, data: { ...agent.data, permissions } }));
+    if (new URL(request.url).pathname === "/api/agent/build") {
+      return Promise.resolve(
+        Response.json({
+          ...agent,
+          data: {
+            ...agent.data,
+            permissions,
+          },
+        }),
+      );
+    }
 
     return fetch(request);
   };
 
-  return read({ ...options, fetch: transport });
+  return read({
+    ...options,
+    fetch: transport,
+  });
 }
 
+/** Each page contains exactly one assistant message and a next-page cursor. */
 const callPage = S.Struct({
-  data: S.Tuple([S.Struct({ type: S.Literal("assistant"), content: S.Array(S.Unknown) })]),
-  cursor: S.Struct({ next: S.String }),
+  /** The message list supplies exactly one assistant message. */
+  data: S.Tuple([
+    /** An assistant message carries its role and a list of arbitrary content items. */
+    S.Struct({
+      /** The message identifies the assistant as its author. */
+      type: S.Literal("assistant"),
+      /** The assistant supplies a list of content items of any type. */
+      content: S.Array(S.Unknown),
+    }),
+  ]),
+
+  /** The cursor supplies a text token for fetching the next page. */
+  cursor: S.Struct({
+    /** Use this continuation to request a second page with the same tool observation. */
+    next: S.String,
+  }),
 });
 
-// Return the same tool observation on two consecutive pages with distinct cursors.
-function overlap(conflict: boolean) {
-  let replay: Response | undefined;
+/** Repeat a legitimate page under the overlapping cursor. */
+function repeatedPage(page: typeof callPage.Type) {
+  return page.data;
+}
 
+/** Preserve the assistant identity but contradict the first tool observation. */
+function conflictingPage(page: typeof callPage.Type): typeof page.data {
+  const [item] = page.data;
+
+  return [
+    {
+      ...item,
+      content: [],
+    },
+  ];
+}
+
+/** Present the chosen first page, then return the original on the next cursor. */
+function overlap(firstPage: typeof repeatedPage) {
+  let replay:
+    /** A saved response supplies the original message page for replay. */
+    | Response
+    /** The transport holds no saved message response for replay yet. */
+    | undefined;
+
+  /** Serve the first matching message with optional content removal, then replay the original. */
   const transport: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
+
     const url = new URL(request.url);
-    if (!url.pathname.endsWith("/message")) return fetch(request);
-    if (replay && url.searchParams.get("cursor") === "overlap") return replay;
+    if (!url.pathname.endsWith("/message")) {
+      return fetch(request);
+    }
+
+    const priorPage = replay;
+
+    if (priorPage !== undefined) {
+      if (url.searchParams.get("cursor") === "overlap") {
+        return priorPage;
+      }
+    }
 
     const response = await fetch(request);
+
     const page: unknown = await response.clone().json();
-    if (replay || !S.is(callPage)(page)) return response;
+
+    if (replay) {
+      return response;
+    }
+
+    if (!S.is(callPage)(page)) {
+      return response;
+    }
 
     replay = response;
-    const [item] = page.data;
-    const data = conflict ? [{ ...item, content: [] }] : page.data;
 
-    return Response.json({ data, cursor: { next: "overlap" } });
+    return Response.json({
+      data: firstPage(page),
+      cursor: {
+        next: "overlap",
+      },
+    });
   };
 
   return transport;
 }
 
+/** Revoke access after the first message page and expose the page count. */
 function revokeAfterFirstPage(options: Options) {
   let pages = 0;
 
+  /** Forward requests and count responses whose URL paths end at the message endpoint. */
   const transport: typeof fetch = async (input, init) => {
     const response = await fetch(input, init);
-    if (new URL(response.url).pathname.endsWith("/message")) pages++;
+
+    if (new URL(response.url).pathname.endsWith("/message")) {
+      pages++;
+    }
 
     return response;
   };
 
   return {
-    options: { ...options, fetch: transport, allow: () => pages === 0 },
+    options: {
+      ...options,
+      fetch: transport,
+      /** Allow access only until the first message page arrives. */
+      allow: () => pages === 0,
+    },
+
+    /** Return the number of message page responses received so far. */
     count: () => pages,
   };
 }
 
+/** Prepare direct and Code Mode issue writes plus a shell command. */
 function forbiddenCalls(source: ReadProfile) {
-  const write = { ...source.query, scope: scopeId(source.access) };
+  const write = {
+    ...source.query,
+    scope: scopeId(source.access),
+  };
+
   const code = `return await tools.YouTrack.save_issue(${JSON.stringify(write)})`;
 
   return [
-    { name: "YouTrack_save_issue", input: write },
-    { name: "execute", input: { code } },
-    { name: "shell", input: { command: "touch unexpected-write" } },
+    {
+      name: "YouTrack_save_issue",
+      input: write,
+    },
+    {
+      name: "execute",
+      input: {
+        code,
+      },
+    },
+    {
+      name: "shell",
+      input: {
+        command: "touch unexpected-write",
+      },
+    },
   ];
 }
 
+/** Describe a T-1 issue lookup for the supplied session and account. */
 function hit(session: string, account: string) {
-  return { session, tool: "get_issue", account, key: "T-1" };
+  return {
+    session,
+    tool: "get_issue",
+    account,
+    key: "T-1",
+  };
 }
 
-function complete(request: ReturnType<typeof read>) {
-  return Effect.gen(function* () {
-    const session = yield* request.submit;
-    expect(yield* request.grant).toBe("sent");
+/** Final observation of the same submitted read, including failure and unresolved states. */
+type ReadOutcome = Effect.Success<ReturnType<typeof read>["finish"]>;
 
-    const result = yield* request.finish;
-    assert(result.state === "completed");
-    expect(result.provenance.session).toBe(session);
-
-    return result.provenance;
-  });
+/** Require completion before using the provenance to identify the original submission. */
+function expectCompletedRead(
+  observed: ReadOutcome,
+  expected: "completed",
+): asserts observed is Extract<
+  ReadOutcome,
+  {
+    /** Reads expose provenance only on success. */
+    state: "completed";
+  }
+> {
+  assert.equal(observed.state, expected);
 }
 
-const persisted = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`select * from tessera_opencode`;
-
-  expect(rows.length).toBeGreaterThan(0);
-  expect(JSON.stringify(rows)).not.toMatch(/private-|fixture-(alice|bob)|T-1|authorization/iu);
-});
-
-function restricted(options: Options, source: ReadProfile) {
-  return Effect.gen(function* () {
-    const changed = { ...source, query: { key: "T-2" } };
-
-    yield* denied(read(options, changed).observe, "UnknownOutcome");
-    yield* denied(read(options, profile("bob")).observe, "UnknownOutcome");
-    yield* denied(read({ ...options, allow: () => false }).observe, "Denied");
-
-    const normal = Sessions.use((s) => s.locate(target)).pipe(Effect.provide(openCode(options)));
-
-    yield* denied(normal, "UnknownOutcome");
-  });
+/**
+ * Require the grant outcome before using the protected reader.
+ * @param observed - Grant status returned by the service.
+ * @param expected - Required grant status.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectGrant(observed: string, expected: "sent") {
+  expect(observed).toBe(expected);
 }
 
-postgresSuite("OpenCode research", ({ database, reconnect }) => {
-  beforeEach(async () => {
-    await database().runPromise(migrate);
-    await database().runPromise(start);
-    await database().runPromise(migrateOperations);
-  });
+/**
+ * Require the exact sequence of issue lookups, including their sessions and accounts.
+ * @param observed - Lookups recorded at the native source.
+ * @param expected - Every lookup allowed by the scenario, in execution order.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectNativeCalls(observed: readonly unknown[], expected: readonly unknown[]) {
+  expect(observed).toEqual(expected);
+}
 
-  test("bind a native reader and reconnect without exposing credentials or private results", async () => {
-    const native = scenario();
+/**
+ * Check how often the model received a request.
+ * @param observed - Number of model calls observed.
+ * @param expected - Total permitted through this step.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectModelCalls(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
 
-    await fixture(async ({ options }) => {
-      const source = profile();
-      native.request(source);
+/**
+ * Match the full observation so a failed read cannot return extra data.
+ * @param observed - Observation from the active or restored session.
+ * @param expected - Exact public result including any permitted provenance.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectReadOutcome(observed: ReadOutcome, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
-      const session = await database().runPromise(read(options).submit);
-      await reconnect();
+/**
+ * Verify that refusing a grant preserves the live permission requests.
+ * @param observed - Requests after the rejected action.
+ * @param expected - Requests pending before the action.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectPendingRequests(observed: PendingRequests, expected: PendingRequests) {
+  expect(observed).toEqual(expected);
+}
 
-      const again = read(options);
-      expect(await database().runPromise(again.grant)).toBe("sent");
+/**
+ * Match the account or content digest reported in read provenance.
+ * @param observed - Value carried by the returned provenance.
+ * @param expected - Account or independently computed content digest.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectProvenanceField(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
-      const result = await database().runPromise(again.finish);
-      assert(result.state === "completed");
-      expect(result.provenance).toMatchObject({
-        session,
-        target,
-        build: "2.5.1",
-        source: {
-          alias: "issues",
-          access: source.access,
-          contract: source.contract,
-          tool: "get_issue",
-        },
-        hash: fingerprint(["private-alice"]),
-        callHash: fingerprint([result.provenance.message, "call_1"]),
-        observedAt: expect.any(Number),
-      });
-      expect(JSON.stringify(result)).not.toMatch(/private-|fixture-alice/u);
+/**
+ * Require the expected grant before starting the final observation.
+ * @param expected - The permission decision required by the scenario.
+ * @returns A tap that halts the read if the grant did not reach the service.
+ */
+function checkGrant(expected: "sent") {
+  /** Check a completed grant without running the request again. */
+  function verifyGrant(observed: string) {
+    /** Fail the current read before polling for its result. */
+    function verifyDecision() {
+      expectGrant(observed, expected);
+    }
 
-      expect(native.calls()).toEqual([
-        { session, tool: "get_issue", account: "alice", key: "T-1" },
-      ]);
-      expect(native.offered).toEqual([["YouTrack_get_issue"], ["YouTrack_get_issue"]]);
-      expect(native.visible).toEqual([[], ["private-alice"]]);
+    return Effect.sync(verifyDecision);
+  }
 
-      await database().runPromise(restricted(options, source));
-      await database().runPromise(persisted);
+  return verifyGrant;
+}
 
-      native.account("bob");
-      await database().runPromise(denied(again.observe, "ChangedAccount"));
-    }, native);
-  }, 60000);
-
-  test("resolve inherited and ignored settings per checkout on one live service", async () => {
-    const native = scenario();
-
-    await fixture(async ({ options }) => {
-      const root = read(options);
-      const inherited = { ...options, directory: native.tree() };
-      const other = { ...options, directory: native.other() };
-
-      native.request(profile());
-      const left = await database().runPromise(complete(root));
-      expect(left.source.access.account).toBe("alice");
-
-      await database().runPromise(denied(read(inherited).observe, "UnknownOutcome"));
-      const drift = read(inherited, profile(), work("drift"));
-      await database().runPromise(denied(drift.submit, "ChangedAccount"));
-
-      const bob = profile("bob");
-      native.request(bob);
-      const right = await database().runPromise(complete(read(other, bob, work("right"))));
-
-      native.request(bob);
-      const tree = await database().runPromise(complete(read(inherited, bob, work("tree"))));
-
-      expect(right.project).not.toBe(left.project);
-      expect(tree.project).toBe(left.project);
-      expect(tree.hash).toBe(fingerprint(["private-bob"]));
-      expect(tree.hash).toBe(right.hash);
-      expect(right.session).not.toBe(tree.session);
-
-      expect(native.calls()).toEqual([
-        hit(left.session, "alice"),
-        hit(right.session, "bob"),
-        hit(tree.session, "bob"),
-      ]);
-      expect(native.visible).toEqual([
-        [],
-        ["private-alice"],
-        [],
-        ["private-bob"],
-        [],
-        ["private-bob"],
-      ]);
-
-      expect(await database().runPromise(root.observe)).toEqual({
-        state: "completed",
-        provenance: left,
-      });
-    }, native);
-  }, 90000);
-
-  test.each([
-    ["offline", "Disconnected"],
-    ["missing", "MissingTool"],
-    ["denied", "Denied"],
-    ["case-folded deny", "Denied"],
-    ["case-only allow", "Denied"],
-  ])(
-    "block %s before the first model turn",
-    async (mode, reason) => {
-      const native = scenario(mode);
-
-      await fixture(async ({ options, calls }) => {
-        await database().runPromise(denied(read(options).submit, reason));
-
-        expect(calls()).toBe(0);
-        expect(native.calls()).toEqual([]);
-      }, native);
+/**
+ * Submit one read, check its grant, then poll for completion in the same runtime.
+ * @param request - Prepared operations for a single checkout and target.
+ * @param expectedGrant - Required grant decision before polling may begin.
+ * @returns The session, grant and final observation in execution order.
+ */
+function submitGrantAndFinish(request: ReturnType<typeof read>, expectedGrant: "sent") {
+  // Polling before the grant check could hide a failed permission reply behind a timeout.
+  return Effect.all(
+    [request.submit, Effect.tap(request.grant, checkGrant(expectedGrant)), request.finish],
+    {
+      concurrency: 1,
     },
-    60000,
   );
+}
 
-  test("block revoked access, unreviewed definitions and account drift before dispatch", async () => {
-    const native = scenario();
+/**
+ * Require a completed read tied to its original submission.
+ * @param observed - Final observation after polling the active session.
+ * @param expected - Session ID returned by the initial submission.
+ * @returns The validated provenance for further checks.
+ */
+function expectSessionProvenance(observed: ReadOutcome, expected: string) {
+  expectCompletedRead(observed, "completed");
 
-    await fixture(async ({ options, calls }) => {
-      native.account("expired");
-      await database().runPromise(denied(read(options).submit, "Unauthorized"));
+  expect(observed.provenance.session).toBe(expected);
 
-      native.account("alice");
-      const changed = { ...profile(), contract: fingerprint("previous-schema") };
-      await database().runPromise(
-        denied(read(options, changed, work("schema")).submit, "MissingTool"),
-      );
+  return observed.provenance;
+}
 
-      const switchAccount = Effect.sync(() => {
-        native.account("bob");
-        return true;
-      });
-      const raced = Research.use((service) => service.submit(work("changed"))).pipe(
-        Effect.provide(openCodeResearch(options, profile(), switchAccount)),
-      );
-      await database().runPromise(denied(raced, "ChangedAccount"));
+test(
+  "binds native read scopes to the exact source, account, project and revision tuple",
+  /** Check both account scopes independently of the server's fingerprint implementation. */
+  function checkAccountScopes() {
+    const alice = profile("alice");
 
-      expect(calls()).toBe(0);
-      expect(native.calls()).toEqual([]);
-    }, native);
-  }, 60000);
+    const bob = profile("bob");
 
-  test("refuse a different selector, revoked permission or changed account at the native ask", async () => {
-    const native = scenario();
+    const scopes = [scopeId(alice.access), scopeId(bob.access)];
 
-    await fixture(async ({ options, waitForRequest }) => {
-      const source = profile();
-      native.request(source, { key: "T-2" });
+    const resource = accessUri(scopeId(alice.access));
 
-      const wrong = read(options);
-      await database().runPromise(wrong.submit);
-      await waitForRequest();
-      await database().runPromise(denied(wrong.grant, "Denied"));
+    // These are SHA-256 vectors for compact JSON arrays, without a trailing newline.
+    expectAccountScopes(scopes, [
+      "551f5546b810963242f5b9f126eb9273e06e0b83b8c3bf2887fde2bf60b4e716",
+      "760c0c612019b5fd95c34a1d025e5c307b19ec6e24af8d382011aff30d976e39",
+    ]);
 
-      native.request(source);
-      const next = read(options, source, work("next"));
-      await database().runPromise(next.submit);
+    expectAccessResource(
+      resource,
+      "urn:access:551f5546b810963242f5b9f126eb9273e06e0b83b8c3bf2887fde2bf60b4e716",
+    );
 
-      const revoked = read(
-        { ...options, allow: (_, action) => action !== "grant" },
-        source,
-        work("next"),
-      );
-      await database().runPromise(denied(revoked.grant, "Denied"));
+    /** Check the full native resource name independently of the synthetic server. */
+    function expectAccessResource(observed: string, expected: string) {
+      expect(observed).toBe(expected);
+    }
 
-      native.account("bob");
-      await database().runPromise(denied(next.grant, "ChangedAccount"));
+    /** Keep the account order and the full digest of each access scope. */
+    function expectAccountScopes(observed: string[], expected: string[]) {
+      expect(observed).toEqual(expected);
+    }
+  },
+);
 
-      expect(native.calls()).toEqual([]);
-    }, native);
-  }, 60000);
+postgresSuite(
+  "OpenCode research",
+  /** Verify OpenCode research permissions, session recovery, and data isolation with PostgreSQL. */
+  function verifyResearchIsolation({ database, reconnect }) {
+    beforeEach(
+      /** Migrate state, start the execution, then migrate operation storage before each test. */
+      async function prepareResearchDatabase() {
+        await database().runPromise(migrate);
 
-  test("leave a mandatory native approval pending without consuming the grant", async () => {
-    const native = scenario("manual");
+        await database().runPromise(start);
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      const sessionID = await database().runPromise(read(options).submit);
-      const { client, requests } = await pendingRead(options, sessionID);
-      expect(requests[0]?.metadata?.required).toBe(true);
+        await database().runPromise(migrateOperations);
+      },
+    );
 
-      await database().runPromise(denied(read(options).grant, "Denied"));
-      await reconnect();
-      await database().runPromise(denied(read(options).grant, "Denied"));
+    test(
+      "bind a native reader and reconnect without exposing credentials or private results",
+      /** Resume a native read after reconnecting without exposing credentials or private results. */
+      async function reconnectNativeReader() {
+        const native = scenario();
 
-      expect(await client.permission.list({ sessionID })).toEqual(requests);
-      expect(native.calls()).toEqual([]);
-    }, native);
-  }, 60000);
+        await fixture(
+          /** Submit a read, reconnect, then verify provenance, privacy, and account restrictions. */
+          async function verifyReconnectedRead({ options }) {
+            const source = profile();
 
-  test("refuse a new native approval requirement on reconnect before granting a pending read", async () => {
-    const native = scenario();
+            native.request(source);
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      const sessionID = await database().runPromise(read(options).submit);
-      const { client, requests } = await pendingRead(options, sessionID);
+            const session = await database().runPromise(read(options).submit);
 
-      await reconnect();
-      const revoked = await requireNativeApproval(client, options);
-      await database().runPromise(denied(revoked.grant, "Denied"));
-      await database().runPromise(denied(revoked.observe, "Denied"));
+            await reconnect();
 
-      expect(await client.permission.list({ sessionID })).toEqual(requests);
-      expect(native.calls()).toEqual([]);
-    }, native);
-  }, 60000);
+            const again = read(options);
 
-  test("stop before fetching the second page when access is revoked", async () => {
-    const native = scenario();
+            expectGrant(await database().runPromise(again.grant), "sent");
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      await database().runPromise(complete(read(options)));
+            const result = await database().runPromise(again.finish);
 
-      const revoked = revokeAfterFirstPage(options);
-      await database().runPromise(denied(read(revoked.options).observe, "Denied"));
+            expectCompletedRead(result, "completed");
 
-      expect(revoked.count()).toBe(1);
-    }, native);
-  }, 60000);
+            expectReadProvenance(result.provenance, {
+              session,
+              target,
+              build: "2.5.1",
+              source: {
+                alias: "issues",
+                access: source.access,
+                contract: source.contract,
+                tool: "get_issue",
+              },
+              hash: fingerprint(["private-alice"]),
+              callHash: fingerprint([result.provenance.message, "call_1"]),
+              observedAt: expect.any(Number),
+            });
 
-  test("reconcile a repeated tool page but reject a conflicting duplicate", async () => {
-    const native = scenario();
+            expectRedactedRead(JSON.stringify(result), /private-|fixture-alice/u);
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      const proof = await database().runPromise(complete(read(options)));
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
 
-      const identical = read({ ...options, fetch: overlap(false) });
-      const changed = read({ ...options, fetch: overlap(true) });
+            expectReconnectedRead(
+              native,
+              [["YouTrack_get_issue"], ["YouTrack_get_issue"]],
+              [[], ["private-alice"]],
+            );
 
-      expect(await database().runPromise(identical.observe)).toEqual({
-        state: "completed",
-        provenance: proof,
-      });
-      expect(await database().runPromise(changed.observe)).toEqual({ state: "failed" });
+            /** Compare denied and mismatched observations in the same database scope. */
+            const restricted = Effect.gen(function* () {
+              const changed = {
+                ...source,
+                query: {
+                  key: "T-2",
+                },
+              };
 
-      expect(native.calls()).toEqual([hit(proof.session, "alice")]);
-    }, native);
-  }, 60000);
+              expectRedactedDenial(
+                yield* Effect.flip(read(options, changed).observe),
+                "UnknownOutcome",
+                privateMarkers,
+              );
 
-  test("deny native writes, Code Mode and shell despite inherited blanket allow", async () => {
-    const native = scenario("code");
+              expectRedactedDenial(
+                yield* Effect.flip(read(options, profile("bob")).observe),
+                "UnknownOutcome",
+                privateMarkers,
+              );
 
-    await fixture(async ({ options }) => {
-      for (const { name, input } of forbiddenCalls(profile())) {
-        native.invoke(name, input);
-        const blocked = read(options, profile(), work(name));
+              expectRedactedDenial(
+                yield* Effect.flip(
+                  read({
+                    ...options,
+                    /** Deny every access request regardless of target or action. */
+                    allow: () => false,
+                  }).observe,
+                ),
+                "Denied",
+                privateMarkers,
+              );
 
-        await database().runPromise(blocked.submit);
+              const normal = Sessions.use(
+                /** Look up the research target through the ordinary session service. */
+                function locateOrdinarySession(s) {
+                  return s.locate(target);
+                },
+              ).pipe(Effect.provide(openCode(options)));
 
-        expect(await database().runPromise(blocked.finish)).toEqual({ state: "failed" });
-      }
+              expectRedactedDenial(yield* Effect.flip(normal), "UnknownOutcome", privateMarkers);
+            });
 
-      expect(native.calls()).toEqual([]);
-      expect(existsSync(join(options.directory, "unexpected-write"))).toBe(false);
-      expect(native.offered.length).toBeGreaterThanOrEqual(3);
-      for (const names of native.offered) expect(names).toEqual(["YouTrack_get_issue"]);
-    }, native);
-  }, 60000);
+            await database().runPromise(restricted);
 
-  test("distinguish an empty result from partial evidence and refuse a second grant", async () => {
-    const native = scenario();
+            /** Read the persisted records after exercising all four access paths. */
+            const persisted = Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
 
-    await fixture(async ({ options }) => {
-      const empty = profile("alice", "T-empty");
-      const first = read(options, empty);
-      native.request(empty);
+              return yield* sql`select * from tessera_opencode`;
+            });
 
-      const proof = await database().runPromise(complete(first));
-      expect(proof.hash).toBe(fingerprint([]));
-      await database().runPromise(denied(first.grant, "UnknownOutcome"));
+            const rows = await database().runPromise(persisted);
 
-      const partial = profile("alice", "T-partial");
-      const second = read(options, partial, work("partial"));
-      native.request(partial);
+            expectStoredOpenCodeRecords(rows.length, 0);
 
-      await database().runPromise(second.submit);
-      expect(await database().runPromise(second.grant)).toBe("sent");
-      expect(await database().runPromise(second.finish)).toEqual({ state: "failed" });
+            expectRedactedRead(
+              JSON.stringify(rows),
+              /private-|fixture-(alice|bob)|T-1|authorization/iu,
+            );
 
-      expect(native.calls()).toHaveLength(2);
-    }, native);
-  }, 60000);
+            native.account("bob");
 
-  test("enforce the original scope at the reader after the last permission check", async () => {
-    const native = scenario();
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(again.observe)),
+              "ChangedAccount",
+              privateMarkers,
+            );
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      const session = await database().runPromise(read(options).submit);
+            /** Reconnection exposes only the intended reader and delayed account data. */
+            function expectReconnectedRead(
+              observed: typeof native,
+              expectedTools: string[][],
+              expectedVisibility: string[][],
+            ) {
+              expect(observed.offered).toEqual(expectedTools);
+              expect(observed.visible).toEqual(expectedVisibility);
+            }
+          },
+          native,
+        );
+      },
+      60000,
+    );
 
-      const switchOnReply: typeof fetch = (input, init) => {
-        const request = new Request(input, init);
+    /** Provenance records session, target, build 2.5.1, source, content and call hashes, and observation time. */
+    function expectReadProvenance(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
 
-        if (request.method === "POST" && request.url.includes("/permission")) {
-          native.account("bob");
-        }
+    /** Reject private markers and any additional fields forbidden by the storage contract. */
+    function expectRedactedRead(observed: string, expected: RegExp) {
+      expect(observed).not.toMatch(expected);
+    }
 
-        return fetch(request);
-      };
+    /** The database contains at least one OpenCode record. */
+    function expectStoredOpenCodeRecords(observed: number, expected: number) {
+      expect(observed).toBeGreaterThan(expected);
+    }
 
-      const raced = read({ ...options, fetch: switchOnReply });
-      expect(await database().runPromise(raced.grant)).toBe("sent");
+    test(
+      "resolve inherited and ignored settings per checkout on one live service",
+      /** One live service resolves inherited and ignored settings separately for each checkout. */
+      async function resolveCheckoutSettings() {
+        const native = scenario();
 
-      const client = OpenCode.make({ baseUrl: options.baseUrl, headers: options.headers });
-      await client.experimental.session.wait(
-        { sessionID: session },
-        { signal: AbortSignal.timeout(10000) },
-      );
+        await fixture(
+          /** Compare accounts, project identities, sessions, and visible results across three checkout locations. */
+          async function compareCheckoutReads({ options }) {
+            const root = read(options);
 
-      expect(native.calls()).toEqual([hit(session, "bob")]);
-      expect(native.visible.flat()).toEqual([]);
+            const inherited = {
+              ...options,
+              directory: native.tree(),
+            };
 
-      native.account("alice");
-      expect(await database().runPromise(read(options).observe)).toEqual({ state: "failed" });
-    }, native);
-  }, 60000);
+            const other = {
+              ...options,
+              directory: native.other(),
+            };
 
-  test("reconcile a lost permission reply without granting a second read", async () => {
-    const native = scenario();
+            native.request(profile());
 
-    await fixture(async ({ options }) => {
-      native.request(profile());
-      const session = await database().runPromise(read(options).submit);
+            const [rootSession, , rootResult] = await database().runPromise(
+              submitGrantAndFinish(root, "sent"),
+            );
 
-      const lost = read({ ...options, fetch: loseGrant });
-      await database().runPromise(denied(lost.grant, "UnknownOutcome"));
-      await reconnect();
+            const left = expectSessionProvenance(rootResult, rootSession);
 
-      const again = read(options);
-      await database().runPromise(denied(again.grant, "UnknownOutcome"));
+            expectProvenanceField(left.source.access.account, "alice");
 
-      const result = await database().runPromise(again.finish);
-      assert(result.state === "completed");
-      expect(result.provenance.session).toBe(session);
-      expect(native.calls()).toEqual([hit(session, "alice")]);
-    }, native);
-  }, 60000);
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(inherited).observe)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
 
-  test("reject a saved project permission that would bypass the one-shot ask", async () => {
-    const native = scenario();
+            const drift = read(inherited, profile(), work("drift"));
 
-    await fixture(async ({ options, calls }) => {
-      native.request(profile());
-      const sessionID = await database().runPromise(read(options).submit);
-      const { client, requests } = await pendingRead(options, sessionID);
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(drift.submit)),
+              "ChangedAccount",
+              privateMarkers,
+            );
 
-      // Seed a real project-wide permission in the disposable service only.
-      const [request] = requests;
-      assert(request && request.action === "YouTrack_get_issue");
-      await client.permission.reply({ sessionID, requestID: request.id, decision: "always" });
-      await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(10000) });
+            const bob = profile("bob");
 
-      const before = calls();
-      const unsafe = read(options, profile(), work("bypass"));
-      await database().runPromise(denied(unsafe.submit, "UnsafeProfile"));
+            native.request(bob);
 
-      expect(calls()).toBe(before);
-      expect(native.calls()).toEqual([hit(sessionID, "alice")]);
-    }, native);
-  }, 60000);
-});
+            const separate = read(other, bob, work("right"));
+
+            const [separateSession, , separateResult] = await database().runPromise(
+              submitGrantAndFinish(separate, "sent"),
+            );
+
+            const right = expectSessionProvenance(separateResult, separateSession);
+
+            native.request(bob);
+
+            const worktree = read(inherited, bob, work("tree"));
+
+            const [treeSession, , treeResult] = await database().runPromise(
+              submitGrantAndFinish(worktree, "sent"),
+            );
+
+            const tree = expectSessionProvenance(treeResult, treeSession);
+
+            expectCheckoutProjects(right, tree, left.project, left.project);
+
+            expectProvenanceField(tree.hash, fingerprint(["private-bob"]));
+
+            expectIndependentSessions(tree, right, right.hash, tree.session);
+
+            expectNativeCalls(native.calls(), [
+              hit(left.session, "alice"),
+              hit(right.session, "bob"),
+              hit(tree.session, "bob"),
+            ]);
+
+            expectIsolatedCheckoutVisibility(native.visible, [
+              [],
+              ["private-alice"],
+              [],
+              ["private-bob"],
+              [],
+              ["private-bob"],
+            ]);
+
+            expectReadOutcome(await database().runPromise(root.observe), {
+              state: "completed",
+              provenance: left,
+            });
+
+            /** A separate checkout and an inherited worktree must resolve different project relationships. */
+            function expectCheckoutProjects(
+              observedRight: typeof right,
+              observedTree: typeof tree,
+              expectedDistinct: string,
+              expectedInherited: string,
+            ) {
+              expect(observedRight.project).not.toBe(expectedDistinct);
+              expect(observedTree.project).toBe(expectedInherited);
+            }
+
+            /** Identical file contents do not imply shared sessions. */
+            function expectIndependentSessions(
+              observedTree: typeof tree,
+              observedRight: typeof right,
+              expectedHash: string,
+              expectedOtherSession: string,
+            ) {
+              expect(observedTree.hash).toBe(expectedHash);
+              expect(observedRight.session).not.toBe(expectedOtherSession);
+            }
+          },
+          native,
+        );
+      },
+      90000,
+    );
+
+    /** Each session initially shows nothing, then only its own account's private result. */
+    function expectIsolatedCheckoutVisibility(observed: string[][], expected: string[][]) {
+      expect(observed).toEqual(expected);
+    }
+
+    test.each([
+      ["offline", "Disconnected"],
+      ["missing", "MissingTool"],
+      ["denied", "Denied"],
+      ["case-folded deny", "Denied"],
+      ["case-only allow", "Denied"],
+    ])(
+      "block %s before the first model turn",
+
+      /** Reject disconnected, missing, or disallowed tools before the first model turn. */
+      async function blockUnavailableOrDeniedReaders(mode, reason) {
+        const native = scenario(mode);
+
+        await fixture(
+          /** Verify each configuration's failure reason and confirm neither model nor tool runs. */
+          async function verifyReaderRejections({ options, calls }) {
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(options).submit)),
+              reason,
+              privateMarkers,
+            );
+
+            expectModelCalls(calls(), 0);
+
+            expectNativeCalls(native.calls(), []);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "block revoked access, unreviewed definitions and account drift before dispatch",
+      /** Reject revoked access, unreviewed tool definitions, and account changes before dispatch. */
+      async function preventUnsafeReadDispatch() {
+        const native = scenario();
+
+        await fixture(
+          /** Exercise expired credentials, a mismatched tool contract, and an account switch during submission. */
+          async function verifyDispatchRejections({ options, calls }) {
+            native.account("expired");
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(options).submit)),
+              "Unauthorized",
+              privateMarkers,
+            );
+
+            native.account("alice");
+
+            const changed = {
+              ...profile(),
+              contract: fingerprint("previous-schema"),
+            };
+
+            expectRedactedDenial(
+              await database().runPromise(
+                Effect.flip(read(options, changed, work("schema")).submit),
+              ),
+              "MissingTool",
+              privateMarkers,
+            );
+
+            const switchAccount = Effect.sync(
+              /** Switch the native account to Bob while allowing the access check. */
+              function switchAccountToBob() {
+                native.account("bob");
+
+                return true;
+              },
+            );
+
+            const raced = Research.use(
+              /** Submit the dedicated read target for the account switch. */
+              function submitAccountSwitchRead(service) {
+                return service.submit(work("changed"));
+              },
+            ).pipe(Effect.provide(openCodeResearch(options, profile(), switchAccount)));
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(raced)),
+              "ChangedAccount",
+              privateMarkers,
+            );
+
+            expectModelCalls(calls(), 0);
+
+            expectNativeCalls(native.calls(), []);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "refuse a different selector, revoked permission or changed account at the native ask",
+      /** Refuse grants for a different issue, revoked permission, or a changed account. */
+      async function rejectInvalidReadGrants() {
+        const native = scenario();
+
+        await fixture(
+          /** Attempt grants with a wrong issue key, revoked permission, and a switched account. */
+          async function challengePendingReadGrants({ options, waitForRequest }) {
+            const source = profile();
+
+            native.request(source, {
+              key: "T-2",
+            });
+
+            const wrong = read(options);
+
+            await database().runPromise(wrong.submit);
+
+            await waitForRequest();
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(wrong.grant)),
+              "Denied",
+              privateMarkers,
+            );
+
+            native.request(source);
+
+            const next = read(options, source, work("next"));
+
+            await database().runPromise(next.submit);
+
+            const revoked = read(
+              {
+                ...options,
+                /** Allow every action except granting a read. */
+                allow: (_, action) => action !== "grant",
+              },
+              source,
+              work("next"),
+            );
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(revoked.grant)),
+              "Denied",
+              privateMarkers,
+            );
+
+            native.account("bob");
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(next.grant)),
+              "ChangedAccount",
+              privateMarkers,
+            );
+
+            expectNativeCalls(native.calls(), []);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "leave a mandatory native approval pending without consuming the grant",
+      /** Keep mandatory native approval pending across reconnects without consuming the read grant. */
+      async function preserveMandatoryApproval() {
+        const native = scenario("manual");
+
+        await fixture(
+          /** Attempt grants before and after reconnecting, then verify the original request remains pending. */
+          async function retryMandatoryApproval({ options }) {
+            native.request(profile());
+
+            const sessionID = await database().runPromise(read(options).submit);
+
+            const { client, requests } = await pendingRead(options, sessionID);
+
+            expectPendingCount(requests, 1);
+
+            expectMandatoryApproval(requests[0]?.metadata?.required, true);
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(options).grant)),
+              "Denied",
+              privateMarkers,
+            );
+
+            await reconnect();
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(options).grant)),
+              "Denied",
+              privateMarkers,
+            );
+
+            expectPendingRequests(
+              await client.permission.list({
+                sessionID,
+              }),
+              requests,
+            );
+
+            expectNativeCalls(native.calls(), []);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    /** The native request's metadata marks approval as mandatory. */
+    function expectMandatoryApproval(observed: unknown, expected: boolean) {
+      expect(observed).toBe(expected);
+    }
+
+    test(
+      "refuse a new native approval requirement on reconnect before granting a pending read",
+      /** Deny grants and observation when reconnecting reveals a new native approval requirement. */
+      async function respectNewApprovalRequirement() {
+        const native = scenario();
+
+        await fixture(
+          /** Reconnect with stricter approval rules and verify grant and observation denials. */
+          async function applyStricterApprovalPolicy({ options }) {
+            native.request(profile());
+
+            const sessionID = await database().runPromise(read(options).submit);
+
+            const { client, requests } = await pendingRead(options, sessionID);
+
+            expectPendingCount(requests, 1);
+
+            await reconnect();
+
+            const revoked = await requireNativeApproval(client, options);
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(revoked.grant)),
+              "Denied",
+              privateMarkers,
+            );
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(revoked.observe)),
+              "Denied",
+              privateMarkers,
+            );
+
+            expectPendingRequests(
+              await client.permission.list({
+                sessionID,
+              }),
+              requests,
+            );
+
+            expectNativeCalls(native.calls(), []);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop before fetching the second page when access is revoked",
+      /** Stop fetching messages when access ends after the first page. */
+      async function stopRevokedPagination() {
+        const native = scenario();
+
+        await fixture(
+          /** Revoke access after the first message page and verify denial before another fetch. */
+          async function revokeBetweenPages({ options }) {
+            native.request(profile());
+
+            const original = read(options);
+
+            const [originalSession, , originalResult] = await database().runPromise(
+              submitGrantAndFinish(original, "sent"),
+            );
+
+            expectSessionProvenance(originalResult, originalSession);
+
+            const revoked = revokeAfterFirstPage(options);
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(read(revoked.options).observe)),
+              "Denied",
+              privateMarkers,
+            );
+
+            expectOneMessagePage(revoked.count(), 1);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    /** Observation fetches exactly one message page before access denial. */
+    function expectOneMessagePage(observed: number, expected: number) {
+      expect(observed).toBe(expected);
+    }
+
+    test(
+      "reconcile a repeated tool page but reject a conflicting duplicate",
+      /** Accept identical tool observations across pages but reject conflicting duplicates. */
+      async function reconcileDuplicatePages() {
+        const native = scenario();
+
+        await fixture(
+          /** Replay identical and conflicting pages against the same completed read. */
+          async function compareDuplicateObservations({ options }) {
+            native.request(profile());
+
+            const original = read(options);
+
+            const [originalSession, , originalResult] = await database().runPromise(
+              submitGrantAndFinish(original, "sent"),
+            );
+
+            const proof = expectSessionProvenance(originalResult, originalSession);
+
+            const identical = read({
+              ...options,
+              fetch: overlap(repeatedPage),
+            });
+
+            const changed = read({
+              ...options,
+              fetch: overlap(conflictingPage),
+            });
+
+            expectReadOutcome(await database().runPromise(identical.observe), {
+              state: "completed",
+              provenance: proof,
+            });
+
+            expectReadOutcome(await database().runPromise(changed.observe), {
+              state: "failed",
+            });
+
+            expectNativeCalls(native.calls(), [hit(proof.session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "deny native writes, Code Mode and shell despite inherited blanket allow",
+      /** Block native writes, Code Mode, and shell commands despite inherited blanket permission. */
+      async function blockInheritedWriteAccess() {
+        const native = scenario("code");
+
+        await fixture(
+          /** Try direct writes, Code Mode writes, and shell commands under inherited permissions. */
+          async function attemptForbiddenOperations({ options }) {
+            for (const { name, input } of forbiddenCalls(profile())) {
+              native.invoke(name, input);
+
+              const blocked = read(options, profile(), work(name));
+
+              await database().runPromise(blocked.submit);
+
+              expectReadOutcome(await database().runPromise(blocked.finish), {
+                state: "failed",
+              });
+            }
+
+            expectNativeCalls(native.calls(), []);
+
+            expectNoShellFile(existsSync(join(options.directory, "unexpected-write")), false);
+
+            expectAtLeastThreeOffers(native.offered.length, 3);
+
+            for (const names of native.offered) {
+              expectReadOnlyToolLists(names, ["YouTrack_get_issue"]);
+            }
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    /** The shell attempt creates no marker file in the working directory. */
+    function expectNoShellFile(observed: boolean, expected: boolean) {
+      expect(observed).toBe(expected);
+    }
+
+    /** The model receives tool lists at least three times. */
+    function expectAtLeastThreeOffers(observed: number, expected: number) {
+      expect(observed).toBeGreaterThanOrEqual(expected);
+    }
+
+    /** Every offered tool list contains only the YouTrack issue reader. */
+    function expectReadOnlyToolLists(observed: readonly string[], expected: readonly string[]) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "distinguish an empty result from partial evidence and refuse a second grant",
+      /** Accept empty results, reject partial evidence, and refuse a second grant. */
+      async function distinguishEmptyAndPartialReads() {
+        const native = scenario();
+
+        await fixture(
+          /** Complete an empty read, retry its grant, then request partial evidence. */
+          async function compareEmptyAndPartialReads({ options }) {
+            const empty = profile("alice", "T-empty");
+
+            const first = read(options, empty);
+
+            native.request(empty);
+
+            const [firstSession, , firstResult] = await database().runPromise(
+              submitGrantAndFinish(first, "sent"),
+            );
+
+            const proof = expectSessionProvenance(firstResult, firstSession);
+
+            expectProvenanceField(proof.hash, fingerprint([]));
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(first.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            const partial = profile("alice", "T-partial");
+
+            const second = read(options, partial, work("partial"));
+
+            native.request(partial);
+
+            await database().runPromise(second.submit);
+
+            expectGrant(await database().runPromise(second.grant), "sent");
+
+            expectReadOutcome(await database().runPromise(second.finish), {
+              state: "failed",
+            });
+
+            expectTwoNativeCalls(native.calls(), 2);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    /** The empty and partial reads together trigger exactly two native calls. */
+    function expectTwoNativeCalls(observed: readonly unknown[], expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    test(
+      "enforce the original scope at the reader after the last permission check",
+      /** The reader enforces the original scope even after the last permission check. */
+      async function enforceOriginalReadScope() {
+        const native = scenario();
+
+        await fixture(
+          /** Switch accounts during the permission reply and verify the reader exposes nothing. */
+          async function switchAccountsDuringGrant({ options }) {
+            native.request(profile());
+
+            const session = await database().runPromise(read(options).submit);
+
+            /** Forward all requests, switching to Bob just before sending permission POST requests. */
+            const switchOnReply: typeof fetch = (input, init) => {
+              const request = new Request(input, init);
+
+              /** The request uses POST and its URL contains the permission path fragment. */
+              function isPermissionPost() {
+                return request.method === "POST" && request.url.includes("/permission");
+              }
+
+              if (isPermissionPost()) {
+                native.account("bob");
+              }
+
+              return fetch(request);
+            };
+
+            const raced = read({
+              ...options,
+              fetch: switchOnReply,
+            });
+
+            expectGrant(await database().runPromise(raced.grant), "sent");
+
+            const client = OpenCode.make({
+              baseUrl: options.baseUrl,
+              headers: options.headers,
+            });
+
+            await client.experimental.session.wait(
+              {
+                sessionID: session,
+              },
+              {
+                signal: AbortSignal.timeout(10000),
+              },
+            );
+
+            expectNativeCalls(native.calls(), [hit(session, "bob")]);
+
+            expectNoPrivateMarkers(native.visible.flat(), []);
+
+            native.account("alice");
+
+            expectReadOutcome(await database().runPromise(read(options).observe), {
+              state: "failed",
+            });
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    /** No private-* marker from the synthetic tool result reaches the model. */
+    function expectNoPrivateMarkers(observed: readonly string[], expected: readonly []) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "reconcile a lost permission reply without granting a second read",
+      /** Recover the completed read after losing the grant acknowledgement without granting another read. */
+      async function recoverLostGrantReply() {
+        const native = scenario();
+
+        await recoveryFixture(
+          /** Drop the acknowledgement, retry after reconnecting, and verify the original read completes. */
+          async function retryUnconfirmedGrant({ options }, { loseGrant, grantTraffic }) {
+            native.request(profile());
+
+            const session = await database().runPromise(read(options).submit);
+
+            const lost = read({
+              ...options,
+              fetch: loseGrant,
+            });
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(lost.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            expectCommandTraffic(grantTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 1,
+            });
+
+            await reconnect();
+
+            const again = read(options);
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(again.grant)),
+              "UnknownOutcome",
+              privateMarkers,
+            );
+
+            const result = await database().runPromise(again.finish);
+
+            expectSessionProvenance(result, session);
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+
+            expectCommandTraffic(grantTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 1,
+            });
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "reject a saved project permission that would bypass the one-shot ask",
+      /** Reject saved project permissions that bypass approval for each individual read. */
+      async function rejectSavedProjectApproval() {
+        const native = scenario();
+
+        await fixture(
+          /** Save project-wide approval and verify the next submission reports an unsafe profile. */
+          async function seedProjectWideApproval({ options, calls }) {
+            native.request(profile());
+
+            const sessionID = await database().runPromise(read(options).submit);
+
+            const { client, requests } = await pendingRead(options, sessionID);
+
+            expectPendingCount(requests, 1);
+
+            // Seed a real project-wide permission in the disposable service only.
+            const [request] = requests;
+
+            /** Narrow the request before seeding project-wide permission for this single tool. */
+            function expectIssueRead(
+              observed: typeof request,
+              expected: "YouTrack_get_issue",
+            ): asserts observed is NonNullable<typeof request> {
+              assert.equal(observed?.action, expected);
+            }
+
+            expectIssueRead(request, "YouTrack_get_issue");
+
+            await client.permission.reply({
+              sessionID,
+              requestID: request.id,
+              decision: "always",
+            });
+
+            await client.experimental.session.wait(
+              {
+                sessionID,
+              },
+              {
+                signal: AbortSignal.timeout(10000),
+              },
+            );
+
+            const before = calls();
+
+            const unsafe = read(options, profile(), work("bypass"));
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(unsafe.submit)),
+              "UnsafeProfile",
+              privateMarkers,
+            );
+
+            expectModelCalls(calls(), before);
+
+            expectNativeCalls(native.calls(), [hit(sessionID, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+  },
+);

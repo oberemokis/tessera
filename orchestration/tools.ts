@@ -1,125 +1,309 @@
 import { Data, Effect, Schema as S } from "effect";
 
+/** Callers learn why a tool call or stage setup failed. */
 type Reason =
+  /** Input failures identify nontext requests, malformed JSON, or input contract violations. */
   | "Input"
+  /** Output failures identify encoding errors, nontext script output, malformed JSON, or output contract violations. */
   | "Output"
+  /** Denials cover unavailable agent tools, refused access, and authorization errors. */
   | "Denied"
+  /** Budget failures flag invalid limits, exhausted call allowances, or oversized inputs or outputs. */
   | "Budget"
+  /** Duplicate failures indicate that multiple registrations share a tool identifier. */
   | "Duplicate"
+  /** Callers learn which required tool the registry lacks. */
   | "Missing"
+  /** Callers receive a deadline failure when the shorter stage or tool timeout expires. */
   | "Deadline"
+  /** Execution failures report adapter errors without revealing their messages. */
   | "Execution";
 
 /** Public failures omit adapter messages, raw payloads and private policy facts. */
-export class ToolFailure extends Data.TaggedError("ToolFailure")<{ reason: Reason; id: string }> {}
-
-type Metadata = {
+export class ToolFailure extends Data.TaggedError("ToolFailure")<{
+  /** Callers receive the failure category without raw payloads or private policy details. */
+  reason: Reason;
+  /** Callers receive a tool identifier or a stage marker for invalid stage limits. */
   id: string;
+}> {}
+
+/** Providers specify each tool's identifier, version, description, capability, timeout, and caching policy. */
+type Metadata = {
+  /** Providers supply a tool identifier that must be unique within the stage. */
+  id: string;
+
+  /** Providers supply the tool version for authorization and optional tool listings. */
   version: string;
+
+  /** Providers describe the tool for authorization and optional tool listings. */
   description: string;
+
+  /** Providers name the capability that accompanies each tool authorization request. */
   capability: string;
+
+  /** Providers set the tool's per-call timeout in milliseconds. */
   timeoutMs: number;
-  cache: "pure" | "never";
+
+  /** Providers choose whether optional calls can reuse output within a stage. */
+  cache:
+    /** Optional calls may reuse this tool's cached output for identical input text. */
+    | "pure"
+    /** The stage never caches output from this tool. */
+    | "never";
 };
-type Contract<I, O> = Metadata & { input: S.Codec<I>; output: S.Codec<O> };
-type Call = { readonly id: string; readonly input: string };
+
+/** Providers pair tool metadata with rules for decoding and validating input and output. */
+type Contract<I, O> = Metadata & {
+  /** Providers specify how to validate and decode parsed input for the adapter. */
+  input: S.Codec<I>;
+  /** Providers specify how to validate and decode parsed output for callers. */
+  output: S.Codec<O>;
+};
+
+/** Stage owners pair each required tool identifier with its raw input text. */
+type Call = {
+  /** Stage owners identify the tool that must run. */
+  readonly id: string;
+  /** Stage owners supply the required call's input as JSON text. */
+  readonly input: string;
+};
+
+/** Providers supply an implementation that accepts decoded input and produces output or fails. */
 type Adapter<I> = (value: I) => Effect.Effect<unknown, unknown>;
+
+/** A guard accepts input and either succeeds silently or reports a tool failure. */
 type Guard = (input: unknown) => Effect.Effect<void, ToolFailure>;
+
+/** Callers receive tool metadata and an operation that enforces the tool contract. */
 type Bound = Metadata & {
+  /** Callers supply input text, an authorization function, an optional cache, and a byte limit. */
   execute: (
     raw: string,
     guard: Guard,
-    cache: Map<string, string> | undefined,
+    cache:
+      /** Callers can supply a cache linking tool identifiers and raw inputs to output text. */
+      | Map<string, string>
+      /** Omitting the cache disables both output lookup and storage. */
+      | undefined,
     bytes: number,
   ) => Effect.Effect<unknown, ToolFailure>;
 };
 
 /** One actor, project, revision and environment per stage. Resolve grants live. */
 export type Stage = {
+  /** Stage owners list mandatory calls in the order they must run. */
   required: readonly Call[];
+
+  /** Stage owners nominate optional tools, but required tools remain unavailable to agents. */
   optional: readonly string[];
+
+  /** Stage owners set a shared call limit for mandatory and optional calls. */
   calls: number;
+
+  /** Stage owners cap each call's duration in milliseconds. */
   timeoutMs: number;
+
+  /** Stage owners set a byte limit that applies separately to input and output. */
   bytes: number;
+
+  /** Stage owners supply a live authorization function using tool metadata and parsed input. */
   authorize: (tool: Metadata, input: unknown) => Effect.Effect<boolean, unknown>;
 };
 
+/** Fail with the supplied identifier and public failure reason. */
 function fail(id: string, reason: Reason) {
-  return Effect.fail(new ToolFailure({ id, reason }));
-}
-
-function parse(text: string, id: string, reason: "Input" | "Output") {
-  return Effect.try({
-    try: (): unknown => JSON.parse(text),
-    catch: () => new ToolFailure({ id, reason }),
-  });
-}
-
-function decode<T>(schema: S.Codec<T>, value: unknown, id: string, reason: "Input" | "Output") {
-  return S.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
-    Effect.mapError(() => new ToolFailure({ id, reason })),
+  return Effect.fail(
+    new ToolFailure({
+      id,
+      reason,
+    }),
   );
 }
 
-function encode(output: unknown, id: string, limit: number) {
-  return Effect.gen(function* () {
-    const text = yield* Effect.try({
-      try: () => JSON.stringify(output),
-      catch: () => new ToolFailure({ id, reason: "Output" }),
-    });
-    if (typeof text !== "string") return yield* fail(id, "Output");
-    if (Buffer.byteLength(text) > limit) return yield* fail(id, "Budget");
+/** Parse JSON or report the designated input or output failure. */
+function parse(
+  text: string,
+  id: string,
+  reason:
+    /** Malformed request JSON triggers an input failure for the named tool. */
+    | "Input"
+    /** Malformed response JSON triggers an output failure for the named tool. */
+    | "Output",
+) {
+  /** Parse JSON text into a value, throwing on malformed JSON. */
+  function parseText(): unknown {
+    return JSON.parse(text);
+  }
 
-    return text;
+  /** Return a tool failure with the supplied identifier and reason. */
+  function malformedJson() {
+    return new ToolFailure({
+      id,
+      reason,
+    });
+  }
+
+  return Effect.try({
+    try: parseText,
+    catch: malformedJson,
   });
 }
 
+/**
+ * Validate a tool boundary without discarding unexpected properties.
+ * @param schema Codec for the selected operation.
+ * @param value Untrusted input or adapter response.
+ * @param id Tool identifier for failure attribution.
+ * @param reason Boundary to name if decoding fails.
+ * @returns An effect yielding the decoded value or a tool failure.
+ */
+function decode<T>(
+  schema: S.Codec<T>,
+  value: unknown,
+  id: string,
+  reason:
+    /** Callers classify contract violations during request decoding as input failures. */
+    | "Input"
+    /** Callers classify contract violations during response decoding as output failures. */
+    | "Output",
+) {
+  /** Replace decoding details with the tool identifier and designated failure reason. */
+  function toolContractFailure() {
+    return new ToolFailure({
+      id,
+      reason,
+    });
+  }
+
+  return S.decodeUnknownEffect(schema, {
+    onExcessProperty: "error",
+  })(value).pipe(Effect.mapError(toolContractFailure));
+}
+
+/**
+ * Accept only text that fits the transport budget, whether encoded locally or by a script.
+ * @param text Output before parsing and schema validation.
+ * @param id Tool identifier for failure attribution.
+ * @param limit Maximum UTF-8 size in bytes.
+ * @returns The original text or the corresponding output or budget failure.
+ */
+function boundedText(text: unknown, id: string, limit: number) {
+  if (typeof text !== "string") {
+    return fail(id, "Output");
+  }
+
+  if (Buffer.byteLength(text) > limit) {
+    return fail(id, "Budget");
+  }
+
+  return Effect.succeed(text);
+}
+
+/**
+ * Serialize tool output subject to its byte budget.
+ * @param output Decoded adapter result.
+ * @param id Tool identifier for failure attribution.
+ * @param limit Maximum UTF-8 size in bytes.
+ * @returns An effect yielding JSON text or an output or budget failure.
+ */
+function encode(output: unknown, id: string, limit: number) {
+  /** Reject outputs that yield no JSON text or exceed the byte limit. */
+  return Effect.gen(function* () {
+    /** Serialize output as JSON, returning no text or throwing for unsupported values. */
+    function serializeOutput() {
+      return JSON.stringify(output);
+    }
+
+    /** Report serialization exceptions as output failures for the current tool. */
+    function unserializableOutput() {
+      return new ToolFailure({
+        id,
+        reason: "Output",
+      });
+    }
+
+    const text = yield* Effect.try({
+      try: serializeOutput,
+      catch: unserializableOutput,
+    });
+
+    return yield* boundedText(text, id, limit);
+  });
+}
+
+/** Run the adapter, reporting execution, output, or byte budget failures. */
 function invokeAdapter<I>(
   id: string,
   adapter: Adapter<I>,
   value: I,
   bytes: number,
-  stdout: boolean,
+  prepareOutput: typeof encode,
 ) {
+  /** Map execution errors before applying the adapter's output contract. */
   return Effect.gen(function* () {
-    const result = yield* adapter(value).pipe(
-      Effect.mapError(() => new ToolFailure({ id, reason: "Execution" })),
-    );
-    if (!stdout) return yield* encode(result, id, bytes);
+    /** Convert adapter errors into execution failures without exposing internal messages. */
+    function adapterExecutionFailure() {
+      return new ToolFailure({
+        id,
+        reason: "Execution",
+      });
+    }
 
-    if (typeof result !== "string") return yield* fail(id, "Output");
-    if (Buffer.byteLength(result) > bytes) return yield* fail(id, "Budget");
+    const result = yield* adapter(value).pipe(Effect.mapError(adapterExecutionFailure));
 
-    return result;
+    return yield* prepareOutput(result, id, bytes);
   });
 }
 
-function bind<I, O>(contract: Contract<I, O>, adapter: Adapter<I>, stdout = false): Bound {
+/** Bind the adapter to its contract and return an immutable tool. */
+function bind<I, O>(
+  contract: Contract<I, O>,
+  adapter: Adapter<I>,
+  prepareOutput: typeof encode,
+): Bound {
   const { input, output, ...meta } = contract;
   const { id } = meta;
 
+  /** Validate input and output, enforce byte limits, and recheck access before returning. */
   const execute: Bound["execute"] = (raw, guard, cache, bytes) =>
-    Effect.gen(function* () {
-      if (typeof raw !== "string") return yield* fail(id, "Input");
-      if (Buffer.byteLength(raw) > bytes) return yield* fail(id, "Budget");
+    Effect.gen(
+      /** Authorize before cache lookup and again before storing or returning validated output. */
+      function* runGuardedTool() {
+        if (typeof raw !== "string") {
+          return yield* fail(id, "Input");
+        }
 
-      const payload = yield* parse(raw, id, "Input");
-      const value = yield* decode(input, payload, id, "Input");
-      yield* guard(payload);
+        if (Buffer.byteLength(raw) > bytes) {
+          return yield* fail(id, "Budget");
+        }
 
-      const key = JSON.stringify([id, raw]);
-      const cached = cache?.get(key);
-      const text = cached ?? (yield* invokeAdapter(id, adapter, value, bytes, stdout));
-      const validated = yield* decode(output, yield* parse(text, id, "Output"), id, "Output");
+        const payload = yield* parse(raw, id, "Input");
 
-      // A grant can disappear while an external operation is running.
-      yield* guard(yield* parse(raw, id, "Input"));
-      cache?.set(key, text);
+        const value = yield* decode(input, payload, id, "Input");
 
-      return validated;
-    });
+        yield* guard(payload);
 
-  return Object.freeze({ ...meta, execute });
+        const key = JSON.stringify([id, raw]);
+
+        const cached = cache?.get(key);
+
+        const text = cached ?? (yield* invokeAdapter(id, adapter, value, bytes, prepareOutput));
+
+        const validated = yield* decode(output, yield* parse(text, id, "Output"), id, "Output");
+
+        // A grant can disappear while an external operation is running.
+        yield* guard(yield* parse(raw, id, "Input"));
+
+        cache?.set(key, text);
+
+        return validated;
+      },
+    );
+
+  return Object.freeze({
+    ...meta,
+    execute,
+  });
 }
 
 /** Bind a trusted in-process implementation to its input and result schemas. */
@@ -127,7 +311,7 @@ export function builtin<I, O>(
   contract: Contract<I, O>,
   run: (value: I) => Effect.Effect<O, unknown>,
 ) {
-  return bind(contract, run);
+  return bind(contract, run, encode);
 }
 
 /** Fixed script runner: caller owns isolation and interruption; stdout must be JSON. */
@@ -135,7 +319,7 @@ export function script<I, O>(
   contract: Contract<I, O>,
   run: (value: I) => Effect.Effect<string, unknown>,
 ) {
-  return bind(contract, run, true);
+  return bind(contract, run, boundedText);
 }
 
 /** Pass cancellation to a fixed external operation, without automatic retries. */
@@ -143,92 +327,251 @@ export function external<I, O>(
   contract: Contract<I, O>,
   run: (value: I, signal: AbortSignal) => Promise<unknown>,
 ) {
-  return bind(contract, (value) => Effect.tryPromise((signal) => run(value, signal)));
+  return bind(
+    contract,
+    /** Prepare a cancellable external call with decoded input and no automatic retries. */
+    function prepareExternalCall(value) {
+      return Effect.tryPromise(
+        /** Pass the decoded input and cancellation signal to the external operation. */
+        function forwardCancellationSignal(signal) {
+          return run(value, signal);
+        },
+      );
+    },
+    encode,
+  );
 }
 
+/** Accept only positive integers within JavaScript's safe integer range. */
 function valid(n: number) {
   return Number.isSafeInteger(n) && n > 0;
 }
 
+/** Build a registry or reject invalid limits, duplicate identifiers, or missing required tools. */
 function registry(sets: readonly (readonly Bound[])[], stage: Stage) {
+  /** Validate stage budgets and tool timeouts, reject duplicate identifiers, and require every mandatory tool. */
   return Effect.gen(function* () {
     const tools = new Map<string, Bound>();
-    if (![stage.calls, stage.timeoutMs, stage.bytes].every(valid))
+
+    /** Validate call count, timeout and byte limit as a unit. */
+    function validToolLimits() {
+      return [stage.calls, stage.timeoutMs, stage.bytes].every(valid);
+    }
+
+    if (!validToolLimits()) {
       return yield* fail("stage", "Budget");
+    }
 
     for (const tool of sets.flat()) {
-      if (tools.has(tool.id)) return yield* fail(tool.id, "Duplicate");
-      if (!valid(tool.timeoutMs)) return yield* fail(tool.id, "Budget");
+      if (tools.has(tool.id)) {
+        return yield* fail(tool.id, "Duplicate");
+      }
+
+      if (!valid(tool.timeoutMs)) {
+        return yield* fail(tool.id, "Budget");
+      }
 
       tools.set(tool.id, tool);
     }
 
     for (const { id } of stage.required) {
-      if (!tools.has(id)) return yield* fail(id, "Missing");
+      if (!tools.has(id)) {
+        return yield* fail(id, "Missing");
+      }
     }
 
     return tools;
   });
 }
 
+/** Every mandatory check must run against its adapter, including repeated identical inputs. */
+function bypassCache() {
+  return undefined;
+}
+
+/** Only an optional tool that declares purity may reuse this stage's validated output. */
+function optionalToolCache(tool: Bound, cache: Map<string, string>) {
+  return tool.cache === "pure" ? cache : undefined;
+}
+
+/** Create a stage runner with a shared call budget and private cache. */
 function runner(stage: Stage) {
   let remaining = stage.calls;
+
   const cache = new Map<string, string>();
 
-  return (tool: Bound, input: string, required: boolean) =>
-    Effect.suspend(() => {
-      const { id, timeoutMs, version, capability, description } = tool;
-      if (remaining <= 0) return fail(id, "Budget");
-      remaining--;
+  return (
+    /** Defer the tool call and its budget charge until execution. */
+    function prepareStageCall(tool: Bound, input: string, cacheFor: typeof optionalToolCache) {
+      return Effect.suspend(
+        /** Reject exhausted budgets or charge one call and enforce the shorter timeout. */
+        function runBudgetedCall() {
+          const { id, timeoutMs, version, capability, description } = tool;
 
-      const guard: Guard = (value) =>
-        stage
-          .authorize({ id, version, capability, description, timeoutMs, cache: tool.cache }, value)
-          .pipe(
-            Effect.mapError(() => new ToolFailure({ id, reason: "Denied" })),
-            Effect.flatMap((allowed) => (allowed === true ? Effect.void : fail(id, "Denied"))),
+          if (remaining <= 0) {
+            return fail(id, "Budget");
+          }
+
+          remaining--;
+
+          /** Require explicit approval for this tool and input, treating authorization errors as denials. */
+          function guard(value: unknown): ReturnType<Guard> {
+            /** Convert authorization errors into tool denials without exposing policy details. */
+            function authorizationDenial() {
+              return new ToolFailure({
+                id,
+                reason: "Denied",
+              });
+            }
+
+            /** Grant access only when authorization returns the boolean value true. */
+            function requireExplicitApproval(allowed: boolean) {
+              return allowed === true ? Effect.void : fail(id, "Denied");
+            }
+
+            return stage
+              .authorize(
+                {
+                  id,
+                  version,
+                  capability,
+                  description,
+                  timeoutMs,
+                  cache: tool.cache,
+                },
+                value,
+              )
+              .pipe(Effect.mapError(authorizationDenial), Effect.flatMap(requireExplicitApproval));
+          }
+
+          const store = cacheFor(tool, cache);
+
+          /** Report a deadline failure for the tool when its effective timeout expires. */
+          function invocationExpired() {
+            return fail(id, "Deadline");
+          }
+
+          return tool.execute(input, guard, store, stage.bytes).pipe(
+            Effect.timeoutOrElse({
+              duration: Math.min(stage.timeoutMs, timeoutMs),
+
+              orElse: invocationExpired,
+            }),
           );
-
-      const store = !required && tool.cache === "pure" ? cache : undefined;
-
-      return tool.execute(input, guard, store, stage.bytes).pipe(
-        Effect.timeoutOrElse({
-          duration: Math.min(stage.timeoutMs, timeoutMs),
-          orElse: () => fail(id, "Deadline"),
-        }),
+        },
       );
-    });
+    }
+  );
 }
 
 /** Run fresh mandatory checks before constructing the restricted agent interface. */
 export function startStage(sets: readonly (readonly Bound[])[], stage: Stage) {
+  /** Run mandatory calls without caching and expose optional tools only if all succeed. */
   return Effect.gen(function* () {
-    const checks = stage.required.map(({ id, input }) => ({ id, input }));
-    const catalog = yield* registry(sets, { ...stage, required: checks });
-    const execute = runner({ ...stage });
-    const required = new Set(checks.map((call) => call.id));
-    const optional = new Set(stage.optional.filter((id) => !required.has(id)));
+    /** Copy one mandatory call's tool identifier and raw input text. */
+    function copyRequiredCall({ id, input }: NonNullable<typeof stage.required>[number]) {
+      return {
+        id,
+        input,
+      };
+    }
+
+    /** Copy mandatory calls in execution order before validating the registry. */
+    function snapshotRequiredCalls() {
+      return stage.required.map(copyRequiredCall);
+    }
+
+    const checks = snapshotRequiredCalls();
+
+    const catalog = yield* registry(sets, {
+      ...stage,
+      required: checks,
+    });
+
+    const execute = runner({
+      ...stage,
+    });
+
+    /** Return the tool identifier for one mandatory call. */
+    function requiredToolId(call: NonNullable<typeof checks>[number]) {
+      return call.id;
+    }
+
+    /** Retain every required tool identifier for lookup. */
+    function requiredTools() {
+      return checks.map(requiredToolId);
+    }
+
+    const required = new Set(requiredTools());
+
+    /** Keep the candidate identifier only when no mandatory call uses it. */
+    function isNotRequiredTool(id: string) {
+      return !required.has(id);
+    }
+
+    /** Exclude tools that the stage already requires. */
+    function optionalOnly() {
+      return stage.optional.filter(isNotRequiredTool);
+    }
+
+    const optional = new Set(optionalOnly());
+
     const results = [];
 
     for (const { id, input } of checks) {
       const tool = catalog.get(id);
-      if (!tool) return yield* fail(id, "Missing");
+      if (!tool) {
+        return yield* fail(id, "Missing");
+      }
 
-      const output = yield* execute(tool, input, true);
-      results.push({ id, output });
+      const output = yield* execute(tool, input, bypassCache);
+
+      results.push({
+        id,
+        output,
+      });
     }
 
-    const tools = [...catalog.values()]
-      .filter((tool) => optional.has(tool.id))
-      .map(({ id, description, version }) => ({ id, description, version }));
+    /** Keep a registered tool when its identifier appears in the optional set. */
+    function isOptionalTool(tool: Bound) {
+      return optional.has(tool.id);
+    }
 
+    /** Return only the tool's identifier, description, and version for agents. */
+    function agentToolListing({ id, description, version }: Bound) {
+      return {
+        id,
+        description,
+        version,
+      };
+    }
+
+    /** List registered optional tools with their identifiers, descriptions, and versions. */
+    function listOptionalTools() {
+      return [...catalog.values()].filter(isOptionalTool).map(agentToolListing);
+    }
+
+    const tools = listOptionalTools();
+
+    /** Run registered optional tools and deny all other tool requests. */
     function invoke(id: string, input: string) {
       const tool = catalog.get(id);
-      if (!tool || !optional.has(id)) return fail(id, "Denied");
 
-      return execute(tool, input, false);
+      if (!tool) {
+        return fail(id, "Denied");
+      }
+
+      if (!optional.has(id)) {
+        return fail(id, "Denied");
+      }
+
+      return execute(tool, input, optionalToolCache);
     }
 
-    return { tools, results, invoke };
+    return {
+      tools,
+      results,
+      invoke,
+    };
   });
 }

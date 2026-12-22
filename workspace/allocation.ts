@@ -1,168 +1,369 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { sha256 } from "../digest.ts";
 import { lstat, mkdir, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { Data, Effect, Schema as S } from "effect";
 import { ExecutionId, TaskId } from "../core/vocabulary.ts";
 import { git, verifyCheckout, type identify } from "./git-root.ts";
-import { provision, verifyDirectory } from "./roots.ts";
+import { isSingleLinkFile, provision, verifyCheckoutDirectory } from "./roots.ts";
+import { hasNodeCode, missingAsNull } from "../node-error.ts";
 
+/** Callers supply the project details that repository identification returns. */
 export type Project = Awaited<ReturnType<typeof identify>>;
-type Roots = Effect.Success<ReturnType<typeof provision>>;
-type Inputs = Readonly<Partial<Record<"CI" | "TZ", string>>>;
 
+/** Successful provisioning supplies the worktree and state directories. */
+type Roots = Effect.Success<ReturnType<typeof provision>>;
+
+/** Callers supply a read-only mapping with optional CI and TZ strings. */
+type Inputs = Readonly<
+  Partial<
+    Record<
+      /** CI carries the optional continuous integration setting. */
+      | "CI"
+      /** TZ carries the optional time zone setting. */
+      | "TZ",
+      string
+    >
+  >
+>;
+
+/** Both ownership modes require task and execution IDs, a base commit, and setup selections. */
 const common = {
+  /** Callers identify the task that needs the worktree. */
   taskId: TaskId,
+
+  /** Callers identify the execution that will use the worktree. */
   executionId: ExecutionId,
+
+  /** Callers specify the base commit using 40 or 64 lowercase hexadecimal digits. */
   base: S.String.check(S.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u)),
-  setup: S.Array(S.Literals(["CI", "TZ"])),
+
+  /** Callers list requested setup variables, choosing only CI and TZ. */
+  setup: S.Array(
+    S.Literals([
+      /** CI requests the approved continuous integration setting. */
+      "CI",
+      /** TZ requests the approved time zone setting. */
+      "TZ",
+    ]),
+  ),
 };
 
+/** Callers choose between a managed worktree and an existing external checkout. */
 const Request = S.Union([
+  /** Callers request a managed worktree and choose how to treat local changes. */
   S.Struct({
+    /** Managed requests include task and execution IDs, the base commit, and setup selections. */
     ...common,
+
+    /** Managed ownership assigns worktree creation and placement to the allocator. */
     ownership: S.Literal("managed"),
-    dirty: S.Literals(["reject", "committed-only"]),
+
+    /** Callers choose whether local changes block managed worktree creation. */
+    dirty: S.Literals([
+      /** The rejection policy requires a clean project checkout before worktree creation. */
+      "reject",
+      /** The committed-only policy permits local changes but excludes them from the new worktree. */
+      "committed-only",
+    ]),
   }),
+
+  /** Callers provide an external checkout path, a change policy, and optionally its expected identity. */
   S.Struct({
+    /** External requests include task and execution IDs, the base commit, and setup selections. */
     ...common,
+
+    /** External ownership selects an existing linked checkout outside the project root. */
     ownership: S.Literal("external"),
-    dirty: S.Literals(["reject", "preserve"]),
+
+    /** Callers choose whether to reject or preserve external checkout changes. */
+    dirty: S.Literals([
+      /** The rejection policy requires Git to report a clean external checkout. */
+      "reject",
+      /** The preservation policy keeps local changes but still requires the requested commit. */
+      "preserve",
+    ]),
+
+    /** Callers supply the external checkout's absolute path outside the project root. */
     path: S.String,
+
+    /** Callers may specify the expected checkout identity using 64 lowercase hexadecimal digits. */
     expectedIdentity: S.optionalKey(S.String.check(S.isPattern(/^[a-f0-9]{64}$/u))),
   }),
 ]);
-const decode = S.decodeUnknownSync(Request, { onExcessProperty: "error" });
+
+/** Reject unsupported workspace request fields before allocating a checkout. */
+const decode = S.decodeUnknownSync(Request, {
+  onExcessProperty: "error",
+});
+
+/** Callers provide a managed or external allocation request with an ownership-specific change policy. */
 type Request = typeof Request.Type;
 
+/** Invalid request data or unexpected properties trigger an invalid allocation error. */
 class InvalidAllocation extends Data.TaggedError("InvalidAllocation") {}
+
+/** A lease conflict reports competing locks, inconsistent records, or ownership mismatches. */
 class LeaseConflict extends Data.TaggedError("LeaseConflict") {}
+
+/** A dirty base error reports local changes that the request forbids. */
 class DirtyBase extends Data.TaggedError("DirtyBase") {}
+
+/** A base mismatch reports an unexpected commit, invalid location, or attached managed HEAD. */
 class BaseMismatch extends Data.TaggedError("BaseMismatch") {}
+
+/** Missing or invalid approved environment values make requested setup unavailable. */
 class SetupUnavailable extends Data.TaggedError("SetupUnavailable") {}
+
+/** Other guarded errors produce a general allocation failure. */
 class AllocationFailed extends Data.TaggedError("AllocationFailed") {}
 
+/** Preserve lease conflicts, dirty bases, base mismatches, and setup failures; generalize other errors. */
 function failure(error: unknown) {
-  if (
-    error instanceof LeaseConflict ||
-    error instanceof DirtyBase ||
-    error instanceof BaseMismatch ||
-    error instanceof SetupUnavailable
-  )
+  /** The error reports a lease conflict, dirty base, base mismatch, or unavailable setup. */
+  function isPreservedAllocationError(error: unknown) {
+    return (
+      error instanceof LeaseConflict ||
+      error instanceof DirtyBase ||
+      error instanceof BaseMismatch ||
+      error instanceof SetupUnavailable
+    );
+  }
+
+  if (isPreservedAllocationError(error)) {
     return error;
+  }
 
   return new AllocationFailed();
 }
 
-function digest(value: string) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 /** Path-free slot shared by a managed allocation and its approval preview. */
 export function managedSlot(executionId: string) {
-  return digest(executionId);
+  return sha256(executionId);
 }
 
+/** Use the external path or derive a managed worktree path from the execution ID. */
 function destination(roots: Roots, request: Request) {
-  if (request.ownership === "external") return request.path;
+  if (request.ownership === "external") {
+    return request.path;
+  }
 
-  return join(roots.worktrees, "execution-" + managedSlot(request.executionId));
+  return managedDestination(roots.worktrees, request.executionId);
 }
 
-async function verifyBase(path: string, request: Pick<Request, "base" | "dirty">) {
+/** Map an execution to its allocator-owned path below the managed root. */
+function managedDestination(worktrees: string, executionId: string) {
+  return join(worktrees, "execution-" + managedSlot(executionId));
+}
+
+/** Refuse an unexpected commit even when the checkout is otherwise clean. */
+async function verifyHead(path: string, base: string) {
   const head = await git(path, "rev-parse", "HEAD");
-  if (head !== request.base + "\n") throw new BaseMismatch();
-
-  if (
-    request.dirty === "reject" &&
-    (await git(path, "status", "--porcelain", "--untracked-files=all"))
-  )
-    throw new DirtyBase();
+  if (head !== base + "\n") {
+    throw new BaseMismatch();
+  }
 }
 
+/** Reject a mismatched base commit and enforce the requested policy on local changes. */
+async function verifyBase(
+  path: string,
+  request: Pick<
+    Request,
+    /** The base identifies the commit that HEAD must match. */
+    | "base"
+    /** The change policy determines whether local changes block allocation. */
+    | "dirty"
+  >,
+) {
+  await verifyHead(path, request.base);
+
+  /** The policy rejects changes and Git reports tracked or untracked changes. */
+  async function hasForbiddenCheckoutChanges() {
+    return (
+      request.dirty === "reject" &&
+      (await git(path, "status", "--porcelain", "--untracked-files=all"))
+    );
+  }
+
+  if (await hasForbiddenCheckoutChanges()) {
+    throw new DirtyBase();
+  }
+}
+
+/** Verify the linked checkout and ownership requirements before returning its identity. */
 async function verifyTree(project: Project, path: string, ownership: Request["ownership"]) {
   if (ownership === "external") {
-    if (!isAbsolute(path) || path === project.root || path.startsWith(project.root + "/"))
-      throw new BaseMismatch();
+    /** The path is relative, matches the project root, or starts beneath it. */
+    function isRelativeOrWithinProject() {
+      return !isAbsolute(path) || path === project.root || path.startsWith(project.root + "/");
+    }
 
-    await verifyDirectory(path, false);
+    if (isRelativeOrWithinProject()) {
+      throw new BaseMismatch();
+    }
+
+    await verifyCheckoutDirectory(path);
   }
 
   const admin = await verifyCheckout(project, path);
 
-  if ((await git(path, "rev-parse", "--show-toplevel")) !== path + "\n") throw new BaseMismatch();
-  const metadata = await lstat(admin, { bigint: true });
-  const identity = digest(`${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}`);
+  if ((await git(path, "rev-parse", "--show-toplevel")) !== path + "\n") {
+    throw new BaseMismatch();
+  }
 
-  if (ownership === "external") return identity;
+  const metadata = await lstat(admin, {
+    bigint: true,
+  });
 
-  if ((await git(path, "rev-parse", "--abbrev-ref", "HEAD")) !== "HEAD\n") throw new BaseMismatch();
+  const identity = sha256(`${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}`);
+
+  if (ownership === "external") {
+    return identity;
+  }
+
+  if ((await git(path, "rev-parse", "--abbrev-ref", "HEAD")) !== "HEAD\n") {
+    throw new BaseMismatch();
+  }
+
   return identity;
 }
 
 /** Freeze the linked checkout before approval without allocating it or reserving a writer. */
 export function inspectExternal(project: Project, path: string, base: string) {
-  return guarded(async () => {
-    const identity = await verifyTree(project, path, "external");
+  return guarded(
+    /** Return the external checkout's path and identity after verifying cleanliness and base. */
+    async function inspectCleanExternalCheckout() {
+      const identity = await verifyTree(project, path, "external");
 
-    await verifyBase(path, { base, dirty: "reject" });
+      await verifyBase(path, {
+        base,
+        dirty: "reject",
+      });
 
-    return { path, identity };
-  });
+      return {
+        path,
+        identity,
+      };
+    },
+  );
 }
 
-function absent(error: unknown) {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
+/** Read single-link regular files as UTF-8, return null for absence, and reject other entries. */
 async function record(path: string) {
-  const info = await lstat(path).catch((error) => {
-    if (absent(error)) return null;
-    throw error;
-  });
+  const info = await lstat(path).catch(missingAsNull);
 
-  if (!info) return null;
-  if (!info.isFile() || info.nlink !== 1) throw new LeaseConflict();
+  if (!info) {
+    return null;
+  }
+
+  if (!isSingleLinkFile(info)) {
+    throw new LeaseConflict();
+  }
 
   return readFile(path, "utf8");
 }
 
+/** Replace the destination by renaming a private temporary file containing the supplied text. */
 async function publish(path: string, value: string) {
   const temp = path + "." + randomUUID();
-  await writeFile(temp, value, { flag: "wx", mode: 0o600 });
+
+  await writeFile(temp, value, {
+    flag: "wx",
+    mode: 0o600,
+  });
 
   await rename(temp, path);
 }
 
+/** Only an existing lock or writer marker means that a competing lease won the claim. */
+function rejectLeaseCollision(error: unknown) {
+  if (hasNodeCode(error, "EEXIST")) {
+    throw new LeaseConflict();
+  }
+
+  throw error;
+}
+
+/**
+ * Format the state file for a checkout without embedding its path in a filename.
+ * @param state Project-local state directory.
+ * @param path Absolute path of the checkout.
+ * @returns The generation-independent path of the lease receipt.
+ */
+export function leaseReceiptPath(state: string, path: string) {
+  return join(state, "lease-" + sha256(path));
+}
+
+/**
+ * Locate the lock that serializes changes to a checkout lease.
+ * @param file Lease receipt path, including the state directory.
+ * @returns The directory created exclusively for this receipt.
+ */
+export function leaseLockPath(file: string) {
+  return file + ".lock";
+}
+
+/**
+ * Locate the release witness used to authorize managed cleanup.
+ * @param file Lease receipt path for the managed worktree.
+ * @returns The persistent release receipt independent of the current writer.
+ */
+function releasedReceiptPath(file: string) {
+  return file + ".released";
+}
+
 // A crashed allocator leaves a visible lock for reconciliation, never an implicit takeover.
+
+/** Lock the checkout path and return its lease filename, rejecting existing locks. */
 async function lockLease(roots: Roots, path: string) {
-  const file = join(roots.state, "lease-" + digest(path));
-  const lock = file + ".lock";
-  await mkdir(lock, { mode: 0o700 }).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST")
-      throw new LeaseConflict();
-    throw error;
-  });
+  const file = leaseReceiptPath(roots.state, path);
+
+  const lock = leaseLockPath(file);
+
+  await mkdir(lock, {
+    mode: 0o700,
+  }).catch(rejectLeaseCollision);
 
   return file;
 }
 
+/** Run the lease operation under lock and unlock even if it fails. */
 async function exclusive<A>(roots: Roots, path: string, operation: (file: string) => Promise<A>) {
   const file = await lockLease(roots, path);
 
   try {
     return await operation(file);
   } finally {
-    await rmdir(file + ".lock");
+    await rmdir(leaseLockPath(file));
   }
 }
 
+/** Freeze requested setup values and reject missing, nonstring, or NUL-containing inputs. */
 function environment(request: Request, approved: Inputs) {
-  const selected: Partial<Record<"CI" | "TZ", string>> = {};
+  const selected: Partial<
+    Record<
+      /** CI holds the approved continuous integration value when requested. */
+      | "CI"
+      /** TZ holds the approved time zone value when requested. */
+      | "TZ",
+      string
+    >
+  > = {};
 
   for (const name of request.setup) {
     const value = approved[name];
-    if (!Object.hasOwn(approved, name) || typeof value !== "string" || value.includes("\0"))
+
+    if (!Object.hasOwn(approved, name)) {
       throw new SetupUnavailable();
+    }
+
+    if (typeof value !== "string") {
+      throw new SetupUnavailable();
+    }
+
+    if (value.includes("\0")) {
+      throw new SetupUnavailable();
+    }
 
     selected[name] = value;
   }
@@ -170,9 +371,12 @@ function environment(request: Request, approved: Inputs) {
   return Object.freeze(selected);
 }
 
+/** Reserve a private directory and create a detached worktree with Git hooks disabled. */
 async function createTree(root: string, path: string, base: string) {
   // Git accepts an existing empty directory. Reserve it ourselves first.
-  await mkdir(path, { mode: 0o700 });
+  await mkdir(path, {
+    mode: 0o700,
+  });
 
   await git(
     root,
@@ -188,49 +392,133 @@ async function createTree(root: string, path: string, base: string) {
 }
 
 // The Git admin directory follows a worktree move. Reserve it independently of the path.
+
+/** Derive the identity-based writer reservation path beside the lease file. */
 function reservation(file: string, identity: string) {
   return join(dirname(file), "writer-" + identity);
 }
 
+/** Claim the checkout's writer marker exclusively before publishing the lease intent. */
 async function reserve(file: string, identity: string, intent: string) {
   const marker = reservation(file, identity);
-  await writeFile(marker, file, { flag: "wx", mode: 0o600 }).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST")
-      throw new LeaseConflict();
-    throw error;
-  });
+
+  await writeFile(marker, file, {
+    flag: "wx",
+    mode: 0o600,
+  }).catch(rejectLeaseCollision);
 
   await publish(file, intent);
 }
 
+/** Only allocator-owned requests can create a checkout. */
+type ManagedRequest = Extract<
+  Request,
+  {
+    /** Let the allocator create a project-local worktree. */
+    ownership: "managed";
+  }
+>;
+
+/** An existing receipt or an external worktree precludes creation. */
+function newCheckoutRequest(existing: Awaited<ReturnType<typeof record>>, request: Request) {
+  if (existing !== null) {
+    return undefined;
+  }
+
+  return request.ownership === "managed" ? request : undefined;
+}
+
+/** Persist the creation marker before Git so recovery cannot adopt a partial checkout. */
+async function createManagedCheckout(
+  project: Project,
+  file: string,
+  path: string,
+  request: ManagedRequest,
+) {
+  await verifyBase(project.root, request);
+
+  // A crash during Git creation must leave a distinguishable intent, not an adoptable tree.
+  await publish(file, "creating:" + JSON.stringify(request));
+
+  await createTree(project.root, path, request.base);
+}
+
+/** Bind a writer to one verified checkout and reject any conflicting reservation. */
+function leaseIntent(
+  request: Request,
+  identity: string,
+  existing: Awaited<ReturnType<typeof record>>,
+) {
+  /** The external request specifies an identity that differs from the verified checkout identity. */
+  function hasUnexpectedExternalIdentity() {
+    return (
+      request.ownership === "external" &&
+      request.expectedIdentity &&
+      request.expectedIdentity !== identity
+    );
+  }
+
+  if (hasUnexpectedExternalIdentity()) {
+    throw new LeaseConflict();
+  }
+
+  const intent = JSON.stringify([identity, request]);
+
+  /** An existing lease record differs from the proposed checkout identity and request. */
+  function hasConflictingLeaseIntent() {
+    return existing !== null && existing !== intent;
+  }
+
+  if (hasConflictingLeaseIntent()) {
+    throw new LeaseConflict();
+  }
+
+  return intent;
+}
+
+/** External trees need a full base check; managed trees must still point at the pinned commit. */
+async function verifyCheckoutBase(path: string, request: Request) {
+  if (request.ownership === "external") {
+    return verifyBase(path, request);
+  }
+
+  return verifyHead(path, request.base);
+}
+
+/** Require the checkout identity to name this lease file as its exclusive writer. */
+async function requireReservation(file: string, identity: string) {
+  const owner = await record(reservation(file, identity));
+  if (owner !== file) {
+    throw new LeaseConflict();
+  }
+}
+
+/** Create managed worktrees as needed, verify checkout identity, and secure the writer reservation. */
 async function prepare(project: Project, path: string, file: string, request: Request) {
   const existing = await record(file);
-  if (existing === null && request.ownership === "managed") {
-    await verifyBase(project.root, request);
-    await publish(file, "creating:" + JSON.stringify(request));
-    await createTree(project.root, path, request.base);
+
+  const managed = newCheckoutRequest(existing, request);
+
+  if (managed) {
+    await createManagedCheckout(project, file, path, managed);
   }
 
   const identity = await verifyTree(project, path, request.ownership);
-  if (
-    request.ownership === "external" &&
-    request.expectedIdentity &&
-    request.expectedIdentity !== identity
-  )
-    throw new LeaseConflict();
 
-  const intent = JSON.stringify([identity, request]);
-  if (existing !== null && existing !== intent) throw new LeaseConflict();
+  const intent = leaseIntent(request, identity, existing);
 
-  if (request.ownership === "external") await verifyBase(path, request);
-  else if ((await git(path, "rev-parse", "HEAD")) !== request.base + "\n") throw new BaseMismatch();
+  await verifyCheckoutBase(path, request);
 
-  if (existing === null) await reserve(file, identity, intent);
-  else if ((await record(reservation(file, identity))) !== file) throw new LeaseConflict();
+  if (existing === null) {
+    await reserve(file, identity, intent);
+  } else {
+    await requireReservation(file, identity);
+  }
 
   return identity;
 }
 
+/** Return a frozen lease with a fresh generation and validated setup values. */
 function grant(path: string, identity: string, request: Request, approved: Inputs) {
   return Object.freeze({
     path,
@@ -242,14 +530,22 @@ function grant(path: string, identity: string, request: Request, approved: Input
   });
 }
 
+/** Callers receive the checkout path, request, ownership, identity, generation, and selected environment. */
 export type Lease = ReturnType<typeof grant>;
 
+/** Serialize the lease generation, checkout identity, and request as a JSON array. */
 function receipt(lease: Lease) {
   return JSON.stringify([lease.generation, lease.identity, lease.request]);
 }
 
+/** Prevent interruption while running the operation and translate failures into allocation errors. */
 function guarded<A>(operation: () => Promise<A>) {
-  return Effect.uninterruptible(Effect.tryPromise({ try: operation, catch: failure }));
+  return Effect.uninterruptible(
+    Effect.tryPromise({
+      try: operation,
+      catch: failure,
+    }),
+  );
 }
 
 /** Allocate after authorization. Supply only trusted, nonsecret CI/TZ inputs.
@@ -257,34 +553,70 @@ function guarded<A>(operation: () => Promise<A>) {
  * External trees must be linked siblings outside the registered checkout.
  */
 export const allocate = Effect.fn(function* (project: Project, input: unknown, approved: Inputs) {
+  /** Decode the allocation request and reject invalid or unexpected properties. */
+  function decodeRequest() {
+    return decode(input);
+  }
+
+  /** Convert any request decoding failure into an invalid allocation error. */
+  function invalidRequest() {
+    return new InvalidAllocation();
+  }
+
   const request = yield* Effect.try({
-    try: () => decode(input),
-    catch: () => new InvalidAllocation(),
+    try: decodeRequest,
+    catch: invalidRequest,
   });
+
   // Concurrent first use can race on mkdir. Revalidate once before any lease side effect.
-  const roots = yield* provision(project, project.root).pipe(Effect.retry({ times: 1 }));
+  const roots = yield* provision(project, project.root).pipe(
+    Effect.retry({
+      times: 1,
+    }),
+  );
+
   const path = destination(roots, request);
 
-  return yield* guarded(() =>
-    exclusive(roots, path, async (file) => {
-      const identity = await prepare(project, path, file, request);
-      const lease = grant(path, identity, request, approved);
+  return yield* guarded(
+    /** Run allocation under the destination's exclusive lease lock. */
+    function allocateUnderPathLock() {
+      return exclusive(
+        roots,
+        path,
+        /** Prepare the checkout, grant a lease, and publish its receipt before returning it. */
+        async function issueCheckoutLease(file) {
+          const identity = await prepare(project, path, file, request);
 
-      await publish(file, receipt(lease));
-      return lease;
-    }),
+          const lease = grant(path, identity, request, approved);
+
+          await publish(file, receipt(lease));
+
+          return lease;
+        },
+      );
+    },
   );
 });
 
+/** Return provisioned directories unless the lease contradicts its requested path or ownership. */
 const leaseRoots = Effect.fn(function* (project: Project, lease: Lease) {
   const roots = yield* provision(project, project.root);
+
   const path = destination(roots, lease.request);
-  if (path !== lease.path || lease.ownership !== lease.request.ownership)
+
+  /** The lease path or ownership differs from what its request determines. */
+  function leasePathOrOwnershipDiffers() {
+    return path !== lease.path || lease.ownership !== lease.request.ownership;
+  }
+
+  if (leasePathOrOwnershipDiffers()) {
     return yield* new LeaseConflict();
+  }
 
   return roots;
 });
 
+/** Validate the lease path and ownership before locking the path for the operation. */
 const withLeaseFile = Effect.fn(function* <A>(
   project: Project,
   lease: Lease,
@@ -292,62 +624,113 @@ const withLeaseFile = Effect.fn(function* <A>(
 ) {
   const roots = yield* leaseRoots(project, lease);
 
-  return yield* guarded(() => exclusive(roots, lease.path, (file) => operation(file, roots)));
+  return yield* guarded(
+    /** Run the operation while holding the checkout path's exclusive lease lock. */
+    function lockLeaseForOperation() {
+      return exclusive(
+        roots,
+        lease.path,
+        /** Invoke the operation with the lease file path and provisioned workspace directories. */
+        function supplyLeaseFileAndRoots(file) {
+          return operation(file, roots);
+        },
+      );
+    },
+  );
 });
 
+/** Reject the lease unless both its receipt and writer reservation match. */
 async function requireWriter(file: string, lease: Lease) {
-  if ((await record(file)) !== receipt(lease)) throw new LeaseConflict();
-  if ((await record(reservation(file, lease.identity))) !== file) throw new LeaseConflict();
+  if ((await record(file)) !== receipt(lease)) {
+    throw new LeaseConflict();
+  }
+
+  await requireReservation(file, lease.identity);
 }
 
+/** Run the update under lock only after confirming the current writer. */
 function update<A>(project: Project, lease: Lease, operation: (file: string) => Promise<A>) {
-  return withLeaseFile(project, lease, async (file) => {
-    await requireWriter(file, lease);
+  return withLeaseFile(
+    project,
+    lease,
+    /** Verify the receipt and writer reservation before invoking the file operation. */
+    async function authorizeWriterUpdate(file) {
+      await requireWriter(file, lease);
 
-    return operation(file);
-  });
+      return operation(file);
+    },
+  );
 }
 
 /** Rotate the writer generation explicitly. No elapsed time authorizes takeover. */
 export function renew(project: Project, lease: Lease) {
-  return update(project, lease, async (file) => {
-    await requireIdentity(project, lease);
+  return update(
+    project,
+    lease,
+    /** Verify checkout identity, publish the renewed receipt, and return the new lease. */
+    async function rotateWriterGeneration(file) {
+      await requireIdentity(project, lease);
 
-    const next = grant(lease.path, lease.identity, lease.request, lease.environment);
+      const next = grant(lease.path, lease.identity, lease.request, lease.environment);
 
-    await publish(file, receipt(next));
-    return next;
-  });
+      await publish(file, receipt(next));
+
+      return next;
+    },
+  );
 }
 
 /** Release only after confirmed writer termination. Retain all working files. */
 export function release(project: Project, lease: Lease) {
-  return update(project, lease, async (file) => {
-    if (lease.request.ownership === "managed") await publish(file + ".released", receipt(lease));
+  return update(
+    project,
+    lease,
+    /** Record managed releases before removing the lease file and writer reservation. */
+    async function releaseWriterReservation(file) {
+      if (lease.request.ownership === "managed") {
+        await publish(releasedReceiptPath(file), receipt(lease));
+      }
 
-    await unlink(file);
-    await unlink(reservation(file, lease.identity));
-  });
+      await unlink(file);
+
+      await unlink(reservation(file, lease.identity));
+    },
+  );
 }
 
 /** Reconcile a committed terminal step. A later generation owns its own reservation. */
 export function retireExternal(project: Project, lease: Lease) {
-  if (lease.request.ownership !== "external") return Effect.fail(new LeaseConflict());
+  if (lease.request.ownership !== "external") {
+    return Effect.fail(new LeaseConflict());
+  }
 
-  return withLeaseFile(project, lease, async (file) => {
-    if ((await record(file)) !== receipt(lease)) return;
+  return withLeaseFile(
+    project,
+    lease,
+    /** Skip stale generations; otherwise remove the matching writer marker and external receipt. */
+    async function retireExternalGeneration(file) {
+      if ((await record(file)) !== receipt(lease)) {
+        return;
+      }
 
-    // Keep the generation receipt until the marker is gone so a replay can finish cleanup.
-    const marker = reservation(file, lease.identity);
-    if ((await record(marker)) === file) await unlink(marker);
+      // Keep the generation receipt until the marker is gone so a replay can finish cleanup.
+      const marker = reservation(file, lease.identity);
 
-    await unlink(file);
-  });
+      if ((await record(marker)) === file) {
+        await unlink(marker);
+      }
+
+      await unlink(file);
+    },
+  );
 }
 
+/** Reject the lease if the verified checkout identity has changed. */
 async function requireIdentity(project: Project, lease: Lease) {
   const identity = await verifyTree(project, lease.path, lease.ownership);
-  if (identity !== lease.identity) throw new LeaseConflict();
+  if (identity !== lease.identity) {
+    throw new LeaseConflict();
+  }
 }
 
 /** Fence this writer until the submission transaction has committed or rolled back. */
@@ -357,42 +740,114 @@ export const holdForSubmission = Effect.fn(function* (
   attempt: number,
 ) {
   const roots = yield* leaseRoots(project, lease);
+
   const file = yield* Effect.acquireRelease(
-    guarded(() => lockLease(roots, lease.path)),
-    (locked) => Effect.orDie(guarded(() => rmdir(locked + ".lock"))),
+    guarded(
+      /** Lock the checkout path for submission and return the lease file path. */
+      function acquireSubmissionLock() {
+        return lockLease(roots, lease.path);
+      },
+    ),
+
+    /** Release the submission lock at scope exit and treat removal failures as fatal. */
+    function finalizeSubmissionLock(locked) {
+      return Effect.orDie(
+        guarded(
+          /** Remove the lock directory for the checkout's lease. */
+          function removeSubmissionLockDirectory() {
+            return rmdir(leaseLockPath(locked));
+          },
+        ),
+      );
+    },
   );
 
-  yield* guarded(async () => {
-    await requireWriter(file, lease);
-    await requireIdentity(project, lease);
+  yield* guarded(
+    /** Verify writer and checkout identity; recheck external base policy only on attempt one. */
+    async function verifySubmissionWriter() {
+      await requireWriter(file, lease);
 
-    // Corrections keep the edits from earlier attempts.
-    if (lease.ownership === "external" && attempt === 1)
-      await verifyBase(lease.path, lease.request);
-  });
+      await requireIdentity(project, lease);
+
+      // Corrections keep the edits from earlier attempts.
+
+      /** The lease covers an external checkout and the attempt number is one. */
+      function isFirstExternalSubmission() {
+        return lease.ownership === "external" && attempt === 1;
+      }
+
+      if (isFirstExternalSubmission()) {
+        await verifyBase(lease.path, lease.request);
+      }
+    },
+  );
 });
 
-/** Serialize checkpoint reads and post-release retention against lease changes. */
-export function withCheckout<A>(
+/** Reject a stale release receipt or any subsequent claim on the same checkout. */
+async function requireReleasedCheckout(file: string, lease: Lease) {
+  if ((await record(file)) !== null) {
+    throw new LeaseConflict();
+  }
+
+  if ((await record(reservation(file, lease.identity))) !== null) {
+    throw new LeaseConflict();
+  }
+
+  if ((await record(releasedReceiptPath(file))) !== receipt(lease)) {
+    throw new LeaseConflict();
+  }
+}
+
+/** Hold the lease lock across the policy check, identity check and operation. */
+function useCheckout<A>(
   project: Project,
   lease: Lease,
-  phase: "active" | "released",
+  validate: typeof requireWriter,
   operation: (roots: Roots) => Promise<A>,
 ) {
-  return withLeaseFile(project, lease, async (file, roots) => {
-    if (phase === "released") {
-      if (
-        (await record(file)) !== null ||
-        (await record(reservation(file, lease.identity))) !== null ||
-        (await record(file + ".released")) !== receipt(lease)
-      )
-        throw new LeaseConflict();
-    } else {
-      await requireWriter(file, lease);
-    }
+  /** Check ownership and identity while the lease file is locked. */
+  async function accessCheckout(file: string, roots: Roots) {
+    await validate(file, lease);
 
+    // A replacement worktree can occupy the same path even with a matching receipt.
     await requireIdentity(project, lease);
 
     return operation(roots);
-  });
+  }
+
+  return withLeaseFile(project, lease, accessCheckout);
+}
+
+/** Run only while this generation holds both the receipt and writer reservation. */
+export function withActiveCheckout<A>(
+  project: Project,
+  lease: Lease,
+  operation: (roots: Roots) => Promise<A>,
+) {
+  return useCheckout(project, lease, requireWriter, operation);
+}
+
+/** Run only after a matching release and before a subsequent owner takes the path. */
+export function withReleasedCheckout<A>(
+  project: Project,
+  lease: Lease,
+  operation: (roots: Roots) => Promise<A>,
+) {
+  return useCheckout(project, lease, requireReleasedCheckout, operation);
+}
+
+/** Support phase-based callers while keeping both access policies independently callable. */
+export function withCheckout<A>(
+  project: Project,
+  lease: Lease,
+  phase:
+    /** Active access requires the current writer receipt and reservation. */
+    | "active"
+    /** Released access requires a matching release receipt and no lease or writer reservation. */
+    | "released",
+  operation: (roots: Roots) => Promise<A>,
+) {
+  const access = phase === "released" ? withReleasedCheckout : withActiveCheckout;
+
+  return access(project, lease, operation);
 }

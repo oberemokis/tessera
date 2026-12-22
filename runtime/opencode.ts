@@ -1,5 +1,5 @@
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Context, Effect, Layer, Schema as S } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -12,34 +12,140 @@ import {
   Sessions,
   Target,
 } from "./runtime.ts";
+import { createAccessPolicy } from "./access-policy.ts";
 import { correlation, history } from "./history.ts";
 import { operations, uncertain, type SubmissionGuard } from "./operations.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
 export type Options = {
+  /** Supply the trusted OpenCode service origin without credentials or a path. */
   baseUrl: string;
+
+  /** Supply credential headers for requests to the OpenCode service. */
   headers: Record<string, string>;
+
+  /** Supply the project directory that OpenCode sessions must match. */
   directory: string;
+
+  /** Supply the workspace that scopes access to target actions. */
   workspace: string;
-  model: { id: string; providerID: string };
+
+  /** Select the session model by its model and provider identifiers. */
+  model: {
+    /** Supply the model identifier within the selected provider. */
+    id: string;
+    /** Identify the provider that supplies the session model. */
+    providerID: string;
+  };
+
+  /** Supply a rule that allows or denies each target action. */
   allow: (target: Target, action: string) => boolean;
+
+  /** Optionally override the global fetch function for OpenCode requests. */
   fetch?: typeof fetch;
 };
+
 const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
-export const denied = new RuntimeFailure({ reason: "Denied" });
-const isTarget = S.is(Target);
 
-function valid(target: Target) {
-  return isTarget(target) && Object.keys(target).every((key) => Object.hasOwn(Target.fields, key));
+export const denied = new RuntimeFailure({
+  reason: "Denied",
+});
+
+/** Validate a single history page before consuming its cursor. */
+function invalidPage(data: unknown) {
+  return !Array.isArray(data) || data.length > 1;
 }
-type Work = { target: Target; session: string };
 
-/** Bound service calls and discard potentially private transport errors. */
+/** Do not follow an empty page or a cycle, even if the server advertises a next page. */
+function invalidCursor(next: unknown, cursors: ReadonlySet<string>, count: number) {
+  return !next || typeof next !== "string" || cursors.has(next) || !count;
+}
+
+/** Supply a target and session identifier for observation, reconciliation, or cancellation. */
+type Work = {
+  /** Supply the target whose session the runtime should observe or cancel. */
+  target: Target;
+  /** Identify the OpenCode session to observe or cancel. */
+  session: string;
+};
+
+/**
+ * Bound a service request without disclosing transport errors.
+ * @param call - Operation receiving a signal for caller cancellation or the 15-second deadline.
+ * @returns An effect preserving the shared denial and mapping other failures to an unknown outcome.
+ */
 export function remote<A>(call: (signal: AbortSignal) => Promise<A>) {
+  /** Call the service with caller cancellation and a 15-second timeout. */
+  function callWithDeadline(signal: AbortSignal) {
+    return call(AbortSignal.any([signal, AbortSignal.timeout(15000)]));
+  }
+
+  /** Preserve the runtime's access denial and classify other errors as uncertain. */
+  function serviceFailure(error: unknown) {
+    return error === denied ? denied : uncertain;
+  }
+
   return Effect.tryPromise({
-    try: (signal) => call(AbortSignal.any([signal, AbortSignal.timeout(15000)])),
-    catch: (error) => (error === denied ? denied : uncertain),
+    try: callWithDeadline,
+    catch: serviceFailure,
   });
+}
+
+/** Ask for the oldest message before following any server cursor. */
+function firstMessage(sessionID: string) {
+  return {
+    sessionID,
+    limit: 1,
+    order: "asc" as const,
+  };
+}
+
+/** A continuation already encodes the ordering of its first request. */
+function nextMessage(sessionID: string, cursor: string) {
+  return {
+    sessionID,
+    limit: 1,
+    cursor,
+  };
+}
+
+/** Reject malformed data before appending anything from this page to the observation. */
+async function readMessagePage(
+  client: OpenCodeClient,
+  query:
+    /** Begin in ascending order. */
+    | ReturnType<typeof firstMessage>
+    /** Resume in the order encoded by the cursor. */
+    | ReturnType<typeof nextMessage>,
+  signal: AbortSignal,
+) {
+  const page = await client.message.list(query, {
+    signal,
+  });
+  if (invalidPage(page.data)) {
+    throw uncertain;
+  }
+
+  return page;
+}
+
+/** A continuation must make progress and must not send the reader back to an earlier page. */
+function rememberContinuation(
+  page: Awaited<ReturnType<typeof readMessagePage>>,
+  cursors: Set<string>,
+) {
+  const next = page.cursor.next;
+  if (next == null) {
+    return undefined;
+  }
+
+  if (invalidCursor(next, cursors, page.data.length)) {
+    throw uncertain;
+  }
+
+  cursors.add(next);
+
+  return next;
 }
 
 /** Read a bounded ascending history; a broken cursor invalidates the whole observation. */
@@ -50,26 +156,29 @@ async function pages(
   authorize: () => void,
 ) {
   const messages: unknown[] = [];
+
   const cursors = new Set<string>();
-  let cursor: string | undefined;
+
+  let cursor:
+    /** Use the server's cursor to request the next history page. */
+    | string
+    /** Request the first history page in ascending order without a cursor. */
+    | undefined;
 
   for (let i = 0; i < 256; i++) {
+    // A grant can be revoked while the previous page is in flight.
     authorize();
 
-    const page = await client.message.list(
-      { sessionID, limit: 1, ...(cursor ? { cursor } : { order: "asc" }) },
-      { signal },
-    );
-    if (!Array.isArray(page.data) || page.data.length > 1) throw uncertain;
+    const query = cursor ? nextMessage(sessionID, cursor) : firstMessage(sessionID);
+
+    const page = await readMessagePage(client, query, signal);
 
     messages.push(...page.data);
-    const next = page.cursor.next;
-    if (next == null) return messages;
-    if (!next || typeof next !== "string" || cursors.has(next) || !page.data.length)
-      throw uncertain;
 
-    cursors.add(next);
-    cursor = next;
+    cursor = rememberContinuation(page, cursors);
+    if (cursor === undefined) {
+      return messages;
+    }
   }
 
   throw uncertain;
@@ -77,188 +186,572 @@ async function pages(
 
 /** A separate binding prevents ordinary sessions from reopening restricted work. */
 type Restriction = {
+  /** Specify the agent that restricted sessions must use. */
   agent: string;
+
+  /** Identify the profile that scopes stored operations for restricted sessions. */
   profile: string;
-  permissions: { action: string; resource: string; effect: "deny" | "ask" }[];
+
+  /** Supply the ordered permission rules that restricted sessions must match exactly. */
+  permissions: {
+    /** Name the action the permission rule governs. */
+    action: string;
+    /** Identify the resource the permission rule covers. */
+    resource: string;
+    /** Choose whether to deny the action or require approval. */
+    effect:
+      /** Block the action on the specified resource. */
+      | "deny"
+      /** Request approval before allowing the action on the specified resource. */
+      | "ask";
+  }[];
 };
+
+/** Scope saved research sessions to the checked project, build and profile. */
+function researchBinding(project: string, profile: string) {
+  return {
+    project,
+    build: "2.5.1",
+    profile,
+  };
+}
+
+/** Defer to the client's defaults by omitting agent and permission overrides. */
+function unrestrictedSession() {
+  return {};
+}
+
+/** Forward only the agent and permission rules, never the local profile identity. */
+function restrictedSession(agent: string, permissions: Restriction["permissions"]) {
+  return {
+    agent,
+    permissions,
+  };
+}
+
+/** Select the session overrides for this assignment. */
+function sessionRestrictions(restriction?: Restriction) {
+  if (!restriction) {
+    return unrestrictedSession();
+  }
+
+  return restrictedSession(restriction.agent, restriction.permissions);
+}
 
 /** Common service, project and operation fences for dedicated OpenCode sessions. */
 export function assignment(options: Options, sql: SqlClient.SqlClient, restriction?: Restriction) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
-  if (new URL(baseUrl).origin !== baseUrl) throw Error("Expected a credential-free service origin");
+  if (new URL(baseUrl).origin !== baseUrl) {
+    throw Error("Expected a credential-free service origin");
+  }
 
-  const client = OpenCode.make({ baseUrl, headers, fetch: options.fetch ?? fetch });
+  const client = OpenCode.make({
+    baseUrl,
+    headers,
+    fetch: options.fetch ?? fetch,
+  });
+
   const bind = operations(sql);
 
+  const { canAccess } = createAccessPolicy(workspace, allow);
+
+  /** Raise an access denial when workspace policy forbids the target action. */
   function authorize(target: Target, action: string) {
-    if (!valid(target) || target.workspace !== workspace || allow(target, action) !== true)
+    if (!canAccess(target, action)) {
       throw denied;
+    }
   }
 
-  function readHistory(target: Target, session: string, action: "dispatch" | "grant" | "observe") {
-    return remote((signal) => pages(client, session, signal, () => authorize(target, action)));
+  /** Read session history with per-page authorization and a 15-second overall timeout. */
+  function readHistory(
+    target: Target,
+    session: string,
+    action:
+      /** Require dispatch permission to read each history page before submission. */
+      | "dispatch"
+      /** Require grant permission to read each session history page. */
+      | "grant"
+      /** Require observation permission to read each session history page. */
+      | "observe",
+  ) {
+    /** A permission can be revoked between history pages. */
+    function authorizePage() {
+      authorize(target, action);
+    }
+
+    /** Abort the whole history lookup when its caller stops listening. */
+    function load(signal: AbortSignal) {
+      return pages(client, session, signal, authorizePage);
+    }
+
+    return remote(load);
   }
 
+  /** Verify access and project details before returning the project ID and target's operation store. */
   const check = Effect.fn(function* (target: Target, action: string) {
-    if (!valid(target) || target.workspace !== workspace || allow(target, action) !== true)
+    if (!canAccess(target, action)) {
       return yield* denied;
+    }
 
-    const project = yield* remote(async (signal) => {
-      const info = await client.server.info({ signal });
-      const location = await client.location.get({ location: { directory } }, { signal });
-      if (info.version !== "2.5.1" || location.directory !== directory || !location.project.id)
-        throw uncertain;
+    const project = yield* remote(
+      /** Return the project identifier after verifying OpenCode 2.5.1 and the configured directory. */
+      async function resolveProjectId(signal) {
+        const info = await client.server.info({
+          signal,
+        });
 
-      return location.project.id;
-    });
+        const location = await client.location.get(
+          {
+            location: {
+              directory,
+            },
+          },
+          {
+            signal,
+          },
+        );
 
-    const research = restriction && { project, build: "2.5.1", profile: restriction.profile };
+        /** OpenCode reports a version other than 2.5.1, a mismatched directory, or no project ID. */
+        function hasInvalidProjectEnvironment() {
+          return (
+            info.version !== "2.5.1" || location.directory !== directory || !location.project.id
+          );
+        }
+
+        if (hasInvalidProjectEnvironment()) {
+          throw uncertain;
+        }
+
+        return location.project.id;
+      },
+    );
+
+    const research = restriction ? researchBinding(project, restriction.profile) : undefined;
+
     const store = bind(target, baseUrl, directory, model, research);
 
-    return { project, store };
+    return {
+      project,
+      store,
+    };
   });
 
+  /** Return verified session details or undefined without a record; report mismatches as uncertain. */
   const locate = Effect.fn(function* (target: Target, action = "loadSession") {
     const { project, store } = yield* check(target, action);
+
     const saved = yield* store.lookup;
-    if (!saved) return undefined;
+    if (!saved) {
+      return undefined;
+    }
 
-    const session = yield* remote((signal) =>
-      client.session.get({ sessionID: saved.session }, { signal }),
+    const session = yield* remote(
+      /** Fetch the OpenCode session using its stored identifier. */
+      function fetchSavedSession(signal) {
+        return client.session.get(
+          {
+            sessionID: saved.session,
+          },
+          {
+            signal,
+          },
+        );
+      },
     );
-    if (
-      session?.id !== saved.session ||
-      session.location?.directory !== directory ||
-      session.model?.id !== model.id ||
-      session.model.providerID !== model.providerID ||
-      session.revert !== undefined ||
-      (restriction &&
-        (session.agent !== restriction.agent ||
-          session.parentID !== undefined ||
-          session.fork !== undefined ||
-          !isDeepStrictEqual(session.permissions, restriction.permissions))) ||
-      session.projectID !== project ||
-      !isDeepStrictEqual(session.metadata, correlation(target))
-    )
-      return yield* uncertain;
 
-    return { ...saved, store, project, outcome: session.outcome };
+    /** Restricted reads cannot inherit another session's authority through a parent or fork. */
+    function violatesRestriction() {
+      if (!restriction) {
+        return false;
+      }
+
+      return (
+        session.agent !== restriction.agent ||
+        session.parentID !== undefined ||
+        session.fork !== undefined ||
+        !isDeepStrictEqual(session.permissions, restriction.permissions)
+      );
+    }
+
+    /** Refuse a changed session even when the host still recognizes its stored identifier. */
+    function violatesSessionRequirements(expectedId: string) {
+      return (
+        session?.id !== expectedId ||
+        session.location?.directory !== directory ||
+        session.model?.id !== model.id ||
+        session.model.providerID !== model.providerID ||
+        session.revert !== undefined ||
+        violatesRestriction() ||
+        session.projectID !== project ||
+        !isDeepStrictEqual(session.metadata, correlation(target))
+      );
+    }
+
+    if (violatesSessionRequirements(saved.session)) {
+      return yield* uncertain;
+    }
+
+    return {
+      ...saved,
+      store,
+      project,
+      outcome: session.outcome,
+    };
   });
 
+  /** Reserve and create the target's session, then store and return its verified ID. */
   const create = Effect.fn(function* (target: Target) {
     const { store, project } = yield* check(target, "create");
+
+    // A lost creation reply must leave a durable reservation that prevents a second session.
     yield* store.reserve;
 
-    const session = yield* remote((signal) => {
-      authorize(target, "create");
+    const session = yield* remote(
+      /** Reauthorize creation and request a fixed-title session with target metadata and applicable restrictions. */
+      function createTargetSession(signal) {
+        authorize(target, "create");
 
-      // A fixed title prevents an extra model request for title generation.
-      return client.session.create(
-        {
-          title: "Tessera",
-          location: { directory },
-          model,
-          metadata: correlation(target),
-          ...(restriction && { agent: restriction.agent, permissions: restriction.permissions }),
-        },
-        { signal },
-      );
-    });
-    if (typeof session?.id !== "string" || !session.id.trim() || session.projectID !== project)
+        // A fixed title prevents an extra model request for title generation.
+        return client.session.create(
+          {
+            title: "Tessera",
+            location: {
+              directory,
+            },
+            model,
+            metadata: correlation(target),
+            ...sessionRestrictions(restriction),
+          },
+          {
+            signal,
+          },
+        );
+      },
+    );
+
+    /** The response lacks a nonblank string ID or the expected project ID. */
+    function hasInvalidNewSessionIdentity() {
+      return typeof session?.id !== "string" || !session.id.trim() || session.projectID !== project;
+    }
+
+    if (hasInvalidNewSessionIdentity()) {
       return yield* uncertain;
+    }
 
     yield* store.attach(session.id);
 
     return session.id;
   });
 
-  return { client, check, authorize, create, locate, readHistory };
+  return {
+    client,
+    check,
+    authorize,
+    create,
+    locate,
+    readHistory,
+  };
 }
 
-function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
-  const { client, check, authorize, create, locate, readHistory } = assignment(options, sql);
+/** Use one client for activity reads and reauthorize prompts immediately before delivery. */
+export function bindSessionTransport({ client, authorize }: ReturnType<typeof assignment>) {
+  /** Reject malformed activity data rather than treating an unreadable session as idle. */
+  const sessionActivity = Effect.fn(function* () {
+    const active = yield* remote(
+      /** Request current session activity from OpenCode with cancellation support. */
+      function fetchActiveSessions(signal) {
+        return client.session.active({
+          signal,
+        });
+      },
+    );
 
-  const observe = Effect.fn(function* ({ target, session }: Work) {
-    const saved = yield* locate(target, "observe");
-    if (!saved?.submitted || saved.session !== session) return yield* uncertain;
+    /** OpenCode returns null, an array, or a non-object activity response. */
+    function lacksSessionActivityMap() {
+      return !active || typeof active !== "object" || Array.isArray(active);
+    }
 
-    const messages = yield* readHistory(target, session, "observe");
-    const result = history(target, messages);
-    if (!result) return yield* uncertain;
+    if (lacksSessionActivityMap()) {
+      return yield* uncertain;
+    }
 
-    const active = yield* remote((signal) => client.session.active({ signal }));
-    if (!active || typeof active !== "object" || Array.isArray(active)) return yield* uncertain;
-
-    if (active[session]?.type === "running" && !result.outcome)
-      return { state: "running" } as const;
-    if (active[session] !== undefined || !result.outcome || saved.outcome !== result.outcome)
-      return { state: "unknown" } as const;
-
-    if (result.outcome === "interrupted") return { state: "cancelled" } as const;
-    if (result.outcome === "failed") return { state: "failed" } as const;
-
-    return { state: "completed", reference: `${session}:${result.ids.at(-1)}` } as const;
+    return active;
   });
 
-  const dispatch = Dispatch.of({
-    submit: Effect.fn(function* ({ target, session, payload, hard, enabled }) {
-      if (Object.keys(hard).length || enabled.some((name) => !capabilities.includes(name)))
-        return yield* denied;
-
-      const saved = yield* locate(target, "dispatch");
-      if (!saved || saved.session !== session || saved.submitted) return yield* uncertain;
-
-      const messages = yield* readHistory(target, session, "dispatch");
-      if (messages.length) return yield* uncertain;
-
-      yield* saved.store.claim(session, permit);
-
-      const receipt = yield* remote((signal) => {
+  /** Reauthorize at the transport boundary and require a receipt from the claimed session. */
+  const sendPrompt = Effect.fn(function* (target: Target, session: string, payload: string) {
+    const receipt = yield* remote(
+      /** Reauthorize dispatch and send the prompt with target metadata to the session. */
+      function sendSessionPrompt(signal) {
         authorize(target, "dispatch");
 
         return client.session.prompt(
-          { sessionID: session, text: payload, metadata: correlation(target) },
-          { signal },
+          {
+            sessionID: session,
+            text: payload,
+            metadata: correlation(target),
+          },
+          {
+            signal,
+          },
         );
-      });
-      if (!receipt?.id || receipt.sessionID !== session) return yield* uncertain;
+      },
+    );
+
+    /** The receipt lacks an identifier or does not match the requested session. */
+    function hasInvalidPromptReceipt() {
+      return !receipt?.id || receipt.sessionID !== session;
+    }
+
+    if (hasInvalidPromptReceipt()) {
+      return yield* uncertain;
+    }
+  });
+
+  return {
+    sessionActivity,
+    sendPrompt,
+  };
+}
+
+/** A running activity entry is provisional only while the matching outcome is absent. */
+export function isRunningWithoutOutcome(
+  activity:
+    /** The service currently lists this session as active. */
+    | Awaited<ReturnType<OpenCodeClient["session"]["active"]>>[string]
+    /** The service has no activity entry for the session. */
+    | undefined,
+  outcome?: string,
+) {
+  return activity?.type === "running" && !outcome;
+}
+
+/** The remote session is active without a final message. */
+export function runningObservation() {
+  return {
+    state: "running",
+  } as const;
+}
+
+/** No durable outcome agrees with the remote history yet. */
+export function unknownObservation() {
+  return {
+    state: "unknown",
+  } as const;
+}
+
+/** The last acknowledged exchange was interrupted. */
+function cancelledObservation() {
+  return {
+    state: "cancelled",
+  } as const;
+}
+
+/** No usable result was produced for the requested operation. */
+export function failedObservation() {
+  return {
+    state: "failed",
+  } as const;
+}
+
+/** Keep the session and last acknowledged message together as the completion reference. */
+function completedObservation(reference: string) {
+  return {
+    state: "completed",
+    reference,
+  } as const;
+}
+
+/** Translate an inactive, confirmed session's outcome into a runtime observation. */
+function settledObservation(session: string, result: NonNullable<ReturnType<typeof history>>) {
+  if (result.outcome === "interrupted") {
+    return cancelledObservation();
+  }
+
+  if (result.outcome === "failed") {
+    return failedObservation();
+  }
+
+  return completedObservation(`${session}:${result.ids.at(-1)}`);
+}
+
+/**
+ * Check the persisted submission fence against the requested session.
+ * @param saved Verified binding loaded for this operation.
+ * @param session Session about to receive the first prompt.
+ * @returns True only for the matching session before its submission claim.
+ */
+export function canSubmitSession(
+  saved: {
+    /** OpenCode session attached to the operation. */
+    readonly session: string;
+    /** A committed claim rules out another prompt, even after a lost reply. */
+    readonly submitted: boolean;
+  },
+  session: string,
+) {
+  return saved.session === session && !saved.submitted;
+}
+
+/** Build OpenCode runtime services for capability discovery, sessions, dispatch, observation, reconciliation, and cancellation. */
+function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
+  const assigned = assignment(options, sql);
+
+  const { client, check, authorize, create, locate, readHistory } = assigned;
+
+  const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
+
+  /** Report work status from session history, activity, and outcome; treat invalid records as uncertain. */
+  const observe = Effect.fn(function* ({ target, session }: Work) {
+    const saved = yield* locate(target, "observe");
+
+    if (!saved?.submitted) {
+      return yield* uncertain;
+    }
+
+    if (saved.session !== session) {
+      return yield* uncertain;
+    }
+
+    const messages = yield* readHistory(target, session, "observe");
+
+    const result = history(target, messages);
+    if (!result) {
+      return yield* uncertain;
+    }
+
+    const active = yield* sessionActivity();
+
+    if (isRunningWithoutOutcome(active[session], result.outcome)) {
+      return runningObservation();
+    }
+
+    /** An activity entry exists, history lacks an outcome, or session and history outcomes differ. */
+    const hasActivityOrUnconfirmedOutcome = () =>
+      active[session] !== undefined || !result.outcome || saved.outcome !== result.outcome;
+
+    if (hasActivityOrUnconfirmedOutcome()) {
+      return unknownObservation();
+    }
+
+    return settledObservation(session, result);
+  });
+
+  const dispatch = Dispatch.of({
+    /** Claim an empty, unsubmitted session, send the prompt, and verify its receipt. */
+    submit: Effect.fn(function* ({ target, session, payload, hard, enabled }) {
+      /** Flag an enabled capability the runtime does not advertise. */
+      function isUnsupportedCapability(name: string) {
+        return !capabilities.includes(name);
+      }
+
+      /** The request specifies hard requirements or enables an unsupported capability. */
+      function requestsHardOrUnsupportedCapabilities() {
+        return Object.keys(hard).length || enabled.some(isUnsupportedCapability);
+      }
+
+      if (requestsHardOrUnsupportedCapabilities()) {
+        return yield* denied;
+      }
+
+      const saved = yield* locate(target, "dispatch");
+
+      if (!saved) {
+        return yield* uncertain;
+      }
+
+      if (!canSubmitSession(saved, session)) {
+        return yield* uncertain;
+      }
+
+      const messages = yield* readHistory(target, session, "dispatch");
+      if (messages.length) {
+        return yield* uncertain;
+      }
+
+      yield* saved.store.claim(session, permit);
+
+      // A lost transport reply must not let a second submission claim the same session.
+      yield* sendPrompt(target, session, payload);
     }),
   });
 
+  /** Request interruption only for running sessions; report uncertainty if OpenCode does not confirm. */
   const cancel = Effect.fn(function* (work: Work) {
     const current = yield* observe(work);
-    if (current.state !== "running") return yield* uncertain;
+    if (current.state !== "running") {
+      return yield* uncertain;
+    }
 
-    const receipt = yield* remote((signal) => {
-      authorize(work.target, "requestCancellation");
+    const receipt = yield* remote(
+      /** Recheck cancellation permission before asking OpenCode to interrupt the session. */
+      function interruptSession(signal) {
+        authorize(work.target, "requestCancellation");
 
-      return client.session.interrupt({ sessionID: work.session }, { signal });
-    });
-    if (receipt?.interrupted !== true) return yield* uncertain;
+        return client.session.interrupt(
+          {
+            sessionID: work.session,
+          },
+          {
+            signal,
+          },
+        );
+      },
+    );
+    if (receipt?.interrupted !== true) {
+      return yield* uncertain;
+    }
 
     return "requested" as const;
   });
 
+  /** Return the target's verified session identifier or undefined when no record exists. */
+  function locateSession(target: Target) {
+    /** Extract the saved session identifier or return undefined without a record. */
+    function savedSessionId(value: Effect.Success<ReturnType<typeof locate>>) {
+      return value?.session;
+    }
+
+    return locate(target).pipe(Effect.map(savedSessionId));
+  }
+
   return Context.make(AgentRuntime, {
+    /** Verify phase access and project details, then report capabilities without hard requirements or estimates. */
     probe: (target, phase) =>
       check(target, phase).pipe(
-        Effect.as({ target, phase, capabilities, hard: {}, estimates: {} }),
+        Effect.as({
+          target,
+          phase,
+          capabilities,
+          hard: {},
+          estimates: {},
+        }),
       ),
   }).pipe(
     Context.add(Sessions, {
       create,
-      locate: (target) => locate(target).pipe(Effect.map((value) => value?.session)),
+
+      locate: locateSession,
     }),
     Context.add(Dispatch, dispatch),
-    Context.add(Observation, { observe }),
-    Context.add(Reconciliation, { reconcile: observe }),
-    Context.add(Cancellation, { cancel }),
+    Context.add(Observation, {
+      observe,
+    }),
+    Context.add(Reconciliation, {
+      reconcile: observe,
+    }),
+    Context.add(Cancellation, {
+      cancel,
+    }),
   );
 }
 
 /** Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction. */
 export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
-  return Layer.effectContext(
-    Effect.map(SqlClient.SqlClient, (sql) => adapter(options, sql, permit)),
-  );
+  /** Reuse one operation store for each acquired runtime. */
+  function bind(sql: SqlClient.SqlClient) {
+    return adapter(options, sql, permit);
+  }
+
+  return Layer.effectContext(Effect.map(SqlClient.SqlClient, bind));
 }

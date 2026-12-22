@@ -1,12 +1,87 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import { Effect, Redacted } from "effect";
+import { tcpPort } from "./local-fixture.ts";
 import type { LocalServer } from "./local-server.ts";
 
-export type Connection = Pick<LocalServer, "origin" | "token"> & { readonly socket?: string };
+/** Supply the local server's origin and token, plus an optional socket path. */
+export type Connection = Pick<
+  LocalServer,
+  /** Supply the local server's base URL for API requests. */
+  | "origin"
+  /** Supply the local server's bearer token to authenticate CLI requests. */
+  | "token"
+> & {
+  /** Callers may supply a socket path but cannot reassign it. */
+  readonly socket?: string;
+};
 
+/**
+ * Request termination on cleanup and wait for the child's output streams to close.
+ * @param child Process owned by this fixture.
+ * @param closed Close notification registered at launch, including any adapter-specific error handling.
+ * @returns A lazy finalizer that also waits for a child that has already exited.
+ */
+export function stopChild(child: ChildProcess, closed: Promise<unknown>) {
+  /** A signal can record termination even when there is no numeric exit code. */
+  function stillRunning() {
+    return child.exitCode === null && child.signalCode === null;
+  }
+
+  /** Check at release time because the child may have exited during the scenario. */
+  async function terminateAndDrain() {
+    if (stillRunning()) {
+      child.kill();
+    }
+
+    await closed;
+  }
+
+  return Effect.promise(terminateAndDrain);
+}
+
+/**
+ * Capture diagnostics until both child streams close, then project the result for this fixture.
+ * @param child Spawned process with a piped standard error stream.
+ * @param describe Adapter-specific shape for exit details and diagnostics.
+ * @returns One shared close promise; early process errors reject it.
+ */
+export function childExit<Report>(
+  child: ChildProcess & {
+    /** The fixture always requests a piped diagnostic stream. */
+    stderr: NodeJS.ReadableStream;
+  },
+  describe: (exit: Awaited<ReturnType<typeof once>>, diagnostics: string) => Report,
+) {
+  let diagnostics = "";
+
+  /** Collect each UTF-8 diagnostic exactly once, in arrival order. */
+  function appendDiagnostics(chunk: string) {
+    diagnostics += chunk;
+  }
+
+  /** Read the accumulated diagnostics only after the streams have closed. */
+  function describeExit(exit: Awaited<ReturnType<typeof once>>) {
+    return describe(exit, diagnostics);
+  }
+
+  child.stderr.setEncoding("utf8").on("data", appendDiagnostics);
+
+  return once(child, "close").then(describeExit);
+}
+
+/** Return the CLI exit status and the complete standard error stream. */
+function cliExitDetails([code, signal]: Awaited<ReturnType<typeof once>>, stderr: string) {
+  return {
+    code,
+    signal,
+    stderr,
+  };
+}
+
+/** Launch the CLI with only session environment variables and a 15-second timeout. */
 function launch({ origin, token, socket }: Connection, args: string[]) {
   const child = spawn(process.execPath, ["api/cli.ts", ...args], {
     env: {
@@ -18,91 +93,182 @@ function launch({ origin, token, socket }: Connection, args: string[]) {
     timeout: 15000,
   });
 
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-    stderr += chunk;
-  });
+  const lines = createInterface({
+    input: child.stdout,
+  })[Symbol.asyncIterator]();
 
-  const closed = once(child, "close").then(([code, signal]) => ({ code, signal, stderr }));
+  const closed = childExit(child, cliExitDetails);
 
   return {
-    next: Effect.promise(async (): Promise<unknown> => {
-      const line = await lines.next();
-      return line.done ? undefined : JSON.parse(line.value);
-    }),
-    remaining: Effect.promise(async () => {
-      const remaining = [];
-      for await (const line of lines) remaining.push(line);
+    next: Effect.promise(
+      /** Parse the next JSON line, rejecting malformed input and returning undefined at end. */
+      async function readNextJsonLine(): Promise<unknown> {
+        const line = await lines.next();
 
-      return remaining;
-    }),
-    exit: Effect.promise(() => closed),
-    stop: Effect.promise(async () => {
-      if (child.exitCode === null && child.signalCode === null) child.kill();
-      await closed;
-    }),
+        return line.done ? undefined : JSON.parse(line.value);
+      },
+    ),
+    remaining: Effect.promise(
+      /** Collect all unread output lines in order without parsing them. */
+      async function collectRemainingLines() {
+        const remaining = [];
+
+        for await (const line of lines) {
+          remaining.push(line);
+        }
+
+        return remaining;
+      },
+    ),
+    exit: Effect.promise(
+      /** Wait for the CLI to close and return its exit details. */
+      function awaitCliExit() {
+        return closed;
+      },
+    ),
+    stop: stopChild(child, closed),
   };
 }
 
 /** Run the real CLI with only this session in its environment, terminating it on scope exit. */
 export function terminal(server: Connection, args: string[]) {
   return Effect.acquireRelease(
-    Effect.sync(() => launch(server, args)),
-    (child) => child.stop,
+    Effect.sync(
+      /** Start the CLI with the supplied server connection and arguments. */
+      function launchSessionCli() {
+        return launch(server, args);
+      },
+    ),
+
+    /** Stop the CLI and await closure when the terminal scope ends. */
+    function releaseTerminal(child) {
+      return child.stop;
+    },
   );
 }
 
+/** Create an interruptible relay that drops the first HTTP 200 start receipt. */
 function interruptedRelay(server: LocalServer) {
+  /** Ignore disconnection requests until the relay forwards a response. */
   let cut = () => {};
+
   let loseReceipt = true;
   const host = new URL(server.origin).host;
 
-  function forward(path: string | undefined, response: IncomingMessage, outgoing: ServerResponse) {
-    response.on("error", () => outgoing.destroy());
+  /** Drop the first HTTP 200 start response; forward others, defaulting missing statuses to 500. */
+  function forward(
+    path:
+      /** Supply the request path so the relay can recognize start responses. */
+      | string
+      /** An absent request path cannot match the start endpoint. */
+      | undefined,
+    response: IncomingMessage,
+    outgoing: ServerResponse,
+  ) {
+    response.on(
+      "error",
+      /** Disconnect the client if the upstream response fails. */
+      function abortOnResponseError() {
+        return outgoing.destroy();
+      },
+    );
 
     // Observe the committed receipt upstream but lose it before the CLI reads any bytes.
-    if (loseReceipt && path === "/v1/start" && response.statusCode === 200) {
+
+    /** The relay receives its first HTTP 200 response for the exact start path. */
+    function isFirstSuccessfulStartResponse() {
+      return loseReceipt && path === "/v1/start" && response.statusCode === 200;
+    }
+
+    if (isFirstSuccessfulStartResponse()) {
       loseReceipt = false;
+
       outgoing.destroy();
+
       return;
     }
 
-    cut = () => outgoing.destroy();
+    cut =
+      /** Disconnect the client receiving this forwarded response. */
+      function cutForwardedResponse() {
+        return outgoing.destroy();
+      };
+
     outgoing.writeHead(response.statusCode ?? 500, response.headers);
+
     response.pipe(outgoing);
   }
 
-  const relay = createServer((incoming, outgoing) => {
-    const headers = { ...incoming.headers, host };
-    const upstream = request(server.origin + incoming.url, { headers, method: incoming.method });
+  const relay = createServer(
+    /** Forward the request to the local server, replacing the host header. */
+    function relayClientRequest(incoming, outgoing) {
+      const headers = {
+        ...incoming.headers,
+        host,
+      };
 
-    upstream.on("error", () => outgoing.destroy());
-    outgoing.on("close", () => upstream.destroy());
-    upstream.on("response", (response) => forward(incoming.url, response, outgoing));
+      const upstream = request(server.origin + incoming.url, {
+        headers,
+        method: incoming.method,
+      });
 
-    incoming.pipe(upstream);
-  });
+      upstream.on(
+        "error",
+        /** Disconnect the client if the upstream request fails. */
+        function abortOnRequestError() {
+          return outgoing.destroy();
+        },
+      );
 
-  return { relay, cut: () => cut(), lostReceipt: () => !loseReceipt };
+      outgoing.on(
+        "close",
+        /** Terminate the upstream request when the outgoing response closes. */
+        function closeUpstreamRequest() {
+          return upstream.destroy();
+        },
+      );
+
+      upstream.on(
+        "response",
+        /** Pass the upstream response and original request URL to the forwarding function. */
+        function routeUpstreamResponse(response) {
+          return forward(incoming.url, response, outgoing);
+        },
+      );
+
+      incoming.pipe(upstream);
+    },
+  );
+
+  return {
+    relay,
+    /** Disconnect the client receiving the most recently forwarded response, if any. */
+    cut: () => cut(),
+    /** Report whether the relay has already dropped the first start receipt. */
+    lostReceipt: () => !loseReceipt,
+  };
 }
 
+/** Return a loopback relay with the server's token or fail without a TCP address. */
 async function interruptible(server: LocalServer) {
   const { relay, cut, lostReceipt } = interruptedRelay(server);
 
   relay.listen(0, "127.0.0.1");
+
   await once(relay, "listening");
 
-  const address = relay.address();
-  if (!address || typeof address === "string") throw Error("No TCP address");
+  const port = tcpPort(relay.address());
 
   return {
-    origin: `http://127.0.0.1:${address.port}`,
+    origin: `http://127.0.0.1:${port}`,
     token: server.token,
     cut,
     lostReceipt,
+
+    /** Stop the relay listener and close all its connections. */
     close() {
       relay.close();
+
       relay.closeAllConnections();
     },
   };
@@ -111,7 +277,16 @@ async function interruptible(server: LocalServer) {
 /** Cut the client connection without changing server grants or journal contents. */
 export function interruptedConnection(server: LocalServer) {
   return Effect.acquireRelease(
-    Effect.promise(() => interruptible(server)),
-    (relay) => Effect.sync(relay.close),
+    Effect.promise(
+      /** Start an interruptible loopback relay for the supplied local server. */
+      function openInterruptibleRelay() {
+        return interruptible(server);
+      },
+    ),
+
+    /** Close the relay and its connections when the scope ends. */
+    function closeScopedRelay(relay) {
+      return Effect.sync(relay.close);
+    },
   );
 }

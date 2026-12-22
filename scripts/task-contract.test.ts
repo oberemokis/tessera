@@ -12,144 +12,250 @@ import {
   resolveReport,
 } from "./task-contract.ts";
 
+/** Parse JSON relative to the task documentation directory, propagating read and parse errors. */
 const read = (path: string): unknown => JSON.parse(readFileSync(`docs/tasks/${path}.json`, "utf8"));
+
 const source = Schema.decodeUnknownSync(Backlog)(read("backlog"));
+
 const mapping = Schema.decodeUnknownSync(IssueMap)(read("github-issues"));
 
-const tasks = source.tasks.slice(0, 3).map((t) => ({ ...t, evidence: [] }));
-const map = { ...mapping, issues: mapping.issues.slice(0, 3) };
-const pageInfo = { hasNextPage: false };
+/** Copy the first three backlog tasks and clear their evidence. */
+function prepareTasksWithoutEvidence() {
+  const firstTasks = source.tasks.slice(0, 3);
 
-function fixture() {
-  return map.issues.map((i) => ({
-    number: i.number,
-    state: "OPEN" as const,
-    body: `<!-- tessera-plan:${i.id} -->`,
-    milestone: {
-      number: 1,
-    },
-    labels: { nodes: [{ name: "scope:planned" }], pageInfo },
-    blockedBy: { nodes: i.number === 1 ? [] : [{ number: i.number - 1 }], pageInfo },
-    subIssues: { nodes: Array<{ number: number }>(), pageInfo },
-  }));
+  /** Return a task copy with an empty evidence list. */
+  function copyTaskWithoutEvidence(t: NonNullable<typeof firstTasks>[number]) {
+    return {
+      ...t,
+      evidence: [],
+    };
+  }
+
+  return firstTasks.map(copyTaskWithoutEvidence);
 }
 
+const tasks = prepareTasksWithoutEvidence();
+
+const map = {
+  ...mapping,
+  issues: mapping.issues.slice(0, 3),
+};
+
+const pageInfo = {
+  hasNextPage: false,
+};
+
+/** Build open planned issues with dependencies on preceding issue numbers. */
+function fixture() {
+  /** Create an open issue with its task marker, planned label, and no subissues. */
+  function buildPlannedIssue(i: NonNullable<typeof map.issues>[number]) {
+    return {
+      number: i.number,
+      state: "OPEN" as const,
+      body: `<!-- tessera-plan:${i.id} -->`,
+      milestone: {
+        number: 1,
+      },
+      labels: {
+        nodes: [
+          {
+            name: "scope:planned",
+          },
+        ],
+        pageInfo,
+      },
+      blockedBy: {
+        nodes:
+          i.number === 1
+            ? []
+            : [
+                {
+                  number: i.number - 1,
+                },
+              ],
+        pageInfo,
+      },
+      subIssues: {
+        nodes: Array<{
+          /** Supply the GitHub issue number for each subissue. */
+          number: number;
+        }>(),
+        pageInfo,
+      },
+    };
+  }
+
+  return map.issues.map(buildPlannedIssue);
+}
+
+/** Build completion scenarios or throw if the first task or issue is missing. */
 function firstTaskFixture() {
   const [first, ...rest] = tasks;
-  if (!first) throw Error("Missing first task");
+  if (!first) {
+    throw Error("Missing first task");
+  }
 
   const live = fixture();
-  const issue = live[0];
-  if (!issue) throw Error("Missing first issue");
 
-  const closed = [{ ...issue, state: "CLOSED" as const }, ...live.slice(1)];
+  const issue = live[0];
+  if (!issue) {
+    throw Error("Missing first issue");
+  }
+
+  const closed = [
+    {
+      ...issue,
+      state: "CLOSED" as const,
+    },
+    ...live.slice(1),
+  ];
+
   const revision = "a".repeat(40);
 
-  const completed = {
-    ...first,
-    verified_revision: revision,
-    completion_report: "docs/reports.json#/A-01/01",
-    evidence: first.acceptance_ids.map((acceptance_id) => ({
+  /** Link a passing criterion to the verified revision and completion report. */
+  function recordCriterionPass(acceptance_id: string) {
+    return {
       acceptance_id,
       revision,
       result: "pass" as const,
       check: "fixture",
       artifact: "docs/reports.json#/A-01/01",
-    })),
+    };
+  }
+
+  /** Generate passing evidence for every acceptance criterion of the first task. */
+  function buildPassingCriterionEvidence(criteria: readonly string[]) {
+    return criteria.map(recordCriterionPass);
+  }
+
+  const completed = {
+    ...first,
+    verified_revision: revision,
+    completion_report: "docs/reports.json#/A-01/01",
+    evidence: buildPassingCriterionEvidence(first.acceptance_ids),
   };
 
-  return { first, rest, live, issue, closed, completed };
+  return {
+    first,
+    rest,
+    live,
+    issue,
+    closed,
+    completed,
+  };
 }
 
-test("a stale pass or closed issue cannot authorize a dependent task", () => {
-  const { rest, closed, completed } = firstTaskFixture();
+test(
+  "a stale pass or closed issue cannot authorize a dependent task",
+  /** A closed prerequisite unlocks dependent work only with current passing evidence. */
+  function requireCurrentPrerequisiteEvidence() {
+    const { rest, closed, completed } = firstTaskFixture();
 
-  expect(nextTask(tasks, map, closed).state).toBe("blocked");
-  expect(
-    nextTask([{ ...completed, verified_revision: "b".repeat(40) }, ...rest], map, closed).state,
-  ).toBe("blocked");
-  expect(nextTask([completed, ...rest], map, closed)).toMatchObject({ id: "A-02" });
-});
+    expectClosureAloneInsufficient(nextTask(tasks, map, closed).state, "blocked");
 
-test("resume the active claim before selecting another task", () => {
-  const { rest, live, issue, completed } = firstTaskFixture();
+    expectStaleEvidenceBlocked(
+      nextTask(
+        [
+          {
+            ...completed,
+            verified_revision: "b".repeat(40),
+          },
+          ...rest,
+        ],
+        map,
+        closed,
+      ).state,
+      "blocked",
+    );
 
-  issue.labels.nodes.push({ name: "status:active" });
+    expectSecondTaskSelected(nextTask([completed, ...rest], map, closed), {
+      id: "A-02",
+    });
+  },
+);
 
-  expect(nextTask([completed, ...rest], map, live)).toMatchObject({ state: "resume", id: "A-01" });
-});
+/** Closing the prerequisite issue alone leaves dependent work blocked. */
+function expectClosureAloneInsufficient(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
-test("validate the report path and exclude evidence from the contract digest", () => {
-  const { first, rest, completed } = firstTaskFixture();
+/** A revision mismatch keeps the dependent task blocked despite passing evidence. */
+function expectStaleEvidenceBlocked(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
-  expect(() => validate([{ ...completed, completion_report: "core/" }, ...rest], map)).toThrow(
-    /report/,
-  );
+/** Closing A-01 with matching evidence makes A-02 the next task. */
+function expectSecondTaskSelected(observed: ReturnType<typeof nextTask>, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
 
-  expect(contractText({ ...source, tasks: [first] })).toBe(
-    contractText({ ...source, tasks: [completed] }),
-  );
-  expect(contractText({ ...source, tasks: [first] })).not.toBe(
-    contractText({ ...source, tasks: [{ ...first, title: "Changed" }] }),
-  );
-});
+test(
+  "resume the active claim before selecting another task",
+  /** An active claim takes priority over selecting a new task. */
+  function resumeActiveClaimFirst() {
+    const { rest, live, issue, completed } = firstTaskFixture();
 
-test("a live proposal cannot be a release prerequisite", () => {
-  const live = fixture();
-  live[0]?.blockedBy.nodes.push({ number: 3 });
-  const proposed = { scope: "proposal" as const };
+    issue.labels.nodes.push({
+      name: "status:active",
+    });
 
-  expect(() =>
-    nextTask(
-      tasks.map((t) => (t.id === "A-03" ? { ...t, ...proposed } : t)),
-      { ...map, issues: map.issues.map((i) => (i.number === 3 ? { ...i, ...proposed } : i)) },
-      live,
-    ),
-  ).toThrow(/Proposal/);
-});
-test("use live dependencies, skip a blocked task and resume a claim", () => {
-  const live = fixture();
-  live[0]?.labels.nodes.push({ name: "status:blocked" });
-  live[2]?.blockedBy.nodes.pop();
-  live[2]?.labels.nodes.push({ name: "status:active" });
+    expectFirstTaskResumed(nextTask([completed, ...rest], map, live), {
+      state: "resume",
+      id: "A-01",
+    });
+  },
+);
 
-  expect(nextTask(tasks, map, live)).toMatchObject({ state: "resume", id: "A-03" });
-});
+/** Task selection resumes the active claim on A-01 despite its completion evidence. */
+function expectFirstTaskResumed(observed: ReturnType<typeof nextTask>, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
 
-test("reject a parent completion cycle or mismatched task IDs", () => {
-  const live = fixture();
-  live[0]?.subIssues.nodes.push({ number: 2 });
+test(
+  "validate the report path and exclude evidence from the contract digest",
+  /** Validation rejects invalid report paths, and contract text reflects titles but not evidence. */
+  function validateReportsAndContractText() {
+    const { first, rest, completed } = firstTaskFixture();
 
-  expect(() => nextTask(tasks, map, live)).toThrow(/cycle/);
-  expect(() => validate(tasks, { ...map, issues: map.issues.slice(1) })).toThrow(/mapping/);
-});
+    /** Validate a completed task that points to a directory instead of a report. */
+    function validateDirectoryAsReport() {
+      return validate(
+        [
+          {
+            ...completed,
+            completion_report: "core/",
+          },
+          ...rest,
+        ],
+        map,
+      );
+    }
 
-test("a report must match the selected version, revision and every criterion", () => {
-  const reports = Schema.decodeUnknownSync(Reports)(read("../reports"));
-  const first = source.tasks[0];
-  const original = resolveReport(first, reports);
+    expectContractError(Result.try(validateDirectoryAsReport), /report/);
 
-  const pointer = "docs/reports.json#/A-01/02";
-  const retry = {
-    ...first,
-    completion_report: pointer,
-    evidence: first.evidence.map((e) => ({ ...e, artifact: pointer })),
-  };
+    const original = contractText({
+      ...source,
+      tasks: [first],
+    });
 
-  expect(() => resolveReport(retry, reports)).toThrow(/report/);
+    const withEvidence = contractText({
+      ...source,
+      tasks: [completed],
+    });
 
-  const withRetry = (report: typeof original) => ({ "A-01": { "01": original, "02": report } });
+    const retitled = contractText({
+      ...source,
+      tasks: [
+        {
+          ...first,
+          title: "Changed",
+        },
+      ],
+    });
 
-  expect(() => resolveReport(retry, withRetry({ ...original, revision: "b".repeat(40) }))).toThrow(
-    /report/,
-  );
-  expect(() => resolveReport(retry, withRetry({ ...original, criteria: {} }))).toThrow(/report/);
-  expect(() => resolveReport({ ...retry, evidence: first.evidence }, withRetry(original))).toThrow(
-    /report/,
-  );
-
-  expect(resolveReport(retry, withRetry({ ...original, title: "Retry" })).title).toBe("Retry");
-});
+    expectOnlyTitleChangesContract(withEvidence, retitled, original);
+  },
+);
 
 /**
  * Require a task contract failure with the specified diagnostic.
@@ -164,6 +270,226 @@ function expectContractError(observed: Result.Result<unknown, unknown>, expected
       message: expect.stringMatching(expected),
     },
   });
+}
+
+/** The title contributes to the digest input; completion evidence does not. */
+function expectOnlyTitleChangesContract(withEvidence: string, retitled: string, original: string) {
+  expect(withEvidence).toBe(original);
+  expect(retitled).not.toBe(original);
+}
+
+test(
+  "a live proposal cannot be a release prerequisite",
+  /** Task selection rejects a live release dependency on a proposal. */
+  function rejectProposalPrerequisite() {
+    const live = fixture();
+
+    live[0]?.blockedBy.nodes.push({
+      number: 3,
+    });
+
+    /** Place a task or its issue mapping outside the planned queue. */
+    function asProposal<Entry extends object>(entry: Entry) {
+      return {
+        ...entry,
+        scope: "proposal" as const,
+      };
+    }
+
+    /** Attempt selection with proposed task A-03 blocking A-01 through live issue dependencies. */
+    function selectWithProposalBlocker() {
+      /** Assign proposal scope to A-03 and leave all other tasks unchanged. */
+      function markThirdTaskProposed(t: NonNullable<typeof tasks>[number]) {
+        return t.id === "A-03" ? asProposal(t) : t;
+      }
+
+      /** Assign proposal scope to the task corresponding to the new dependency. */
+      function proposeThirdTask() {
+        return tasks.map(markThirdTaskProposed);
+      }
+
+      /** Assign proposal scope to issue 3 and leave other mappings unchanged. */
+      function markThirdIssueProposed(i: NonNullable<typeof map.issues>[number]) {
+        return i.number === 3 ? asProposal(i) : i;
+      }
+
+      /** Rebuild the issue mapping with issue 3 marked as a proposal. */
+      function alignProposalIssueMapping() {
+        return map.issues.map(markThirdIssueProposed);
+      }
+
+      return nextTask(
+        proposeThirdTask(),
+        {
+          ...map,
+          issues: alignProposalIssueMapping(),
+        },
+        live,
+      );
+    }
+
+    expectContractError(Result.try(selectWithProposalBlocker), /Proposal/);
+  },
+);
+
+test(
+  "use live dependencies, skip a blocked task and resume a claim",
+  /** Task selection follows live dependencies, skips blocked work, and resumes the active claim. */
+  function resumeUnblockedClaim() {
+    const live = fixture();
+
+    live[0]?.labels.nodes.push({
+      name: "status:blocked",
+    });
+
+    live[2]?.blockedBy.nodes.pop();
+
+    live[2]?.labels.nodes.push({
+      name: "status:active",
+    });
+
+    expectThirdTaskResumed(nextTask(tasks, map, live), {
+      state: "resume",
+      id: "A-03",
+    });
+  },
+);
+
+/** Removing A-03's live dependency lets its active claim resume while A-01 remains blocked. */
+function expectThirdTaskResumed(observed: ReturnType<typeof nextTask>, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test(
+  "reject a parent completion cycle or mismatched task IDs",
+  /** Task selection rejects completion cycles, and validation rejects incomplete issue mappings. */
+  function rejectCyclesAndMappingGaps() {
+    const live = fixture();
+
+    live[0]?.subIssues.nodes.push({
+      number: 2,
+    });
+
+    /** Attempt task selection with issue 1 blocking its own subissue, issue 2. */
+    function selectWithCompletionCycle() {
+      return nextTask(tasks, map, live);
+    }
+
+    expectContractError(Result.try(selectWithCompletionCycle), /cycle/);
+
+    /** Validate all three tasks after removing the first issue mapping. */
+    function validateIncompleteIssueMap() {
+      return validate(tasks, {
+        ...map,
+        issues: map.issues.slice(1),
+      });
+    }
+
+    expectContractError(Result.try(validateIncompleteIssueMap), /mapping/);
+  },
+);
+
+test(
+  "a report must match the selected version, revision and every criterion",
+  /** Report resolution requires the selected version, matching revision, and evidence for every criterion. */
+  function requireMatchingCompletionReport() {
+    const reports = Schema.decodeUnknownSync(Reports)(read("../reports"));
+
+    const first = source.tasks[0];
+
+    const original = resolveReport(first, reports);
+
+    const pointer = "docs/reports.json#/A-01/02";
+
+    /** Copy one evidence record and replace its artifact reference with the retry report. */
+    function linkEvidenceToRetry(e: NonNullable<typeof first.evidence>[number]) {
+      return {
+        ...e,
+        artifact: pointer,
+      };
+    }
+
+    /** Point all evidence for the first task to report version 02. */
+    function retargetRetryEvidence() {
+      return first.evidence.map(linkEvidenceToRetry);
+    }
+
+    const retry = {
+      ...first,
+      completion_report: pointer,
+      evidence: retargetRetryEvidence(),
+    };
+
+    /** Look up A-01 report version 02 in the original report collection. */
+    function findRetryInOriginalReports() {
+      return resolveReport(retry, reports);
+    }
+
+    expectContractError(Result.try(findRetryInOriginalReports), /report/);
+
+    /** Pair A-01's original version 01 with the supplied report as version 02. */
+    const withRetry = (report: typeof original) => ({
+      "A-01": {
+        "01": original,
+        "02": report,
+      },
+    });
+
+    /** Attempt to resolve report version 02 after replacing its revision. */
+    function resolveRetryWithDifferentRevision() {
+      return resolveReport(
+        retry,
+        withRetry({
+          ...original,
+          revision: "b".repeat(40),
+        }),
+      );
+    }
+
+    expectContractError(Result.try(resolveRetryWithDifferentRevision), /report/);
+
+    /** Attempt to resolve report version 02 with no recorded criteria. */
+    function resolveReportWithoutCriteria() {
+      return resolveReport(
+        retry,
+        withRetry({
+          ...original,
+          criteria: {},
+        }),
+      );
+    }
+
+    expectContractError(Result.try(resolveReportWithoutCriteria), /report/);
+
+    /** Try resolving version 02 while retaining evidence references to the original report. */
+    function resolveRetryWithOriginalEvidence() {
+      return resolveReport(
+        {
+          ...retry,
+          evidence: first.evidence,
+        },
+        withRetry(original),
+      );
+    }
+
+    expectContractError(Result.try(resolveRetryWithOriginalEvidence), /report/);
+
+    expectRetryReportTitle(
+      resolveReport(
+        retry,
+        withRetry({
+          ...original,
+          title: "Retry",
+        }),
+      ).title,
+      "Retry",
+    );
+  },
+);
+
+/** Report resolution returns the title Retry from A-01 version 02. */
+function expectRetryReportTitle(observed: string, expected: string) {
+  expect(observed).toBe(expected);
 }
 
 /** Observe selection without making a claim or relying on the full result shape. */

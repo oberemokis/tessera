@@ -1,64 +1,180 @@
 import { isDeepStrictEqual } from "node:util";
-import { Schema as S } from "effect";
+import { Predicate, Schema as S } from "effect";
 
+/** Supply an identifier containing at least one non-whitespace character. */
 const Id = S.String.check(S.isPattern(/\S/u));
+
+/** Supply exactly 64 lowercase hexadecimal digits for the digest. */
 const Digest = S.String.check(S.isPattern(/^[a-f0-9]{64}$/u));
-const Candidate = S.Struct({ project: Id, revision: Id, inputs: Digest });
-const Artifact = S.Struct({ ownerId: Id, digest: Digest });
-const Failure = S.Struct({ path: S.NonEmptyArray(Id), required: S.Boolean, code: Id });
-const Measurement = S.Struct({ metric: Id, value: S.Finite });
+
+/** Identify the candidate by project, revision, and input digest. */
+const Candidate = S.Struct({
+  /** Supply the nonblank identifier for the candidate's project. */
+  project: Id,
+  /** Identify the candidate's revision with a nonblank string. */
+  revision: Id,
+  /** Supply the candidate's input digest as 64 lowercase hexadecimal digits. */
+  inputs: Digest,
+});
+
+/** Identify an artifact by its owner and digest. */
+const Artifact = S.Struct({
+  /** Supply the artifact owner's nonblank identifier. */
+  ownerId: Id,
+  /** Supply the artifact digest as 64 lowercase hexadecimal digits. */
+  digest: Digest,
+});
+
+/** Describe a failure with its path, required status, and code. */
+const Failure = S.Struct({
+  /** Supply a failure path containing one or more nonblank identifiers. */
+  path: S.NonEmptyArray(Id),
+  /** Indicate whether the failure affects a required item. */
+  required: S.Boolean,
+  /** Supply a nonblank code identifying the failure. */
+  code: Id,
+});
+
+/** Pair a metric identifier with a finite numeric reading. */
+const Measurement = S.Struct({
+  /** Name the measured metric with a nonblank identifier. */
+  metric: Id,
+  /** Supply a finite number as the measured value. */
+  value: S.Finite,
+});
 
 /** Tool, trials and optional measurement required for one criterion. */
 export const Criterion = S.Struct({
+  /** Give the criterion a nonblank identifier unique within the evaluation. */
   id: Id,
+
+  /** Supply the nonblank identifier of the tool this criterion requires. */
   tool: Id,
+
+  /** List one or more distinct, nonblank trial identifiers. */
   trials: S.NonEmptyArray(Id).check(S.isUnique()),
+
+  /** Supply the required metric identifier or null to require no measurement. */
   metric: S.NullOr(Id),
 });
 
+/** Describe a candidate trial's source, command, outcomes, failures, and any measurement or report. */
 const Observation = S.Struct({
+  /** Identify the observed candidate by project, revision, and input digest. */
   candidate: Candidate,
+
+  /** Supply the nonblank identifier of the criterion under evaluation. */
   criterion: Id,
+
+  /** Supply the nonblank tool identifier for this observation. */
   tool: Id,
+
+  /** Supply the nonblank identifier for the observed trial. */
   trial: Id,
+
+  /** Reuse a nonblank observation identifier only for identical records. */
   observation: Id,
-  source: S.Literals(["fresh", "model", "cache"]),
+
+  /** Specify whether the observation comes from fresh execution, a model, or a cache. */
+  source: S.Literals([
+    /** Fresh observations can affect verdicts when they match the candidate and plan. */
+    "fresh",
+    /** The evaluator retains model-generated observations but excludes them from verdicts. */
+    "model",
+    /** The evaluator retains cached observations but excludes them from verdicts. */
+    "cache",
+  ]),
+
+  /** Supply the command as a list of one or more strings. */
   command: S.NonEmptyArray(S.String),
-  operation: S.Literals(["completed", "failed"]),
-  check: S.Literals(["passed", "failed", "skipped", "inconclusive"]),
+
+  /** Indicate whether the operation completed or failed independently of the check outcome. */
+  operation: S.Literals([
+    /** A completed operation lets the evaluator consider the reported check outcome. */
+    "completed",
+    /** A failed operation makes the observation inconclusive regardless of the check. */
+    "failed",
+  ]),
+
+  /** Report a pass, failure, skip, or inconclusive outcome for the check. */
+  check: S.Literals([
+    /** A supported pass can provide the retained sample for its trial. */
+    "passed",
+    /** A failed check overrides other outcomes after operation completion and report verification. */
+    "failed",
+    /** A completed operation preserves a skipped check even without a verified report. */
+    "skipped",
+    /** An inconclusive check establishes neither a pass nor a failure. */
+    "inconclusive",
+  ]),
+
+  /** Supply zero or more failures associated with this observation. */
   failures: S.Array(Failure),
+
+  /** Supply a metric and finite value, or null for no measurement. */
   measurement: S.NullOr(Measurement),
+
+  /** Identify the report by owner and digest, or supply null. */
   report: S.NullOr(Artifact),
 });
 
 /** Trusted plan, harness observations and current verified report identities. */
 export const Evaluation = S.Struct({
+  /** Specify the candidate that observations must match to influence verdicts. */
   candidate: Candidate,
+
+  /** Supply at least one criterion and use distinct criterion identifiers. */
   criteria: S.NonEmptyArray(Criterion),
+
+  /** List currently verified reports by owner identifier and digest. */
   verified: S.Array(Artifact),
+
+  /** Supply zero or more trial observations from the evaluation harness. */
   records: S.Array(Observation),
 });
-const decode = S.decodeUnknownSync(Evaluation, { onExcessProperty: "error" });
 
+/** Reject malformed or extended evaluation evidence before resolving references. */
+const decode = S.decodeUnknownSync(Evaluation, {
+  onExcessProperty: "error",
+});
+
+/** An observation captures a candidate trial's tool, command, source, outcomes, and evidence. */
 type RecordEntry = typeof Observation.Type;
+
+/** A criterion plan specifies its identifier, tool, required trials, and optional metric. */
 type Plan = typeof Criterion.Type;
+
+/** An evaluation request supplies the candidate, criteria, verified reports, and observations. */
 type Request = typeof Evaluation.Type;
+
+/** A check status indicates a pass, failure, skip, or inconclusive outcome. */
 type Status = RecordEntry["check"];
 
 /** Sample IDs point to the retained observations, including their raw measurements. */
 export type Verdict = {
+  /** Read the identifier of the criterion this verdict assesses. */
   readonly criterion: string;
+
+  /** Read the criterion's overall pass, failure, skip, or inconclusive outcome. */
   readonly status: Status;
+
+  /** The verdict lists each trial's first supported passing observation ID in encounter order. */
   readonly samples: readonly string[];
 };
 
+/** Preserve first-seen order, merge identical repeats, and reject conflicting records sharing an observation ID. */
 function replay(entries: Request["records"]) {
   const observations = new Map<string, RecordEntry>();
 
   for (const entry of entries) {
     const previous = observations.get(entry.observation);
 
-    if (previous && !isDeepStrictEqual(previous, entry)) {
+    /** An earlier record shares this observation ID but differs in content. */
+    function hasConflictingObservationId() {
+      return previous && !isDeepStrictEqual(previous, entry);
+    }
+
+    if (hasConflictingObservationId()) {
       throw new Error("Conflicting observation identity");
     }
 
@@ -68,6 +184,7 @@ function replay(entries: Request["records"]) {
   return [...observations.values()];
 }
 
+/** Match only fresh observations against the candidate, criterion, required tool, and planned trials. */
 function matches(entry: RecordEntry, plan: Plan, candidate: Request["candidate"]) {
   return (
     entry.source === "fresh" &&
@@ -78,32 +195,83 @@ function matches(entry: RecordEntry, plan: Plan, candidate: Request["candidate"]
   );
 }
 
+/** Keep the reported outcome when operation and evidence support it; otherwise return inconclusive. */
 function supported(entry: RecordEntry, plan: Plan, verified: Request["verified"]): Status {
-  if (entry.operation !== "completed") return "inconclusive";
-  if (entry.check === "skipped") return "skipped";
+  if (entry.operation !== "completed") {
+    return "inconclusive";
+  }
 
-  const available = verified.some((ref) => isDeepStrictEqual(ref, entry.report));
-  if (!available) return "inconclusive";
+  if (entry.check === "skipped") {
+    return "skipped";
+  }
+
+  /** Compare this verified artifact's owner and digest with the observation's report. */
+  function matchesObservationReport(ref: NonNullable<typeof verified>[number]) {
+    return isDeepStrictEqual(ref, entry.report);
+  }
+
+  /** Determine whether any verified artifact matches the observation's report by owner and digest. */
+  function hasVerifiedReportMatch() {
+    return verified.some(matchesObservationReport);
+  }
+
+  const available = hasVerifiedReportMatch();
+  if (!available) {
+    return "inconclusive";
+  }
 
   // A failed assertion is still a failure even if another read was incomplete.
-  if (entry.check === "failed") return "failed";
-  if (entry.failures.some((f) => f.required)) return "inconclusive";
-  if (plan.metric !== null && entry.measurement?.metric !== plan.metric) return "inconclusive";
+  if (entry.check === "failed") {
+    return "failed";
+  }
+
+  /** Return whether this failure concerns a required item. */
+  function isRequiredFailure(f: NonNullable<typeof entry.failures>[number]) {
+    return f.required;
+  }
+
+  /** Check whether a required operation failed. */
+  function failedRequiredCheck() {
+    return entry.failures.some(isRequiredFailure);
+  }
+
+  if (failedRequiredCheck()) {
+    return "inconclusive";
+  }
+
+  /** The plan requires a metric, but the observation reports another or none. */
+  function lacksRequiredMetric() {
+    return plan.metric !== null && entry.measurement?.metric !== plan.metric;
+  }
+
+  if (lacksRequiredMetric()) {
+    return "inconclusive";
+  }
 
   return entry.check;
 }
 
+/** Compute one criterion's verdict and retain each trial's first supported passing observation ID. */
 function assess(plan: Plan, request: Request, records: readonly RecordEntry[]): Verdict {
   const samples = new Map<string, string>();
+
   const outcomes = new Set<Status>();
 
   for (const entry of records) {
-    if (!matches(entry, plan, request.candidate)) continue;
+    if (!matches(entry, plan, request.candidate)) {
+      continue;
+    }
 
     const status = supported(entry, plan, request.verified);
+
     outcomes.add(status);
 
-    if (status === "passed" && !samples.has(entry.trial)) {
+    /** The observation earns a supported pass and its trial lacks a retained sample. */
+    function passesUnsampledTrial() {
+      return status === "passed" && !samples.has(entry.trial);
+    }
+
+    if (passesUnsampledTrial()) {
       samples.set(entry.trial, entry.observation);
     }
   }
@@ -115,17 +283,34 @@ function assess(plan: Plan, request: Request, records: readonly RecordEntry[]): 
   };
 }
 
+/** Prioritize failures, then passes covering every trial, then skips alone; otherwise return inconclusive. */
 function combine(outcomes: Set<Status>, complete: boolean): Status {
-  if (outcomes.has("failed")) return "failed";
-  if (complete) return "passed";
-  if (outcomes.size === 1 && outcomes.has("skipped")) return "skipped";
+  if (outcomes.has("failed")) {
+    return "failed";
+  }
+
+  if (complete) {
+    return "passed";
+  }
+
+  /** The outcomes include a skip and nothing else. */
+  function hasOnlySkippedOutcomes() {
+    return outcomes.size === 1 && outcomes.has("skipped");
+  }
+
+  if (hasOnlySkippedOutcomes()) {
+    return "skipped";
+  }
 
   return "inconclusive";
 }
 
+/** Freeze enumerable child values recursively before freezing and returning the original value. */
 function snapshot<T>(value: T): Readonly<T> {
-  if (value !== null && typeof value === "object") {
-    for (const child of Object.values(value)) snapshot(child);
+  if (Predicate.isObjectOrArray(value)) {
+    for (const child of Object.values(value)) {
+      snapshot(child);
+    }
   }
 
   return Object.freeze(value);
@@ -134,12 +319,40 @@ function snapshot<T>(value: T): Readonly<T> {
 /** Decode trusted harness data, reject ambiguous histories and recompute each verdict. */
 export function evaluate(input: unknown) {
   const request = decode(input);
-  const ids = new Set(request.criteria.map((plan) => plan.id));
 
-  if (ids.size !== request.criteria.length) throw new Error("Duplicate criterion");
+  /** Extract the plan's criterion identifier for duplicate detection. */
+  function extractCriterionId(plan: NonNullable<typeof request.criteria>[number]) {
+    return plan.id;
+  }
+
+  /** Preserve criterion order and duplicates from the request. */
+  function requestedCriteria() {
+    return request.criteria.map(extractCriterionId);
+  }
+
+  const ids = new Set(requestedCriteria());
+
+  if (ids.size !== request.criteria.length) {
+    throw new Error("Duplicate criterion");
+  }
 
   const records = replay(request.records);
-  const verdicts = request.criteria.map((plan) => assess(plan, request, records));
 
-  return snapshot({ candidate: request.candidate, records, verdicts });
+  /** Compute this criterion's verdict using the request and retained observations. */
+  function deriveCriterionVerdict(plan: NonNullable<typeof request.criteria>[number]) {
+    return assess(plan, request, records);
+  }
+
+  /** Compute verdicts for all criteria in plan order. */
+  function assessPlannedCriteria() {
+    return request.criteria.map(deriveCriterionVerdict);
+  }
+
+  const verdicts = assessPlannedCriteria();
+
+  return snapshot({
+    candidate: request.candidate,
+    records,
+    verdicts,
+  });
 }

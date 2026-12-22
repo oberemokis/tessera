@@ -1,196 +1,509 @@
 import type { OpenCodeClient } from "@opencode/client";
 import { Effect, Schedule, Schema as S } from "effect";
+import { identity } from "effect/Function";
+import { toLowerCase } from "effect/String";
+
 import { denied, type Options, remote } from "./opencode.ts";
 import { uncertain } from "./operations.ts";
-import { fingerprint, type ReadPlan, researchAgent, SourceFailure } from "./read-profile.ts";
+import {
+  accessUri,
+  fingerprint,
+  type ReadPlan,
+  researchAgent,
+  SourceFailure,
+} from "./read-profile.ts";
 
-type Session = { session: string; project: string };
+/** Callers supply the session ID and its project ID. */
+type Session = {
+  /** The session ID selects the inbox and live context. */
+  session: string;
+  /** The project ID selects saved permissions for verification. */
+  project: string;
+};
+
+/** OpenCode returns the directory and its MCP server entries. */
 type Servers = Awaited<ReturnType<OpenCodeClient["mcp"]["list"]>>;
+
+/** OpenCode returns raw session context with its source, parts, and available model details. */
 type Context = Awaited<ReturnType<OpenCodeClient["experimental"]["session"]["contextRaw"]>>;
 
+/** Each server listing specifies a directory and named servers with connection statuses. */
 const serverList = S.Struct({
-  location: S.Struct({ directory: S.String }),
+  /** The location identifies which directory the server listing describes. */
+  location: S.Struct({
+    /** The directory string identifies where the server listing applies. */
+    directory: S.String,
+  }),
+
+  /** The list pairs each server name with its connection status. */
   data: S.Array(
     S.Struct({
+      /** Each server supplies a nonempty name for source matching. */
       name: S.NonEmptyString,
-      status: S.Struct({ status: S.NonEmptyString }),
+
+      /** Each server entry includes a status object describing its connection. */
+      status: S.Struct({
+        /** A nonempty string reports the server's connection state. */
+        status: S.NonEmptyString,
+      }),
     }),
   ),
 });
 
+/** Each tool definition provides a name, description, and JSON input schema. */
 const definitions = S.Array(
-  S.Struct({ name: S.String, description: S.String, inputSchema: S.Json }),
+  S.Struct({
+    /** The tool name identifies the action the session offers. */
+    name: S.String,
+    /** Each tool supplies a text description of its purpose. */
+    description: S.String,
+    /** Each tool supplies its input schema as a JSON value. */
+    inputSchema: S.Json,
+  }),
 );
-const unsafe = new SourceFailure({ reason: "UnsafeProfile" });
-const missing = new SourceFailure({ reason: "MissingTool" });
-const unauthorized = new SourceFailure({ reason: "Unauthorized" });
 
+const unsafe = new SourceFailure({
+  reason: "UnsafeProfile",
+});
+
+const missing = new SourceFailure({
+  reason: "MissingTool",
+});
+
+const unauthorized = new SourceFailure({
+  reason: "Unauthorized",
+});
+
+/** The research agent policy specifies its identity, mode, and ordered permission rules. */
 const agentPolicy = S.Struct({
+  /** The policy must identify the designated research agent. */
   id: S.Literal(researchAgent),
-  mode: S.Literals(["primary", "all"]),
+
+  /** The policy selects either primary mode or all operating modes. */
+  mode: S.Literals([
+    /** Primary mode limits the research agent to the primary role. */
+    "primary",
+    /** The research agent can operate in every mode, including primary. */
+    "all",
+  ]),
+
+  /** Callers supply ordered rules linking action patterns, resources, and permission decisions. */
   permissions: S.Array(
     S.Struct({
+      /** Nonempty patterns allow ASCII letters, digits, underscores, hyphens, and an optional trailing asterisk. */
       action: S.NonEmptyString.check(S.isPattern(/^[\w-]*\*?$/u)),
+
+      /** A resource string specifies which resources the rule covers. */
       resource: S.String,
-      effect: S.Literals(["allow", "deny", "ask"]),
+
+      /** Each rule can allow access, deny access, or ask for approval. */
+      effect: S.Literals([
+        /** The rule permits the action on matching resources. */
+        "allow",
+        /** The rule blocks the action on matching resources. */
+        "deny",
+        /** The rule requests approval rather than granting automatic access. */
+        "ask",
+      ]),
     }),
   ),
 });
 
+/** Match actions exactly unless a trailing wildcard specifies a prefix. */
 function matchesAction(action: string, pattern: string) {
   return pattern.endsWith("*") ? action.startsWith(pattern.slice(0, -1)) : action === pattern;
 }
 
+/** Test whether the last matching action rule allows access to every resource. */
 function lastRuleAllows(
   permissions: (typeof agentPolicy.Type)["permissions"],
   action: string,
-  ignoreCase: boolean,
+  normalize: (name: string) => string,
 ) {
-  const name = ignoreCase ? action.toLowerCase() : action;
-  const rule = permissions.findLast(({ action: pattern }) =>
-    matchesAction(name, ignoreCase ? pattern.toLowerCase() : pattern),
-  );
+  const name = normalize(action);
+
+  /** Apply the same spelling rules to the action and each pattern. */
+  function matchesActionPattern({ action: pattern }: NonNullable<typeof permissions>[number]) {
+    return matchesAction(name, normalize(pattern));
+  }
+
+  /** Find the last permission rule whose pattern matches the action. */
+  function findLastActionRule() {
+    return permissions.findLast(matchesActionPattern);
+  }
+
+  const rule = findLastActionRule();
 
   return rule?.resource === "*" && rule.effect === "allow";
 }
 
 // Session rules override agent rules. Narrow only an existing allow.
+
+/** Require valid agent rules granting unrestricted reads under both case-sensitive and case-insensitive matching. */
 function allowsRead(agent: unknown, action: string) {
-  if (!S.is(agentPolicy)(agent)) return false;
+  if (!S.is(agentPolicy)(agent)) {
+    return false;
+  }
 
   // The remote service may use Windows action matching regardless of the client's OS.
   const { permissions } = agent;
-  return lastRuleAllows(permissions, action, false) && lastRuleAllows(permissions, action, true);
+
+  return (
+    lastRuleAllows(permissions, action, identity) &&
+    lastRuleAllows(permissions, action, toLowerCase)
+  );
 }
 
+/** Require one connected source server without prefix conflicts and distinguish authentication failures. */
 function connection(servers: Servers, plan: ReadPlan) {
-  const matches = servers.data.filter((entry) => entry.name === plan.source.server);
+  /** Return true when this entry names the planned source server. */
+  function matchesSourceServer(entry: NonNullable<typeof servers.data>[number]) {
+    return entry.name === plan.source.server;
+  }
+
+  /** Collect all server entries whose names match the planned source server. */
+  function findSourceServers() {
+    return servers.data.filter(matchesSourceServer);
+  }
+
+  const matches = findSourceServers();
+
   const status = matches[0]?.status.status;
-  if (status === "needs_auth") return unauthorized;
-  if (status !== "connected") return new SourceFailure({ reason: "Disconnected" });
+  if (status === "needs_auth") {
+    return unauthorized;
+  }
+
+  if (status !== "connected") {
+    return new SourceFailure({
+      reason: "Disconnected",
+    });
+  }
 
   // Native names are flattened; another server must not own the same prefix.
-  const collides = servers.data.some(
-    ({ name }) =>
-      name !== plan.source.server &&
-      plan.action.startsWith(`${name.replace(/[^a-zA-Z0-9_-]/gu, "_")}_`),
-  );
 
-  return matches.length === 1 && !collides ? undefined : unsafe;
+  /** Return true if the action begins with another server's normalized name plus an underscore. */
+  function claimsActionPrefix({ name }: NonNullable<typeof servers.data>[number]) {
+    return (
+      name !== plan.source.server &&
+      plan.action.startsWith(`${name.replace(/[^a-zA-Z0-9_-]/gu, "_")}_`)
+    );
+  }
+
+  /** Detect whether the action starts with another server's normalized prefix. */
+  function detectCompetingServerPrefix() {
+    return servers.data.some(claimsActionPrefix);
+  }
+
+  const collides = detectCompetingServerPrefix();
+
+  /** Exactly one server matches the source and no other server claims the action prefix. */
+  function hasSingleUncontestedSource() {
+    return matches.length === 1 && !collides;
+  }
+
+  return hasSingleUncontestedSource() ? undefined : unsafe;
 }
 
-function offered(context: Context, plan: ReadPlan) {
-  const parts = context.parts.filter((part) => part.slot === "tools");
-  const part = parts[0];
-  if (!part?.text) return missing;
+/** Reject malformed definitions as unsafe; report an absent or changed planned tool as missing. */
+function matchTool(text: string, plan: ReadPlan) {
+  const tools: unknown = JSON.parse(text);
 
-  if (parts.length !== 1 || part.wire !== "tools.definitions[]" || part.role !== "tools")
+  if (!S.is(definitions)(tools)) {
     return unsafe;
+  }
 
-  const tools: unknown = JSON.parse(part.text);
-  if (!S.is(definitions)(tools) || tools.length !== 1) return unsafe;
+  if (tools.length !== 1) {
+    return unsafe;
+  }
 
   const [tool] = tools;
-  if (tool?.name !== plan.action || fingerprint(tool) !== plan.source.contract) return missing;
+
+  /** The tool's name or contract fingerprint differs from the read plan. */
+  function mismatchesToolNameOrContract() {
+    return tool?.name !== plan.action || fingerprint(tool) !== plan.source.contract;
+  }
+
+  if (mismatchesToolNameOrContract()) {
+    return missing;
+  }
 
   return undefined;
+}
+
+/** Validate one tool against the planned action and contract; malformed JSON raises an error. */
+function offered(context: Context, plan: ReadPlan) {
+  /** Return true when this context part occupies the tools slot. */
+  function occupiesToolsSlot(part: NonNullable<typeof context.parts>[number]) {
+    return part.slot === "tools";
+  }
+
+  /** Collect session context parts assigned to the tools slot. */
+  function collectToolParts() {
+    return context.parts.filter(occupiesToolsSlot);
+  }
+
+  const parts = collectToolParts();
+
+  const part = parts[0];
+  if (!part?.text) {
+    return missing;
+  }
+
+  /** The tool part count differs from one, or the format or role is wrong. */
+  const hasInvalidToolSlotLayout = () =>
+    parts.length !== 1 || part.wire !== "tools.definitions[]" || part.role !== "tools";
+
+  if (hasInvalidToolSlotLayout()) {
+    return unsafe;
+  }
+
+  return matchTool(part.text, plan);
 }
 
 /** Resolve native settings in the assigned directory without reading config or switching connections. */
 export function nativeSource(client: OpenCodeClient, options: Options, plan: ReadPlan) {
   const { directory, model } = options;
-  const location = { directory };
+
+  const location = {
+    directory,
+  };
 
   // A cold 2.5.1 session builds its tools only after inbox initialization.
-  const initialize = (sessionID: string) =>
-    remote(async (signal) => {
-      const marker = await client.session.prompt(
-        { sessionID, text: "Initialize research", resume: false },
-        { signal },
-      );
-      if (marker.sessionID !== sessionID || !marker.id) throw uncertain;
 
-      await client.session.inbox.cancel({ sessionID, inboxID: marker.id }, { signal });
-    });
+  /** Initialize session tools by sending a research prompt and cancelling its inbox entry. */
+  const initialize = (sessionID: string) =>
+    remote(
+      /** Send a prompt without resuming, validate its receipt, then cancel the inbox entry. */
+      async function primeSessionInbox(signal) {
+        const marker = await client.session.prompt(
+          {
+            sessionID,
+            text: "Initialize research",
+            resume: false,
+          },
+          {
+            signal,
+          },
+        );
+
+        /** The prompt receipt identifies another session or lacks an inbox ID. */
+        function hasInvalidPromptReceipt() {
+          return marker.sessionID !== sessionID || !marker.id;
+        }
+
+        if (hasInvalidPromptReceipt()) {
+          throw uncertain;
+        }
+
+        await client.session.inbox.cancel(
+          {
+            sessionID,
+            inboxID: marker.id,
+          },
+          {
+            signal,
+          },
+        );
+      },
+    );
+
+  /** Retry only while the intended source is still connecting. */
+  function awaitingSource(servers: Servers) {
+    /** Ignore pending connections for other servers in the same directory. */
+    function isPendingSourceServer({ name, status }: Servers["data"][number]) {
+      return name === plan.source.server && status.status === "pending";
+    }
+
+    return servers.data.some(isPendingSourceServer);
+  }
 
   // On a cold checkout, the tool can appear while OpenCode is still connecting.
-  const status = remote(async (signal) => {
-    const servers = await client.mcp.list({ location }, { signal });
-    if (!S.is(serverList)(servers) || servers.location.directory !== directory) throw uncertain;
+  const status = remote(
+    /** Fetch server statuses and signal uncertainty for malformed listings or directory mismatches. */
+    async function fetchDirectoryServers(signal) {
+      const servers = await client.mcp.list(
+        {
+          location,
+        },
+        {
+          signal,
+        },
+      );
 
-    return servers;
-  }).pipe(
+      /** The server listing fails validation or names a different directory. */
+      function hasInvalidOrForeignListing() {
+        return !S.is(serverList)(servers) || servers.location.directory !== directory;
+      }
+
+      if (hasInvalidOrForeignListing()) {
+        throw uncertain;
+      }
+
+      return servers;
+    },
+  ).pipe(
     Effect.repeat({
-      while: (servers) =>
-        servers.data.some(
-          ({ name, status }) => name === plan.source.server && status.status === "pending",
-        ),
+      while: awaitingSource,
       schedule: Schedule.spaced(100),
       times: 10,
     }),
   );
 
+  /** Verify the source connection and current access scope, distinguishing account changes from authorization failures. */
   const identity = Effect.fn(function* () {
     const servers = yield* status;
+
     const unavailable = connection(servers, plan);
-    if (unavailable) return yield* unavailable;
+    if (unavailable) {
+      return yield* unavailable;
+    }
 
-    const failure = yield* remote(async (signal) => {
-      const catalog = await client.mcp.resource.catalog({ location }, { signal });
-      if (catalog.location.directory !== directory) return unsafe;
+    const failure = yield* remote(
+      /** Require the assigned directory and one current access record matching the planned scope. */
+      async function verifyCatalogAccess(signal) {
+        const catalog = await client.mcp.resource.catalog(
+          {
+            location,
+          },
+          {
+            signal,
+          },
+        );
+        if (catalog.location.directory !== directory) {
+          return unsafe;
+        }
 
-      const current = catalog.data.resources.filter(
-        ({ server, name }) => server === plan.source.server && name === "current-access",
+        /** Return true for the planned server's current access resource. */
+        function isSourceAccessRecord({
+          server,
+          name,
+        }: NonNullable<typeof catalog.data.resources>[number]) {
+          return server === plan.source.server && name === "current-access";
+        }
+
+        /** Collect current access resources belonging to the planned source server. */
+        function collectSourceAccessRecords() {
+          return catalog.data.resources.filter(isSourceAccessRecord);
+        }
+
+        const current = collectSourceAccessRecords();
+        if (current.length !== 1) {
+          return unauthorized;
+        }
+
+        if (current[0]?.uri !== accessUri(plan.scope)) {
+          return new SourceFailure({
+            reason: "ChangedAccount",
+          });
+        }
+
+        return undefined;
+      },
+    );
+    if (failure) {
+      return yield* failure;
+    }
+  });
+
+  const checkAgent = remote(
+    /** Deny reads unless the assigned directory's research agent permits the planned action. */
+    async function authorizeDirectoryRead(signal) {
+      const agent = await client.agent.get(
+        {
+          agentID: researchAgent,
+          location,
+        },
+        {
+          signal,
+        },
       );
-      if (current.length !== 1) return unauthorized;
 
-      if (current[0]?.uri !== `urn:access:${plan.scope}`)
-        return new SourceFailure({ reason: "ChangedAccount" });
+      /** The agent reports another directory or lacks permission for the planned read. */
+      function failsDirectoryOrReadPolicy() {
+        return agent.location.directory !== directory || !allowsRead(agent.data, plan.action);
+      }
 
-      return undefined;
-    });
-    if (failure) return yield* failure;
-  });
+      if (failsDirectoryOrReadPolicy()) {
+        throw denied;
+      }
+    },
+  );
 
-  const checkAgent = remote(async (signal) => {
-    const agent = await client.agent.get({ agentID: researchAgent, location }, { signal });
-
-    if (agent.location.directory !== directory || !allowsRead(agent.data, plan.action))
-      throw denied;
-  });
-
+  /** Verify agent and session restrictions, then recheck source identity before reporting session violations. */
   const verify = Effect.fn(function* (
     { session: sessionID, project }: Session,
     authorize: () => void,
   ) {
     yield* checkAgent;
 
-    const failure = yield* remote(async (signal) => {
-      const saved = await client.permission.saved.list({ projectID: project }, { signal });
-      if (saved.length !== 0) return unsafe;
+    const failure = yield* remote(
+      /** Reject saved project permissions or session inbox entries before authorizing live tool inspection. */
+      async function inspectLiveSessionTools(signal) {
+        const saved = await client.permission.saved.list(
+          {
+            projectID: project,
+          },
+          {
+            signal,
+          },
+        );
+        if (saved.length !== 0) {
+          return unsafe;
+        }
 
-      const inbox = await client.session.inbox.list({ sessionID }, { signal });
-      if (inbox.length !== 0) return unsafe;
+        const inbox = await client.session.inbox.list(
+          {
+            sessionID,
+          },
+          {
+            signal,
+          },
+        );
+        if (inbox.length !== 0) {
+          return unsafe;
+        }
 
-      authorize();
-      const context = await client.experimental.session.contextRaw(
-        { sessionID, includePrompt: true },
-        { signal },
-      );
-      if (
-        context.sessionID !== sessionID ||
-        context.source !== "live" ||
-        context.model?.id !== model.id ||
-        context.model.providerID !== model.providerID
-      )
-        return unsafe;
+        authorize();
 
-      return offered(context, plan);
-    });
+        const context = await client.experimental.session.contextRaw(
+          {
+            sessionID,
+            includePrompt: true,
+          },
+          {
+            signal,
+          },
+        );
 
+        /** The context is not live or its session, model, or provider differs. */
+        function failsLiveContextMatch() {
+          return (
+            context.sessionID !== sessionID ||
+            context.source !== "live" ||
+            context.model?.id !== model.id ||
+            context.model.providerID !== model.providerID
+          );
+        }
+
+        if (failsLiveContextMatch()) {
+          return unsafe;
+        }
+
+        return offered(context, plan);
+      },
+    );
+
+    // A changed identity invalidates the check itself and takes precedence over its evidence.
     yield* identity();
-    if (failure) return yield* failure;
+
+    if (failure) {
+      return yield* failure;
+    }
   });
 
-  return { initialize, identity, verify };
+  return {
+    initialize,
+    identity,
+    verify,
+  };
 }

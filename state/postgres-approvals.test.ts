@@ -1,4 +1,4 @@
-import { SqlClient } from "effect/sql";
+import { SqlClient, type SqlConnection } from "effect/sql";
 import { Effect } from "effect";
 import { expect, test } from "vitest";
 import { auditHistory, decideApproval } from "./postgres-approvals.ts";
@@ -21,189 +21,533 @@ const plan = {
   expiresAt: Date.UTC(2099, 0, 1),
 };
 
-const principal = { actorId: plan.actorId, projectId: plan.projectId, role: "operator" };
-const lead = { ...principal, actorId: plan.approverId, role: "approver" };
-const auditor = { ...principal, actorId: "ACTOR-audit", role: "auditor" };
+const principal = {
+  actorId: plan.actorId,
+  projectId: plan.projectId,
+  role: "operator",
+};
 
+const lead = {
+  ...principal,
+  actorId: plan.approverId,
+  role: "approver",
+};
+
+const auditor = {
+  ...principal,
+  actorId: "ACTOR-audit",
+  role: "auditor",
+};
+
+/** Build access facts for the plan, defaulting the lineage role to implementer. */
 function facts(role = "implementer") {
   const { actorId, projectId, target, stageId, environment, action } = plan;
-  const context = { actorId, projectId, stageId, environment };
+
+  const context = {
+    actorId,
+    projectId,
+    stageId,
+    environment,
+  };
 
   return {
     ...context,
     action,
-    resource: { projectId, target },
-    lineage: [{ ...context, target, role }],
+    resource: {
+      projectId,
+      target,
+    },
+    lineage: [
+      {
+        ...context,
+        target,
+        role,
+      },
+    ],
     tools: [action],
   };
 }
 
-postgresSuite("approval ledger", ({ database, reconnect }) => {
-  const submit = (
-    event: string,
-    caller = principal,
-    access: unknown = facts(),
-    scope = plan,
-    live = scope,
-  ) =>
-    database().runPromise(
-      decideApproval({ event, scope }, Effect.succeed({ caller, access, live })),
-    );
+postgresSuite(
+  "approval ledger",
+  /** Verify approval authorization, audit isolation, concurrency, recovery, and revocation in PostgreSQL. */
+  function verifyApprovalLedger({ database, reconnect }) {
+    /** Submit an approval event, defaulting the live plan to the requested scope. */
+    const submit = (
+      event: string,
+      caller = principal,
+      access: unknown = facts(),
+      scope = plan,
+      live = scope,
+    ) =>
+      database().runPromise(
+        decideApproval(
+          {
+            event,
+            scope,
+          },
+          Effect.succeed({
+            caller,
+            access,
+            live,
+          }),
+        ),
+      );
 
-  const history = (caller = auditor) =>
-    database().runPromise(auditHistory(plan.requestId, Effect.succeed(caller)));
+    /** Fetch audit history for the plan's request, defaulting to the auditor. */
+    const history = (caller = auditor) =>
+      database().runPromise(auditHistory(plan.requestId, Effect.succeed(caller)));
 
-  async function open() {
-    await database().runPromise(migrate);
-    expect(await submit("request")).toEqual({ result: "pending" });
-  }
+    /** Run database migrations and verify that a new approval request becomes pending. */
+    async function open() {
+      await database().runPromise(migrate);
 
-  test("a denied pre-run request survives reconnect without exposing credentials or unrelated history", async () => {
-    await database().runPromise(migrate);
-
-    const denied = await submit("request", principal, {
-      ...facts(),
-      credential: "private-test-marker",
-    });
-    expect(denied).toMatchObject({ result: "denied", reason: "invalid" });
-
-    await reconnect();
-
-    await expect(history(principal)).rejects.toThrow();
-    expect(await history({ ...auditor, projectId: "PROJECT-b" })).toEqual([]);
-
-    const entries = await history();
-    expect(entries).toMatchObject([
-      { actor_id: plan.actorId, reason: "invalid", event: "request" },
-    ]);
-    expect(JSON.stringify(entries)).not.toContain("private-test-marker");
-  });
-
-  test("a competing answer and cancellation produce exactly one terminal decision", async () => {
-    await open();
-
-    const results = await Promise.all([submit("approve", lead), submit("cancel")]);
-
-    expect(results.filter((x) => x.result === "denied")).toHaveLength(1);
-    expect(results.some((x) => x.result === "consumed" || x.result === "cancelled")).toBe(true);
-    expect(await submit("approve", lead)).toMatchObject({ result: "denied" });
-  });
-
-  test("bind answers to the authorized reviewer and current plan", async () => {
-    await open();
-
-    expect(await submit("approve", principal)).toMatchObject({ result: "denied" });
-    expect(await submit("override", lead)).toMatchObject({ result: "denied" });
-
-    for (const change of [
-      { candidate: "rev-b" },
-      { inputDigest: "b".repeat(64) },
-      { target: "repo-b" },
-      { policy: "policy-2" },
-    ]) {
-      expect(await submit("approve", lead, facts(), { ...plan, ...change })).toMatchObject({
-        result: "denied",
+      expectPendingRequest(await submit("request"), {
+        result: "pending",
       });
     }
 
-    expect(await submit("approve", lead, facts(), plan, { ...plan, candidate: "rev-b" })).toEqual({
-      result: "denied",
-      reason: "stale",
-    });
+    /** The ledger marks the initial approval request as pending. */
+    function expectPendingRequest(observed: Awaited<ReturnType<typeof submit>>, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
 
-    expect(await history()).toContainEqual(
-      expect.objectContaining({ event: "override", reason: "forbidden" }),
+    test(
+      "a denied pre-run request survives reconnect without exposing credentials or unrelated history",
+      /** The ledger preserves pre-run denials across reconnections without exposing credentials or unrelated history. */
+      async function protectDenialAfterReconnect() {
+        await database().runPromise(migrate);
+
+        const denied = await submit("request", principal, {
+          ...facts(),
+          credential: "private-test-marker",
+        });
+
+        expectCredentialRequestDenied(denied, {
+          result: "denied",
+          reason: "invalid",
+        });
+
+        await reconnect();
+
+        await expectOperatorHistoryError(history(principal), "AuditForbidden");
+
+        expectEmptyForeignHistory(
+          await history({
+            ...auditor,
+            projectId: "PROJECT-b",
+          }),
+          [],
+        );
+
+        const entries = await history();
+
+        expectSingleInvalidRequestEntry(entries, [
+          {
+            actor_id: plan.actorId,
+            reason: "invalid",
+            event: "request",
+          },
+        ]);
+
+        expectCredentialOmitted(JSON.stringify(entries), "private-test-marker");
+      },
     );
-  });
 
-  test("forged scope cannot attribute a denial to a different target or policy", async () => {
-    await open();
+    /** The ledger denies the request as invalid when access facts include a credential. */
+    function expectCredentialRequestDenied(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
 
-    const forged = { ...plan, target: "forged-target", policy: "forged-policy" };
-    await submit("approve", principal, facts(), forged, plan);
-    await submit("approve", lead, facts(), forged, plan);
+    /** Requesting audit history as the operator raises an error after reconnection. */
+    async function expectOperatorHistoryError(observed: Promise<unknown>, expected: string) {
+      await expect(observed).rejects.toMatchObject({
+        _tag: expected,
+      });
+    }
 
-    const entries = await history();
-    expect(entries).toMatchObject([
-      { result: "pending" },
-      { reason: "forbidden" },
-      { reason: "mismatch" },
-    ]);
-    expect(JSON.stringify(entries)).not.toContain("forged");
-  });
+    /** An auditor from another project receives no history for this request. */
+    function expectEmptyForeignHistory(
+      observed: readonly SqlConnection.Row[],
+      expected: readonly [],
+    ) {
+      expect(observed).toEqual(expected);
+    }
 
-  test("foreign project metadata never enters local audit history", async () => {
-    await database().runPromise(migrate);
+    /** One surviving audit entry identifies the original actor and records the invalid request. */
+    function expectSingleInvalidRequestEntry(
+      observed: readonly SqlConnection.Row[],
+      expected: object,
+    ) {
+      expect(observed).toMatchObject(expected);
+    }
 
-    const foreign = {
-      ...plan,
-      projectId: "PROJECT-b",
-      policy: "foreign-policy",
-      target: "foreign-target",
-      approvalId: "APPROVAL-foreign",
-    };
-    expect(await submit("request", principal, facts(), plan, foreign)).toMatchObject({
-      result: "denied",
-      reason: "forbidden",
-    });
+    /** The serialized audit history omits the submitted credential marker. */
+    function expectCredentialOmitted(observed: string, expected: string) {
+      expect(observed).not.toContain(expected);
+    }
 
-    const rows = await history();
-    expect(rows).toMatchObject([{ target: "redacted", policy: "redacted", approval_id: null }]);
-    expect(JSON.stringify(rows)).not.toContain("foreign");
-  });
+    test(
+      "a competing answer and cancellation produce exactly one terminal decision",
+      /** Concurrent approval and cancellation produce exactly one final decision. */
+      async function raceApprovalAgainstCancellation() {
+        await open();
 
-  test("expired requests cannot become pending", async () => {
-    await database().runPromise(migrate);
-    expect(await submit("request", principal, facts(), { ...plan, expiresAt: 1 })).toMatchObject({
-      result: "denied",
-      reason: "expired",
-    });
-  });
+        const results = await Promise.all([submit("approve", lead), submit("cancel")]);
 
-  test("a terminated transaction leaves approval reusable and a lost commit reply cannot duplicate intent", async () => {
-    await open();
+        /** Return true when the competing action receives a denial. */
+        function isDeniedDecision(x: NonNullable<typeof results>[number]) {
+          return x.result === "denied";
+        }
 
-    const sql = await database().runPromise(SqlClient.SqlClient);
-    await database()
-      .runPromise(sql`create function stop_intent() returns trigger language plpgsql as $$
+        /** Keep the denied results of competing decisions. */
+        function deniedDecisions() {
+          return results.filter(isDeniedDecision);
+        }
+
+        expectSingleRaceDenial(deniedDecisions(), 1);
+
+        /** Return true when the action consumes or cancels the approval. */
+        function isConsumedOrCancelled(x: NonNullable<typeof results>[number]) {
+          return x.result === "consumed" || x.result === "cancelled";
+        }
+
+        /** Look for a consumed or cancelled approval. */
+        function hasTerminalDecision() {
+          return results.some(isConsumedOrCancelled);
+        }
+
+        expectConsumptionOrCancellation(hasTerminalDecision(), true);
+
+        expectApprovalDenial(await submit("approve", lead), {
+          result: "denied",
+        });
+      },
+    );
+
+    /** The ledger denies exactly one of the two competing actions. */
+    function expectSingleRaceDenial(observed: unknown, expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** At least one competing action consumes or cancels the approval. */
+    function expectConsumptionOrCancellation(observed: boolean, expected: boolean) {
+      expect(observed).toBe(expected);
+    }
+
+    /**
+     * Check the recorded refusal of a decision or its replay.
+     * @param observed - Submission result.
+     * @param expected - Required denial fields.
+     * @returns Nothing; a mismatch fails the test.
+     */
+    function expectApprovalDenial(observed: Awaited<ReturnType<typeof submit>>, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    test(
+      "bind answers to the authorized reviewer and current plan",
+      /** The ledger requires the designated reviewer and an unchanged, current plan. */
+      async function enforceReviewerAndPlan() {
+        await open();
+
+        expectApprovalDenial(await submit("approve", principal), {
+          result: "denied",
+        });
+
+        expectApprovalDenial(await submit("override", lead), {
+          result: "denied",
+        });
+
+        for (const change of [
+          {
+            candidate: "rev-b",
+          },
+          {
+            inputDigest: "b".repeat(64),
+          },
+          {
+            target: "repo-b",
+          },
+          {
+            policy: "policy-2",
+          },
+        ]) {
+          expectApprovalDenial(
+            await submit("approve", lead, facts(), {
+              ...plan,
+              ...change,
+            }),
+            {
+              result: "denied",
+            },
+          );
+        }
+
+        expectStaleCandidateDenial(
+          await submit("approve", lead, facts(), plan, {
+            ...plan,
+            candidate: "rev-b",
+          }),
+          {
+            result: "denied",
+            reason: "stale",
+          },
+        );
+
+        expectForbiddenOverrideEntry(
+          await history(),
+          expect.objectContaining({
+            event: "override",
+            reason: "forbidden",
+          }),
+        );
+      },
+    );
+
+    /** The ledger denies approval as stale when the live candidate changes. */
+    function expectStaleCandidateDenial(
+      observed: Awaited<ReturnType<typeof submit>>,
+      expected: unknown,
+    ) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** The audit history records the override attempt as forbidden. */
+    function expectForbiddenOverrideEntry(
+      observed: readonly SqlConnection.Row[],
+      expected: unknown,
+    ) {
+      expect(observed).toContainEqual(expected);
+    }
+
+    test(
+      "forged scope cannot attribute a denial to a different target or policy",
+      /** Forged approval details cannot change the target or policy recorded for denials. */
+      async function preventForgedAuditAttribution() {
+        await open();
+
+        const forged = {
+          ...plan,
+          target: "forged-target",
+          policy: "forged-policy",
+        };
+
+        await submit("approve", principal, facts(), forged, plan);
+
+        await submit("approve", lead, facts(), forged, plan);
+
+        const entries = await history();
+
+        expectOrderedDenialReasons(entries, [
+          {
+            result: "pending",
+          },
+          {
+            reason: "forbidden",
+          },
+          {
+            reason: "mismatch",
+          },
+        ]);
+
+        expectForgedDetailsOmitted(JSON.stringify(entries), "forged");
+      },
+    );
+
+    /** History shows the pending request, then a forbidden attempt, then a scope mismatch. */
+    function expectOrderedDenialReasons(observed: readonly SqlConnection.Row[], expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** The serialized audit history contains neither the forged target nor the forged policy. */
+    function expectForgedDetailsOmitted(observed: string, expected: string) {
+      expect(observed).not.toContain(expected);
+    }
+
+    test(
+      "foreign project metadata never enters local audit history",
+      /** The ledger keeps another project's plan details out of local audit history. */
+      async function isolateProjectAuditHistory() {
+        await database().runPromise(migrate);
+
+        const foreign = {
+          ...plan,
+          projectId: "PROJECT-b",
+          policy: "foreign-policy",
+          target: "foreign-target",
+          approvalId: "APPROVAL-foreign",
+        };
+
+        expectApprovalDenial(await submit("request", principal, facts(), plan, foreign), {
+          result: "denied",
+          reason: "forbidden",
+        });
+
+        const rows = await history();
+
+        expectForeignScopeRedacted(rows, [
+          {
+            target: "redacted",
+            policy: "redacted",
+            approval_id: null,
+          },
+        ]);
+
+        expectNoForeignMetadata(JSON.stringify(rows), "foreign");
+      },
+    );
+
+    /** The audit entry redacts target and policy and leaves the approval ID null. */
+    function expectForeignScopeRedacted(observed: readonly SqlConnection.Row[], expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** The serialized audit history contains no markers from the foreign plan. */
+    function expectNoForeignMetadata(observed: string, expected: string) {
+      expect(observed).not.toContain(expected);
+    }
+
+    test(
+      "expired requests cannot become pending",
+      /** The ledger denies expired approval requests instead of marking them pending. */
+      async function denyExpiredRequests() {
+        await database().runPromise(migrate);
+
+        expectApprovalDenial(
+          await submit("request", principal, facts(), {
+            ...plan,
+            expiresAt: 1,
+          }),
+          {
+            result: "denied",
+            reason: "expired",
+          },
+        );
+      },
+    );
+
+    test(
+      "a terminated transaction leaves approval reusable and a lost commit reply cannot duplicate intent",
+      /** Retrying after rollback succeeds, but replaying after commit creates no duplicate intent. */
+      async function recoverInterruptedApproval() {
+        await open();
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        await database()
+          .runPromise(sql`create function stop_intent() returns trigger language plpgsql as $$
  begin perform pg_terminate_backend(pg_backend_pid()); return new; end $$`);
-    await database().runPromise(
-      sql`create trigger stop before insert on tessera_intents for each row execute function stop_intent()`,
+
+        await database().runPromise(
+          sql`create trigger stop before insert on tessera_intents for each row execute function stop_intent()`,
+        );
+
+        await expectInterruptedApprovalFailure(submit("approve", lead), Error);
+
+        await reconnect();
+
+        const recovered = await database().runPromise(SqlClient.SqlClient);
+
+        await database().runPromise(recovered`drop trigger stop on tessera_intents`);
+
+        expectOnlyOriginalAuditEntry(await history(), 1);
+
+        const accepted = await submit("approve", lead);
+
+        expectRecoveredApprovalConsumed(accepted, {
+          result: "consumed",
+        });
+
+        await reconnect();
+
+        expectApprovalDenial(await submit("approve", lead), {
+          result: "denied",
+        });
+
+        const fresh = await database().runPromise(SqlClient.SqlClient);
+
+        const rows = await database().runPromise(
+          fresh`select i.operation_id from tessera_intents i join tessera_audit a using(operation_id) where a.result='consumed'`,
+        );
+
+        expectSingleAuditedIntent(rows, [
+          {
+            operation_id: accepted.operationId,
+          },
+        ]);
+      },
     );
 
-    await expect(submit("approve", lead)).rejects.toThrow();
-    await reconnect();
+    /** The approval attempt throws when PostgreSQL terminates the connection during intent insertion. */
+    async function expectInterruptedApprovalFailure(
+      observed: ReturnType<typeof submit>,
+      expected: ErrorConstructor,
+    ) {
+      await expect(observed).rejects.toThrow(expected);
+    }
 
-    const recovered = await database().runPromise(SqlClient.SqlClient);
-    await database().runPromise(recovered`drop trigger stop on tessera_intents`);
-    expect(await history()).toHaveLength(1);
+    /** Only the initial request remains in audit history after reconnection. */
+    function expectOnlyOriginalAuditEntry(
+      observed: readonly SqlConnection.Row[],
+      expected: number,
+    ) {
+      expect(observed).toHaveLength(expected);
+    }
 
-    const accepted = await submit("approve", lead);
-    expect(accepted).toMatchObject({ result: "consumed" });
+    /** The reviewer successfully consumes the approval after the interrupted transaction. */
+    function expectRecoveredApprovalConsumed(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
 
-    await reconnect();
-    expect(await submit("approve", lead)).toMatchObject({ result: "denied" });
+    /** Exactly one intent matches the consumption record and carries the accepted operation ID. */
+    function expectSingleAuditedIntent(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
 
-    const fresh = await database().runPromise(SqlClient.SqlClient);
-    const rows = await database().runPromise(
-      fresh`select i.operation_id from tessera_intents i join tessera_audit a using(operation_id) where a.result='consumed'`,
+    test(
+      "revocation blocks retry and survives restoration of the old grant",
+      /** Restoring the original grant does not allow retries after revocation. */
+      async function preserveRevocationAfterGrantRestoration() {
+        await open();
+
+        const accepted = await submit("approve", lead);
+
+        expectValidRetryOperation(await submit("retry"), {
+          result: "valid",
+          operationId: accepted.operationId,
+        });
+
+        expectApprovalDenial(await submit("retry", principal, facts("reviewer")), {
+          result: "denied",
+          reason: "grant",
+        });
+
+        expectApprovalDenial(await submit("retry"), {
+          result: "denied",
+        });
+
+        expectGrantDenialEntry(
+          await history(),
+          expect.objectContaining({
+            event: "retry",
+            reason: "grant",
+          }),
+        );
+      },
     );
-    expect(rows).toEqual([{ operation_id: accepted.operationId }]);
-  });
 
-  test("revocation blocks retry and survives restoration of the old grant", async () => {
-    await open();
-    const accepted = await submit("approve", lead);
+    /** The initial retry validates the grant and returns the original operation ID. */
+    function expectValidRetryOperation(
+      observed: Awaited<ReturnType<typeof submit>>,
+      expected: unknown,
+    ) {
+      expect(observed).toEqual(expected);
+    }
 
-    expect(await submit("retry")).toEqual({ result: "valid", operationId: accepted.operationId });
-    expect(await submit("retry", principal, facts("reviewer"))).toMatchObject({
-      result: "denied",
-      reason: "grant",
-    });
-    expect(await submit("retry")).toMatchObject({ result: "denied" });
-
-    expect(await history()).toContainEqual(
-      expect.objectContaining({ event: "retry", reason: "grant" }),
-    );
-  });
-});
+    /** Audit history records the grant as the reason for denying the retry. */
+    function expectGrantDenialEntry(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toContainEqual(expected);
+    }
+  },
+);

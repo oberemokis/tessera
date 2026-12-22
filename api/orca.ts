@@ -5,14 +5,27 @@ import { Effect, Schema as S } from "effect";
 import { runCli } from "./cli.ts";
 
 const execute = promisify(execFile);
+
+/** Read a worktree path only from a successful Orca discovery response. */
 const discovery = S.fromJsonString(
   S.Struct({
+    /** Orca must set the discovery success flag to true. */
     ok: S.Literal(true),
-    result: S.Struct({ worktree: S.Struct({ path: S.NonEmptyString }) }),
+
+    /** The discovery response must include worktree details with a nonempty path. */
+    result: S.Struct({
+      /** The worktree entry must provide its path. */
+      worktree: S.Struct({
+        /** The worktree path must contain at least one character. */
+        path: S.NonEmptyString,
+      }),
+    }),
   }),
 );
 
 // Discovery is a local consistency check. Never pass the Tessera credential to Orca.
+
+/** Verify Orca's worktree matches Tessera's root and the current directory without sharing Tessera's credential. */
 const verifyTerminal = Effect.gen(function* () {
   const {
     HOME,
@@ -23,23 +36,53 @@ const verifyTerminal = Effect.gen(function* () {
     TESSERA_WORKTREE: root,
   } = process.env;
 
-  if (!binary || !isAbsolute(binary) || !root || !ORCA_TERMINAL_HANDLE)
+  if (!binary) {
     return yield* Effect.fail("invalid");
+  }
 
-  if (root !== process.cwd()) return yield* Effect.fail("invalid");
+  /** Require an absolute Orca executable and the worktree and terminal bindings. */
+  function hasOrcaBindings(path: string) {
+    return isAbsolute(path) && !!root && !!ORCA_TERMINAL_HANDLE;
+  }
+
+  if (!hasOrcaBindings(binary)) {
+    return yield* Effect.fail("invalid");
+  }
+
+  if (root !== process.cwd()) {
+    return yield* Effect.fail("invalid");
+  }
+
+  const executable = binary;
+
+  /** Request Orca worktree JSON with limited environment variables, cancellation, and a five-second timeout. */
+  function readTerminalBinding(signal: AbortSignal) {
+    return execute(executable, ["worktree", "show", "--worktree", "path:" + root, "--json"], {
+      env: {
+        HOME,
+        PATH,
+        ORCA_USER_DATA_PATH,
+        ORCA_TERMINAL_HANDLE,
+      },
+      timeout: 5000,
+      signal,
+    });
+  }
+
+  /** Report Orca as unavailable if the worktree command fails. */
+  function terminalUnavailable() {
+    return "unavailable";
+  }
 
   const { stdout } = yield* Effect.tryPromise({
-    try: (signal) =>
-      execute(binary, ["worktree", "show", "--worktree", "path:" + root, "--json"], {
-        env: { HOME, PATH, ORCA_USER_DATA_PATH, ORCA_TERMINAL_HANDLE },
-        timeout: 5000,
-        signal,
-      }),
-    catch: () => "unavailable",
+    try: readTerminalBinding,
+    catch: terminalUnavailable,
   });
 
   const { result } = yield* S.decodeUnknownEffect(discovery)(stdout);
-  if (result.worktree.path !== root) return yield* Effect.fail("invalid");
+  if (result.worktree.path !== root) {
+    return yield* Effect.fail("invalid");
+  }
 });
 
 runCli(verifyTerminal);

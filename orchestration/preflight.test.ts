@@ -7,14 +7,48 @@ import { resolveConfiguration } from "../workspace/configuration.ts";
 import { resolveRun } from "./settings.ts";
 import { inspectRun, type Policy } from "./preflight.ts";
 
-const build = { id: "build", tool: "compile", produces: "binary" };
-const review = { id: "review", harness: "audit", requires: ["binary"] };
+/** Observe the first preflight rejection. */
+type ValidationReason =
+  /** Reason reported for the rejected run. */
+  | string
+  /** The inspected run has no rejection at this position. */
+  | undefined;
+
+const build = {
+  id: "build",
+  tool: "compile",
+  produces: "binary",
+};
+
+const review = {
+  id: "review",
+  harness: "audit",
+  requires: ["binary"],
+};
+
 const stages = [build, review];
+
 const policy: Policy = {
   bindings: new Map([
-    ["orchestrator:linear", { capabilities: [] }],
-    ["tool:compile", { capabilities: ["write"] }],
-    ["harness:audit", { capabilities: ["read"], checks: ["review"] }],
+    [
+      "orchestrator:linear",
+      {
+        capabilities: [],
+      },
+    ],
+    [
+      "tool:compile",
+      {
+        capabilities: ["write"],
+      },
+    ],
+    [
+      "harness:audit",
+      {
+        capabilities: ["read"],
+        checks: ["review"],
+      },
+    ],
   ]),
   capabilities: ["read", "write", "setup"],
   requiredChecks: ["review"],
@@ -24,165 +58,512 @@ const policy: Policy = {
   paths: new Map(),
 };
 
+/** Resolve a test run from project stages and overrides, throwing on failure. */
 function snapshot(route: object[] = stages, extra: object = {}) {
   const config = {
     version: 1,
     defaultProfile: "local",
-    profiles: { local: { orchestrator: { use: "linear", maxAttempts: 2 }, stages: route } },
+    profiles: {
+      local: {
+        orchestrator: {
+          use: "linear",
+          maxAttempts: 2,
+        },
+        stages: route,
+      },
+    },
     ...extra,
   };
+
   const files = new Map([["tessera.jsonc", JSON.stringify(config)]]);
+
   const decoded = Result.getOrThrow(resolveConfiguration(files));
-  const layers = decoded.map((source) => ({ ...source, kind: "project" as const }));
+
+  /** Copy one decoded source and mark it as a project layer. */
+  function markProjectSource(source: NonNullable<typeof decoded>[number]) {
+    return {
+      ...source,
+      kind: "project" as const,
+    };
+  }
+
+  /** Convert all decoded configuration sources into project layers for run resolution. */
+  function buildProjectLayers() {
+    return decoded.map(markProjectSource);
+  }
+
+  const layers = buildProjectLayers();
 
   return Result.getOrThrow(resolveRun(layers, {}));
 }
 
 test.each([
   [[review], "MissingProducer", "review"],
-  [[{ ...build, enabled: false }, review], "InactiveProducer", "review"],
+  [
+    [
+      {
+        ...build,
+        enabled: false,
+      },
+      review,
+    ],
+    "InactiveProducer",
+    "review",
+  ],
   [[review, build], "InvalidOrder", "review"],
   [
     [
-      { ...build, requires: ["report"] },
-      { ...review, produces: "report" },
+      {
+        ...build,
+        requires: ["report"],
+      },
+      {
+        ...review,
+        produces: "report",
+      },
     ],
     "Cycle",
     "build",
   ],
-  [[build, { ...review, enabled: false }], "MandatoryCheck", "review"],
-  [[build, { ...review, harness: "unknown" }], "UnknownBinding", "review"],
-  [[build, { ...review, harness: "audit", requires: ["other"] }], "MissingProducer", "review"],
-  [[build, { ...review, id: "second", produces: "binary" }], "DuplicateProducer", "second"],
-  [[build, { id: "review", tool: "compile" }], "MandatoryCheck", "review"],
-  [[build, { ...review, maxAttempts: 3 }], "RetryLimit", "review"],
-] as const)("block %j before setup", (route, reason, stage) => {
-  const report = inspectRun(snapshot([...route]), policy, {});
+  [
+    [
+      build,
+      {
+        ...review,
+        enabled: false,
+      },
+    ],
+    "MandatoryCheck",
+    "review",
+  ],
+  [
+    [
+      build,
+      {
+        ...review,
+        harness: "unknown",
+      },
+    ],
+    "UnknownBinding",
+    "review",
+  ],
+  [
+    [
+      build,
+      {
+        ...review,
+        harness: "audit",
+        requires: ["other"],
+      },
+    ],
+    "MissingProducer",
+    "review",
+  ],
+  [
+    [
+      build,
+      {
+        ...review,
+        id: "second",
+        produces: "binary",
+      },
+    ],
+    "DuplicateProducer",
+    "second",
+  ],
+  [
+    [
+      build,
+      {
+        id: "review",
+        tool: "compile",
+      },
+    ],
+    "MandatoryCheck",
+    "review",
+  ],
+  [
+    [
+      build,
+      {
+        ...review,
+        maxAttempts: 3,
+      },
+    ],
+    "RetryLimit",
+    "review",
+  ],
+] as const)(
+  "block %j before setup",
+  /** Block routes with dependency, binding, review, or attempt violations before setup. */
+  function blockInvalidRoutes(route, reason, stage) {
+    const report = inspectRun(snapshot([...route]), policy, {});
 
-  expect(report.validation).toEqual({ reason, stage });
-});
+    expectValidationDetails(report.validation, {
+      reason,
+      stage,
+    });
+  },
+);
 
-test("recheck current access and consumed attempts while preserving the original profile", () => {
-  const run = snapshot();
+/**
+ * Compare the full validation failure reported before launch.
+ * @param observed - Validation result.
+ * @param expected - Required failure details.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectValidationDetails(
+  observed: ReturnType<typeof inspectRun>["validation"],
+  expected: unknown,
+) {
+  expect(observed).toEqual(expected);
+}
 
-  expect(inspectRun(run, policy, {}).validation).toBeNull();
-  const revoked = inspectRun(run, { ...policy, capabilities: ["read"] }, { build: 1 });
+test(
+  "recheck current access and consumed attempts while preserving the original profile",
+  /** Reevaluate current permissions and consumed attempts without changing the original profile. */
+  function recheckAccessAndAttempts() {
+    const run = snapshot();
 
-  expect(revoked.validation).toEqual({ reason: "DeniedCapability", stage: "build" });
-  expect(revoked.snapshot.profile).toEqual(run.profile);
-  expect(inspectRun(run, policy, { build: 2 }).validation).toEqual({
-    reason: "RetryLimit",
-    stage: "build",
-  });
-  expect(inspectRun(snapshot(stages, { denials: ["write"] }), policy, {}).validation?.reason).toBe(
-    "DeniedCapability",
-  );
-});
+    expectValidLaunch(inspectRun(run, policy, {}).validation, null);
 
-test("inspect settings and diffs without loading extensions or invoking setup", () => {
-  const before = snapshot();
-  const after = snapshot(stages, {
-    models: { variant: "fast" },
-    workspace: { setup: { replace: ["prepare"] } },
-    runtime: { connection: "private-account" },
-  });
-  const report = inspectRun(after, policy, {}, before);
+    const revoked = inspectRun(
+      run,
+      {
+        ...policy,
+        capabilities: ["read"],
+      },
+      {
+        build: 1,
+      },
+    );
 
-  expect(report.validation?.reason).toBe("UnauthorizedSetup");
-  expect(report.snapshot.values["models.variant"]).toBe("fast");
-  expect(report.snapshot.origins["models.variant"]).toEqual(["project:tessera.jsonc"]);
-  expect(report.changed).toContain("models.variant");
-  expect(JSON.stringify(report)).not.toContain("private-account");
+    expectRevokedWrite(
+      revoked,
+      {
+        reason: "DeniedCapability",
+        stage: "build",
+      },
+      run.profile,
+    );
 
-  const authorized = { ...policy, commands: ["prepare"] };
-  expect(inspectRun(after, authorized, {}).validation).toBeNull();
-  expect(
-    inspectRun(
-      snapshot(stages, { workspace: { setup: { replace: ["prepare --extra"] } } }),
-      authorized,
-      {},
-    ).validation?.reason,
-  ).toBe("UnauthorizedSetup");
-});
+    expectValidationDetails(
+      inspectRun(run, policy, {
+        build: 2,
+      }).validation,
+      {
+        reason: "RetryLimit",
+        stage: "build",
+      },
+    );
 
-test("recheck physical paths even when the allowed logical name has not changed", () => {
-  const temp = realpathSync(mkdtempSync(join(tmpdir(), "preflight-")));
+    expectPreflightReason(
+      inspectRun(
+        snapshot(stages, {
+          denials: ["write"],
+        }),
+        policy,
+        {},
+      ).validation?.reason,
+      "DeniedCapability",
+    );
 
-  try {
-    const root = join(temp, "project");
-    const inside = join(root, "approved");
-    const link = join(root, "skills");
-    mkdirSync(inside, { recursive: true });
-    symlinkSync(inside, link);
+    /** Revoking writes must not mutate the frozen profile. */
+    function expectRevokedWrite(
+      observed: typeof revoked,
+      expectedDenial: unknown,
+      expectedProfile: unknown,
+    ) {
+      expect(observed.validation).toEqual(expectedDenial);
+      expect(observed.snapshot.profile).toEqual(expectedProfile);
+    }
+  },
+);
 
-    const run = snapshot(stages, { paths: { skills: ["skills"] } });
-    const grants = {
-      ...policy,
-      roots: new Map([["project", root]]),
-      paths: new Map([["project:skills", inside]]),
+/**
+ * Require preflight to accept the selected run.
+ * @param observed - Validation result.
+ * @param expected - Absence of a validation failure.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectValidLaunch(observed: ReturnType<typeof inspectRun>["validation"], expected: null) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Check the reason given for refusing the proposed run.
+ * @param observed - Reported validation reason.
+ * @param expected - Required reason.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectPreflightReason(observed: ValidationReason, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+test(
+  "inspect settings and diffs without loading extensions or invoking setup",
+  /** Inspect setting changes and setup permissions without loading extensions or running setup. */
+  function inspectChangesWithoutExecution() {
+    const before = snapshot();
+
+    const after = snapshot(stages, {
+      models: {
+        variant: "fast",
+      },
+      workspace: {
+        setup: {
+          replace: ["prepare"],
+        },
+      },
+      runtime: {
+        connection: "private-account",
+      },
+    });
+
+    const report = inspectRun(after, policy, {}, before);
+
+    const expectedPreviewWithoutExecution = {
+      reason: "UnauthorizedSetup",
+      variant: "fast",
+      origins: ["project:tessera.jsonc"],
+      changed: "models.variant",
     };
 
-    expect(inspectRun(run, grants, {}).validation).toBeNull();
-    unlinkSync(link);
-    expect(inspectRun(run, grants, {}).validation?.reason).toBe("DeniedPath");
+    expectPreviewWithoutExecution(report, expectedPreviewWithoutExecution);
 
-    symlinkSync(temp, link);
-    expect(
-      inspectRun(run, { ...grants, paths: new Map([["project:skills", temp]]) }, {}).validation
-        ?.reason,
-    ).toBe("DeniedPath");
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-});
+    expectConnectionAccountHidden(JSON.stringify(report), "private-account");
 
-test("reject a substituted implementation, stale review, missing approval and missing required tool", () => {
-  const substituted = snapshot(stages, { harnesses: { audit: { use: "untrusted:script" } } });
-  const stale = snapshot([...stages, { id: "edit", tool: "compile" }]);
+    const authorized = {
+      ...policy,
+      commands: ["prepare"],
+    };
 
-  expect(inspectRun(substituted, policy, {}).validation).toEqual({
-    reason: "UnknownBinding",
-    stage: "review",
-  });
-  expect(inspectRun(stale, policy, {}).validation).toEqual({
-    reason: "MandatoryCheck",
-    stage: "review",
-  });
+    expectValidLaunch(inspectRun(after, authorized, {}).validation, null);
 
-  const approvals = snapshot(stages, { policies: { approvals: ["sign"] } });
-  const tools = snapshot(stages, { tools: { required: ["missing"] } });
+    expectPreflightReason(
+      inspectRun(
+        snapshot(stages, {
+          workspace: {
+            setup: {
+              replace: ["prepare --extra"],
+            },
+          },
+        }),
+        authorized,
+        {},
+      ).validation?.reason,
+      "UnauthorizedSetup",
+    );
 
-  expect(inspectRun(approvals, policy, {}).validation).toEqual({
-    reason: "MissingApproval",
-    stage: "sign",
-  });
-  expect(inspectRun(tools, policy, {}).validation?.reason).toBe("UnknownBinding");
-});
+    /** A denied setup preview still reports the changed variant and its source. */
+    function expectPreviewWithoutExecution(
+      observed: typeof report,
+      expected: typeof expectedPreviewWithoutExecution,
+    ) {
+      expect(observed.validation?.reason).toBe(expected.reason);
+      expect(observed.snapshot.values["models.variant"]).toBe(expected.variant);
+      expect(observed.snapshot.origins["models.variant"]).toEqual(expected.origins);
+      expect(observed.changed).toContain(expected.changed);
+    }
+  },
+);
 
-test("do not treat automated checks as human review or permit an empty active route", () => {
-  const human = snapshot(stages, { evaluation: { humanReview: true } });
-  expect(inspectRun(human, policy, {}).validation?.reason).toBe("MandatoryCheck");
+/** The serialized report omits the private runtime account name. */
+function expectConnectionAccountHidden(observed: string, expected: string) {
+  expect(observed).not.toContain(expected);
+}
 
-  const bindings = new Map(policy.bindings);
-  bindings.set("decision:sign", { checks: ["review"], capabilities: [] });
-  const signed = snapshot([build, { id: "approve", decision: "sign" }], {
-    evaluation: { humanReview: true },
-    policies: { approvals: ["sign"] },
-  });
+test(
+  "recheck physical paths even when the allowed logical name has not changed",
+  /** Revalidate the physical skills path even when its logical name stays unchanged. */
+  function recheckSkillsLinkTarget() {
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "preflight-")));
 
-  expect(inspectRun(signed, { ...policy, bindings }, {}).validation).toBeNull();
+    try {
+      const root = join(temp, "project");
 
-  const inactive = snapshot([{ ...build, enabled: false }]);
-  expect(inspectRun(inactive, { ...policy, requiredChecks: [] }, {}).validation?.reason).toBe(
-    "EmptyRoute",
-  );
-});
+      const inside = join(root, "approved");
 
-test("deny a directly selected tool even when all manifest capabilities are granted", () => {
-  const run = snapshot(stages, { denials: ["compile"] });
+      const link = join(root, "skills");
 
-  expect(inspectRun(run, policy, {}).validation).toEqual({
-    reason: "DeniedCapability",
-    stage: "build",
-  });
-});
+      mkdirSync(inside, {
+        recursive: true,
+      });
+
+      symlinkSync(inside, link);
+
+      const run = snapshot(stages, {
+        paths: {
+          skills: ["skills"],
+        },
+      });
+
+      const grants = {
+        ...policy,
+        roots: new Map([["project", root]]),
+        paths: new Map([["project:skills", inside]]),
+      };
+
+      expectValidLaunch(inspectRun(run, grants, {}).validation, null);
+
+      unlinkSync(link);
+
+      expectPreflightReason(inspectRun(run, grants, {}).validation?.reason, "DeniedPath");
+
+      symlinkSync(temp, link);
+
+      expectPreflightReason(
+        inspectRun(
+          run,
+          {
+            ...grants,
+            paths: new Map([["project:skills", temp]]),
+          },
+          {},
+        ).validation?.reason,
+        "DeniedPath",
+      );
+    } finally {
+      rmSync(temp, {
+        recursive: true,
+        force: true,
+      });
+    }
+  },
+);
+
+test(
+  "reject a substituted implementation, stale review, missing approval and missing required tool",
+  /** Reject harness substitutions, stale reviews, missing approvals, and unavailable required tools. */
+  function rejectUnsatisfiedRunRequirements() {
+    const substituted = snapshot(stages, {
+      harnesses: {
+        audit: {
+          use: "untrusted:script",
+        },
+      },
+    });
+
+    const stale = snapshot([
+      ...stages,
+      {
+        id: "edit",
+        tool: "compile",
+      },
+    ]);
+
+    expectValidationDetails(inspectRun(substituted, policy, {}).validation, {
+      reason: "UnknownBinding",
+      stage: "review",
+    });
+
+    expectValidationDetails(inspectRun(stale, policy, {}).validation, {
+      reason: "MandatoryCheck",
+      stage: "review",
+    });
+
+    const approvals = snapshot(stages, {
+      policies: {
+        approvals: ["sign"],
+      },
+    });
+
+    const tools = snapshot(stages, {
+      tools: {
+        required: ["missing"],
+      },
+    });
+
+    expectValidationDetails(inspectRun(approvals, policy, {}).validation, {
+      reason: "MissingApproval",
+      stage: "sign",
+    });
+
+    expectPreflightReason(inspectRun(tools, policy, {}).validation?.reason, "UnknownBinding");
+  },
+);
+
+test(
+  "do not treat automated checks as human review or permit an empty active route",
+  /** Require a decision for human review and at least one active stage. */
+  function requireHumanReviewAndStages() {
+    const human = snapshot(stages, {
+      evaluation: {
+        humanReview: true,
+      },
+    });
+
+    expectPreflightReason(inspectRun(human, policy, {}).validation?.reason, "MandatoryCheck");
+
+    const bindings = new Map(policy.bindings);
+
+    bindings.set("decision:sign", {
+      checks: ["review"],
+      capabilities: [],
+    });
+
+    const signed = snapshot(
+      [
+        build,
+        {
+          id: "approve",
+          decision: "sign",
+        },
+      ],
+      {
+        evaluation: {
+          humanReview: true,
+        },
+        policies: {
+          approvals: ["sign"],
+        },
+      },
+    );
+
+    expectValidLaunch(
+      inspectRun(
+        signed,
+        {
+          ...policy,
+          bindings,
+        },
+        {},
+      ).validation,
+      null,
+    );
+
+    const inactive = snapshot([
+      {
+        ...build,
+        enabled: false,
+      },
+    ]);
+
+    expectPreflightReason(
+      inspectRun(
+        inactive,
+        {
+          ...policy,
+          requiredChecks: [],
+        },
+        {},
+      ).validation?.reason,
+      "EmptyRoute",
+    );
+  },
+);
+
+test(
+  "deny a directly selected tool even when all manifest capabilities are granted",
+  /** Honor an explicit tool denial despite grants for all its capabilities. */
+  function enforceExplicitToolDenial() {
+    const run = snapshot(stages, {
+      denials: ["compile"],
+    });
+
+    expectValidationDetails(inspectRun(run, policy, {}).validation, {
+      reason: "DeniedCapability",
+      stage: "build",
+    });
+  },
+);

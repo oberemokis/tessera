@@ -1,0 +1,286 @@
+import { Effect, Schema as S } from "effect";
+import type { Artifact, Selection } from "./api/operations.ts";
+import { Control, Decision, Start } from "./api/operations.ts";
+import { Blocked, type Key, type Run } from "./core/guided.ts";
+import type { RunKey, Snapshot } from "./events/progress.ts";
+import type { GuidedHost } from "./guided.ts";
+import { permitted } from "./orchestration/guided.ts";
+import { decodeAuthority } from "./policies/approval.ts";
+import { bindStartAccess } from "./state/postgres.ts";
+
+/** Only public command shapes may be recovered from a receipt. */
+const Command = S.Union([
+  /** Launch a task with trusted settings. */
+  Start,
+  /** Answer the current approval. */
+  Decision,
+  /** Pause, resume or cancel the execution. */
+  Control,
+]);
+
+/** One authenticated write, including the key used to look up a retry. */
+export type Command = typeof Command.Type;
+
+/** Reject previously stored commands with unexpected fields before authorization. */
+export const decodeCommand = S.decodeUnknownEffect(Command, {
+  onExcessProperty: "error",
+});
+
+/** Bind each permission check to the specific coordinates supplied by that route. */
+type Resource =
+  /** Writes and their original receipts. */
+  | {
+      /** Recheck command access even if the request was already committed. */
+      operation: "command";
+      /** The full payload, including any task or plan selection. */
+      input: Command;
+    }
+  /** Snapshot and event subscriptions over the entire run. */
+  | {
+      /** Check the run before authorizing its individual executions. */
+      operation: "progress";
+      /** A project-scoped run, independent of the current attempt. */
+      input: RunKey;
+    }
+  /** Reads requiring a second grant from the guided host. */
+  | {
+      /** Choose the frozen plan or the current execution status. */
+      operation:
+        /** Review the approved inputs. */
+        | "plan"
+        /** Read the latest published state. */
+        | "status";
+      /** A single execution in this project. */
+      input: Key;
+    }
+  /** Lookup under the owner of the requested bytes. */
+  | {
+      /** Read the exact artifact rather than its parent run. */
+      operation: "artifact";
+      /** The project, owning actor and content digest. */
+      input: typeof Artifact.Type;
+    }
+  /** Preview a task before launch. */
+  | {
+      /** Read settings without starting work. */
+      operation: "configuration";
+      /** The task and optional requested profile. */
+      input: typeof Selection.Type;
+    };
+
+/** A single read whose grant and audit precede the release of its result. */
+export type Query = Exclude<
+  Resource,
+  {
+    /** Operations with independent transaction or subscription checks. */
+    operation:
+      /** Check permission to submit or replay a write. */
+      | "command"
+      /** Check permission to subscribe to changes in the run. */
+      | "progress";
+  }
+>;
+
+/** Trusted bindings for one credential. Check live grants even for an identical retry. */
+export type ClientSession = {
+  /** Authenticated identity used for journal keys and audit attribution. */
+  readonly actorId: string;
+  /** Only this project's resources are visible to the session. */
+  readonly projectId: string;
+  /** Host that owns live approval and task permissions. */
+  readonly guided: GuidedHost;
+  /** Require an explicit grant on the current invocation. */
+  readonly allow: (resource: Resource) => boolean;
+  /** Resolve trusted launch settings for this task, or undefined for an unknown selection. */
+  readonly prepare: (input: typeof Selection.Type) => Effect.Effect<unknown>;
+};
+
+/** Principal to compare against the authenticated session, never against a body alone. */
+type Caller = Pick<
+  ClientSession,
+  /** Identity bound to the authenticated session. */
+  | "actorId"
+  /** Project containing the protected resource. */
+  | "projectId"
+>;
+
+/** Frozen settings used to check whether a formerly valid launch can still run. */
+type Profile = Run["definition"]["snapshot"];
+
+/** Compare the identity pair before accepting any caller-supplied scope. */
+export function sameCaller(session: ClientSession, caller: Caller) {
+  return caller.actorId === session.actorId && caller.projectId === session.projectId;
+}
+
+/** Start has no action field but still needs a distinct command grant. */
+export function actionOf(input: Command) {
+  return "action" in input ? input.action : "start";
+}
+
+/** Only per-execution queries need a second check from the guided host. */
+function targetsExecution(query: Query): query is Extract<
+  Query,
+  {
+    /** Grant on an execution. */
+    input: Key;
+  }
+> {
+  return query.operation === "plan" || query.operation === "status";
+}
+
+/** A policy change can invalidate the saved profile while the client waits for a lock. */
+export function profileRevoked(session: ClientSession, snapshot?: Profile) {
+  return snapshot !== undefined && !permitted(snapshot, session.guided.policy(), 0);
+}
+
+/** Bind the credential, never the answers: grants can change during one request. */
+export function createSessionAccess(session: ClientSession) {
+  /** Reject a foreign project without consulting the local grant resolver. */
+  function allowed(resource: Resource) {
+    return resource.input.projectId === session.projectId && session.allow(resource) === true;
+  }
+
+  /** Require both session and host access to disclose an execution. */
+  function canRead(query: Query) {
+    if (!allowed(query)) {
+      return false;
+    }
+
+    if (targetsExecution(query)) {
+      return session.guided.allow(query.input, "read") === true;
+    }
+
+    return true;
+  }
+
+  /** A run-wide position must not reveal that a hidden execution advanced. */
+  function canFollow(run: RunKey, view?: Snapshot) {
+    if (
+      !allowed({
+        operation: "progress",
+        input: run,
+      })
+    ) {
+      return false;
+    }
+
+    if (!view) {
+      return true;
+    }
+
+    /** Recheck every execution in this exact snapshot before revealing its position. */
+    function visible({ executionId }: Snapshot["executions"][number]) {
+      return canRead({
+        operation: "status",
+        input: {
+          ...run,
+          executionId,
+        },
+      });
+    }
+
+    return view.executions.every(visible);
+  }
+
+  /** Check identity before calling either live permission source. */
+  function canSubmit(input: Command) {
+    return (
+      sameCaller(session, input) &&
+      allowed({
+        operation: "command",
+        input,
+      }) &&
+      session.guided.allow(input, actionOf(input)) === true
+    );
+  }
+
+  /** Resolve approval facts under the lock without letting a mismatched caller supply an audit ID. */
+  function bindAuthority(command: Command): GuidedHost["authority"] {
+    /** Reject invalid facts before consulting permissions for the submitted command. */
+    const resolve: GuidedHost["authority"] = Effect.fn(function* (scope, event) {
+      const input = yield* session.guided.authority(scope, event);
+
+      const facts = yield* decodeAuthority(input).pipe(Effect.option);
+      if (facts._tag === "None") {
+        return yield* deniedAuthority();
+      }
+
+      // The resolver can change principal or lose access during its own lookup.
+      if (!sameCaller(session, facts.value.caller)) {
+        return yield* deniedAuthority();
+      }
+
+      if (!canSubmit(command)) {
+        return yield* deniedAuthority();
+      }
+
+      return facts.value;
+    });
+
+    return resolve;
+  }
+
+  /** Apply task, session and frozen-profile limits in the host's denial order. */
+  function bindHost(input: Command, snapshot?: Profile): GuidedHost {
+    const authorize = bindStartAccess(session, session.guided.authorize);
+
+    /** A task denial takes precedence over a later policy change. */
+    const checkLaunch: GuidedHost["authorize"] = Effect.fn(function* (command) {
+      const access = yield* authorize(command);
+      if (access.reason !== "allow") {
+        return access;
+      }
+
+      if (!canSubmit(input)) {
+        return rejectedStart(access, "grant");
+      }
+
+      if (profileRevoked(session, snapshot)) {
+        return rejectedStart(access, "profile");
+      }
+
+      return access;
+    });
+
+    return {
+      ...session.guided,
+      authorize: checkLaunch,
+      authority: bindAuthority(input),
+    };
+  }
+
+  return {
+    session,
+    allowed,
+    canRead,
+    canFollow,
+    canSubmit,
+    bindAuthority,
+    bindHost,
+  };
+}
+
+/** Keep all untrusted approval outcomes indistinguishable to the client. */
+function deniedAuthority() {
+  return new Blocked({
+    reason: "Denied",
+  });
+}
+
+/** Preserve the trusted caller and task when recording a late denial. */
+function rejectedStart(
+  access: Effect.Success<ReturnType<ReturnType<typeof bindStartAccess>>>,
+  reason:
+    /** The caller lacks the required permission. */
+    | "grant"
+    /** The requested profile does not match the authorized one. */
+    | "profile",
+) {
+  return {
+    ...access,
+    reason,
+  };
+}
+
+/** Operations bound to a single credential, shared across independent requests. */
+export type SessionAccess = ReturnType<typeof createSessionAccess>;

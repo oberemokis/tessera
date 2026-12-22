@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Effect, Redacted, Schedule } from "effect";
-import { SqlClient } from "effect/sql";
-import { beforeEach, expect, test } from "vitest";
+import { Effect, type Redacted, Schedule } from "effect";
+import { constant } from "effect/Function";
+
+import { SqlClient, type SqlConnection } from "effect/sql";
+import { beforeEach, expect, type ExpectPollOptions, test } from "vitest";
+import { expectWorkerExit } from "./workflow-assertions.ts";
+import { bindRestartWorker, workerExit } from "./workflow-fixture.ts";
 import { agentGrants, type HarnessRun, type HarnessTicket } from "./core/harness.ts";
 import { client, revision } from "./harness-fixture.ts";
 import {
@@ -18,16 +19,58 @@ import { migrateOperations } from "./runtime/operations.ts";
 import { openCode, type Options } from "./runtime/opencode.ts";
 import { Reconciliation } from "./runtime/runtime.ts";
 import { harnessTarget } from "./orchestration/harness.ts";
-import { fixture } from "./runtime/service-fixture.ts";
+import { expectServiceCount } from "./runtime/service-assertions.ts";
+import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
-import { postgresSuite } from "./state/postgres-fixture.ts";
+import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { startExecution } from "./state/postgres.ts";
+import { allowTestStart } from "./state/start-fixture.ts";
 import { migrateHarness } from "./state/postgres-harness.ts";
 
-const key = { projectId: "PROJECT-local", runId: "RUN-one", executionId: "EXEC-one" };
-const bounds = { depth: 3, children: 8, concurrency: 1, timeoutMs: 120000, retries: 3 };
-const objective = { revision, brief: "Identify the revision", selected: [] };
-const base = { parent: null, input: null, when: "always", failure: "block", units: 1 };
+/** Identify the action retained across a dropped connection. */
+type PendingAction =
+  /** The pending action saved with the run. */
+  | NonNullable<Effect.Success<ReturnType<typeof readHarness>>["pending"]>["_tag"]
+  /** The run has no pending action. */
+  | undefined;
+
+/** Observe the last attempt without assuming that one was made. */
+type AttemptFeedback =
+  /** Feedback supplied for the attempt. */
+  | string
+  /** The attempt completed without feedback. */
+  | null
+  /** No attempt was recorded. */
+  | undefined;
+
+const key = {
+  projectId: "PROJECT-local",
+  runId: "RUN-one",
+  executionId: "EXEC-one",
+};
+
+const bounds = {
+  depth: 3,
+  children: 8,
+  concurrency: 1,
+  timeoutMs: 120000,
+  retries: 3,
+};
+
+const objective = {
+  revision,
+  brief: "Identify the revision",
+  selected: [],
+};
+
+const base = {
+  parent: null,
+  input: null,
+  when: "always",
+  failure: "block",
+  units: 1,
+};
+
 const check = {
   ...base,
   _tag: "check",
@@ -36,6 +79,7 @@ const check = {
   rule: "revision",
   maxAttempts: 1,
 };
+
 const agent = {
   ...base,
   _tag: "agent",
@@ -44,6 +88,7 @@ const agent = {
   instructions: "Return an observation",
   maxAttempts: 1,
 };
+
 const root = {
   ...base,
   _tag: "sequence",
@@ -51,22 +96,67 @@ const root = {
   grants: ["check", ...agentGrants],
   result: check.id,
 };
-const child = { ...check, parent: root.id };
-const nested = { ...root, parent: root.id, id: "STAGE-nested", result: agent.id };
+
+const child = {
+  ...check,
+  parent: root.id,
+};
+
+const nested = {
+  ...root,
+  parent: root.id,
+  id: "STAGE-nested",
+  result: agent.id,
+};
+
 const route = [
-  { ...root, units: 2 },
+  {
+    ...root,
+    units: 2,
+  },
   nested,
-  { ...agent, parent: nested.id },
-  { ...child, input: nested.id, rule: "linked" },
+  {
+    ...agent,
+    parent: nested.id,
+  },
+  {
+    ...child,
+    input: nested.id,
+    rule: "linked",
+  },
 ];
 
+/** Build a version 1 plan with supplied stages and preset key, objective, and bounds. */
 function plan(stages: unknown[]) {
-  return { schemaVersion: 1, ...key, objective, bounds, stages };
+  return {
+    schemaVersion: 1,
+    ...key,
+    objective,
+    bounds,
+    stages,
+  };
 }
 
+/**
+ * Configure the nested stages with a short deadline for restart and delivery races.
+ * @returns A fresh plan that expires after 15 seconds.
+ */
+function expiringRoute() {
+  return {
+    ...plan(route),
+    bounds: {
+      ...bounds,
+      timeoutMs: 15000,
+    },
+  };
+}
+
+/** Apply the database migrations and start the test execution as its owner. */
 const setup = Effect.gen(function* () {
   yield* migrate;
+
   yield* migrateOperations;
+
   yield* migrateHarness;
 
   yield* startExecution(
@@ -79,19 +169,21 @@ const setup = Effect.gen(function* () {
       expectedVersion: 0,
       _tag: "StartExecution",
     },
-    (command) =>
-      Effect.succeed({
-        actorId: command.actorId,
-        projectId: command.projectId,
-        target: command.taskId,
-        policy: "v1",
-        reason: "allow",
-      }),
+
+    allowTestStart,
   );
 });
 
 // Force either boundary before the next database tick, independently of the host policy.
-const stopCondition = Effect.fn(function* (reason: "expiry" | "outer") {
+
+/** Force the harness deadline to expire or cancel the enclosing execution. */
+const stopCondition = Effect.fn(function* (
+  reason:
+    /** Choose expiry to set the harness deadline to zero. */
+    | "expiry"
+    /** Choose the outer option to cancel the enclosing execution. */
+    | "outer",
+) {
   const sql = yield* SqlClient.SqlClient;
 
   if (reason === "expiry") {
@@ -103,96 +195,165 @@ const stopCondition = Effect.fn(function* (reason: "expiry" | "outer") {
   yield* sql`update tessera_executions set status='cancelled' where execution_id=${key.executionId}`;
 });
 
+/** Return every OpenCode operation's ID, session ID, and submission status. */
 const operations = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   return yield* sql`select operation_id,session_id,submitted from tessera_opencode`;
 });
 
+/**
+ * Check every persisted operation field after a rejected plan or a restart.
+ * @param observed - Rows read after the action.
+ * @param expected - Earlier rows or an empty ledger.
+ * @returns Nothing; an added, missing or changed row fails the scenario.
+ */
+function expectOperations(
+  observed: readonly SqlConnection.Row[],
+  expected: readonly SqlConnection.Row[],
+) {
+  expect(observed).toEqual(expected);
+}
+
+/**
+ * Check the submission or session fields needed to identify each operation.
+ * @param observed - Rows read after the action.
+ * @param expected - Required fields for each row in query order.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectOperationFields(observed: readonly SqlConnection.Row[], expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/**
+ * Check how many operations were persisted across attempts.
+ * @param observed - All OpenCode rows for this isolated database.
+ * @param expected - Number of distinct operations required by the scenario.
+ * @returns Nothing; missing or duplicate work fails the scenario.
+ */
+function expectOperationCount(observed: readonly SqlConnection.Row[], expected: number) {
+  expect(observed).toHaveLength(expected);
+}
+
 /** Observe the provider independently while the parent worker is offline. */
 const completion = Effect.fn(function* (run: HarnessRun, options: Options) {
   const work = run.progress.attempts.at(-1);
-  if (work?._tag !== "observe") throw Error("Expected an outstanding dispatch");
+  if (work?._tag !== "observe") {
+    throw Error("Expected an outstanding dispatch");
+  }
 
   const target = yield* harnessTarget(run, work, options.workspace);
+
+  /** Reconcile the outstanding dispatch using its provider target and session. */
   const probe = Effect.gen(function* () {
     const resolver = yield* Reconciliation;
 
-    return yield* resolver.reconcile({ target, session: work.session });
+    return yield* resolver.reconcile({
+      target,
+      session: work.session,
+    });
   });
+
   const result = yield* probe.pipe(
     Effect.repeat({
-      while: (response) => response.state === "running" || response.state === "unknown",
+      while: awaitingSessionOutcome,
       times: 100,
       schedule: Schedule.spaced(100),
     }),
     Effect.provide(openCode(options)),
   );
-  if (result.state !== "completed") throw Error(`Expected a completion, got ${result.state}`);
+  if (result.state !== "completed") {
+    throw Error(`Expected a completion, got ${result.state}`);
+  }
 
   return result.reference;
 });
 
-const worker = fileURLToPath(new URL("./harness-worker.ts", import.meta.url));
+const startWorker = bindRestartWorker(new URL("./harness-worker.ts", import.meta.url), [
+  "pipe",
+  "ignore",
+  "ignore",
+  "ipc",
+]);
 
+/** Run the competing action while the child is paused, killing it if coordination fails. */
+async function probeWorker(
+  { child, exited }: ReturnType<typeof startWorker>,
+  scenario: () => Promise<void>,
+) {
+  try {
+    // A crashed child will never send a readiness message.
+    const [ready] = await Promise.race([once(child, "message"), exited]);
+    if (ready !== "ready") {
+      throw Error("Worker stopped before the runtime probe");
+    }
+
+    await scenario();
+
+    child.send("continue");
+  } catch (error) {
+    child.kill();
+
+    throw error;
+  }
+}
+
+/** Restart the worker and return its exit code, throwing on signal termination. */
 async function restart(
   service: Options,
   connection: Redacted.Redacted<string>,
   ticket: HarnessTicket,
-  scenario: "crash" | "run" | (() => Promise<void>),
+  scenario:
+    /** Choose crash mode to simulate a lost dispatch reply. */
+    | "crash"
+    /** Choose normal execution to resume work from the supplied harness ticket. */
+    | "run"
+    /** Supply an asynchronous competing action to run while the ready worker waits. */
+    | (() => Promise<void>),
   signal: AbortSignal,
 ) {
   const mode = typeof scenario === "function" ? "race" : scenario;
-  const child = spawn(process.execPath, [worker], {
-    cwd: service.directory,
-    env: { HOME: dirname(service.directory), PATH: process.env.PATH },
-    stdio: ["pipe", "ignore", "ignore", "ipc"],
-    signal,
-  });
-  const exited = once(child, "exit");
 
-  if (!child.stdin) throw Error("Missing worker input");
-  child.stdin.end(JSON.stringify({ ticket, url: Redacted.value(connection), service, mode }));
+  const worker = startWorker(service, constant(connection), signal, {
+    ticket,
+    directive: {
+      mode,
+    },
+  });
 
   if (typeof scenario === "function") {
-    try {
-      const [ready] = await Promise.race([once(child, "message"), exited]);
-      if (ready !== "ready") throw Error("Worker stopped before the runtime probe");
-
-      await scenario();
-      child.send("continue");
-    } catch (error) {
-      child.kill();
-
-      throw error;
-    }
+    await probeWorker(worker, scenario);
   }
 
-  const [code, reason] = await exited;
-  if (code === null) throw Error(`Worker ${mode} terminated by ${reason}`);
-
-  return code;
+  return workerExit(worker.exited, mode);
 }
 
-postgresSuite("composable harnesses", ({ database, connection, reconnect }) => {
-  beforeEach(async () => {
-    await database().runPromise(setup);
-  });
-
+/** Bind harness operations once and read the current database for each call. */
+function createHarnessContext({ database, connection, reconnect }: DatabaseFixture) {
+  /** Start a harness with the supplied input and specified or default host. */
   const start = (input: unknown, host = client()) =>
     database().runPromise(startHarness(host, input));
+
+  /** Read the test execution's harness using the supplied or default host. */
   const read = (host = client()) => database().runPromise(readHarness(host, key));
+
+  /** Advance the harness one step using the ticket and supplied or default host. */
   const step = (ticket: HarnessTicket, host = client()) =>
     database().runPromise(stepHarness(host, ticket));
+
+  /** Request cancellation with the harness ticket through the supplied or default host. */
   const cancel = (ticket: HarnessTicket, host = client()) =>
     database().runPromise(cancelHarness(host, ticket));
 
+  /** Return harness state when the cursor stops changing; throw after 32 advances. */
   async function drain(initial: HarnessTicket, host = client()) {
     let cursor = initial;
 
     for (let i = 0; i < 32; i++) {
       const current = await step(cursor, host);
-      if (current.cursor === cursor.cursor) return read(host);
+      if (current.cursor === cursor.cursor) {
+        return read(host);
+      }
 
       cursor = current;
     }
@@ -200,736 +361,2258 @@ postgresSuite("composable harnesses", ({ database, connection, reconnect }) => {
     throw Error("Did not reach a durable wait");
   }
 
-  test.each(["alone", "nested"])("a missing revision blocks a required check %s", async (mode) => {
-    const input = plan(mode === "alone" ? [check] : [root, child]);
-    const first = await start({ ...input, objective: { ...objective, revision: "b".repeat(40) } });
+  /** Advance until the pending action or status matches, or fail after 30 seconds. */
+  async function until(host: HarnessHost, target: string) {
+    /** Return a current match or step once and report the pending action or status. */
+    async function advanceTowardTarget() {
+      const current = await read(host);
 
-    const failed = await drain(first);
-    expect(failed).toMatchObject({ status: "failed", spent: 1, output: null });
-    expect(failed.nodes.every((node) => node.status === "failed" && node.settled)).toBe(true);
-    expect(failed.progress.attempts).toMatchObject([{ verdict: { status: "failed" } }]);
+      /** The target matches either the pending action type or the harness status. */
+      function matchesPendingActionOrStatus() {
+        return current.pending?._tag === target || current.status === target;
+      }
 
-    await reconnect();
-    expect(await drain(first)).toEqual(failed);
-    expect(await database().runPromise(operations)).toEqual([]);
-  });
+      if (matchesPendingActionOrStatus()) {
+        return target;
+      }
 
-  test("select optional work and pass only an earlier required result into a nested check", async () => {
-    const optional = { ...child, failure: "continue", when: "selected", rule: "missing" };
-    const selected = { ...optional, id: "STAGE-selected" };
-    const skipped = { ...optional, id: "STAGE-skipped" };
-    const inner = { ...nested, input: child.id, result: "STAGE-verify", grants: ["check"] };
-    const verify = { ...check, id: inner.result, rule: "linked", parent: inner.id };
-    const stages = [
-      { ...root, units: 4, result: inner.id },
-      selected,
-      skipped,
-      child,
-      inner,
-      verify,
-    ];
-    const first = await start({
-      ...plan(stages),
-      objective: { ...objective, selected: [selected.id] },
-    });
+      await step(current.ticket, host);
 
-    const done = await drain(first);
-    expect(done).toMatchObject({
-      status: "succeeded",
-      spent: 3,
-      output: {
-        schemaVersion: 1,
-        revision,
-        producer: verify.id,
-        reference: `revision:${revision}`,
-      },
-    });
-    expect(done.nodes).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: selected.id, status: "failed", spent: 1 }),
-        expect.objectContaining({ id: skipped.id, status: "skipped", spent: 0 }),
-      ]),
-    );
-    expect(done.progress.attempts.at(-1)?.input).toMatchObject({
-      producer: check.id,
-      operationId: done.progress.attempts[1]?.operationId,
-      reference: `revision:${revision}`,
-    });
-  });
+      const next = await read(host);
 
-  test("reject invalid bindings, unreachable routes, over-allocation and privilege escalation before launch", async () => {
-    const denied = { ...root, grants: ["check"] };
-    const dormant = { ...agent, when: "selected", parent: root.id };
-    const wide = plan([{ ...root, units: 2 }, child, { ...child, id: "STAGE-other" }]);
-
-    const invalid = [
-      { ...wide, bounds: { ...bounds, children: 1 } },
-      { ...wide, bounds: { ...bounds, depth: 0 } },
-      { ...wide, bounds: { ...bounds, concurrency: 2 } },
-      { ...wide, objective: { ...objective, revision: 1 } },
-      plan([root, child, { ...child, id: "STAGE-extra" }]),
-      plan([root, { ...child, failure: "continue" }]),
-      plan([root, { ...child, when: "selected" }]),
-      plan([root, { ...child, input: check.id }]),
-      plan([root, child, { ...child, parent: null }]),
-      plan([root, child, { ...nested, parent: nested.id }]),
-      plan([{ ...denied, units: 2 }, child, dormant]),
-      plan([
-        { ...denied, result: agent.id },
-        { ...agent, parent: root.id },
-      ]),
-      plan([{ ...agent, grants: ["dispatch"] }]),
-      plan([{ ...check, id: "STAGE-" + "x".repeat(256) }]),
-    ];
-
-    for (const input of invalid) {
-      const outcome = await database().runPromise(Effect.result(startHarness(client(), input)));
-
-      expect(outcome._tag).toBe("Failure");
+      return next.pending?._tag ?? next.status;
     }
 
-    await expect(read()).rejects.toMatchObject({ reason: "Stale" });
-    expect(await database().runPromise(operations)).toEqual([]);
-  });
-
-  test("cancelling the next child preserves an earlier optional failure without a verdict", async () => {
-    const optional = { ...child, id: "STAGE-optional", failure: "continue", rule: "linked" };
-    const input = plan([{ ...root, units: 2 }, optional, child]);
-    const initial = await start(input);
-
-    const allocated = await step(initial);
-    const rejected = await step(allocated);
-    const active = await step(rejected);
-    expect((await read()).pending?.stageId).toBe(child.id);
-
-    await cancel(active);
-    const done = await read();
-
-    expect(done.nodes).toMatchObject([
-      { id: optional.id, status: "failed", spent: 1 },
-      { id: child.id, status: "cancelled", spent: 1 },
-      { id: root.id, status: "cancelled", spent: 2 },
-    ]);
-  });
-
-  test("a malformed success without a reference cannot release the parent", async () => {
-    const host = { ...client(), evaluate: () => ({ status: "passed" }) };
-    const first = await start(plan([root, child]), host);
-
-    const done = await drain(first, host);
-
-    expect(done).toMatchObject({ status: "failed", output: null, spent: 1 });
-  });
-
-  test.each([
-    { units: 1, maxAttempts: 4, retries: 3, spent: 1 },
-    { units: 4, maxAttempts: 2, retries: 3, spent: 2 },
-    { units: 4, maxAttempts: 4, retries: 2, spent: 3 },
-  ])(
-    "bound retries with $units units, $maxAttempts attempts and $retries corrections",
-    async (limits) => {
-      const { units, maxAttempts, retries, spent } = limits;
-      const input = plan([
-        { ...root, units },
-        { ...child, rule: "retry", units, maxAttempts },
-      ]);
-      const first = await start({ ...input, bounds: { ...bounds, retries } });
-
-      const done = await drain(first);
-      expect(done).toMatchObject({ status: "failed", spent, retries: spent - 1 });
-      expect(new Set(done.progress.attempts.map((a) => a.operationId)).size).toBe(spent);
-      expect(done.nodes.every((node) => node.settled && node.spent <= node.units)).toBe(true);
-    },
-  );
-
-  test("the same diagnostic twice ends corrections even with spare units", async () => {
-    const host = { ...client(), evaluate: () => ({ status: "retry", reference: "no-change" }) };
-    const first = await start(plan([{ ...check, units: 4, maxAttempts: 4 }]), host);
-
-    const blocked = await drain(first, host);
-    expect(blocked).toMatchObject({ status: "failed", spent: 2, retries: 1 });
-    expect(blocked.progress.attempts.at(-1)?.feedback).toBe("no-change");
-  });
-
-  test("a diagnostic cycle stops at the first repeated failure for that leaf", async () => {
-    const host: HarnessHost = {
-      ...client(),
-      evaluate: ({ attempt }) => ({
-        status: "retry",
-        reference: attempt.number % 2 === 1 ? "A" : "B",
-      }),
-    };
-    const first = await start(plan([{ ...check, units: 4, maxAttempts: 4 }]), host);
-
-    const blocked = await drain(first, host);
-
-    expect(blocked).toMatchObject({ status: "failed", spent: 3, retries: 2 });
-    expect(blocked.progress.attempts.map((work) => work.feedback)).toEqual([null, "A", "B"]);
-  });
-
-  test("charge corrections to the whole tree and bind diagnostic feedback to the retry", async () => {
-    const first = { ...child, id: "STAGE-first", units: 2, rule: "correct", maxAttempts: 2 };
-    const second = { ...first, id: child.id, input: first.id };
-    const input = plan([{ ...root, units: 4 }, first, second]);
-
-    const initial = await start({ ...input, bounds: { ...bounds, retries: 1 } });
-    const done = await drain(initial);
-
-    expect(done).toMatchObject({ status: "failed", spent: 3, retries: 1 });
-    expect(done.progress.attempts).toMatchObject([
-      { stageId: first.id, number: 1 },
-      { stageId: first.id, number: 2, feedback: "missing-input" },
-      {
-        stageId: second.id,
-        number: 1,
-        feedback: null,
-        input: { reference: "corrected:missing-input" },
-      },
-    ]);
-  });
-
-  test("competing workers cannot spend a reservation twice or widen it on restart", async () => {
-    const input = plan([root, child]);
-    const [one, two] = await Promise.all([start(input), start(input)]);
-    expect(one).toEqual(two);
-
-    const [left, right] = await Promise.all([step(one), step(two)]);
-    expect(left).toEqual(right);
-    const active = await read();
-
-    await reconnect();
-    expect(await start(input)).toEqual(left);
-    await expect(start(plan([{ ...root, units: 2 }, child]))).rejects.toMatchObject({
-      reason: "Stale",
-    });
-    expect(await read()).toEqual(active);
-
-    const done = await drain(right);
-    expect(done).toMatchObject({ status: "succeeded", spent: 1 });
-    expect(done.progress.attempts).toHaveLength(1);
-    expect(await step(one)).toEqual(done.ticket);
-    expect(await cancel(done.ticket)).toEqual(done.ticket);
-    expect(await read()).toEqual(done);
-  });
-
-  test("the database deadline survives reconnection and blocks the next child", async () => {
-    const input = { ...plan([root, child]), bounds: { ...bounds, timeoutMs: 10 } };
-    const first = await start(input);
-    const original = await read();
-
-    await reconnect();
-    await expect.poll(() => Date.now()).toBeGreaterThan(original.deadline);
-    expect(await start(input)).toEqual(first);
-
-    const expired = await drain(first);
-    expect(expired).toMatchObject({ deadline: original.deadline, status: "timeout", spent: 0 });
-    expect(expired.nodes.every((node) => node.status === "timeout" && node.settled)).toBe(true);
-  });
-
-  async function until(host: HarnessHost, target: string) {
-    await expect
-      .poll(
-        async () => {
-          const current = await read(host);
-          if (current.pending?._tag === target || current.status === target) return target;
-
-          await step(current.ticket, host);
-
-          const next = await read(host);
-          return next.pending?._tag ?? next.status;
-        },
-        { timeout: 30000 },
-      )
-      .toBe(target);
+    // Polling stops on the first match: an extra step could dispatch the next action.
+    await expectStageReached(advanceTowardTarget, target);
 
     return read(host);
   }
 
-  test("execute one agent without a parent and require evaluation after completion", async () => {
-    await fixture(async (service) => {
-      const host = {
-        ...client(service.options),
-        evaluate: () => ({ status: "failed", reference: "insufficient" }),
-      };
+  /** Wait for the requested action or status within the existing progress budget. */
+  async function expectStageReached(observe: () => Promise<string>, target: string) {
+    await expect
+      .poll(observe, {
+        timeout: 30000,
+      })
+      .toBe(target);
+  }
 
-      await start(plan([agent]), host);
-      await until(host, "observe");
-      await service.waitForRequest();
+  return {
+    database,
+    connection,
+    reconnect,
+    start,
+    read,
+    step,
+    cancel,
+    drain,
+    until,
+  };
+}
 
-      const failed = await until(host, "failed");
-      expect(failed).toMatchObject({
-        output: null,
-        spent: 1,
-        nodes: [{ id: agent.id, settled: true }],
-      });
-      expect(failed.progress.attempts).toMatchObject([
-        {
-          observation: expect.any(String),
-          verdict: { status: "failed", reference: "insufficient" },
-        },
-      ]);
-      expect(service.calls()).toBe(1);
-    }, "complete");
-  }, 120000);
+/** Each harness case supplies its own plan, host and current ticket. */
+type HarnessContext = ReturnType<typeof createHarnessContext>;
 
-  test("correct a completed agent in a fresh session within its reservation", async () => {
-    await fixture(async (service) => {
-      const host: HarnessHost = {
-        ...client(service.options),
-        evaluate: ({ attempt, observation }) =>
-          attempt.feedback === "missing-proof"
-            ? { status: "passed", reference: observation }
-            : { status: "retry", reference: "missing-proof" },
-      };
-      const parent = { ...root, result: agent.id, units: 2 };
-      const work = { ...agent, parent: parent.id, units: 2, maxAttempts: 2 };
-      await start(plan([parent, work]), host);
+/** Return the current UTC time in milliseconds for comparison with a stored deadline. */
+function currentEpochMilliseconds() {
+  return Date.now();
+}
 
-      const done = await until(host, "succeeded");
-      expect(done).toMatchObject({ spent: 2, retries: 1 });
-      expect(done.progress.attempts).toMatchObject([
-        { number: 1, verdict: { status: "retry" }, observation: expect.any(String) },
-        { number: 2, verdict: { status: "passed" }, feedback: "missing-proof" },
-      ]);
+/** Require the clock to move strictly beyond the stored deadline before the next step. */
+async function expectDeadlinePassed(
+  observe: () => number,
+  deadline: number,
+  options?: ExpectPollOptions,
+) {
+  await expect.poll(observe, options).toBeGreaterThan(deadline);
+}
 
-      const receipts = await database().runPromise(operations);
-      expect(receipts).toHaveLength(2);
-      expect(new Set(receipts.map((receipt) => receipt.session_id)).size).toBe(2);
-      expect(service.calls()).toBe(2);
-      expect(service.prompts()).toBe(2);
-    }, "complete");
-  }, 120000);
+/** A completed read returns a snapshot of the harness state. */
+type Snapshot = Awaited<ReturnType<HarnessContext["read"]>>;
 
-  type Snapshot = Awaited<ReturnType<typeof read>>;
-
-  function allocations(state: Snapshot) {
-    return state.nodes.map(({ id, childId, reservation, units }) => ({
+/** Return each node's ID, child ID, reservation, and allocated units. */
+function allocations(state: Snapshot) {
+  /** Extract the node and child IDs, reservation, and unit allocation. */
+  function nodeAllocation({
+    id,
+    childId,
+    reservation,
+    units,
+  }: NonNullable<typeof state.nodes>[number]) {
+    return {
       id,
       childId,
       reservation,
       units,
-    }));
+    };
   }
 
-  async function outstanding(state: Snapshot) {
-    expect(state).toMatchObject({
-      status: "active",
-      spent: 1,
-      pending: { _tag: "observe", stageId: agent.id },
-    });
-    expect(state.nodes).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: check.id, status: "waiting", spent: 0 }),
-        expect.objectContaining({
-          id: agent.id,
-          parent: nested.id,
-          status: "active",
-          settled: false,
-        }),
-      ]),
-    );
+  return state.nodes.map(nodeAllocation);
+}
 
-    const assignment = await database().runPromise(operations);
-    expect(assignment).toMatchObject([
-      {
-        operation_id: state.pending?.operationId,
-        session_id: expect.any(String),
-        submitted: true,
-      },
-    ]);
+/**
+ * Check the relevant state of the harness after a transition.
+ * @param observed - Snapshot read from the harness.
+ * @param expected - Required snapshot fields.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectHarnessState(observed: Snapshot, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
 
-    return assignment;
+/**
+ * Check the verdicts recorded for the attempted work.
+ * @param observed - Attempts in the current snapshot.
+ * @param expected - Required attempt fields.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectHarnessAttempts(observed: Snapshot["progress"]["attempts"], expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/**
+ * Check allocated work and settlement in plan order.
+ * @param observed - Nodes from the same snapshot as the run verdict.
+ * @param expected - Required fields for each node.
+ * @returns Nothing; a mismatch fails the scenario.
+ */
+function expectHarnessNodes(observed: Snapshot["nodes"], expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/**
+ * Report whether every node in the snapshot has settled.
+ * @param snapshot - Snapshot to inspect.
+ * @returns Whether every node has settled.
+ */
+function allNodesSettled(snapshot: Snapshot) {
+  /**
+   * Read the settlement status recorded for a node.
+   * @param node - Node from the snapshot.
+   * @returns Whether the node has settled.
+   */
+  function isNodeSettled(node: NonNullable<Snapshot["nodes"]>[number]) {
+    return node.settled;
   }
 
-  function verifyRecovery(before: Snapshot, lost: Snapshot, done: Snapshot, observed: string) {
-    expect(done).toMatchObject({ status: "succeeded", spent: 2, retries: 0 });
-    expect(done.progress.attempts).toMatchObject([
-      { stageId: agent.id, operationId: lost.pending?.operationId, observation: observed },
-      { stageId: check.id, input: { producer: agent.id, operationId: lost.pending?.operationId } },
-    ]);
-    expect(done.output?.reference).toBe(observed);
-    expect(done.nodes.every((node) => node.settled)).toBe(true);
+  return snapshot.nodes.every(isNodeSettled);
+}
 
-    expect(allocations(lost)).toEqual(allocations(before));
-    expect(allocations(done)).toEqual(allocations(before));
-    expect(new Set(done.nodes.map((node) => node.reservation)).size).toBe(4);
-  }
+/**
+ * Compare the observed settlement result with the expected result.
+ * @param observed - Whether all nodes have settled.
+ * @param expected - Required settlement result.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectAllNodesSettled(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
 
-  test("recover a required agent inside two parents after losing the DBOS dispatch reply", async ({
-    signal,
-  }) => {
-    await fixture(async (service) => {
-      const host = client(service.options);
-      const initial = await start(plan(route), host);
-      const before = await read(host);
+/**
+ * Check that a retry or recovery preserves the full harness snapshot.
+ * @param observed - Snapshot after the operation.
+ * @param expected - Previously recorded snapshot.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectUnchangedSnapshot(observed: Snapshot, expected: Snapshot) {
+  expect(observed).toEqual(expected);
+}
 
-      expect(await restart(service.options, connection(), initial, "crash", signal)).toBe(74);
-      await service.waitForRequest();
-      await reconnect();
+/**
+ * Compare the entire harness ticket across attempts.
+ * @param observed - Returned ticket.
+ * @param expected - Ticket that identifies the same operation.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectHarnessTicket(observed: HarnessTicket, expected: HarnessTicket) {
+  expect(observed).toEqual(expected);
+}
 
-      const lost = await read(host);
-      const assignment = await outstanding(lost);
+/**
+ * Check the failure of a harness operation that would return a ticket.
+ * @param observed - Pending ticket operation.
+ * @param expected - Required failure fields.
+ * @returns Resolves only if the rejection matches the expected failure.
+ */
+async function expectHarnessRejection(observed: Promise<HarnessTicket>, expected: object) {
+  await expect(observed).rejects.toMatchObject(expected);
+}
 
-      service.finish();
-      const observed = await database().runPromise(completion(lost, service.options));
-      expect(await read(host)).toEqual(lost);
+/**
+ * Check that recovery retains node assignments, reservations and units.
+ * @param observed - Assignments after recovery.
+ * @param expected - Assignments recorded before recovery.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectPreservedAllocations(
+  observed: ReturnType<typeof allocations>,
+  expected: ReturnType<typeof allocations>,
+) {
+  expect(observed).toEqual(expected);
+}
 
-      expect(await restart(service.options, connection(), initial, "run", signal)).toBe(0);
-      await reconnect();
+/** Exercise missing and optional revision inputs in standalone and nested checks. */
+function revisionBindings({ database, reconnect, start, drain }: HarnessContext) {
+  test.each(["alone", "nested"])(
+    "a missing revision blocks a required check %s",
+    /** A missing revision fails both standalone and nested required checks. */
+    async function failChecksWithoutRevision(mode) {
+      const input = plan(mode === "alone" ? [check] : [root, child]);
 
-      const done = await read(host);
-      verifyRecovery(before, lost, done, observed);
-      expect(done.progress.attempts[0]).toMatchObject({ session: assignment[0]?.session_id });
-      expect(await start(plan(route), host)).toEqual(done.ticket);
-      expect(await database().runPromise(operations)).toEqual(assignment);
-      expect(service.calls()).toBe(1);
-    });
-  }, 120000);
+      const first = await start({
+        ...input,
+        objective: {
+          ...objective,
+          revision: "b".repeat(40),
+        },
+      });
 
-  test("deny a live privilege change at submission and cancel without spending another unit", async () => {
-    await fixture(async (service) => {
-      let allowed = true;
-      const host = {
-        ...client(service.options),
-        admit: () => allowed,
-      };
-      const denied = { ...root, result: agent.id, grants: ["check"] };
-      const escalation = plan([denied, { ...agent, parent: root.id }]);
-      await expect(start(escalation, host)).rejects.toMatchObject({ reason: "Invalid" });
+      const failed = await drain(first);
 
-      await start(plan(route), host);
-      const pending = await until(host, "send");
-      const narrowed: HarnessHost = {
-        ...host,
-        service: {
-          ...service.options,
-          fetch: async (request, init) => {
-            const response = await fetch(request, init);
-            allowed = false;
+      expectHarnessState(failed, {
+        status: "failed",
+        spent: 1,
+        output: null,
+      });
 
-            return response;
+      /** Return true when the node has failed and settled. */
+      function isFailedAndSettled(node: NonNullable<typeof failed.nodes>[number]) {
+        return node.status === "failed" && node.settled;
+      }
+
+      /** Require every failed node to release its reservation. */
+      function allFailuresSettled() {
+        return failed.nodes.every(isFailedAndSettled);
+      }
+
+      expectAllNodesFailed(allFailuresSettled(), true);
+
+      expectHarnessAttempts(failed.progress.attempts, [
+        {
+          verdict: {
+            status: "failed",
           },
         },
-      };
-      await expect(step(pending.ticket, narrowed)).rejects.toMatchObject({ reason: "Denied" });
-      expect(allowed).toBe(false);
-      expect(await read(host)).toMatchObject({ status: "cancelled", spent: 1, output: null });
-      expect(await database().runPromise(operations)).toMatchObject([{ submitted: false }]);
+      ]);
 
-      const stopped = await drain(pending.ticket, host);
-      expect(stopped).toMatchObject({ status: "cancelled", spent: 1, output: null });
-      expect(service.calls()).toBe(0);
-      expect(service.prompts()).toBe(0);
-    });
-  }, 120000);
+      await reconnect();
 
-  test.for(["cancel", "submit"] as const)(
-    "DBOS follows the winning cursor when another caller races to %s",
-    { timeout: 120000 },
-    async (action, { signal }) => {
-      await fixture(async (service) => {
-        const host = client(service.options);
-        await start(plan(route), host);
-        const current = await until(host, action === "cancel" ? "observe" : "send");
-        if (action === "cancel") await database().runPromise(completion(current, service.options));
+      expectUnchangedSnapshot(await drain(first), failed);
 
-        async function compete() {
-          if (action === "cancel") {
-            await cancel(current.ticket, host);
-
-            return;
-          }
-
-          await step(current.ticket, host);
-          await database().runPromise(completion(await read(host), service.options));
-        }
-
-        const code = await restart(service.options, connection(), current.ticket, compete, signal);
-        expect(code).toBe(0);
-        await reconnect();
-
-        const result = await read(host);
-        expect(result.status).toBe(action === "cancel" ? "cancelled" : "succeeded");
-        expect(result.spent).toBe(action === "cancel" ? 1 : 2);
-        expect(result.nodes.every((node) => node.settled)).toBe(true);
-        expect(result.progress.attempts[0]).toMatchObject({
-          operationId: current.pending?.operationId,
-          observation: expect.any(String),
-          verdict: action === "cancel" ? null : { status: "passed" },
-        });
-        expect(await database().runPromise(operations)).toHaveLength(1);
-        expect(service.calls()).toBe(1);
-        expect(service.prompts()).toBe(1);
-      }, "complete");
+      expectOperations(await database().runPromise(operations), []);
     },
   );
 
-  test.each(["outer", "expiry", "revoked"] as const)(
-    "withdrawing admission cannot prevent automatic cleanup: %s",
-    async (reason) => {
-      await fixture(async (service) => {
-        const host = client(service.options);
-        await start(plan(route), host);
-        const active = await until(host, "observe");
-        await service.waitForRequest();
+  /** Every node settles as failed when the revision is missing. */
+  function expectAllNodesFailed(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
 
-        if (reason !== "revoked") await database().runPromise(stopCondition(reason));
+  test(
+    "select optional work and pass only an earlier required result into a nested check",
+    /** The nested check uses only the earlier required output despite the selected optional failure. */
+    async function routeRequiredCheckOutput() {
+      const optional = {
+        ...child,
+        failure: "continue",
+        when: "selected",
+        rule: "missing",
+      };
 
-        const restricted = { ...host, admit: () => false };
-        const target = reason === "expiry" ? "timeout" : "cancelled";
-        const stopping = await step(active.ticket, restricted);
-        expect(await read()).toMatchObject({
-          ticket: stopping,
-          status: "stopping",
-          progress: { stop: target },
-        });
+      const selected = {
+        ...optional,
+        id: "STAGE-selected",
+      };
 
-        const done = await until(restricted, target);
-        expect(done).toMatchObject({ spent: 1, output: null });
-        expect(done.nodes.every((node) => node.settled)).toBe(true);
-        expect(service.calls()).toBe(1);
+      const skipped = {
+        ...optional,
+        id: "STAGE-skipped",
+      };
+
+      const inner = {
+        ...nested,
+        input: child.id,
+        result: "STAGE-verify",
+        grants: ["check"],
+      };
+
+      const verify = {
+        ...check,
+        id: inner.result,
+        rule: "linked",
+        parent: inner.id,
+      };
+
+      const stages = [
+        {
+          ...root,
+          units: 4,
+          result: inner.id,
+        },
+        selected,
+        skipped,
+        child,
+        inner,
+        verify,
+      ];
+
+      const first = await start({
+        ...plan(stages),
+        objective: {
+          ...objective,
+          selected: [selected.id],
+        },
       });
+
+      const done = await drain(first);
+
+      expectHarnessState(done, {
+        status: "succeeded",
+        spent: 3,
+        output: {
+          schemaVersion: 1,
+          revision,
+          producer: verify.id,
+          reference: `revision:${revision}`,
+        },
+      });
+
+      expectOptionalCheckCosts(
+        done.nodes,
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: selected.id,
+            status: "failed",
+            spent: 1,
+          }),
+          expect.objectContaining({
+            id: skipped.id,
+            status: "skipped",
+            spent: 0,
+          }),
+        ]),
+      );
+
+      expectRequiredCheckInput(done.progress.attempts.at(-1)?.input, {
+        producer: check.id,
+        operationId: done.progress.attempts[1]?.operationId,
+        reference: `revision:${revision}`,
+      });
+    },
+  );
+
+  /** The selected check fails and spends one unit; the skipped check spends none. */
+  function expectOptionalCheckCosts(observed: Snapshot["nodes"], expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  /** The nested check receives the required check's ID, operation ID, and revision reference. */
+  function expectRequiredCheckInput(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+}
+
+/** Reject invalid plans before reserving work or creating runtime operations. */
+function planAdmission({ database, read }: HarnessContext) {
+  test(
+    "reject invalid bindings, unreachable routes, over-allocation and privilege escalation before launch",
+    /** The harness rejects invalid bindings, unreachable stages, excess allocations, and unauthorized grants before launch. */
+    async function rejectInvalidPlans() {
+      const denied = {
+        ...root,
+        grants: ["check"],
+      };
+
+      const dormant = {
+        ...agent,
+        when: "selected",
+        parent: root.id,
+      };
+
+      const wide = plan([
+        {
+          ...root,
+          units: 2,
+        },
+        child,
+        {
+          ...child,
+          id: "STAGE-other",
+        },
+      ]);
+
+      const invalid = [
+        {
+          ...wide,
+          bounds: {
+            ...bounds,
+            children: 1,
+          },
+        },
+        {
+          ...wide,
+          bounds: {
+            ...bounds,
+            depth: 0,
+          },
+        },
+        {
+          ...wide,
+          bounds: {
+            ...bounds,
+            concurrency: 2,
+          },
+        },
+        {
+          ...wide,
+          objective: {
+            ...objective,
+            revision: 1,
+          },
+        },
+        plan([
+          root,
+          child,
+          {
+            ...child,
+            id: "STAGE-extra",
+          },
+        ]),
+        plan([
+          root,
+          {
+            ...child,
+            failure: "continue",
+          },
+        ]),
+        plan([
+          root,
+          {
+            ...child,
+            when: "selected",
+          },
+        ]),
+        plan([
+          root,
+          {
+            ...child,
+            input: check.id,
+          },
+        ]),
+        plan([
+          root,
+          child,
+          {
+            ...child,
+            parent: null,
+          },
+        ]),
+        plan([
+          root,
+          child,
+          {
+            ...nested,
+            parent: nested.id,
+          },
+        ]),
+        plan([
+          {
+            ...denied,
+            units: 2,
+          },
+          child,
+          dormant,
+        ]),
+        plan([
+          {
+            ...denied,
+            result: agent.id,
+          },
+          {
+            ...agent,
+            parent: root.id,
+          },
+        ]),
+        plan([
+          {
+            ...agent,
+            grants: ["dispatch"],
+          },
+        ]),
+        plan([
+          {
+            ...check,
+            id: "STAGE-" + "x".repeat(256),
+          },
+        ]),
+      ];
+
+      for (const input of invalid) {
+        const outcome = await database().runPromise(Effect.result(startHarness(client(), input)));
+
+        expectInvalidPlansRejected(outcome._tag, "Failure");
+      }
+
+      await expectStaleHarnessRead(read(), {
+        reason: "Stale",
+      });
+
+      expectOperations(await database().runPromise(operations), []);
+    },
+  );
+
+  /** Each invalid plan fails to start the harness. */
+  function expectInvalidPlansRejected(observed: string, expected: string) {
+    expect(observed).toBe(expected);
+  }
+
+  /** Reading the harness after the rejected starts reports a stale request. */
+  async function expectStaleHarnessRead(observed: Promise<Snapshot>, expected: object) {
+    await expect(observed).rejects.toMatchObject(expected);
+  }
+}
+
+/** Propagate a child's cancellation or invalid output to its parent. */
+function parentOutcomes({ start, read, step, cancel, drain }: HarnessContext) {
+  test(
+    "cancelling the next child preserves an earlier optional failure without a verdict",
+    /** Cancelling the next child preserves the earlier optional failure without a verdict. */
+    async function cancelAfterOptionalFailure() {
+      const optional = {
+        ...child,
+        id: "STAGE-optional",
+        failure: "continue",
+        rule: "linked",
+      };
+
+      const input = plan([
+        {
+          ...root,
+          units: 2,
+        },
+        optional,
+        child,
+      ]);
+
+      const initial = await start(input);
+
+      const allocated = await step(initial);
+
+      const rejected = await step(allocated);
+
+      const active = await step(rejected);
+
+      expectRequiredChildPending((await read()).pending?.stageId, child.id);
+
+      await cancel(active);
+
+      const done = await read();
+
+      expectHarnessNodes(done.nodes, [
+        {
+          id: optional.id,
+          status: "failed",
+          spent: 1,
+        },
+        {
+          id: child.id,
+          status: "cancelled",
+          spent: 1,
+        },
+        {
+          id: root.id,
+          status: "cancelled",
+          spent: 2,
+        },
+      ]);
+    },
+  );
+
+  /** The required child becomes pending after the optional stage fails. */
+  function expectRequiredChildPending(observed: unknown, expected: string) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "a malformed success without a reference cannot release the parent",
+    /** A passing verdict without a reference prevents the parent from succeeding. */
+    async function rejectPassWithoutReference() {
+      const host = {
+        ...client(),
+        /** Return a passing verdict without a supporting reference. */
+        evaluate: () => ({
+          status: "passed",
+        }),
+      };
+
+      const first = await start(plan([root, child]), host);
+
+      const done = await drain(first, host);
+
+      expectHarnessState(done, {
+        status: "failed",
+        output: null,
+        spent: 1,
+      });
+    },
+  );
+}
+
+/** Bound retries by the node budget and stop on repeated diagnostics. */
+function correctionLimits({ start, drain }: HarnessContext) {
+  test.each([
+    {
+      units: 1,
+      maxAttempts: 4,
+      retries: 3,
+      spent: 1,
+    },
+    {
+      units: 4,
+      maxAttempts: 2,
+      retries: 3,
+      spent: 2,
+    },
+    {
+      units: 4,
+      maxAttempts: 4,
+      retries: 2,
+      spent: 3,
+    },
+  ])(
+    "bound retries with $units units, $maxAttempts attempts and $retries corrections",
+
+    /** The first limit reached on units, attempts, or corrections stops retries. */
+    async function boundCheckRetries(limits) {
+      const { units, maxAttempts, retries, spent } = limits;
+
+      const input = plan([
+        {
+          ...root,
+          units,
+        },
+        {
+          ...child,
+          rule: "retry",
+          units,
+          maxAttempts,
+        },
+      ]);
+
+      const first = await start({
+        ...input,
+        bounds: {
+          ...bounds,
+          retries,
+        },
+      });
+
+      const done = await drain(first);
+
+      expectHarnessState(done, {
+        status: "failed",
+        spent,
+        retries: spent - 1,
+      });
+
+      /** Return the operation ID for this attempt. */
+      function attemptOperationId(a: NonNullable<typeof done.progress.attempts>[number]) {
+        return a.operationId;
+      }
+
+      /** List operation identifiers in durable attempt order. */
+      function attemptedOperations() {
+        return done.progress.attempts.map(attemptOperationId);
+      }
+
+      expectDistinctAttemptOperations(new Set(attemptedOperations()).size, spent);
+
+      /** Return true when the node has settled within its unit allocation. */
+      function isSettledWithinBudget(node: NonNullable<typeof done.nodes>[number]) {
+        return node.settled && node.spent <= node.units;
+      }
+
+      /** Check settlement and budget limits on every node. */
+      function settledWithinBudget() {
+        return done.nodes.every(isSettledWithinBudget);
+      }
+
+      expectSettledWithinBudget(settledWithinBudget(), true);
+    },
+  );
+
+  /** The harness records as many distinct operation IDs as units spent. */
+  function expectDistinctAttemptOperations(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+
+  /** Every node settles without spending more than its allocated units. */
+  function expectSettledWithinBudget(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "the same diagnostic twice ends corrections even with spare units",
+    /** A second identical diagnostic ends retries despite remaining units. */
+    async function stopOnRepeatedDiagnostic() {
+      const host = {
+        ...client(),
+        /** Request a retry and report no change on every evaluation. */
+        evaluate: () => ({
+          status: "retry",
+          reference: "no-change",
+        }),
+      };
+
+      const first = await start(
+        plan([
+          {
+            ...check,
+            units: 4,
+            maxAttempts: 4,
+          },
+        ]),
+        host,
+      );
+
+      const blocked = await drain(first, host);
+
+      expectHarnessState(blocked, {
+        status: "failed",
+        spent: 2,
+        retries: 1,
+      });
+
+      expectNoChangeFeedback(blocked.progress.attempts.at(-1)?.feedback, "no-change");
+    },
+  );
+
+  /** The final attempt receives feedback that nothing changed. */
+  function expectNoChangeFeedback(observed: AttemptFeedback, expected: string) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "a diagnostic cycle stops at the first repeated failure for that leaf",
+    /** The first recurring diagnostic stops retries for that leaf. */
+    async function stopDiagnosticCycle() {
+      const host: HarnessHost = {
+        ...client(),
+
+        /** Request retries with diagnostic A on odd attempts and B on even attempts. */
+        evaluate: ({ attempt }) => ({
+          status: "retry",
+          reference: attempt.number % 2 === 1 ? "A" : "B",
+        }),
+      };
+
+      const first = await start(
+        plan([
+          {
+            ...check,
+            units: 4,
+            maxAttempts: 4,
+          },
+        ]),
+        host,
+      );
+
+      const blocked = await drain(first, host);
+
+      expectHarnessState(blocked, {
+        status: "failed",
+        spent: 3,
+        retries: 2,
+      });
+
+      /** Return the diagnostic feedback supplied to this attempt. */
+      function attemptFeedback(work: NonNullable<typeof blocked.progress.attempts>[number]) {
+        return work.feedback;
+      }
+
+      /** Preserve feedback from all attempts leading to the block. */
+      function feedbackHistory() {
+        return blocked.progress.attempts.map(attemptFeedback);
+      }
+
+      expectAlternatingFeedback(feedbackHistory(), [null, "A", "B"]);
+    },
+  );
+
+  /** The first attempt receives no feedback; the retries receive A and B in order. */
+  function expectAlternatingFeedback(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Charge corrections and concurrent advances to the same tree budget. */
+function treeReservations({ reconnect, start, read, step, cancel, drain }: HarnessContext) {
+  test(
+    "charge corrections to the whole tree and bind diagnostic feedback to the retry",
+    /** Stages share one retry budget, but only the retry receives diagnostic feedback. */
+    async function shareRetryBudget() {
+      const first = {
+        ...child,
+        id: "STAGE-first",
+        units: 2,
+        rule: "correct",
+        maxAttempts: 2,
+      };
+
+      const second = {
+        ...first,
+        id: child.id,
+        input: first.id,
+      };
+
+      const input = plan([
+        {
+          ...root,
+          units: 4,
+        },
+        first,
+        second,
+      ]);
+
+      const initial = await start({
+        ...input,
+        bounds: {
+          ...bounds,
+          retries: 1,
+        },
+      });
+
+      const done = await drain(initial);
+
+      expectHarnessState(done, {
+        status: "failed",
+        spent: 3,
+        retries: 1,
+      });
+
+      expectHarnessAttempts(done.progress.attempts, [
+        {
+          stageId: first.id,
+          number: 1,
+        },
+        {
+          stageId: first.id,
+          number: 2,
+          feedback: "missing-input",
+        },
+        {
+          stageId: second.id,
+          number: 1,
+          feedback: null,
+          input: {
+            reference: "corrected:missing-input",
+          },
+        },
+      ]);
+    },
+  );
+
+  test(
+    "competing workers cannot spend a reservation twice or widen it on restart",
+    /** Competing workers cannot spend a reservation twice or enlarge it after restarting. */
+    async function protectSharedReservation() {
+      const input = plan([root, child]);
+
+      const [one, two] = await Promise.all([start(input), start(input)]);
+
+      expectHarnessTicket(one, two);
+
+      const [left, right] = await Promise.all([step(one), step(two)]);
+
+      expectHarnessTicket(left, right);
+
+      const active = await read();
+
+      await reconnect();
+
+      expectHarnessTicket(await start(input), left);
+
+      await expectHarnessRejection(
+        start(
+          plan([
+            {
+              ...root,
+              units: 2,
+            },
+            child,
+          ]),
+        ),
+        {
+          reason: "Stale",
+        },
+      );
+
+      expectUnchangedSnapshot(await read(), active);
+
+      const done = await drain(right);
+
+      expectReservedCapacity(
+        done,
+        {
+          status: "succeeded",
+          spent: 1,
+        },
+        1,
+      );
+
+      expectHarnessTicket(await step(one), done.ticket);
+
+      expectHarnessTicket(await cancel(done.ticket), done.ticket);
+
+      expectUnchangedSnapshot(await read(), done);
+
+      /** A competing reservation cannot consume the unit needed to finish. */
+      function expectReservedCapacity(
+        observed: typeof done,
+        expectedRun: object,
+        expectedAttemptCount: number,
+      ) {
+        expect(observed).toMatchObject(expectedRun);
+        expect(observed.progress.attempts).toHaveLength(expectedAttemptCount);
+      }
+    },
+  );
+}
+
+/** Keep the original deadline and reservation across a reconnect. */
+function deadlinePersistence({ reconnect, start, read, drain }: HarnessContext) {
+  test(
+    "the database deadline survives reconnection and blocks the next child",
+    /** The stored deadline survives reconnection and blocks the next child from starting. */
+    async function preserveDeadlineAcrossReconnect() {
+      const input = {
+        ...plan([root, child]),
+        bounds: {
+          ...bounds,
+          timeoutMs: 10,
+        },
+      };
+
+      const first = await start(input);
+
+      const original = await read();
+
+      await reconnect();
+
+      await expectDeadlinePassed(currentEpochMilliseconds, original.deadline);
+
+      expectHarnessTicket(await start(input), first);
+
+      const expired = await drain(first);
+
+      expectHarnessState(expired, {
+        deadline: original.deadline,
+        status: "timeout",
+        spent: 0,
+      });
+
+      /** Return true when the node has timed out and settled. */
+      function isTimedOutAndSettled(node: NonNullable<typeof expired.nodes>[number]) {
+        return node.status === "timeout" && node.settled;
+      }
+
+      /** Check that each timed-out node reached settlement. */
+      function allTimeoutsSettled() {
+        return expired.nodes.every(isTimedOutAndSettled);
+      }
+
+      expectAllNodesTimedOut(allTimeoutsSettled(), true);
+    },
+  );
+
+  /** Every node settles with a timeout status. */
+  function expectAllNodesTimedOut(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
+}
+
+/** Require fresh evidence from the original agent and any correction. */
+function agentEvidence({ database, start, until }: HarnessContext) {
+  test(
+    "execute one agent without a parent and require evaluation after completion",
+    /** A standalone agent can fail evaluation even after the provider completes its work. */
+    async function evaluateStandaloneAgent() {
+      await fixture(
+        /** Run one standalone agent and verify that evaluation rejects its completed work. */
+        async function runRejectedAgent(service) {
+          const host = {
+            ...client(service.options),
+
+            /** Report a failed verdict marking the observation as insufficient. */
+            evaluate: () => ({
+              status: "failed",
+              reference: "insufficient",
+            }),
+          };
+
+          await start(plan([agent]), host);
+
+          await until(host, "observe");
+
+          await service.waitForRequest();
+
+          const failed = await until(host, "failed");
+
+          expectHarnessState(failed, {
+            output: null,
+            spent: 1,
+            nodes: [
+              {
+                id: agent.id,
+                settled: true,
+              },
+            ],
+          });
+
+          expectHarnessAttempts(failed.progress.attempts, [
+            {
+              observation: expect.any(String),
+              verdict: {
+                status: "failed",
+                reference: "insufficient",
+              },
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 1);
+        },
+        "complete",
+      );
     },
     120000,
   );
 
-  async function loseInterrupt(ticket: HarnessTicket, options: Options, loss: "before" | "after") {
-    let interrupts = 0;
-    const disconnected = client({
-      ...options,
-      fetch: async (request, init) => {
-        const url = request instanceof Request ? request.url : String(request);
-        if (!url.endsWith("/interrupt")) return fetch(request, init);
+  /** Accept the observation returned by the corrected attempt. */
+  function correctedProof(reference: unknown) {
+    return {
+      status: "passed",
+      reference,
+    };
+  }
 
-        interrupts++;
-        if (loss === "after") await (await fetch(request, init)).arrayBuffer();
+  /** Ask the agent to supply the missing evidence on a fresh attempt. */
+  function requestProof() {
+    return {
+      status: "retry",
+      reference: "missing-proof",
+    };
+  }
 
-        throw Error("Interrupt acknowledgement lost");
+  test(
+    "correct a completed agent in a fresh session within its reservation",
+    /** The agent retries in a fresh session within its two-unit reservation. */
+    async function retryAgentInFreshSession() {
+      await fixture(
+        /** Verify that missing proof triggers a successful retry in a fresh session. */
+        async function runAgentCorrection(service) {
+          const host: HarnessHost = {
+            ...client(service.options),
+
+            /** Pass with the observation as reference after missing-proof feedback; otherwise request a retry. */
+            evaluate: ({ attempt, observation }) =>
+              attempt.feedback === "missing-proof" ? correctedProof(observation) : requestProof(),
+          };
+
+          const parent = {
+            ...root,
+            result: agent.id,
+            units: 2,
+          };
+
+          const work = {
+            ...agent,
+            parent: parent.id,
+            units: 2,
+            maxAttempts: 2,
+          };
+
+          await start(plan([parent, work]), host);
+
+          const done = await until(host, "succeeded");
+
+          expectHarnessState(done, {
+            spent: 2,
+            retries: 1,
+          });
+
+          expectHarnessAttempts(done.progress.attempts, [
+            {
+              number: 1,
+              verdict: {
+                status: "retry",
+              },
+              observation: expect.any(String),
+            },
+            {
+              number: 2,
+              verdict: {
+                status: "passed",
+              },
+              feedback: "missing-proof",
+            },
+          ]);
+
+          const receipts = await database().runPromise(operations);
+
+          expectOperationCount(receipts, 2);
+
+          /** Return the session ID recorded for this operation. */
+          function operationSessionId(receipt: NonNullable<typeof receipts>[number]) {
+            return receipt.session_id;
+          }
+
+          /** Read the session identifiers retained in operation receipts. */
+          function receiptSessions() {
+            return receipts.map(operationSessionId);
+          }
+
+          expectDistinctAgentSessions(new Set(receiptSessions()).size, 2);
+
+          expectServiceCount(service.calls(), 2);
+
+          expectServiceCount(service.prompts(), 2);
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
+  /** The initial attempt and retry use two distinct provider sessions. */
+  function expectDistinctAgentSessions(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+}
+
+/** Recover one nested agent without repeating submission or changing reservations. */
+function agentRecovery({ database, connection, reconnect, start, read }: HarnessContext) {
+  /** The check waits without spending units while the nested agent remains active and unsettled. */
+  function expectCheckWaitsForAgent(observed: Snapshot["nodes"], expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  /** Verify recovery preserves allocations and carries the agent observation through the required check. */
+  function verifyRecovery(before: Snapshot, lost: Snapshot, done: Snapshot, observed: string) {
+    const expectedRecoveredObservation = {
+      run: {
+        status: "succeeded",
+        spent: 2,
+        retries: 0,
       },
+      attempts: [
+        {
+          stageId: agent.id,
+          operationId: lost.pending?.operationId,
+          observation: observed,
+        },
+        {
+          stageId: check.id,
+          input: {
+            producer: agent.id,
+            operationId: lost.pending?.operationId,
+          },
+        },
+      ],
+      reference: observed,
+    };
+
+    expectRecoveredObservation(done, expectedRecoveredObservation);
+
+    const nodesSettled = allNodesSettled(done);
+
+    expectAllNodesSettled(nodesSettled, true);
+
+    expectPreservedAllocations(allocations(lost), allocations(before));
+
+    expectPreservedAllocations(allocations(done), allocations(before));
+
+    /** Return the reservation assigned to this node. */
+    function nodeReservation(node: NonNullable<typeof done.nodes>[number]) {
+      return node.reservation;
+    }
+
+    /** Report each node's remaining reservation. */
+    function recordedReservations() {
+      return done.nodes.map(nodeReservation);
+    }
+
+    expectFourDistinctReservations(new Set(recordedReservations()).size, 4);
+
+    /** Recovery must use the observed output without repeating the agent call. */
+    function expectRecoveredObservation(
+      observed: typeof done,
+      expected: typeof expectedRecoveredObservation,
+    ) {
+      expect(observed).toMatchObject(expected.run);
+      expect(observed.progress.attempts).toMatchObject(expected.attempts);
+      expect(observed.output?.reference).toBe(expected.reference);
+    }
+  }
+
+  /** The recovered nodes hold four distinct reservations. */
+  function expectFourDistinctReservations(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "recover a required agent inside two parents after losing the DBOS dispatch reply",
+    /** The harness recovers a required agent under two parents after losing the dispatch reply. */
+    async function recoverLostDispatchReply({ signal }) {
+      await fixture(
+        /** Crash the worker, observe provider completion independently, then restart without duplicating dispatch. */
+        async function restartAfterDispatchLoss(service) {
+          const host = client(service.options);
+
+          const initial = await start(plan(route), host);
+
+          const before = await read(host);
+
+          expectWorkerExit(
+            await restart(service.options, connection(), initial, "crash", signal),
+            74,
+          );
+
+          await service.waitForRequest();
+
+          await reconnect();
+
+          const lost = await read(host);
+
+          expectHarnessState(lost, {
+            status: "active",
+            spent: 1,
+            pending: {
+              _tag: "observe",
+              stageId: agent.id,
+            },
+          });
+
+          expectCheckWaitsForAgent(
+            lost.nodes,
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: check.id,
+                status: "waiting",
+                spent: 0,
+              }),
+              expect.objectContaining({
+                id: agent.id,
+                parent: nested.id,
+                status: "active",
+                settled: false,
+              }),
+            ]),
+          );
+
+          const assignment = await database().runPromise(operations);
+
+          expectOperationFields(assignment, [
+            {
+              operation_id: lost.pending?.operationId,
+              session_id: expect.any(String),
+              submitted: true,
+            },
+          ]);
+
+          service.finish();
+
+          const observed = await database().runPromise(completion(lost, service.options));
+
+          expectUnchangedSnapshot(await read(host), lost);
+
+          expectWorkerExit(await restart(service.options, connection(), initial, "run", signal), 0);
+
+          await reconnect();
+
+          const done = await read(host);
+
+          verifyRecovery(before, lost, done, observed);
+
+          expectOriginalAgentSession(done.progress.attempts[0], {
+            session: assignment[0]?.session_id,
+          });
+
+          expectHarnessTicket(await start(plan(route), host), done.ticket);
+
+          expectOperations(await database().runPromise(operations), assignment);
+
+          expectServiceCount(service.calls(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** The recovered attempt retains the session ID from the original operation. */
+  function expectOriginalAgentSession(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+}
+
+/** Change live privileges between planning and submission. */
+function submissionPrivileges({ database, start, read, step, drain, until }: HarnessContext) {
+  test(
+    "deny a live privilege change at submission and cancel without spending another unit",
+    /** Revoking permission during submission cancels the harness without spending another unit. */
+    async function cancelAfterPermissionRevocation() {
+      await fixture(
+        /** Attempt an unauthorized plan, then revoke permission during a valid plan's submission. */
+        async function revokeSubmissionPermission(service) {
+          let allowed = true;
+
+          const host = {
+            ...client(service.options),
+
+            /** Return whether the host currently permits the requested operation. */
+            admit: () => allowed,
+          };
+
+          const denied = {
+            ...root,
+            result: agent.id,
+            grants: ["check"],
+          };
+
+          const escalation = plan([
+            denied,
+            {
+              ...agent,
+              parent: root.id,
+            },
+          ]);
+
+          await expectHarnessRejection(start(escalation, host), {
+            reason: "Invalid",
+          });
+
+          await start(plan(route), host);
+
+          const pending = await until(host, "send");
+
+          const narrowed: HarnessHost = {
+            ...host,
+            service: {
+              ...service.options,
+
+              /** Fetch the response, revoke permission, then return the response unchanged. */
+              fetch: async (request, init) => {
+                const response = await fetch(request, init);
+
+                allowed = false;
+
+                return response;
+              },
+            },
+          };
+
+          await expectHarnessRejection(step(pending.ticket, narrowed), {
+            reason: "Denied",
+          });
+
+          expectPermissionRevoked(allowed, false);
+
+          expectHarnessState(await read(host), {
+            status: "cancelled",
+            spent: 1,
+            output: null,
+          });
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              submitted: false,
+            },
+          ]);
+
+          const stopped = await drain(pending.ticket, host);
+
+          expectHarnessState(stopped, {
+            status: "cancelled",
+            spent: 1,
+            output: null,
+          });
+
+          expectServiceCount(service.calls(), 0);
+
+          expectServiceCount(service.prompts(), 0);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** The host no longer allows submission after it receives the response. */
+  function expectPermissionRevoked(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
+}
+
+/** Follow the durable cursor when a restart competes with a caller. */
+function restartRaces({
+  database,
+  connection,
+  reconnect,
+  start,
+  read,
+  step,
+  cancel,
+  until,
+}: HarnessContext) {
+  test.for(["cancel", "submit"] as const)(
+    "DBOS follows the winning cursor when another caller races to %s",
+    {
+      timeout: 120000,
+    },
+
+    /** DBOS follows the winning ticket when another caller cancels or submits. */
+    async function followWinningTicket(action, { signal }) {
+      await fixture(
+        /** Race a restart against another caller's cancellation or submission and verify the outcome. */
+        async function raceRestartWithCaller(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const current = await until(host, action === "cancel" ? "observe" : "send");
+
+          if (action === "cancel") {
+            await database().runPromise(completion(current, service.options));
+          }
+
+          /** Cancel the run or submit it and wait for service completion. */
+          async function compete() {
+            if (action === "cancel") {
+              await cancel(current.ticket, host);
+
+              return;
+            }
+
+            await step(current.ticket, host);
+
+            await database().runPromise(completion(await read(host), service.options));
+          }
+
+          const code = await restart(
+            service.options,
+            connection(),
+            current.ticket,
+            compete,
+            signal,
+          );
+
+          expectWorkerExit(code, 0);
+
+          await reconnect();
+
+          const result = await read(host);
+
+          expectWinningTransition(
+            result,
+            action === "cancel" ? "cancelled" : "succeeded",
+            action === "cancel" ? 1 : 2,
+          );
+
+          /** An uninterrupted winning attempt keeps its passing verdict. */
+          function passingVerdict() {
+            return {
+              status: "passed",
+            };
+          }
+
+          const nodesSettled = allNodesSettled(result);
+
+          expectAllNodesSettled(nodesSettled, true);
+
+          expectWinningAttemptObservation(result.progress.attempts[0], {
+            operationId: current.pending?.operationId,
+            observation: expect.any(String),
+            verdict: action === "cancel" ? null : passingVerdict(),
+          });
+
+          expectOperationCount(await database().runPromise(operations), 1);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+
+          /** The winning restart command determines both status and spending. */
+          function expectWinningTransition(
+            observed: typeof result,
+            expectedStatus: string,
+            expectedSpent: number,
+          ) {
+            expect(observed.status).toBe(expectedStatus);
+            expect(observed.spent).toBe(expectedSpent);
+          }
+        },
+        "complete",
+      );
+    },
+  );
+
+  /** The first attempt records the operation's observation; submission passes, while cancellation leaves no verdict. */
+  function expectWinningAttemptObservation(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+}
+
+/** Allow cleanup to finish after the grant for new work disappears. */
+function withdrawnAdmission({ database, start, read, step, until }: HarnessContext) {
+  test.each(["outer", "expiry", "revoked"] as const)(
+    "withdrawing admission cannot prevent automatic cleanup: %s",
+
+    /** Revoking admission cannot prevent automatic cancellation or timeout cleanup. */
+    async function completeCleanupWithoutAdmission(reason) {
+      await fixture(
+        /** Withdraw admission during an active request and verify cancellation or timeout. */
+        async function withdrawAdmissionDuringRun(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const active = await until(host, "observe");
+
+          await service.waitForRequest();
+
+          if (reason !== "revoked") {
+            await database().runPromise(stopCondition(reason));
+          }
+
+          const restricted = {
+            ...host,
+            /** Deny every request for admission on this host. */
+            admit: () => false,
+          };
+
+          const target = reason === "expiry" ? "timeout" : "cancelled";
+
+          const stopping = await step(active.ticket, restricted);
+
+          expectHarnessState(await read(), {
+            ticket: stopping,
+            status: "stopping",
+            progress: {
+              stop: target,
+            },
+          });
+
+          const done = await until(restricted, target);
+
+          expectHarnessState(done, {
+            spent: 1,
+            output: null,
+          });
+
+          const nodesSettled = allNodesSettled(done);
+
+          expectAllNodesSettled(nodesSettled, true);
+
+          expectServiceCount(service.calls(), 1);
+        },
+      );
+    },
+    120000,
+  );
+}
+
+/**
+ * Match only a request ending in the exact command suffix.
+ * @param request - Input passed to the test transport.
+ * @param suffix - Command path including its leading slash.
+ * @returns Whether the command should be intercepted, without stripping query parameters.
+ */
+function targetsCommand(request: Parameters<typeof fetch>[0], suffix: string) {
+  const url = request instanceof Request ? request.url : String(request);
+
+  return url.endsWith(suffix);
+}
+
+/** Disconnect before any prompt reaches the service, forwarding other requests unchanged. */
+async function disconnectPrompt(request: Parameters<typeof fetch>[0], init?: RequestInit) {
+  if (targetsCommand(request, "/prompt")) {
+    throw Error("Disconnected");
+  }
+
+  return fetch(request, init);
+}
+
+/** Both loss points must expose the same failure to the client. */
+function missingInterruptReply(): never {
+  throw Error("Interrupt acknowledgement lost");
+}
+
+/**
+ * Count interrupt attempts and hide replies from the client that requested cancellation.
+ * @param options - Service connection for this run.
+ * @param sendInterrupt - Transport applied only to interrupt commands.
+ * @returns A client and its live interrupt counter.
+ */
+function interruptClient(options: Options, sendInterrupt: typeof fetch) {
+  let attempts = 0;
+
+  /** Fail before dispatch or consume the entire reply before reporting loss. */
+  async function withholdReply(request: Parameters<typeof fetch>[0], init?: RequestInit) {
+    if (!targetsCommand(request, "/interrupt")) {
+      return fetch(request, init);
+    }
+
+    // Count before dispatch so an immediate failure cannot hide a retry.
+    attempts++;
+
+    const response = await sendInterrupt(request, init);
+
+    await response.arrayBuffer();
+
+    return missingInterruptReply();
+  }
+
+  const disconnected = client({
+    ...options,
+    fetch: withholdReply,
+  });
+
+  /** Include any retries made through this disconnected client. */
+  function interrupts() {
+    return attempts;
+  }
+
+  return {
+    disconnected,
+    interrupts,
+  };
+}
+
+/** Reconcile a lost interrupt before and after the runtime accepts it. */
+function interruptRecovery({
+  connection,
+  reconnect,
+  start,
+  read,
+  step,
+  cancel,
+  until,
+}: HarnessContext) {
+  /**
+   * Cancel only after the external provider has received the in-flight request.
+   * @param host - Client that started this run.
+   * @param service - Provider fixture that signals request arrival.
+   * @returns The last observation and the ticket for the pending interrupt.
+   */
+  async function cancelActiveAgent(
+    host: HarnessHost,
+    service: {
+      /** Resolve when the provider receives the request. */
+      waitForRequest: () => Promise<void>;
+    },
+  ) {
+    const active = await until(host, "observe");
+
+    // Cancelling before the provider sees the prompt could bypass the interrupt entirely.
+    await service.waitForRequest();
+
+    const ticket = await cancel(active.ticket, host);
+
+    return {
+      active,
+      ticket,
+    };
+  }
+
+  /**
+   * Reconnect after the interrupt fails and inspect the stored cancellation.
+   * @param ticket - Interrupt ticket issued by the original client.
+   * @param options - Service connection for the simulated disconnect.
+   * @param sendInterrupt - Reject before dispatch or send and let the client lose the reply.
+   * @returns The pending run and the disconnected client with its live counter.
+   */
+  async function loseInterrupt(
+    ticket: HarnessTicket,
+    options: Options,
+    sendInterrupt: typeof fetch,
+  ) {
+    const { disconnected, interrupts } = interruptClient(options, sendInterrupt);
+
+    await expectHarnessRejection(step(ticket, disconnected), {
+      reason: "UnknownOutcome",
     });
 
-    await expect(step(ticket, disconnected)).rejects.toMatchObject({ reason: "UnknownOutcome" });
     await reconnect();
 
     const pending = await read();
-    expect(pending).toMatchObject({ status: "stopping", pending: { _tag: "cancelling" } });
 
-    return { pending, disconnected, interrupts: () => interrupts };
+    expectHarnessState(pending, {
+      status: "stopping",
+      pending: {
+        _tag: "cancelling",
+      },
+    });
+
+    return {
+      pending,
+      disconnected,
+      interrupts,
+    };
   }
 
   test.each(["before", "after"] as const)(
     "lose the interrupt %s dispatch and reconcile without blind repetition",
-    async (loss) => {
-      await fixture(async (service) => {
-        const host = client(service.options);
-        await start(plan(route), host);
-        const active = await until(host, "observe");
-        await service.waitForRequest();
 
-        const ticket = await cancel(active.ticket, host);
-        const { pending, disconnected, interrupts } = await loseInterrupt(
-          ticket,
-          service.options,
-          loss,
-        );
+    /** Cancellation recovers from interrupt loss before or after dispatch without blind retries. */
+    async function recoverLostInterrupt(loss) {
+      await fixture(
+        /** Simulate interrupt loss and request cancellation again only for failures before dispatch. */
+        async function reconcileInterruptLoss(service) {
+          const host = client(service.options);
 
-        if (loss === "before") {
-          await expect(step(pending.ticket, disconnected)).rejects.toMatchObject({
-            reason: "Uncertain",
+          await start(plan(route), host);
+
+          const { ticket } = await cancelActiveAgent(host, service);
+
+          const { pending, disconnected, interrupts } = await loseInterrupt(
+            ticket,
+            service.options,
+            loss === "before" ? missingInterruptReply : fetch,
+          );
+
+          if (loss === "before") {
+            await expectHarnessRejection(step(pending.ticket, disconnected), {
+              reason: "Uncertain",
+            });
+
+            expectUnchangedSnapshot(await read(host), pending);
+
+            await cancel(pending.ticket, host);
+          }
+
+          const done = await until(loss === "before" ? host : disconnected, "cancelled");
+
+          expectHarnessState(done, {
+            spent: 1,
+            output: null,
           });
-          expect(await read(host)).toEqual(pending);
-          await cancel(pending.ticket, host);
-        }
 
-        const done = await until(loss === "before" ? host : disconnected, "cancelled");
-        expect(done).toMatchObject({ spent: 1, output: null });
-        expect(interrupts()).toBe(1);
-        expect(service.calls()).toBe(1);
-      });
+          expectSingleInterruptAttempt(interrupts(), 1);
+
+          expectServiceCount(service.calls(), 1);
+        },
+      );
     },
     120000,
   );
 
+  /** The disconnected client attempts the interrupt exactly once. */
+  function expectSingleInterruptAttempt(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+
   test.for(["re-arm", "hold"] as const)(
     "DBOS reconciles a lost interrupt while the operator chooses to %s",
-    { timeout: 120000 },
-    async (decision, { signal }) => {
-      await fixture(async (service) => {
-        const host = client(service.options);
-        await start(plan(route), host);
-        const active = await until(host, "observe");
-        await service.waitForRequest();
+    {
+      timeout: 120000,
+    },
 
-        const ticket = await cancel(active.ticket, host);
-        const { pending } = await loseInterrupt(ticket, service.options, "before");
+    /** DBOS leaves cancellation pending on hold and completes it after rearming. */
+    async function respectOperatorInterruptChoice(decision, { signal }) {
+      await fixture(
+        /** Restart after interrupt loss and verify the operator's choice governs cancellation. */
+        async function restartWithInterruptDecision(service) {
+          const host = client(service.options);
 
-        async function decide() {
-          expect(await read(host)).toEqual(pending);
-          if (decision === "hold") return;
+          await start(plan(route), host);
 
-          const armed = await cancel(pending.ticket, host);
-          expect(await read(host)).toMatchObject({ ticket: armed, pending: { _tag: "interrupt" } });
-        }
+          const { active, ticket } = await cancelActiveAgent(host, service);
 
-        const code = await restart(service.options, connection(), pending.ticket, decide, signal);
-        await reconnect();
+          const { pending } = await loseInterrupt(ticket, service.options, missingInterruptReply);
 
-        const result = await read(host);
-        expect(service.calls()).toBe(1);
-        expect(service.prompts()).toBe(1);
-        expect(allocations(result)).toEqual(allocations(active));
+          /** Verify the pending state, then leave it unchanged or rearm the interrupt. */
+          async function decide() {
+            expectUnchangedSnapshot(await read(host), pending);
 
-        if (decision === "hold") {
-          expect(code).toBe(1);
-          expect(result).toEqual(pending);
+            if (decision === "hold") {
+              return;
+            }
 
-          return;
-        }
+            const armed = await cancel(pending.ticket, host);
 
-        expect(code).toBe(0);
-        expect(result).toMatchObject({ status: "cancelled", spent: 1, output: null });
-        expect(result.nodes.every((node) => node.settled)).toBe(true);
-      });
+            expectHarnessState(await read(host), {
+              ticket: armed,
+              pending: {
+                _tag: "interrupt",
+              },
+            });
+          }
+
+          const code = await restart(service.options, connection(), pending.ticket, decide, signal);
+
+          await reconnect();
+
+          const result = await read(host);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+
+          expectPreservedAllocations(allocations(result), allocations(active));
+
+          if (decision === "hold") {
+            expectWorkerExit(code, 1);
+
+            expectUnchangedSnapshot(result, pending);
+
+            return;
+          }
+
+          expectWorkerExit(code, 0);
+
+          expectHarnessState(result, {
+            status: "cancelled",
+            spent: 1,
+            output: null,
+          });
+
+          const nodesSettled = allNodesSettled(result);
+
+          expectAllNodesSettled(nodesSettled, true);
+        },
+      );
     },
   );
+}
 
-  test("DBOS wakes a running child at expiry without another caller or observation", async ({
-    signal,
-  }) => {
-    await fixture(async (service) => {
-      const host = client(service.options);
-      const input = { ...plan(route), bounds: { ...bounds, timeoutMs: 15000 } };
-      await start(input, host);
-      const active = await until(host, "observe");
-      await service.waitForRequest();
+/** Expire an active child and keep late results from reversing cancellation. */
+function lateResults({
+  database,
+  connection,
+  reconnect,
+  start,
+  read,
+  cancel,
+  drain,
+  until,
+}: HarnessContext) {
+  test(
+    "DBOS wakes a running child at expiry without another caller or observation",
+    /** DBOS wakes the running child at expiry without another caller or observation. */
+    async function wakeChildAtExpiry({ signal }) {
+      await fixture(
+        /** Restart DBOS during the request and verify the 15-second deadline triggers cleanup. */
+        async function restartBeforeChildExpiry(service) {
+          const host = client(service.options);
 
-      expect(await restart(service.options, connection(), active.ticket, "run", signal)).toBe(0);
-      await reconnect();
+          const input = expiringRoute();
 
-      const expired = await read(host);
-      expect(expired).toMatchObject({ status: "timeout", spent: 1, output: null });
-      expect(expired.nodes).toMatchObject([
-        { id: agent.id, status: "timeout", settled: true },
-        { id: nested.id, status: "timeout" },
-        { id: check.id, status: "blocked", spent: 0 },
-        { id: root.id, status: "timeout" },
-      ]);
-      expect(service.calls()).toBe(1);
-    });
-  }, 120000);
+          await start(input, host);
 
-  test("a late result cannot turn cancellation into a passing child", async () => {
-    await fixture(async (service) => {
-      const host = client(service.options);
-      await start(plan(route), host);
-      const active = await until(host, "observe");
-      await service.waitForRequest();
+          const active = await until(host, "observe");
 
-      const stopping = await cancel(active.ticket, host);
-      service.finish();
+          await service.waitForRequest();
 
-      const observation = await database().runPromise(completion(active, service.options));
-      const done = await drain(stopping, host);
-      expect(done).toMatchObject({ status: "cancelled", spent: 1, output: null });
-      expect(done.progress.attempts).toMatchObject([{ observation, verdict: null }]);
-      expect(service.calls()).toBe(1);
-    });
-  }, 120000);
+          expectWorkerExit(
+            await restart(service.options, connection(), active.ticket, "run", signal),
+            0,
+          );
 
-  test("an unconfirmed send keeps its slot across restart, expiry and cancellation", async () => {
-    await fixture(async (service) => {
-      const host = client(service.options);
-      const input = { ...plan(route), bounds: { ...bounds, timeoutMs: 15000 } };
-      await start(input, host);
-      const ready = await until(host, "send");
+          await reconnect();
 
-      // Lose the process after the database claim but before any prompt reaches the service.
-      const disconnected = client({
-        ...service.options,
-        fetch: async (request, init) => {
-          const url = request instanceof Request ? request.url : String(request);
-          if (url.endsWith("/prompt")) throw Error("Disconnected");
+          const expired = await read(host);
 
-          return fetch(request, init);
+          expectHarnessState(expired, {
+            status: "timeout",
+            spent: 1,
+            output: null,
+          });
+
+          expectHarnessNodes(expired.nodes, [
+            {
+              id: agent.id,
+              status: "timeout",
+              settled: true,
+            },
+            {
+              id: nested.id,
+              status: "timeout",
+            },
+            {
+              id: check.id,
+              status: "blocked",
+              spent: 0,
+            },
+            {
+              id: root.id,
+              status: "timeout",
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 1);
         },
-      });
-      const unknown = { reason: "UnknownOutcome" };
+      );
+    },
+    120000,
+  );
 
-      await expect(step(ready.ticket, disconnected)).rejects.toMatchObject(unknown);
-      await reconnect();
+  test(
+    "a late result cannot turn cancellation into a passing child",
+    /** A late completion leaves cancellation intact and the child without a verdict. */
+    async function preserveCancellationAfterLateCompletion() {
+      await fixture(
+        /** Cancel the run, finish the request, then verify the late observation receives no verdict. */
+        async function finishServiceAfterCancellation(service) {
+          const host = client(service.options);
 
-      const sent = await read(host);
-      expect(sent.pending?._tag).toBe("observe");
-      expect(await step(ready.ticket, host)).toEqual(sent.ticket);
-      await expect(step(sent.ticket, host)).rejects.toMatchObject(unknown);
-      expect(await read(host)).toEqual(sent);
+          await start(plan(route), host);
 
-      await expect.poll(() => Date.now(), { timeout: 25000 }).toBeGreaterThan(sent.deadline);
-      const expired = await step(sent.ticket, host);
-      expect(await cancel(expired, host)).toEqual(expired);
-      await expect(step(expired, host)).rejects.toMatchObject(unknown);
+          const active = await until(host, "observe");
 
-      const held = await read(host);
-      expect(held).toMatchObject({ status: "stopping", spent: 1, progress: { stop: "timeout" } });
-      expect(held.nodes).toMatchObject([
-        { id: agent.id, settled: false, reservation: ready.nodes[0]?.reservation },
-        { id: nested.id, settled: false },
-        { id: check.id, settled: true, spent: 0 },
-        { id: root.id, settled: false },
-      ]);
-      expect(await database().runPromise(operations)).toMatchObject([{ submitted: true }]);
-      expect(service.calls()).toBe(0);
-    });
-  }, 120000);
+          await service.waitForRequest();
 
+          const stopping = await cancel(active.ticket, host);
+
+          service.finish();
+
+          const observation = await database().runPromise(completion(active, service.options));
+
+          const done = await drain(stopping, host);
+
+          expectHarnessState(done, {
+            status: "cancelled",
+            spent: 1,
+            output: null,
+          });
+
+          expectHarnessAttempts(done.progress.attempts, [
+            {
+              observation,
+              verdict: null,
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 1);
+        },
+      );
+    },
+    120000,
+  );
+}
+
+/** Retain the submitted operation's slot while the outcome remains unknown. */
+function unconfirmedDelivery({
+  database,
+  reconnect,
+  start,
+  read,
+  step,
+  cancel,
+  until,
+}: HarnessContext) {
+  test(
+    "an unconfirmed send keeps its slot across restart, expiry and cancellation",
+    /** An unconfirmed send keeps its reservation across restart, expiry, and cancellation. */
+    async function retainUnconfirmedSendSlot() {
+      await fixture(
+        /** Block prompt delivery after the claim and verify the reservation survives expiry and cancellation. */
+        async function disconnectBeforePromptDelivery(service) {
+          const host = client(service.options);
+
+          const input = expiringRoute();
+
+          await start(input, host);
+
+          const ready = await until(host, "send");
+
+          // Lose the process after the database claim but before any prompt reaches the service.
+          const disconnected = client({
+            ...service.options,
+            fetch: disconnectPrompt,
+          });
+
+          const unknown = {
+            reason: "UnknownOutcome",
+          };
+
+          await expectHarnessRejection(step(ready.ticket, disconnected), unknown);
+
+          await reconnect();
+
+          const sent = await read(host);
+
+          expectObservationAfterReconnect(sent.pending?._tag, "observe");
+
+          expectHarnessTicket(await step(ready.ticket, host), sent.ticket);
+
+          await expectHarnessRejection(step(sent.ticket, host), unknown);
+
+          expectUnchangedSnapshot(await read(host), sent);
+
+          await expectDeadlinePassed(currentEpochMilliseconds, sent.deadline, {
+            timeout: 25000,
+          });
+
+          const expired = await step(sent.ticket, host);
+
+          expectHarnessTicket(await cancel(expired, host), expired);
+
+          await expectHarnessRejection(step(expired, host), unknown);
+
+          const held = await read(host);
+
+          expectHarnessState(held, {
+            status: "stopping",
+            spent: 1,
+            progress: {
+              stop: "timeout",
+            },
+          });
+
+          expectHarnessNodes(held.nodes, [
+            {
+              id: agent.id,
+              settled: false,
+              reservation: ready.nodes[0]?.reservation,
+            },
+            {
+              id: nested.id,
+              settled: false,
+            },
+            {
+              id: check.id,
+              settled: true,
+              spent: 0,
+            },
+            {
+              id: root.id,
+              settled: false,
+            },
+          ]);
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              submitted: true,
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** The run awaits observation after reconnection despite the unconfirmed send. */
+  function expectObservationAfterReconnect(observed: PendingAction, expected: string) {
+    expect(observed).toBe(expected);
+  }
+}
+
+/** Carry cancellation through both parents during a competing submission. */
+function submissionCancellation({
+  reconnect,
+  start,
+  read,
+  step,
+  cancel,
+  drain,
+  until,
+}: HarnessContext) {
+  /** Race two submissions on one ticket, verify their outcomes, and return the active run. */
   async function raceSubmission(host: HarnessHost) {
     const ready = await until(host, "send");
+
     const attempts = await Promise.allSettled([step(ready.ticket, host), step(ready.ticket, host)]);
+
     const active = await read(host);
 
-    expect(active).toMatchObject({ pending: { _tag: "observe" }, spent: 1 });
-    expect(attempts).toContainEqual({ status: "fulfilled", value: active.ticket });
+    expectSubmissionRace(
+      active,
+      attempts,
+      {
+        pending: {
+          _tag: "observe",
+        },
+        spent: 1,
+      },
+      {
+        status: "fulfilled",
+        value: active.ticket,
+      },
+    );
 
     for (const result of attempts) {
-      if (result.status === "rejected")
-        expect(result.reason).toMatchObject({ reason: "UnknownOutcome" });
-      else expect(result.value).toEqual(active.ticket);
+      if (result.status === "rejected") {
+        expectUnknownSubmissionRejection(result.reason, {
+          reason: "UnknownOutcome",
+        });
+      } else {
+        expectHarnessTicket(result.value, active.ticket);
+      }
     }
 
     return active;
+
+    /** Only the successful submission can charge the shared reservation. */
+    function expectSubmissionRace(
+      observedActive: typeof active,
+      observedAttempts: typeof attempts,
+      expectedRun: object,
+      expectedTicket: unknown,
+    ) {
+      expect(observedActive).toMatchObject(expectedRun);
+      expect(observedAttempts).toContainEqual(expectedTicket);
+    }
   }
 
-  test("propagate cancellation through both parents and drain the held child after reconnect", async () => {
-    await fixture(async (service) => {
-      const host = client(service.options);
-      const first = await start(plan(route), host);
-      const active = await raceSubmission(host);
-      await service.waitForRequest();
+  /** Any rejected submission reports an unknown outcome. */
+  function expectUnknownSubmissionRejection(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
 
-      await expect(cancel(first, host)).rejects.toMatchObject({ reason: "Stale" });
-      const revoked = { ...host, admit: () => false };
-      const cancelled = await cancel(active.ticket, revoked);
-      await reconnect();
+  test(
+    "propagate cancellation through both parents and drain the held child after reconnect",
+    /** Cancellation reaches both parents and the held child settles after reconnection. */
+    async function propagateCancellationThroughParents() {
+      await fixture(
+        /** Race submissions, deny admission, then verify cancellation reaches both parents after reconnection. */
+        async function cancelAfterSubmissionRace(service) {
+          const host = client(service.options);
 
-      const pending = await read(revoked);
-      expect(pending).toMatchObject({ status: "stopping", ticket: cancelled, spent: 1 });
-      expect(pending.nodes.filter((node) => !node.settled).map((node) => node.id)).toEqual([
-        agent.id,
-        nested.id,
-        root.id,
-      ]);
+          const first = await start(plan(route), host);
 
-      const done = await until(revoked, "cancelled");
-      expect(done).toMatchObject({ spent: 1, output: null });
-      expect(done.nodes).toMatchObject([
-        { id: agent.id, status: "cancelled", settled: true },
-        { id: nested.id, status: "cancelled", settled: true },
-        { id: check.id, status: "blocked", spent: 0 },
-        { id: root.id, status: "cancelled", settled: true },
-      ]);
-      expect(await drain(first, revoked)).toEqual(done);
-      expect(service.calls()).toBe(1);
-      expect(service.prompts()).toBe(1);
-    });
-  }, 120000);
-});
+          const active = await raceSubmission(host);
+
+          await service.waitForRequest();
+
+          await expectHarnessRejection(cancel(first, host), {
+            reason: "Stale",
+          });
+
+          const revoked = {
+            ...host,
+            /** Deny all admission requests during cancellation and cleanup. */
+            admit: () => false,
+          };
+
+          const cancelled = await cancel(active.ticket, revoked);
+
+          await reconnect();
+
+          const pending = await read(revoked);
+
+          expectHarnessState(pending, {
+            status: "stopping",
+            ticket: cancelled,
+            spent: 1,
+          });
+
+          /** Return whether the node still awaits settlement. */
+          function isUnsettledNode(node: NonNullable<typeof pending.nodes>[number]) {
+            return !node.settled;
+          }
+
+          /** Return the identifier of the unsettled node. */
+          function unsettledNodeId(node: (typeof pending.nodes)[number]) {
+            return node.id;
+          }
+
+          /** Identify outstanding nodes without dropping duplicate entries. */
+          function unsettledNodes() {
+            return pending.nodes.filter(isUnsettledNode).map(unsettledNodeId);
+          }
+
+          expectUnsettledAgentAndParents(unsettledNodes(), [agent.id, nested.id, root.id]);
+
+          const done = await until(revoked, "cancelled");
+
+          expectHarnessState(done, {
+            spent: 1,
+            output: null,
+          });
+
+          expectHarnessNodes(done.nodes, [
+            {
+              id: agent.id,
+              status: "cancelled",
+              settled: true,
+            },
+            {
+              id: nested.id,
+              status: "cancelled",
+              settled: true,
+            },
+            {
+              id: check.id,
+              status: "blocked",
+              spent: 0,
+            },
+            {
+              id: root.id,
+              status: "cancelled",
+              settled: true,
+            },
+          ]);
+
+          expectUnchangedSnapshot(await drain(first, revoked), done);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Only the agent, nested parent, and root remain unsettled after reconnection. */
+  function expectUnsettledAgentAndParents(observed: unknown, expected: readonly string[]) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Harnesses coordinate nested stages, enforce budgets, and recover interrupted work in PostgreSQL. */
+function composeHarnessStages(fixture: DatabaseFixture) {
+  const { database } = fixture;
+
+  beforeEach(
+    /** Migrate the database and start the owner execution before each test. */
+    async function prepareTestExecution() {
+      await database().runPromise(setup);
+    },
+  );
+
+  const context = createHarnessContext(fixture);
+
+  revisionBindings(context);
+
+  planAdmission(context);
+
+  parentOutcomes(context);
+
+  correctionLimits(context);
+
+  treeReservations(context);
+
+  deadlinePersistence(context);
+
+  agentEvidence(context);
+
+  agentRecovery(context);
+
+  submissionPrivileges(context);
+
+  restartRaces(context);
+
+  withdrawnAdmission(context);
+
+  interruptRecovery(context);
+
+  lateResults(context);
+
+  unconfirmedDelivery(context);
+
+  submissionCancellation(context);
+}
+
+postgresSuite("composable harnesses", composeHarnessStages);

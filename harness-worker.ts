@@ -1,48 +1,64 @@
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
-import { DBOS } from "@dbos-inc/dbos-sdk";
-import { PgClient } from "@effect/sql-pg";
-import { ManagedRuntime, Redacted, Schema as S } from "effect";
+import { Schema as S } from "effect";
+import {
+  WorkerService,
+  HarnessMode,
+  readWorkerInput,
+  runRestart,
+  markWorkerFailure,
+} from "./workflow-fixture.ts";
 import { HarnessTicket } from "./core/harness.ts";
 import { client } from "./harness-fixture.ts";
 import { registerHarness } from "./harness.ts";
 
+/** Provide a harness ticket, database URL, worker mode, and service settings. */
 const Input = S.Struct({
+  /** Supply the harness ticket for the child workflow. */
   ticket: HarnessTicket,
+
+  /** Supply the database URL with hostname 127.0.0.1. */
   url: S.String,
-  mode: S.Literals(["crash", "run", "race"]),
-  service: S.Struct({
-    baseUrl: S.String,
-    headers: S.Record(S.String, S.String),
-    directory: S.String,
-    workspace: S.String,
-    model: S.Struct({ id: S.String, providerID: S.String }),
-  }),
+
+  /** Choose normal execution, a simulated crash, or a pause after the first response. */
+  mode: HarnessMode,
+
+  /** Provide the service endpoint, headers, directory, workspace, and model settings. */
+  service: WorkerService,
 });
 
+/** Require both hosts to use 127.0.0.1 before running the ticket's workflow. */
 async function main() {
-  const { ticket, url, service, mode } = S.decodeUnknownSync(Input)(
-    JSON.parse(readFileSync(0, "utf8")),
-  );
-  if ([url, service.baseUrl].some((value) => new URL(value).hostname !== "127.0.0.1"))
-    throw Error("Expected local fixtures");
+  const { ticket, url, service, mode } = readWorkerInput(Input);
 
   let race = mode === "race";
+
   const host = client({
     ...service,
+
+    /** Allow every request to the worker's service. */
     allow: () => true,
+
+    /** Fetch responses, pausing once in race mode or simulating a crash after prompt success. */
     fetch: async (request, init) => {
       const response = await fetch(request, init);
+
       // The tick has committed, but this worker has not saved the remote result.
       if (race) {
         race = false;
 
         const resume = once(process, "message");
+
         process.send?.("ready");
+
         await resume;
       }
 
-      if (mode === "crash" && response.ok && response.url.endsWith("/prompt")) {
+      /** Match successful responses in crash mode whose URLs end in /prompt. */
+      function isCrashModePromptSuccess() {
+        return mode === "crash" && response.ok && response.url.endsWith("/prompt");
+      }
+
+      if (isCrashModePromptSuccess()) {
         await response.arrayBuffer();
 
         process.exit(74);
@@ -51,29 +67,17 @@ async function main() {
       return response;
     },
   });
-  const database = ManagedRuntime.make(PgClient.layer({ url: Redacted.make(url) }));
 
-  DBOS.setConfig({
+  await runRestart({
     name: "harness-fixture",
-    applicationVersion: "v1",
-    systemDatabaseUrl: url,
-    enableOTLP: false,
-    runAdminServer: false,
-    logLevel: "error",
+    workflowID: "child-restart",
+    url,
+    ticket,
+    /** Keep the submission race and prompt crash specific to the harness client. */
+    register(runStep) {
+      return registerHarness(host, runStep);
+    },
   });
-
-  const workflow = registerHarness(host, (step) => database.runPromise(step));
-  try {
-    await DBOS.launch();
-
-    const handle = await DBOS.startWorkflow(workflow, { workflowID: "child-restart" })(ticket);
-    await handle.getResult();
-  } finally {
-    await DBOS.shutdown();
-    await database.dispose();
-  }
 }
 
-await main().catch(() => {
-  process.exitCode = 1;
-});
+await main().catch(markWorkerFailure);

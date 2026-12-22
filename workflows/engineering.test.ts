@@ -1,7 +1,12 @@
+import { Result } from "effect";
 import { expect, it } from "vitest";
 import { artifactReference, type EngineeringSnapshot } from "./artifacts.ts";
 import { engineeringRoute } from "./engineering.ts";
+import { expectRejection, expectRouteError } from "./route-assertions.ts";
 import {
+  appendStage,
+  observationId,
+  type StageRequest,
   candidate,
   type Candidate,
   criteria,
@@ -10,46 +15,112 @@ import {
   testing,
 } from "./engineering-fixture.ts";
 
+/**
+ * Require a ready handoff before attaching a receipt to this history.
+ * @param observed - The decision returned for the preceding snapshot.
+ * @param expected - Fields required on the requested stage.
+ * @returns Narrows the observed decision to a request that can receive an artifact.
+ */
+function expectStage(
+  observed: ReturnType<typeof engineeringRoute>,
+  expected: object,
+): asserts observed is StageRequest {
+  expect(observed.status).toBe("ready");
+
+  expect(observed).toMatchObject(expected);
+}
+
 const requirements = {
   _tag: "requirements",
   goals: ["Recover work"],
   exclusions: ["Publishing"],
   criteria,
 };
+
 const research = {
   _tag: "research",
-  observations: [{ source: "trace:42", observation: "The worker can exit after sending" }],
+  observations: [
+    {
+      source: "trace:42",
+      observation: "The worker can exit after sending",
+    },
+  ],
   uncertainties: ["Remote state"],
   missingEvidence: [],
 };
+
 const specification = {
   _tag: "specification",
-  proposals: [{ document: "REQ", change: "Specify delivery recovery" }],
+  proposals: [
+    {
+      document: "REQ",
+      change: "Specify delivery recovery",
+    },
+  ],
 };
+
 const architecture = {
   _tag: "architecture",
   design: "Read the journal",
   compatibility: ["v1"],
   decisions: ["ADR"],
 };
-const first = { id: "restore", dependsOn: [], verify: ["resume"] };
-const second = { id: "deduplicate", dependsOn: [first.id], verify: ["once"] };
-const planning = { _tag: "planning", tasks: [first, second] };
+
+const first = {
+  id: "restore",
+  dependsOn: [],
+  verify: ["resume"],
+};
+
+const second = {
+  id: "deduplicate",
+  dependsOn: [first.id],
+  verify: ["once"],
+};
+
+const planning = {
+  _tag: "planning",
+  tasks: [first, second],
+};
 
 const original = candidate("Resume from the journal");
+
 const repaired = candidate("Resume without a second send");
 
+/** Create a development record defaulting to the original candidate and a non-sensitive requirement change. */
 function development(candidate = original, securitySensitive = false) {
-  const changes = [{ id: "REQ", securitySensitive }];
+  const changes = [
+    {
+      id: "REQ",
+      securitySensitive,
+    },
+  ];
 
-  return { _tag: "development", candidate, changes };
+  return {
+    _tag: "development",
+    candidate,
+    changes,
+  };
 }
 
+/** Record a documentation update for the requirement, defaulting to the original candidate. */
 function documentation(candidate = original) {
-  return { _tag: "documentation", candidate, updates: ["REQ"] };
+  return {
+    _tag: "documentation",
+    candidate,
+    updates: ["REQ"],
+  };
 }
 
-function review(role: "code" | "security", candidate = original) {
+/** Create a role-specific approval without findings, defaulting to the original candidate. */
+function review(
+  role:
+    /** Assign ownership of the candidate's approval to the code reviewer. */
+    | "code"
+    /** Assign ownership of the candidate's approval to the security reviewer. */
+    | "security",
+  candidate = original,
+) {
   return {
     _tag: "review",
     role,
@@ -60,295 +131,953 @@ function review(role: "code" | "security", candidate = original) {
   };
 }
 
-function expectBlock(snapshot: EngineeringSnapshot, reason: string) {
-  expect(engineeringRoute(snapshot)).toEqual({ status: "blocked", reason });
+/** The decision must include only the blocked status and the expected reason. */
+function expectBlock(observed: ReturnType<typeof engineeringRoute>, expected: string) {
+  expect(observed).toEqual({
+    status: "blocked",
+    reason: expected,
+  });
 }
 
+/** Advance the supplied or default workflow through requirements and development. */
 function implemented(initial = start()) {
   return provide(initial, requirements, development());
 }
 
+/** Record a failed test for the candidate and specified criterion. */
 function failed(snapshot: EngineeringSnapshot, candidate: Candidate, id: string) {
   return provide(snapshot, testing(candidate, id));
 }
 
-it("bind every stage to checked harness outputs and issue a per-criterion acceptance", () => {
-  const initial = start({
-    preparation: ["research", "requirements", "specification", "architecture", "planning"],
-    documentation: true,
-  });
-  const ready = provide(initial, research, requirements, specification, architecture, planning);
-  const built = provide(ready, development(original, true), documentation());
-  const checked = provide(built, testing(original), review("code"));
+it(
+  "bind every stage to checked harness outputs and issue a per-criterion acceptance",
+  /** The workflow links verified stage outputs and records acceptance evidence for each criterion. */
+  function traceAcceptanceToStageOutputs() {
+    const initial = start({
+      preparation: ["research", "requirements", "specification", "architecture", "planning"],
+      documentation: true,
+    });
 
-  expect(engineeringRoute(checked)).toMatchObject({
-    status: "ready",
-    stage: "review",
-    role: "security",
-    candidate: original,
-    input: checked.history.at(-1)?.output,
-  });
+    const ready = provide(initial, research, requirements, specification, architecture, planning);
 
-  const completed = provide(checked, review("security"));
-  const decision = engineeringRoute(completed);
-  expect(decision).toMatchObject({
-    status: "accepted",
-    artifact: {
-      schemaVersion: 1,
-      _tag: "acceptance",
+    const built = provide(ready, development(original, true), documentation());
+
+    const checked = provide(built, testing(original), review("code"));
+
+    const securityRequest = engineeringRoute(checked);
+
+    expectStage(securityRequest, {
+      status: "ready",
+      stage: "review",
+      role: "security",
       candidate: original,
-      revision: original.revision,
-      criteria: [
-        { criterion: "resume", status: "passed", samples: [`${original.inputs}-resume`] },
-        { criterion: "once", status: "passed", samples: [`${original.inputs}-once`] },
+      input: checked.history.at(-1)?.output,
+    });
+
+    const completed = appendStage(checked, securityRequest, review("security"));
+
+    const decision = engineeringRoute(completed);
+
+    /** Extract the output from one recorded stage handoff. */
+    function stageOutput({ output }: NonNullable<typeof completed.history>[number]) {
+      return output;
+    }
+
+    /** Collect every stage output in history order for the acceptance record. */
+    function collectAcceptanceInputs() {
+      return completed.history.map(stageOutput);
+    }
+
+    expectAcceptanceEvidence(decision, {
+      status: "accepted",
+      artifact: {
+        schemaVersion: 1,
+        _tag: "acceptance",
+        candidate: original,
+        revision: original.revision,
+        criteria: [
+          {
+            criterion: "resume",
+            status: "passed",
+            samples: [`${original.inputs}-resume`],
+          },
+          {
+            criterion: "once",
+            status: "passed",
+            samples: [`${original.inputs}-once`],
+          },
+        ],
+        inputs: collectAcceptanceInputs(),
+      },
+    });
+
+    expectRestoredAcceptance(engineeringRoute(JSON.parse(JSON.stringify(completed))), decision);
+
+    /** Append earlier stage history and reroute the completed workflow. */
+    function replayCompletedStages() {
+      return engineeringRoute({
+        ...completed,
+        history: [...completed.history, ...checked.history],
+      });
+    }
+
+    expectRejection(Result.try(replayCompletedStages), "Failure");
+  },
+);
+
+/** Acceptance records the candidate, revision, passing samples for each criterion, and all stage outputs. */
+function expectAcceptanceEvidence(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Restoring the completed workflow from JSON preserves the entire acceptance decision. */
+function expectRestoredAcceptance(
+  observed: ReturnType<typeof engineeringRoute>,
+  expected: unknown,
+) {
+  expect(observed).toEqual(expected);
+}
+
+it(
+  "reorder optional stages or omit them without dropping mandatory gates",
+  /** Reordering or omitting optional stages preserves mandatory testing and code review. */
+  function reorderOptionalStages() {
+    const initial = start({
+      preparation: ["requirements", "architecture", "research"],
+    });
+
+    const planned = provide(initial, requirements, architecture, research);
+
+    const developmentRequest = engineeringRoute(planned);
+
+    expectStage(developmentRequest, {
+      stage: "development",
+      revision: initial.plan.base,
+    });
+
+    const minimal = implemented();
+
+    const testRequest = engineeringRoute(minimal);
+
+    expectStage(testRequest, {
+      stage: "testing",
+    });
+
+    const checked = appendStage(minimal, testRequest, testing(original));
+
+    const codeRequest = engineeringRoute(checked);
+
+    expectStage(codeRequest, {
+      stage: "review",
+      role: "code",
+    });
+
+    const approved = appendStage(checked, codeRequest, review("code"));
+
+    expectMinimalWorkflowAcceptance(engineeringRoute(approved).status, "accepted");
+
+    const skipped = appendStage(minimal, testRequest, review("code"));
+
+    /** Route a workflow that goes directly from development to code review. */
+    function routeWithoutTesting() {
+      return engineeringRoute(skipped);
+    }
+
+    expectRouteError(Result.try(routeWithoutTesting), "Unexpected engineering stage");
+  },
+);
+
+/** The minimal workflow accepts the candidate after code approval. */
+function expectMinimalWorkflowAcceptance(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+it(
+  "reject malformed artifacts, ambiguous checks and invalid routes before use",
+  /** Validation rejects malformed artifacts, duplicate criteria, and invalid workflow plans. */
+  function rejectInvalidEngineeringInputs() {
+    /** Request an artifact reference for research without observations. */
+    function referenceEmptyResearch() {
+      return artifactReference({
+        ...research,
+        observations: [],
+      });
+    }
+
+    expectRejection(Result.try(referenceEmptyResearch), "Failure");
+
+    /** Request a reference for requirements marked as approved. */
+    function referenceApprovedRequirements() {
+      return artifactReference({
+        ...requirements,
+        approved: true,
+      });
+    }
+
+    expectRejection(Result.try(referenceApprovedRequirements), "Failure");
+
+    /** Request a development reference for an unknown change without a security sensitivity flag. */
+    function referenceUnknownChange() {
+      return artifactReference({
+        ...development(),
+        changes: [
+          {
+            id: "unknown",
+          },
+        ],
+      });
+    }
+
+    expectRejection(Result.try(referenceUnknownChange), "Failure");
+
+    const { plan } = start();
+
+    /** Route a workflow whose only preparation stage is planning. */
+    function routePlanningAlone() {
+      return engineeringRoute(
+        start({
+          preparation: ["planning"],
+        }),
+      );
+    }
+
+    expectRouteError(Result.try(routePlanningAlone), "Missing requirements");
+
+    /** Route a plan that lists its first check twice. */
+    function routeDuplicateChecks() {
+      return engineeringRoute(
+        start({
+          checks: [plan.checks[0], plan.checks[0]],
+        }),
+      );
+    }
+
+    expectRouteError(Result.try(routeDuplicateChecks), "Duplicate criterion");
+
+    /** Route a workflow with a limit of nine corrections. */
+    function routeNineCorrectionPlan() {
+      return engineeringRoute(
+        start({
+          maxRework: 9,
+        }),
+      );
+    }
+
+    expectRejection(Result.try(routeNineCorrectionPlan), "Failure");
+
+    /** Route a plan that repeats requirements during preparation. */
+    function routeRepeatedRequirements() {
+      return engineeringRoute(
+        start({
+          preparation: ["requirements", "requirements"],
+        }),
+      );
+    }
+
+    expectRejection(Result.try(routeRepeatedRequirements), "Failure");
+  },
+);
+
+it(
+  "block weakened criteria and plans with missing checks or forward dependencies",
+  /** Routing blocks weakened criteria, missing checks, duplicate tasks, and tasks preceding their prerequisites. */
+  function blockInvalidTaskPlans() {
+    const weaker = {
+      ...requirements,
+      criteria: criteria.slice(1),
+    };
+
+    expectBlock(engineeringRoute(provide(start(), weaker) satisfies EngineeringSnapshot), "Plan");
+
+    const initial = start({
+      preparation: ["requirements", "planning"],
+    });
+
+    const prepared = provide(initial, requirements);
+
+    for (const tasks of [[second, first], [first], [first, first, second]]) {
+      expectBlock(
+        engineeringRoute(
+          provide(prepared, {
+            ...planning,
+            tasks,
+          }) satisfies EngineeringSnapshot,
+        ),
+        "Plan",
+      );
+    }
+  },
+);
+
+it(
+  "bind documentation to the captured change set including edits at the same revision",
+  /** Routing blocks mismatched documentation and candidate edits even when the revision stays unchanged. */
+  function bindDocumentationToChanges() {
+    const built = implemented(
+      start({
+        documentation: true,
+      }),
+    );
+
+    expectBlock(
+      engineeringRoute(provide(built, documentation(repaired)) satisfies EngineeringSnapshot),
+      "Candidate",
+    );
+
+    expectBlock(
+      engineeringRoute(
+        provide(built, {
+          ...documentation(),
+          updates: ["other"],
+        }) satisfies EngineeringSnapshot,
+      ),
+      "Documentation",
+    );
+
+    expectBlock(
+      engineeringRoute({
+        ...built,
+        current: repaired,
+      } satisfies EngineeringSnapshot),
+      "Candidate",
+    );
+  },
+);
+
+it(
+  "give rework the failed check and its receipt, then require fresh docs, tests and review",
+  /** Rework receives the failed criterion and receipt, then requires new documentation, tests, and reviews. */
+  function requireFreshReworkEvidence() {
+    const initial = start({
+      documentation: true,
+    });
+
+    const built = provide(initial, requirements, development(original, true), documentation());
+
+    const rework = failed(built, original, "once");
+
+    const next = engineeringRoute(rework);
+
+    expectStage(next, {
+      status: "ready",
+      stage: "development",
+      failed: ["once"],
+      candidate: original,
+      input: rework.history.at(-1)?.output,
+    });
+
+    expectClonedReworkRoute(engineeringRoute(structuredClone(rework)), next);
+
+    const changed = appendStage(rework, next, development(repaired));
+
+    const documentationRequest = engineeringRoute(changed);
+
+    expectStage(documentationRequest, {
+      stage: "documentation",
+      candidate: repaired,
+    });
+
+    const documented = appendStage(changed, documentationRequest, documentation(repaired));
+
+    const testRequest = engineeringRoute(documented);
+
+    expectStage(testRequest, {
+      stage: "testing",
+    });
+
+    const staleTests = appendStage(documented, testRequest, testing(original));
+
+    expectBlock(engineeringRoute(staleTests), "Evidence");
+
+    const checked = appendStage(documented, testRequest, testing(repaired));
+
+    const codeRequest = engineeringRoute(checked);
+
+    expectStage(codeRequest, {
+      stage: "review",
+      role: "code",
+    });
+
+    const staleReview = appendStage(checked, codeRequest, review("code", original));
+
+    expectBlock(engineeringRoute(staleReview), "Candidate");
+
+    const reviewed = appendStage(checked, codeRequest, review("code", repaired));
+
+    const securityRequest = engineeringRoute(reviewed);
+
+    expectStage(securityRequest, {
+      stage: "review",
+      role: "security",
+    });
+
+    const accepted = appendStage(reviewed, securityRequest, review("security", repaired));
+
+    expectRepairedCandidateAccepted(engineeringRoute(accepted), {
+      status: "accepted",
+      artifact: {
+        candidate: repaired,
+      },
+    });
+  },
+);
+
+/** Cloning the rework snapshot preserves the next development decision. */
+function expectClonedReworkRoute(observed: ReturnType<typeof engineeringRoute>, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** The acceptance record names the repaired candidate after security approval. */
+function expectRepairedCandidateAccepted(
+  observed: ReturnType<typeof engineeringRoute>,
+  expected: object,
+) {
+  expect(observed).toMatchObject(expected);
+}
+
+it(
+  "collapse exact replays without counting one trial twice",
+  /** The workflow counts exact replays once and still requires the reconnect trial. */
+  function deduplicateTrialReplays() {
+    const { checks } = start().plan;
+    const [resume, once] = checks;
+    if (!once) {
+      throw Error("Missing check");
+    }
+
+    const initial = start({
+      checks: [
+        {
+          ...resume,
+          trials: ["restart", "reconnect"],
+        },
+        once,
       ],
-      inputs: completed.history.map(({ output }) => output),
-    },
-  });
-  expect(engineeringRoute(JSON.parse(JSON.stringify(completed)))).toEqual(decision);
-  expect(() =>
-    engineeringRoute({ ...completed, history: [...completed.history, ...checked.history] }),
-  ).toThrow();
-});
+    });
 
-it("reorder optional stages or omit them without dropping mandatory gates", () => {
-  const initial = start({ preparation: ["requirements", "architecture", "research"] });
-  const planned = provide(initial, requirements, architecture, research);
-  expect(engineeringRoute(planned)).toMatchObject({
-    stage: "development",
-    revision: initial.plan.base,
-  });
+    const built = implemented(initial);
 
-  const minimal = implemented();
-  expect(engineeringRoute(minimal)).toMatchObject({ stage: "testing" });
+    const { records } = testing(original);
 
-  const checked = provide(minimal, testing(original));
-  expect(engineeringRoute(checked)).toMatchObject({ stage: "review", role: "code" });
-  expect(engineeringRoute(provide(checked, review("code"))).status).toBe("accepted");
+    const [restart] = records;
+    if (!restart) {
+      throw Error("Missing restart");
+    }
 
-  const skipped = provide(minimal, review("code"));
-  expect(() => engineeringRoute(skipped)).toThrow("Unexpected engineering stage");
-});
+    const replay = {
+      _tag: "testing",
+      records: [...records, restart],
+    };
 
-it("reject malformed artifacts, ambiguous checks and invalid routes before use", () => {
-  expect(() => artifactReference({ ...research, observations: [] })).toThrow();
-  expect(() => artifactReference({ ...requirements, approved: true })).toThrow();
-  expect(() => artifactReference({ ...development(), changes: [{ id: "unknown" }] })).toThrow();
+    expectBlock(engineeringRoute(provide(built, replay) satisfies EngineeringSnapshot), "Evidence");
 
-  const { plan } = start();
-  expect(() => engineeringRoute(start({ preparation: ["planning"] }))).toThrow(
-    "Missing requirements",
-  );
-  expect(() => engineeringRoute(start({ checks: [plan.checks[0], plan.checks[0]] }))).toThrow(
-    "Duplicate criterion",
-  );
-  expect(() => engineeringRoute(start({ maxRework: 9 }))).toThrow();
-  expect(() =>
-    engineeringRoute(start({ preparation: ["requirements", "requirements"] })),
-  ).toThrow();
-});
+    const reconnect = {
+      ...restart,
+      trial: "reconnect",
+      observation: "new-connection",
+    };
 
-it("block weakened criteria and plans with missing checks or forward dependencies", () => {
-  const weaker = { ...requirements, criteria: criteria.slice(1) };
-  expectBlock(provide(start(), weaker), "Plan");
+    const complete = {
+      ...replay,
+      records: [...replay.records, reconnect],
+    };
 
-  const initial = start({ preparation: ["requirements", "planning"] });
-  const prepared = provide(initial, requirements);
+    const reviewed = provide(built, complete, review("code"));
 
-  for (const tasks of [[second, first], [first], [first, first, second]]) {
-    expectBlock(provide(prepared, { ...planning, tasks }), "Plan");
-  }
-});
+    expectDistinctTrialSamples(engineeringRoute(reviewed), {
+      status: "accepted",
+      artifact: {
+        criteria: [
+          {
+            criterion: "resume",
+            samples: [restart.observation, "new-connection"],
+          },
+          {
+            criterion: "once",
+            status: "passed",
+          },
+        ],
+      },
+    });
+  },
+);
 
-it("bind documentation to the captured change set including edits at the same revision", () => {
-  const built = implemented(start({ documentation: true }));
+/** Acceptance lists restart and reconnect samples once each and marks deduplication as passed. */
+function expectDistinctTrialSamples(
+  observed: ReturnType<typeof engineeringRoute>,
+  expected: object,
+) {
+  expect(observed).toMatchObject(expected);
+}
 
-  expectBlock(provide(built, documentation(repaired)), "Candidate");
-  expectBlock(provide(built, { ...documentation(), updates: ["other"] }), "Documentation");
-  expectBlock({ ...built, current: repaired }, "Candidate");
-});
+it(
+  "do not relabel an earlier observation as a fresh result after rework",
+  /** Routing rejects earlier observation identifiers presented as fresh evidence after rework. */
+  function rejectReusedObservations() {
+    const rework = failed(implemented(), original, "once");
 
-it("give rework the failed check and its receipt, then require fresh docs, tests and review", () => {
-  const initial = start({ documentation: true });
-  const built = provide(initial, requirements, development(original, true), documentation());
-  const rework = failed(built, original, "once");
-  const next = engineeringRoute(rework);
+    const changed = provide(rework, development(repaired));
 
-  expect(next).toMatchObject({
-    status: "ready",
-    stage: "development",
-    failed: ["once"],
-    candidate: original,
-    input: rework.history.at(-1)?.output,
-  });
-  expect(engineeringRoute(structuredClone(rework))).toEqual(next);
+    /** Assign the original candidate's observation identifiers to the repaired candidate's test records. */
+    function reuseOriginalObservationIdentifiers() {
+      const repairRecords = testing(repaired).records;
 
-  const changed = provide(rework, development(repaired));
-  expect(engineeringRoute(changed)).toMatchObject({ stage: "documentation", candidate: repaired });
+      /** Give this record an observation identifier combining the original inputs and its criterion. */
+      function assignOriginalObservationIdentifier(
+        record: NonNullable<typeof repairRecords>[number],
+      ) {
+        return {
+          ...record,
+          observation: observationId(original, record.criterion),
+        };
+      }
 
-  const documented = provide(changed, documentation(repaired));
-  expectBlock(provide(documented, testing(original)), "Evidence");
+      return repairRecords.map(assignOriginalObservationIdentifier);
+    }
 
-  const checked = provide(documented, testing(repaired));
-  expectBlock(provide(checked, review("code", original)), "Candidate");
+    const records = reuseOriginalObservationIdentifiers();
 
-  const reviewed = provide(checked, review("code", repaired));
-  expect(engineeringRoute(reviewed)).toMatchObject({ stage: "review", role: "security" });
+    const reused = provide(changed, {
+      _tag: "testing",
+      records,
+    });
 
-  const accepted = provide(reviewed, review("security", repaired));
-  expect(engineeringRoute(accepted)).toMatchObject({
-    status: "accepted",
-    artifact: { candidate: repaired },
-  });
-});
+    /** Route the repaired candidate with observation identifiers from the original tests. */
+    function routeReusedObservations() {
+      return engineeringRoute(reused);
+    }
 
-it("collapse exact replays without counting one trial twice", () => {
-  const { checks } = start().plan;
-  const [resume, once] = checks;
-  if (!once) throw Error("Missing check");
+    expectRouteError(Result.try(routeReusedObservations), "Conflicting observation identity");
+  },
+);
 
-  const initial = start({ checks: [{ ...resume, trials: ["restart", "reconnect"] }, once] });
-  const built = implemented(initial);
-  const { records } = testing(original);
-  const [restart] = records;
-  if (!restart) throw Error("Missing restart");
+it(
+  "stop at zero or one correction and reject a reused workspace snapshot",
+  /** The workflow blocks repeated workspace snapshots and enforces limits of zero or one correction. */
+  function enforceReworkLimits() {
+    const disabled = implemented(
+      start({
+        maxRework: 0,
+      }),
+    );
 
-  const replay = { _tag: "testing", records: [...records, restart] };
-  expectBlock(provide(built, replay), "Evidence");
+    const failure = failed(disabled, original, "resume") satisfies EngineeringSnapshot;
 
-  const reconnect = { ...restart, trial: "reconnect", observation: "new-connection" };
-  const complete = { ...replay, records: [...replay.records, reconnect] };
-  const reviewed = provide(built, complete, review("code"));
+    expectBlock(engineeringRoute(failure), "Limit");
 
-  expect(engineeringRoute(reviewed)).toMatchObject({
-    status: "accepted",
-    artifact: {
-      criteria: [
-        { criterion: "resume", samples: [restart.observation, "new-connection"] },
-        { criterion: "once", status: "passed" },
-      ],
-    },
-  });
-});
+    const rework = failed(implemented(), original, "once");
 
-it("do not relabel an earlier observation as a fresh result after rework", () => {
-  const rework = failed(implemented(), original, "once");
-  const changed = provide(rework, development(repaired));
+    const repeated = provide(rework, development()) satisfies EngineeringSnapshot;
 
-  const records = testing(repaired).records.map((record) => ({
-    ...record,
-    observation: `${original.inputs}-${record.criterion}`,
-  }));
-  const reused = provide(changed, { _tag: "testing", records });
+    expectBlock(engineeringRoute(repeated), "Repeated");
 
-  expect(() => engineeringRoute(reused)).toThrow("Conflicting observation identity");
-});
+    const changed = provide(rework, development(repaired));
 
-it("stop at zero or one correction and reject a reused workspace snapshot", () => {
-  const disabled = implemented(start({ maxRework: 0 }));
-  expectBlock(failed(disabled, original, "resume"), "Limit");
+    const exhausted = failed(changed, repaired, "resume") satisfies EngineeringSnapshot;
 
-  const rework = failed(implemented(), original, "once");
-  expectBlock(provide(rework, development()), "Repeated");
+    expectBlock(engineeringRoute(exhausted), "Limit");
+  },
+);
 
-  const changed = provide(rework, development(repaired));
-  expectBlock(failed(changed, repaired, "resume"), "Limit");
-});
+it(
+  "stop a cycle of failed criteria with capacity left",
+  /** Routing blocks a recurring criterion failure despite remaining correction attempts. */
+  function stopRecurringCriterionFailures() {
+    const initial = start({
+      maxRework: 8,
+    });
 
-it("stop a cycle of failed criteria with capacity left", () => {
-  const firstFailure = failed(implemented(start({ maxRework: 8 })), original, "once");
-  const secondFailure = failed(provide(firstFailure, development(repaired)), repaired, "resume");
+    const firstFailure = failed(implemented(initial), original, "once");
 
-  const third = candidate("Resume once");
-  expectBlock(failed(provide(secondFailure, development(third)), third, "once"), "Repeated");
-});
+    const secondFailure = failed(provide(firstFailure, development(repaired)), repaired, "resume");
 
-it("reject swapped, changed or stale receipts and replay under a different plan", () => {
-  const snapshot = implemented();
-  const [a, b] = snapshot.history;
-  if (!a || !b) throw Error("Missing handoffs");
+    const third = candidate("Resume once");
 
-  const replay = (output: unknown, artifact: unknown = b.artifact) =>
-    engineeringRoute({ ...snapshot, history: [a, { artifact, output }] });
+    const thirdAttempt = provide(secondFailure, development(third));
 
-  expect(() => replay(a.output)).toThrow("Repeated operation");
-  expect(() => replay({ ...b.output, revision: original.revision })).toThrow("Stale stage output");
-  expect(() => replay(b.output, development(repaired))).toThrow("Changed stage artifact");
+    const cycle = failed(thirdAttempt, third, "once") satisfies EngineeringSnapshot;
 
-  const other = provide(start(), { ...requirements, goals: ["Changed"] });
-  expect(() => engineeringRoute({ ...snapshot, history: [...other.history, b] })).toThrow(
-    "Stale stage output",
-  );
-  expect(() =>
-    engineeringRoute({ ...snapshot, plan: start({ securityReview: true }).plan }),
-  ).toThrow("Stale stage output");
-});
+    expectBlock(engineeringRoute(cycle), "Repeated");
+  },
+);
 
-it("require the configured security role even on an ordinary change", () => {
-  const built = implemented(start({ securityReview: true }));
-  const reviewed = provide(built, testing(original), review("code"));
+it(
+  "reject swapped, changed or stale receipts and replay under a different plan",
+  /** Replay fails when stage receipts conflict with operations, revisions, artifacts, requirements, or plans. */
+  function rejectMismatchedReceipts() {
+    const snapshot = implemented();
 
-  expect(engineeringRoute(reviewed)).toMatchObject({ stage: "review", role: "security" });
-  const wrongRole = provide(reviewed, review("code"));
-  expect(() => engineeringRoute(wrongRole)).toThrow("Unexpected engineering stage");
+    const [requirementsEntry, developmentEntry] = snapshot.history;
 
-  const rejected = provide(reviewed, { ...review("security"), decision: "reject" });
-  expectBlock(rejected, "Review");
+    /** Require both handoffs before testing receipt replay. */
+    function requiredHandoff(value: typeof requirementsEntry) {
+      if (!value) {
+        throw Error("Missing handoffs");
+      }
 
-  const findings = [{ description: "Access bypass", evidence: "trace:5", blocking: true }];
-  expectBlock(provide(reviewed, { ...review("security"), findings }), "Review");
-});
+      return value;
+    }
 
-it("recheck the candidate and every protected report on recovery", () => {
-  const built = implemented(start({ securityReview: true }));
-  const completed = provide(built, testing(original), review("code"), review("security"));
+    const requirementsHandoff = requiredHandoff(requirementsEntry);
 
-  expectBlock({ ...completed, current: repaired }, "Candidate");
-  expectBlock({ ...completed, verified: [] }, "Evidence");
+    const developmentHandoff = requiredHandoff(developmentEntry);
 
-  for (const ownerId of ["code-reviewer", "security-reviewer"]) {
-    const verified = completed.verified.filter((ref) => ref.ownerId !== ownerId);
-    expectBlock({ ...completed, verified }, "Review");
-  }
-});
+    /** Replay development with the supplied output, defaulting to the recorded artifact. */
+    function replay(output: unknown, artifact: unknown = developmentHandoff.artifact) {
+      return engineeringRoute({
+        ...snapshot,
+        history: [
+          requirementsHandoff,
+          {
+            artifact,
+            output,
+          },
+        ],
+      });
+    }
+
+    /** Replay development using the requirements stage's output. */
+    function reuseRequirementsReceipt() {
+      return replay(requirementsHandoff.output);
+    }
+
+    expectRouteError(Result.try(reuseRequirementsReceipt), "Repeated operation");
+
+    /** Replay development after replacing the receipt's revision with the original candidate's revision. */
+    function replayChangedRevision() {
+      return replay({
+        ...developmentHandoff.output,
+        revision: original.revision,
+      });
+    }
+
+    expectRouteError(Result.try(replayChangedRevision), "Stale stage output");
+
+    /** Replay the original development receipt with the repaired candidate's artifact. */
+    function replayRepairedArtifact() {
+      return replay(developmentHandoff.output, development(repaired));
+    }
+
+    expectRouteError(Result.try(replayRepairedArtifact), "Changed stage artifact");
+
+    const other = provide(start(), {
+      ...requirements,
+      goals: ["Changed"],
+    });
+
+    /** Replay the original development handoff against requirements with changed goals. */
+    function replayAfterGoalChange() {
+      return engineeringRoute({
+        ...snapshot,
+        history: [...other.history, developmentHandoff],
+      });
+    }
+
+    expectRouteError(Result.try(replayAfterGoalChange), "Stale stage output");
+
+    /** Route the existing history under a plan that requires security review. */
+    function replayUnderSecurityPlan() {
+      return engineeringRoute({
+        ...snapshot,
+        plan: start({
+          securityReview: true,
+        }).plan,
+      });
+    }
+
+    expectRouteError(Result.try(replayUnderSecurityPlan), "Stale stage output");
+  },
+);
+
+it(
+  "require the configured security role even on an ordinary change",
+  /** Configured security review blocks ordinary changes on rejection or blocking findings. */
+  function requireConfiguredSecurityReview() {
+    const built = implemented(
+      start({
+        securityReview: true,
+      }),
+    );
+
+    const reviewed = provide(built, testing(original), review("code"));
+
+    const securityRequest = engineeringRoute(reviewed);
+
+    expectStage(securityRequest, {
+      stage: "review",
+      role: "security",
+    });
+
+    const wrongRole = appendStage(reviewed, securityRequest, review("code"));
+
+    /** Route a second code review in place of the required security review. */
+    function routeSecondCodeReview() {
+      return engineeringRoute(wrongRole);
+    }
+
+    expectRouteError(Result.try(routeSecondCodeReview), "Unexpected engineering stage");
+
+    const rejected = appendStage(reviewed, securityRequest, {
+      ...review("security"),
+      decision: "reject",
+    });
+
+    expectBlock(engineeringRoute(rejected satisfies EngineeringSnapshot), "Review");
+
+    const findings = [
+      {
+        description: "Access bypass",
+        evidence: "trace:5",
+        blocking: true,
+      },
+    ];
+
+    const blocked = appendStage(reviewed, securityRequest, {
+      ...review("security"),
+      findings,
+    }) satisfies EngineeringSnapshot;
+
+    expectBlock(engineeringRoute(blocked), "Review");
+  },
+);
+
+it(
+  "recheck the candidate and every protected report on recovery",
+  /** Recovery rechecks the candidate, test evidence, and both reviewers' reports before acceptance. */
+  function revalidateRecoveredWorkflow() {
+    const built = implemented(
+      start({
+        securityReview: true,
+      }),
+    );
+
+    const completed = provide(built, testing(original), review("code"), review("security"));
+
+    const changed = {
+      ...completed,
+      current: repaired,
+    } satisfies EngineeringSnapshot;
+
+    expectBlock(engineeringRoute(changed), "Candidate");
+
+    const missingReports = {
+      ...completed,
+      verified: [],
+    } satisfies EngineeringSnapshot;
+
+    expectBlock(engineeringRoute(missingReports), "Evidence");
+
+    for (const ownerId of ["code-reviewer", "security-reviewer"]) {
+      /** Keep the reference if its owner differs from the selected reviewer. */
+      function hasDifferentReportOwner(ref: NonNullable<typeof completed.verified>[number]) {
+        return ref.ownerId !== ownerId;
+      }
+
+      /** Collect verified report references from all owners except the selected reviewer. */
+      function excludeReviewerReports() {
+        return completed.verified.filter(hasDifferentReportOwner);
+      }
+
+      const verified = excludeReviewerReports();
+
+      const missingReview = {
+        ...completed,
+        verified,
+      } satisfies EngineeringSnapshot;
+
+      expectBlock(engineeringRoute(missingReview), "Review");
+    }
+  },
+);
 
 it.each([
-  ["owner", { ownerId: "another-reviewer" }],
-  ["digest", { digest: "0".repeat(64) }],
-])("block acceptance when only the security report %s changes", (_, change) => {
-  const built = implemented(start({ securityReview: true }));
-  const security = review("security");
-  const completed = provide(built, testing(original), review("code"), security);
+  [
+    "owner",
+    {
+      ownerId: "another-reviewer",
+    },
+  ],
+  [
+    "digest",
+    {
+      digest: "0".repeat(64),
+    },
+  ],
+])(
+  "block acceptance when only the security report %s changes",
+  /** Changing only the security report's owner or digest blocks acceptance. */
+  function blockAlteredSecurityReports(_, change) {
+    const built = implemented(
+      start({
+        securityReview: true,
+      }),
+    );
 
-  expect(engineeringRoute(completed).status).toBe("accepted");
+    const security = review("security");
 
-  const verified = completed.verified.map((ref) =>
-    ref.ownerId === security.ownerId ? { ...ref, ...change } : ref,
-  );
+    const completed = provide(built, testing(original), review("code"), security);
 
-  expectBlock({ ...completed, verified }, "Review");
-});
+    expectUnalteredReportAcceptance(engineeringRoute(completed).status, "accepted");
+
+    /** Apply this case's single owner or digest change to the supplied reference. */
+    function alteredReference(ref: (typeof completed.verified)[number]) {
+      return {
+        ...ref,
+        ...change,
+      };
+    }
+
+    /** Replace the owner or digest only if the security reviewer owns this reference. */
+    function applySecurityReportChange(ref: NonNullable<typeof completed.verified>[number]) {
+      return ref.ownerId === security.ownerId ? alteredReference(ref) : ref;
+    }
+
+    /** Change the security reviewer's verified references while preserving every other reference. */
+    function alterSecurityReportReferences() {
+      return completed.verified.map(applySecurityReportChange);
+    }
+
+    const verified = alterSecurityReportReferences();
+
+    const altered = {
+      ...completed,
+      verified,
+    } satisfies EngineeringSnapshot;
+
+    expectBlock(engineeringRoute(altered), "Review");
+  },
+);
+
+/** The workflow accepts the candidate before the security report changes. */
+function expectUnalteredReportAcceptance(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
 
 it.each([
-  ["model claim", { source: "model" }],
-  ["cached result", { source: "cache" }],
-  ["unplanned command", { command: ["true"] }],
-  ["unavailable report", { report: null }],
-  ["different owner", { report: { ownerId: "other", digest: "a".repeat(64) } }],
-  ["skipped check", { check: "skipped" }],
-  ["failed tool", { operation: "failed" }],
-  ["missing read", { failures: [{ path: ["read"], required: true, code: "Unavailable" }] }],
-])("block invalid evidence (%s) instead of accepting or scheduling rework", (_, override) => {
-  const outcomes = testing(original);
-  const records = outcomes.records.map((entry) => ({ ...entry, ...override }));
+  [
+    "model claim",
+    {
+      source: "model",
+    },
+  ],
+  [
+    "cached result",
+    {
+      source: "cache",
+    },
+  ],
+  [
+    "unplanned command",
+    {
+      command: ["true"],
+    },
+  ],
+  [
+    "unknown criterion",
+    {
+      criterion: "unplanned",
+    },
+  ],
+  [
+    "unplanned tool",
+    {
+      tool: "another-runner",
+    },
+  ],
+  [
+    "unplanned trial",
+    {
+      trial: "retry",
+    },
+  ],
+  [
+    "other candidate",
+    {
+      candidate: repaired,
+    },
+  ],
+  [
+    "unavailable report",
+    {
+      report: null,
+    },
+  ],
+  [
+    "different owner",
+    {
+      report: {
+        ownerId: "other",
+        digest: "a".repeat(64),
+      },
+    },
+  ],
+  [
+    "skipped check",
+    {
+      check: "skipped",
+    },
+  ],
+  [
+    "failed tool",
+    {
+      operation: "failed",
+    },
+  ],
+  [
+    "missing read",
+    {
+      failures: [
+        {
+          path: ["read"],
+          required: true,
+          code: "Unavailable",
+        },
+      ],
+    },
+  ],
+])(
+  "block invalid evidence (%s) instead of accepting or scheduling rework",
+  /** Invalid test evidence blocks the workflow instead of triggering acceptance or rework. */
+  function blockInvalidTestEvidence(_, override) {
+    const outcomes = testing(original);
 
-  expectBlock(provide(implemented(), { ...outcomes, records }), "Evidence");
-});
+    /** Copy the test record with the supplied values replacing matching fields. */
+    function overrideTestEvidence(entry: NonNullable<typeof outcomes.records>[number]) {
+      return {
+        ...entry,
+        ...override,
+      };
+    }
 
-it("do not accept an empty or partial set of passing observations", () => {
-  const outcomes = testing(original);
+    /** Introduce the same evidence defect into every test record. */
+    function invalidateTestRecords() {
+      return outcomes.records.map(overrideTestEvidence);
+    }
 
-  for (const records of [[], outcomes.records.slice(1)]) {
-    expectBlock(provide(implemented(), { ...outcomes, records }), "Evidence");
-  }
-});
+    const records = invalidateTestRecords();
+
+    const invalid = provide(implemented(), {
+      ...outcomes,
+      records,
+    }) satisfies EngineeringSnapshot;
+
+    expectBlock(engineeringRoute(invalid), "Evidence");
+  },
+);
+
+it(
+  "do not accept an empty or partial set of passing observations",
+  /** The workflow blocks acceptance when passing observations omit any required criterion. */
+  function rejectIncompletePassingEvidence() {
+    const outcomes = testing(original);
+
+    for (const records of [[], outcomes.records.slice(1)]) {
+      const incomplete = provide(implemented(), {
+        ...outcomes,
+        records,
+      }) satisfies EngineeringSnapshot;
+
+      expectBlock(engineeringRoute(incomplete), "Evidence");
+    }
+  },
+);

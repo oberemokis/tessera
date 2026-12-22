@@ -1,240 +1,607 @@
 import { Effect, Result } from "effect";
-import { SqlClient } from "effect/sql";
+import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import { beforeClientCommands, migrate, initialMigration } from "./migrations.ts";
 import { startExecution } from "./postgres.ts";
+import { allowTestStart, denyTestStart } from "./start-fixture.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 
 import { auditHistory } from "./postgres-approvals.ts";
 
-postgresSuite("PostgreSQL journal", ({ database, reconnect }) => {
-  const start = {
-    _tag: "StartExecution",
-    schemaVersion: 1,
-    projectId: "PROJECT-a",
-    actorId: "ACTOR-a",
-    requestId: "REQUEST-1",
-    runId: "RUN-a",
-    executionId: "EXEC-a",
-    taskId: "TASK-a",
-    expectedVersion: 0,
-  };
+postgresSuite(
+  "PostgreSQL journal",
+  /** Journal writes respect authorization, run versions, and request ownership across retries and migrations. */
+  function verifyPostgresJournal({ database, reconnect }) {
+    const start = {
+      _tag: "StartExecution",
+      schemaVersion: 1,
+      projectId: "PROJECT-a",
+      actorId: "ACTOR-a",
+      requestId: "REQUEST-1",
+      runId: "RUN-a",
+      executionId: "EXEC-a",
+      taskId: "TASK-a",
+      expectedVersion: 0,
+    };
 
-  const submit = (input: unknown, allowed = true) =>
-    database().runPromise(
-      startExecution(input, ({ actorId, projectId, taskId }) =>
-        Effect.succeed({
-          actorId,
-          projectId,
-          target: taskId,
-          policy: "v1",
-          reason: allowed ? "allow" : "grant",
-        }),
-      ).pipe(Effect.result),
-    );
+    /** Submit a start request, allowing access by default, and return its receipt or failure. */
+    function submit(input: unknown, authorize = allowTestStart) {
+      return database().runPromise(startExecution(input, authorize).pipe(Effect.result));
+    }
 
-  const snapshot = () =>
-    database().runPromise(
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
+    /** Return journal events with execution status, receipts, run versions, and outbox identifiers. */
+    const snapshot = () =>
+      database().runPromise(
+        Effect.gen(
+          /** Join runs, executions, events, receipts, and outbox entries, sorting by run and sequence. */
+          function* queryJournalRecords() {
+            const sql = yield* SqlClient.SqlClient;
 
-        return yield* sql`select r.run_id,r.version,e.execution_id,e.status,j.sequence,j.event,c.receipt,o.event_id
+            return yield* sql`select r.run_id,r.version,e.execution_id,e.status,j.sequence,j.event,c.receipt,o.event_id
       from tessera_runs r join tessera_executions e using(project_id,run_id)
       join tessera_journal j using(project_id,run_id,execution_id)
       join tessera_receipts c using(event_id) join tessera_outbox o using(event_id)
       order by r.run_id,j.sequence`;
-      }),
-    );
-
-  test("preserve an existing run through the journal upgrade", async () => {
-    expect(await database().runPromise(initialMigration)).toHaveLength(1);
-
-    const sql = await database().runPromise(SqlClient.SqlClient);
-    await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
-
-    expect(await database().runPromise(migrate)).toHaveLength(4);
-    expect(
-      await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
-    ).toEqual([{ version: 3 }]);
-  });
-
-  test("preserve outstanding approvals while scoping their request keys to the actor", async () => {
-    await database().runPromise(beforeClientCommands);
-
-    const sql = await database().runPromise(SqlClient.SqlClient);
-    const open = (id: string, actorId: string) =>
-      database().runPromise(
-        sql`insert into tessera_approvals(project_id,approval_id,request_id,scope,status)
-          values('PROJECT-a',${id},'REQUEST-shared',${JSON.stringify({ actorId })}::jsonb,'pending')
-          on conflict do nothing returning approval_id`,
+          },
+        ),
       );
 
-    expect(await open("APPROVAL-old", "ACTOR-first")).toHaveLength(1);
-    expect(await open("APPROVAL-new", "ACTOR-second")).toHaveLength(0);
+    test(
+      "preserve an existing run through the journal upgrade",
+      /** The journal upgrade preserves an existing run at version 3. */
+      async function preserveRunThroughUpgrade() {
+        expectSingleInitialMigration(await database().runPromise(initialMigration), 1);
 
-    expect(await database().runPromise(migrate)).toHaveLength(1);
+        const sql = await database().runPromise(SqlClient.SqlClient);
 
-    expect(await open("APPROVAL-new", "ACTOR-second")).toHaveLength(1);
-    expect(await open("APPROVAL-copy", "ACTOR-first")).toHaveLength(0);
+        await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
 
-    const rows = await database().runPromise(
-      sql`select approval_id,status from tessera_approvals order by approval_id`,
-    );
-    expect(rows).toEqual([
-      { approval_id: "APPROVAL-new", status: "pending" },
-      { approval_id: "APPROVAL-old", status: "pending" },
-    ]);
-  });
+        expectFourUpgradeMigrations(await database().runPromise(migrate), 4);
 
-  test("a denied start leaves only an audit record across restarts", async () => {
-    await database().runPromise(migrate);
-
-    expect(await submit(start, false)).toMatchObject({
-      failure: { _tag: "Unauthorized" },
-    });
-    await reconnect();
-
-    const sql = await database().runPromise(SqlClient.SqlClient);
-    expect(await database().runPromise(sql`select run_id from tessera_runs`)).toEqual([]);
-
-    const caller = { actorId: "ACTOR-audit", projectId: start.projectId, role: "auditor" };
-    const read = (role: string) =>
-      database().runPromise(auditHistory(start.requestId, Effect.succeed({ ...caller, role })));
-
-    await expect(read("operator")).rejects.toThrow();
-    expect(await read("auditor")).toMatchObject([
-      { reason: "grant", event: "start", result: "denied", actor_id: start.actorId },
-    ]);
-  });
-
-  test("persist a complete start and retain it across repeated migrations", async () => {
-    await database().runPromise(migrate);
-
-    const lost = Result.getOrThrow(await submit(start));
-    expect(lost).toMatchObject({ runId: "RUN-a", executionId: "EXEC-a", sequence: 1 });
-
-    const before = await snapshot();
-    expect(before).toMatchObject([
-      {
-        version: 1,
-        status: "running",
-        receipt: lost,
-        event_id: lost.eventId,
-        event: { _tag: "ExecutionStarted", taskId: "TASK-a", sequence: 1 },
+        expectOriginalRunVersion(
+          await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
+          [
+            {
+              version: 3,
+            },
+          ],
+        );
       },
-    ]);
+    );
 
-    expect(await database().runPromise(migrate)).toEqual([]);
-    expect(await snapshot()).toEqual(before);
-  });
+    /** Initial database setup applies exactly one migration. */
+    function expectSingleInitialMigration(observed: unknown, expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
 
-  test("only one writer advances a run at the expected version", async () => {
-    await database().runPromise(migrate);
-    Result.getOrThrow(await submit(start));
+    /** Upgrading from the initial schema applies four more migrations. */
+    function expectFourUpgradeMigrations(observed: unknown, expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
 
-    const race = await Promise.all(
-      ["b", "c"].map((key) =>
-        submit({
+    /** The existing run retains version 3 after the journal upgrade. */
+    function expectOriginalRunVersion(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "preserve outstanding approvals while scoping their request keys to the actor",
+      /** The upgrade preserves pending approvals and lets different actors reuse request keys. */
+      async function scopeApprovalKeysByActor() {
+        await database().runPromise(beforeClientCommands);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        /** Insert the actor's pending approval, returning its ID or no rows on conflict. */
+        const open = (id: string, actorId: string) =>
+          database().runPromise(
+            sql`insert into tessera_approvals(project_id,approval_id,request_id,scope,status)
+          values('PROJECT-a',${id},'REQUEST-shared',${JSON.stringify({
+            actorId,
+          })}::jsonb,'pending')
+          on conflict do nothing returning approval_id`,
+          );
+
+        expectFirstApprovalCreated(await open("APPROVAL-old", "ACTOR-first"), 1);
+
+        expectSharedRequestBlocked(await open("APPROVAL-new", "ACTOR-second"), 0);
+
+        expectSingleApprovalMigration(await database().runPromise(migrate), 1);
+
+        expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
+
+        expectSameActorDuplicateBlocked(await open("APPROVAL-copy", "ACTOR-first"), 0);
+
+        const rows = await database().runPromise(
+          sql`select approval_id,status from tessera_approvals order by approval_id`,
+        );
+
+        expectBothApprovalsPending(rows, [
+          {
+            approval_id: "APPROVAL-new",
+            status: "pending",
+          },
+          {
+            approval_id: "APPROVAL-old",
+            status: "pending",
+          },
+        ]);
+      },
+    );
+
+    /** Before migration, the first actor creates one pending approval. */
+    function expectFirstApprovalCreated(observed: readonly SqlConnection.Row[], expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** Before migration, the shared request key blocks the second actor's approval. */
+    function expectSharedRequestBlocked(observed: readonly SqlConnection.Row[], expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** The approval upgrade applies exactly one remaining migration. */
+    function expectSingleApprovalMigration(observed: unknown, expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** After migration, the second actor can reuse the same request key. */
+    function expectSecondActorApproval(observed: readonly SqlConnection.Row[], expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** The first actor still cannot reuse the same approval request key. */
+    function expectSameActorDuplicateBlocked(
+      observed: readonly SqlConnection.Row[],
+      expected: number,
+    ) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** Both the original and new approvals remain pending after migration. */
+    function expectBothApprovalsPending(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "a denied start leaves only an audit record across restarts",
+      /** A denied start leaves an audit record but no run after reconnection. */
+      async function retainDeniedStartAudit() {
+        await database().runPromise(migrate);
+
+        expectUnauthorizedStart(await submit(start, denyTestStart), {
+          failure: {
+            _tag: "Unauthorized",
+          },
+        });
+
+        await reconnect();
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        expectNoRunAfterDenial(
+          await database().runPromise(sql`select run_id from tessera_runs`),
+          [],
+        );
+
+        const caller = {
+          actorId: "ACTOR-audit",
+          projectId: start.projectId,
+          role: "auditor",
+        };
+
+        /** Read the start request's audit history under the supplied role, rejecting unauthorized access. */
+        const read = (role: string) =>
+          database().runPromise(
+            auditHistory(
+              start.requestId,
+              Effect.succeed({
+                ...caller,
+                role,
+              }),
+            ),
+          );
+
+        await expectOperatorAuditDenial(read("operator"), "AuditForbidden");
+
+        expectAuditorSeesDenial(await read("auditor"), [
+          {
+            reason: "grant",
+            event: "start",
+            result: "denied",
+            actor_id: start.actorId,
+          },
+        ]);
+      },
+    );
+
+    /** The start request fails because the actor lacks authorization. */
+    function expectUnauthorizedStart(
+      observed: Awaited<ReturnType<typeof submit>>,
+      expected: object,
+    ) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** After reconnection, the database contains no runs from the denied start. */
+    function expectNoRunAfterDenial(observed: readonly SqlConnection.Row[], expected: readonly []) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** The operator cannot read the denied start's audit history. */
+    async function expectOperatorAuditDenial(
+      observed: Promise<readonly SqlConnection.Row[]>,
+      expected: string,
+    ) {
+      await expect(observed).rejects.toMatchObject({
+        _tag: expected,
+      });
+    }
+
+    /** The auditor sees one denied start with the requesting actor and grant-related reason. */
+    function expectAuditorSeesDenial(observed: readonly SqlConnection.Row[], expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    test(
+      "persist a complete start and retain it across repeated migrations",
+      /** Repeated migrations preserve the running execution, start event, receipt, and outbox entry. */
+      async function preserveStartAcrossMigrations() {
+        await database().runPromise(migrate);
+
+        const lost = Result.getOrThrow(await submit(start));
+
+        expectFirstStartReceipt(lost, {
+          runId: "RUN-a",
+          executionId: "EXEC-a",
+          sequence: 1,
+        });
+
+        const before = await snapshot();
+
+        expectCompleteStartRecord(before, [
+          {
+            version: 1,
+            status: "running",
+            receipt: lost,
+            event_id: lost.eventId,
+            event: {
+              _tag: "ExecutionStarted",
+              taskId: "TASK-a",
+              sequence: 1,
+            },
+          },
+        ]);
+
+        expectNoPendingMigrations(await database().runPromise(migrate), []);
+
+        expectUnchangedStartRecords(await snapshot(), before);
+      },
+    );
+
+    /** The start receipt identifies the requested run and execution at sequence 1. */
+    function expectFirstStartReceipt(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** Version 1 links the running task's first event, receipt, and matching outbox entry. */
+    function expectCompleteStartRecord(observed: readonly SqlConnection.Row[], expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** A second migration pass applies no migrations. */
+    function expectNoPendingMigrations(observed: unknown, expected: readonly []) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Repeating migration leaves all recorded start data unchanged. */
+    function expectUnchangedStartRecords(
+      observed: readonly SqlConnection.Row[],
+      expected: readonly SqlConnection.Row[],
+    ) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "only one writer advances a run at the expected version",
+      /** Only one competing start advances the run from version 1 to version 2. */
+      async function raceStartsAtSameVersion() {
+        await database().runPromise(migrate);
+
+        Result.getOrThrow(await submit(start));
+
+        /** Submit a start with distinct request and execution IDs expecting version 1. */
+        function submitCompetingStart(key: string) {
+          return submit({
+            ...start,
+            requestId: `REQUEST-${key}`,
+            executionId: `EXEC-${key}`,
+            expectedVersion: 1,
+          });
+        }
+
+        /** Submit both competing run identities in the same order. */
+        function competingStarts() {
+          return ["b", "c"].map(submitCompetingStart);
+        }
+
+        const race = await Promise.all(competingStarts());
+
+        /** Retain all commands that acquired a run. */
+        function successfulStarts() {
+          return race.filter(Result.isSuccess);
+        }
+
+        expectSingleWinningStart(successfulStarts(), 1);
+
+        /** Extract the failure from a rejected competing start. */
+        function competingStartFailure(
+          r: Extract<
+            (typeof race)[number],
+            {
+              /** Only a failed command carries a conflict. */
+              readonly _tag: "Failure";
+            }
+          >,
+        ) {
+          return r.failure;
+        }
+
+        /** Compare the failures returned by competing commands. */
+        function rejectedStarts() {
+          return race.filter(Result.isFailure).map(competingStartFailure);
+        }
+
+        expectVersionTwoConflict(rejectedStarts(), [
+          {
+            _tag: "VersionConflict",
+            actualVersion: 2,
+          },
+        ]);
+
+        expectTwoJournalEvents(await snapshot(), [
+          {
+            sequence: 1,
+            version: 2,
+          },
+          {
+            sequence: 2,
+            version: 2,
+          },
+        ]);
+      },
+    );
+
+    /** Exactly one of the two competing start requests succeeds. */
+    function expectSingleWinningStart(
+      observed: readonly Result.Success<unknown, unknown>[],
+      expected: number,
+    ) {
+      expect(observed).toHaveLength(expected);
+    }
+
+    /** The losing start reports a version conflict with actual run version 2. */
+    function expectVersionTwoConflict(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** The run reaches version 2 with exactly two events at sequences 1 and 2. */
+    function expectTwoJournalEvents(observed: readonly SqlConnection.Row[], expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    test(
+      "replay the original receipt after the run advances and recheck access",
+      /** After the run advances, receipt replay still requires authorization and matching request details. */
+      async function recheckAccessBeforeReceiptReplay() {
+        await database().runPromise(migrate);
+
+        const lost = Result.getOrThrow(await submit(start));
+
+        Result.getOrThrow(
+          await submit({
+            ...start,
+            requestId: "REQUEST-next",
+            executionId: "EXEC-next",
+            expectedVersion: 1,
+          }),
+        );
+
+        expectOriginalReceiptReplay(
+          Result.getOrThrow(
+            await submit({
+              ...start,
+            }),
+          ),
+          lost,
+        );
+
+        expectUnauthorizedRetryDenied(await submit(start, denyTestStart), {
+          failure: {
+            _tag: "Unauthorized",
+          },
+        });
+
+        expectChangedTaskConflict(
+          await submit({
+            ...start,
+            taskId: "TASK-other",
+          }),
+          {
+            failure: {
+              _tag: "RequestConflict",
+            },
+          },
+        );
+
+        expectUnchangedJournalAfterRetries(await snapshot(), [
+          {
+            sequence: 1,
+            version: 2,
+          },
+          {
+            sequence: 2,
+            version: 2,
+          },
+        ]);
+      },
+    );
+
+    /** An authorized retry returns the original receipt after the run advances. */
+    function expectOriginalReceiptReplay(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** A retry without access fails authorization despite the existing receipt. */
+    function expectUnauthorizedRetryDenied(
+      observed: Awaited<ReturnType<typeof submit>>,
+      expected: object,
+    ) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** Reusing the request key for another task triggers a request conflict. */
+    function expectChangedTaskConflict(
+      observed: Awaited<ReturnType<typeof submit>>,
+      expected: object,
+    ) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    /** Retries leave the run at version 2 with only sequences 1 and 2. */
+    function expectUnchangedJournalAfterRetries(
+      observed: readonly SqlConnection.Row[],
+      expected: object,
+    ) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    test(
+      "concurrent retries share one result and the request key is scoped to project and actor",
+      /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
+      async function shareReceiptsWithinRequestScope() {
+        expectFiveMigrations(await database().runPromise(migrate), 5);
+
+        const command = {
           ...start,
-          requestId: `REQUEST-${key}`,
-          executionId: `EXEC-${key}`,
-          expectedVersion: 1,
-        }),
-      ),
+          runId: "RUN-retry",
+          executionId: "EXEC-retry",
+          requestId: "REQUEST-retry",
+        };
+
+        const receipts = await Promise.all([submit(command), submit(command)]);
+
+        expectSharedRetryReceipt(Result.getOrThrow(receipts[0]), Result.getOrThrow(receipts[1]));
+
+        Result.getOrThrow(
+          await submit({
+            ...command,
+            projectId: "PROJECT-b",
+          }),
+        );
+
+        Result.getOrThrow(
+          await submit({
+            ...command,
+            actorId: "ACTOR-b",
+            runId: "RUN-other",
+            executionId: "EXEC-other",
+          }),
+        );
+
+        /** Return whether the row's run ID matches the retried command's run ID. */
+        function matchesRetryRun(row: Awaited<ReturnType<typeof snapshot>>[number]) {
+          return row.run_id === "RUN-retry";
+        }
+
+        /** Count all stored rows belonging to the retried run. */
+        function retryRows(rows: Awaited<ReturnType<typeof snapshot>>) {
+          return rows.filter(matchesRetryRun);
+        }
+
+        expectTwoProjectStarts(retryRows(await snapshot()), 2);
+      },
     );
 
-    expect(race.filter(Result.isSuccess)).toHaveLength(1);
-    expect(race.filter(Result.isFailure).map((r) => r.failure)).toMatchObject([
-      { _tag: "VersionConflict", actualVersion: 2 },
-    ]);
+    /** A fresh database applies all five migrations. */
+    function expectFiveMigrations(observed: unknown, expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
 
-    expect(await snapshot()).toMatchObject([
-      { sequence: 1, version: 2 },
-      { sequence: 2, version: 2 },
-    ]);
-  });
+    /** Both concurrent submissions receive the same start receipt. */
+    function expectSharedRetryReceipt(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
 
-  test("replay the original receipt after the run advances and recheck access", async () => {
-    await database().runPromise(migrate);
-    const lost = Result.getOrThrow(await submit(start));
+    /** Exactly two journal rows match the retry run ID across projects. */
+    function expectTwoProjectStarts(observed: readonly SqlConnection.Row[], expected: number) {
+      expect(observed).toHaveLength(expected);
+    }
 
-    Result.getOrThrow(
-      await submit({
-        ...start,
-        requestId: "REQUEST-next",
-        executionId: "EXEC-next",
-        expectedVersion: 1,
-      }),
-    );
+    test(
+      "an outbox failure rolls back every write and leaves the key reusable",
+      /** An outbox failure rolls back all start records and leaves the request key reusable. */
+      async function rollBackFailedOutboxWrite() {
+        await database().runPromise(migrate);
 
-    expect(Result.getOrThrow(await submit({ ...start }))).toEqual(lost);
-    expect(await submit(start, false)).toMatchObject({ failure: { _tag: "Unauthorized" } });
+        const command = {
+          ...start,
+          runId: "RUN-fault",
+          executionId: "EXEC-fault",
+          requestId: "REQUEST-fault",
+        };
 
-    expect(await submit({ ...start, taskId: "TASK-other" })).toMatchObject({
-      failure: { _tag: "RequestConflict" },
-    });
+        const sql = await database().runPromise(SqlClient.SqlClient);
 
-    expect(await snapshot()).toMatchObject([
-      { sequence: 1, version: 2 },
-      { sequence: 2, version: 2 },
-    ]);
-  });
+        await database().runPromise(
+          sql`alter table tessera_outbox add constraint inject_fault check(false) not valid`,
+        );
 
-  test("concurrent retries share one result and the request key is scoped to project and actor", async () => {
-    expect(await database().runPromise(migrate)).toHaveLength(5);
+        try {
+          expectOutboxSqlError(await submit(command), {
+            failure: {
+              _tag: "SqlError",
+            },
+          });
 
-    const command = {
-      ...start,
-      runId: "RUN-retry",
-      executionId: "EXEC-retry",
-      requestId: "REQUEST-retry",
-    };
-
-    const receipts = await Promise.all([submit(command), submit(command)]);
-    expect(Result.getOrThrow(receipts[0])).toEqual(Result.getOrThrow(receipts[1]));
-
-    Result.getOrThrow(await submit({ ...command, projectId: "PROJECT-b" }));
-    Result.getOrThrow(
-      await submit({
-        ...command,
-        actorId: "ACTOR-b",
-        runId: "RUN-other",
-        executionId: "EXEC-other",
-      }),
-    );
-
-    expect((await snapshot()).filter((row) => row.run_id === "RUN-retry")).toHaveLength(2);
-  });
-
-  test("an outbox failure rolls back every write and leaves the key reusable", async () => {
-    await database().runPromise(migrate);
-
-    const command = {
-      ...start,
-      runId: "RUN-fault",
-      executionId: "EXEC-fault",
-      requestId: "REQUEST-fault",
-    };
-
-    const sql = await database().runPromise(SqlClient.SqlClient);
-    await database().runPromise(
-      sql`alter table tessera_outbox add constraint inject_fault check(false) not valid`,
-    );
-
-    try {
-      expect(await submit(command)).toMatchObject({ failure: { _tag: "SqlError" } });
-
-      expect(
-        await database().runPromise(sql`select
+          expectNoPartialStartRecords(
+            await database().runPromise(sql`select
         (select count(*)::int from tessera_runs where run_id='RUN-fault') runs,
         (select count(*)::int from tessera_executions where run_id='RUN-fault') executions,
         (select count(*)::int from tessera_journal where run_id='RUN-fault') events,
         (select count(*)::int from tessera_receipts where request_id='REQUEST-fault') receipts`),
-      ).toEqual([{ runs: 0, executions: 0, events: 0, receipts: 0 }]);
-    } finally {
-      await database().runPromise(sql`alter table tessera_outbox drop constraint inject_fault`);
+            [
+              {
+                runs: 0,
+                executions: 0,
+                events: 0,
+                receipts: 0,
+              },
+            ],
+          );
+        } finally {
+          await database().runPromise(sql`alter table tessera_outbox drop constraint inject_fault`);
+        }
+
+        expectFirstSequenceOnRetry(Result.getOrThrow(await submit(command)).sequence, 1);
+      },
+    );
+
+    /** The forced outbox failure makes the start return an SQL error. */
+    function expectOutboxSqlError(observed: Awaited<ReturnType<typeof submit>>, expected: object) {
+      expect(observed).toMatchObject(expected);
     }
 
-    expect(Result.getOrThrow(await submit(command)).sequence).toBe(1);
-  });
-});
+    /** The failed start leaves no run, execution, journal event, or receipt. */
+    function expectNoPartialStartRecords(
+      observed: readonly SqlConnection.Row[],
+      expected: unknown,
+    ) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Retrying the same request after removing the fault returns sequence 1. */
+    function expectFirstSequenceOnRetry(observed: number, expected: number) {
+      expect(observed).toBe(expected);
+    }
+  },
+);

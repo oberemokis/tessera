@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { continueWith, type NextStep, runWorkflow } from "./workflow.ts";
+import { jsonDigest } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Effect, Option, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
@@ -38,37 +39,99 @@ import {
   holdForSubmission,
   inspectExternal,
   retireExternal,
-  withCheckout,
+  withActiveCheckout,
   type Lease,
   type Project,
 } from "./workspace/allocation.ts";
 import { checkpoint } from "./workspace/checkpoint.ts";
 
-const Control = S.Literals(["approve", "reject", "cancel", "pause", "resume"]);
-type Action = "read" | "start" | "advance" | typeof Control.Type;
+/** Choose whether to approve, reject, cancel, pause, or resume a guided run. */
+const Control = S.Literals([
+  /** Grant approval for the pending guided request. */
+  "approve",
+  /** Deny approval for the pending guided request. */
+  "reject",
+  /** Request cancellation of the guided run. */
+  "cancel",
+  /** Request a temporary halt to guided work. */
+  "pause",
+  /** Request continuation of a paused guided run. */
+  "resume",
+]);
+
+/** Specify a guided read, launch, advancement, or control action for authorization. */
+type Action =
+  /** Request permission to read the committed guided run. */
+  | "read"
+  /** Request permission to start a guided run. */
+  | "start"
+  /** Request permission to advance guided work by one step. */
+  | "advance"
+  /** Request permission to approve, reject, cancel, pause, or resume guided work. */
+  | typeof Control.Type;
 
 /** Trusted host bindings. Re-resolve the actor and policy for every command and step. */
 export type GuidedHost = {
+  /** Supply the project for workspace allocation, checkout inspection, and checkpoints. */
   project: Project;
+
+  /** Supply a rule that decides access by guided run key and action. */
   allow: (key: Key, action: Action) => boolean;
+
+  /** Supply a function that retrieves the current guided execution policy. */
   policy: () => Policy;
+
+  /** Supply the authorization used when creating a guided run. */
   authorize: Parameters<typeof beginGuided>[1];
+
+  /** Supply the authority for guided launches, controls, rechecks, prompt claims, and reviews. */
   authority: Authority;
   /** Advance atomically with every change to authority, registration, access or policy. */
   authorizationRevision: () => bigint;
-  service: Omit<Options, "directory" | "workspace">;
+
+  /** Supply runtime settings without the checkout directory or workspace identity. */
+  service: Omit<
+    Options,
+    /** The runtime takes its directory from the leased checkout path. */
+    | "directory"
+    /** The runtime takes its workspace identity from the active lease. */
+    | "workspace"
+  >;
+
+  /** Supply an asynchronous test runner that returns observations for review. */
   test: (plan: ReturnType<typeof testPlan>) => Promise<unknown>;
 };
 
-const denied = new Blocked({ reason: "Denied" });
-const uncertain = new Blocked({ reason: "Uncertain" });
-const drift = new Blocked({ reason: "Drift" });
-const unknownOutcome = new RuntimeFailure({ reason: "UnknownOutcome" });
-const strict = { onExcessProperty: "error" } as const;
+/** A failed host action or journal operation cannot establish a safe point to resume. */
+function reportUncertainOutcome() {
+  return uncertain;
+}
 
+const denied = new Blocked({
+  reason: "Denied",
+});
+
+const uncertain = new Blocked({
+  reason: "Uncertain",
+});
+
+const drift = new Blocked({
+  reason: "Drift",
+});
+
+const unknownOutcome = new RuntimeFailure({
+  reason: "UnknownOutcome",
+});
+
+const strict = {
+  onExcessProperty: "error",
+} as const;
+
+/** Return a hexadecimal SHA-256 fingerprint of project identity, service URL, provider, and model. */
 function registration({ project, service }: GuidedHost) {
   const { root, common, device, inode } = project;
   const { baseUrl, model } = service;
+
   const identity = [
     root,
     common,
@@ -79,34 +142,63 @@ function registration({ project, service }: GuidedHost) {
     model.id,
   ];
 
-  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  return jsonDigest(identity);
 }
 
+/** Decode and return the run key only with explicit permission for the action. */
 const access = Effect.fn(function* (host: GuidedHost, input: unknown, action: Action) {
   const key = yield* S.decodeUnknownEffect(Key)(input);
-  if (host.allow(key, action) !== true) return yield* denied;
+  if (host.allow(key, action) !== true) {
+    return yield* denied;
+  }
 
   return key;
 });
 
+/** Preserve the inspected checkout identity only for externally owned workspaces. */
+function checkoutIdentity(external?: Effect.Success<ReturnType<typeof inspectExternal>>) {
+  if (external) {
+    return externalCheckout(external);
+  }
+
+  return {};
+}
+
+/** Keep the exact external identity that passed the base revision check. */
+function externalCheckout(external: Effect.Success<ReturnType<typeof inspectExternal>>) {
+  return {
+    external,
+  };
+}
+
 /** Resolve the guided plan once. A duplicate request must match the original snapshot. */
 export const startGuided = Effect.fn(function* (host: GuidedHost, input: unknown) {
   const launch = yield* S.decodeUnknownEffect(LaunchInput, strict)(input);
+
   yield* access(host, launch.command, "start");
-  if (!permitted(launch.snapshot, host.policy(), 0)) return yield* denied;
+
+  if (!permitted(launch.snapshot, host.policy(), 0)) {
+    return yield* denied;
+  }
 
   const { externalPath, ...proposal } = launch;
+
   const registrationId = registration(host);
+
+  /** Report external checkout inspection failures as drift. */
+  function reportExternalCheckoutDrift() {
+    return drift;
+  }
 
   const external = externalPath
     ? yield* inspectExternal(host.project, externalPath, launch.base).pipe(
-        Effect.mapError(() => drift),
+        Effect.mapError(reportExternalCheckoutDrift),
       )
     : undefined;
 
   const definition = {
     ...proposal,
-    ...(external ? { external } : {}),
+    ...checkoutIdentity(external),
     registration: registrationId,
   };
 
@@ -127,21 +219,46 @@ export const actGuided = Effect.fn(function* (
   action: typeof Control.Type,
 ) {
   yield* S.decodeUnknownEffect(Control)(action);
+
   const ticket = yield* S.decodeUnknownEffect(Ticket, strict)(input);
+
   yield* access(host, ticket, action);
 
   const run = yield* controlGuided(ticket, action, host.authority);
+
   yield* retireCommitted(host, run);
 
   return run;
 });
 
-function request({ command, base, external }: Launch) {
-  const { taskId, executionId } = command;
-  const common = { taskId, executionId, base, setup: [] } as const;
+/** Pin the approved base and omit setup commands for both workspace owners. */
+function allocationInputs(
+  taskId: Launch["command"]["taskId"],
+  executionId: Launch["command"]["executionId"],
+  base: Launch["base"],
+) {
+  return {
+    taskId,
+    executionId,
+    base,
+    setup: [],
+  } as const;
+}
 
-  if (!external) return { ...common, ownership: "managed", dirty: "reject" } as const;
+/** Require a clean managed worktree without accepting a caller-supplied path. */
+function managedAllocation(common: ReturnType<typeof allocationInputs>) {
+  return {
+    ...common,
+    ownership: "managed",
+    dirty: "reject",
+  } as const;
+}
 
+/** Reject a replacement checkout even when the external path still exists. */
+function externalAllocation(
+  common: ReturnType<typeof allocationInputs>,
+  external: NonNullable<Launch["external"]>,
+) {
   return {
     ...common,
     ownership: "external",
@@ -151,53 +268,167 @@ function request({ command, base, external }: Launch) {
   } as const;
 }
 
+/** Fence allocation with the consumed grant before touching the filesystem. */
+function allocating(grant: Work["grant"]) {
+  return {
+    _tag: "allocating",
+    grant,
+  } as const;
+}
+
+/** Start the first attempt against the exact generation returned by allocation. */
+function opened(
+  grant: Work["grant"],
+  path: Work["lease"]["path"],
+  identity: Work["lease"]["identity"],
+  generation: Work["lease"]["generation"],
+) {
+  return {
+    _tag: "open",
+    grant,
+    attempt: 1,
+    lease: {
+      path,
+      identity,
+      generation,
+    },
+  } as const;
+}
+
+/** The persisted checking phase prevents rerunning an uncertain check. */
+function checking(
+  work: Extract<
+    Work,
+    {
+      /** Revision pinned before the check. */
+      _tag: "verify";
+    }
+  >,
+) {
+  return {
+    ...work,
+    _tag: "checking",
+  } as const;
+}
+
+/** Bind verification to the revision captured from the active lease. */
+function awaitingCheck(
+  work: Extract<
+    Work,
+    {
+      /** Output is ready for checkpointing. */
+      _tag: "capture";
+    }
+  >,
+  revision: string,
+) {
+  return {
+    ...work,
+    _tag: "verify",
+    revision,
+  } as const;
+}
+
+/** Request a clean checkout, specifying the expected path and identity for external workspaces. */
+function request({ command, base, external }: Launch) {
+  const { taskId, executionId } = command;
+
+  const common = allocationInputs(taskId, executionId, base);
+
+  if (!external) {
+    return managedAllocation(common);
+  }
+
+  return externalAllocation(common, external);
+}
+
+/** Restore the saved lease with its allocation request, ownership, and an empty environment. */
 function restoreLease(definition: Launch, saved: Work["lease"]): Lease {
   const allocation = request(definition);
 
-  return { ...saved, request: allocation, ownership: allocation.ownership, environment: {} };
+  return {
+    ...saved,
+    request: allocation,
+    ownership: allocation.ownership,
+    environment: {},
+  };
 }
 
+/** Retire matching external leases outside transactions, reporting drift on registration or identity mismatches. */
 const retireCommitted = Effect.fn(function* (host: GuidedHost, run: Run) {
   const { definition, progress } = run;
-  if (!("retire" in progress) || !progress.retire) return;
+
+  /** Return the committed lease only for phases that can request retirement. */
+  function retirementLease() {
+    return "retire" in progress ? progress.retire : undefined;
+  }
+
+  const retirement = retirementLease();
+
+  if (!retirement) {
+    return;
+  }
 
   // A client command can still roll back the guided savepoint with its receipt.
   const sql = yield* SqlClient.SqlClient;
-  if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return;
-  if (registration(host) !== definition.registration) return yield* drift;
+  if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+    return;
+  }
 
-  const lease = restoreLease(definition, progress.retire);
-  if (definition.external?.identity !== lease.identity) return yield* drift;
+  if (registration(host) !== definition.registration) {
+    return yield* drift;
+  }
 
-  yield* retireExternal(host.project, lease).pipe(Effect.mapError(() => uncertain));
+  const lease = restoreLease(definition, retirement);
+  if (definition.external?.identity !== lease.identity) {
+    return yield* drift;
+  }
+
+  yield* retireExternal(host.project, lease).pipe(Effect.mapError(reportUncertainOutcome));
 });
 
 /** After the client receipt commits, reconcile its cancellation without advancing a pending stop. */
 export const reconcileCancellation = Effect.fn(function* (host: GuidedHost, ticket: Ticket) {
   const key = yield* access(host, ticket, "cancel");
+
   const run = yield* loadGuided(key);
-  if (run.ticket.digest !== ticket.digest || run.ticket.cursor !== ticket.cursor) return;
-  if (run.progress._tag === "cancelled") yield* retireCommitted(host, run);
+
+  /** The stored ticket differs from the cancellation ticket in digest or cursor. */
+  function digestOrCursorDiffers() {
+    return run.ticket.digest !== ticket.digest || run.ticket.cursor !== ticket.cursor;
+  }
+
+  if (digestOrCursorDiffers()) {
+    return;
+  }
+
+  if (run.progress._tag === "cancelled") {
+    yield* retireCommitted(host, run);
+  }
 });
 
+/** Record allocation intent, allocate a workspace, then save its lease for attempt one. */
 const provision = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
-  const pending = yield* saveGuided(run.ticket, { _tag: "allocating", grant });
+  const pending = yield* saveGuided(run.ticket, allocating(grant));
+
   const { path, identity, generation } = yield* allocate(host.project, request(run.definition), {});
 
-  return yield* saveGuided(pending.ticket, {
-    _tag: "open",
-    grant,
-    attempt: 1,
-    lease: { path, identity, generation },
-  });
+  return yield* saveGuided(pending.ticket, opened(grant, path, identity, generation));
 });
 
+/** Checkpoint the leased workspace for testing without approvals or artifacts. */
 function archive(project: Project, lease: Lease) {
-  return checkpoint(project, lease, { nextStage: "test", approved: [], artifacts: [] });
+  return checkpoint(project, lease, {
+    nextStage: "test",
+    approved: [],
+    artifacts: [],
+  });
 }
 
+/** Require cancellation access when stopping; otherwise recheck authority and enforce current policy. */
 const currentPolicy = Effect.fn(function* (host: GuidedHost, run: Run) {
   const { ticket, progress, definition } = run;
+
   if (stopping(progress)) {
     yield* access(host, ticket, "cancel");
 
@@ -208,114 +439,203 @@ const currentPolicy = Effect.fn(function* (host: GuidedHost, run: Run) {
   yield* recheckGuided(run, host.authority);
 
   const policy = host.policy();
+
   const used = "attempt" in progress ? progress.attempt - 1 : 0;
-  if (!permitted(definition.snapshot, policy, used)) return yield* denied;
+  if (!permitted(definition.snapshot, policy, used)) {
+    return yield* denied;
+  }
 
   return policy;
 });
 
+/** Reject any verdict on a workspace other than the one the check started against. */
+const requireUnchangedRevisionForVerdict = Effect.fn(function* (
+  host: GuidedHost,
+  lease: Lease,
+  revision: string,
+) {
+  const current = yield* archive(host.project, lease);
+  if (current !== revision) {
+    return yield* drift;
+  }
+});
+
+/** Verify the workspace revision before and after testing, then submit the review. */
 const verify = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
-  work: Extract<Work, { _tag: "verify" }>,
+  work: Extract<
+    Work,
+    {
+      /** Supply work awaiting verification of a captured workspace revision. */
+      _tag: "verify";
+    }
+  >,
   lease: Lease,
 ) {
-  if ((yield* archive(host.project, lease)) !== work.revision) return yield* drift;
+  yield* requireUnchangedRevisionForVerdict(host, lease, work.revision);
 
   const target = yield* targetFor(run, work);
-  const pending = yield* saveGuided(run.ticket, { ...work, _tag: "checking" });
+
+  const pending = yield* saveGuided(run.ticket, checking(work));
+
+  /** Ask the host to test the selected target using the generated plan. */
+  function testTarget() {
+    return host.test(testPlan(run, work, target));
+  }
+
   const observations = yield* Effect.tryPromise({
-    try: () => host.test(testPlan(run, work, target)),
-    catch: () => uncertain,
+    try: testTarget,
+    catch: reportUncertainOutcome,
   });
 
   // A check may not publish a verdict on files it modified.
-  if ((yield* archive(host.project, lease)) !== work.revision) return yield* drift;
+  yield* requireUnchangedRevisionForVerdict(host, lease, work.revision);
+
+  /** Build a review report from the test observations and selected target. */
+  function reviewObservations() {
+    return review(run, work, target, observations);
+  }
+
+  /** Report an evidence failure when reviewing test observations throws an error. */
+  function invalidEvidence() {
+    return new Blocked({
+      reason: "Evidence",
+    });
+  }
 
   const report = yield* Effect.try({
-    try: () => review(run, work, target, observations),
-    catch: () => new Blocked({ reason: "Evidence" }),
+    try: reviewObservations,
+    catch: invalidEvidence,
   });
 
-  const decision = yield* finishGuidedReview(pending.ticket, report, host.authority, () =>
-    permitted(run.definition.snapshot, host.policy(), work.attempt - 1),
+  const decision = yield* finishGuidedReview(
+    pending.ticket,
+    report,
+    host.authority,
+    /** Recheck the launch snapshot against current policy using the prior attempt count. */
+    function isReviewStillPermitted() {
+      return permitted(run.definition.snapshot, host.policy(), work.attempt - 1);
+    },
   );
-  if (decision.accepted) return decision.run;
+  if (decision.accepted) {
+    return decision.run;
+  }
 
   yield* retireCommitted(host, decision.run);
 
   return yield* denied;
 });
 
+/** Create a guided progress reader and writer using the supplied SQL client. */
 function store(sql: SqlClient.SqlClient) {
+  /** Read the run identified by this ticket from the bound journal. */
+  function read(ticket: Ticket) {
+    return loadGuided(ticket).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(reportUncertainOutcome),
+    );
+  }
+
+  /** Commit the supplied progress under the current ticket. */
+  function save(ticket: Ticket, progress: Run["progress"]) {
+    return saveGuided(ticket, progress).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.mapError(reportUncertainOutcome),
+    );
+  }
+
   return GuidedWriter.of({
-    read: (ticket) =>
-      loadGuided(ticket).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-        Effect.mapError(() => uncertain),
-      ),
-    save: (ticket, progress) =>
-      saveGuided(ticket, progress).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-        Effect.mapError(() => uncertain),
-      ),
+    read,
+    save,
   });
 }
 
+/** Return true only when registration matches and the host explicitly permits advancement. */
 function canAdvance(host: GuidedHost, run: Run) {
   return (
     run.definition.registration === registration(host) && host.allow(run.ticket, "advance") === true
   );
 }
 
+/** Distinguish denied advancement from checkout hold failure, returning no refusal on success. */
 const checkTarget = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   lease: Lease,
   attempt: number,
 ) {
-  if (!canAdvance(host, run)) return "access" as const;
+  if (!canAdvance(host, run)) {
+    return "access" as const;
+  }
 
   const held = yield* Effect.isSuccess(holdForSubmission(host.project, lease, attempt));
 
   return held ? undefined : ("checkout" as const);
 });
 
+/** Report prompt refusals caused by access restrictions, policy violations, or changed authorization. */
 function promptRefusal(host: GuidedHost, run: Run, attempt: number, revision: bigint) {
-  if (!canAdvance(host, run)) return "access" as const;
+  if (!canAdvance(host, run)) {
+    return "access" as const;
+  }
 
   const policy = host.policy();
-  if (!permitted(run.definition.snapshot, policy, attempt - 1) || !canSubmit(policy.capabilities))
+
+  /** Policy disallows the plan for this attempt or capabilities prohibit prompt submission. */
+  function policyOrCapabilitiesBlockSubmission() {
+    return (
+      !permitted(run.definition.snapshot, policy, attempt - 1) || !canSubmit(policy.capabilities)
+    );
+  }
+
+  if (policyOrCapabilitiesBlockSubmission()) {
     return "policy" as const;
+  }
 
   // Authority and capabilities must have been valid together across checkout inspection.
   return host.authorizationRevision() === revision ? undefined : ("stale" as const);
 }
 
+/** Claim pending prompts subject to authority, checkout, policy, and authorization revision checks. */
 const claimPrompt = Effect.fn(function* (host: GuidedHost, run: Run, lease: Lease) {
-  if (run.progress._tag !== "send") return false;
+  if (run.progress._tag !== "send") {
+    return false;
+  }
 
   const { attempt } = run.progress;
+
   const revision = host.authorizationRevision();
+
   const inspect = canAdvance(host, run)
     ? checkTarget(host, run, lease, attempt)
     : Effect.succeed("access" as const);
 
   return yield* claimGuided(run.ticket, host.authority, {
     inspect,
+
+    /** Reassess prompt refusal using the authorization revision captured before checkout inspection. */
     refusal: () => promptRefusal(host, run, attempt, revision),
   });
 });
 
+/** Claim the prompt using the supplied SQL client, treating failures as unknown outcomes. */
 function submissionGuard(host: GuidedHost, run: Run, lease: Lease, sql: SqlClient.SqlClient) {
+  /** Report an unknown runtime outcome when the prompt claim fails. */
+  function reportUnknownClaimOutcome() {
+    return unknownOutcome;
+  }
+
   return claimPrompt(host, run, lease).pipe(
     Effect.provideService(SqlClient.SqlClient, sql),
-    Effect.mapError(() => unknownOutcome),
+    Effect.mapError(reportUnknownClaimOutcome),
   );
 }
 
+/** Supply a guided work item that the runtime can advance. */
 type RuntimeWork = Parameters<typeof advanceRuntime>[1];
 
+/** Advance runtime work in the active checkout with policy capabilities and guarded submissions. */
 const runSession = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
@@ -323,10 +643,23 @@ const runSession = Effect.fn(function* (
   lease: Lease,
   policy: Policy,
 ) {
-  yield* withCheckout(host.project, lease, "active", async () => undefined);
+  yield* withActiveCheckout(
+    host.project,
+    lease,
+    /** Perform no checkout work and return no value. */
+    async function leaveCheckoutUntouched() {
+      return undefined;
+    },
+  );
 
   const sql = yield* SqlClient.SqlClient;
-  const options = { ...host.service, directory: lease.path, workspace: lease.identity };
+
+  const options = {
+    ...host.service,
+    directory: lease.path,
+    workspace: lease.identity,
+  };
+
   const layer = openCode(options, submissionGuard(host, run, lease, sql));
 
   return yield* advanceRuntime(run, work, policy.capabilities).pipe(
@@ -335,6 +668,7 @@ const runSession = Effect.fn(function* (
   );
 });
 
+/** Capture revisions, verify work, or advance sessions; treat ongoing checks as uncertain. */
 const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work, policy: Policy) {
   const lease = restoreLease(run.definition, work.lease);
 
@@ -344,7 +678,7 @@ const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work,
     case "capture": {
       const revision = yield* archive(host.project, lease);
 
-      return yield* saveGuided(run.ticket, { ...work, _tag: "verify", revision });
+      return yield* saveGuided(run.ticket, awaitingCheck(work, revision));
     }
     case "verify":
       return yield* verify(host, run, work, lease);
@@ -353,29 +687,30 @@ const advanceWork = Effect.fn(function* (host: GuidedHost, run: Run, work: Work,
   }
 });
 
-/** Execute at most one committed intent. Replayed steps first discover any newer cursor. */
-export const stepGuided = Effect.fn(function* (host: GuidedHost, input: unknown) {
-  const sql = yield* SqlClient.SqlClient;
-  if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return yield* uncertain;
-
-  const ticket = yield* S.decodeUnknownEffect(Ticket, strict)(input);
-  const key = yield* access(host, ticket, "advance");
-  const run = yield* loadGuided(key);
-  if (run.ticket.digest !== ticket.digest || run.ticket.cursor < ticket.cursor) return yield* drift;
-  if (run.ticket.cursor !== ticket.cursor) return run.ticket;
-
+/** Retire committed work or advance one authorized step at the current cursor. */
+const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ticket: Ticket) {
   const { progress, definition } = run;
+
   if (!("grant" in progress)) {
     yield* retireCommitted(host, run);
 
     return ticket;
   }
 
-  if (progress._tag === "paused") return ticket;
-  if (progress._tag === "allocating") return yield* uncertain;
-  if (definition.registration !== registration(host)) return yield* drift;
+  if (progress._tag === "paused") {
+    return ticket;
+  }
+
+  if (progress._tag === "allocating") {
+    return yield* uncertain;
+  }
+
+  if (definition.registration !== registration(host)) {
+    return yield* drift;
+  }
 
   const policy = yield* currentPolicy(host, run);
+
   const next =
     progress._tag === "ready"
       ? yield* provision(host, run, progress.grant)
@@ -386,12 +721,51 @@ export const stepGuided = Effect.fn(function* (host: GuidedHost, input: unknown)
   return next.ticket;
 });
 
+/** Execute at most one committed intent. Replayed steps first discover any newer cursor. */
+export const stepGuided = Effect.fn(function* (host: GuidedHost, input: unknown) {
+  const sql = yield* SqlClient.SqlClient;
+  if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+    return yield* uncertain;
+  }
+
+  const ticket = yield* S.decodeUnknownEffect(Ticket, strict)(input);
+
+  const key = yield* access(host, ticket, "advance");
+
+  const run = yield* loadGuided(key);
+
+  /** The stored digest differs or the stored cursor trails the requested cursor. */
+  function digestDiffersOrCursorLags() {
+    return run.ticket.digest !== ticket.digest || run.ticket.cursor < ticket.cursor;
+  }
+
+  if (digestDiffersOrCursorLags()) {
+    return yield* drift;
+  }
+
+  if (run.ticket.cursor !== ticket.cursor) {
+    return run.ticket;
+  }
+
+  return yield* advanceCurrentTicket(host, run, ticket);
+});
+
+/** Stop at an unchanged cursor until a new decision arrives. */
+function decideNextStep(current: Ticket, ticket: Ticket): NextStep<Ticket> {
+  if (ticket.cursor === current.cursor) {
+    return undefined;
+  }
+
+  return continueWith(ticket);
+}
+
 /** Register before DBOS.launch. One invocation drains available work to the next wait. */
 export function registerGuided(
   host: GuidedHost,
   execute: (step: ReturnType<typeof stepGuided>) => Promise<Ticket>,
 ) {
-  async function step(ticket: Ticket) {
+  /** Keep private guided failures out of the durable DBOS history. */
+  async function executeStep(ticket: Ticket) {
     try {
       return await execute(stepGuided(host, ticket));
     } catch {
@@ -400,21 +774,12 @@ export function registerGuided(
     }
   }
 
-  return DBOS.registerWorkflow(
-    async (initial: Ticket) => {
-      let ticket = initial;
+  /** Resume this registration with the original step payload and cursor policy. */
+  async function run(initial: Ticket) {
+    return runWorkflow(initial, executeStep, decideNextStep);
+  }
 
-      for (;;) {
-        const current = ticket;
-        const next = await DBOS.runStep(() => step(current), {
-          name: "advance",
-          retriesAllowed: false,
-        });
-        if (next.cursor === current.cursor) return;
-
-        ticket = next;
-      }
-    },
-    { name: "tessera-guided-v1" },
-  );
+  return DBOS.registerWorkflow(run, {
+    name: "tessera-guided-v1",
+  });
 }

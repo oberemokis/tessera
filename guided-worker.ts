@@ -1,42 +1,72 @@
-import { readFileSync } from "node:fs";
-import { DBOS } from "@dbos-inc/dbos-sdk";
-import { PgClient } from "@effect/sql-pg";
-import { ManagedRuntime, Redacted, Schema as S } from "effect";
+import { Schema as S } from "effect";
+import {
+  WorkerService,
+  GuidedCrash,
+  readWorkerInput,
+  runRestart,
+  markWorkerFailure,
+} from "./workflow-fixture.ts";
 import { Ticket } from "./core/guided.ts";
-import { client } from "./guided-fixture.ts";
+import { operatorClient } from "./guided-fixture.ts";
 import { registerGuided } from "./guided.ts";
 
+/** Supply a guided ticket, database URL, crash mode, and service settings. */
 const Input = S.Struct({
+  /** Supply the ticket for the guided restart workflow. */
   ticket: Ticket,
+
+  /** Supply the PostgreSQL URL for workflow steps and DBOS system storage. */
   url: S.String,
-  crash: S.Literals(["before", "after", "interrupt", "never"]),
-  service: S.Struct({
-    baseUrl: S.String,
-    headers: S.Record(S.String, S.String),
-    directory: S.String,
-    workspace: S.String,
-    model: S.Struct({ id: S.String, providerID: S.String }),
-  }),
+
+  /** Select an exit point: resume, successful prompt response, cancellation request, or none. */
+  crash: GuidedCrash,
+
+  /** Supply the service base URL, headers, directory, workspace, and model settings. */
+  service: WorkerService,
 });
 
+/** Reject nonlocal fixtures, await the guided restart workflow, and release resources. */
 async function main() {
-  const input = S.decodeUnknownSync(Input)(JSON.parse(readFileSync(0, "utf8")));
-  const { ticket, url, service, crash } = input;
-  if ([url, service.baseUrl].some((value) => new URL(value).hostname !== "127.0.0.1"))
-    throw Error("Expected local fixtures");
+  const { ticket, url, service, crash } = readWorkerInput(Input);
 
-  const host = await client({
+  const host = await operatorClient({
     ...service,
+
+    /** Allow actions unless the configured crash interrupts resume or cancellation. */
     allow: (_target, action) => {
       // The session has been attached, but dispatch has not been fenced yet.
-      if (crash === "before" && action === "resume") process.exit(71);
-      if (crash === "interrupt" && action === "requestCancellation") process.exit(73);
+
+      /** In before mode, a resume action triggers exit code 71. */
+      function isBeforeModeResume() {
+        return crash === "before" && action === "resume";
+      }
+
+      if (isBeforeModeResume()) {
+        process.exit(71);
+      }
+
+      /** In interrupt mode, a cancellation request triggers exit code 73. */
+      function isInterruptModeCancellationRequest() {
+        return crash === "interrupt" && action === "requestCancellation";
+      }
+
+      if (isInterruptModeCancellationRequest()) {
+        process.exit(73);
+      }
 
       return true;
     },
+
+    /** Forward requests and simulate a crash after successful prompt responses when configured. */
     fetch: async (request, options) => {
       const response = await fetch(request, options);
-      if (crash === "after" && response.ok && response.url.endsWith("/prompt")) {
+
+      /** In after mode, successful responses with URLs ending in /prompt trigger exit code 72. */
+      function isAfterModePromptSuccess() {
+        return crash === "after" && response.ok && response.url.endsWith("/prompt");
+      }
+
+      if (isAfterModePromptSuccess()) {
         await response.arrayBuffer();
 
         process.exit(72);
@@ -46,28 +76,16 @@ async function main() {
     },
   });
 
-  const database = ManagedRuntime.make(PgClient.layer({ url: Redacted.make(url) }));
-  DBOS.setConfig({
+  await runRestart({
     name: "guided-fixture",
-    applicationVersion: "v1",
-    systemDatabaseUrl: url,
-    enableOTLP: false,
-    runAdminServer: false,
-    logLevel: "error",
+    workflowID: "guided-restart",
+    url,
+    ticket,
+    /** Bind this worker's dispatch and cancellation fault points to the guided workflow. */
+    register(runStep) {
+      return registerGuided(host, runStep);
+    },
   });
-
-  const workflow = registerGuided(host, (step) => database.runPromise(step));
-  try {
-    await DBOS.launch();
-
-    const handle = await DBOS.startWorkflow(workflow, { workflowID: "guided-restart" })(ticket);
-    await handle.getResult();
-  } finally {
-    await DBOS.shutdown();
-    await database.dispose();
-  }
 }
 
-await main().catch(() => {
-  process.exitCode = 1;
-});
+await main().catch(markWorkerFailure);

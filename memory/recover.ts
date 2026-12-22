@@ -1,48 +1,194 @@
 import { Effect } from "effect";
-import { restore, type Authority } from "./continuity.ts";
+import { createHistoryReader, type restore, type Authority } from "./continuity.ts";
 import { current } from "./handoff.ts";
 import { assemble, type Plan } from "./packet.ts";
 import type { Access, Provider } from "./retrieval.ts";
 
-type Resume = Omit<Plan, "scope" | "pins" | "needs"> & { scope: Parameters<Authority>[0] };
+/** Supply an authorization scope and plan settings without pins or evidence requests. */
+type Resume = Omit<
+  Plan,
+  /** The recovery authority determines which scope the caller can supply. */
+  | "scope"
+  /** Recovery rebuilds instruction and handoff pins instead of accepting caller pins. */
+  | "pins"
+  /** Recovery derives mandatory artifact requests from current records instead of caller input. */
+  | "needs"
+> & {
+  /** Supply the scope the authority accepts for restoring session state. */
+  scope: Parameters<Authority>[0];
+};
 
-function project(plan: Resume, state: Effect.Success<ReturnType<typeof restore>>) {
+/** Use the durable context's operation and revision brands throughout recovery. */
+type Restored = Effect.Success<ReturnType<typeof restore>>;
+
+/** Return outstanding work and rebuild pins and artifact requests from restored state. */
+function project(plan: Resume, state: Restored) {
   const { outstanding, records } = current(state);
+
   const { instruction, decisions, work, criteria } = state.input;
-  const results = records.map(({ operation, criterion, outcome }) => ({
+
+  /** Return this record's operation, criterion, and outcome for the handoff. */
+  function handoffOperationSummary({
     operation,
     criterion,
     outcome,
-  }));
-  const pins = [
-    { id: "instruction", text: instruction },
-    { id: "handoff", text: JSON.stringify({ decisions, work, criteria, outstanding, results }) },
-  ];
-  const needs = records.map(({ operation, ref }) => ({
-    kind: "artifact" as const,
-    id: operation,
-    ref,
-    required: true,
-  }));
+  }: NonNullable<typeof records>[number]) {
+    return {
+      operation,
+      criterion,
+      outcome,
+    };
+  }
 
-  return { outstanding, plan: { ...plan, pins: () => pins, needs } };
+  /** Collect operations, criteria, and outcomes from current records for the handoff. */
+  function summarizeHandoffOutcomes() {
+    return records.map(handoffOperationSummary);
+  }
+
+  const results = summarizeHandoffOutcomes();
+
+  const pins = [
+    {
+      id: "instruction",
+      text: instruction,
+    },
+    {
+      id: "handoff",
+      text: JSON.stringify({
+        decisions,
+        work,
+        criteria,
+        outstanding,
+        results,
+      }),
+    },
+  ];
+
+  /** Use the operation as the mandatory artifact request's identifier and retain its reference. */
+  function requiredArtifactRequest({ operation, ref }: NonNullable<typeof records>[number]) {
+    return {
+      kind: "artifact" as const,
+      id: operation,
+      ref,
+      required: true,
+    };
+  }
+
+  /** Create mandatory artifact requests for all current operation records. */
+  function collectRequiredArtifactRequests() {
+    return records.map(requiredArtifactRequest);
+  }
+
+  const needs = collectRequiredArtifactRequests();
+
+  return {
+    outstanding,
+    plan: {
+      ...plan,
+      /** Return the instruction and handoff pins from restored state. */
+      pins: () => pins,
+      needs,
+    },
+  };
+}
+
+/** Keep the version fence and operation to reconcile before dispatch. */
+function pendingOperation(
+  version: number,
+  operation: NonNullable<Restored["pending"]>["operation"],
+) {
+  return {
+    ready: false as const,
+    version,
+    reason: "Reconcile",
+    operation,
+  };
+}
+
+/** A version change invalidates both the dispatch fence and any operation to reconcile. */
+type StalePacket = {
+  /** A packet from an earlier version cannot be dispatched. */
+  ready: false;
+  /** Report why the assembled packet was discarded. */
+  reason: string;
+  /** Supply no operation from stale context. */
+  operation?: never;
+  /** Withhold the unusable version fence. */
+  version?: never;
+};
+
+/** Discard a packet assembled across different context versions. */
+function stalePacket(): StalePacket {
+  return {
+    ready: false,
+    reason: "Stale",
+  };
+}
+
+/** A complete packet that fits its authorized budget. */
+type AssembledPacket = Extract<
+  Effect.Success<ReturnType<typeof assemble>>,
+  {
+    /** Exclude assembly failures and missing evidence. */
+    ready: true;
+  }
+>;
+
+/** Bind the rebuilt packet to durable state that the dispatcher must recheck. */
+type RecoveredContext = AssembledPacket & {
+  /** Fence the next dispatch against concurrent context changes. */
+  version: number;
+  /** Identify the source revision used to build the packet. */
+  revision: Restored["revision"];
+  /** Retain unsatisfied work from the current handoff. */
+  outstanding: ReturnType<typeof project>["outstanding"];
+  /** A dispatchable packet has no blocking reason. */
+  reason?: never;
+  /** Reconciliation has already finished for this version. */
+  operation?: never;
+};
+
+/** Keep the dispatch fence and outstanding work with the authorized context. */
+function recoveredContext(
+  result: AssembledPacket,
+  version: number,
+  revision: Restored["revision"],
+  outstanding: ReturnType<typeof project>["outstanding"],
+): RecoveredContext {
+  return {
+    ...result,
+    version,
+    revision,
+    outstanding,
+  };
 }
 
 /** Rebuild from durable inputs. The dispatcher must fence the returned context version. */
 export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, provider?: Provider) {
+  const read = createHistoryReader(allow);
+
+  /** Rebuild the session unless operations await reconciliation, assembly fails, or the version changes. */
   return Effect.gen(function* () {
-    const state = yield* restore(plan.scope, allow);
+    const state = yield* read(plan.scope);
+
     const { version, revision, pending } = state;
-    if (pending)
-      return { ready: false as const, version, reason: "Reconcile", operation: pending.operation };
+    if (pending) {
+      return pendingOperation(version, pending.operation);
+    }
 
     const packet = project(plan, state);
+
     const result = yield* assemble(packet.plan, access, provider);
-    if (!result.ready) return result;
+    if (!result.ready) {
+      return result;
+    }
 
-    const latest = yield* restore(plan.scope, allow);
-    if (latest.version !== version) return { ready: false as const, reason: "Stale" };
+    // A correction or a revoked role during assembly makes the earlier packet unsafe to dispatch.
+    const latest = yield* read(plan.scope);
+    if (latest.version !== version) {
+      return stalePacket();
+    }
 
-    return { ...result, version, revision, outstanding: packet.outstanding };
+    return recoveredContext(result, version, revision, packet.outstanding);
   });
 }

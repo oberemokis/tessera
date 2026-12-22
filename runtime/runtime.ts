@@ -8,70 +8,170 @@ import {
   StageId,
 } from "../core/vocabulary.ts";
 
+/** Supply a name containing at least one non-whitespace character. */
 const name = S.String.check(S.isPattern(/\S/u));
 
 /** Stable operation and assigned workspace, independent of the connected ADE client. */
 export const Target = S.Struct({
+  /** Supply a project identifier that meets the command's requirements. */
   projectId: Command.members[0].fields.projectId,
+
+  /** Identify the run that contains the target operation. */
   runId: RunId,
+
+  /** Identify the execution associated with the target operation. */
   executionId: ExecutionId,
+
+  /** Identify the stage containing the target operation. */
   stageId: StageId,
+
+  /** Identify the stage attempt for this operation. */
   attemptId: AttemptId,
+
+  /** Supply the operation's stable identifier across client connections. */
   operationId: OperationId,
+
+  /** Supply the nonblank name of the operation's assigned workspace. */
   workspace: name,
+
+  /** Supply a nonblank snapshot name for the target. */
   snapshot: name,
 });
+
+/** Identify the operation, workspace, and snapshot independently of the connected client. */
 export type Target = typeof Target.Type;
 
+/** Supply a finite cost of zero or more. */
 const cost = S.Finite.check(S.isGreaterThanOrEqualTo(0));
+
+/** Supply a positive integer for an enforceable resource limit. */
 const positive = S.Int.check(S.isGreaterThan(0));
+
+/** Supply a nonnegative integer for an estimated resource quantity. */
 const count = S.Int.check(S.isGreaterThanOrEqualTo(0));
 
+/** Build optional resource limits using finite nonnegative costs and the supplied integer constraint. */
 function limits(value: typeof positive) {
   return S.Struct({
+    /** Optionally specify a finite, nonnegative cost ceiling or estimate. */
     cost: S.optionalKey(cost),
+
+    /** Optionally supply a positive token limit or a nonnegative token estimate. */
     tokens: S.optionalKey(value),
+
+    /** Optionally supply a positive call limit or a nonnegative call estimate. */
     calls: S.optionalKey(value),
+
+    /** Specify whole provider time units: a positive limit or a nonnegative estimate. */
     duration: S.optionalKey(value),
+
+    /** Optionally supply a positive concurrency limit or a nonnegative concurrency estimate. */
     concurrency: S.optionalKey(value),
   });
 }
 
 /** Only include limits the adapter can enforce at or below the requested value. */
 export const Hard = limits(positive);
+
+/** Supply a list of nonblank capability names. */
 export const Names = S.Array(name);
-export const Phase = S.Literals(["entry", "resume"]);
+
+/** Specify whether the probe concerns starting or resuming work. */
+export const Phase = S.Literals([
+  /** Select initial entry when probing support for starting work. */
+  "entry",
+  /** Select resumption when probing support for continuing existing work. */
+  "resume",
+]);
 
 /** A fresh, normalized probe result for one target. Estimates are advisory. */
 export const Offer = S.Struct({
+  /** Receive the operation, workspace, and snapshot the offer covers. */
   target: Target,
+
+  /** Receive the phase the runtime evaluated for this target. */
   phase: Phase,
+
+  /** Receive the names of capabilities the runtime currently offers. */
   capabilities: Names,
+
+  /** Receive only limits the adapter can enforce at or below requested values. */
   hard: Hard,
+
+  /** Receive optional advisory resource estimates that may include zero. */
   estimates: limits(count),
 });
+
+/** Receive current capabilities, enforceable limits, and advisory estimates for one target and phase. */
 export type Offer = typeof Offer.Type;
 
 /** Stable failure codes. Unknown submission outcomes require reconciliation. */
 export class RuntimeFailure extends Data.TaggedError("RuntimeFailure")<{
-  readonly reason: "Unavailable" | "Denied" | "UnknownOutcome" | "InvalidReport" | "InvalidStage";
+  /** Receive a stable failure reason: unavailability, denial, uncertain submission, invalid report, or invalid stage. */
+  readonly reason:
+    /** The runtime cannot provide the requested service. */
+    | "Unavailable"
+    /** The runtime denies permission for the requested operation. */
+    | "Denied"
+    /** The submission outcome remains unknown and requires reconciliation. */
+    | "UnknownOutcome"
+    /** The runtime flags the operation report as invalid. */
+    | "InvalidReport"
+    /** The runtime flags the requested stage as invalid. */
+    | "InvalidStage";
 }> {}
 
+/** A runtime call yields a value or signals a runtime failure. */
 type Call<A> = Effect.Effect<A, RuntimeFailure>;
-type Work = { readonly target: Target; readonly session: string };
+
+/** Supply a target and its external session identifier. */
+type Work = {
+  /** Supply the target identifying the operation, workspace, and snapshot. */
+  readonly target: Target;
+  /** Supply the opaque session identifier from the external service. */
+  readonly session: string;
+};
+
+/** Supply a target, session, payload, actual ceilings, and enabled capabilities. */
 type Submission = Work & {
+  /** Supply the text payload for the authorized operation. */
   readonly payload: string;
+
+  /** Specify the actual resource ceilings the adapter must enforce. */
   readonly hard: typeof Hard.Type;
+
+  /** List the capabilities to enable for this submission. */
   readonly enabled: readonly string[];
 };
+
+/** Receive an operation state, with a reference only for completed work. */
 type ObservationResult =
-  | { state: "unknown" | "running" | "cancelled" | "failed" }
-  | { state: "completed"; reference: string };
+  /** Receive no completion reference for unknown, running, cancelled, or failed work. */
+  | {
+      /** The status distinguishes unknown, running, cancelled, and failed operations. */
+      state:
+        /** The observer cannot determine the operation's current state. */
+        | "unknown"
+        /** The operation continues to run in its session. */
+        | "running"
+        /** The observer reports cancellation, not merely a request to cancel. */
+        | "cancelled"
+        /** The observer reports that the operation failed. */
+        | "failed";
+    }
+  /** Receive a completion reference alongside the successful operation state. */
+  | {
+      /** The runtime reports that the operation finished successfully. */
+      state: "completed";
+      /** Receive a text reference for the completed operation. */
+      reference: string;
+    };
 
 /** Probe current support without creating a session or submitting work. */
 export class AgentRuntime extends Context.Service<
   AgentRuntime,
   {
+    /** Probe current support for a target and phase without creating sessions or submitting work. */
     readonly probe: (target: Target, phase: typeof Phase.Type) => Call<Offer>;
   }
 >()("tessera/AgentRuntime") {}
@@ -80,8 +180,16 @@ export class AgentRuntime extends Context.Service<
 export class Sessions extends Context.Service<
   Sessions,
   {
+    /** Create a session for the target and receive its opaque identifier. */
     readonly create: (target: Target) => Call<string>;
-    readonly locate: (target: Target) => Call<string | undefined>;
+
+    /** Look up the target's session without inferring operation absence from lookup failure. */
+    readonly locate: (target: Target) => Call<
+      /** Receive the opaque identifier of the target's existing session. */
+      | string
+      /** A missing session identifier does not establish that the operation is absent. */
+      | undefined
+    >;
   }
 >()("tessera/Sessions") {}
 
@@ -89,6 +197,7 @@ export class Sessions extends Context.Service<
 export class Dispatch extends Context.Service<
   Dispatch,
   {
+    /** Submit authorized work with enforceable ceilings; acceptance does not establish completion. */
     readonly submit: (request: Submission) => Call<void>;
   }
 >()("tessera/Dispatch") {}
@@ -97,6 +206,7 @@ export class Dispatch extends Context.Service<
 export class Observation extends Context.Service<
   Observation,
   {
+    /** Read work status without taking ownership or advancing the harness. */
     readonly observe: (work: Work) => Call<ObservationResult>;
   }
 >()("tessera/Observation") {}
@@ -105,7 +215,13 @@ export class Observation extends Context.Service<
 export class Cancellation extends Context.Service<
   Cancellation,
   {
-    readonly cancel: (work: Work) => Call<"requested" | "confirmed">;
+    /** Request cancellation and distinguish a request acknowledgement from confirmed cancellation. */
+    readonly cancel: (work: Work) => Call<
+      /** The runtime acknowledges the cancellation request without confirming termination. */
+      | "requested"
+      /** The runtime confirms cancellation of the specified work. */
+      | "confirmed"
+    >;
   }
 >()("tessera/Cancellation") {}
 
@@ -113,6 +229,15 @@ export class Cancellation extends Context.Service<
 export class Reconciliation extends Context.Service<
   Reconciliation,
   {
-    readonly reconcile: (work: Work) => Call<ObservationResult | { state: "absent" }>;
+    /** Receive an observation or authoritative confirmation that the operation is absent. */
+    readonly reconcile: (work: Work) => Call<
+      /** Receive the observed operation state, including a reference upon completion. */
+      | ObservationResult
+      /** An authoritative lookup establishes that the operation does not exist. */
+      | {
+          /** Only an authoritative operation lookup can report absence. */
+          state: "absent";
+        }
+    >;
   }
 >()("tessera/Reconciliation") {}

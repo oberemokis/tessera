@@ -5,15 +5,28 @@ import type { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
-import { control, initial, listen, owner, session, setup, start } from "./local-api-fixture.ts";
+import {
+  control,
+  initial,
+  listen,
+  owner,
+  approverSession,
+  setup,
+  start,
+} from "./local-api-fixture.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 
 const project = ["--project", start.projectId];
+
 const task = [...project, "--task", start.taskId];
+
 const run = [...project, "--run", start.runId];
+
 const execution = [...run, "--execution", start.executionId];
+
 const operator = ["--actor", start.actorId];
+
 const begin = [
   "start",
   ...execution,
@@ -26,21 +39,39 @@ const begin = [
   "guided",
 ];
 
+/** Verify the exit code and diagnostics with no signal or extra output. */
 const stopped = Effect.fn(function* (
   child: Effect.Success<ReturnType<typeof terminal>>,
   code: number,
   error?: string,
 ) {
-  expect(yield* child.remaining).toEqual([]);
-  expect(yield* child.exit).toEqual({
+  /** The command produces no additional lines of output. */
+  function expectNoExtraOutput(observed: readonly string[], expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectNoExtraOutput(yield* child.remaining, []);
+
+  /** The command exits with the specified code, no signal, and optional JSON error. */
+  function expectExitCodeAndError(observed: CliExit, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectExitCodeAndError(yield* child.exit, {
     code,
     signal: null,
-    stderr: error ? JSON.stringify({ error }) + "\n" : "",
+    stderr: error
+      ? JSON.stringify({
+          error,
+        }) + "\n"
+      : "",
   });
 });
 
+/** Run the command, verify its exit, and return its first output on success. */
 const invoke = Effect.fn(function* (server: Connection, args: string[], code = 0, error?: string) {
   const child = yield* terminal(server, args);
+
   const output = code === 0 ? yield* child.next : undefined;
 
   yield* stopped(child, code, error);
@@ -48,93 +79,217 @@ const invoke = Effect.fn(function* (server: Connection, args: string[], code = 0
   return output;
 });
 
+/** Construct a missing socket path using a random pipe name on Windows. */
 function missingSocket(path: string) {
-  if (process.platform === "win32") return "\\\\.\\pipe\\tessera-" + randomUUID();
+  if (process.platform === "win32") {
+    return "\\\\.\\pipe\\tessera-" + randomUUID();
+  }
 
   return join(dirname(path), "x", basename(path));
 }
 
+/** Verify IPC resolves guided settings without TCP fallback and rejects unknown profiles. */
 const verifySelection = Effect.gen(function* () {
   const { server } = yield* listen(yield* setup);
-  const ipc = { ...server, socket: server.path };
+
+  const ipc = {
+    ...server,
+    socket: server.path,
+  };
+
   const config = ["config", ...task, "--profile"];
 
-  expect(yield* invoke(ipc, [...config, "guided"])).toEqual({
+  /** Guided settings include sequential orchestration, a two-attempt limit, tracked checks, and initial response length. */
+  function expectGuidedProfileSettings(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectGuidedProfileSettings(yield* invoke(ipc, [...config, "guided"]), {
     profile: "guided",
-    orchestrator: { use: "standard:orchestrator/sequential", maxAttempts: 2 },
+    orchestrator: {
+      use: "standard:orchestrator/sequential",
+      maxAttempts: 2,
+    },
     checks: ["tracked"],
     responseLength: initial.snapshot.values["output.responseLength"],
   });
 
-  const absent = { ...server, socket: missingSocket(server.path) };
+  const absent = {
+    ...server,
+    socket: missingSocket(server.path),
+  };
+
   yield* invoke(absent, [...config, "guided"], 1, "unavailable");
 
   yield* invoke(server, [...config, "unknown"], 4, "missing");
+
   yield* invoke(server, [...begin.slice(0, -1), "unknown"], 4, "missing");
 });
 
+/** Verify explicit help succeeds and false-valued help options fail without starting execution. */
 const verifyHelp = Effect.gen(function* () {
   const { server } = yield* listen(yield* setup);
+
   const requested = yield* terminal(server, ["start", "--help"]);
 
-  expect((yield* requested.remaining).join("\n")).toContain("tessera start");
-  expect(yield* requested.exit).toEqual({ code: 0, signal: null, stderr: "" });
+  /** The help text names the Tessera start command. */
+  function expectStartHelpUsage(observed: string, expected: string) {
+    expect(observed).toContain(expected);
+  }
+
+  expectStartHelpUsage((yield* requested.remaining).join("\n"), "tessera start");
+
+  /** Start help exits with code zero, no signal, and no error output. */
+  function expectCleanHelpExit(observed: CliExit, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectCleanHelpExit(yield* requested.exit, {
+    code: 0,
+    signal: null,
+    stderr: "",
+  });
 
   yield* invoke(server, ["start", "--no-help"], 2, "invalid");
+
   yield* invoke(server, [...begin, "--help=false"], 2, "invalid");
+
   yield* invoke(server, [...begin, "-h", "0"], 2, "invalid");
 });
 
+/** Verify start reports invalid input when the request body exceeds 64 KiB. */
 const verifyRequestLimit = Effect.gen(function* () {
   const { server } = yield* listen(yield* setup);
 
   // Exceed the API's 64 KiB body limit without exceeding the Windows command line limit.
   const profile = "界".repeat(22000);
+
   yield* invoke(server, [...begin.slice(0, -1), profile], 2, "invalid");
 });
 
+/** Verify malformed arguments and endpoints fail validation while stale credentials fail authentication. */
 const verifySession = Effect.gen(function* () {
   const { server } = yield* listen(yield* setup);
 
   yield* invoke(server, ["start", ...execution], 2, "invalid");
-  yield* invoke(server, ["status", ...run, "--execution", "../plan"], 2, "invalid");
-  yield* invoke({ ...server, origin: server.origin + "/unexpected" }, begin, 2, "invalid");
-  yield* invoke({ ...server, socket: "" }, begin, 2, "invalid");
 
-  const stale = { ...server };
+  yield* invoke(server, ["status", ...run, "--execution", "../plan"], 2, "invalid");
+
+  yield* invoke(
+    {
+      ...server,
+      origin: server.origin + "/unexpected",
+    },
+    begin,
+    2,
+    "invalid",
+  );
+
+  yield* invoke(
+    {
+      ...server,
+      socket: "",
+    },
+    begin,
+    2,
+    "invalid",
+  );
+
+  const stale = {
+    ...server,
+  };
+
   yield* server.rotate();
+
   yield* invoke(stale, ["config", ...task], 3, "unauthorized");
 });
 
+/** Callers receive the local server connection and API methods after startup succeeds. */
 type Api = Effect.Success<ReturnType<typeof listen>>;
 
+/** Exit status and diagnostics collected after the CLI closes its output. */
+type CliExit = Effect.Success<Effect.Success<ReturnType<typeof terminal>>["exit"]>;
+
+/** Recover a lost start receipt, verify the run sequence, and return the original ticket. */
 const recoverStart = Effect.fn(function* (api: Api) {
   const relay = yield* interruptedConnection(api.server);
+
   const receipt = yield* invoke(relay, begin);
 
-  expect(relay.lostReceipt()).toBe(true);
+  /** The relay confirms that the first start receipt never reached the client. */
+  function expectLostStartReceipt(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
 
-  const original = yield* api.start({ payload: { ...start, profile: "guided" } });
-  expect(receipt).toEqual(original);
+  expectLostStartReceipt(relay.lostReceipt(), true);
+
+  const original = yield* api.start({
+    payload: {
+      ...start,
+      profile: "guided",
+    },
+  });
+
+  /** The recovered CLI receipt matches the API receipt for the same start request. */
+  function expectOriginalStartReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectOriginalStartReceipt(receipt, original);
 
   const runKey = Struct.pick(start, ["projectId", "runId"]);
-  expect((yield* api.snapshot({ params: runKey })).sequence).toBe(2);
+
+  /** The run stays at sequence 2 after the repeated start request. */
+  function expectUnchangedRunSequence(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+
+  expectUnchangedRunSequence(
+    (yield* api.snapshot({
+      params: runKey,
+    })).sequence,
+    2,
+  );
 
   return original.ticket;
 });
 
+/** Verify the operator sees waiting status and the lead sees the guided plan. */
 const inspect = Effect.fn(function* (api: Api, lead: Api, ticket: Ticket) {
-  expect(yield* invoke(api.server, ["status", ...execution])).toEqual({
+  /** The status command returns the original ticket, waiting phase, and no evidence. */
+  function expectWaitingExecution(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectWaitingExecution(yield* invoke(api.server, ["status", ...execution]), {
     ticket,
     phase: "waiting",
     evidence: null,
   });
 
   const plan = yield* invoke(lead.server, ["plan", ...execution]);
-  expect(plan).toMatchObject({ ticket, plan: initial.plan, profile: "guided" });
+
+  /** The lead receives the original plan, matching ticket, and guided profile. */
+  function expectGuidedPlan(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  expectGuidedPlan(plan, {
+    ticket,
+    plan: initial.plan,
+    profile: "guided",
+  });
 });
 
-function decision(digest: string, action: "approve" | "reject") {
+/** Build the approver's decision command for the supplied digest at cursor 1. */
+function decision(
+  digest: string,
+  action:
+    /** The caller chooses to approve the frozen execution plan. */
+    | "approve"
+    /** The caller chooses to reject the frozen execution plan. */
+    | "reject",
+) {
   return [
     "decide",
     ...execution,
@@ -151,16 +306,31 @@ function decision(digest: string, action: "approve" | "reject") {
   ];
 }
 
+/** Verify the operator cannot approve, then return the lead's approval receipt. */
 const approve = Effect.fn(function* (api: Api, lead: Api, ticket: Ticket) {
   const args = decision(ticket.digest, "approve");
+
   yield* invoke(api.server, args, 3, "forbidden");
 
   const receipt = yield* invoke(lead.server, args);
-  expect(receipt).toEqual({ requestId: "REQUEST-decision", ticket: { ...ticket, cursor: 2 } });
+
+  /** The approval receipt carries the decision request ID and ticket at cursor 2. */
+  function expectApprovalReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectApprovalReceipt(receipt, {
+    requestId: "REQUEST-decision",
+    ticket: {
+      ...ticket,
+      cursor: 2,
+    },
+  });
 
   return receipt;
 });
 
+/** Verify cancellation rejects cursor 1, accepts cursor 2, and leaves the execution cancelled. */
 const cancel = Effect.fn(function* (api: Api, ticket: Ticket) {
   const args = [
     "cancel",
@@ -174,39 +344,97 @@ const cancel = Effect.fn(function* (api: Api, ticket: Ticket) {
   ];
 
   yield* invoke(api.server, [...args, "1"], 5, "version");
-  expect(yield* invoke(api.server, [...args, "2"])).toEqual({
+
+  /** Cancellation at cursor 2 returns the stop request ID and ticket at cursor 3. */
+  function expectCancellationReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectCancellationReceipt(yield* invoke(api.server, [...args, "2"]), {
     requestId: "REQUEST-stop",
-    ticket: { ...ticket, cursor: 3 },
+    ticket: {
+      ...ticket,
+      cursor: 3,
+    },
   });
 
   const params = Struct.pick(start, ["projectId", "runId", "executionId"]);
-  expect((yield* api.status({ params })).phase).toBe("cancelled");
+
+  /** The status API reports the execution as cancelled. */
+  function expectCancelledExecution(observed: string, expected: string) {
+    expect(observed).toBe(expected);
+  }
+
+  expectCancelledExecution(
+    (yield* api.status({
+      params,
+    })).phase,
+    "cancelled",
+  );
 });
 
+/** Verify start recovery, approval permissions, cancellation cursors, and decision retries after cancellation. */
 const verifyCommands = Effect.gen(function* () {
   const api = yield* listen(yield* setup);
-  const lead = yield* listen(yield* session(true));
+
+  const lead = yield* listen(yield* approverSession());
+
   const ticket = yield* recoverStart(api);
 
   yield* inspect(api, lead, ticket);
+
   const approved = yield* approve(api, lead, ticket);
+
   yield* cancel(api, ticket);
 
   // The original approval receipt survives cancellation. A changed action is not a retry.
-  expect(yield* invoke(lead.server, decision(ticket.digest, "approve"))).toEqual(approved);
+
+  /** Repeating the approval after cancellation returns the original approval receipt. */
+  function expectOriginalApprovalReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectOriginalApprovalReceipt(
+    yield* invoke(lead.server, decision(ticket.digest, "approve")),
+    approved,
+  );
+
   yield* invoke(lead.server, decision(ticket.digest, "reject"), 5, "request");
 });
 
+/** Verify plan rejection returns an updated ticket and marks the execution as failed. */
 const verifyRejection = Effect.gen(function* () {
   const api = yield* listen(yield* setup);
-  const lead = yield* listen(yield* session(true));
-  const { ticket } = yield* api.start({ payload: start });
+
+  const lead = yield* listen(yield* approverSession());
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
 
   const rejection = yield* invoke(lead.server, decision(ticket.digest, "reject"));
-  const rejected = { ...ticket, cursor: 2 };
-  expect(rejection).toEqual({ requestId: "REQUEST-decision", ticket: rejected });
 
-  expect(yield* invoke(api.server, ["status", ...execution])).toEqual({
+  const rejected = {
+    ...ticket,
+    cursor: 2,
+  };
+
+  /** The rejection receipt carries the decision request ID and ticket at cursor 2. */
+  function expectRejectionReceipt(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectRejectionReceipt(rejection, {
+    requestId: "REQUEST-decision",
+    ticket: rejected,
+  });
+
+  /** The operator sees the rejection ticket, failed status, and no evidence. */
+  function expectFailedExecution(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectFailedExecution(yield* invoke(api.server, ["status", ...execution]), {
     ticket: rejected,
     phase: "failed",
     evidence: null,
@@ -214,7 +442,9 @@ const verifyRejection = Effect.gen(function* () {
 });
 
 const watch = ["watch", ...run];
+
 const id = "PROJECT-a:RUN-guided:2";
+
 const cancelled = {
   event: "progress",
   id: "PROJECT-a:RUN-guided:3",
@@ -228,109 +458,230 @@ const cancelled = {
   },
 };
 
+/** Verify watch reconnects once, supports explicit resumption, and stops when credentials rotate. */
 const verifyWatch = Effect.gen(function* () {
   const api = yield* listen(yield* setup);
-  const { ticket } = yield* api.start({ payload: start });
+
+  const { ticket } = yield* api.start({
+    payload: start,
+  });
+
   const relay = yield* interruptedConnection(api.server);
+
   const stream = yield* terminal(relay, watch);
 
-  expect(yield* stream.next).toMatchObject({ event: "snapshot", id, data: { sequence: 2 } });
+  /** The initial snapshot and its event ID both identify run sequence 2. */
+  function expectInitialWatchSnapshot(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  expectInitialWatchSnapshot(yield* stream.next, {
+    event: "snapshot",
+    id,
+    data: {
+      sequence: 2,
+    },
+  });
+
   relay.cut();
 
   // An attachment at the last printed ID is ready, not a second snapshot.
-  expect(yield* stream.next).toEqual({ event: "ready", data: {} });
-  yield* api.control({ payload: control(ticket, "cancel") });
-  expect(yield* stream.next).toEqual(cancelled);
+
+  /** The reconnected stream signals readiness instead of repeating the snapshot. */
+  function expectReadyAfterReconnect(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectReadyAfterReconnect(yield* stream.next, {
+    event: "ready",
+    data: {},
+  });
+
+  yield* api.control({
+    payload: control(ticket, "cancel"),
+  });
+
+  /** The reconnected watch emits a cancellation progress event at sequence 3. */
+  function expectLiveCancellationEvent(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectLiveCancellationEvent(yield* stream.next, cancelled);
 
   // The automatic reconnect budget has already been spent.
   yield* api.server.rotate();
+
   yield* stopped(stream, 1, "unavailable");
 
   const resumed = yield* terminal(api.server, [...watch, "--after", id]);
-  expect(yield* resumed.next).toEqual(cancelled);
+
+  /** The resumed watch first replays the cancellation event at sequence 3. */
+  function expectReplayedCancellationEvent(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectReplayedCancellationEvent(yield* resumed.next, cancelled);
 
   yield* api.server.rotate();
+
   yield* stopped(resumed, 3, "unauthorized");
 });
 
+/** Verify watch rejects foreign or future cursors and requires permission for valid ones. */
 const verifyResumeGuards = Effect.gen(function* () {
   const binding = yield* setup;
+
   const api = yield* listen(binding);
-  const denied = yield* listen({ ...binding, allow: () => false });
-  yield* api.start({ payload: start });
+
+  const denied = yield* listen({
+    ...binding,
+    /** Deny every permission request on this local API server. */
+    allow: () => false,
+  });
+
+  yield* api.start({
+    payload: start,
+  });
 
   const after = [...watch, "--after"];
+
   yield* invoke(api.server, [...after, "PROJECT-a:RUN-other:2"], 2, "invalid");
+
   yield* invoke(api.server, [...after, "PROJECT-a:RUN-guided:3"], 2, "invalid");
+
   yield* invoke(denied.server, [...after, id], 3, "forbidden");
 });
 
+/** Verify authorized readers receive Base64 evidence while the lead gets a missing response. */
 const verifyEvidence = Effect.gen(function* () {
   const { server } = yield* listen(yield* setup);
-  const lead = yield* listen(yield* session(true));
+
+  const lead = yield* listen(yield* approverSession());
+
   const { digest, ownerId } = yield* storeArtifact(owner, Uint8Array.of(0, 1, 255, 128), 60);
+
   const evidence = ["evidence", ...project, "--owner", ownerId, "--digest", digest];
 
-  expect(yield* invoke(server, evidence)).toEqual({ ownerId, digest, base64: "AAH/gA==" });
+  /** The authorized reader receives the owner ID, digest, and Base64-encoded artifact bytes. */
+  function expectEncodedEvidence(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
+  }
+
+  expectEncodedEvidence(yield* invoke(server, evidence), {
+    ownerId,
+    digest,
+    base64: "AAH/gA==",
+  });
+
   yield* invoke(lead.server, evidence, 4, "missing");
 });
 
-postgresSuite("Terminal commands over the local API", ({ database }) => {
-  function check<E>(program: Effect.Effect<void, E, SqlClient.SqlClient | Scope.Scope>) {
-    return database().runPromise(Effect.scoped(program));
-  }
+postgresSuite(
+  "Terminal commands over the local API",
+  /** Terminal commands resolve profiles, control executions, stream progress, and retrieve evidence locally. */
+  function exerciseLocalApiCommands({ database }) {
+    /** Run the scoped test with the database and return its completion promise. */
+    function check<E>(
+      program: Effect.Effect<
+        void,
+        E,
+        /** The database runtime supplies a SQL client for test queries. */
+        | SqlClient.SqlClient
+        /** The test runner supplies a scope for releasing resources when the program finishes. */
+        | Scope.Scope
+      >,
+    ) {
+      return database().runPromise(Effect.scoped(program));
+    }
 
-  test(
-    "resolve the selected profile over IPC without falling back to TCP",
-    () => check(verifySelection),
-    30000,
-  );
+    test(
+      "resolve the selected profile over IPC without falling back to TCP",
 
-  test(
-    "show help only on request and reject false-valued help without running start",
-    () => check(verifyHelp),
-    15000,
-  );
+      /** The CLI resolves the selected profile over IPC without falling back to TCP. */
+      function resolveProfileOverIpc() {
+        return check(verifySelection);
+      },
+      30000,
+    );
 
-  test(
-    "classify an oversized start payload as invalid input",
-    () => check(verifyRequestLimit),
-    15000,
-  );
+    test(
+      "show help only on request and reject false-valued help without running start",
 
-  test(
-    "reject invalid local settings, unsafe arguments and stale credentials",
-    () => check(verifySession),
-    20000,
-  );
+      /** Explicit help shows start usage, while false-valued help flags fail without starting execution. */
+      function rejectFalseHelpFlags() {
+        return check(verifyHelp);
+      },
+      15000,
+    );
 
-  test(
-    "recover a lost receipt and apply only authorized decisions and current cancellations",
-    () => check(verifyCommands),
-    30000,
-  );
+    test(
+      "classify an oversized start payload as invalid input",
 
-  test(
-    "reject the frozen plan and return the terminal ticket to the operator",
-    () => check(verifyRejection),
-    15000,
-  );
+      /** The CLI reports invalid input and exits with code 2 for oversized start requests. */
+      function rejectOversizedStartRequest() {
+        return check(verifyRequestLimit);
+      },
+      15000,
+    );
 
-  test(
-    "resume JSON Lines from the last written ID and stop on credential loss",
-    () => check(verifyWatch),
-    20000,
-  );
+    test(
+      "reject invalid local settings, unsafe arguments and stale credentials",
 
-  test(
-    "reject foreign and future cursors and require permission even with a valid ID",
-    () => check(verifyResumeGuards),
-    15000,
-  );
+      /** The CLI rejects invalid connection settings, unsafe arguments, and stale credentials. */
+      function rejectInvalidLocalSessions() {
+        return check(verifySession);
+      },
+      20000,
+    );
 
-  test(
-    "return binary evidence as JSON only to its authorized reader",
-    () => check(verifyEvidence),
-    15000,
-  );
-});
+    test(
+      "recover a lost receipt and apply only authorized decisions and current cancellations",
+
+      /** The CLI recovers lost start receipts, restricts approvals, and rejects stale cancellation requests. */
+      function recoverStartAndEnforcePermissions() {
+        return check(verifyCommands);
+      },
+      30000,
+    );
+
+    test(
+      "reject the frozen plan and return the terminal ticket to the operator",
+
+      /** After plan rejection, the operator sees failed status and the final ticket. */
+      function rejectFrozenPlan() {
+        return check(verifyRejection);
+      },
+      15000,
+    );
+
+    test(
+      "resume JSON Lines from the last written ID and stop on credential loss",
+
+      /** Watch resumes JSON Lines after the last printed ID and stops on credential loss. */
+      function resumeWatchAfterInterruption() {
+        return check(verifyWatch);
+      },
+      20000,
+    );
+
+    test(
+      "reject foreign and future cursors and require permission even with a valid ID",
+
+      /** Watch rejects foreign and future cursors and requires permission even for valid IDs. */
+      function enforceWatchResumePermissions() {
+        return check(verifyResumeGuards);
+      },
+      15000,
+    );
+
+    test(
+      "return binary evidence as JSON only to its authorized reader",
+
+      /** Only the authorized reader receives binary evidence as Base64 inside JSON. */
+      function restrictBinaryEvidenceAccess() {
+        return check(verifyEvidence);
+      },
+      15000,
+    );
+  },
+);

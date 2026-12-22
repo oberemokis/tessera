@@ -93,14 +93,8 @@ function useInstallation(sql: SqlClient.SqlClient) {
     }
   }
 
-  /** Check the journal and the application table inventory without creating missing objects. */
-  function* verify() {
-    const count = yield* readHistory();
-
-    if (count !== journal.length) {
-      return yield* Effect.fail("version");
-    }
-
+  /** Check the live table inventory and the operation read grant without writing. */
+  function* requireTables() {
     const found = yield* sql`
       select tablename from pg_tables
       where schemaname = 'public' and ${sql.in("tablename", tables)}`;
@@ -113,14 +107,29 @@ function useInstallation(sql: SqlClient.SqlClient) {
     yield* sql`select read_grant from public.tessera_opencode limit 0`;
   }
 
+  /** Check the journal and the application table inventory without creating missing objects. */
+  function* verify() {
+    const count = yield* readHistory();
+
+    if (count !== journal.length) {
+      return yield* Effect.fail("version");
+    }
+
+    yield* requireTables();
+  }
+
   /** Install dependent tables only after the journal owns their foreign keys. */
   function* apply() {
     yield* migrate;
 
     yield* migrateGuided;
+
     yield* migrateHarness;
+
     yield* migrateOperations;
+
     yield* migrateContinuity;
+
     yield* migrateKnowledge;
 
     yield* verify();
@@ -131,9 +140,11 @@ function useInstallation(sql: SqlClient.SqlClient) {
     /** Keep the lock until the outer transaction commits or rolls back. */
     function* install() {
       yield* sql`set local lock_timeout = '5s'`;
+
       yield* sql`select pg_advisory_xact_lock(1952805747, 1)`;
 
       yield* requireTarget();
+
       yield* precondition;
 
       yield* apply();
@@ -145,9 +156,11 @@ function useInstallation(sql: SqlClient.SqlClient) {
   /** Even an accidental write during diagnostics must fail at the database boundary. */
   function* inspect() {
     yield* sql`set transaction read only`;
+
     yield* sql`set local lock_timeout = '5s'`;
 
     yield* requireTarget();
+
     yield* verify();
   }
 
@@ -161,6 +174,7 @@ function useInstallation(sql: SqlClient.SqlClient) {
 /** Select one explicit action; missing or misspelled arguments never request migration. */
 function* execute() {
   const sql = yield* SqlClient.SqlClient;
+
   const installation = useInstallation(sql);
 
   switch (process.argv[2]) {
@@ -178,9 +192,13 @@ function* execute() {
 /** Read the installation's connection fields without accepting a host override. */
 function readSettings() {
   return Config.all({
+    /** Read the PostgreSQL role name without falling back to the OS user. */
     username: Config.String("POSTGRES_USER"),
+    /** Select the database where installation metadata lives. */
     database: Config.String("POSTGRES_DB"),
+    /** Keep the role password redacted in diagnostics. */
     password: Config.Redacted("POSTGRES_PASSWORD"),
+    /** Use the configured PostgreSQL port; zero fails the completeness check. */
     port: Config.Port("POSTGRES_PORT"),
   }).parse(ConfigProvider.fromEnvRecord(process.env));
 }
@@ -209,9 +227,13 @@ function* main() {
   }
 
   const database = PgClient.layer({
+    /** Use only the validated role, database, password and port. */
     ...settings,
+    /** Restrict connections to the local IPv4 loopback interface. */
     host: "127.0.0.1",
+    /** Allow up to five seconds to establish a connection. */
     connectTimeout: "5 seconds",
+    /** Serialize installation work on a single connection. */
     maxConnections: 1,
   });
 
@@ -225,5 +247,6 @@ if (Exit.isSuccess(result)) {
   console.log("Tessera schema ready.");
 } else {
   console.error("Tessera schema unavailable.");
+
   process.exitCode = 1;
 }

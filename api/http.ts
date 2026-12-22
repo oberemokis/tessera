@@ -11,6 +11,7 @@ import {
   type Failure,
 } from "./operations.ts";
 
+/** Map denial, missing resources, and unavailability to HTTP 403, 404, and 503 respectively. */
 function response(error: Failure) {
   switch (error._tag) {
     case "Denied":
@@ -22,54 +23,123 @@ function response(error: Failure) {
   }
 }
 
+/** Preserve command conflicts and convert other failures to HTTP errors. */
 function commandResponse(error: CommandFailure) {
   return error._tag === "Conflict" ? error : response(error);
 }
 
-const handlers = HttpApiBuilder.group(ClientApi, "operations", (group) =>
-  Effect.gen(function* () {
-    const operations = yield* Operations;
+const handlers = HttpApiBuilder.group(
+  ClientApi,
+  "operations",
+  /** Build the HTTP operations group for commands, queries, and event streams. */
+  function prepareOperationsGroup(group) {
+    return Effect.gen(
+      /** Bind all nine HTTP endpoints to the same application operations service. */
+      function* bindOperationEndpoints() {
+        const operations = yield* Operations;
 
-    return group
-      .handle("start", ({ payload }) =>
-        operations.start(payload).pipe(Effect.mapError(commandResponse)),
-      )
-      .handle("control", ({ payload }) =>
-        operations.control(payload).pipe(Effect.mapError(commandResponse)),
-      )
-      .handle("decide", ({ payload }) =>
-        operations.decide(payload).pipe(Effect.mapError(commandResponse)),
-      )
-      .handle("snapshot", ({ params }) =>
-        operations.snapshot(params).pipe(Effect.mapError(response)),
-      )
-      .handle("events", ({ params, headers }) =>
-        operations
-          .events(params, headers["last-event-id"])
-          .pipe(
-            Effect.mapError((error) =>
-              error._tag === "InvalidCursor" ? new HttpApiError.BadRequest() : response(error),
-            ),
-          ),
-      )
-      .handle("status", ({ params }) => operations.status(params).pipe(Effect.mapError(response)))
-      .handle("plan", ({ params }) => operations.plan(params).pipe(Effect.mapError(response)))
-      .handle("configuration", ({ params, query }) =>
-        operations.configuration({ ...params, ...query }).pipe(Effect.mapError(response)),
-      )
-      .handle("artifact", ({ params }) =>
-        operations.artifact(params).pipe(Effect.mapError(response)),
-      );
-  }),
+        return group
+          .handle(
+            "start",
+            /** Submit the start request, preserving conflicts and translating other failures into HTTP errors. */
+            function startExecution({ payload }) {
+              return operations.start(payload).pipe(Effect.mapError(commandResponse));
+            },
+          )
+          .handle(
+            "control",
+            /** Request a pause, resume, or cancellation and preserve conflicts in HTTP responses. */
+            function applyExecutionControl({ payload }) {
+              return operations.control(payload).pipe(Effect.mapError(commandResponse));
+            },
+          )
+          .handle(
+            "decide",
+            /** Forward ticket approval or rejection and preserve conflicts in HTTP responses. */
+            function submitPlanDecision({ payload }) {
+              return operations.decide(payload).pipe(Effect.mapError(commandResponse));
+            },
+          )
+          .handle(
+            "snapshot",
+            /** Retrieve the requested snapshot and translate failures into HTTP errors. */
+            function fetchSnapshot({ params }) {
+              return operations.snapshot(params).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "events",
+            /** Stream run events using the last event ID header when supplied. */
+            function streamRunEvents({ params, headers }) {
+              /** Map invalid event cursors to HTTP 400 and preserve standard failure mappings. */
+              function mapEventStreamFailure(
+                error:
+                  /** Map service errors to their public HTTP status. */
+                  | Failure
+                  /** Reject a malformed progress cursor before streaming. */
+                  | {
+                      /** Malformed progress cursors are not service failures. */
+                      readonly _tag: "InvalidCursor";
+                    },
+              ) {
+                return error._tag === "InvalidCursor"
+                  ? new HttpApiError.BadRequest()
+                  : response(error);
+              }
+
+              return operations
+                .events(params, headers["last-event-id"])
+                .pipe(Effect.mapError(mapEventStreamFailure));
+            },
+          )
+          .handle(
+            "status",
+            /** Retrieve the execution status and translate failures into HTTP errors. */
+            function fetchExecutionStatus({ params }) {
+              return operations.status(params).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "plan",
+            /** Retrieve the frozen execution plan and translate failures into HTTP errors. */
+            function fetchExecutionPlan({ params }) {
+              return operations.plan(params).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "configuration",
+            /** Combine task path parameters and optional profile selection to retrieve the resolved configuration. */
+            function resolveTaskConfiguration({ params, query }) {
+              return operations
+                .configuration({
+                  ...params,
+                  ...query,
+                })
+                .pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "artifact",
+            /** Retrieve artifact bytes by project, owner, and digest, translating failures into HTTP errors. */
+            function fetchEvidenceBytes({ params }) {
+              return operations.artifact(params).pipe(Effect.mapError(response));
+            },
+          );
+      },
+    );
+  },
 );
 
 // Only serveLocal can invoke the handler. Its authentication step removes the secret header.
 const access = Layer.succeed(LocalAccess, {
+  /** Limit each authenticated local request body to 64 kibibytes. */
   localBearer: (operation) =>
     Effect.provideService(operation, HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(64)),
 });
 
-const routes = HttpApiBuilder.layer(ClientApi, { openapiPath: "/openapi.json" }).pipe(
+const routes = HttpApiBuilder.layer(ClientApi, {
+  openapiPath: "/openapi.json",
+}).pipe(
   Layer.provide(handlers),
   Layer.provide(access),
   Layer.provide(NodeHttpServer.layerHttpServices),
@@ -78,11 +148,16 @@ const routes = HttpApiBuilder.layer(ClientApi, { openapiPath: "/openapi.json" })
 /** Serve one set of application operations on both authenticated listeners in the caller's scope. */
 export const serveApi = Effect.fn(function* (settings: unknown) {
   const app = yield* HttpRouter.toHttpEffect(routes).pipe(
-    Effect.provideService(HttpRouter.RouterConfig, { maxParamLength: maxIdentifierLength }),
+    Effect.provideService(HttpRouter.RouterConfig, {
+      maxParamLength: maxIdentifierLength,
+    }),
   );
 
   const scope = yield* Effect.scope;
-  const handler = yield* NodeHttpServer.makeHandler(app, { scope });
+
+  const handler = yield* NodeHttpServer.makeHandler(app, {
+    scope,
+  });
 
   return yield* serveLocal(settings, handler);
 });

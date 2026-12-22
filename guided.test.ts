@@ -1,194 +1,163 @@
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Effect, Redacted, Schedule } from "effect";
-import { SqlClient } from "effect/sql";
+import { Effect, type Redacted, type Result, Schedule } from "effect";
+import { constant } from "effect/Function";
+
+import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
-import { Blocked, type Ticket } from "./core/guided.ts";
+import { expectWorkerExit } from "./workflow-assertions.ts";
+import { guidedWorkerExit, type GuidedCrash, workerExit } from "./workflow-fixture.ts";
+import { Blocked, type Progress, type Run, type Ticket } from "./core/guided.ts";
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "./guided.ts";
-import { client, completedSession, launch, repository } from "./guided-fixture.ts";
+import {
+  approverClient,
+  operatorClient,
+  completedSession,
+  denyGuidedStart,
+  guidedInProgress,
+  launch,
+  repository,
+} from "./guided-fixture.ts";
 import { control, listen, owner } from "./local-api-fixture.ts";
 import type { Options } from "./runtime/opencode.ts";
 import { migrateOperations } from "./runtime/operations.ts";
+import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
-import { postgresSuite } from "./state/postgres-fixture.ts";
+import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { claimGuided, migrateGuided } from "./state/postgres-guided.ts";
 import { allocate, renew } from "./workspace/allocation.ts";
 import { git } from "./workspace/git-root.ts";
 
+/** Observe the durable tail of the guided execution. */
+type LastJournalEvent =
+  /** Name of the last recorded event. */
+  | string
+  /** No event has been recorded. */
+  | undefined;
+
+/** The fixture callback receives a service with options and request counters. */
 type Service = Parameters<Parameters<typeof fixture>[0]>[0];
 
-const worker = fileURLToPath(new URL("./guided-worker.ts", import.meta.url));
-
+/** Run the guided worker, returning its exit code or throwing on signal termination. */
 async function restart(
   service: Options,
   connection: Redacted.Redacted<string>,
   ticket: Ticket,
-  crash: string,
+  crash: typeof GuidedCrash.Type,
   signal: AbortSignal,
 ) {
-  const child = spawn(process.execPath, [worker], {
-    cwd: service.directory,
-    env: { HOME: dirname(service.directory), PATH: process.env.PATH },
-    stdio: ["pipe", "ignore", "ignore"],
-    signal,
-  });
-  const exited = once(child, "exit");
+  const exited = guidedWorkerExit(service, constant(connection), ticket, crash, signal);
 
-  child.stdin.end(JSON.stringify({ ticket, url: Redacted.value(connection), service, crash }));
-
-  const [code, reason] = await exited;
-  if (code === null) throw Error(`Worker ${crash} terminated by ${reason}`);
-
-  return code;
+  return workerExit(exited, crash);
 }
 
+/** Collect ordered journal tags with outbox entries, verified report digests, and submitted operation identifiers. */
 const receipts = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const journal = yield* sql<{ tag: string }>`select event->>'_tag' as tag
+
+  const journal = yield* sql<{
+    /** Each journal row supplies the recorded event type as text. */
+    tag: string;
+  }>`select event->>'_tag' as tag
  from tessera_journal join tessera_outbox using(event_id) order by sequence`;
-  const reports = yield* sql<{ digest: string }>`select a.digest from tessera_artifacts a
+
+  const reports = yield* sql<{
+    /** Each evidence report supplies its verified SHA-256 digest in hexadecimal. */
+    digest: string;
+  }>`select a.digest from tessera_artifacts a
  join tessera_evidence using(project_id,owner_id,digest)
  where a.digest=encode(sha256(a.content),'hex')`;
+
   const submissions = yield* sql<{
+    /** Each submission supplies its operation identifier as text. */
     operation_id: string;
   }>`select operation_id from tessera_opencode where submitted`;
 
+  /** Return the event type from one journal entry. */
+  function journalEventType(row: NonNullable<typeof journal>[number]) {
+    return row.tag;
+  }
+
+  /** List event types in journal order for events with outbox entries. */
+  function collectJournalEventTypes() {
+    return journal.map(journalEventType);
+  }
+
+  /** Return the verified digest from one evidence report. */
+  function verifiedReportDigest(row: NonNullable<typeof reports>[number]) {
+    return row.digest;
+  }
+
+  /** Collect digests from evidence reports whose contents match their hashes. */
+  function collectEvidenceDigests() {
+    return reports.map(verifiedReportDigest);
+  }
+
   return {
-    journal: journal.map((row) => row.tag),
-    reports: reports.map((row) => row.digest),
+    journal: collectJournalEventTypes(),
+    reports: collectEvidenceDigests(),
     submissions,
   };
 });
 
-postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
+/** Bind run operations to the active database accessor so reconnects replace the pool. */
+function guidedRuns({ database, connection, reconnect }: DatabaseFixture) {
+  /** Apply core, operation, and guided delivery database migrations in order. */
   async function migrateDatabase() {
     await database().runPromise(migrate);
+
     await database().runPromise(migrateOperations);
+
     await database().runPromise(migrateGuided);
   }
 
+  /** Return the initial run, base commit, and host, defaulting to approved contents. */
   async function begin(options: Options, contents = "approved") {
     const base = repository(options.directory, contents);
-    const host = await client(options);
+
+    const host = await operatorClient(options);
+
     await migrateDatabase();
 
     const first = await database().runPromise(startGuided(host, launch(base)));
 
-    return { first, base, host };
+    return {
+      first,
+      base,
+      host,
+    };
   }
 
+  /** Read the guided run associated with the supplied ticket. */
   const read = (host: GuidedHost, ticket: Ticket) =>
     database().runPromise(readGuided(host, ticket));
+
+  /** Attempt one guided step and return the resulting ticket. */
   const step = (host: GuidedHost, ticket: Ticket) =>
     database().runPromise(stepGuided(host, ticket));
+
+  /** Apply the requested action to the ticket and return the updated run. */
   const act = (host: GuidedHost, ticket: Ticket, action: Parameters<typeof actGuided>[2]) =>
     database().runPromise(actGuided(host, ticket, action));
 
+  /** Approve the guided run using a client with approval authority. */
   async function approve(options: Options, ticket: Ticket) {
-    const approver = await client(options, true);
+    const approver = await approverClient(options);
 
     return act(approver, ticket, "approve");
   }
 
-  async function waitForApproval(options: Options) {
-    const { first, base, host } = await begin(options);
-    expect(first.progress._tag).toBe("waiting");
-    expect(await step(host, first.ticket)).toEqual(first.ticket);
-
-    await expect(act(host, first.ticket, "approve")).rejects.toMatchObject({ reason: "Denied" });
-
-    const edited = launch(base, 1);
-    await reconnect();
-    const next = await client(options);
-    const conflict = await database().runPromise(Effect.result(startGuided(next, edited)));
-    expect(conflict).toMatchObject({ _tag: "Failure", failure: { reason: "Stale" } });
-
-    const pending = await read(next, first.ticket);
-    expect(pending).toEqual(first);
-    expect(pending.definition.snapshot.profile.orchestrator.maxAttempts).toBe(2);
-    expect(await step(next, pending.ticket)).toEqual(first.ticket);
-
-    return pending.ticket;
-  }
-
-  async function pauseAndResume(options: Options, ticket: Ticket) {
-    const ready = await approve(options, ticket);
-    const operator = await client(options);
-    const paused = await act(operator, ready.ticket, "pause");
-    expect(paused.progress._tag).toBe("paused");
-
-    await reconnect();
-    const next = await client(options);
-    expect(await step(next, paused.ticket)).toEqual(paused.ticket);
-    const stale = await database().runPromise(
-      Effect.result(actGuided(next, ready.ticket, "cancel")),
-    );
-    expect(stale).toMatchObject({ _tag: "Failure", failure: { reason: "Stale" } });
-
-    const resumed = await act(next, paused.ticket, "resume");
-    const denied = { ...next, policy: () => ({ ...next.policy(), requiredChecks: ["new-check"] }) };
-    const blocked = await database().runPromise(Effect.result(stepGuided(denied, resumed.ticket)));
-    expect(blocked).toMatchObject({ _tag: "Failure", failure: { reason: "Denied" } });
-
-    const changed = {
-      ...next,
-      service: { ...next.service, model: { ...options.model, id: "other" } },
-    };
-    await expect(step(changed, resumed.ticket)).rejects.toMatchObject({ reason: "Drift" });
-    expect(await read(next, resumed.ticket)).toEqual(resumed);
-
-    return { next, ticket: resumed.ticket };
-  }
-
-  test("replay one DBOS workflow across two crashes without reselecting or dispatching twice", async ({
-    signal,
-  }) => {
-    await fixture(async (service) => {
-      const { options } = service;
-      const pending = await waitForApproval(options);
-      const { next, ticket } = await pauseAndResume(options, pending);
-      expect(service.calls()).toBe(0);
-
-      expect(await restart(options, connection(), ticket, "before", signal)).toBe(71);
-      const attached = await read(next, ticket);
-      expect(attached.progress._tag).toBe("send");
-      expect(service.calls()).toBe(0);
-
-      expect(await restart(options, connection(), ticket, "after", signal)).toBe(72);
-      const submitted = await read(next, ticket);
-      expect(submitted.progress).toEqual({ ...attached.progress, _tag: "observe" });
-
-      await database().runPromise(completedSession(next, submitted));
-      expect(await restart(options, connection(), ticket, "never", signal)).toBe(0);
-      const done = await read(next, ticket);
-      expect(done.progress._tag).toBe("succeeded");
-      if (done.progress._tag !== "succeeded") throw Error("Missing evidence");
-
-      const proof = await database().runPromise(receipts);
-      expect(proof.journal).toEqual([
-        "ExecutionStarted",
-        "ApprovalRequested",
-        "ApprovalGranted",
-        "ExecutionSucceeded",
-      ]);
-      expect(proof.reports).toEqual([done.progress.evidence]);
-      expect(proof.submissions).toHaveLength(1);
-      expect(service.calls()).toBe(1);
-
-      await expect(act(next, done.ticket, "cancel")).rejects.toMatchObject({ reason: "Stale" });
-    }, "complete");
-  }, 120000);
-
+  /** Advance until success, failure, cancellation, or 35 repeats spaced 100 milliseconds apart. */
   function settle(host: GuidedHost, ticket: Ticket) {
+    /** Record session completion during observation, advance once, then reread the run. */
     const tick = Effect.gen(function* () {
       const current = yield* readGuided(host, ticket);
 
       // OpenCode publishes idle history and the session outcome separately.
-      if (current.progress._tag === "observe") yield* completedSession(host, current);
+      if (current.progress._tag === "observe") {
+        yield* completedSession(host, current);
+      }
 
       yield* stepGuided(host, current.ticket);
 
@@ -198,7 +167,7 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     return database().runPromise(
       tick.pipe(
         Effect.repeat({
-          while: (run) => !["succeeded", "failed", "cancelled"].includes(run.progress._tag),
+          while: guidedInProgress,
           times: 35,
           schedule: Schedule.spaced(100),
         }),
@@ -206,110 +175,27 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     );
   }
 
-  test("preserve a rejected start audit without opening an execution", async () => {
-    await fixture(async ({ options }) => {
-      const base = repository(options.directory, "approved");
-      const host = await client(options);
-      await migrateDatabase();
-
-      const rejected: GuidedHost = {
-        ...host,
-        authorize: ({ actorId, projectId, taskId }) =>
-          Effect.succeed({
-            actorId,
-            projectId,
-            target: taskId,
-            policy: "v1",
-            reason: "grant",
-          }),
-      };
-      const result = await database().runPromise(
-        Effect.result(startGuided(rejected, launch(base))),
-      );
-      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "Denied" } });
-
-      const decisions = await database().runPromise(
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-
-          return yield* sql`select result,reason from tessera_audit where event='start'`;
-        }),
-      );
-      expect(decisions).toEqual([{ result: "denied", reason: "grant" }]);
-      expect((await database().runPromise(receipts)).journal).toEqual([]);
-    });
-  }, 30000);
-
-  test("block a second check when the first reply is lost", async () => {
-    await fixture(async (service) => {
-      const { first, host } = await begin(service.options);
-      const ready = await approve(service.options, first.ticket);
-      const attempts: string[] = [];
-
-      const lost: GuidedHost = {
-        ...host,
-        test: async (plan) => {
-          attempts.push(plan.trial);
-          await host.test(plan);
-
-          throw Error("Lost check reply");
-        },
-      };
-
-      await expect(settle(lost, ready.ticket)).rejects.toMatchObject({ reason: "Uncertain" });
-      await reconnect();
-
-      const pending = await read(host, ready.ticket);
-      expect(pending.progress._tag).toBe("checking");
-      await expect(step(lost, pending.ticket)).rejects.toMatchObject({ reason: "Uncertain" });
-      expect(attempts).toHaveLength(1);
-
-      const proof = await database().runPromise(receipts);
-      expect(proof.journal.at(-1)).toBe("ApprovalGranted");
-      expect(proof.reports).toEqual([]);
-      expect(service.calls()).toBe(1);
-    }, "complete");
-  }, 60000);
-
-  test("exhaust two fresh failed checks on distinct attempts and pin both reports", async () => {
-    await fixture(async (service) => {
-      const { first, host } = await begin(service.options, "needs correction");
-      const ready = await approve(service.options, first.ticket);
-      const done = await settle(host, ready.ticket);
-
-      expect(done.progress).toEqual({ _tag: "failed", reason: "exhausted" });
-      const proof = await database().runPromise(receipts);
-      expect(proof.journal.at(-1)).toBe("ExecutionFailed");
-      expect(proof.reports).toHaveLength(2);
-      expect(new Set(proof.submissions.map((row) => row.operation_id)).size).toBe(2);
-      expect(service.prompts()).toBe(2);
-      expect(service.calls()).toBe(2);
-    }, "complete");
-  }, 60000);
-
-  test("a successful prompt with no fresh measurements cannot pass", async () => {
-    await fixture(async (service) => {
-      const { first, host } = await begin(service.options);
-      const ready = await approve(service.options, first.ticket);
-      const done = await settle({ ...host, test: async () => [] }, ready.ticket);
-
-      expect(done.progress).toEqual({ _tag: "failed", reason: "inconclusive" });
-      expect(service.calls()).toBe(1);
-      expect((await database().runPromise(receipts)).journal.at(-1)).toBe("ExecutionFailed");
-    }, "complete");
-  }, 60000);
-
+  /** Open an approved run on a detached external checkout and prepare competing allocation. */
   async function externalRun(options: Options) {
     const base = repository(options.directory, "approved");
+
     const path = join(dirname(options.directory), "linked");
+
     await git(options.directory, "worktree", "add", "--detach", path, base);
 
-    const host = await client(options);
+    const host = await operatorClient(options);
+
     await migrateDatabase();
 
-    const proposal = { ...launch(base), externalPath: path };
+    const proposal = {
+      ...launch(base),
+      externalPath: path,
+    };
+
     const first = await database().runPromise(startGuided(host, proposal));
+
     const ready = await approve(options, first.ticket);
+
     const open = await step(host, ready.ticket);
 
     const next = {
@@ -322,84 +208,51 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
       setup: [],
     };
 
-    return { host, path, open, acquire: allocate(host.project, next, {}) };
-  }
-
-  type ExternalRun = Awaited<ReturnType<typeof externalRun>>;
-
-  async function changeCheckout(path: string, change: "HEAD" | "contents") {
-    if (change === "contents") {
-      await writeFile(join(path, "fixture.txt"), "local edit");
-
-      return;
-    }
-
-    await git(
-      path,
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "-qm",
-      "changed",
-      "--allow-empty",
-    );
-  }
-
-  function duringLookup(host: GuidedHost, change: () => Promise<void>): GuidedHost {
-    let pending = true;
-
-    const lookup: typeof fetch = async (input, init) => {
-      const response = await (host.service.fetch ?? fetch)(input, init);
-      if (pending) {
-        pending = false;
-        await change();
-      }
-
-      return response;
-    };
-
-    return { ...host, service: { ...host.service, fetch: lookup } };
-  }
-
-  test.each(["HEAD", "contents"] as const)(
-    "refuse external %s drift during runtime lookup before the first prompt",
-    async (change) => {
-      await fixture(async (service) => {
-        const { host, open, path } = await externalRun(service.options);
-        const send = await step(host, open);
-        const changed = duringLookup(host, () => changeCheckout(path, change));
-
-        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
-        await expectUnsent(host, send, service);
-      });
-    },
-    60000,
-  );
-
-  function duringGrant(host: GuidedHost, change: Effect.Effect<unknown, Blocked>): GuidedHost {
-    let lookedUp = false;
-    const remote = duringLookup(host, async () => {
-      lookedUp = true;
-    });
-
     return {
-      ...remote,
-      authority: (scope, event) => {
-        const facts = host.authority(scope, event);
-        if (!lookedUp || event !== "retry") return facts;
-
-        return Effect.andThen(change, facts);
-      },
+      host,
+      path,
+      open,
+      acquire: allocate(host.project, next, {}),
     };
   }
 
+  return {
+    database,
+    connection,
+    reconnect,
+    migrateDatabase,
+    begin,
+    read,
+    step,
+    act,
+    approve,
+    settle,
+    externalRun,
+  };
+}
+
+/** Run operations shared by checkout ownership and submission scenarios. */
+type GuidedRuns = ReturnType<typeof guidedRuns>;
+
+/** Callers receive the host, checkout path, open ticket, and competing allocation request. */
+type ExternalRun = Awaited<ReturnType<GuidedRuns["externalRun"]>>;
+
+/** Check ownership changes against the open run rather than a cached lease. */
+function checkoutWriters({ read }: GuidedRuns) {
+  /** Prepare lease renewal or throw if the lease or external checkout is missing. */
   async function rotateWriter({ host, open }: ExternalRun) {
     const { definition, progress } = await read(host, open);
-    if (!("lease" in progress) || !definition.external) throw Error("Missing external writer");
+
+    if (!("lease" in progress)) {
+      throw Error("Missing external writer");
+    }
+
+    if (!definition.external) {
+      throw Error("Missing external writer");
+    }
 
     const { taskId, executionId } = definition.command;
+
     const request = {
       taskId,
       executionId,
@@ -419,107 +272,1018 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     });
   }
 
-  async function changeDuringGrant(run: ExternalRun, change: "HEAD" | "contents" | "generation") {
+  return {
+    rotateWriter,
+  };
+}
+
+/** Prepare send and observation tickets and read the matching evidence after restart. */
+function promptOperations({ database, begin, read, step, approve }: GuidedRuns) {
+  /** Start and approve a run, then return its host and send ticket. */
+  async function prepareSubmission(options: Options) {
+    const { first, host } = await begin(options);
+
+    const ready = await approve(options, first.ticket);
+
+    const open = await step(host, ready.ticket);
+
+    const send = await step(host, open);
+
+    return {
+      host,
+      send,
+    };
+  }
+
+  /** Submit the prompt and return the host and observation ticket. */
+  async function submitPrompt(options: Options) {
+    const { host, send } = await prepareSubmission(options);
+
+    const observe = await step(host, send);
+
+    return {
+      host,
+      observe,
+    };
+  }
+
+  /** List denied events and reasons in ascending audit ID order. */
+  const denials = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select event, reason from tessera_audit where result='denied' order by id`;
+  });
+
+  /** Read dispatch evidence from the reopened database and the same running service. */
+  async function dispatchState(host: GuidedHost, send: Ticket, service: Service) {
+    const run = await read(host, send);
+
+    const { submissions } = await database().runPromise(receipts);
+
+    return {
+      run,
+      submissions,
+      prompts: service.prompts(),
+      calls: service.calls(),
+    };
+  }
+
+  return {
+    prepareSubmission,
+    submitPrompt,
+    denials,
+    dispatchState,
+  };
+}
+
+/** Share only bound operations; each test supplies its own host and execution. */
+function createGuidedContext(fixture: DatabaseFixture) {
+  const runs = guidedRuns(fixture);
+
+  return {
+    ...runs,
+    ...checkoutWriters(runs),
+    ...promptOperations(runs),
+  };
+}
+
+/** Guided cases resolve state through the same fixture after every reconnect. */
+type GuidedContext = ReturnType<typeof createGuidedContext>;
+
+/** Edit the fixture file or advance the checkout with an empty commit. */
+async function changeCheckout(
+  path: string,
+  change:
+    /** Callers select an empty commit to advance the checkout's current revision. */
+    | "HEAD"
+    /** Callers select a local edit to the checkout's fixture file. */
+    | "contents",
+) {
+  if (change === "contents") {
+    await writeFile(join(path, "fixture.txt"), "local edit");
+
+    return;
+  }
+
+  await git(
+    path,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "changed",
+    "--allow-empty",
+  );
+}
+
+/** Return a host that applies a change after the first service lookup. */
+function duringLookup(host: GuidedHost, change: () => Promise<void>): GuidedHost {
+  let pending = true;
+
+  /** Fetch the response and apply the pending change once before returning it. */
+  const lookup: typeof fetch = async (input, init) => {
+    const response = await (host.service.fetch ?? fetch)(input, init);
+
+    if (pending) {
+      pending = false;
+
+      await change();
+    }
+
+    return response;
+  };
+
+  return {
+    ...host,
+    service: {
+      ...host.service,
+      fetch: lookup,
+    },
+  };
+}
+
+/** Return a host that applies the change during retry authorization after lookup. */
+function duringGrant(host: GuidedHost, change: Effect.Effect<unknown, Blocked>): GuidedHost {
+  let lookedUp = false;
+
+  const remote = duringLookup(
+    host,
+    /** Record that the runtime lookup has completed. */
+    async function markLookupComplete() {
+      lookedUp = true;
+    },
+  );
+
+  return {
+    ...remote,
+
+    /** Apply the change before evaluating authorization facts for post-lookup retries only. */
+    authority: (scope, event) => {
+      const facts = host.authority(scope, event);
+
+      /** The lookup remains incomplete or the event is not a retry. */
+      function lookupPendingOrNotRetry() {
+        return !lookedUp || event !== "retry";
+      }
+
+      if (lookupPendingOrNotRetry()) {
+        return facts;
+      }
+
+      return Effect.andThen(change, facts);
+    },
+  };
+}
+
+/** Return a host limiting the operator to observation and cancellation requests. */
+function revoked(host: GuidedHost): GuidedHost {
+  return {
+    ...host,
+
+    /** Keep the current scope and identify its actor as an operator without access grants. */
+    authority: (scope) =>
+      Effect.succeed({
+        caller: {
+          actorId: scope.actorId,
+          projectId: scope.projectId,
+          role: "operator",
+        },
+        live: scope,
+        access: {},
+      }),
+
+    /** Limit policy capabilities to observation and cancellation requests. */
+    policy: () => ({
+      ...host.policy(),
+      capabilities: ["observe", "requestCancellation"],
+    }),
+  };
+}
+
+/** An unconsumed send ticket must survive restart without a local or remote submission. */
+function expectUnsent(
+  observed: Awaited<ReturnType<GuidedContext["dispatchState"]>>,
+  ticket: Ticket,
+  submissions: readonly unknown[],
+  prompts: number,
+  calls: number,
+) {
+  expect(observed.run).toMatchObject({
+    ticket,
+    progress: {
+      _tag: "send",
+    },
+  });
+
+  expect(observed.submissions).toEqual(submissions);
+  expect(observed.prompts).toBe(prompts);
+  expect(observed.calls).toBe(calls);
+}
+
+/**
+ * Check the current stage of the guided run.
+ * @param observed - Stage in the observed progress.
+ * @param expected - Required stage.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectGuidedStage(observed: Progress["_tag"], expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/**
+ * Compare the full ticket, including its cursor and run identity.
+ * @param observed - Returned ticket.
+ * @param expected - Ticket that must survive the operation.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectGuidedTicket(observed: Ticket, expected: Ticket) {
+  expect(observed).toEqual(expected);
+}
+
+/**
+ * Check the failure of a guided operation that would return a run.
+ * @param observed - Pending run operation.
+ * @param expected - Required failure fields.
+ * @returns Resolves only if the rejection matches the expected failure.
+ */
+async function expectRunRejection(observed: Promise<Run>, expected: object) {
+  await expect(observed).rejects.toMatchObject(expected);
+}
+
+/**
+ * Check the failure of a guided operation that would return a ticket.
+ * @param observed - Pending ticket operation.
+ * @param expected - Required failure fields.
+ * @returns Resolves only if the rejection matches the expected failure.
+ */
+async function expectTicketRejection(observed: Promise<Ticket>, expected: object) {
+  await expect(observed).rejects.toMatchObject(expected);
+}
+
+/**
+ * Compare the complete progress record, including stage-specific details.
+ * @param observed - Recorded progress.
+ * @param expected - Required progress record.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectGuidedProgress(observed: Progress, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/**
+ * Check the complete ordered audit record for a denied operation.
+ * @param observed - Rows read from the ledger.
+ * @param expected - Required entries in order.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectDenialRows(observed: readonly SqlConnection.Row[], expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/**
+ * Check which event closes the committed journal prefix.
+ * @param observed - Last recorded event, if present.
+ * @param expected - Required event name.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectLastJournalEvent(observed: LastJournalEvent, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Exercise approval, pause and restart around both sides of a single dispatch. */
+function workflowRecovery({
+  database,
+  connection,
+  reconnect,
+  begin,
+  read,
+  step,
+  act,
+  approve,
+}: GuidedContext) {
+  /** Verify approval restrictions across reconnection and return the unchanged waiting ticket. */
+  async function waitForApproval(options: Options) {
+    const { first, base, host } = await begin(options);
+
+    expectGuidedStage(first.progress._tag, "waiting");
+
+    expectGuidedTicket(await step(host, first.ticket), first.ticket);
+
+    await expectRunRejection(act(host, first.ticket, "approve"), {
+      reason: "Denied",
+    });
+
+    const edited = launch(base, 1);
+
+    await reconnect();
+
+    const next = await operatorClient(options);
+
+    const conflict = await database().runPromise(Effect.result(startGuided(next, edited)));
+
+    expectEditedLaunchStale(conflict, {
+      _tag: "Failure",
+      failure: {
+        reason: "Stale",
+      },
+    });
+
+    const pending = await read(next, first.ticket);
+
+    expectFrozenApproval(pending, first, 2);
+
+    expectGuidedTicket(await step(next, pending.ticket), first.ticket);
+
+    return pending.ticket;
+
+    /** Waiting for approval preserves the original attempt policy. */
+    function expectFrozenApproval(
+      observed: typeof pending,
+      expectedPrevious: Run,
+      expectedMaxAttempts: number,
+    ) {
+      expect(observed).toEqual(expectedPrevious);
+      expect(observed.definition.snapshot.profile.orchestrator.maxAttempts).toBe(
+        expectedMaxAttempts,
+      );
+    }
+  }
+
+  /** After reconnection, the host rejects the edited launch as stale. */
+  function expectEditedLaunchStale(observed: Result.Result<unknown, unknown>, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** Approve, pause, and resume the run, then verify policy and model restrictions. */
+  async function pauseAndResume(options: Options, ticket: Ticket) {
+    const ready = await approve(options, ticket);
+
+    const operator = await operatorClient(options);
+
+    const paused = await act(operator, ready.ticket, "pause");
+
+    expectGuidedStage(paused.progress._tag, "paused");
+
+    await reconnect();
+
+    const next = await operatorClient(options);
+
+    expectGuidedTicket(await step(next, paused.ticket), paused.ticket);
+
+    const stale = await database().runPromise(
+      Effect.result(actGuided(next, ready.ticket, "cancel")),
+    );
+
+    expectStaleCancellationRejected(stale, {
+      _tag: "Failure",
+      failure: {
+        reason: "Stale",
+      },
+    });
+
+    const resumed = await act(next, paused.ticket, "resume");
+
+    const denied = {
+      ...next,
+      /** Replace the existing policy's required checks with one new check. */
+      policy: () => ({
+        ...next.policy(),
+        requiredChecks: ["new-check"],
+      }),
+    };
+
+    const blocked = await database().runPromise(Effect.result(stepGuided(denied, resumed.ticket)));
+
+    expectNewRequirementDenied(blocked, {
+      _tag: "Failure",
+      failure: {
+        reason: "Denied",
+      },
+    });
+
+    const changed = {
+      ...next,
+      service: {
+        ...next.service,
+        model: {
+          ...options.model,
+          id: "other",
+        },
+      },
+    };
+
+    await expectTicketRejection(step(changed, resumed.ticket), {
+      reason: "Drift",
+    });
+
+    expectResumedRunPreserved(await read(next, resumed.ticket), resumed);
+
+    return {
+      next,
+      ticket: resumed.ticket,
+    };
+  }
+
+  /** The host rejects cancellation with the earlier approval ticket as stale. */
+  function expectStaleCancellationRejected(
+    observed: Result.Result<unknown, unknown>,
+    expected: object,
+  ) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** The host denies the resumed step under the changed check policy. */
+  function expectNewRequirementDenied(observed: Result.Result<unknown, unknown>, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** The original host reads the resumed run unchanged after both rejections. */
+  function expectResumedRunPreserved(observed: Run, expected: Run) {
+    expect(observed).toEqual(expected);
+  }
+
+  test(
+    "replay one DBOS workflow across two crashes without reselecting or dispatching twice",
+    /** One workflow survives two crashes without repeating selection or dispatch. */
+    async function replayWorkflowAcrossCrashes({ signal }) {
+      await fixture(
+        /** Simulate crashes before and after submission, then verify one successful dispatch. */
+        async function recoverGuidedWorkflow(service) {
+          const { options } = service;
+
+          const pending = await waitForApproval(options);
+
+          const { next, ticket } = await pauseAndResume(options, pending);
+
+          expectServiceCount(service.calls(), 0);
+
+          expectWorkerExit(await restart(options, connection(), ticket, "before", signal), 71);
+
+          const attached = await read(next, ticket);
+
+          expectGuidedStage(attached.progress._tag, "send");
+
+          expectServiceCount(service.calls(), 0);
+
+          expectWorkerExit(await restart(options, connection(), ticket, "after", signal), 72);
+
+          const submitted = await read(next, ticket);
+
+          expectGuidedProgress(submitted.progress, {
+            ...attached.progress,
+            _tag: "observe",
+          });
+
+          await database().runPromise(completedSession(next, submitted));
+
+          expectWorkerExit(await restart(options, connection(), ticket, "never", signal), 0);
+
+          const done = await read(next, ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+          if (done.progress._tag !== "succeeded") {
+            throw Error("Missing evidence");
+          }
+
+          const proof = await database().runPromise(receipts);
+
+          const expectedRecoveredApproval = {
+            journal: [
+              "ExecutionStarted",
+              "ApprovalRequested",
+              "ApprovalGranted",
+              "ExecutionSucceeded",
+            ],
+            reports: [done.progress.evidence],
+            submissionCount: 1,
+          };
+
+          expectRecoveredApproval(proof, expectedRecoveredApproval);
+
+          expectServiceCount(service.calls(), 1);
+
+          await expectRunRejection(act(next, done.ticket, "cancel"), {
+            reason: "Stale",
+          });
+
+          /** Resuming preserves journal order and the original evidence without a second submission. */
+          function expectRecoveredApproval(
+            observed: typeof proof,
+            expected: typeof expectedRecoveredApproval,
+          ) {
+            expect(observed.journal).toEqual(expected.journal);
+            expect(observed.reports).toEqual(expected.reports);
+            expect(observed.submissions).toHaveLength(expected.submissionCount);
+          }
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+}
+
+/** Check that rejecting a launch records only the denial. */
+function launchDenials({ database, migrateDatabase }: GuidedContext) {
+  test(
+    "preserve a rejected start audit without opening an execution",
+    /** A denied start leaves an audit record without opening an execution. */
+    async function auditRejectedStart() {
+      await fixture(
+        /** Simulate a grant denial and verify the audit record and empty journal. */
+        async function recordDeniedLaunch({ options }) {
+          const base = repository(options.directory, "approved");
+
+          const host = await operatorClient(options);
+
+          await migrateDatabase();
+
+          const rejected = denyGuidedStart(host);
+
+          const result = await database().runPromise(
+            Effect.result(startGuided(rejected, launch(base))),
+          );
+
+          expectStartDenied(result, {
+            _tag: "Failure",
+            failure: {
+              reason: "Denied",
+            },
+          });
+
+          const decisions = await database().runPromise(
+            Effect.gen(
+              /** Retrieve outcomes and reasons for all audited start requests. */
+              function* readStartDecisions() {
+                const sql = yield* SqlClient.SqlClient;
+
+                return yield* sql`select result,reason from tessera_audit where event='start'`;
+              },
+            ),
+          );
+
+          expectDenialRows(decisions, [
+            {
+              result: "denied",
+              reason: "grant",
+            },
+          ]);
+
+          expectEmptyStartJournal((await database().runPromise(receipts)).journal, []);
+        },
+      );
+    },
+    30000,
+  );
+
+  /** The host denies the request to start guided execution. */
+  function expectStartDenied(observed: Result.Result<unknown, unknown>, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** The rejected start leaves the execution journal empty. */
+  function expectEmptyStartJournal(observed: readonly string[], expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Distinguish uncertain checks, exhausted attempts and missing measurements. */
+function checkOutcomes({ database, reconnect, begin, read, step, approve, settle }: GuidedContext) {
+  test(
+    "block a second check when the first reply is lost",
+    /** A lost reply prevents a second check even after reconnection. */
+    async function blockRepeatedCheck() {
+      await fixture(
+        /** Discard the check reply, reconnect, and verify that no second check runs. */
+        async function simulateLostCheckReply(service) {
+          const { first, host } = await begin(service.options);
+
+          const ready = await approve(service.options, first.ticket);
+
+          const attempts: string[] = [];
+
+          const lost: GuidedHost = {
+            ...host,
+
+            /** Record the trial, run the check, then throw a lost-reply error. */
+            test: async (plan) => {
+              attempts.push(plan.trial);
+
+              await host.test(plan);
+
+              throw Error("Lost check reply");
+            },
+          };
+
+          await expectRunRejection(settle(lost, ready.ticket), {
+            reason: "Uncertain",
+          });
+
+          await reconnect();
+
+          const pending = await read(host, ready.ticket);
+
+          expectGuidedStage(pending.progress._tag, "checking");
+
+          await expectTicketRejection(step(lost, pending.ticket), {
+            reason: "Uncertain",
+          });
+
+          expectSingleCheckAttempt(attempts, 1);
+
+          const proof = await database().runPromise(receipts);
+
+          expectLastJournalEvent(proof.journal.at(-1), "ApprovalGranted");
+
+          expectNoUnconfirmedReports(proof.reports, []);
+
+          expectServiceCount(service.calls(), 1);
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  /** The host attempts the check exactly once despite the lost reply. */
+  function expectSingleCheckAttempt(observed: readonly string[], expected: number) {
+    expect(observed).toHaveLength(expected);
+  }
+
+  /** The lost reply leaves no verified evidence reports. */
+  function expectNoUnconfirmedReports(observed: readonly string[], expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+
+  test(
+    "exhaust two fresh failed checks on distinct attempts and pin both reports",
+    /** Two distinct failed checks exhaust the attempt limit and preserve both reports. */
+    async function exhaustDistinctCheckAttempts() {
+      await fixture(
+        /** Run checks against content needing correction and verify both attempts and reports. */
+        async function runFailingChecks(service) {
+          const { first, host } = await begin(service.options, "needs correction");
+
+          const ready = await approve(service.options, first.ticket);
+
+          const done = await settle(host, ready.ticket);
+
+          expectGuidedProgress(done.progress, {
+            _tag: "failed",
+            reason: "exhausted",
+          });
+
+          const proof = await database().runPromise(receipts);
+
+          expectLastJournalEvent(proof.journal.at(-1), "ExecutionFailed");
+
+          expectTwoFailureReports(proof.reports, 2);
+
+          /** Return the operation identifier from one submission. */
+          function submittedOperationId(row: NonNullable<typeof proof.submissions>[number]) {
+            return row.operation_id;
+          }
+
+          /** Preserve submission order across workflow retries. */
+          function submittedOperations() {
+            return proof.submissions.map(submittedOperationId);
+          }
+
+          expectDistinctSubmittedOperations(new Set(submittedOperations()).size, 2);
+
+          expectServiceCount(service.prompts(), 2);
+
+          expectServiceCount(service.calls(), 2);
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  /** The run retains two verified reports from the failed checks. */
+  function expectTwoFailureReports(observed: readonly string[], expected: number) {
+    expect(observed).toHaveLength(expected);
+  }
+
+  /** The submissions reference exactly two distinct operation identifiers. */
+  function expectDistinctSubmittedOperations(observed: number, expected: number) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "a successful prompt with no fresh measurements cannot pass",
+    /** A successful prompt cannot pass without fresh check measurements. */
+    async function rejectMissingMeasurements() {
+      await fixture(
+        /** Run a successful prompt without measurements and verify the recorded failure. */
+        async function simulateEmptyMeasurements(service) {
+          const { first, host } = await begin(service.options);
+
+          const ready = await approve(service.options, first.ticket);
+
+          const done = await settle(
+            {
+              ...host,
+              /** Return no measurements for the requested check. */
+              test: async () => [],
+            },
+            ready.ticket,
+          );
+
+          expectGuidedProgress(done.progress, {
+            _tag: "failed",
+            reason: "inconclusive",
+          });
+
+          expectServiceCount(service.calls(), 1);
+
+          expectLastJournalEvent(
+            (await database().runPromise(receipts)).journal.at(-1),
+            "ExecutionFailed",
+          );
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+}
+
+/** Change the revision, contents or lease during the final authorization checks. */
+function checkoutDrift({
+  database,
+  reconnect,
+  step,
+  externalRun,
+  rotateWriter,
+  denials,
+  dispatchState,
+}: GuidedContext) {
+  test.each(["HEAD", "contents"] as const)(
+    "refuse external %s drift during runtime lookup before the first prompt",
+
+    /** A commit or file change during lookup blocks the first prompt. */
+    async function rejectCheckoutChangesDuringLookup(change) {
+      await fixture(
+        /** Alter the external checkout during lookup and verify denial before the first prompt. */
+        async function exerciseLookupDrift(service) {
+          const { host, open, path } = await externalRun(service.options);
+
+          const send = await step(host, open);
+
+          const changed = duringLookup(
+            host,
+            /** Apply the selected commit or file edit to the external checkout. */
+            function changeCheckoutAfterLookup() {
+              return changeCheckout(path, change);
+            },
+          );
+
+          await expectTicketRejection(step(changed, send), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Arrange a commit, file edit, or lease renewal during final retry authorization. */
+  async function changeDuringGrant(
+    run: ExternalRun,
+    change:
+      /** Callers choose an empty commit to advance the checkout revision during authorization. */
+      | "HEAD"
+      /** Callers choose a local file edit during final authorization. */
+      | "contents"
+      /** Callers choose writer lease renewal to change its generation during authorization. */
+      | "generation",
+  ) {
     const edit =
       change === "generation"
         ? Effect.orDie(await rotateWriter(run))
-        : Effect.promise(() => changeCheckout(run.path, change));
+        : Effect.promise(
+            /** Apply the requested commit or file edit to the run's checkout. */
+            function editCheckoutDuringGrant() {
+              return changeCheckout(run.path, change);
+            },
+          );
 
     return duringGrant(run.host, edit);
   }
 
   test.each(["HEAD", "contents", "generation"] as const)(
     "reject external %s drift during final grant resolution",
-    async (change) => {
-      await fixture(async (service) => {
-        const run = await externalRun(service.options);
-        const send = await step(run.host, run.open);
-        const changed = await changeDuringGrant(run, change);
 
-        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
-        await expectUnsent(run.host, send, service);
-        expect(await database().runPromise(denials)).toEqual([
-          { event: "retry", reason: "checkout" },
-        ]);
-      });
+    /** Commit, file, or writer generation changes during final authorization block dispatch. */
+    async function rejectFinalGrantDrift(change) {
+      await fixture(
+        /** Verify that checkout or lease changes block dispatch and produce a denial record. */
+        async function exerciseFinalGrantDrift(service) {
+          const run = await externalRun(service.options);
+
+          const send = await step(run.host, run.open);
+
+          const changed = await changeDuringGrant(run, change);
+
+          await expectTicketRejection(step(changed, send), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          expectUnsent(await dispatchState(run.host, send, service), send, [], 0, 0);
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason: "checkout",
+            },
+          ]);
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** The next writer acquires the original external checkout path. */
+function expectSameCheckoutPath(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Renewing the next writer's lease changes its generation. */
+function expectNewLeaseGeneration(observed: string, expected: string) {
+  expect(observed).not.toBe(expected);
+}
+
+/** The competing checkout request fails with a lease conflict. */
+function expectCompetingLeaseConflict(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Check writer ownership across transaction rollback, commit and cancellation replay. */
+function checkoutCancellation({ database, reconnect, read, step, externalRun }: GuidedContext) {
+  /** Run cancellation in an outer transaction so a failed continuation rolls it back. */
+  function cancelTransaction<E>(cancel: Effect.Effect<Run, E, SqlClient.SqlClient>) {
+    return database().runPromise(
+      Effect.gen(
+        /** Enclose the command and its continuation in the same transaction. */
+        function* runCancellationTransaction() {
+          const sql = yield* SqlClient.SqlClient;
+
+          return yield* sql.withTransaction(cancel);
+        },
+      ),
+    );
+  }
+
+  test(
+    "recover external writer release after committed cancellation before session creation",
+    /** Replaying committed cancellation releases the external checkout before session creation. */
+    async function recoverExternalWriterRelease() {
+      await fixture(
+        /** Contrast rollback with committed cancellation and verify reassignment preserves user files. */
+        async function compareCancellationOutcomes(service) {
+          const run = await externalRun(service.options);
+
+          const note = join(run.path, "user-note");
+
+          await writeFile(note, "keep");
+
+          const rollback = Effect.andThen(
+            actGuided(run.host, run.open, "cancel"),
+            Effect.fail("rollback"),
+          );
+
+          await expectForcedRollback(cancelTransaction(rollback), "rollback");
+
+          expectGuidedStage((await read(run.host, run.open)).progress._tag, "open");
+
+          const conflict = await Effect.runPromise(Effect.flip(run.acquire));
+
+          expectCompetingLeaseConflict(conflict, {
+            _tag: "LeaseConflict",
+          });
+
+          // Simulate losing the response after the outer command transaction committed.
+          const cancelled = await cancelTransaction(actGuided(run.host, run.open, "cancel"));
+
+          await reconnect();
+
+          expectGuidedTicket(await step(run.host, cancelled.ticket), cancelled.ticket);
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectSameCheckoutPath(next.path, run.path);
+
+          const replayed = await step(run.host, cancelled.ticket);
+
+          expectGuidedTicket(replayed, cancelled.ticket);
+
+          const renewed = await Effect.runPromise(renew(run.host.project, next));
+
+          expectNewLeaseGeneration(renewed.generation, next.generation);
+
+          expectUserNotePreserved(await readFile(note, "utf8"), "keep");
+
+          expectLastJournalEvent(
+            (await database().runPromise(receipts)).journal.at(-1),
+            "ExecutionCancelled",
+          );
+
+          expectServiceCount(service.prompts(), 0);
+        },
+      );
     },
     60000,
   );
 
-  async function stillReserved({ acquire }: ExternalRun) {
-    expect(await Effect.runPromise(Effect.flip(acquire))).toMatchObject({ _tag: "LeaseConflict" });
+  /** The cancellation transaction fails with the requested rollback reason. */
+  async function expectForcedRollback(observed: Promise<Run>, expected: string) {
+    await expect(observed).rejects.toBe(expected);
   }
 
-  async function verifyReassignment({ host, path, acquire }: ExternalRun, ticket: Ticket) {
-    const next = await Effect.runPromise(acquire);
-    expect(next.path).toBe(path);
-
-    expect(await step(host, ticket)).toEqual(ticket);
-    const renewed = await Effect.runPromise(renew(host.project, next));
-    expect(renewed.generation).not.toBe(next.generation);
+  /** The user's note retains its original contents after checkout reassignment. */
+  function expectUserNotePreserved(observed: string, expected: string) {
+    expect(observed).toBe(expected);
   }
 
-  function cancelTransaction({ host, open }: ExternalRun, rollback: boolean) {
-    return database().runPromise(
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const cancel = Effect.gen(function* () {
-          const run = yield* actGuided(host, open, "cancel");
-          if (rollback) return yield* Effect.fail("rollback");
+  test(
+    "return the external checkout on API cancellation and preserve its next writer on replay",
+    /** API cancellation releases the checkout, and replay preserves the next writer's lease. */
+    async function preserveWriterAcrossCancellationReplay() {
+      await fixture(
+        /** Cancel through the API, reacquire the checkout, replay cancellation, and renew the new lease. */
+        async function replayApiCancellation(service) {
+          const run = await externalRun(service.options);
 
-          return run;
-        });
+          const binding = {
+            ...owner,
+            guided: run.host,
+            /** Allow every request through the test API's access policy. */
+            allow: () => true,
+            /** Complete API preparation without performing any setup. */
+            prepare: () => Effect.void,
+          };
 
-        return yield* sql.withTransaction(cancel);
-      }),
-    );
+          const cancel = Effect.gen(
+            /** Request cancellation through the control API and return its reply. */
+            function* cancelExternalRun() {
+              const api = yield* listen(binding);
+
+              return yield* api.control({
+                payload: control(run.open, "cancel"),
+              });
+            },
+          ).pipe(Effect.scoped);
+
+          const first = await database().runPromise(cancel);
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectOriginalCancellationReply(await database().runPromise(cancel), first);
+
+          expectGuidedStage((await read(run.host, first.ticket)).progress._tag, "cancelled");
+
+          await Effect.runPromise(renew(run.host.project, next));
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Replaying cancellation after checkout reassignment returns the original API reply. */
+  function expectOriginalCancellationReply(observed: unknown, expected: unknown) {
+    expect(observed).toEqual(expected);
   }
+}
 
-  test("recover external writer release after committed cancellation before session creation", async () => {
-    await fixture(async (service) => {
-      const run = await externalRun(service.options);
-      const note = join(run.path, "user-note");
-      await writeFile(note, "keep");
-
-      await expect(cancelTransaction(run, true)).rejects.toBe("rollback");
-      expect((await read(run.host, run.open)).progress._tag).toBe("open");
-      await stillReserved(run);
-
-      // Simulate losing the response after the outer command transaction committed.
-      const cancelled = await cancelTransaction(run, false);
-      await reconnect();
-      expect(await step(run.host, cancelled.ticket)).toEqual(cancelled.ticket);
-
-      await verifyReassignment(run, cancelled.ticket);
-      expect(await readFile(note, "utf8")).toBe("keep");
-      expect((await database().runPromise(receipts)).journal.at(-1)).toBe("ExecutionCancelled");
-      expect(service.prompts()).toBe(0);
-    });
-  }, 60000);
-
-  test("return the external checkout on API cancellation and preserve its next writer on replay", async () => {
-    await fixture(async (service) => {
-      const run = await externalRun(service.options);
-      const binding = { ...owner, guided: run.host, allow: () => true, prepare: () => Effect.void };
-
-      const cancel = Effect.gen(function* () {
-        const api = yield* listen(binding);
-
-        return yield* api.control({ payload: control(run.open, "cancel") });
-      }).pipe(Effect.scoped);
-
-      const first = await database().runPromise(cancel);
-      const next = await Effect.runPromise(run.acquire);
-
-      expect(await database().runPromise(cancel)).toEqual(first);
-      expect((await read(run.host, first.ticket)).progress._tag).toBe("cancelled");
-      await Effect.runPromise(renew(run.host.project, next));
-    });
-  }, 60000);
-
+/** Hold the writer through submission, rollback and corrective edits. */
+function checkoutSubmission({
+  database,
+  reconnect,
+  step,
+  act,
+  settle,
+  externalRun,
+  rotateWriter,
+  dispatchState,
+}: GuidedContext) {
+  /** Return a host that attempts writer rotation immediately after commit and logs outcomes. */
   async function competeAtCommit(run: ExternalRun) {
     const rotate = await rotateWriter(run);
+
     const outcomes: string[] = [];
+
+    /** Attempt writer rotation and record renewal or the failure type. */
     const compete = Effect.gen(function* () {
       const result = yield* Effect.result(rotate);
 
@@ -529,282 +1293,602 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
     const sql = await database().runPromise(SqlClient.SqlClient);
 
     // Compete as soon as the outer transaction commits, before the adapter sends the prompt.
-    return { host: duringGrant(run.host, sql.afterCommit(compete)), outcomes };
+    return {
+      host: duringGrant(run.host, sql.afterCommit(compete)),
+      outcomes,
+    };
   }
 
+  /** Install a database trigger that aborts updates marking prompts as submitted. */
   const interruptSubmission = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
     yield* sql`create function stop_submission() returns trigger language plpgsql as $$
       begin raise exception 'abort submission'; end $$`;
+
     yield* sql`create trigger stop_submission before update on tessera_opencode
       for each row when (new.submitted) execute function stop_submission()`;
   });
 
-  test("release the checkout lock on rollback without submitting the prompt", async () => {
-    await fixture(async (service) => {
-      const run = await externalRun(service.options);
-      const send = await step(run.host, run.open);
-      const rotate = await rotateWriter(run);
-      await database().runPromise(interruptSubmission);
+  test(
+    "release the checkout lock on rollback without submitting the prompt",
+    /** Rolling back submission releases the checkout lock without sending the prompt. */
+    async function releaseCheckoutOnRollback() {
+      await fixture(
+        /** Force submission rollback and verify checkout reassignment without sending a prompt. */
+        async function forceSubmissionRollback(service) {
+          const run = await externalRun(service.options);
 
-      await expect(step(run.host, send)).rejects.toMatchObject({
-        _tag: "RuntimeFailure",
-        reason: "UnknownOutcome",
-      });
-      await expectUnsent(run.host, send, service);
+          const send = await step(run.host, run.open);
 
-      const next = await Effect.runPromise(rotate);
-      expect(next.path).toBe(run.path);
-    });
-  }, 60000);
+          const rotate = await rotateWriter(run);
 
-  test("hold the external writer until the submitted prompt drains", async () => {
-    await fixture(async (service) => {
-      const run = await externalRun(service.options);
-      const send = await step(run.host, run.open);
-      const probe = await competeAtCommit(run);
-      const observe = await step(probe.host, send);
-      expect(probe.outcomes).toEqual(["LeaseConflict"]);
-      await service.waitForRequest();
+          await database().runPromise(interruptSubmission);
 
-      const requested = await act(run.host, observe, "cancel");
-      expect(requested.progress._tag).toBe("interrupt");
-      await stillReserved(run);
+          await expectTicketRejection(step(run.host, send), {
+            _tag: "RuntimeFailure",
+            reason: "UnknownOutcome",
+          });
 
-      const done = await settle(run.host, requested.ticket);
-      expect(done.progress._tag).toBe("cancelled");
-      await verifyReassignment(run, done.ticket);
-      expect(service.prompts()).toBe(1);
-    });
-  }, 60000);
+          await reconnect();
 
-  test("retain external edits for a correction and release only after final review", async () => {
-    await fixture(async (service) => {
-      const run = await externalRun(service.options);
-      const send = await step(run.host, run.open);
-      const observe = await step(run.host, send);
-      await changeCheckout(run.path, "contents");
+          expectUnsent(await dispatchState(run.host, send, service), send, [], 0, 0);
 
-      const done = await settle(run.host, observe);
-      expect(done.progress).toMatchObject({ _tag: "failed", reason: "exhausted" });
-      expect(service.prompts()).toBe(2);
+          const next = await Effect.runPromise(rotate);
 
-      await verifyReassignment(run, done.ticket);
-      expect(await readFile(join(run.path, "fixture.txt"), "utf8")).toBe("local edit");
-    }, "complete");
-  }, 60000);
+          expectOriginalCheckoutPath(next.path, run.path);
+        },
+      );
+    },
+    60000,
+  );
 
-  async function prepareSubmission(options: Options) {
-    const { first, host } = await begin(options);
-    const ready = await approve(options, first.ticket);
-    const open = await step(host, ready.ticket);
-    const send = await step(host, open);
-
-    return { host, send };
+  /** The next writer receives the original checkout path after rollback. */
+  function expectOriginalCheckoutPath(observed: string, expected: string) {
+    expect(observed).toBe(expected);
   }
 
-  async function submitPrompt(options: Options) {
-    const { host, send } = await prepareSubmission(options);
-    const observe = await step(host, send);
+  test(
+    "hold the external writer until the submitted prompt drains",
+    /** The run retains its external writer until the submitted prompt drains. */
+    async function holdWriterUntilPromptDrains() {
+      await fixture(
+        /** Attempt writer rotation at commit, then verify reservation through cancellation and eventual reassignment. */
+        async function contestCheckoutAtCommit(service) {
+          const run = await externalRun(service.options);
 
-    return { host, observe };
+          const send = await step(run.host, run.open);
+
+          const probe = await competeAtCommit(run);
+
+          const observe = await step(probe.host, send);
+
+          expectSingleLeaseConflict(probe.outcomes, ["LeaseConflict"]);
+
+          await service.waitForRequest();
+
+          const requested = await act(run.host, observe, "cancel");
+
+          expectGuidedStage(requested.progress._tag, "interrupt");
+
+          const conflict = await Effect.runPromise(Effect.flip(run.acquire));
+
+          expectCompetingLeaseConflict(conflict, {
+            _tag: "LeaseConflict",
+          });
+
+          const done = await settle(run.host, requested.ticket);
+
+          expectGuidedStage(done.progress._tag, "cancelled");
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectSameCheckoutPath(next.path, run.path);
+
+          const replayed = await step(run.host, done.ticket);
+
+          expectGuidedTicket(replayed, done.ticket);
+
+          const renewed = await Effect.runPromise(renew(run.host.project, next));
+
+          expectNewLeaseGeneration(renewed.generation, next.generation);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** The competing writer encounters exactly one lease conflict immediately after commit. */
+  function expectSingleLeaseConflict(observed: readonly string[], expected: readonly string[]) {
+    expect(observed).toEqual(expected);
   }
 
-  function revoked(host: GuidedHost): GuidedHost {
-    return {
-      ...host,
-      authority: (scope) =>
-        Effect.succeed({
-          caller: { actorId: scope.actorId, projectId: scope.projectId, role: "operator" },
-          live: scope,
-          access: {},
-        }),
-      policy: () => ({ ...host.policy(), capabilities: ["observe", "requestCancellation"] }),
-    };
+  test(
+    "retain external edits for a correction and release only after final review",
+    /** The run preserves edits during correction and releases the checkout only after final review. */
+    async function preserveEditsThroughReview() {
+      await fixture(
+        /** Edit the checkout and verify the change survives correction and reassignment. */
+        async function editCheckoutBeforeCorrection(service) {
+          const run = await externalRun(service.options);
+
+          const send = await step(run.host, run.open);
+
+          const observe = await step(run.host, send);
+
+          await changeCheckout(run.path, "contents");
+
+          const done = await settle(run.host, observe);
+
+          expectExhaustedCorrections(done.progress, {
+            _tag: "failed",
+            reason: "exhausted",
+          });
+
+          expectServiceCount(service.prompts(), 2);
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectSameCheckoutPath(next.path, run.path);
+
+          const replayed = await step(run.host, done.ticket);
+
+          expectGuidedTicket(replayed, done.ticket);
+
+          const renewed = await Effect.runPromise(renew(run.host.project, next));
+
+          expectNewLeaseGeneration(renewed.generation, next.generation);
+
+          expectLocalEditPreserved(
+            await readFile(join(run.path, "fixture.txt"), "utf8"),
+            "local edit",
+          );
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  /** The run fails after exhausting its correction attempts. */
+  function expectExhaustedCorrections(observed: Progress, expected: object) {
+    expect(observed).toMatchObject(expected);
   }
 
-  const denials = Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+  /** The fixture file retains the local edit after checkout reassignment. */
+  function expectLocalEditPreserved(observed: string, expected: string) {
+    expect(observed).toBe(expected);
+  }
+}
 
-    return yield* sql`select event, reason from tessera_audit where result='denied' order by id`;
-  });
-
-  function changeAfterCheck(host: GuidedHost, reason: "approval" | "policy", attempts: string[]) {
+/** Remove approval authority during a check and while the run waits. */
+function approvalRevocation({
+  database,
+  reconnect,
+  begin,
+  read,
+  act,
+  settle,
+  externalRun,
+  step,
+  denials,
+}: GuidedContext) {
+  /** Return a host that records trials, then restricts policy and optionally authority. */
+  function changeAfterCheck(
+    host: GuidedHost,
+    reason:
+      /** Choose approval to restrict both authority and policy after the check returns. */
+      | "approval"
+      /** Choose policy to restrict capabilities after the check without changing authority. */
+      | "policy",
+    attempts: string[],
+  ) {
     const restricted = revoked(host);
 
     return {
       ...host,
+
+      /** Run the host's check, record its trial identifier, and return the outcome. */
       test: async (plan) => {
         const result = await host.test(plan);
+
         attempts.push(plan.trial);
 
         return result;
       },
+
+      /** Restrict authority only for approval changes after at least one recorded trial. */
       authority: (scope, event) => {
-        const current = attempts.length && reason === "approval" ? restricted : host;
+        /** The caller selected approval and the host has recorded a trial. */
+        function isApprovalChangeAfterTrial() {
+          return attempts.length && reason === "approval";
+        }
+
+        const current = isApprovalChangeAfterTrial() ? restricted : host;
 
         return current.authority(scope, event);
       },
+
+      /** Apply the restricted policy after the first recorded trial regardless of reason. */
       policy: () => (attempts.length ? restricted : host).policy(),
     } satisfies GuidedHost;
   }
 
   test.each(["approval", "policy"] as const)(
     "finish a returned check and release the external writer if %s changes before commit",
-    async (reason) => {
-      await fixture(async (service) => {
-        const run = await externalRun(service.options);
-        const attempts: string[] = [];
-        const changed = changeAfterCheck(run.host, reason, attempts);
 
-        await expect(settle(changed, run.open)).rejects.toMatchObject({ reason: "Denied" });
-        await reconnect();
+    /** An approval or policy change before commit ends execution and releases the external writer. */
+    async function releaseWriterOnAuthorizationChange(reason) {
+      await fixture(
+        /** Change authorization after the check returns, then verify failure, reassignment, and submission records. */
+        async function revokeAfterReturnedCheck(service) {
+          const run = await externalRun(service.options);
 
-        const done = await read(run.host, run.open);
-        expect(done.progress).toMatchObject({ _tag: "failed", reason });
-        await verifyReassignment(run, done.ticket);
+          const attempts: string[] = [];
 
-        const proof = await database().runPromise(receipts);
-        expect(proof.journal.at(-1)).toBe("ExecutionFailed");
-        expect(proof.reports).toEqual([]);
-        expect(proof.submissions).toHaveLength(1);
-        expect(attempts).toEqual(proof.submissions.map((row) => row.operation_id));
-        expect(service.calls()).toBe(1);
+          const changed = changeAfterCheck(run.host, reason, attempts);
 
-        if (reason === "approval")
-          expect(await database().runPromise(denials)).toContainEqual({
-            event: "retry",
-            reason: "invalid",
+          await expectRunRejection(settle(changed, run.open), {
+            reason: "Denied",
           });
-      }, "complete");
+
+          await reconnect();
+
+          const done = await read(run.host, run.open);
+
+          expectAuthorizationFailureReason(done.progress, {
+            _tag: "failed",
+            reason,
+          });
+
+          const next = await Effect.runPromise(run.acquire);
+
+          expectSameCheckoutPath(next.path, run.path);
+
+          const replayed = await step(run.host, done.ticket);
+
+          expectGuidedTicket(replayed, done.ticket);
+
+          const renewed = await Effect.runPromise(renew(run.host.project, next));
+
+          expectNewLeaseGeneration(renewed.generation, next.generation);
+
+          const proof = await database().runPromise(receipts);
+
+          expectLastJournalEvent(proof.journal.at(-1), "ExecutionFailed");
+
+          expectRevokedCheck(proof, [], 1);
+
+          /** Return the operation identifier from a submission record. */
+          function submissionOperationId(row: NonNullable<typeof proof.submissions>[number]) {
+            return row.operation_id;
+          }
+
+          /** Include every operation observed by the provider. */
+          function recordedSubmissions() {
+            return proof.submissions.map(submissionOperationId);
+          }
+
+          expectTrialsMatchSubmissions(attempts, recordedSubmissions());
+
+          expectServiceCount(service.calls(), 1);
+
+          if (reason === "approval") {
+            expectInvalidApprovalRetry(await database().runPromise(denials), {
+              event: "retry",
+              reason: "invalid",
+            });
+          }
+
+          /** A revoked check cannot publish a report or repeat its submission. */
+          function expectRevokedCheck(
+            observed: typeof proof,
+            expectedReports: readonly [],
+            expectedSubmissionCount: number,
+          ) {
+            expect(observed.reports).toEqual(expectedReports);
+            expect(observed.submissions).toHaveLength(expectedSubmissionCount);
+          }
+        },
+        "complete",
+      );
     },
     60000,
   );
 
-  test("finish a waiting run when the assigned approver must revoke the plan", async () => {
-    await fixture(async (service) => {
-      const { first, host } = await begin(service.options);
-      const approver = await client(service.options, true);
-
-      const changed: GuidedHost = {
-        ...approver,
-        authority: (scope) =>
-          Effect.succeed({
-            caller: { actorId: scope.approverId, projectId: scope.projectId, role: "approver" },
-            live: { ...scope, policy: "v2" },
-            access: {},
-          }),
-      };
-
-      await expect(act(changed, first.ticket, "approve")).rejects.toMatchObject({
-        reason: "Denied",
-      });
-      await reconnect();
-
-      const closed = await read(host, first.ticket);
-      expect(closed.progress).toEqual({ _tag: "failed", reason: "approval" });
-      await expect(act(approver, closed.ticket, "approve")).rejects.toMatchObject({
-        reason: "Stale",
-      });
-
-      const proof = await database().runPromise(receipts);
-      expect(proof.journal).toEqual(["ExecutionStarted", "ApprovalRequested", "ExecutionFailed"]);
-      expect(proof.submissions).toEqual([]);
-      expect(await database().runPromise(denials)).toEqual([{ event: "approve", reason: "stale" }]);
-      expect(service.calls()).toBe(0);
-    });
-  }, 30000);
-
-  async function expectUnsent(host: GuidedHost, send: Ticket, service: Service) {
-    await reconnect();
-
-    expect(await read(host, send)).toMatchObject({ ticket: send, progress: { _tag: "send" } });
-    expect((await database().runPromise(receipts)).submissions).toEqual([]);
-    expect(service.prompts()).toBe(0);
-    expect(service.calls()).toBe(0);
+  /** After reconnection, the run identifies approval or policy as the failure cause. */
+  function expectAuthorizationFailureReason(observed: Progress, expected: object) {
+    expect(observed).toMatchObject(expected);
   }
 
-  function restrictDuringGrant(host: GuidedHost, reason: "access" | "policy"): GuidedHost {
+  /** Recorded trial identifiers match submission operation identifiers in order. */
+  function expectTrialsMatchSubmissions(observed: readonly string[], expected: readonly string[]) {
+    expect(observed).toEqual(expected);
+  }
+
+  /** The audit log includes a retry denial for invalid approval. */
+  function expectInvalidApprovalRetry(observed: readonly SqlConnection.Row[], expected: unknown) {
+    expect(observed).toContainEqual(expected);
+  }
+
+  test(
+    "finish a waiting run when the assigned approver must revoke the plan",
+    /** A stale approval attempt by the assigned approver ends the waiting run. */
+    async function closeStaleApprovalRequest() {
+      await fixture(
+        /** Change the assigned approver's live policy and verify closure without submission. */
+        async function changeApproverPolicy(service) {
+          const { first, host } = await begin(service.options);
+
+          const approver = await approverClient(service.options);
+
+          const changed: GuidedHost = {
+            ...approver,
+
+            /** Return the assigned approver with policy version two and no access grants. */
+            authority: (scope) =>
+              Effect.succeed({
+                caller: {
+                  actorId: scope.approverId,
+                  projectId: scope.projectId,
+                  role: "approver",
+                },
+                live: {
+                  ...scope,
+                  policy: "v2",
+                },
+                access: {},
+              }),
+          };
+
+          await expectRunRejection(act(changed, first.ticket, "approve"), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          const closed = await read(host, first.ticket);
+
+          expectGuidedProgress(closed.progress, {
+            _tag: "failed",
+            reason: "approval",
+          });
+
+          await expectRunRejection(act(approver, closed.ticket, "approve"), {
+            reason: "Stale",
+          });
+
+          const proof = await database().runPromise(receipts);
+
+          expectInvalidatedApproval(
+            proof,
+            ["ExecutionStarted", "ApprovalRequested", "ExecutionFailed"],
+            [],
+          );
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "approve",
+              reason: "stale",
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 0);
+
+          /** A new approver policy must stop execution before submission. */
+          function expectInvalidatedApproval(
+            observed: typeof proof,
+            expectedJournal: readonly string[],
+            expectedSubmissions: readonly [],
+          ) {
+            expect(observed.journal).toEqual(expectedJournal);
+            expect(observed.submissions).toEqual(expectedSubmissions);
+          }
+        },
+      );
+    },
+    30000,
+  );
+}
+
+/** Reject changed capabilities or mixed authorization revisions before sending. */
+function dispatchAuthorization({
+  database,
+  reconnect,
+  step,
+  prepareSubmission,
+  denials,
+  dispatchState,
+}: GuidedContext) {
+  /** Return a host that restricts access or policy during grant resolution. */
+  function restrictDuringGrant(
+    host: GuidedHost,
+    reason:
+      /** Choose access to block advancement while preserving the original policy. */
+      | "access"
+      /** Choose policy to limit capabilities to observation and cancellation requests. */
+      | "policy",
+  ): GuidedHost {
     let restricted = false;
+
     const remote = duringGrant(
       host,
-      Effect.sync(() => {
-        restricted = true;
-      }),
+      Effect.sync(
+        /** Activate the selected restriction during grant resolution. */
+        function activateGrantRestriction() {
+          restricted = true;
+        },
+      ),
     );
 
     return {
       ...remote,
+
+      /** Return authorization revision zero before restriction and one afterward. */
       authorizationRevision: () => (restricted ? 1n : 0n),
-      allow: (key, action) =>
-        !(restricted && reason === "access" && action === "advance") && host.allow(key, action),
-      policy: () => (restricted && reason === "policy" ? revoked(host) : host).policy(),
+
+      /** Deny advancement under the access restriction; otherwise follow the host's decision. */
+      allow: (key, action) => {
+        /** Revoke advancement only, keeping reads available to observe the denial. */
+        function deniesAdvance() {
+          return restricted && reason === "access" && action === "advance";
+        }
+
+        return !deniesAdvance() && host.allow(key, action);
+      },
+
+      /** Preserve the host policy unless grant resolution activates the policy restriction. */
+      policy: () => {
+        /** The caller selected policy and grant resolution has activated restrictions. */
+        function isPolicyRestrictionActive() {
+          return restricted && reason === "policy";
+        }
+
+        return (isPolicyRestrictionActive() ? revoked(host) : host).policy();
+      },
     };
   }
 
   test.each(["access", "policy"] as const)(
     "deny dispatch when host %s changes during final grant resolution",
-    async (reason) => {
-      await fixture(async (service) => {
-        const { host, send } = await prepareSubmission(service.options);
-        const changed = restrictDuringGrant(host, reason);
 
-        await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
-        await expectUnsent(host, send, service);
-        expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason }]);
-      });
+    /** The host denies dispatch when access or policy changes during final grant resolution. */
+    async function denyDispatchOnRestriction(reason) {
+      await fixture(
+        /** Change access or policy during grant resolution and verify denial without submission. */
+        async function restrictHostDuringGrant(service) {
+          const { host, send } = await prepareSubmission(service.options);
+
+          const changed = restrictDuringGrant(host, reason);
+
+          await expectTicketRejection(step(changed, send), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason,
+            },
+          ]);
+        },
+      );
     },
     60000,
   );
 
+  /** Return a host that changes approvers between authority resolution and dispatch authorization. */
   function changingAssignment(host: GuidedHost): GuidedHost {
     let revision = 0n;
     let resolved = false;
-    const remote = duringLookup(host, async () => {
-      revision = 1n;
-    });
 
+    const remote = duringLookup(
+      host,
+      /** Set the authorization revision to one during runtime lookup. */
+      async function advanceLookupRevision() {
+        revision = 1n;
+      },
+    );
+
+    /** Give the actor the approval assignment on the replacement revision. */
+    function reassignedReview(scope: Parameters<GuidedHost["authority"]>[0]) {
+      return {
+        ...scope,
+        approverId: scope.actorId,
+      };
+    }
+
+    /** Resolve authority for the current assignment and track completion at revision one. */
     const authority: GuidedHost["authority"] = (scope, event) =>
-      Effect.gen(function* () {
-        const current = revision === 2n ? { ...scope, approverId: scope.actorId } : scope;
+      Effect.gen(
+        /** Substitute the actor for the assigned approver only at revision two. */
+        function* resolveRevisionApprover() {
+          const current = revision === 2n ? reassignedReview(scope) : scope;
 
-        const facts = yield* host.authority(current, event);
-        resolved = revision === 1n;
+          const facts = yield* host.authority(current, event);
 
-        return facts;
-      });
+          resolved = revision === 1n;
 
+          return facts;
+        },
+      );
+
+    /** Switch to revision two on advancement after resolving revision one, then consult the host. */
     const allow: GuidedHost["allow"] = (key, action) => {
       // Only the replacement assignment has dispatch after the lookup.
-      if (resolved && action === "advance") revision = 2n;
+
+      /** The host resolved authority at revision one and now checks advancement permission. */
+      function isAdvanceAfterAuthorityResolution() {
+        return resolved && action === "advance";
+      }
+
+      if (isAdvanceAfterAuthorityResolution()) {
+        revision = 2n;
+      }
 
       return host.allow(key, action);
     };
 
     return {
       ...remote,
+
+      /** Return the host's current authorization revision. */
       authorizationRevision: () => revision,
       authority,
       allow,
+
+      /** Restrict capabilities at revision one and use the original policy otherwise. */
       policy: () => (revision === 1n ? revoked(host) : host).policy(),
     };
   }
 
-  test("reject an assignment and dispatch capability from different revisions", async () => {
-    await fixture(async (service) => {
-      const { host, send } = await prepareSubmission(service.options);
+  test(
+    "reject an assignment and dispatch capability from different revisions",
+    /** The host rejects dispatch when assignment and permission come from different revisions. */
+    async function rejectMixedRevisionDispatch() {
+      await fixture(
+        /** Change assignments during authorization, then verify no submission and a stale retry denial. */
+        async function switchApproverBeforeDispatch(service) {
+          const { host, send } = await prepareSubmission(service.options);
 
-      await expect(step(changingAssignment(host), send)).rejects.toMatchObject({
-        _tag: "RuntimeFailure",
-        reason: "Denied",
-      });
+          await expectTicketRejection(step(changingAssignment(host), send), {
+            _tag: "RuntimeFailure",
+            reason: "Denied",
+          });
 
-      await expectUnsent(host, send, service);
-      expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason: "stale" }]);
-    });
-  }, 60000);
+          await reconnect();
 
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason: "stale",
+            },
+          ]);
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** Distinguish a refused identity from an unavailable lookup in the audit log. */
+function dispatchIdentity({
+  database,
+  reconnect,
+  step,
+  prepareSubmission,
+  denials,
+  dispatchState,
+}: GuidedContext) {
+  /** List denied audit events with project, request, actor, reason, operation, and target details. */
   const refusedIdentities = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
@@ -812,46 +1896,102 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
       from tessera_audit where result='denied'`;
   });
 
-  test("record a refused dispatch identity without attributing it to the owner", async () => {
-    await fixture(async (service) => {
-      const { host, send } = await prepareSubmission(service.options);
-      const refused = duringGrant(host, Effect.fail(new Blocked({ reason: "Denied" })));
+  test(
+    "record a refused dispatch identity without attributing it to the owner",
+    /** The audit log records an unresolved actor instead of the owner after refusal. */
+    async function avoidOwnerAttribution() {
+      await fixture(
+        /** Simulate identity refusal and verify dispatch stops without attributing it to the owner. */
+        async function refuseDispatchIdentity(service) {
+          const { host, send } = await prepareSubmission(service.options);
 
-      await expect(step(refused, send)).rejects.toMatchObject({
-        _tag: "RuntimeFailure",
-        reason: "Denied",
-      });
+          const refused = duringGrant(
+            host,
+            Effect.fail(
+              new Blocked({
+                reason: "Denied",
+              }),
+            ),
+          );
 
-      await expectUnsent(host, send, service);
-      expect(await database().runPromise(refusedIdentities)).toEqual([
-        {
-          project_id: "PROJECT-a",
-          request_id: "REQUEST-first",
-          actor_id: "unresolved",
-          event: "retry",
-          reason: "forbidden",
-          operation_id: null,
-          target: "redacted",
+          await expectTicketRejection(step(refused, send), {
+            _tag: "RuntimeFailure",
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
+
+          expectDenialRows(await database().runPromise(refusedIdentities), [
+            {
+              project_id: "PROJECT-a",
+              request_id: "REQUEST-first",
+              actor_id: "unresolved",
+              event: "retry",
+              reason: "forbidden",
+              operation_id: null,
+              target: "redacted",
+            },
+          ]);
         },
-      ]);
-    });
-  }, 60000);
+      );
+    },
+    60000,
+  );
 
-  test("keep an uncertain identity lookup distinct from an explicit refusal", async () => {
-    await fixture(async (service) => {
-      const { host, send } = await prepareSubmission(service.options);
-      const failed = duringGrant(host, Effect.fail(new Blocked({ reason: "Uncertain" })));
+  test(
+    "keep an uncertain identity lookup distinct from an explicit refusal",
+    /** An uncertain identity lookup produces an unknown outcome rather than a denial. */
+    async function distinguishUncertainIdentity() {
+      await fixture(
+        /** Make identity resolution uncertain and verify no submission or denial follows. */
+        async function simulateUncertainLookup(service) {
+          const { host, send } = await prepareSubmission(service.options);
 
-      await expect(step(failed, send)).rejects.toMatchObject({
-        _tag: "RuntimeFailure",
-        reason: "UnknownOutcome",
-      });
+          const failed = duringGrant(
+            host,
+            Effect.fail(
+              new Blocked({
+                reason: "Uncertain",
+              }),
+            ),
+          );
 
-      await expectUnsent(host, send, service);
-      expect(await database().runPromise(denials)).toEqual([]);
-    });
-  }, 60000);
+          await expectTicketRejection(step(failed, send), {
+            _tag: "RuntimeFailure",
+            reason: "UnknownOutcome",
+          });
 
+          await reconnect();
+
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
+
+          expectNoIdentityDenials(await database().runPromise(denials), []);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** The audit log contains no denials after the uncertain identity lookup. */
+  function expectNoIdentityDenials(observed: readonly SqlConnection.Row[], expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Expire or revoke the grant between lookup and submission. */
+function dispatchExpiry({
+  database,
+  reconnect,
+  read,
+  step,
+  externalRun,
+  prepareSubmission,
+  denials,
+  dispatchState,
+}: GuidedContext) {
+  /** Attempt a dispatch claim while inspection advances the transaction clock past grant expiry. */
   const expireDuringInspection = Effect.fn(function* (host: GuidedHost, send: Ticket) {
     const sql = yield* SqlClient.SqlClient;
 
@@ -863,145 +2003,355 @@ postgresSuite("guided delivery", ({ database, reconnect, connection }) => {
       Effect.orDie,
       Effect.as(undefined),
     );
-    const claim = claimGuided(send, host.authority, { inspect, refusal: () => undefined });
+
+    const claim = claimGuided(send, host.authority, {
+      inspect,
+      /** Take no action and return nothing on claim refusal. */
+      refusal: () => undefined,
+    });
 
     return yield* sql.withTransaction(claim);
   });
 
-  test("deny a grant that expires while validating the external checkout for dispatch", async () => {
-    await fixture(async (service) => {
-      const { host, open } = await externalRun(service.options);
-      const send = await step(host, open);
+  test(
+    "deny a grant that expires while validating the external checkout for dispatch",
+    /** The host denies dispatch when the grant expires during external checkout inspection. */
+    async function denyExpiredCheckoutGrant() {
+      await fixture(
+        /** Expire the grant during checkout inspection and verify refusal without submission. */
+        async function expireGrantDuringInspection(service) {
+          const { host, open } = await externalRun(service.options);
 
-      expect(await database().runPromise(expireDuringInspection(host, send))).toBe(false);
+          const send = await step(host, open);
 
-      await expectUnsent(host, send, service);
-      expect(await database().runPromise(denials)).toEqual([{ event: "retry", reason: "expired" }]);
-    });
-  }, 60000);
+          expectExpiredClaimRejected(
+            await database().runPromise(expireDuringInspection(host, send)),
+            false,
+          );
 
-  test("recheck the grant after runtime lookup before committing a submission", async () => {
-    await fixture(async (service) => {
-      const { host, send } = await prepareSubmission(service.options);
-      let revokedDuringLookup = false;
+          await reconnect();
 
-      const changed: GuidedHost = {
-        ...host,
-        policy: () => (revokedDuringLookup ? revoked(host) : host).policy(),
-        authority: (scope, event) =>
-          (revokedDuringLookup ? revoked(host) : host).authority(scope, event),
-        service: {
-          ...host.service,
-          fetch: async (input, init) => {
-            const response = await (host.service.fetch ?? fetch)(input, init);
-            revokedDuringLookup = true;
+          expectUnsent(await dispatchState(host, send, service), send, [], 0, 0);
 
-            return response;
-          },
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason: "expired",
+            },
+          ]);
         },
-      };
-
-      await expect(step(changed, send)).rejects.toMatchObject({ reason: "Denied" });
-      await reconnect();
-
-      // Restoring both policy and authority cannot restore the invalidated approval.
-      await expect(step(host, send)).rejects.toMatchObject({ reason: "Denied" });
-      expect((await read(host, send)).ticket).toEqual(send);
-      expect(await database().runPromise(denials)).toEqual([
-        { event: "retry", reason: "invalid" },
-        { event: "retry", reason: "conflict" },
-      ]);
-      expect((await database().runPromise(receipts)).submissions).toEqual([]);
-      expect(service.prompts()).toBe(0);
-      expect(service.calls()).toBe(0);
-    });
-  }, 60000);
-
-  test("stop only the owned session after repository write access is revoked", async () => {
-    await fixture(async (service) => {
-      const { host, observe } = await submitPrompt(service.options);
-      await service.waitForRequest();
-
-      const approver = await client(service.options, true);
-      await expect(act(approver, observe, "cancel")).rejects.toMatchObject({ reason: "Denied" });
-
-      const operator = revoked(host);
-
-      await expect(step(operator, observe)).rejects.toMatchObject({ reason: "Denied" });
-      await reconnect();
-
-      await expect(step(host, observe)).rejects.toMatchObject({ reason: "Denied" });
-      expect(await database().runPromise(denials)).toContainEqual({
-        event: "retry",
-        reason: "invalid",
-      });
-
-      const requested = await act(operator, observe, "cancel");
-      expect(requested.progress._tag).toBe("interrupt");
-      await reconnect();
-
-      const done = await settle(operator, requested.ticket);
-
-      expect(done.progress).toEqual({ _tag: "cancelled", late: null });
-      expect((await database().runPromise(receipts)).journal.at(-1)).toBe("ExecutionCancelled");
-      expect(service.prompts()).toBe(1);
-    });
-  }, 60000);
-
-  test("recover a crash before interrupt without silently repeating an uncertain stop", async ({
-    signal,
-  }) => {
-    await fixture(async (service) => {
-      const { options } = service;
-      const { host, observe } = await submitPrompt(options);
-      await service.waitForRequest();
-
-      const requested = await act(host, observe, "cancel");
-      expect(await restart(options, connection(), requested.ticket, "interrupt", signal)).toBe(73);
-      await reconnect();
-
-      const operator = revoked(host);
-      const pending = await read(operator, observe);
-      expect(pending.progress._tag).toBe("cancelling");
-      await expect(step(operator, pending.ticket)).rejects.toMatchObject({ reason: "Uncertain" });
-      expect(await read(operator, observe)).toEqual(pending);
-
-      const confirmed = await act(operator, pending.ticket, "cancel");
-      const done = await settle(operator, confirmed.ticket);
-
-      expect(done.progress).toEqual({ _tag: "cancelled", late: null });
-      expect(service.calls()).toBe(1);
-      expect(service.prompts()).toBe(1);
-    });
-  }, 120000);
-
-  test.each(["complete", "hold"] as const)(
-    "cancel during %s and drain the original session",
-    async (reply) => {
-      await fixture(async (service) => {
-        const { host, observe } = await submitPrompt(service.options);
-        await service.waitForRequest();
-
-        const requested = await act(host, observe, "cancel");
-        expect(requested.progress._tag).toBe("interrupt");
-        expect((await database().runPromise(receipts)).journal.at(-1)).toBe("ApprovalGranted");
-
-        // Commit cancellation first, then let the model finish before the next reconciliation.
-        if (reply === "complete") service.finish();
-        const late =
-          reply === "complete"
-            ? await database().runPromise(completedSession(host, requested))
-            : null;
-
-        const done = await settle(host, requested.ticket);
-
-        expect(done.progress).toEqual({ _tag: "cancelled", late });
-        const proof = await database().runPromise(receipts);
-        expect(proof.journal.at(-1)).toBe("ExecutionCancelled");
-        expect(proof.reports).toEqual([]);
-        expect(service.prompts()).toBe(1);
-      });
+      );
     },
     60000,
   );
-});
+
+  /** The dispatch claim fails when the grant expires during inspection. */
+  function expectExpiredClaimRejected(observed: boolean, expected: boolean) {
+    expect(observed).toBe(expected);
+  }
+
+  test(
+    "recheck the grant after runtime lookup before committing a submission",
+    /** Revoking authorization during runtime lookup prevents submission even after authority returns. */
+    async function recheckGrantAfterLookup() {
+      await fixture(
+        /** Revoke policy and authority during lookup, restore both, and verify dispatch stays blocked. */
+        async function revokeAuthorizationDuringLookup(service) {
+          const { host, send } = await prepareSubmission(service.options);
+
+          let revokedDuringLookup = false;
+
+          const changed: GuidedHost = {
+            ...host,
+
+            /** Return the original policy until lookup triggers revocation, then restrict capabilities. */
+            policy: () => (revokedDuringLookup ? revoked(host) : host).policy(),
+
+            /** Resolve authority through the original host until revocation, then use the restricted host. */
+            authority: (scope, event) =>
+              (revokedDuringLookup ? revoked(host) : host).authority(scope, event),
+            service: {
+              ...host.service,
+
+              /** Use the service or default client, then revoke authorization before returning the response. */
+              fetch: async (input, init) => {
+                const response = await (host.service.fetch ?? fetch)(input, init);
+
+                revokedDuringLookup = true;
+
+                return response;
+              },
+            },
+          };
+
+          await expectTicketRejection(step(changed, send), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          // Restoring both policy and authority cannot restore the invalidated approval.
+          await expectTicketRejection(step(host, send), {
+            reason: "Denied",
+          });
+
+          expectGuidedTicket((await read(host, send)).ticket, send);
+
+          expectDenialRows(await database().runPromise(denials), [
+            {
+              event: "retry",
+              reason: "invalid",
+            },
+            {
+              event: "retry",
+              reason: "conflict",
+            },
+          ]);
+
+          expectNeitherAttemptSubmitted((await database().runPromise(receipts)).submissions, []);
+
+          expectServiceCount(service.prompts(), 0);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** Neither dispatch attempt creates a submission record. */
+  function expectNeitherAttemptSubmitted(observed: unknown, expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Limit interruption to the session owned by the cancelled execution. */
+function sessionOwnership({
+  database,
+  reconnect,
+  step,
+  act,
+  settle,
+  submitPrompt,
+  denials,
+}: GuidedContext) {
+  test(
+    "stop only the owned session after repository write access is revoked",
+    /** Operators can cancel only their own sessions after losing repository write access. */
+    async function cancelOwnedSessionAfterRevocation() {
+      await fixture(
+        /** Verify approver denial, then cancel the operator's session without repository write access. */
+        async function cancelAsRestrictedOperator(service) {
+          const { host, observe } = await submitPrompt(service.options);
+
+          await service.waitForRequest();
+
+          const approver = await approverClient(service.options);
+
+          await expectRunRejection(act(approver, observe, "cancel"), {
+            reason: "Denied",
+          });
+
+          const operator = revoked(host);
+
+          await expectTicketRejection(step(operator, observe), {
+            reason: "Denied",
+          });
+
+          await reconnect();
+
+          await expectTicketRejection(step(host, observe), {
+            reason: "Denied",
+          });
+
+          expectInvalidSessionRetry(await database().runPromise(denials), {
+            event: "retry",
+            reason: "invalid",
+          });
+
+          const requested = await act(operator, observe, "cancel");
+
+          expectGuidedStage(requested.progress._tag, "interrupt");
+
+          await reconnect();
+
+          const done = await settle(operator, requested.ticket);
+
+          expectGuidedProgress(done.progress, {
+            _tag: "cancelled",
+            late: null,
+          });
+
+          expectLastJournalEvent(
+            (await database().runPromise(receipts)).journal.at(-1),
+            "ExecutionCancelled",
+          );
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** The audit log includes a retry denial for invalid approval. */
+  function expectInvalidSessionRetry(observed: readonly SqlConnection.Row[], expected: unknown) {
+    expect(observed).toContainEqual(expected);
+  }
+}
+
+/** Recover pending interrupts and reconcile completion with cancellation. */
+function interruptRecovery({
+  database,
+  connection,
+  reconnect,
+  read,
+  step,
+  act,
+  settle,
+  submitPrompt,
+}: GuidedContext) {
+  test(
+    "recover a crash before interrupt without silently repeating an uncertain stop",
+    /** After a crash, recovery requires confirmation before retrying an uncertain stop. */
+    async function recoverUncertainStop({ signal }) {
+      await fixture(
+        /** Simulate a crash before interruption, verify uncertainty, then explicitly confirm cancellation. */
+        async function confirmStopAfterCrash(service) {
+          const { options } = service;
+
+          const { host, observe } = await submitPrompt(options);
+
+          await service.waitForRequest();
+
+          const requested = await act(host, observe, "cancel");
+
+          expectWorkerExit(
+            await restart(options, connection(), requested.ticket, "interrupt", signal),
+            73,
+          );
+
+          await reconnect();
+
+          const operator = revoked(host);
+
+          const pending = await read(operator, observe);
+
+          expectGuidedStage(pending.progress._tag, "cancelling");
+
+          await expectTicketRejection(step(operator, pending.ticket), {
+            reason: "Uncertain",
+          });
+
+          expectPendingCancellationUnchanged(await read(operator, observe), pending);
+
+          const confirmed = await act(operator, pending.ticket, "cancel");
+
+          const done = await settle(operator, confirmed.ticket);
+
+          expectGuidedProgress(done.progress, {
+            _tag: "cancelled",
+            late: null,
+          });
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** The uncertain step leaves the pending ticket and progress unchanged. */
+  function expectPendingCancellationUnchanged(observed: Run, expected: Run) {
+    expect(observed).toEqual(expected);
+  }
+
+  test.each(["complete", "hold"] as const)(
+    "cancel during %s and drain the original session",
+
+    /** Cancel and drain the original session whether the reply arrives or remains pending. */
+    async function cancelAndDrainOriginalSession(reply) {
+      await fixture(
+        /** Cancel an active prompt and verify settlement, journal entries, reports, and prompt count. */
+        async function cancelActivePrompt(service) {
+          const { host, observe } = await submitPrompt(service.options);
+
+          await service.waitForRequest();
+
+          const requested = await act(host, observe, "cancel");
+
+          expectGuidedStage(requested.progress._tag, "interrupt");
+
+          expectLastJournalEvent(
+            (await database().runPromise(receipts)).journal.at(-1),
+            "ApprovalGranted",
+          );
+
+          // Commit cancellation first, then let the model finish before the next reconciliation.
+          if (reply === "complete") {
+            service.finish();
+          }
+
+          const late =
+            reply === "complete"
+              ? await database().runPromise(completedSession(host, requested))
+              : null;
+
+          const done = await settle(host, requested.ticket);
+
+          expectGuidedProgress(done.progress, {
+            _tag: "cancelled",
+            late,
+          });
+
+          const proof = await database().runPromise(receipts);
+
+          expectLastJournalEvent(proof.journal.at(-1), "ExecutionCancelled");
+
+          expectNoReports(proof.reports, []);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    60000,
+  );
+
+  /** The cancelled execution leaves the report list empty. */
+  function expectNoReports(observed: readonly string[], expected: readonly []) {
+    expect(observed).toEqual(expected);
+  }
+}
+
+/** Exercise approvals, crash recovery, verification, and external checkout ownership on PostgreSQL. */
+function verifyGuidedDelivery(fixture: DatabaseFixture) {
+  const context = createGuidedContext(fixture);
+
+  workflowRecovery(context);
+
+  launchDenials(context);
+
+  checkOutcomes(context);
+
+  checkoutDrift(context);
+
+  checkoutCancellation(context);
+
+  checkoutSubmission(context);
+
+  approvalRevocation(context);
+
+  dispatchAuthorization(context);
+
+  dispatchIdentity(context);
+
+  dispatchExpiry(context);
+
+  sessionOwnership(context);
+
+  interruptRecovery(context);
+}
+
+postgresSuite("guided delivery", verifyGuidedDelivery);
