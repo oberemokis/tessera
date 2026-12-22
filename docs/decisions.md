@@ -100,6 +100,92 @@ The model endpoint is a local fixture that holds its HTTP response open.
 | Interrupt | The server acknowledged interruption, the fixture connection closed, running status cleared and the final idle outcome was interrupted. | This does not confirm termination of external tools or remote model work. Missing signals leave the outcome unknown. |
 | History-only adapter | A local capability check accepted loading and rejected a route requiring confirmed cancellation. | Reject before dispatch and recheck on resume. This is a policy fixture, not a second live backend. |
 
+## Bun as the only runtime
+
+**Adopted on 2026-12-22: Bun 1.5.0 replaces Node.js 24 and Bun 1.3.5.** The same
+source passed every check on both runtimes, and work started on one continued on
+the other without a second dispatch.
+
+| Check | Node.js 24.22.2 | Bun 1.5.0 |
+| --- | --- | --- |
+| macOS arm64 with PostgreSQL | 919 passed, 11 skipped | 924 passed, 6 skipped |
+| Ubuntu 24.04 x86-64 with PostgreSQL, Node.js removed for Bun | 919 passed, 11 skipped | 924 passed, 6 skipped |
+| Ubuntu 24.04 arm64 without Node.js or Docker | Not run | 656 passed, 274 skipped |
+| Windows Server 2025 x86-64, local server and CLI | 15 passed, 16 skipped | 15 passed, 16 skipped |
+| Extension loader before the change | 13 passed | 3 of 13 failed |
+| Extension loader after the change | 17 passed | 17 passed |
+| `stack:check` on a disposable database | Passed | Passed |
+| [Recovery probe](experiments/recovery-probe.mjs), both engines and crash points | One effect per operation | One effect per operation |
+
+The Windows counts come from revision `03c169b`, the others from `f9151f4`. In the
+full suite both runtimes discovered the same 930 tests. Five of them cover Bun's own
+settings files and can run only there. The other six need Orca, Windows, a container
+image or a macOS sandbox. The container and sandbox cases and the Orca handoff also
+passed on Bun on macOS.
+
+Bun 1.3.5 is not enough. It lacks `stripTypeScriptTypes` in `node:module`, which
+fails three of the 13 original extension tests. After that was replaced, two tests
+of the client on a Unix socket still timed out, every launch with
+`--tsconfig-override` printed an internal error, and the full run did not finish.
+
+### What uses the runtime
+
+| Area | Finding |
+| --- | --- |
+| Built-in modules | The source imports 18 `node:` modules and no `Bun` API. `node:vm` compiles approved extensions. |
+| Package executables | `vitest`, `tsc`, `oxfmt` and `oxlint` name Node.js in their first line. `[run] bun = true` sends them to Bun. Vitest workers inherit it. |
+| Child processes | Workers, hooks and clients start through `process.execPath`. The others are Git, Docker, ripgrep, OpenCode, Orca, PowerShell and `sandbox-exec`. |
+| Native packages | `oxfmt`, `oxlint` and `tsc` ship executables per platform. The blocked `@parcel/watcher` build is not needed. |
+
+### What had to change
+
+- The extension loader strips types with the pinned `amaro` package. `Bun.Transpiler`
+  rewrites the approved text and can run macros from files outside the lock.
+- The client uses the `node:http` transport. Bun replaces Undici and ignores its
+  socket path, so a request meant for the private socket would go to TCP.
+- Bun reads `.env`, `bunfig.toml` and `tsconfig.json` or `jsconfig.json` from the
+  working directory. Tessera passes [two launch flags](../launch.ts) and refuses to
+  use its environment without them.
+- [bunfig.toml](../bunfig.toml) turns off package downloads at run time. It also turns
+  off crash reports, which Bun otherwise uploads on macOS and Windows.
+- The [Windows relay](../api/owner-pipe.ps1) stopped when a rotation cut off a response
+  in the middle of a write. The first Windows run on Bun exposed this. The relay now
+  accepts the next client.
+
+### Upgrade and rollback
+
+Rehearsed on macOS with disposable volumes, between the Node.js release `e011a3d`
+and Bun, following the [runbook](../api/README.md#upgrade-interrupted-setup-and-removal):
+
+- The upgrade, the checks and the rollback left the journal, evidence, DBOS
+  history, private settings, volume and cluster identifier unchanged.
+- A guided run crashed twice and switched release at every restart, starting from
+  either side. It kept its selection and dispatched once.
+- With a different application version the other release left the workflow
+  `PENDING` and sent nothing.
+
+To roll back, stop the host and every client launcher, return to the last Node.js
+release `32db2a2` in its own directory with Node.js 24.22.2 and Bun 1.3.5, and start
+it on the same volume. In every launcher replace `bun` and its two flags with `node`
+and name the script in that directory. Bun 1.3.5 there only installs packages and runs
+package scripts. The database needs no change, because this migration adds none.
+
+### Remaining risks
+
+- A launcher that forgets the flags in a hostile directory can hand its token to
+  foreign code. The refusal reports this mistake but cannot prevent it.
+- DBOS hashes function source when no version is set, and the two runtimes give
+  different hashes. A host must set `applicationVersion`, or work in progress
+  stays pending after the switch.
+- For package scripts Bun puts a `node` link in a private directory under `/tmp`.
+  Another local user can occupy that path. Bun then ignores it and the script stops
+  with `node: command not found`; the planted program never ran. A direct launch with
+  the two flags does not use the link.
+- Bun refuses a request with about 200 headers, Node.js with about 1,000. The
+  clients send far fewer.
+- Bun implements the `node:` modules itself. Repeat the full check with PostgreSQL,
+  the recovery probe and the Orca handoff before changing the pinned version.
+
 ## Relationship to the external design
 
 *Agent Harness Architecture Design v0.1* proposes PostgreSQL and DBOS for a
