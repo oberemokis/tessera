@@ -34,7 +34,8 @@ and report the result. Never fall back to the default queue. Reconcile
 3. Validate each criterion, update owning docs, run the required checks and inspect the
    intended diff. Request independent read-only review of the exact candidate and tests
    under [review](../tessera-review/SKILL.md). [Reconcile all required reviews](../tessera-review-coordination/SKILL.md)
-   and repeat checks and independent review after fixes.
+   and repeat checks and independent review after fixes. Return a local
+   blocker to the controller for [deferral](../tessera-loop/SKILL.md#defer-one-task).
 4. Use [Git](../tessera-git/SKILL.md) for a reviewed implementation commit.
    Use [acceptance](../tessera-acceptance/SKILL.md) before publication and closure.
    Preserve recovered evidence if a delivery step was already completed.

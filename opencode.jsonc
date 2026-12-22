@@ -1,0 +1,11 @@
+{
+  "mcp": {
+    "servers": {
+      "lean-ctx": {
+        "type": "local",
+        "command": ["python3", "-I", "-B", ".opencode/lean-ctx.py"],
+        "codemode": false,
+      },
+    },
+  },
+}

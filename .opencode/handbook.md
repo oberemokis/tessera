@@ -22,8 +22,8 @@ read-only and stop after the requested result.
    operator, branch, remote, local changes and any pending operations. Keep
    unrelated work out of the candidate. Stop on unclear ownership or effects.
 2. Record the outcome, scope, permitted actions, providers and data, time
-   and cost limits, and stop condition. Confirm commit and push authority
-   separately. Do not start a timer or another controller.
+   and cost limits, and stop condition. Check [Git authority](#queue-authorization)
+   for each action. Do not start a timer or another controller.
 3. Check [controller access](#controller-access) and
    [research tools](#start-resume-and-dispatch). Before sending any data,
    apply `tessera-agent-routing`, `tessera-security` and `tessera-delegation`.
@@ -57,6 +57,22 @@ or start a dependency outside it.
   blocker. Do not fall back to another selector.
 - `done`: check completion for the selected scope and stop.
 
+### Queue authorization
+
+The owner can authorize both Git actions once in the queue request.
+For example: “Run `loop milestone:A`. Commit implementation and evidence
+and push each reviewed, accepted task to `origin/main` for this run.”
+Record the selector separately. Pass only the selector to `tasks next`.
+
+Follow [Git authority](../.agents/skills/tessera-git/SKILL.md#queue-authorization)
+on every iteration and resume. Reuse verified authority without asking again.
+A bare `loop` grants neither commit nor push. Keep provider, budget, issue
+and proposal checks independent. A new run requires its own authority.
+
+When an owned task hits a local blocker, follow
+[task deferral](../.agents/skills/tessera-loop/SKILL.md#defer-one-task)
+before selecting again. A blocked selector result still stops the queue.
+
 ## All roles
 
 Work only within the assigned scope. Load each named project skill via
@@ -78,16 +94,19 @@ Do not infer success from a proposed command or a skipped check.
 ## Controller access
 
 Use `tessera-orchestrator` only in a trusted checkout. The controller can
-run `ctx_shell` and native `shell` without a confirmation prompt. Native
-file rules cannot restrict the paths accessed by either shell.
+use native `edit` on any project path without a confirmation prompt.
+Verify every target and writer ownership before editing. Read permissions
+and external directory checks still apply separately. Both `ctx_shell`
+and native `shell` also run without confirmation. Native file rules
+cannot restrict the paths accessed by either shell.
 Use only authorized commands. Never collect secrets or include private
 files in a browser, packet, log or commit.
 
 | Operation | Boundary |
 | --- | --- |
 | Commands, Git, GitHub, dispatch and publication | Controller only. A tool grant does not authorize an operation. |
-| `docs/PLAN.md`, `docs/reports.json`, `docs/tasks/backlog.json`, `docs/tasks/github-issues.json` | Controller only, using the `edit` tool with confirmation. Stop if unavailable. Never substitute shell, patch or another tool. |
-| `.opencode/handbook.md` and `.opencode/agents/tessera-*.md` | Controller may read for profile checks. Require an explicit owner request and edit approval for changes. |
+| `docs/PLAN.md`, `docs/reports.json`, `docs/tasks/backlog.json`, `docs/tasks/github-issues.json` | Controller only, using native `edit` without confirmation. Stop if unavailable. Never substitute shell, patch or another tool. |
+| `.opencode/handbook.md` and `.opencode/agents/tessera-*.md` | Controller may read for profile checks. Change these files only on explicit owner request. |
 | Production, documentation and tests | Assign one writer and exact paths. See [boundaries](#boundaries). |
 
 Only the controller may use the built-in browser. With user consent and
@@ -117,7 +136,8 @@ only needs verification of supplied evidence.
 On entry and every resume, including after compaction, read this handbook
 and the required project skills with native `read`. Check the current
 snapshot, role, available tools and approved scope before research. Discard
-stale results. Never inherit an approval or a fallback from a checkpoint.
+stale results. Revalidate grants and fallback conditions against current
+state and the original owner instruction. A checkpoint alone grants nothing.
 
 The controller checks these inputs before research, on resume and before
 dispatch. Use approved commands only; do not paste raw configuration.
@@ -147,45 +167,75 @@ mismatch to the controller. Never run setup or diagnostic commands as a
 worker. Reviewers must have no MCP access. For other roles, if availability
 cannot be confirmed, follow the fallback below.
 
-For [local setup](https://opencode.ai/docs/mcp-servers/) use the server key
-`lean-ctx`, type `local` and command `["/trusted/path/to/lean-ctx", "mcp"]`.
-Use the verified absolute path. Repository settings start no server.
-Keep private settings out of packets.
+### Project server
+
+The [project configuration](../opencode.jsonc) starts the
+[local launcher](lean-ctx.py) with Python 3.10+ on POSIX. Review both
+files before trusting a checkout. Start OpenCode at its root. Verify
+`~/.local/bin/lean-ctx` is the trusted 3.12.25 binary and `python3` and
+`git` resolve to trusted executables. Reconnect after changes. Check
+`opencode debug config` locally for the project command, then run
+`python3 -I -B .opencode/test_lean_ctx.py`. Never paste private settings.
+A global connection alone does not establish these boundaries.
+
+- Each research request gets a new `LEAN_CTX_WORKSPACE_FILE`, process,
+  index and state directory. No other session's memory, jobs or archives
+  are available. The only root is a temporary copy. Use checkout-relative
+  paths. A missing file may have been filtered; verify exact evidence
+  separately. Do not retry a blocked path with a different tool.
+- `MODULES`, `PUBLIC_FILES` and `admitted` define the corpus. It includes
+  non-ignored tracked and untracked source, selected manifests
+  and public docs. Hidden paths, private settings, credential files, links,
+  other projects and dependencies are excluded. No external dependency
+  is approved. Extending the corpus needs explicit approval and tests.
+  Never store secrets in ordinary source files. File selection cannot
+  recognize arbitrary sensitive content.
+- Each research call prepares the whole permitted corpus, including for
+  narrow queries. Skip MCP when the assignment cannot authorize this.
+  A file over 4 MiB or a total over 64 MiB stops collection. Symbol and
+  caller queries build the index before use. Verify changes against the
+  actual checkout; the copy is not an immutable review bundle.
+- `ctx_shell` runs foreground commands in the real checkout with indexing
+  excluded and command checks enforced. The Workspace limits its working
+  directory. It cannot restrict files read by commands. Keep shell access
+  exclusive to the controller. No background jobs or handles survive a call.
+
+On a setup or version mismatch, use the authorized native fallback below.
+Do not connect these roles to an unrestricted replacement server.
 
 ### Access by role
 
 Only the controller has `lean-ctx_ctx_shell` set to `allow`. Workers cannot
 run commands. The separate `lean-ctx_shell` alias stays denied for all roles.
-Use direct tools only. Each research tool in the table requires **Allow
-once**. For example, `ctx_read` is `lean-ctx_ctx_read` in permissions.
+Use direct tools only. Listed research tools run without per-call prompts.
+For example, `ctx_read` is `lean-ctx_ctx_read` in permissions.
 
-| Role | Tools to request when needed |
+| Role | Research tools |
 | --- | --- |
 | Orchestrator, planner, architect, implementer and tester | `ctx_read`, `ctx_search`, `ctx_callgraph`, `ctx_compose`, `ctx_tree`, `ctx_glob` |
 | Correctness, quality, security and test reviewers | None. The controller supplies the complete evidence inline. |
 | Acceptance and delivery (supplied evidence only) | `ctx_read`, `ctx_search`, `ctx_tree`, `ctx_glob` |
 
-These are requests, not grants. They do not expand the packet's allowed
-files or authorize repository-wide indexing. Acceptance and delivery may
-locate evidence within their packet, not explore unrelated source or infer
-publication from search results. When given exact evidence, verify it
-directly rather than adding discovery calls.
+Tool access stays within the assigned inputs. Check the entire index before
+using discovery. Acceptance and delivery may locate evidence only within
+their packet. Never infer publication from search results. Verify supplied
+evidence directly whenever it is complete.
 
-In OpenCode V2 the MCP resource is `*`. File rules cannot check paths in
-MCP arguments. Inspect every argument before approval. Never save an
-approval. Check for saved grants separately from profile rules. Stop if
-a broader grant applies. Reject any request that can reach outside the
-authorized, non-sensitive inputs, including symlinks, ignored files,
-credentials, private settings and unrelated changes. For indexing or
-graph operations verify the entire scanned root; a file filter may only
-narrow the output. If scope or data handling is uncertain, skip MCP.
+In OpenCode V2 the MCP resource is `*`. Native file rules cannot check
+paths in MCP arguments. Each agent must validate arguments before calling
+a tool. Verify the [project server](#project-server) and check for saved
+grants beyond the role and stop on unexpected access. Exclude symlinks,
+ignored files, credentials, private settings and unrelated changes.
+Verify the entire scanned root for indexing or graph operations. A file
+filter may only narrow the output. If scope or data handling is uncertain,
+skip MCP.
 
 For navigation set an explicit approved root, keep hidden files excluded
 and respect ignore rules. For symbol search and composition check the
 actual index boundary, not just the requested path. Do not treat a
-`ctx_callgraph` file argument as a root limit. If the full index is not
-approved, trace references with safe scoped searches and fresh reads of
-known inputs. If those cannot cover the question, follow the fallback.
+`ctx_callgraph` file argument as a root limit. If the full corpus is
+outside your assignment, use the native fallback for known inputs. Even
+scoped MCP calls prepare that corpus.
 
 Never use MCP file edits, `ctx_call`, `ctx_session`, `ctx_expand`,
 shared memory, archive handles or cached results from other agents. Keep
@@ -204,9 +254,9 @@ Never infer that a reference is absent from an empty or cached response.
   directly. Workers may read only this handbook under `.opencode`.
 - Independent reviewers may read only the instructions above. Their
   default deny covers all other files, including evidence paths.
-- Other roles' permitted Markdown, TypeScript, MJS, JSON, YAML, SQL and `bun.lock`
-  reads require confirmation. Use native `read` only for exact checks or
-  an announced fallback, never for directory listings. Denied paths remain
+- Other roles can read permitted Markdown, TypeScript, MJS, JSON, YAML, SQL
+  and `bun.lock` without confirmation. Use native `read` only for exact checks
+  or an announced fallback, never for directory listings. Denied paths remain
   off limits regardless of extension.
 - Native `glob` and standalone `write` have no grant. Use `ctx_tree` or
   `ctx_glob` for navigation and the assigned role's approved edit path for
@@ -216,8 +266,8 @@ Never infer that a reference is absent from an empty or cached response.
 
 ### Research and verification
 
-If your role permits research, choose a scoped tool for each question
-and request one-time approval for that call.
+If your role permits research, use the narrowest safe tool for each
+question. Fall back when you cannot verify the input boundary.
 
 | Question | First choice |
 | --- | --- |
@@ -246,7 +296,7 @@ Use `ctx_shell(command="pwd")` at task start and after switching projects.
 Confirm the expected checkout before file operations. Stop on a mismatch.
 Use `ctx_shell` for authorized Git commands, builds and tests. Verify the
 actual exit status and exact output needed for evidence. Neither shell may
-replace research tools or bypass edit confirmation.
+replace research tools or bypass edit restrictions.
 
 If `ctx_shell` is unavailable, state the reason and use native `shell` only
 for that authorized operation. Stop on a denial. If the command may have
@@ -351,16 +401,17 @@ identities require `blocked`. Draft guidance is advisory.
 ## Boundaries
 
 There is one writer per checkout, including the controller. The tester may
-request edits to assigned `.test.ts` files. The implementer may request
-assigned production and documentation edits, not tests or protected files.
-Both require explicit approval. All other workers are read-only. Transfer
-ownership only after the previous writer stops and the controller inspects
-the actual diff. Stop on unexpected writes.
+edit assigned `.test.ts` files. The implementer may edit assigned production
+and documentation files, excluding tests and protected paths. Both use
+native `edit` without a per-call prompt within their assigned scope. All
+other workers are read-only. Transfer ownership only after the previous
+writer stops and the controller inspects the actual diff. Stop on unexpected
+writes.
 
 OpenCode rules limit tool access. They do not enforce issue ownership,
 packet-specific paths, provider consent or a single writer across sessions.
-Review requested commands and paths; avoid automatic approval and persistent
-broad grants. A shell can access resources beyond file tool rules. Stop if
+Check each command and path before use. Never persist broader grants.
+A shell can access resources beyond file tool rules. Stop if
 the required isolation cannot be guaranteed.
 
 ## Independent review and recovery
@@ -441,8 +492,10 @@ approve from a summary.
 
 Apply `tessera-review-coordination`. Reject stale reports, group findings
 by cause and trigger, and resolve conflicts against the contract and a
-focused check. Incomplete review is pending. An unresolved `WARN` needs
-the owner; `BLOCK` forbids publication. Approval is not permission to push.
+focused check. Incomplete review is pending. Apply the
+[warning procedure](../.agents/skills/tessera-review-coordination/SKILL.md#resolve-warnings)
+without waiting for routine fixes. Leave unresolved risks to the owner.
+`BLOCK` forbids publication. Approval grants no Git authority.
 
 For a timeout, interrupted return or unavailable route, apply
 `tessera-agent-escalation`. A step limit or cancellation request does not

@@ -19,11 +19,13 @@ establish live support. Never weaken a failed criterion.
    per criterion with acceptance_id, revision, result, check and artifact. Keep earlier
    reports when revising a candidate. Verify the [digest](../../../docs/tasks/README.md#validation).
 3. Recheck the backlog, report, reviewed implementation tree and working dependencies.
+   Verify [commit authority](../tessera-git/SKILL.md#queue-authorization).
    Commit evidence separately so it can name the immutable implementation hash.
    If a product file changed, verify the new candidate instead.
-4. Only with explicit publication authorization and all criteria passing: review the
-   outgoing range, push main, verify the remote hash and report availability. Recheck
-   the live issue scope and apply the [acceptance checklist](../../../docs/tasks/README.md#acceptance-checklist).
+4. Revalidate explicit push authority for this issue or queue. Require every
+   criterion to pass. Review the outgoing range, push main and verify the
+   remote hash and report availability. Recheck the live issue scope and
+   apply the [acceptance checklist](../../../docs/tasks/README.md#acceptance-checklist).
    Match each ID and text to the backlog. Tick only published passes at the verified
    revision. Read back every checkbox and the responsible developer in Assignees.
    Stop on mismatch. Then comment with the report link and results, remove the

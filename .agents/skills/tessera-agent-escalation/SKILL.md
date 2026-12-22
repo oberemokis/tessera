@@ -51,7 +51,9 @@ remaining resources and other blockers before resuming.
 
 After every correction, including an extension, rerun affected checks and
 obtain fresh independent review of the exact corrected candidate before commit.
-Keep an unresolved WARN for the owner and prohibit publication on BLOCK.
+Apply [warning resolution](../tessera-review-coordination/SKILL.md#resolve-warnings)
+before escalating unresolved risk. Never publish on BLOCK. For a task-local
+blocker, follow [deferral](../tessera-loop/SKILL.md#defer-one-task).
 
 ## Example
 
