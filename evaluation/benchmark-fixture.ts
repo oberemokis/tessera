@@ -109,7 +109,8 @@ export function plan(rows: string[]): BenchmarkProfile {
     dataset: digest(dataset),
     environment: {
       hardware,
-      runtime: process.version,
+      // Bun reports the Node.js version it imitates as `process.version`.
+      runtime: `bun ${process.versions.bun}`,
       concurrency: 1,
     },
     metric: {

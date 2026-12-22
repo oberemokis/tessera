@@ -8,7 +8,7 @@ import {
   realpathSync,
   rmdirSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { sha256 } from "../digest.ts";
 
 /** The pattern supplies four mandatory fields and an optional session. */
@@ -135,7 +135,7 @@ function supportsChecks(value: unknown) {
   return (
     record(value) &&
     record(value.scripts) &&
-    value.scripts["check:parallel"] === "node scripts/parallel-check.ts"
+    value.scripts["check:parallel"] === "bun scripts/parallel-check.ts"
   );
 }
 
@@ -169,10 +169,32 @@ function checkedProfile(cwd: string) {
   return profilePrompt(readFileSync(join(cwd, profile), "utf8"));
 }
 
+/** Bun links `node` to itself in a directory with this prefix while it runs a package script. */
+function isBunLink(directory: string) {
+  return basename(directory).startsWith("bun-node-");
+}
+
+/** Tools that OpenCode starts in a worktree must not run on Bun, which would read its settings. */
+function openCodeEnvironment(): NodeJS.ProcessEnv {
+  /** Keep every directory that the developer chose. */
+  function isChosen(directory: string) {
+    return !isBunLink(directory);
+  }
+
+  return {
+    ...process.env,
+    PATH: (process.env.PATH ?? "").split(delimiter).filter(isChosen).join(delimiter),
+    // Bun names the same link here, and a tool may start Node.js through it.
+    NODE: undefined,
+    npm_node_execpath: undefined,
+  };
+}
+
 /** Query only local metadata. A missing page or unsupported CLI must stop dispatch. */
 function inspect(cwd: string, ...args: string[]): readonly unknown[] {
   const lookup = spawnSync("opencode", args, {
     cwd,
+    env: openCodeEnvironment(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 30_000,
@@ -372,6 +394,7 @@ function dispatch(turn: ReturnType<typeof prepare>, events: number, errors: numb
 
   const child = spawn("opencode", args, {
     cwd: turn.cwd,
+    env: openCodeEnvironment(),
     stdio: ["ignore", events, errors],
   });
 

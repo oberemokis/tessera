@@ -5,6 +5,7 @@ import { PgClient } from "@effect/sql-pg";
 import { OpenCode } from "@opencode/sdk";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import { Config, ConfigProvider, Effect, Layer, ManagedRuntime, Redacted } from "effect";
+import { hasTrustedLaunch } from "../launch.ts";
 import { checkApplication } from "./dbos-application.ts";
 import { checkQuery, runStackCheck } from "./stack-check.ts";
 
@@ -188,6 +189,12 @@ function expectClientFactory(observed: string, expected: string) {
   assert.equal(observed, expected, "OpenCode SDK failed to load");
 }
 
+// A foreign `.env` could name another server, and it would receive the database password.
+if (!hasTrustedLaunch()) {
+  console.error("Tessera stack check refused an untrusted launch.");
+  process.exit(1);
+}
+
 const config = await readSettings();
 
 requirePassword(Redacted.value(config.password));
@@ -196,4 +203,4 @@ expectClientFactory(typeof OpenCode.create, "function");
 
 await runStackCheck(createCheck(config, systemDatabaseUrl(config)));
 
-console.log("Passed: Node SDK import, Effect SQL query, DBOS workflow, OpenTelemetry span.");
+console.log("Passed: OpenCode SDK import, Effect SQL query, DBOS workflow, OpenTelemetry span.");

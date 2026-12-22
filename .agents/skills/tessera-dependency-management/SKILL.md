@@ -5,7 +5,7 @@ description: "Evaluate, update or troubleshoot Tessera dependencies, runtime com
 
 # Dependency management
 
-Read package.json, bun.lock, .node-version and docs/development.md. Separate direct catalog pins from transitive versions. Confirm Node runtime compatibility beyond type declarations.
+Read package.json, bun.lock and docs/development.md. Separate direct catalog pins from transitive versions. Confirm Bun runtime compatibility beyond type declarations.
 
 Review upstream release notes, peer ranges, exports and installation scripts. Use Bun for authorized changes. Keep related packages compatible and inspect the lockfile for unexpected churn.
 

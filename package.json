@@ -15,22 +15,23 @@
   },
   "type": "module",
   "scripts": {
-    "tasks": "node scripts/tasks.ts",
-    "leads": "node scripts/parallel-leads.ts",
-    "hooks:setup": "node scripts/setup-hooks.ts setup",
-    "hooks:remove": "node scripts/setup-hooks.ts remove",
-    "stack:setup": "node scripts/setup-stack.ts",
+    "runtime": "bun scripts/check-runtime.ts",
+    "tasks": "bun scripts/tasks.ts",
+    "leads": "bun scripts/parallel-leads.ts",
+    "hooks:setup": "bun scripts/setup-hooks.ts setup",
+    "hooks:remove": "bun scripts/setup-hooks.ts remove",
+    "stack:setup": "bun scripts/setup-stack.ts",
     "stack:up": "docker compose up -d --wait",
     "stack:down": "docker compose down",
     "stack:status": "docker compose ps",
-    "stack:check": "node --env-file=.env scripts/check-stack.ts",
+    "stack:check": "bun --env-file=.env scripts/check-stack.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "oxlint --deny-warnings && oxfmt --check",
     "format": "oxfmt",
-    "check": "bun run tasks check && bun run lint && bun run typecheck && bun run test",
-    "check:parallel": "node scripts/parallel-check.ts"
+    "check": "bun run runtime && bun run tasks check && bun run lint && bun run typecheck && bun run test",
+    "check:parallel": "bun scripts/parallel-check.ts"
   },
   "dependencies": {
     "@dbos-inc/dbos-sdk": "5.7.0",
@@ -60,7 +61,7 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=24.11.0 <25"
+    "bun": "1.5.0"
   },
-  "packageManager": "bun@1.3.5"
+  "packageManager": "bun@1.5.0"
 }

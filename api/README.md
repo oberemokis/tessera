@@ -199,7 +199,8 @@ current credentials. Stop on denied access.
 
 ## Terminal client
 
-Run [the Effect CLI](cli.ts) from the repository root with Node 24.
+Run [the Effect CLI](cli.ts) from the repository root with Bun 1.5.0. From any
+other directory add the [launch flags](#launch-flags).
 The trusted host passes the local server's `origin` and current bearer
 in the child process environment as `TESSERA_ORIGIN` and `TESSERA_TOKEN`.
 Use the same server's `path` as `TESSERA_SOCKET` for IPC, or omit it for
@@ -207,11 +208,11 @@ loopback TCP. A failed IPC connection does not switch transports. Keep the
 bearer out of command arguments, shell history and project files.
 
 ```sh
-node api/cli.ts --help
-node api/cli.ts config --project PROJECT-a --task TASK-a --profile guided
-node api/cli.ts start --project PROJECT-a --task TASK-a --profile guided \
+bun api/cli.ts --help
+bun api/cli.ts config --project PROJECT-a --task TASK-a --profile guided
+bun api/cli.ts start --project PROJECT-a --task TASK-a --profile guided \
   --run RUN-guided --execution EXEC-one --actor ACTOR-owner --request REQUEST-first
-node api/cli.ts watch --project PROJECT-a --run RUN-guided
+bun api/cli.ts watch --project PROJECT-a --run RUN-guided
 ```
 
 Use `--help` after a command for its flags. Negated or false-valued help
@@ -239,11 +240,37 @@ Exit code 0 means success. On failure, read the JSON `error` on stderr:
 3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request` or `version`.
 See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
 
+## Launch flags
+
+Bun reads `.env`, `bunfig.toml` and `tsconfig.json` or `jsconfig.json` from the
+directory where it starts, before Tessera's first line. In a directory that Tessera
+does not control these files could redirect the session token or run foreign code
+with it. Name Tessera's own files whenever a script starts outside the checkout root:
+
+```sh
+tessera=/absolute/path/to/tessera
+bun --config="$tessera/bunfig.toml" --tsconfig-override="$tessera/tsconfig.json" \
+  "$tessera/api/cli.ts" --help
+```
+
+Write each flag with `=`, before the script. Any launcher must do the same: an MCP
+client configuration, an Orca command or a service unit. TypeScript launchers can
+take both flags from `launchArguments` in [launch.ts](../launch.ts).
+
+The clients, the installer and the stack check refuse to use their environment if
+a flag is missing or names another file, or if the Bun version is not the pinned
+one. The terminal client then reports `invalid`. This finds a mistake but is not a
+protection: by then foreign code may already have run, or replaced the script
+altogether, and then nothing is reported. After a launch without the flags in an
+untrusted directory rotate the bearer or database password it carried.
+
 ## Incoming MCP over stdio
 
-Launch `node api/mcp.ts` for one trusted session. Pass the same environment
-as the [terminal client](#terminal-client) and set `TESSERA_MCP_SCOPE` to a
-JSON string with the session's actor, project and explicit tool grants:
+Launch `api/mcp.ts` with Bun for one trusted session. MCP clients usually start a
+server in the user's project, so pass both [launch flags](#launch-flags). Use the
+same environment as the [terminal client](#terminal-client) and set
+`TESSERA_MCP_SCOPE` to a JSON string with the session's actor, project and
+explicit tool grants:
 
 ```json
 { "actorId": "ACTOR-owner", "projectId": "PROJECT-a", "tools": ["configuration", "status"] }
@@ -291,8 +318,8 @@ absolute directory to `plugins` in the user's global
 { "plugins": ["/absolute/path/to/tessera/api/opencode"] }
 ```
 
-Launch `node /absolute/path/to/tessera/api/opencode-host.ts` from the
-trusted workspace on Node 24. Give the [launcher](opencode-host.ts) the
+Launch `api/opencode-host.ts` with Bun and both [launch flags](#launch-flags)
+from the trusted workspace. Give the [launcher](opencode-host.ts) the
 [terminal client](#terminal-client) environment, a separate random
 `OPENCODE_PASSWORD` (at least 32 characters) and `TESSERA_OPENCODE_SCOPE`,
 a JSON string such as `{"actorId":"ACTOR-owner","projectId":"PROJECT-a"}`.
@@ -346,9 +373,9 @@ A changed command with that ID conflicts. See the [live service tests](../local-
 
 ## Orca terminal
 
-Run the [Orca bridge](orca.ts) with Node 24 in a local Orca terminal at
-the checkout root. The trusted launcher supplies the [CLI environment](#terminal-client)
-to this process, `TESSERA_ORCA_CLI` (absolute path to the installed `orca`
+Run the [Orca bridge](orca.ts) with Bun and both [launch flags](#launch-flags)
+in a local Orca terminal at the checkout root of the task. The trusted launcher
+supplies the [CLI environment](#terminal-client) to this process, `TESSERA_ORCA_CLI` (absolute path to the installed `orca`
 executable) and `TESSERA_WORKTREE` (canonical checkout root). Keep the
 bearer out of the Orca launch command and terminal history. Use the same
 `ORCA_USER_DATA_PATH` as the runtime when selecting an isolated profile.
@@ -362,8 +389,13 @@ the authenticated session. To reconnect, use the original
 project, run and execution IDs:
 
 ```sh
-node /absolute/path/to/tessera/api/orca.ts status --project PROJECT-a --run RUN-guided --execution EXEC-one
-node /absolute/path/to/tessera/api/orca.ts plan --project PROJECT-a --run RUN-guided --execution EXEC-one
+tessera=/absolute/path/to/tessera
+tessera_orca() {
+  bun --config="$tessera/bunfig.toml" --tsconfig-override="$tessera/tsconfig.json" \
+    "$tessera/api/orca.ts" "$@"
+}
+tessera_orca status --project PROJECT-a --run RUN-guided --execution EXEC-one
+tessera_orca plan --project PROJECT-a --run RUN-guided --execution EXEC-one
 ```
 
 - Use `config` and `start --profile` for a new execution only. For a handoff,
@@ -393,10 +425,10 @@ procedure. Use a private local filesystem, a trusted local Docker engine
 and an account with no untrusted access to its Docker socket. The instance
 owner can read the database password and all application data.
 
-Use Git, Node 24 (24.11 or later in that line), Bun 1.3.5, Docker with
-Compose v2 or newer supporting `up --wait`, and `postgres:18.7-alpine`.
-See [pinned dependencies](../docs/development.md#prerequisites-and-versions).
-The local process is Node; DBOS runs inside it. Set `context` to a trusted
+Use Git, Bun 1.5.0, Docker with Compose v2 or newer supporting `up --wait`,
+and `postgres:18.7-alpine`. Node.js is not needed. See
+[pinned dependencies](../docs/development.md#prerequisites-and-versions).
+The local process is Bun; DBOS runs inside it. Set `context` to a trusted
 local Docker context available with just `HOME` and `PATH`. Verify its socket
 and engine ID against your inventory before use. Record both on first setup.
 Use the same `engine` helper for every Docker and Compose operation, including
@@ -406,7 +438,6 @@ inventory and removal. With a trusted checkout as the current directory:
 set -eu
 umask 077
 git --version
-node -v
 bun --version
 context=default
 engine() {
@@ -417,8 +448,9 @@ engine info --format '{{.ID}}'
 engine version
 engine compose version
 git rev-parse HEAD
+bun scripts/check-runtime.ts
 bun install --frozen-lockfile
-node api/cli.ts --help
+bun api/cli.ts --help
 ```
 
 Keep source releases separate from settings, working repositories and
@@ -457,7 +489,7 @@ mkdir -m 700 "$data"
   set -C
   {
     printf '%s\n' POSTGRES_USER=tessera POSTGRES_DB=tessera "POSTGRES_PORT=$port"
-    node -e 'console.log("POSTGRES_PASSWORD=" + require("node:crypto").randomBytes(32).toString("hex"))'
+    bun -e 'console.log("POSTGRES_PASSWORD=" + require("node:crypto").randomBytes(32).toString("hex"))'
   } > "$data/postgres.conf"
   cat > "$data/local.yaml" <<END
 services:
@@ -488,8 +520,8 @@ db() {
   engine compose -p "$instance" \
     --env-file "$data/postgres.conf" -f compose.yaml -f "$data/local.yaml" "$@"
 }
-local_node() {
-  env -i HOME="$HOME" PATH="$PATH" node --env-file="$data/postgres.conf" "$@"
+local_bun() {
+  env -i HOME="$HOME" PATH="$PATH" bun --env-file="$data/postgres.conf" "$@"
 }
 identity() {
   db exec -T postgres psql -X -v ON_ERROR_STOP=1 -U tessera -d tessera \
@@ -507,8 +539,8 @@ restart compare it with that inventory **before** running migrations or
 starting workers. Stop on mismatch. The identifier cannot detect a rollback.
 
 ```sh
-local_node api/install.ts init
-local_node api/install.ts check
+local_bun api/install.ts init
+local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
@@ -523,8 +555,8 @@ column. It does not validate every constraint, row or DBOS workflow.
 
 ```sh
 db ps
-local_node api/install.ts check
-local_node scripts/check-stack.ts
+local_bun api/install.ts check
+local_bun scripts/check-stack.ts
 bun run test api/local-server.test.ts
 ```
 
@@ -553,7 +585,7 @@ db ps -a
 ```
 
 To restart use `db up -d --wait postgres`, compare `identity` and run
-`local_node api/install.ts check`. Resume only after these checks pass.
+`local_bun api/install.ts check`. Resume only after these checks pass.
 
 ### Upgrade, interrupted setup and removal
 
@@ -562,8 +594,14 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    Retain the old release. Install the next reviewed revision in a new
    directory with its frozen lockfile. Compare Compose changes and worker
    compatibility before switching. Reuse the same private files, project,
-   port, volume and cluster identifier. With PostgreSQL running, execute
-   `local_node api/install.ts upgrade` then `local_node api/install.ts check`
+   port, volume and cluster identifier. Stop every MCP client, Orca command and
+   service that starts the old release, then point it at the new directory and
+   its Bun. A launcher from a Node.js release also needs both
+   [launch flags](#launch-flags): replacing `node` with `bun` alone can hand its
+   bearer to foreign code. To return to such a release, use `node` and remove the
+   flags. A changed Compose service recreates the container and keeps the volume.
+   With PostgreSQL running, execute
+   `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
    001–004 prefix and 001–005. A failed transaction rolls back; a committed
    upgrade is forward-only. Never downgrade a migrated store in place.

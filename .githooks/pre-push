@@ -1,9 +1,9 @@
 #!/bin/sh
 # Run the full project check before a push. Git sends the pushed refs on standard input.
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "pre-push: node is not on PATH. Install the version in .node-version, then push again." >&2
+if ! command -v bun >/dev/null 2>&1; then
+  echo "pre-push: bun is not on PATH. Install the version named in package.json, then push again." >&2
   exit 1
 fi
 
-exec node scripts/run-hook.ts pre-push
+exec bun scripts/run-hook.ts pre-push

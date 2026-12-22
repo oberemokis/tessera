@@ -7,3 +7,7 @@ telemetry = false
 # Without node_modules Bun would download missing packages while a script runs, outside bun.lock.
 [install]
 auto = "disable"
+
+# Package executables name Node.js in their first line. Run them on Bun as well.
+[run]
+bun = true

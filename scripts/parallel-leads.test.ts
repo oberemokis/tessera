@@ -62,7 +62,7 @@ function fixture(cleanup: (release: () => void) => void, withProfile = true) {
   writeFileSync(join(root, "scripts/parallel-check.ts"), "// test checks");
   writeFileSync(
     join(root, "package.json"),
-    '{"scripts":{"check:parallel":"node scripts/parallel-check.ts"}}',
+    '{"scripts":{"check:parallel":"bun scripts/parallel-check.ts"}}',
   );
   git("add", ".");
   git(
@@ -89,6 +89,7 @@ function fixture(cleanup: (release: () => void) => void, withProfile = true) {
 set -eu
 name=$(basename "$PWD")
 if [ ! -d "../../.handoff/leads.lock" ]; then exit 8; fi
+case "$PATH:\${NODE-}:\${npm_node_execpath-}" in *bun-node-*) exit 16 ;; esac
 case "$1" in
   debug)
     if [ -f .handoff/broken ]; then echo "unrelated data" >&2; exit 1; fi
@@ -150,11 +151,16 @@ if [ "$name" = lead-core-2 ] && [ ! -f "../../four" ]; then exit 7; fi
   function run(...args: string[]) {
     const script = fileURLToPath(new URL("./parallel-leads.ts", import.meta.url));
 
+    // `bun run leads` puts this directory first and names it twice more. OpenCode must not inherit it.
+    const link = join(root, "bun-node-501-9749a871a");
+
     return spawnSync(process.execPath, [script, ...args], {
       cwd: root,
       encoding: "utf8",
       env: {
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${link}:${bin}:/usr/bin:/bin`,
+        NODE: link,
+        npm_node_execpath: link,
         HOME: root,
       },
       timeout: 15_000,

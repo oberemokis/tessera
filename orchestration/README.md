@@ -175,7 +175,8 @@ import type { Extension } from "./extensions.ts";
 const run: Extension = ({ text }) => text.trim();
 ```
 
-Type-check separately. Node 24 strips types using its experimental API.
+Type-check separately. The loader strips types with the pinned `amaro` package
+and rejects syntax that needs generated code, such as `enum`.
 Only synchronous string results are supported. This is full host process
 trust, not isolation. Admit only reviewed self-contained code; the digest
 does not cover ambient resources or additional code loaded by the extension.

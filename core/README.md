@@ -37,8 +37,8 @@ The initial fields cover `imports` and the [project example](../docs/specs/confi
 Comments and trailing commas are allowed. Regenerate the schema from the repository root:
 
 ```sh
-node --input-type=module -e 'import {editorSchema} from "./core/configuration.ts"; console.log(JSON.stringify(editorSchema))' > core/tessera.schema.json
-node_modules/.bin/oxfmt core/tessera.schema.json
+bun -e 'import {editorSchema} from "./core/configuration.ts"; console.log(JSON.stringify(editorSchema))' > core/tessera.schema.json
+bun run format core/tessera.schema.json
 ```
 
 Pass [resolveConfiguration](../workspace/configuration.ts) a map of approved

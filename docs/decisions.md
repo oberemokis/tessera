@@ -54,7 +54,7 @@ documents are proposals. They do not change this checkout's working practices.
 | Coordinate task sessions and worktrees outside OpenCode | OpenCode owns execution inside its sessions |
 | Establish a sequential workflow first | Recovery and verification are baseline concerns; DAG scheduling comes later |
 | Keep architecture in product documentation | Contributor instructions link here instead of describing the file structure |
-| Install the server stack from design v0.1 locally | Node 24 hosts the harness; Bun remains the package manager and script runner; PostgreSQL runs in Docker Compose |
+| Install the server stack from design v0.1 locally | Bun 1.5.0 hosts the harness, installs packages and runs scripts; PostgreSQL runs in Docker Compose. See [Bun as the only runtime](#bun-as-the-only-runtime) |
 | Use PostgreSQL with Effect SQL | `@effect/sql-pg` owns database access; domain schemas and migrations remain to be designed |
 | Use DBOS for durable execution | DBOS runs in the Tessera process; recovery, retry and cancellation integration still require a PoC |
 | Use Effect tracing with OpenTelemetry | Compatible SDK packages are pinned; telemetry destination and retention remain open |
@@ -87,7 +87,7 @@ The local installation and its verification limits are described in
 
 ## OpenCode remote capabilities
 
-Run `node docs/experiments/opencode-probe.mjs` with Node 24, OpenCode 2.5.1
+Run `bun docs/experiments/opencode-probe.mjs` with OpenCode 2.5.1
 and `@opencode/client` 2.5.1. The [probe](experiments/opencode-probe.mjs)
 starts an authenticated loopback server with a temporary home and workspace.
 The model endpoint is a local fixture that holds its HTTP response open.

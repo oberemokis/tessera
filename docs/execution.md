@@ -172,12 +172,13 @@ Effect. Neither experiment has established recovery guarantees.
 
    ```sh
    lab=dist/transition-probe
-   npm install --prefix "$lab" --ignore-scripts --no-save @typeonce/effect-machine@0.48.0 effect@4.2.1
+   mkdir -p "$lab" && echo '{}' > "$lab/package.json"
+   bun add --cwd "$lab" --ignore-scripts @typeonce/effect-machine@0.48.0 effect@4.2.1
    cp core/vocabulary.ts core/sequential.ts docs/experiments/transition-replay.mjs "$lab/"
-   (cd "$lab" && node transition-replay.mjs && node transition-replay.mjs restart)
+   (cd "$lab" && bun transition-replay.mjs && bun transition-replay.mjs restart)
    ```
 
-2. **Durable execution.** Run `node docs/experiments/recovery-probe.mjs`
+2. **Durable execution.** Run `bun docs/experiments/recovery-probe.mjs`
    with installed dependencies and Docker. The [driver](experiments/recovery-probe.mjs)
    creates a disposable PostgreSQL 18.7 container and one database per engine
    and failure point. The [worker](experiments/recovery-worker.mjs) runs DBOS

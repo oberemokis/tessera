@@ -39,7 +39,7 @@ OpenCode plugin or Tessera CLI (standalone or in Orca)
 
 Tessera is a modular monolith: logical modules are composed into the
 Tessera process, not deployed as one service per directory. OpenCode remains
-an external execution service. The initial deployment runs locally: Node 24
+an external execution service. The initial deployment runs locally: Bun 1.5.0
 hosts Tessera, and Docker Compose hosts PostgreSQL. DBOS runs inside the
 Tessera process; it does not require a separate server or cloud account.
 See [local setup](development.md) and [decisions](decisions.md).
@@ -239,9 +239,9 @@ An in-process Fiber, Queue, PubSub or Ref is not durable state.
 ## Technology baseline
 
 - Effect 4.2.1; verify APIs against the installed version.
-- Node 24 for the Tessera process, with `@effect/platform-node` 4.2.1.
+- Bun 1.5.0 for the Tessera process, package management and repository scripts,
+  with `@effect/platform-node` 4.2.1 for Node-compatible APIs.
 - TypeScript 7.0.2 with `noEmit`, `erasableSyntaxOnly` and `.ts` imports.
-- Bun 1.3.5 for package management and repository scripts.
 - Vitest 5 with `@effect/vitest`; oxlint and oxfmt for lint and formatting.
 - PostgreSQL 18.7 with `@effect/sql-pg` 4.2.1; shared SQL APIs live in
   `effect/sql`, without a separate `@effect/sql` package.

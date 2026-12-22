@@ -32,7 +32,7 @@ test(
 
     const result = runChecks(run);
 
-    expectGroups(started, ["tasks check", "lint", "typecheck", "test --maxWorkers=4"]);
+    expectGroups(started, ["runtime", "tasks check", "lint", "typecheck", "test --maxWorkers=4"]);
 
     release.resolve(7);
 

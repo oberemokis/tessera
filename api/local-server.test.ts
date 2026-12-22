@@ -725,8 +725,8 @@ it.effect(
           401,
         );
 
-        // Bun refuses 200 headers and Node.js 1,000. Neither may drop the duplicate and go on.
-        for (const count of [180, 220, 980, 1100]) {
+        // Bun refuses 200 headers. It must not drop the duplicate and pass the request on.
+        for (const count of [180, 220]) {
           expectRefusal(
             yield* status(server, {
               extra: "X:x\r\n".repeat(count) + duplicate,

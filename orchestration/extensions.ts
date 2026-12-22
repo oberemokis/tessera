@@ -131,7 +131,7 @@ function checkTrust(
  */
 function stripTypes(source: string) {
   // Bun's own transpiler rewrites the text and runs macros from files outside the lock.
-  // This package is the stripper that Node.js bundles, so both runtimes run the same script.
+  // This package only blanks out the types, so the approved script itself runs.
   const { code } = transformSync(source, {
     mode: "strip-only",
   });

@@ -1,27 +1,5 @@
 import { Schema as S } from "effect";
 
-/** Launches that only Bun can get wrong, as the refusal tests name them. */
-const refusedLaunches = [
-  "api/cli.ts may have read hostile settings",
-  "api/orca.ts may have read hostile settings",
-  "api/mcp.ts may have read hostile settings",
-  "api/opencode-host.ts may have read hostile settings",
-  "api/install.ts may have read hostile settings",
-  "the Bun settings are not named",
-  "the TypeScript settings are not named",
-  "a named file does not exist",
-];
-
-/** Pair the title of a refusal test with its prerequisite. */
-function bunTest(launch: string): readonly [string, string] {
-  return [`refuse to use the environment when ${launch}`, "Bun as the runtime"];
-}
-
-/** Accept these skips only from Node.js. On Bun they are the tests that must run. */
-function bunTests() {
-  return process.versions.bun === undefined ? refusedLaunches.map(bunTest) : [];
-}
-
 /** Accept only these skips in CI, each with the prerequisite that a Linux job lacks. */
 export const gatedTests: ReadonlyMap<string, string> = new Map([
   [
@@ -42,7 +20,6 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "a network logon of the Windows pipe owner is denied",
     "TESSERA_TEST_OWNER_PASSWORD for a disposable Windows account running the tests",
   ],
-  ...bunTests(),
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */

@@ -14,7 +14,7 @@ The CLI also works in an Orca terminal. The OpenCode service executes agent work
 - [Decisions and open questions](docs/decisions.md)
 - [Local server stack](docs/development.md)
 
-The local server stack uses Node 24, Effect, PostgreSQL and DBOS.
+The local server stack uses Bun 1.5.0, Effect, PostgreSQL and DBOS.
 See the [implementation plan](docs/PLAN.md) for available work and proposals.
 
 ## Checks

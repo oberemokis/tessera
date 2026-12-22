@@ -1,9 +1,9 @@
 #!/bin/sh
 # Lint and format-check only what this commit would record.
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "pre-commit: node is not on PATH. Install the version in .node-version, then commit again." >&2
+if ! command -v bun >/dev/null 2>&1; then
+  echo "pre-commit: bun is not on PATH. Install the version named in package.json, then commit again." >&2
   exit 1
 fi
 
-exec node scripts/run-hook.ts pre-commit
+exec bun scripts/run-hook.ts pre-commit

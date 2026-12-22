@@ -90,7 +90,7 @@ For retrospective updates, keep the issue state and existing reports intact.
 - `bun run tasks next` reads GitHub with authenticated `gh`, checks remote
   evidence references and selects a single task without claiming it.
 - Regenerate the [editor schema](task.schema.json) after changing the contract:
-  `node scripts/tasks.ts schema > docs/tasks/task.schema.json`, then format.
+  `bun scripts/tasks.ts schema > docs/tasks/task.schema.json`, then format.
   The runtime decoder and graph checks are authoritative.
 
 After approved contract changes update `contract_sha256` with `bun run tasks digest`.

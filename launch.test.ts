@@ -15,8 +15,6 @@ const checkout = fileURLToPath(new URL(".", import.meta.url));
 /** The client accepts only 43 characters of unpadded base64url. */
 const token = "t".repeat(43);
 
-const runsOnBun = process.versions.bun !== undefined;
-
 const status = ["status", "--project", "PROJECT-a", "--run", "RUN-a", "--execution", "EXEC-a"];
 
 /** Refuse every request and count the connections. */
@@ -312,12 +310,13 @@ test(
   },
 );
 
-test.skipIf(!runsOnBun).each([
+test.each([
   ["api/cli.ts", status, 2, '{"error":"invalid"}\n'],
   ["api/orca.ts", status, 2, '{"error":"invalid"}\n'],
   ["api/mcp.ts", [], 2, ""],
   ["api/opencode-host.ts", [], 1, ""],
   ["api/install.ts", ["check"], 1, "Tessera schema unavailable.\n"],
+  ["scripts/check-stack.ts", [], 1, "Tessera stack check refused an untrusted launch.\n"],
 ] as const)(
   "refuse to use the environment when %s may have read hostile settings",
   /** A forgotten flag must stop the process before it follows a redirected address. */
@@ -350,7 +349,7 @@ function reportsRefusal(diagnostics: string) {
 
 const [settingsFlag = "", compilerFlag = ""] = launchArguments;
 
-test.skipIf(!runsOnBun).each([
+test.each([
   ["the Bun settings are not named", [compilerFlag], true],
   ["the TypeScript settings are not named", [settingsFlag], false],
   ["a named file does not exist", [settingsFlag, `${compilerFlag}.missing`], false],
@@ -381,6 +380,36 @@ test.skipIf(!runsOnBun).each([
       database: 0,
       proxy: 0,
       preloaded,
+      replaced: false,
+      executed: false,
+    });
+  },
+);
+
+test(
+  "refuse to use the environment on another version of Bun",
+  /** The refusal covers launchers that find a different Bun on PATH after an update. */
+  async function refuseOtherVersion() {
+    const hostile = await hostileDirectory();
+
+    const preload = join(temporaryDirectory(), "older.ts");
+
+    writeFileSync(preload, 'Object.defineProperty(process.versions, "bun", { value: "1.3.5" });\n');
+
+    const options = [...launchArguments, `--preload=${preload}`];
+
+    expectExit(await run(hostile, options, "api/cli.ts", status), {
+      code: 2,
+      output: "",
+      diagnostics: '{"error":"invalid"}\n',
+    });
+
+    expectTraffic(hostile.observe(), {
+      trusted: 0,
+      intruder: 0,
+      database: 0,
+      proxy: 0,
+      preloaded: false,
       replaced: false,
       executed: false,
     });

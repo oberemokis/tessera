@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
 
-/** Mirror the four required checks. Vitest distributes files across bounded workers. */
-const groups = [["tasks", "check"], ["lint"], ["typecheck"], ["test", "--maxWorkers=4"]];
+/** Mirror the required checks. Vitest distributes files across bounded workers. */
+const groups = [
+  ["runtime"],
+  ["tasks", "check"],
+  ["lint"],
+  ["typecheck"],
+  ["test", "--maxWorkers=4"],
+];
 
 /** Stream output without a buffer cap and reject signals as incomplete checks. */
 function start(args: readonly string[]) {

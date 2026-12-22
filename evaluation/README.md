@@ -75,7 +75,7 @@ not estimate population coverage or decide whether to adopt a build.
 Run the [search example](benchmark-fixture.ts) from the repository root:
 
 ```sh
-node --input-type=module -e '
+bun -e '
 import { pair, queries, searches } from "./evaluation/benchmark-fixture.ts";
 import { statistics } from "./evaluation/statistics.ts";
 
@@ -129,7 +129,7 @@ It uses real skill discovery and selection with scripted answers, costs,
 artifact reads and reviewer grades:
 
 ```sh
-node --input-type=module -e '
+bun -e '
 import { evaluateCases } from "./evaluation/cases.ts";
 import { judge, sample, snapshot } from "./evaluation/case-fixture.ts";
 

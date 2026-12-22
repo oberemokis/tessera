@@ -112,7 +112,7 @@ function installProject(directory: string) {
   const manifest = {
     type: "module",
     scripts: {
-      check: "node check.mjs",
+      check: "bun check.mjs",
     },
   };
 
@@ -646,16 +646,14 @@ test(
       clone.run("git", message, {
         environment,
       }),
-      "node is not on PATH",
+      "bun is not on PATH",
     );
-
-    symlinkSync(process.execPath, join(tools, "node"));
 
     expectFailure(
       clone.run("git", ["push", "origin", "main:other"], {
         environment,
       }),
-      "bun did not start",
+      "bun is not on PATH",
     );
 
     rmSync(join(clone.directory, "node_modules/oxlint"));

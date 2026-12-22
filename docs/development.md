@@ -1,13 +1,15 @@
 # Tessera local server stack
 
 The server stack runs on one development computer. PostgreSQL is a Docker
-service; Tessera will run as a local Node process alongside OpenCode.
+service; Tessera will run as a local Bun process alongside OpenCode.
 DBOS is an application library, not another container.
 
 ## Prerequisites and versions
 
-- Node 24 (`.node-version` pins the verified 24.22.2 release).
-- Bun 1.3.5 for dependency management and `bun run` commands.
+- Bun 1.5.0, the only JavaScript runtime. It installs dependencies, runs the
+  scripts and hosts Tessera. `packageManager` in [package.json](../package.json)
+  pins the release, and `bun run check` first stops on any other version.
+  Node.js is not needed; see the [decision](decisions.md#bun-as-the-only-runtime).
 - Docker with Compose and a running engine.
 - Git for worktrees; OpenCode 2.5.1 for the [remote probe](decisions.md#opencode-remote-capabilities).
 
@@ -18,7 +20,12 @@ use 2.5.1. PostgreSQL uses `postgres:18.7-alpine`.
 
 OpenTelemetry SDK 3.1.2 uses API 1.10.0 and the unified
 `@opentelemetry/sdk-trace` package. Upgrade the SDK and Effect bridge together.
-The Node type declarations target Node 26, so verify new APIs on Node 24.
+The Node type declarations target Node 26, so verify new `node:` APIs on Bun.
+
+[bunfig.toml](../bunfig.toml) keeps `.env` files of the working directory out of
+the process, turns off package downloads at run time and runs package executables
+on Bun although their first line names Node.js. `bun run` reads it. Start a
+package executable through `bun run` or `bun --bun`, not by its path.
 
 ## Setup
 
@@ -71,7 +78,7 @@ and remote access are separate deployment work.
 
 ## What the smoke check proves
 
-`stack:check` runs on Node, loads the OpenCode SDK, starts DBOS, and runs an
+`stack:check` loads the OpenCode SDK, starts DBOS, and runs an
 Effect SQL query inside a durable step. It checks the workflow's result and
 persisted success status, and verifies that the Effect span reaches an
 in-memory OpenTelemetry exporter. The SQL step times out after 10 seconds
@@ -99,7 +106,7 @@ the smoke trace remains in memory.
   the latter for the external service; SDK import is only a packaging check.
 - Bun reports a TypeScript peer warning from OpenCode's transitive
   `bun-ffi-structs` (`^5`, while this project uses 7.0.2). Project type checking
-  and Node SDK import pass; embedded execution is not validated.
+  and the SDK import pass; embedded execution is not validated.
 - Bun blocks the transitive `@parcel/watcher` source-build install script.
   Leave it blocked for this setup; the stack check does not need it.
 
