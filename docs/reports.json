@@ -1259,5 +1259,38 @@
         }
       }
     }
+  },
+  "A-06.4": {
+    "01": {
+      "title": "Verify Harness retry predicate wording and decoupled fixture references",
+      "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+      "context": "macOS arm64, Bun 1.3.5, Node 24.22.2, Vitest 5.1.2, TypeScript 7.0.2 and Effect 4.2.1. Clean git archive exports used installed dependencies without .env. Two commits follow f23729fda43a1625d993c54e691fba2a19eb2634. The prerequisite 121e225744d74ea7159b16c9906e8dd6835cf73a restructures executable production code: it moves the inline retry checks into named predicates with the same evaluation order and adds two tests. The verified revision then changes only comments in production files, plus the new test fixture. Combined diff SHA-256 ed13ce7f37160e0b23a7642c6ba5776f8c18ed2e9b5e818714b14cc673f39929. Focused command: bun run test --maxWorkers=1 --reporter=verbose core/harness-access.test.ts. The 213 tests skipped by default need opt-in services and are not passes. They include harness.test.ts, which exercises the changed projection; AC-05 records its separate PostgreSQL run. No Windows run, and no claim about persisted getters or acceptance of A-06.",
+      "criteria": {
+        "A-06.4:AC-01": {
+          "result": "pass",
+          "observations": "matchesReference now says that true stops retries because a completed attempt's optional verdict reference equals the current one. stopsRetries says true if a local limit, repeated reference or exhausted global budget blocks a requested retry. Notes beside the code explain reading the past reference before the current one on each comparison, reading the budget last and the initial plan read for traversal."
+        },
+        "A-06.4:AC-02": {
+          "result": "pass",
+          "observations": "The comparison, budget and feedback notes call the getters synthetic, and the comparison note contrasts them with persisted plain data. The attached case copies work, including feedback, before it reads move.session; the note says a throwing feedback getter leaves session unread. Every production line changed after 121e225 is a comment and the transpiled output without comments is identical."
+        },
+        "A-06.4:AC-03": {
+          "result": "pass",
+          "observations": "The scenario passes the first and second references once to the published three-attempt builder, which supplies the fresh one. The fresh and second references are captured before any getter is installed. The first comparison misses and the second matches. Expected traces, the failed status, spent 3, retries 2, no next binding and the sentinel identity are literals or test-owned objects, not values from the projection."
+        },
+        "A-06.4:AC-04": {
+          "result": "pass",
+          "observations": "Controls ran one at a time in a throwaway copy, restored after each. Renaming all three references passed 21/21. Reversing the operands failed 11 tests, caching the current reference 13, an early budget read 14 and an extra setup read 2. Each of these four controls failed both new tests. Replacing the thrown error failed the error test on identity. Without edits 21/21 passed. A later control, run after the reviews and not part of their evidence, scanned past a match: it failed one existing A-06.3 test, and the two new tests do not cover that case."
+        },
+        "A-06.4:AC-05": {
+          "result": "pass",
+          "observations": "On the clean revision bun run lint reported 0 warnings and errors, the focused command passed 21/21 and VITEST_MAX_WORKERS=1 bun run check exited 0 with 423 passed and 213 skipped. TESSERA_TEST_POSTGRES=1 bun run test --maxWorkers=1 --reporter=verbose harness.test.ts exited 1: 14 of 31 passed, including the retry-limit and repeated-diagnostic cases. The other 17 stopped in setup because the fixture requires OpenCode 2.5.1 and 2.6.6 is installed. The same 17 fail on the base for the same reason, so they are not evidence for this change. Before, at 121e225: the matchesReference JSDoc described a comparison without its result, and renaming only the setup strings changed the projection from failed to active. After: it states that true stops retries and renaming the references passes. The first 1128 lines of the test file are unchanged from the base. Reviews left low notes only: name the stop reason in the inspectLeaf summary, explain the deliberate first miss more directly and later merge two similar getters."
+        },
+        "A-06.4:AC-06": {
+          "result": "pass",
+          "observations": "Fresh correctness, quality and test reviewers approved the same frozen evidence (SHA-256 f638d6ebdb724241809f1a0aa79bd07c9210e5e83ebf35143196097189745996), including the full diff and the sensitivity controls. They ran as claude-opus-5-6, claude-sonnet-5-6 and claude-sonnet-5-6. The controller recomputed the digest from each session, found only instruction reads and matched the combined commit diff to the reviewed bytes. No warning or block remains. An earlier candidate received one quality warning about the matchesReference wording, resolved here as correction 12/12 for 33.1 and 9/9 for 36.1 (https://github.com/oberemokis/tessera/issues/57#issuecomment-7940051755). Verify this report and all six evidence entries on the same published revision before updating the checklist."
+        }
+      }
+    }
   }
 }

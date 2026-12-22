@@ -5316,7 +5316,52 @@
       ],
       "review_focus": "Check predicate polarity, fixture reuse and independent expectations. Do not extract a shared helper that hides the scenario or binds inputs to its oracle.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-06.4:AC-01",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Read the JSDoc and notes on matchesReference, stopsRetries and projectHarness in core/composition.ts at the revision and compare them with the evaluation order in the code.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        },
+        {
+          "acceptance_id": "A-06.4:AC-02",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Read the notes in core/composition.ts and core/harness-moves.ts. Compare the production files at 121e225 and the revision with comments removed.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        },
+        {
+          "acceptance_id": "A-06.4:AC-03",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Trace createRetryComparisonRun, traceRetryComparisons and both new scenarios in core/harness-access.test.ts from setup to assertion.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        },
+        {
+          "acceptance_id": "A-06.4:AC-04",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Apply each control alone to a throwaway copy of the revision's files, run the focused command, inspect the failing assertions and restore the copy.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        },
+        {
+          "acceptance_id": "A-06.4:AC-05",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Inspect both commits, then run bun run lint, the focused command and VITEST_MAX_WORKERS=1 bun run check on a clean export of the revision. Run harness.test.ts with PostgreSQL on the revision and the base and compare outcomes. Compare the wording and rename result before and after.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        },
+        {
+          "acceptance_id": "A-06.4:AC-06",
+          "revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
+          "result": "pass",
+          "check": "Match the reviewed diff digest to the two commits, audit the three review sessions and check the published report for all six criteria.",
+          "artifact": "docs/reports.json#/A-06.4/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-06.4/01",
+      "verified_revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
       "scope": "proposal",
       "area": "A"
     }
