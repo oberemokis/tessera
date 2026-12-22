@@ -1449,5 +1449,82 @@
         }
       }
     }
+  },
+  "A-06": {
+    "01": {
+      "title": "Bring the whole codebase to the approved quality rules without changing its behavior",
+      "revision": "f69fedb2e7f01f327c0b7f544edf7beca82b8e3e",
+      "context": "The baseline is a59b88b6ac55e2dbcbc5e98f79791de71c8c92ff, which introduced the 14 rules. macOS arm64 (Darwin 27.2.0) and GitHub-hosted ubuntu-24.04 with PostgreSQL 18.7 in a disposable container and OpenCode 2.5.1; GitHub-hosted windows-2025 for the local server and CLI. All use Node 24.22.2 and Bun 1.3.5. A script that parses every tracked TypeScript and JavaScript file counts violations of the rules a program can check: expanded objects, braces and compound conditions, JSDoc on functions, types, fields and variants, and named callbacks. It ran on clean exports of both revisions. The rules about names, reasons, layers and reuse need judgment, so they are shown by example and test instead. The range also holds separate tasks that changed behavior on purpose, each with its own report: A-07, A-08, D-07, E-07, F-08 and F-09. The owner reduced the last criterion on 2026-12-22 because a second full reading of every file did not fit one review.",
+      "criteria": {
+        "A-06:AC-01": {
+          "result": "pass",
+          "observations": "Tracked source outside .agents and .opencode: 190 files at the baseline and 234 at the revision. All 190 changed, 44 were added and none were removed or renamed. By area, baseline to revision: root 18 to 29, agents 5 to 5, api 23 to 27, core 9 to 10, docs/experiments 4 to 4, evaluation 14 to 14, events 2 to 4, memory 20 to 20, observability 6 to 8, orchestration 14 to 15, policies 6 to 8, runtime 15 to 20, scripts 9 to 19, state 16 to 20, workflows 11 to 12, workspace 18 to 19. The script parsed 232 of the 234 without an error; the other two are PowerShell helpers, which the controller read by hand. Limit: only the first areas recorded their own results before editing. For the rest the baseline was run afterwards, on an unchanged export of a59b88b with PostgreSQL: 594 passed, 0 failed, 4 skipped of 598."
+        },
+        "A-06:AC-02": {
+          "result": "pass",
+          "observations": "Replay: a guided run that crashes twice resumes in DBOS with one dispatch, and a second check after a lost first reply is blocked. Access: a replay whose access ends during its audit returns no receipt, and a former approver is denied before a decision, a version conflict and a replay. These cases are in guided.test.ts and local-api.test.ts and pass on the revision. Read order in Harness is fixed by the getter tests in core/harness-access.test.ts. core/composition.ts and core/harness-moves.ts were also compared with their previous versions on 20000 random plans and 1200000 moves of all eight types: every result was deeply equal and no input was changed."
+        },
+        "A-06:AC-03": {
+          "result": "pass",
+          "observations": "Nonempty objects that were not fully expanded: 3501 in 183 files at the baseline, 0 at the revision."
+        },
+        "A-06:AC-04": {
+          "result": "pass",
+          "observations": "Baseline to revision: if bodies without braces 1222 to 0, else bodies without braces 14 to 0, compound conditions in tests 420 to 0. Example: the path check in agents/selection.ts was one five-line condition with two nested callbacks; now outsidePaths and matchesPrefix name the rule and its segment match."
+        },
+        "A-06:AC-05": {
+          "result": "pass",
+          "observations": "Functions without JSDoc on themselves or their binding: 3159 in 181 files at the baseline, 0 at the revision. This covers nested helpers, callbacks and Effect.fn operations."
+        },
+        "A-06:AC-06": {
+          "result": "pass",
+          "observations": "Baseline to revision, members without their own JSDoc: schema fields 1039 to 0, interface and type members 602 to 0, types 278 to 0, union variants 124 to 0."
+        },
+        "A-06:AC-07": {
+          "result": "pass",
+          "observations": "guided.ts checks the workspace revision before and after tests through requireUnchangedRevisionForVerdict. The comment at the second call says why it stays: a check may not publish a verdict on files it modified. harness.ts explains why waiting is tested before the cursor: a cursor check first would leave an expiring child asleep forever. workflow.ts explains that renaming the persisted step breaks recovery of older runs. Whether every surprising decision has such a comment was judged by the controller, not measured."
+        },
+        "A-06:AC-08": {
+          "result": "pass",
+          "observations": "local-views.ts: workspace only selects, while managedWorkspace takes an execution ID and externalWorkspace takes a registered identity. guided.ts builds allocation requests the same way with managedAllocation and externalAllocation. At the baseline one function both chose the variant and built it."
+        },
+        "A-06:AC-09": {
+          "result": "pass",
+          "observations": "The guided scenario, traced through the four responsibilities: guided.ts orders the named steps, core/guided.ts and orchestration/guided-review.ts decide without I/O, createCompatibility, createInstaller and similar functions bind stable dependencies once, and state, runtime and workspace hold the adapters. A scan of the imports in production files finds none from core to another module and no adapter that imports orchestration."
+        },
+        "A-06:AC-10": {
+          "result": "pass",
+          "observations": "Shared utilities live in digest.ts, node-error.ts and workflow.ts, each with its own test file, and in orchestration/layer-origin.ts, tested through settings. Comments with @param grew from 0 to 359 and with @returns from 0 to 365. Policy stays with callers: Guided and Harness pass their own decision to the same runWorkflow."
+        },
+        "A-06:AC-11": {
+          "result": "pass",
+          "observations": "Baseline to revision: unnamed callbacks passed to map, find, filter, reduce and similar operations 390 to 0, variables that hold such a transformation 162 to 0. 254 arrow functions remain of 1828. None of them is passed to such an operation, directly or by name."
+        },
+        "A-06:AC-12": {
+          "result": "pass",
+          "observations": "Guided and Harness share runWorkflow and pass separate decideNextStep functions, with no mode flag. Two deliberate changes in a copy were each caught. Guided without its stop at an unchanged cursor: the replay across two crashes timed out after 120 s. Harness with the cursor check before waiting: the running child never woke at expiry. The other 60 cases in guided.test.ts and harness.test.ts passed."
+        },
+        "A-06:AC-13": {
+          "result": "pass",
+          "observations": "policies/access.ts owns the access rules, binds the source of the policy once and reads it again for every request. policies/access.test.ts changes the policy between lookup and dispatch: each call is refused or allowed by the policy in effect at that moment. orchestration/tools.test.ts revokes access between two reads: the second one, a replay of an effect that was already built and cached, ends as Denied and the tool runs once."
+        },
+        "A-06:AC-14": {
+          "result": "pass",
+          "observations": "Assertions written directly in a test or its callbacks: 1765 at the baseline, 0 at the revision. They moved into functions named after the expectation, 1058 of them, which receive the observed and expected values. The published tests of the time, run against the restructured code in 6f35dd2, gave 729 passed and 4 skipped, so the assertions did not have to change for the code to pass."
+        },
+        "A-06:AC-15": {
+          "result": "pass",
+          "observations": "formatLayerOrigin in orchestration/layer-origin.ts is the only place that writes a layer origin, for resolved settings, resolved paths and rejections. orchestration/settings.test.ts reads the same scope and filename from origins of a valid configuration and from the source of a rejected one."
+        },
+        "A-06:AC-16": {
+          "result": "pass",
+          "observations": "bun run check with TESSERA_TEST_POSTGRES=1 on the revision, Linux: 911 passed, 0 failed, 6 skipped of 917. Windows: 15 passed, 16 skipped of 31. Run: https://github.com/oberemokis/tessera/actions/runs/51080542074. macOS, on ffa2a55e921e14a2405875c9d0b1ca2d5ccb3cbd: 910 passed, 0 failed, 6 skipped of 916; later commits touch scripts, task documents, a Windows test helper and one test. All six cases skipped on Linux ran where they can: two live Orca handoffs with Orca 1.4.310, the container case and the macOS sandbox case passed on macOS on the revision, and the two pipe access cases passed on Windows. Against the baseline run, 590 of its 598 tests keep their name and their outcome; the other eight were split into 40 separately named cases. Among the 590, all cases named for rollback (6), cancellation (28), lost replies (26) and restart (23) pass in both runs, as do 52 of 54 for denial; the remaining two are the container and sandbox cases above."
+        },
+        "A-06:AC-17": {
+          "result": "pass",
+          "observations": "Violations at the baseline by area, in the order objects, guards, function docs, member docs, callbacks; all are 0 at the revision. Root 830, 175, 687, 116, 34. agents 147, 82, 56, 62, 19. api 228, 144, 336, 131, 25. core 103, 67, 27, 364, 7. docs/experiments 63, 29, 47, 0, 6. evaluation 361, 129, 231, 192, 122. events 12, 9, 12, 29, 4. memory 333, 199, 364, 264, 75. observability 65, 17, 141, 37, 18. orchestration 330, 148, 197, 139, 50. policies 60, 31, 69, 65, 6. runtime 277, 154, 245, 191, 32. scripts 70, 45, 127, 86, 49. state 178, 129, 186, 126, 20. workflows 220, 94, 150, 147, 68. workspace 224, 204, 284, 94, 17. The last audit still found nine violations in new scripts and one inline assertion; they were corrected and the audit repeated. Independent review: a correctness and a security reviewer, both reporting the model claude-opus-5-6, judged one immutable bundle in fresh contexts, without commands or access to source files. It held every production change to access, secrets and persistence from df37104 to fe285e4. The first round found that recovery could name unfinished work after access had ended; after the fix and new tests both returned APPROVE on fe285e4. Accepted low findings: a failed reply to an approval after access has ended may still be UnknownOutcome, and no test covers an interrupted cancellation cleanup. No independent reading: the rules that need judgment, in most files; core/composition.ts and core/harness-moves.ts, which were compared by execution; the tests; and changes after fe285e4, which are comments, Git hooks, scripts and tests. The large restructuring commit 6f35dd2 was reviewed independently only in part and rests on the test comparison above."
+        }
+      }
+    }
   }
 }
