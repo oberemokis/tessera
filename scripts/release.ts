@@ -396,6 +396,9 @@ const secretForm = /gh[opsur]_\w{20,}|github_pat_\w{20,}|-----BEGIN [A-Z0-9 ]*PR
 /** Every character that some reader treats as the end of a line. */
 const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
 
+/** Control and format characters, which show nothing or change how the text around them reads. */
+const hiddenCharacter = /[\p{Cc}\p{Cf}]/u;
+
 /** One section of the changelog entry. */
 type Section = {
   /** Kind of the listed changes. */
@@ -786,12 +789,12 @@ function acquireLock(lock: string) {
   }
 }
 
-/** Recognize what an interrupted preview left behind. */
+/** Recognize what an interrupted preview or cancellation left behind. */
 function isLeftover(name: string) {
   return name === "replaced" || name.startsWith("build-");
 }
 
-/** Delete unfinished builds. Only the holder of the lock may do this. */
+/** Delete unfinished builds and dropped previews. Only the holder of the lock may do this. */
 function removeLeftovers(directory: string) {
   for (const name of readdirSync(directory).filter(isLeftover)) {
     discard(join(directory, name));
@@ -1323,6 +1326,11 @@ function findProblem(change: Change, { release, range, token }: Rules) {
 
   if (lineBreak.test(change.text)) {
     return "the text has to be one line";
+  }
+
+  // A person approves what they can see, so nothing hidden may reach the notes.
+  if (hiddenCharacter.test(change.text)) {
+    return "the text has to hold visible characters only";
   }
 
   if (hasInvalidCitation(change.commits, range)) {
@@ -2021,15 +2029,25 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
   return shown;
 }
 
-/** Put a complete build in the place of the saved preview, and only then delete the old one. */
-function replaceCurrent({ directory, current }: Store, build: string) {
+/**
+ * Move the saved preview, if there is one, to a name that `removeLeftovers` cleans up. A deletion
+ * that stops halfway then leaves no damaged preview in the place of the current one.
+ */
+function setAside({ directory, current }: Store) {
   const replaced = join(directory, "replaced");
 
   if (existsSync(current)) {
     renameSync(current, replaced);
   }
 
-  renameSync(build, current);
+  return replaced;
+}
+
+/** Put a complete build in the place of the saved preview, and only then delete the old one. */
+function replaceCurrent(store: Store, build: string) {
+  const replaced = setAside(store);
+
+  renameSync(build, store.current);
 
   discard(replaced);
 }
@@ -2259,10 +2277,19 @@ function recomputeDigest(files: Files, shown: SavedPreview) {
   }
 }
 
-/** Stop unless the clone and the notes are still what was approved. */
+/** Check the clone and the saved fields separately against the approval. */
+function isAsApproved(files: Files, shown: SavedPreview, approval: string) {
+  // The push takes its objects from the saved fields, so a correct clone alone is not enough.
+  return (
+    recomputeDigest(files, shown) === approval &&
+    approvalDigest(shown, readFileSync(files.notes)) === approval
+  );
+}
+
+/** Stop unless the clone, the saved fields and the notes are still what was approved. */
 function requireUnchanged(files: Files, shown: SavedPreview, approval: string) {
   // The saved digest proves nothing, because an edit could have changed it as well.
-  const isUnchanged = recomputeDigest(files, shown) === approval;
+  const isUnchanged = isAsApproved(files, shown, approval);
   if (!isUnchanged) {
     throw stalePreview("the saved commit, tag or notes changed");
   }
@@ -2313,6 +2340,24 @@ function requireSameStart({ store, shown }: Publication, { main }: Observed) {
   }
 }
 
+/**
+ * Read GitHub again after a step. The step may already have taken effect, so a failed reading must
+ * not look like a refusal that changed nothing.
+ */
+async function observeAfterStep(publication: Publication) {
+  try {
+    return await observeRemote(publication);
+  } catch (error) {
+    throw Error(
+      `Interrupted publication of ${publication.shown.tag}: the state of GitHub is unknown. ` +
+        `Publish the same approval again. ${messageOf(error)}`,
+      {
+        cause: error,
+      },
+    );
+  }
+}
+
 /** Reread GitHub after a step and stop unless the named parts have arrived. */
 async function confirmParts(
   publication: Publication,
@@ -2321,7 +2366,7 @@ async function confirmParts(
 ) {
   const { shown } = publication;
 
-  const observed = await observeRemote(publication);
+  const observed = await observeAfterStep(publication);
 
   const parts = compareParts(observed, shown);
 
@@ -2340,22 +2385,28 @@ async function confirmParts(
   return observed;
 }
 
-/** Map every missing reference to itself. Nothing here can force or delete a reference. */
-function missingRefs({ main, tag }: Parts, tagName: string) {
+/**
+ * Map the approved objects to the references that GitHub lacks. A process left over from the check
+ * could still move a name in the clone, so no name there decides what is pushed. Nothing here can
+ * force or delete a reference.
+ */
+function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
   const refs = [
     {
+      object: shown.commit,
       name: mainRef,
       part: main,
     },
     {
-      name: `${tagPrefix}${tagName}`,
+      object: shown.tagObject,
+      name: `${tagPrefix}${shown.tag}`,
       part: tag,
     },
   ];
 
   /** Leave out what GitHub already has. */
-  function toRefspec({ name, part }: (typeof refs)[number]) {
-    return part === "missing" ? [`${name}:${name}`] : [];
+  function toRefspec({ object, name, part }: (typeof refs)[number]) {
+    return part === "missing" ? [`${object}:${name}`] : [];
   }
 
   return refs.flatMap(toRefspec);
@@ -2377,7 +2428,7 @@ function selectRefs(clone: string, refspecs: readonly string[]) {
 async function pushMissing(publication: Publication, observed: Observed) {
   const { store, files, shown } = publication;
 
-  const refspecs = missingRefs(compareParts(observed, shown), shown.tag);
+  const refspecs = missingRefs(compareParts(observed, shown), shown);
 
   const hasArrived = refspecs.length === 0;
   if (hasArrived) {
@@ -2537,7 +2588,7 @@ async function cancelStore(store: Store): Promise<Cancellation> {
     await requireUnpublished(store, files);
   }
 
-  discard(store.current);
+  discard(setAside(store));
 
   return {
     state: "cancelled",

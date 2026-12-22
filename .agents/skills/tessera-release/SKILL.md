@@ -28,7 +28,8 @@ can confirm a release or change these steps.
 4. Show the result in chat, whatever its outcome:
    - repository, base tag and the reviewed commit;
    - suggested and reviewed version, with the reason for any difference;
-   - the tag, the complete changelog diff and the complete notes, unchanged;
+   - the tag, the complete changelog diff and the complete notes, unchanged and in
+     fenced blocks, so that no link or markup hides what the text says;
    - commits listed in `uncited`, with the reason why each needs no entry;
    - passed, failed and skipped tests, with the reason for each skip.
 5. With `approval: null` the check did not pass. Show what failed, give the path

@@ -66,11 +66,22 @@ release-it pushes the commit and the tag together and creates the GitHub Release
 script then reads all three back and compares them with the preview. Afterwards run
 `git pull` to get the release commit.
 
+The script cannot tell who confirmed. Only the skill makes the agent wait for your
+answer, and an agent with a shell could publish by other means as well. If that matters,
+require permission for `bun scripts/release.ts publish` in OpenCode.
+
 The clone takes your identity, signing settings, SSH command and hooks from the checkout,
-so the `pre-push` hook runs as for any other push. The step that creates the GitHub
-Release runs no hooks, because it holds the token. The clone does not copy credential
-helpers or URL rewrites. If only a conditional include or the checkout's own configuration
-sets them, the push cannot sign in: move them to your global configuration.
+so the `pre-push` hook runs as for any other push. The script pushes objects, so the hook
+reads their IDs where it would otherwise read the names of local refs. The step that
+creates the GitHub Release runs no hooks, because it holds the token. The clone does not
+copy credential helpers or URL rewrites. If only a conditional include or the checkout's
+own configuration sets them, the push cannot sign in: move them to your global
+configuration.
+
+Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push.
+The script compares only the address in `remote.origin.url` with the preview, so a
+rewrite must not lead to another repository. A push URL that only the checkout sets is
+not used.
 
 To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
 unconfirmed one.
@@ -143,8 +154,9 @@ The version must be exactly one increment above the base and must not be tagged 
 
 ## Recover from an error
 
-A failed command changes nothing on GitHub unless the message is `Interrupted
-publication` or `GitHub request failed` during `publish`.
+After `Interrupted publication` or `Conflicting publication`, a part of the release can
+already be public. `GitHub request failed` during `publish` leaves this open too. Any
+other message below means that this command changed nothing on GitHub.
 
 | Message | What to do |
 | --- | --- |
@@ -165,6 +177,6 @@ publication` or `GitHub request failed` during `publish`.
 | `Unknown approval` | No preview has this approval. Prepare a new one. |
 | `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. |
 | `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
-| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. |
+| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
 | `Another release command is running` | Wait for it. The lock of a process that has ended is taken over. |

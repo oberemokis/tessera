@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -1620,6 +1621,27 @@ function brokenChanges(valid: ReleaseRequest, { directory, source }: Fixture): R
       words: "Invalid changes",
       secret: privateKey,
     },
+    {
+      // A right-to-left override makes the approver read the text in another order.
+      request: withChange(valid, {
+        text: "Add \u202Ewrite().",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      // A zero width space is a format character that the approver cannot see.
+      request: withChange(valid, {
+        text: "Add write\u200B().",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      // A bell is a control character that ends no line and shows nothing.
+      request: withChange(valid, {
+        text: "Add write().\u0007",
+      }),
+      words: "Invalid changes",
+    },
   ];
 }
 
@@ -1644,6 +1666,28 @@ test(
     const valid = await prepareRequest(fixture);
 
     await expectRefusedRequests(fixture, brokenChanges(valid, fixture));
+  },
+);
+
+test(
+  "preview keeps ordinary Unicode text",
+  /** Refusing hidden characters must not refuse accents, punctuation or symbols. */
+  async function keepUnicodeText() {
+    const fixture = await releaseFixture();
+
+    const valid = await prepareRequest(fixture);
+
+    const line = "Show “naïve café” names — ≥ 1 ✓ 🎉.";
+
+    const request = withChange(valid, {
+      text: line,
+    });
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    const sections = `### Fixed\n\n- ${line} (${short(fixture.commits.fix)})`;
+
+    expectSame(shown.notes, notesOf(sections, "0.1.0", "0.1.1"));
   },
 );
 
@@ -1954,14 +1998,59 @@ function editNotes({ options }: Fixture, { notes }: Shown) {
   }
 }
 
-/** Add a commit to the prepared clone. */
-function commitInClone({ options }: Fixture) {
-  const [clone] = clonesUnder(options.state);
+/** Find the repository of the saved preview. */
+function savedClone(state: string) {
+  const [clone] = clonesUnder(state);
   if (clone === undefined) {
     throw Error("No saved clone");
   }
 
+  return clone;
+}
+
+/** Add a commit to the prepared clone. */
+function commitInClone({ options }: Fixture) {
+  const clone = savedClone(options.state);
+
   git(clone, "commit", "--quiet", "--allow-empty", "--message", "Added after the preview");
+}
+
+/** Find the saved files and directories of one name, wherever they are kept. */
+function savedAs(state: string, name: string) {
+  /** Compare the last part of the path. */
+  function hasName(path: string) {
+    return basename(path) === name;
+  }
+
+  return pathsUnder(state).filter(hasName);
+}
+
+/** Replace the commit in the saved preview and keep every other byte. */
+function replaceSavedCommit({ options }: Fixture, { commit: sha }: Shown, replacement: string) {
+  const [path] = savedAs(options.state, "preview.json");
+  if (path === undefined) {
+    throw Error("No saved preview");
+  }
+
+  const content = readFileSync(path, "utf8");
+
+  // The other commits in the file have other IDs, so this matches the release commit only.
+  const saved = `"commit":"${sha}"`;
+  if (!content.includes(saved)) {
+    throw Error("The saved preview does not hold the commit");
+  }
+
+  writeFileSync(path, content.replace(saved, `"commit":"${replacement}"`));
+}
+
+/** Name the reviewed source as the commit to push, which the clone holds as well. */
+function editSavedCommit(fixture: Fixture, shown: Shown) {
+  replaceSavedCommit(fixture, shown, fixture.source);
+}
+
+/** Turn the saved commit into a refspec that Git would force. */
+function forceSavedCommit(fixture: Fixture, shown: Shown) {
+  replaceSavedCommit(fixture, shown, `+${shown.commit}`);
 }
 
 /** Clone the remote for somebody else. */
@@ -1988,6 +2077,14 @@ const staleInputs: readonly StaleInput[] = [
   {
     input: "another commit in the clone",
     change: commitInClone,
+  },
+  {
+    input: "an edited commit in the saved preview",
+    change: editSavedCommit,
+  },
+  {
+    input: "a forced refspec in the saved preview",
+    change: forceSavedCommit,
   },
   {
     input: "a new commit in the checkout",
@@ -2070,6 +2167,61 @@ test(
     const { shown, approval } = await review(fixture);
 
     fixture.github.creation = "loses-reply";
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+/**
+ * Make the remote unreadable as soon as it has accepted a push, as a dropped connection would.
+ * @returns A function that makes the remote readable again, also for later pushes.
+ */
+function disconnectAfterPush({ remote }: Base) {
+  const head = join(remote, "HEAD");
+
+  const hiddenHead = join(remote, "HEAD.hidden");
+
+  const hook = join(remote, "hooks", "post-receive");
+
+  mkdirSync(dirname(hook), {
+    recursive: true,
+  });
+
+  // Git does not recognize a repository without HEAD, so the next reading fails.
+  writeScript(hook, `mv '${head}' '${hiddenHead}'`);
+
+  /** Put HEAD back and remove the hook. */
+  function reconnect() {
+    renameSync(hiddenHead, head);
+
+    rmSync(hook);
+  }
+
+  return reconnect;
+}
+
+test(
+  "report an interrupted publication when GitHub cannot be read after the push",
+  /** The commit and the tag are public, so the refusal must not read as if nothing changed. */
+  async function reportUnreadableRemote() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const reconnect = disconnectAfterPush(fixture);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    reconnect();
+
+    expectSame(remoteRelease(fixture), {
+      ...publishedAs(shown),
+      releases: [],
+    });
 
     expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
@@ -2236,6 +2388,66 @@ test(
     expectSame(observe(fixture), before);
 
     expectSame(creations(fixture), 0);
+  },
+);
+
+/** A directory name that only the blocked deletion uses. */
+const unremovable = "unremovable";
+
+/** Put a directory into the saved clone that a deletion cannot empty. */
+function blockDeletion(state: string) {
+  const directory = join(savedClone(state), unremovable);
+
+  mkdirSync(directory);
+
+  writeFileSync(join(directory, "file"), "");
+
+  // Without the write permission nothing inside can be unlinked.
+  chmodSync(directory, 0o500);
+}
+
+/** Give the permission back, wherever the directory is now. */
+function allowDeletion(state: string) {
+  for (const path of savedAs(state, unremovable)) {
+    chmodSync(path, 0o700);
+  }
+}
+
+/** Require that a cancellation fails while a part of the saved preview cannot be deleted. */
+async function expectInterruptedCancellation({ directory, options }: Fixture) {
+  blockDeletion(options.state);
+
+  try {
+    await expectRefusal(cancel(directory, options), /EACCES|ENOTEMPTY|permission denied/i);
+  } finally {
+    // The cleanup of the fixture could not delete the directory otherwise.
+    allowDeletion(options.state);
+  }
+}
+
+test(
+  "an interrupted cancellation does not block later releases",
+  /** What the cancellation could not delete is no saved preview, and the next call removes it. */
+  async function recoverFromInterruptedCancellation() {
+    const fixture = await releaseFixture();
+
+    const { directory, options } = fixture;
+
+    const { approval } = await review(fixture);
+
+    // A refused push leaves the preview approved and unpublished.
+    installPushHook(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Interrupted publication");
+
+    await expectInterruptedCancellation(fixture);
+
+    const preparation = await prepare(directory, options);
+
+    expectSame(preparation.state, "ready");
+
+    // This does not depend on the order in which the deletion went through the preview.
+    expectSame(savedAs(options.state, unremovable), []);
   },
 );
 
@@ -2593,6 +2805,21 @@ function installRecordingAlternateRefs(fixture: Base, log: string) {
   appendGlobalSettings(fixture, `[core]\n\talternateRefsCommand = ${program}\n`);
 }
 
+/**
+ * Name in the account's settings a hook for reference changes and pushes. Git takes it from the
+ * configuration, so another hooks directory does not switch it off.
+ */
+function installRecordingConfiguredHook(fixture: Base, log: string) {
+  const program = join(fixture.root, "recording-configured-hook");
+
+  writeScript(program, recordingCommand("configured-hook", log));
+
+  appendGlobalSettings(
+    fixture,
+    `[hook "recording"]\n\tevent = reference-transaction\n\tevent = pre-push\n\tcommand = ${program}\n`,
+  );
+}
+
 /** List each different record once, in a stable order. */
 function distinctRecords(log: string) {
   return [...new Set(recordedLines(log))].sort();
@@ -2616,11 +2843,14 @@ test(
 
     installRecordingAlternateRefs(fixture, log);
 
+    installRecordingConfiguredHook(fixture, log);
+
     const { shown, approval } = await review(fixture);
 
     expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
     expectSame(distinctRecords(log).filter(isRequiredOrLeaking), [
+      "configured-hook unset unset",
       "git-upload-pack unset unset",
       "post-checkout unset unset",
       "pre-commit unset unset",
