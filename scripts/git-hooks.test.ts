@@ -315,6 +315,11 @@ function expectFailure({ status, stdout, stderr }: Outcome, reason: string) {
   expect(`${stdout}${stderr}`).toContain(reason);
 }
 
+/** Require a message on standard error from a program that may still succeed. */
+function expectNotice({ stderr }: Outcome, notice: string) {
+  expect(stderr).toContain(notice);
+}
+
 /** Compare two observations of the same state. */
 function expectSame(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
@@ -688,7 +693,7 @@ test(
 
     expectSuccess(push);
 
-    expect(push.stderr).toContain("differ from a commit you are pushing");
+    expectNotice(push, "differ from a commit you are pushing");
 
     expectSame(clone.takeLog()[0], "check git=unset");
   },
