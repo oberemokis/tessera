@@ -1160,7 +1160,7 @@ function traceRetryComparisons(
     currentReads += 1;
     reads.push(`now${currentReads}`);
 
-    // The fresh reference differs from the first past one; later reads follow the scenario.
+    // The first comparison misses on purpose, so the scan reaches a second read of this getter.
     return currentReads === 1 ? freshCurrentReference : readLaterCurrentReference();
   }
 
