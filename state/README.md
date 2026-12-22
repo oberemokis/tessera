@@ -91,8 +91,10 @@ rolls back the journal and approval together. Record the denial outside
 the savepoint so it survives without reserving the request key.
 
 A version conflict retains the initial grant. Recheck access after the
-lock wait before disclosing the conflict. Disclosure of an existing key
-or stale ticket also requires a durable authorization.
+lock wait before disclosing the conflict. After the rollback, check the
+submitted command's session, host and task grants once more. This check does
+not repeat the launch profile, because nothing was stored. An existing key
+or stale ticket also requires a durable authorization before disclosure.
 Conflicts never reserve a new key. A stale approval snapshot cannot move
 the denial to a different request ID. A revocation identifies the locked
 approval and its operation, even if the live approval ID has changed.
