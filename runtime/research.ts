@@ -138,7 +138,8 @@ function research(
 ) {
   const assigned = assignment(options, sql, plan.restriction);
 
-  const { client, create, locate, authorize, guard, confirm, readHistory } = assigned;
+  const { client, create, locate, authorize, guard, confirm, withholdFailure, readHistory } =
+    assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
 
@@ -170,7 +171,7 @@ function research(
     }
 
     // Claim before sending: the server can accept a prompt even if its reply is lost.
-    yield* saved.store.claim(session, permit);
+    yield* withholdFailure(saved.store.claim(session, permit), target, "dispatch");
 
     // The claim can block while another request revokes access.
     yield* source.verify(saved, whileAllowed);
@@ -329,7 +330,7 @@ function research(
     }
 
     // Persist first so an ambiguous reply cannot cause a second approval.
-    yield* saved.store.grant(sessionID, match.key);
+    yield* withholdFailure(saved.store.grant(sessionID, match.key), target, "grant");
 
     yield* source.verify(saved, whileAllowed);
 

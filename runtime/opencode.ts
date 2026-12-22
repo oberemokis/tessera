@@ -292,6 +292,20 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     }
   });
 
+  /** Report a failed write only while the caller may still learn the state it revealed. */
+  function withholdFailure<A, R>(
+    write: Effect.Effect<A, RuntimeFailure, R>,
+    target: Target,
+    action: string,
+  ) {
+    /** Replace the failure with a denial once access has ended. */
+    function confirmAccess() {
+      return confirm(target, action);
+    }
+
+    return Effect.tapError(write, confirmAccess);
+  }
+
   /** Read session history with authorization around each page and a 15-second overall timeout. */
   function readHistory(session: string, whileAllowed: GuardedRead) {
     /** Abort the whole history lookup when its caller stops listening. */
@@ -441,7 +455,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     const { store, project } = yield* check(target, "create");
 
     // A lost creation reply must leave a durable reservation that prevents a second session.
-    yield* store.reserve;
+    yield* withholdFailure(store.reserve, target, "create");
 
     const session = yield* remote(
       /** Reauthorize creation and request a fixed-title session with target metadata and applicable restrictions. */
@@ -489,6 +503,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     authorize,
     guard,
     confirm,
+    withholdFailure,
     create,
     locate,
     readHistory,
@@ -652,7 +667,8 @@ export function canSubmitSession(
 function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
   const assigned = assignment(options, sql);
 
-  const { client, check, authorize, guard, create, locate, readHistory } = assigned;
+  const { client, check, authorize, guard, withholdFailure, create, locate, readHistory } =
+    assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
 
@@ -726,7 +742,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
         return yield* uncertain;
       }
 
-      yield* saved.store.claim(session, permit);
+      yield* withholdFailure(saved.store.claim(session, permit), target, "dispatch");
 
       // A lost transport reply must not let a second submission claim the same session.
       yield* sendPrompt(target, session, payload);

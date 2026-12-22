@@ -58,10 +58,11 @@ checks the current actor, assigned target, workspace lease and action. Bind a
 client per assignment, with exclusive control of its single-prompt session.
 Use a non-retrying transport. No tools or model ceilings are enforced here.
 
-The client binds the `allow` callback once. Replacing it in the options later
-has no effect on that client. It is asked before each request and again after
-each reply that carries session or research data. Once it refuses, the call returns
-`Denied` and sends nothing more. A callback that throws counts as a refusal
+The adapter binds the `allow` callback once, when its layer is built. Replacing
+it in the options later has no effect on that layer. It is asked before each
+request, again after each reply that carries session or research data and before
+a failed reservation, claim or grant is reported. Once it refuses, the call
+returns `Denied` and sends nothing more. A callback that throws counts as a refusal
 and its error is not reported. A session created as access ends is still saved.
 Its creator can `locate` it when access returns.
 

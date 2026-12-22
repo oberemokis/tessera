@@ -180,7 +180,10 @@ export class AgentRuntime extends Context.Service<
 export class Sessions extends Context.Service<
   Sessions,
   {
-    /** Create a session for the target and receive its opaque identifier. */
+    /**
+     * Create a session for the target and receive its opaque identifier.
+     * A denial can follow a saved session, so locate it before assuming that none exists.
+     */
     readonly create: (target: Target) => Call<string>;
 
     /** Look up the target's session without inferring operation absence from lookup failure. */

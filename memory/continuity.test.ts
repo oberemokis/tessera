@@ -887,6 +887,31 @@ postgresSuite(
       },
     );
 
+    test(
+      "fail recovery without naming gaps when both grants end together",
+      /** A gap names an operation from the private history, so it needs the history grant too. */
+      async function failWithoutPrivateGaps() {
+        await settleWithEvidence("verified route");
+
+        const { authority, policy } = endingGrants(
+          /** End both grants when the second history read begins. */
+          function endBothGrants(grants, histories) {
+            if (histories === 2) {
+              grants.history = false;
+
+              grants.artifact = false;
+            }
+          },
+          keepGrants,
+        );
+
+        await expectHandoffFailure(
+          database().runPromise(recover(plan, authority, policy)),
+          "InvalidHandoff",
+        );
+      },
+    );
+
     /** Compare the whole result so that no part of the packet can remain unnoticed. */
     function expectWithheldRecovery(observed: unknown, expected: object) {
       expect(observed).toEqual(expected);

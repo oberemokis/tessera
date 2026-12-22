@@ -196,12 +196,13 @@ export function recover<R>(plan: Resume, allow: Authority, access: Access<R>, pr
 
     // An artifact grant can end during the history read above, after assembly asked about it.
     const revoked = yield* revokedArtifacts(plan.scope, packet.plan.needs, access);
+
+    // The packet and its gaps both quote the private history. This answer is synchronous and last.
+    yield* authorizeHistory(allow, plan.scope, "restore");
+
     if (revoked.length > 0) {
       return blocked(revoked);
     }
-
-    // The packet also quotes the private history. This answer is synchronous, so nothing follows it.
-    yield* authorizeHistory(allow, plan.scope, "restore");
 
     return recoveredContext(result, version, revision, packet.outstanding);
   });

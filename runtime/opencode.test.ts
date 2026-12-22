@@ -13,6 +13,7 @@ import {
   Dispatch,
   Observation,
   Reconciliation,
+  RuntimeFailure,
   Sessions,
   Target,
 } from "./runtime.ts";
@@ -628,7 +629,11 @@ postgresSuite(
 
             const interrupted = sessionCalls(access.connect(failAfterWithdrawal));
 
+            const earlier = access.trace().length;
+
             expectOutcome(await database().runPromise(nameOutcome(interrupted.locate)), "Denied");
+
+            expectWorkState(access.trace().slice(earlier), ["read service"]);
 
             access.restore();
 
@@ -669,6 +674,94 @@ postgresSuite(
             ]);
 
             expectOutcome(outcome, "Denied");
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold an existing reservation when access ends while a second creation waits for it",
+      /** An uncertain outcome would confirm that the operation is already reserved. */
+      async function withholdExistingReservation() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Create one session, then hold the second reservation on a table lock until access ends. */
+          async function endAccessDuringReservation({ options }) {
+            const access = controlledAccess(options);
+
+            const { create, locate } = sessionCalls(access.options);
+
+            const session = await database().runPromise(create);
+
+            expectOutcome(await database().runPromise(nameOutcome(create)), "UnknownOutcome");
+
+            const locked = Promise.withResolvers<void>();
+
+            const holder = database().runPromise(
+              withdrawWhileLocked(locked.resolve, access.withdraw),
+            );
+
+            await locked.promise;
+
+            const [outcome] = await Promise.all([
+              database().runPromise(nameOutcome(create)),
+              holder,
+            ]);
+
+            expectOutcome(outcome, "Denied");
+
+            access.restore();
+
+            expectOriginalSession(await database().runPromise(locate), session);
+          },
+          "complete",
+        );
+      },
+      60000,
+    );
+
+    test(
+      "withhold a failed claim when access ends inside the submission guard",
+      /** The same guard failure is uncertain for a permitted caller and a denial for a removed one. */
+      async function withholdFailedClaim() {
+        await prepareOperations();
+
+        await recoveryFixture(
+          /** Submit one session under a failing guard, first with access and then without it. */
+          async function failSubmissionGuard({ options }) {
+            const access = controlledAccess(options);
+
+            const session = await database().runPromise(sessionCalls(access.options).create);
+
+            const failure = new RuntimeFailure({
+              reason: "UnknownOutcome",
+            });
+
+            const guarded = submit(session).pipe(
+              Effect.provide(openCode(access.options, Effect.fail(failure))),
+            );
+
+            expectOutcome(await database().runPromise(nameOutcome(guarded)), "UnknownOutcome");
+
+            const endAccess = Effect.suspend(
+              /** End access as the guard fails, so only a later question can notice it. */
+              function withdrawAndFail() {
+                access.withdraw();
+
+                return Effect.fail(failure);
+              },
+            );
+
+            const withdrawn = submit(session).pipe(
+              Effect.provide(openCode(access.options, endAccess)),
+            );
+
+            expectOutcome(await database().runPromise(nameOutcome(withdrawn)), "Denied");
+
+            expectServiceCount(access.count("send prompt"), 0);
           },
           "complete",
         );
