@@ -1,5 +1,13 @@
 import { once } from "node:events";
-import { Effect, type Redacted, Result, Schedule, Schema as S } from "effect";
+import {
+  Context,
+  Effect,
+  Layer as ServiceLayer,
+  type Redacted,
+  Result,
+  Schedule,
+  Schema as S,
+} from "effect";
 import { constant } from "effect/Function";
 
 import { SqlClient, type SqlConnection } from "effect/sql";
@@ -37,7 +45,7 @@ import {
 } from "./runtime/adapters.ts";
 import { controlledRuntime } from "./runtime/controlled-fixture.ts";
 import { openCode, openCodeExecutor, type Options } from "./runtime/opencode.ts";
-import { Reconciliation } from "./runtime/runtime.ts";
+import { AgentRuntime, Cancellation, Reconciliation } from "./runtime/runtime.ts";
 import { harnessTarget } from "./orchestration/harness.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
@@ -3587,6 +3595,161 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     expect(observed).toMatchObject(expected);
   }
 
+  /** Record every probe that reaches this registration, without changing its answer. */
+  function recordingProbes(
+    registration: Registration<Executor>,
+    probed: string[],
+  ): Registration<Executor> {
+    const { bind } = registration.implementation;
+
+    /** Bind the original services and replace only their probe. */
+    function bindRecording(...[place, permit]: Parameters<Executor["bind"]>) {
+      const bound = bind(place, permit);
+
+      /** Wrap the bound probe so that each request leaves a record. */
+      const services = Effect.gen(function* () {
+        const context = yield* ServiceLayer.build(bound);
+
+        const { probe } = Context.get(context, AgentRuntime);
+
+        /** Record the adapter, then answer as the original runtime does. */
+        function recordProbe(...request: Parameters<typeof probe>) {
+          probed.push(registration.adapter);
+
+          return probe(...request);
+        }
+
+        return Context.add(context, AgentRuntime, {
+          probe: recordProbe,
+        });
+      });
+
+      return ServiceLayer.effectContext(services);
+    }
+
+    return {
+      ...registration,
+      implementation: {
+        ...registration.implementation,
+        bind: bindRecording,
+      },
+    };
+  }
+
+  /** Admit a plan only when every agent stage names the controlled adapter. */
+  function admitControlledStages({ stages }: HarnessPlan) {
+    /** The stage runs no agent, or names the allowed adapter. */
+    function isAllowedStage(stage: HarnessPlan["stages"][number]) {
+      return stage._tag !== "agent" || stage.adapter === "controlled";
+    }
+
+    return stages.every(isAllowedStage);
+  }
+
+  test.each([
+    {
+      name: "a registered",
+      adapter: "opencode",
+    },
+    {
+      name: "an unknown",
+      adapter: "missing",
+    },
+  ])(
+    "deny a refused plan that names $name adapter before binding it",
+    /** A refused caller cannot learn from the answer whether the adapter exists. */
+    async function denyBeforeBinding({ adapter }) {
+      await fixture(
+        /** Offer the refused plan, verify that nothing happened, then start an allowed one. */
+        async function refuseThenAdmit(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const probed: string[] = [];
+
+          const host = {
+            ...withExecutors(
+              client(options),
+              recordingProbes(openCodeExecutor(options), probed),
+              recordingProbes(controlled.executor(), probed),
+            ),
+            admit: admitControlledStages,
+          };
+
+          const refused = plan([
+            {
+              ...agent,
+              adapter,
+            },
+          ]);
+
+          await expectHarnessRejection(start(refused, host), {
+            reason: "Denied",
+          });
+
+          expectStoredValue(await database().runPromise(storedDefinitions), []);
+
+          expectEffects(await database().runPromise(countEffects(controlled, service)), noEffects);
+
+          expectStoredValue(probed, []);
+
+          const allowed = plan([
+            {
+              ...agent,
+              adapter: "controlled",
+            },
+          ]);
+
+          expectStartedExecution(await start(allowed, host), key);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep the OpenCode target captured at registration",
+    /** A later change to the caller's options cannot redirect the bound service or its model. */
+    async function keepCapturedTarget() {
+      await fixture(
+        /** Change the registered options, then finish on the original service. */
+        async function finishAfterOptionsChange(service) {
+          const { options } = service;
+
+          const registered = {
+            ...options,
+          };
+
+          const host = withExecutors(client(options), openCodeExecutor(registered));
+
+          registered.baseUrl = "http://127.0.0.1:1";
+
+          registered.model = {
+            providerID: "another-provider",
+            id: "another-model",
+          };
+
+          await start(plan([agent]), host);
+
+          const observing = await until(host, "observe");
+
+          await database().runPromise(completion(observing, options));
+
+          await until(host, "succeeded");
+
+          expectOperationCount(await database().runPromise(operations), 1);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+        "complete",
+      );
+    },
+    120000,
+  );
+
   test(
     "block a removed or moved executor without a substitute",
     /** Every binding of the run must resolve before any move, including a later stage's. */
@@ -4044,6 +4207,160 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     60000,
   );
 
+  /**
+   * Keep accepted work running until an interrupt reaches the runtime, and record every interrupt.
+   * The controlled runtime otherwise completes a prompt at once, which leaves nothing to stop.
+   */
+  function runningUntilCancelled(registration: Registration<Executor>) {
+    const { bind } = registration.implementation;
+
+    const interrupted: string[] = [];
+
+    /** Bind the original services and replace only their reconciliation and cancellation. */
+    function bindRunning(...[place, permit]: Parameters<Executor["bind"]>) {
+      const bound = bind(place, permit);
+
+      /** Wrap the two services that decide whether work still needs an interrupt. */
+      const services = Effect.gen(function* () {
+        const context = yield* ServiceLayer.build(bound);
+
+        const { reconcile } = Context.get(context, Reconciliation);
+
+        const { cancel } = Context.get(context, Cancellation);
+
+        /** Answer as the original runtime only after the work has been interrupted. */
+        function reconcileInterrupted(...[work]: Parameters<typeof reconcile>) {
+          if (interrupted.includes(work.session)) {
+            return reconcile(work);
+          }
+
+          return Effect.succeed({
+            state: "running" as const,
+          });
+        }
+
+        /** Record the interrupt before the original runtime accepts it. */
+        function recordInterrupt(...[work]: Parameters<typeof cancel>) {
+          interrupted.push(work.session);
+
+          return cancel(work);
+        }
+
+        return context.pipe(
+          Context.add(Reconciliation, {
+            reconcile: reconcileInterrupted,
+          }),
+          Context.add(Cancellation, {
+            cancel: recordInterrupt,
+          }),
+        );
+      });
+
+      return ServiceLayer.effectContext(services);
+    }
+
+    return {
+      registration: {
+        ...registration,
+        implementation: {
+          ...registration.implementation,
+          bind: bindRunning,
+        },
+      },
+      interrupts: () => interrupted.length,
+    };
+  }
+
+  test(
+    "stop and drain a run whose required native grant is withdrawn after submission",
+    /** The submitted prompt must not keep running without the grant, and a regrant revives nothing. */
+    async function stopOnWithdrawal() {
+      await fixture(
+        /** Revoke during observation with no other stop reason, then restore and drain. */
+        async function revokeAndDrain(service) {
+          const controlled = controlledRuntime();
+
+          const runtime = runningUntilCancelled(
+            controlled.executor({
+              unverified: ["usage"],
+            }),
+          );
+
+          const native = new Set(["usage"]);
+
+          const host = nativeHost(service.options, runtime.registration, native);
+
+          await start(neededPlan(usageNeeds), host);
+
+          const observing = await until(host, "observe");
+
+          native.delete("usage");
+
+          const stopping = await step(observing.ticket, host);
+
+          expectHarnessState(await read(host), {
+            ticket: stopping,
+            status: "stopping",
+            progress: {
+              stop: "cancelled",
+            },
+          });
+
+          native.add("usage");
+
+          expectHarnessState(await until(host, "cancelled"), {
+            spent: 1,
+            output: null,
+          });
+
+          expectServiceCount(runtime.interrupts(), 1);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep a submitted prompt when an optional native grant is withdrawn",
+    /** Only a required name stops submitted work. */
+    async function keepOptionalWithdrawal() {
+      await fixture(
+        /** Revoke the optional grant during observation and finish the run. */
+        async function revokeOptionalAndFinish(service) {
+          const { controlled, native, host } = grantedHost(service.options, {
+            extension: true,
+          });
+
+          const input = neededPlan({
+            required: [],
+            optional: [usageReportName],
+          });
+
+          await start(input, host);
+
+          await until(host, "observe");
+
+          native.delete(usageReportName);
+
+          await until(host, "succeeded");
+
+          expectReportEnabled(controlled.enabled(), [true]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
   test(
     "cancel a run whose native grant was revoked while its prompt is observed",
     /** Cleanup needs only the lifecycle, so a withdrawn need cannot trap the run. */
@@ -4080,7 +4397,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
 
   test(
     "stop rather than deny when admission and a native grant are withdrawn together",
-    /** A refused plan ends the run even though the missing grant alone would only deny. */
+    /** A refused plan ends the run even though, before submission, the grant alone only denies. */
     async function stopRefusedPlan() {
       await fixture(
         /** Withdraw both before the send step and follow the stop. */
@@ -4127,7 +4444,7 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
     },
   ] as const)(
     "stop and drain a run whose required native grant was revoked when $ending",
-    /** A revoked grant holds a live run, but cannot keep an ended run from stopping. */
+    /** An ended run keeps its own stop reason when a required grant is also withdrawn. */
     async function stopAfterRevocation({ condition, stop }) {
       await fixture(
         /** Revoke after submission, end the run, then drain the original session. */

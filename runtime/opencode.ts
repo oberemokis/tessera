@@ -860,9 +860,15 @@ function placeIdentity(place?: Place) {
 /**
  * Register OpenCode 2.5.1 as an agent executor without contacting the service.
  * It throws when the service URL is not a bare origin.
+ * Registration fixes the URL and model. Each binding takes the current headers and access rule.
  */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
-  const { baseUrl, model } = options;
+  const { baseUrl } = options;
+
+  // Copy the model, so a later change of the options cannot part the real target from its identity.
+  const model = {
+    ...options.model,
+  };
 
   // Bindings persist a digest of this URL, so a credential must never reach the identity.
   requireBareOrigin(baseUrl);
@@ -877,7 +883,10 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
   function bind(place: Place, permit: SubmissionGuard) {
     return openCode(
       {
+        // Credentials rotate and access is decided live, so only the target below is fixed.
         ...options,
+        baseUrl,
+        model,
         directory: place.directory,
         workspace: place.workspace,
       },

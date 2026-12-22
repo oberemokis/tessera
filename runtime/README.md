@@ -60,7 +60,12 @@ without trying another.
 
 A withdrawn admission, an expired deadline or an ended execution stops a harness
 run even while a tool, another stage's executor or a native grant is missing. The
-pending agent stage's own executor must still be available to drain it.
+pending agent stage's own executor must still be available to drain it. On its own, a
+missing tool or other executor only holds the run. A withdrawn native grant that the
+pending stage requires holds it before the prompt and stops it afterwards.
+
+A revocation between the last authorization check and session creation can still leave
+one session. It stays without a prompt, because the prompt needs its own claim.
 
 An executor that keeps operation records supplies a store with its tables,
 migration, schema check and reads. Launch checks only the selected executor's

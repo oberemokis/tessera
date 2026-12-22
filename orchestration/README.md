@@ -97,10 +97,12 @@ the same plan. It cannot allocate another child or resubmit the attempt.
 
 `cancelHarness` takes a current ticket. Drive the stop with the workflow or
 `stepHarness`. Expiry, an ended outer execution or withdrawn plan admission
-also stops new work at a database transition. Cleanup still requires driver
-and runtime permissions. A live prompt needs an interrupt and a terminal
-observation before its branch settles. A late success cannot release an
-output. DBOS wakes every second while the service confirms a running prompt.
+also stops new work at a database transition. So does withdrawing a required
+native grant after the prompt is submitted; before that, the run is only held.
+Cleanup still requires driver and runtime permissions. A live prompt needs an
+interrupt and a terminal observation before its branch settles. A late success
+cannot release an output. DBOS wakes every second while the service confirms a
+running prompt.
 
 An uncertain session, submission or interrupt blocks automatic progress.
 Reconcile the original operation before continuing with the latest ticket.

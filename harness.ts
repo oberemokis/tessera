@@ -66,6 +66,9 @@ export type HarnessHost = {
    * Supply a rule deciding whether current policy admits a harness plan. Refusing stops a live run.
    * When one host serves runs with different rights, this rule must inspect each stage's `needs`
    * and `tool`: `nativeGrants` and `operations.authorize` learn neither the run nor the stage.
+   * It must also inspect each agent stage's `adapter`. No other callback authorizes the choice of
+   * an executor, and therefore of the service that receives the objective. A stage that names none
+   * uses this host's `fallback`, or OpenCode when the host sets none.
    */
   admit: (plan: HarnessPlan) => boolean;
 
@@ -92,6 +95,10 @@ export type HarnessHost = {
    * Never derive them from adapter support. Names that a plan can grant are ignored here.
    * The call learns neither the run nor the stage, so a grant covers every run this host serves.
    * When those runs have different rights, `admit` must inspect each stage's `needs` and `tool`.
+   *
+   * Withdrawing a name that the pending stage requires holds the run before its prompt and stops
+   * it afterwards. Withdrawing an optional name after the prompt has no effect on that session;
+   * refuse `admit` to interrupt it.
    */
   nativeGrants?: () => readonly string[];
 
@@ -506,6 +513,11 @@ function isStopping({ progress }: HarnessRun) {
   return progress.stop !== null;
 }
 
+/** Report whether the latest attempt has submitted its prompt and awaits the agent's result. */
+function isObserving({ progress }: HarnessRun) {
+  return progress.attempts.at(-1)?._tag === "observe";
+}
+
 /** Report whether this host still supplies the evaluator, executors and tools the run needs. */
 function suppliesRun(host: HarnessHost, run: HarnessRun) {
   return suppliesPending(host, run) && (isStopping(run) || recallsEvery(host, run));
@@ -558,11 +570,12 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
     return yield* invalid;
   }
 
-  const bindings = yield* Effect.fromResult(bindStages(host, plan));
-
+  // Ask admission first, so a refused plan never learns which adapters and tools are registered.
   if (!host.admit(plan)) {
     return yield* denied;
   }
+
+  const bindings = yield* Effect.fromResult(bindStages(host, plan));
 
   yield* checkStores(host, plan, bindings).pipe(Effect.mapError(refuseLaunch));
 
@@ -660,12 +673,21 @@ function grantsNegotiated(host: HarnessHost, run: HarnessRun, negotiated: readon
   return grantsEvery(host, agentNeeds(stage).optional.filter(wasGranted));
 }
 
-/** Report whether a live run has everything it needs to continue rather than only to stop. */
+/** Report whether a submitted prompt is still at work after policy withdrew a name its stage requires. */
+function outlivesGrants(host: HarnessHost, run: HarnessRun) {
+  return isObserving(run) && !grantsPendingNeeds(host, run);
+}
+
+/** Report whether a run that need not stop has every executor, tool and required grant to continue. */
 function canContinue(host: HarnessHost, run: HarnessRun) {
   return recallsEvery(host, run) && grantsPendingNeeds(host, run);
 }
 
-/** Revoked plan admission stops work; it does not revoke the driver's authority to clean up. */
+/**
+ * Decide what a move may do under the host's current authority.
+ * Refused admission stops work, and so does a required grant withdrawn after the prompt.
+ * Neither revokes the driver's authority to clean up.
+ */
 function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
   /** The host denies advancement or lacks what even a stopping run needs. */
   function advanceDeniedOrPendingUnsupplied() {
@@ -685,7 +707,13 @@ function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
     return "stop";
   }
 
+  // Holding a submitted prompt would leave the external agent at work with a revoked capability.
+  if (outlivesGrants(host, run)) {
+    return "stop";
+  }
+
   // Holding keeps the attempt as it was, so a restored tool, executor or grant can continue the run.
+  // A grant can be missing here only before the prompt, when no agent works with it yet.
   return canContinue(host, run) ? "allow" : "hold";
 }
 
@@ -743,11 +771,6 @@ function writer(guard: Guard, ticket: HarnessTicket, sql: SqlClient.SqlClient) {
 function permit(save: ReturnType<typeof writer>) {
   // The committed attempt and adapter submission must either both advance or neither.
 
-  /** Return whether the latest attempt is observing, defaulting to false when absent. */
-  function isLatestAttemptObserving(run: HarnessRun) {
-    return run.progress.attempts.at(-1)?._tag === "observe";
-  }
-
   /** Report an unknown runtime outcome when saving the submission fails. */
   function reportUnknownSubmissionOutcome() {
     return new RuntimeFailure({
@@ -757,7 +780,7 @@ function permit(save: ReturnType<typeof writer>) {
 
   return save({
     type: "submitted",
-  }).pipe(Effect.map(isLatestAttemptObserving), Effect.mapError(reportUnknownSubmissionOutcome));
+  }).pipe(Effect.map(isObserving), Effect.mapError(reportUnknownSubmissionOutcome));
 }
 
 /** Supply a pending attempt that an agent executor can advance. */

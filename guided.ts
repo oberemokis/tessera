@@ -120,7 +120,12 @@ export type GuidedHost = {
   /** Supply a rule that decides access by guided run key and action. */
   allow: (key: Key, action: Action) => boolean;
 
-  /** Supply a function that retrieves the current guided execution policy. */
+  /**
+   * Supply a function that retrieves the current guided execution policy.
+   * A policy that no longer permits the run, like a revoked approval, refuses every further step
+   * but does not interrupt a session that is already running. Only the `cancel` command interrupts
+   * it, and that needs only the operator's `cancel` access.
+   */
   policy: () => Policy;
 
   /** Supply the authorization used when creating a guided run. */
