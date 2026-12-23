@@ -1724,5 +1724,34 @@
         }
       }
     }
+  },
+  "G-09": {
+    "01": {
+      "title": "Durable remote writes with reconciliation",
+      "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0 and disposable PostgreSQL containers. The whole repository check with PostgreSQL passed: 1744 tests passed, 563 of them on PostgreSQL, 0 failed and 7 were skipped because they need Orca, Windows, a container image or the macOS sandbox switch. The host is a controlled in-memory repository host with its own ledger of requests and effects; lost and late replies, revoked access and a lost database are injected. No GitHub or GitLab server was contacted, and no production code calls the two host functions yet. A process that stalls after the operation was marked as dispatched can still send its request after a later revocation; this is documented. An independent security review of the same revision approved it and left five notes: the adapter is not compared with the approved installation, a known foreign caller is audited as unresolved, the project of a saved repository is not compared before the reservation, a copied operation ID keeps a write uncertain, and the restore of backups of migrations 5 and 6 was not rehearsed.",
+      "criteria": {
+        "G-09:AC-01": {
+          "result": "pass",
+          "observations": "While the host still held the request of a ref update and of a comment, the operation was already stored as dispatched in PostgreSQL. The row named the actor, the run, the bound instance and principal, the source and destination, the action, the input digest, the request key, the expected state, the approval and the grant reference. It contained neither the payload nor any field outside the declared intent. After the reply the stored receipt named the same operation as the effect in the host's own ledger. Replies with another principal, repository, locator, content or operation ID were not accepted as a receipt."
+        },
+        "G-09:AC-02": {
+          "result": "pass",
+          "observations": "Two clients that ran one command at once left one operation, one request and one effect, and a later run returned the same receipt. The same key with another payload, locator or destination was refused as a conflict without a request. A participant whose place was taken over during its request came back as stale, also when it was itself a reconciliation, and only the successor stored the outcome. In storage tests a stale holder could neither mark nor settle an operation."
+        },
+        "G-09:AC-03": {
+          "result": "pass",
+          "observations": "An interrupted reservation left an unused approval and no row, and the next call used the approval normally. With the database gone before the reservation nothing was sent and the approval stayed usable; gone between reservation and mark, a recorded operation remained and nothing was sent; gone after the reply, the operation stayed open until reconciliation found the effect. Approvals for another action, candidate, target or input digest were refused without a row and without a request."
+        },
+        "G-09:AC-04": {
+          "result": "pass",
+          "observations": "After a policy change, a lost role or an expired approval the host received no request. When read access to the source or the destination was removed during a request, the receipt was withheld. When it was removed after a missing reply, a repeated run and a reconciliation were both refused and the operation stayed open; once access returned, reconciliation found the one effect without a second request. After expiry an existing effect was still reported, but nothing was sent again."
+        },
+        "G-09:AC-05": {
+          "result": "pass",
+          "observations": "Requests and replies of a ref update and of a comment were lost or delayed under different guarantees of the controlled host. Reconciliation attributed an effect only when the host stored the operation ID or repeated an idempotent request. It sent again only when the host proved that no earlier request had or could still have an effect, or within the lifetime of the idempotency key, and only with valid authority. All other cases stayed uncertain and sent nothing. That includes an observation with two effects under the operation ID or with one that does not match the write, also on an idempotent host. A lookalike with the same account and content was never attributed. The host's ledger never held more than one effect of an operation."
+        }
+      }
+    }
   }
 }

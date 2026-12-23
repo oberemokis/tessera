@@ -7242,7 +7242,7 @@
       "outputs": [
         "core/host-operation.ts",
         "orchestration/host-operation.ts",
-        "orchestration/host-operation.test.ts",
+        "host-operation.test.ts",
         "orchestration/host-operation-fixture.ts",
         "state/migrations.ts",
         "state/postgres.test.ts",
@@ -7252,6 +7252,16 @@
         "policies/approval.test.ts",
         "policies/host-write.ts",
         "policies/host-write.test.ts",
+        "orchestration/README.md",
+        "state/postgres-approvals.ts",
+        "state/postgres-fixture.ts",
+        "state/restore.ts",
+        "state/restore.test.ts",
+        "api/install.ts",
+        "api/install.test.ts",
+        "api/README.md",
+        "state/README.md",
+        "state/recovery.md",
         "docs/reports.json#/G-09"
       ],
       "acceptance": [
@@ -7322,7 +7332,45 @@
         "docs/specs/security.json#/verification/3",
         "docs/specs/progress.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-09:AC-01",
+          "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+          "result": "pass",
+          "check": "Read the stored row while the host holds the request, then compare the receipt with the host's own ledger and search every table for the content sent.",
+          "artifact": "docs/reports.json#/G-09/01"
+        },
+        {
+          "acceptance_id": "G-09:AC-02",
+          "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+          "result": "pass",
+          "check": "Run one command twice at once, repeat its key with other inputs, and let a successor take over a sender and a reconciliation whose requests are still open.",
+          "artifact": "docs/reports.json#/G-09/01"
+        },
+        {
+          "acceptance_id": "G-09:AC-03",
+          "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+          "result": "pass",
+          "check": "Interrupt the reservation and lose the database before the reservation, before the mark and after the reply. Reuse an approval for another action, candidate, target and input digest.",
+          "artifact": "docs/reports.json#/G-09/01"
+        },
+        {
+          "acceptance_id": "G-09:AC-04",
+          "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+          "result": "pass",
+          "check": "Change the policy, the role and the expiry before the request. Remove read access during the request and after a missing reply, then restore it.",
+          "artifact": "docs/reports.json#/G-09/01"
+        },
+        {
+          "acceptance_id": "G-09:AC-05",
+          "revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
+          "result": "pass",
+          "check": "Lose or delay requests and replies of a ref update and a comment under different guarantees of the host, place a lookalike beside the effect and count requests and effects.",
+          "artifact": "docs/reports.json#/G-09/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-09/01",
+      "verified_revision": "f33be13cf86b460761ef81775195e3db2a61db1d",
       "scope": "proposal",
       "area": "G"
     },
