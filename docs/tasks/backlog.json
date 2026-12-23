@@ -6819,6 +6819,7 @@
         "policies/repository-access.test.ts",
         "workspace/configuration.test.ts",
         "docs/architecture.md",
+        "docs/specs/configuration.json",
         "docs/reports.json#/G-05"
       ],
       "acceptance": [
@@ -6886,7 +6887,45 @@
         "docs/specs/configuration.json#/verification/14",
         "docs/specs/runtime.json#/verification/2"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-05:AC-01",
+          "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+          "result": "pass",
+          "check": "Resolve an alias, a change link and an SSH remote through both adapters and compare identical paths and numbers on two origins.",
+          "artifact": "docs/reports.json#/G-05/01"
+        },
+        {
+          "acceptance_id": "G-05:AC-02",
+          "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+          "result": "pass",
+          "check": "Run one lookup through the GitHub, GitLab and controlled adapters and withhold a required and an optional capability.",
+          "artifact": "docs/reports.json#/G-05/01"
+        },
+        {
+          "acceptance_id": "G-05:AC-03",
+          "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+          "result": "pass",
+          "check": "Supply an unknown origin, a conflicting push address, a redirect and a foreign project, revoke access during each answer and count requests and credential reads.",
+          "artifact": "docs/reports.json#/G-05/01"
+        },
+        {
+          "acceptance_id": "G-05:AC-04",
+          "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+          "result": "pass",
+          "check": "Confirm a saved binding with a new host after a move and after a change of each identifier, address and provider.",
+          "artifact": "docs/reports.json#/G-05/01"
+        },
+        {
+          "acceptance_id": "G-05:AC-05",
+          "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+          "result": "pass",
+          "check": "Use custom API addresses, unlisted versions, an unmeasurable budget and rotated tokens on controlled servers, then read one change of a public repository on github.com with a read-only token.",
+          "artifact": "docs/reports.json#/G-05/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-05/01",
+      "verified_revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
       "scope": "proposal",
       "area": "G"
     },

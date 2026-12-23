@@ -1662,5 +1662,34 @@
         }
       }
     }
+  },
+  "G-05": {
+    "01": {
+      "title": "Trusted repository bindings",
+      "revision": "89626a5b1c07367fd938edcccfd908d1398cb4d4",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1 and disposable PostgreSQL containers. bun run check exited 0 with 1405 passed, 390 of them on PostgreSQL, 0 failed and 6 skipped of 1411. The skipped cases need a running Orca, Windows, a container image or the macOS sandbox switch. The GitHub, GitLab and third adapters of the tests talk to controlled servers on the loopback, and redirects, revoked access, silent hosts and foreign answers are injected faults. The only live service is github.com, read outside the test suite with GET requests on a public repository. No GitLab or GitHub Enterprise Server was available. An independent security review of the same revision found nothing that blocks acceptance and left three notes: the transport settings are checked once before the token is read, four safeguards have no test of their own, and the ID of a source fork does not authorize reading that fork.",
+      "criteria": {
+        "G-05:AC-01": {
+          "result": "pass",
+          "observations": "On controlled servers in GitHub's and GitLab's formats, an alias, a change link and a mapped SSH remote each resolved to the configured repository. The saved binding held the installation, the repository and account identifiers, the kind and number of the change, the API version and both sides of a fork. Two servers with the same path and the same change number on different origins stayed apart. Links with user data, another port, encoded or doubled segments, another case or an unknown host resolved to nothing."
+        },
+        "G-05:AC-02": {
+          "result": "pass",
+          "observations": "The same lookup ran through the GitHub, the GitLab and a third controlled adapter, and each result recorded the adapter that the stage had selected. The third adapter has its own message format and exists only in the test fixture; the shared code names no provider. A missing required capability blocked the lookup before any request or credential, with no other adapter tried. A missing optional capability was recorded as a gap."
+        },
+        "G-05:AC-03": {
+          "result": "pass",
+          "observations": "An unregistered origin, a push address that leads to another repository, a denied scope and an alias granted to another project were refused before a request was sent or a credential was read. A redirect was not followed, and the second origin received nothing. Access withdrawn during any answer of the host denied the lookup, sent nothing further and released no result. A saved binding whose access was revoked was denied without a request. There is no other cache of a lookup."
+        },
+        "G-05:AC-04": {
+          "result": "pass",
+          "observations": "A newly built host confirmed a saved binding. A project that moved but kept its identifiers was confirmed under its new path. Another repository ID, account, source fork, API address, API version or provider blocked the confirmation. A new alias, a changed default or another client does not enter the comparison: the saved target was asked again and nothing else."
+        },
+        "G-05:AC-05": {
+          "result": "pass",
+          "observations": "On controlled servers, lookups used custom API roots, an unlisted release was refused, and a limit on cost or duration blocked before the secret was read, while a missing optional usage report became a recorded gap. Rotated tokens never appeared in bindings, errors or causes, even when an answer echoed them. The live read ran on github.com with a read-only token from the macOS keychain, for API versions 2022-11-28 and 2026-03-10. For octocat/Hello-World it bound repository 1296269, change 1, source fork 1724195 and the token's account, the same IDs that separate GitHub CLI calls returned. Each lookup sent three or four GET requests, all to api.github.com. An alias, a link and an SSH remote gave the same target, and a new host confirmed the record. A mapping with another account was refused before the change was read, and an alias outside the grant sent nothing. Every other API version of github.com, GitHub Enterprise Server and GitLab are labeled controlled and refused outside the loopback."
+        }
+      }
+    }
   }
 }
