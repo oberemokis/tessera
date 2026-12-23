@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { Effect, Redacted, Schedule, Schema as S } from "effect";
 import { launchArguments } from "../launch.ts";
+import { attachedService } from "../runtime/restricted-fixture.ts";
 import type { OutputType } from "../runtime/native-output.ts";
 import { type Connection, stopChild } from "./cli-fixture.ts";
 import { fixture, stop } from "./local-fixture.ts";
@@ -69,6 +70,38 @@ const produced = S.decodeUnknownSync(
         /** Receive the media type requested for the file. */
         type: S.String,
       }),
+    }),
+  ),
+);
+
+/** Receive the address of a service that a script started, and whether Orca runs the script. */
+const serving = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** Receive whether the script found the TTY and the terminal handle of Orca. */
+      orca: S.Boolean,
+
+      /** Receive the loopback address of the service. */
+      baseUrl: S.String,
+
+      /** Receive the real path of the checkout that the service opens. */
+      directory: S.String,
+
+      /** Receive the credentials of the client. */
+      headers: S.Record(S.String, S.String),
+
+      /** Receive the process ID of a dedicated service. */
+      pid: S.optionalKey(S.Int),
+    }),
+  ),
+);
+
+/** Receive the number of model calls so far. */
+const counted = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** Receive the calls of every session of the service. */
+      calls: S.Int,
     }),
   ),
 );
@@ -206,17 +239,20 @@ function quote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+/** List the arguments that let Bun run a script of this directory with its socket path. */
+function scriptArguments(script: string, path: string) {
+  return [...launchArguments, join(import.meta.dirname, script), path];
+}
+
+/** Write the shell command that runs a script of this directory with its socket path. */
+function scriptCommand(script: string, path: string) {
+  const words = [process.execPath, ...scriptArguments(script, path)];
+
+  return words.map(quote).join(" ");
+}
+
 /** Create a worktree terminal that runs a script of this directory and stays open. */
 function create(runtime: Runtime, root: string, script: string, path: string) {
-  /** Quote the runtime, script and socket path separately. */
-  function scriptArguments() {
-    const file = join(import.meta.dirname, script);
-
-    return [process.execPath, ...launchArguments, file, path].map(quote);
-  }
-
-  const command = scriptArguments().join(" ");
-
   return runtime.command(
     created,
     "terminal",
@@ -225,7 +261,7 @@ function create(runtime: Runtime, root: string, script: string, path: string) {
     "path:" + root,
     "--keep-open",
     "--command",
-    command,
+    scriptCommand(script, path),
   );
 }
 
@@ -312,14 +348,8 @@ function commands(socket: Socket, { binary, profile }: Runtime, checkout: string
   );
 }
 
-/**
- * Open a terminal at the worktree for the lifetime of the scope and wait for its script to connect.
- * @param runtime Isolated Orca runtime that owns the terminal.
- * @param root Worktree in which the terminal starts.
- * @param script File name of a script beside this module that takes the socket path.
- * @returns The connected script's socket.
- */
-const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script: string) {
+/** Listen at a private socket for one script, for the lifetime of the scope. */
+const listenForScript = Effect.fn(function* () {
   const { directory } = yield* temporary;
 
   const path = join(directory, "io");
@@ -338,6 +368,29 @@ const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script
     },
   );
 
+  const connected = Effect.promise(
+    /** Wait for the script to connect and return its socket. */
+    function awaitScriptConnection() {
+      return listener.channel;
+    },
+  ).pipe(Effect.timeout(12000));
+
+  return {
+    path,
+    connected,
+  };
+});
+
+/**
+ * Open a terminal at the worktree for the lifetime of the scope and wait for its script to connect.
+ * @param runtime Isolated Orca runtime that owns the terminal.
+ * @param root Worktree in which the terminal starts.
+ * @param script File name of a script beside this module that takes the socket path.
+ * @returns The connected script's socket.
+ */
+const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script: string) {
+  const { path, connected } = yield* listenForScript();
+
   yield* Effect.acquireRelease(
     create(runtime, root, script, path),
     /** Close the terminal by handle on release, treating failure as fatal. */
@@ -348,12 +401,38 @@ const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script
     },
   );
 
-  return yield* Effect.promise(
-    /** Wait for the terminal script to connect and return its socket. */
-    function awaitScriptConnection() {
-      return listener.channel;
+  return yield* connected;
+});
+
+/** Run a script outside of Orca for the lifetime of the scope and wait for it to connect. */
+const openProcess = Effect.fn(function* (script: string) {
+  const { path, connected } = yield* listenForScript();
+
+  yield* Effect.acquireRelease(
+    Effect.sync(
+      /** Start the script with only a home and a search path in its environment. */
+      function startScript() {
+        const { HOME, PATH } = process.env;
+
+        const child = spawn(process.execPath, scriptArguments(script, path), {
+          env: {
+            HOME,
+            PATH,
+          },
+          stdio: "ignore",
+        });
+
+        return stopChild(child, once(child, "close"));
+      },
+    ),
+
+    /** Stop the script and wait for its end. */
+    function releaseScript(stopScript) {
+      return stopScript;
     },
-  ).pipe(Effect.timeout(12000));
+  );
+
+  return yield* connected;
 });
 
 /** Run real CLI processes inside a PTY at this checkout. Close the terminal on disconnect. */
@@ -406,4 +485,88 @@ export const orcaOutput = Effect.fn(function* (runtime: Runtime, root: string, o
       return requestOutput(socket, output);
     },
   );
+});
+
+/** Ask the script to stop its service and wait until it has removed the installation. */
+async function stopStarter(socket: Socket) {
+  const closed = once(socket, "close");
+
+  socket.write("stop\n");
+
+  await closed;
+}
+
+/** Let a connected script start one restricted OpenCode service for the lifetime of the scope. */
+const startService = Effect.fn(function* (socket: Socket, shared: boolean) {
+  const lines = replyLines(socket);
+
+  /** Send one line and return its one answer, or throw on disconnect. */
+  async function ask(line: string) {
+    socket.write(line + "\n");
+
+    const next = await lines.next();
+    if (next.done) {
+      throw Error("Service starter disconnected");
+    }
+
+    return next.value;
+  }
+
+  const answer = yield* Effect.acquireRelease(
+    Effect.promise(
+      /** Start the service with the search path of the test. */
+      function requestStart() {
+        return ask(
+          JSON.stringify({
+            path: process.env.PATH,
+            shared,
+          }),
+        );
+      },
+    ),
+
+    /** Stop the service before its terminal closes. */
+    function releaseStarter() {
+      return Effect.promise(
+        /** Wait for the end of the script. */
+        function awaitStarter() {
+          return stopStarter(socket);
+        },
+      );
+    },
+  );
+
+  const { orca: startedByOrca, ...attachment } = serving(answer);
+
+  return {
+    ...attachedService(attachment),
+    startedByOrca,
+
+    /** Count the model calls of every session so far. */
+    countCalls: async () => counted(await ask("count")).calls,
+  };
+});
+
+/**
+ * Start a restricted OpenCode service from an Orca terminal. It keeps the variables of Orca.
+ * @param runtime Isolated Orca runtime that owns the terminal.
+ * @param root Worktree in which the terminal starts.
+ * @param shared Start the service like a user would, without the restricted environment.
+ * @returns The service with its options, its approval and what it has started.
+ */
+export const orcaService = Effect.fn(function* (runtime: Runtime, root: string, shared: boolean) {
+  const socket = yield* openTerminal(runtime, root, "restricted-starter.ts");
+
+  return yield* startService(socket, shared);
+});
+
+/**
+ * Start the same service from a process outside of Orca.
+ * @param shared Start the service like a user would, without the restricted environment.
+ * @returns The service with its options, its approval and what it has started.
+ */
+export const terminalService = Effect.fn(function* (shared: boolean) {
+  const socket = yield* openProcess("restricted-starter.ts");
+
+  return yield* startService(socket, shared);
 });

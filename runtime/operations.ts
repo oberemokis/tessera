@@ -217,17 +217,22 @@ export function operations(sql: SqlClient.SqlClient) {
       /** Check permission and claim submission for the specified session in one transaction. */
       claim: (id: string, permit: SubmissionGuard) => authorizeAndClaim(claim(id), permit),
 
-      /** Record one read grant outside existing transactions or report an unknown outcome. */
-      grant: (id: string, call: string) => once(grant(id, call)),
+      /** Check permission and record the only read grant of the operation in one transaction. */
+      grant: (id: string, call: string, permit: SubmissionGuard = Effect.succeed(true)) =>
+        authorizeAndClaim(grant(id, call), permit),
     };
   }
 
-  /** Keep the permission guard active through commit and distinguish denial from unknown outcomes. */
+  /**
+   * Record one submission or read grant together with its permission.
+   * The guard stays active through commit. A denial keeps its audit entry, and any other failure
+   * rolls back both and leaves the outcome unknown.
+   */
   function authorizeAndClaim(
     statement: Effect.Effect<readonly unknown[], unknown>,
     permit: SubmissionGuard,
   ) {
-    /** Return false on denial or true after claiming exactly one submission. */
+    /** Return false on denial or true after the statement has changed exactly one operation. */
     const claim = Effect.gen(function* () {
       // Failing inside the transaction would roll back the guard’s denial audit.
       if (!(yield* permit)) {

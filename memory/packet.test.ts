@@ -870,6 +870,393 @@ it(
   },
 );
 
+const repositoryRules = {
+  id: "AGENTS.md",
+  text: "Δ Follow the repository rules before each change. ".repeat(8),
+};
+
+const basePrompt = {
+  id: "base-prompt",
+  text: "Answer as the assigned agent.",
+};
+
+/** Measure native parts as the contract charges them. */
+function nativeCost(
+  parts: readonly {
+    /** Identify the native instruction. */
+    readonly id: string;
+    /** Supply the text that the host loads. */
+    readonly text: string;
+  }[],
+) {
+  return measureUtf8(JSON.stringify(parts));
+}
+
+/** Describe the manifest entry of one native instruction. */
+function nativeReference({
+  id,
+  text,
+}: {
+  /** Identify the native instruction. */
+  readonly id: string;
+  /** Supply the text that the manifest only digests. */
+  readonly text: string;
+}) {
+  return {
+    id,
+    digest: digestOf(text),
+  };
+}
+
+/** Assemble a plan and record every permission question and artifact read. */
+async function runRecorded(plan: Partial<Plan>) {
+  const attempts: string[] = [];
+
+  const recording: Access = {
+    /** Record the question before the fixture answers it. */
+    allow(who, need, route) {
+      attempts.push("authorization");
+
+      return access.allow(who, need, route);
+    },
+
+    /** Record the read before the fixture returns the bytes. */
+    readArtifact(who, ref) {
+      attempts.push("artifact");
+
+      return access.readArtifact(who, ref);
+    },
+  };
+
+  const result = await Effect.runPromise(
+    assemble(
+      {
+        ...base,
+        ...plan,
+      },
+      recording,
+    ),
+  );
+
+  return {
+    result,
+    attempts,
+  };
+}
+
+/** The packet charges exactly the required amount. */
+function expectUsed(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+it(
+  "charge native instructions against the window before any source is read",
+  /** A window that fits the payload alone does not fit it with native instructions. */
+  async function chargeNativeInstructions() {
+    const plain = await ready();
+
+    const window = measureUtf8(plain.payload) + base.tools + base.output;
+
+    const cost = nativeCost([repositoryRules]);
+
+    const fitting = await ready({
+      window,
+    });
+
+    const overflow = await runRecorded({
+      window,
+      native: [repositoryRules],
+    });
+
+    const exact = await ready({
+      window: window + cost,
+      native: [repositoryRules],
+    });
+
+    const short = await run({
+      window: window + cost - 1,
+      native: [repositoryRules],
+    });
+
+    expectUsed(fitting.manifest.used, measureUtf8(plain.payload));
+
+    expectBlockedPacket(overflow.result, {
+      reason: "Budget",
+    });
+
+    expectRetrievalAttempts(overflow.attempts, []);
+
+    expectUsed(exact.manifest.used, measureUtf8(plain.payload) + cost);
+
+    expectBlockedPacket(short, {
+      reason: "Budget",
+    });
+  },
+);
+
+/** The payload equals the plain one and the manifest lists identifiers and digests only. */
+function expectHiddenNativeText(
+  observed: Awaited<ReturnType<typeof ready>>,
+  expected: {
+    /** Require this payload, which holds no native text. */
+    readonly payload: string;
+    /** Require these manifest entries. */
+    readonly native: readonly object[];
+  },
+) {
+  expect(observed.payload).toBe(expected.payload);
+  expect(observed.manifest).toHaveProperty("native", expected.native);
+  expect(JSON.stringify(observed)).not.toContain("repository rules");
+  expect(JSON.stringify(observed)).not.toContain("assigned agent");
+}
+
+it(
+  "list native instructions by digest and keep their text out of the packet",
+  /** The host already loads the text, so the packet neither sends nor records it. */
+  async function hideNativeText() {
+    const native = [repositoryRules, basePrompt];
+
+    const plain = await ready();
+
+    const charged = await ready({
+      native,
+    });
+
+    expectHiddenNativeText(charged, {
+      payload: plain.payload,
+      native: [nativeReference(repositoryRules), nativeReference(basePrompt)],
+    });
+
+    expectUsed(charged.manifest.used, measureUtf8(plain.payload) + nativeCost(native));
+  },
+);
+
+/** Supply an objective and a boundary as pins. */
+function twoPins() {
+  return [
+    {
+      id: "objective",
+      text: "Check Δ",
+    },
+    {
+      id: "boundary",
+      text: "preserve order",
+    },
+  ];
+}
+
+/** The equal pin stays in the manifest but not in the payload. */
+function expectSinglePin(observed: Awaited<ReturnType<typeof ready>>) {
+  const wire: unknown = JSON.parse(observed.payload);
+
+  expect(wire).toHaveProperty("pins", [
+    {
+      id: "boundary",
+      text: "preserve order",
+    },
+  ]);
+  expect(observed.payload).not.toContain("Check Δ");
+  expect(observed.manifest.pins).toStrictEqual(["objective", "boundary"]);
+}
+
+it(
+  "send a natively loaded pin once and block one with another text",
+  /** Equal text is charged once. Different text is a conflict that names only its ID. */
+  async function reconcilePinWithNativeText() {
+    const equal = {
+      id: "objective",
+      text: "Check Δ",
+    };
+
+    const different = {
+      id: "objective",
+      text: "Skip the check",
+    };
+
+    const once = await ready({
+      pins: twoPins,
+      native: [equal],
+    });
+
+    const conflict = await runRecorded({
+      pins: twoPins,
+      native: [different],
+    });
+
+    expectSinglePin(once);
+
+    expectUsed(once.manifest.used, measureUtf8(once.payload) + nativeCost([equal]));
+
+    expectBlockedPacket(conflict.result, {
+      reason: "Conflict",
+      id: "objective",
+    });
+
+    expectRetrievalAttempts(conflict.attempts, []);
+  },
+);
+
+/** The valid native plan beside the refusal is ready. */
+function expectReadiness(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+it.each([
+  {
+    input: "a blank ID",
+    native: [
+      {
+        id: " ",
+        text: "Answer briefly.",
+      },
+    ],
+  },
+  {
+    input: "a repeated ID",
+    native: [basePrompt, basePrompt],
+  },
+  {
+    input: "a blank text",
+    native: [
+      {
+        id: "base-prompt",
+        text: " \n",
+      },
+    ],
+  },
+])(
+  "reject native instructions with $input before any source is read",
+  /** Ambiguous or empty native input cannot be budgeted or compared. */
+  async function rejectInvalidNativeInput({ native }) {
+    const valid = await run({
+      native: [basePrompt],
+    });
+
+    const invalid = await runRecorded({
+      native,
+    });
+
+    expectReadiness(valid.ready, true);
+
+    expectBlockedPacket(invalid.result, {
+      reason: "InvalidInput",
+    });
+
+    expectRetrievalAttempts(invalid.attempts, []);
+  },
+);
+
+/** The rebuilt packet holds the correction and nothing of the version it replaced. */
+function expectCorrectedPacket(
+  observed: Awaited<ReturnType<typeof run>>,
+  expected: {
+    /** Require the corrected text in the payload. */
+    readonly latest: string;
+    /** Forbid the replaced text anywhere in the packet. */
+    readonly superseded: string;
+    /** Require the same native entries as before. */
+    readonly native: readonly object[];
+  },
+) {
+  if (!observed.ready) {
+    throw Error(JSON.stringify(observed.gaps));
+  }
+
+  expect(observed.payload).toContain(expected.latest);
+  expect(JSON.stringify(observed)).not.toContain(expected.superseded);
+  expect(observed.manifest).toHaveProperty("native", expected.native);
+}
+
+/** The corrected packet charges its own payload and the native instructions. */
+function expectChargedCorrection(observed: Awaited<ReturnType<typeof run>>, cost: number) {
+  if (!observed.ready) {
+    throw Error(JSON.stringify(observed.gaps));
+  }
+
+  expect(observed.manifest.used).toBe(measureUtf8(observed.payload) + cost);
+}
+
+it(
+  "rebuild from the latest correction with the same native instructions",
+  /** A second assembly of one plan reads its pins again. */
+  async function rebuildAfterCorrection() {
+    const objective = {
+      text: "Accept a single review",
+    };
+
+    /** Read the objective as it stands at the time of assembly. */
+    function currentPins() {
+      return [
+        {
+          id: "objective",
+          text: objective.text,
+        },
+      ];
+    }
+
+    const plan = {
+      ...base,
+      pins: currentPins,
+      native: [repositoryRules],
+    };
+
+    const before = await Effect.runPromise(assemble(plan, access));
+
+    objective.text = "Require two independent reviews";
+
+    const after = await Effect.runPromise(assemble(plan, access));
+
+    expectCorrectedPacket(before, {
+      latest: "Accept a single review",
+      superseded: "Require two independent reviews",
+      native: [nativeReference(repositoryRules)],
+    });
+
+    expectCorrectedPacket(after, {
+      latest: "Require two independent reviews",
+      superseded: "Accept a single review",
+      native: [nativeReference(repositoryRules)],
+    });
+
+    expectChargedCorrection(after, nativeCost([repositoryRules]));
+  },
+);
+
+/** The packet has the fields, order and cost that it had before native instructions. */
+function expectPlainPacket(observed: Awaited<ReturnType<typeof ready>>) {
+  const wire: object = JSON.parse(observed.payload);
+
+  expect(Object.keys(wire)).toEqual(["pins", "reply", "skills", "evidence"]);
+  expect(wire).toHaveProperty("pins", [
+    {
+      id: "objective",
+      text: "Check Δ",
+    },
+  ]);
+  expect(Object.keys(observed.manifest)).toEqual([
+    "version",
+    "scope",
+    "model",
+    "used",
+    "pins",
+    "skills",
+    "excludedSkills",
+    "references",
+    "omitted",
+  ]);
+  expect(observed.manifest.used).toBe(measureUtf8(observed.payload));
+}
+
+it(
+  "keep the packet of a plan without native instructions unchanged",
+  /** An absent key adds no manifest field and no cost. */
+  async function preservePlainPacket() {
+    const plain = await ready();
+
+    expectPlainPacket(plain);
+  },
+);
+
 /**
  * Detect retrieval even when a missing protocol already prevents dispatch.
  * @param observed - Authorization and artifact requests in call order.

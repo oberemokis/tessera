@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Effect, Schedule, Schema as S } from "effect";
+import { Cause, Effect, Exit, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
+import { decodeApproval } from "../policies/approval.ts";
 import { migrate } from "../state/migrations.ts";
+import { decideApproval, verifyGrant as verifyApprovalGrant } from "../state/postgres-approvals.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
@@ -24,10 +26,10 @@ import {
 } from "./access-fixture.ts";
 import { type Options, openCode } from "./opencode.ts";
 import { migrateOperations, type SubmissionGuard, uncertain } from "./operations.ts";
-import { accessUri, fingerprint, type ReadProfile, scopeId } from "./read-profile.ts";
+import { accessUri, fingerprint, readDigest, type ReadProfile, scopeId } from "./read-profile.ts";
 import { profile, scenario } from "./research-fixture.ts";
-import { openCodeResearch, Research } from "./research.ts";
-import { Sessions, Target } from "./runtime.ts";
+import { openCodeResearch, type ReadApproval, Research } from "./research.ts";
+import { RuntimeFailure, Sessions, Target } from "./runtime.ts";
 import { awaitingSessionOutcome, fixture, recoveryFixture } from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
 
@@ -67,8 +69,14 @@ const start = startExecution(
 );
 
 /** Prepare read submission, one grant attempt, grant polling, one observation and completion polling. */
-function read(options: Options, source = profile(), task = target, guard?: SubmissionGuard) {
-  const layer = openCodeResearch(options, source, guard);
+function read(
+  options: Options,
+  source = profile(),
+  task = target,
+  guard?: SubmissionGuard,
+  approval?: ReadApproval,
+) {
+  const layer = openCodeResearch(options, source, guard, approval);
 
   const submit = Research.use(
     /** Submit the selected read target to the research service. */
@@ -550,6 +558,334 @@ test(
   },
 );
 
+/** Choose the value of a read that an approval names as its candidate. */
+type Binding = (task: Target) => string;
+
+/** Name the operation, so that the approval fits one read only. */
+function byOperation(task: Target): string {
+  return task.operationId;
+}
+
+/** Name the code snapshot, which several operations share. */
+function bySnapshot(task: Target): string {
+  return task.snapshot;
+}
+
+/** Describe the terms of one approval of one repository read. */
+function readTerms(name: string, candidate: string, inputDigest: string) {
+  return {
+    projectId: "PROJECT-a",
+    requestId: `REQUEST-${name}`,
+    approvalId: `APPROVAL-${name}`,
+    actorId: "ACTOR-owner",
+    approverId: "ACTOR-lead",
+    action: "repository.read",
+    stageId: "STAGE-read",
+    environment: "preview",
+    target: "repo-a",
+    candidate,
+    policy: "policy-1",
+    inputDigest,
+    expiresAt: Date.UTC(2099, 0, 1),
+  };
+}
+
+/** The exact terms that the ledger stores for one approval. */
+type ReadTerms = ReturnType<typeof readTerms>;
+
+/** One approval in the ledger and the way it binds a read. */
+type IssuedApproval = {
+  /** Supply the terms that the operator requested. */
+  readonly terms: ReadTerms;
+
+  /** Choose the value of a read that the terms name as their candidate. */
+  readonly bind: Binding;
+
+  /** Name the operation that the ledger created when the approver answered. */
+  readonly operationId: string;
+};
+
+const operator = {
+  actorId: "ACTOR-owner",
+  projectId: "PROJECT-a",
+  role: "operator",
+};
+
+const approver = {
+  actorId: "ACTOR-lead",
+  projectId: "PROJECT-a",
+  role: "approver",
+};
+
+/** An approval that nobody requested, so the ledger holds no record of it. */
+const unrequested: IssuedApproval = {
+  terms: readTerms("read", target.operationId, "0".repeat(64)),
+  bind: byOperation,
+  operationId: "OP-unrequested",
+};
+
+/** Supply the trusted caller, the current terms and the access facts for one ledger event. */
+function authority(terms: ReadTerms, caller: typeof operator) {
+  const { actorId, projectId, stageId, environment, action, target: repository } = terms;
+
+  const context = {
+    actorId,
+    projectId,
+    stageId,
+    environment,
+  };
+
+  return Effect.succeed({
+    caller,
+    live: terms,
+    access: {
+      ...context,
+      action,
+      resource: {
+        projectId,
+        target: repository,
+      },
+      lineage: [
+        {
+          ...context,
+          target: repository,
+          role: "implementer",
+        },
+      ],
+      tools: [action],
+    },
+  });
+}
+
+/** Request one read approval as the operator and answer it as the approver. */
+const approveRead = Effect.fn(
+  /** Return the approval with the operation that the ledger created for it. */
+  function* issueApproval(name: string, bind: Binding, candidate: string, inputDigest: string) {
+    const terms = readTerms(name, candidate, inputDigest);
+
+    yield* decideApproval(
+      {
+        event: "request",
+        scope: terms,
+      },
+      authority(terms, operator),
+    );
+
+    const answered = yield* decideApproval(
+      {
+        event: "approve",
+        scope: terms,
+      },
+      authority(terms, approver),
+    );
+
+    assert(answered.operationId, "The ledger created no operation for the approval");
+
+    return {
+      terms,
+      bind,
+      operationId: answered.operationId,
+    };
+  },
+);
+
+/** Ask the ledger whether an approval still holds for the presented terms. */
+const judgeApproval = Effect.fn(
+  /** Decode the terms as the ledger expects them, then verify the grant. */
+  function* verifyTerms(presented: ReadTerms, operationId: string) {
+    const { scope } = yield* decodeApproval({
+      event: "retry",
+      scope: presented,
+    });
+
+    return yield* verifyApprovalGrant(scope, operationId, authority(presented, operator));
+  },
+);
+
+/** Only a valid verdict permits the read. */
+function isValidVerdict(verdict: Effect.Success<ReturnType<typeof judgeApproval>>) {
+  return verdict === "valid";
+}
+
+/** Report a broken ledger without its private error. */
+function unavailableLedger() {
+  return new RuntimeFailure({
+    reason: "Unavailable",
+  });
+}
+
+/** Offer an issued approval to Tessera, checked through the given database client. */
+function presentApproval(
+  sql: SqlClient.SqlClient,
+  { terms, bind, operationId }: IssuedApproval,
+): ReadApproval {
+  /** Check the approval against this exact read inside the caller's transaction. */
+  return function checkApproval({ target: task, inputDigest }) {
+    const presented = {
+      ...terms,
+      candidate: bind(task),
+      inputDigest,
+    };
+
+    return judgeApproval(presented, operationId).pipe(
+      Effect.map(isValidVerdict),
+      Effect.mapError(unavailableLedger),
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+  };
+}
+
+/** Record each read that Tessera asks about, then answer with the given approval. */
+function countQuestions(approval: ReadApproval, questions: Target[]): ReadApproval {
+  /** Remember the read only when the check really runs. */
+  return function recordQuestion(call) {
+    /** Keep the target of the running check. */
+    function remember() {
+      questions.push(call.target);
+    }
+
+    return Effect.andThen(Effect.sync(remember), approval(call));
+  };
+}
+
+/** Let the ledger check the approval, then end the same transaction in the given way. */
+function stopAfterCheck(
+  approval: ReadApproval,
+  verdicts: boolean[],
+  ending: Effect.Effect<never, RuntimeFailure>,
+): ReadApproval {
+  /** Stop only after the verdict is known. */
+  return function checkThenStop(call) {
+    return Effect.gen(
+      /** Record the verdict before the failure or interruption. */
+      function* verifyThenStop() {
+        verdicts.push(yield* approval(call));
+
+        return yield* ending;
+      },
+    );
+  };
+}
+
+/** Prepare a read that Tessera permits only with the given approval. */
+function approvedRead(options: Options, approval: ReadApproval, task = target, source = profile()) {
+  return read(options, source, task, undefined, approval);
+}
+
+/** Take the database client of the current runtime. */
+const loadSql = Effect.gen(
+  /** Keep the client that runs the research transactions. */
+  function* loadSqlClient() {
+    return yield* SqlClient.SqlClient;
+  },
+);
+
+/** Read what the ledger recorded for the main read approval, oldest first. */
+const approvalAudit = Effect.gen(
+  /** Select the events and their results. */
+  function* loadApprovalAudit() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select event,result from tessera_audit
+      where request_id='REQUEST-read' order by id`;
+  },
+);
+
+/** The request and the answer of one approval, without any later check. */
+const issuedEntries = [
+  {
+    event: "request",
+    result: "pending",
+  },
+  {
+    event: "approve",
+    result: "consumed",
+  },
+];
+
+/** The policy permits every action except the grant of a read. */
+function allowsAllButGrant(_: Target, action: string) {
+  return action !== "grant";
+}
+
+/** Answer the session's ask with "always", as a user can, and wait until it is idle. */
+async function saveNativeGrant(options: Options, sessionID: string) {
+  const { client, requests } = await pendingRead(options, sessionID);
+
+  const [request] = requests;
+
+  assert(request, "The session asks for no permission");
+
+  await client.permission.reply({
+    sessionID,
+    requestID: request.id,
+    decision: "always",
+  });
+
+  await client.experimental.session.wait(
+    {
+      sessionID,
+    },
+    {
+      signal: AbortSignal.timeout(10000),
+    },
+  );
+}
+
+/** Build the research layer and name how it ended. */
+function buildOutcome(options: Options) {
+  return Effect.void.pipe(
+    Effect.provide(openCodeResearch(options, profile())),
+    Effect.match({
+      /** Keep the public reason of the refusal. */
+      onFailure: ({ reason }) => reason,
+
+      /** Report a layer that was built. */
+      onSuccess: () => "Built",
+    }),
+  );
+}
+
+/** No request reached the transport. */
+function expectNoRequests(observed: readonly string[]) {
+  expect(observed).toEqual([]);
+}
+
+/** The ledger holds exactly these entries. */
+function expectLedger(observed: readonly unknown[], expected: readonly object[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** The only operation has no read grant. */
+function expectUngranted(observed: readonly unknown[]) {
+  expect(observed).toMatchObject([
+    {
+      operation_id: target.operationId,
+      read_grant: null,
+    },
+  ]);
+}
+
+/** Tessera asked for an approval exactly this often. */
+function expectQuestions(observed: readonly Target[], expected: number) {
+  expect(observed).toHaveLength(expected);
+}
+
+/** The ledger gave these verdicts before each transaction stopped. */
+function expectVerdicts(observed: readonly boolean[], expected: readonly boolean[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** The call ended through interruption and nothing else. */
+function expectInterrupted(observed: Exit.Exit<unknown, unknown>) {
+  expect(Exit.isFailure(observed) && Cause.hasInterruptsOnly(observed.cause)).toBe(true);
+}
+
+/** The model saw exactly these tools at each turn. */
+function expectOfferedTools(observed: string[][], expected: string[][]) {
+  expect(observed).toEqual(expected);
+}
+
 postgresSuite(
   "OpenCode research",
   /** Verify OpenCode research permissions, session recovery, and data isolation with PostgreSQL. */
@@ -562,6 +898,59 @@ postgresSuite(
         await database().runPromise(start);
 
         await database().runPromise(migrateOperations);
+      },
+    );
+
+    test(
+      "refuse a restricted stage that research cannot enforce",
+      /** AC-10: an approval of restrictions must not be ignored silently. */
+      async function refuseRestrictedResearch() {
+        const sent: string[] = [];
+
+        /** Count a request instead of sending it. */
+        const countRequest: typeof fetch = async (input, init) => {
+          sent.push(new Request(input, init).url);
+
+          return new Response(null, {
+            status: 503,
+          });
+        };
+
+        const plain: Options = {
+          baseUrl: "http://127.0.0.1:4096",
+          headers: {},
+          directory: "/checkout",
+          workspace: "left",
+          model: {
+            id: "fixture",
+            providerID: "probe",
+          },
+          allow: allowEverything,
+          fetch: countRequest,
+        };
+
+        const restricted: Options = {
+          ...plain,
+          restricted: {
+            restriction: {
+              stage: "STAGE-read",
+              optional: [],
+            },
+            settingsDigest: "0".repeat(64),
+            agent: "build",
+            tools: ["read"],
+            skills: [],
+            servers: [],
+            instructions: [],
+            warming: false,
+          },
+        };
+
+        expectOutcome(await database().runPromise(buildOutcome(restricted)), "UnsafeProfile");
+
+        expectNoRequests(sent);
+
+        expectOutcome(await database().runPromise(buildOutcome(plain)), "Built");
       },
     );
 
@@ -1970,6 +2359,357 @@ postgresSuite(
                 state: "unknown",
               });
             }
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "permit one read with one Tessera approval",
+      /** A read needs an approval, and the approval fits no second read. */
+      async function permitOneRead() {
+        const native = scenario();
+
+        await fixture(
+          /** Refuse the unapproved read, approve it once, then present the approval again. */
+          async function approveOneRead({ options }) {
+            const sql = await database().runPromise(loadSql);
+
+            native.request(profile());
+
+            const sessionID = await database().runPromise(read(options).submit);
+
+            const unapproved = approvedRead(options, presentApproval(sql, unrequested));
+
+            expectOutcome(await database().runPromise(nameOutcome(unapproved.grant)), "Denied");
+
+            const { requests } = await pendingRead(options, sessionID);
+
+            expectPendingCount(requests, 1);
+
+            expectUngranted(await database().runPromise(savedOperations));
+
+            expectNativeCalls(native.calls(), []);
+
+            expectLedger(await database().runPromise(approvalAudit), [
+              {
+                event: "retry",
+                result: "denied",
+              },
+            ]);
+
+            const issued = await database().runPromise(
+              approveRead("read", byOperation, target.operationId, readDigest(profile())),
+            );
+
+            const approval = presentApproval(sql, issued);
+
+            const approved = approvedRead(options, approval);
+
+            expectGrant(await database().runPromise(approved.grant), "sent");
+
+            expectCompletedRead(await database().runPromise(approved.finish), "completed");
+
+            expectOutcome(
+              await database().runPromise(nameOutcome(approved.grantOnce)),
+              "UnknownOutcome",
+            );
+
+            native.request(profile());
+
+            const reused = approvedRead(options, approval, work("two"));
+
+            await database().runPromise(reused.submit);
+
+            expectOutcome(await database().runPromise(nameOutcome(reused.grant)), "Denied");
+
+            expectNativeCalls(native.calls(), [hit(sessionID, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "let an approval replace neither the access policy nor the native rules",
+      /** A valid approval is asked only after access, and a saved native grant still blocks. */
+      async function keepOtherRefusals() {
+        const native = scenario();
+
+        await fixture(
+          /** Refuse by policy, permit once, then save a native grant before a new read. */
+          async function challengeApproval({ options, calls }) {
+            const sql = await database().runPromise(loadSql);
+
+            const issued = await database().runPromise(
+              approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
+            );
+
+            const questions: Target[] = [];
+
+            const approval = countQuestions(presentApproval(sql, issued), questions);
+
+            native.request(profile());
+
+            const first = approvedRead(options, approval);
+
+            const session = await database().runPromise(first.submit);
+
+            const forbidding = {
+              ...options,
+              allow: allowsAllButGrant,
+            };
+
+            const refused = approvedRead(forbidding, approval);
+
+            expectOutcome(await database().runPromise(nameOutcome(refused.grant)), "Denied");
+
+            expectQuestions(questions, 0);
+
+            expectNativeCalls(native.calls(), []);
+
+            expectGrant(await database().runPromise(first.grant), "sent");
+
+            expectCompletedRead(await database().runPromise(first.finish), "completed");
+
+            expectQuestions(questions, 1);
+
+            native.request(profile());
+
+            const second = approvedRead(options, approval, work("two"));
+
+            const saving = await database().runPromise(second.submit);
+
+            await saveNativeGrant(options, saving);
+
+            const turns = calls();
+
+            const bypass = approvedRead(options, approval, work("three"));
+
+            expectRedactedDenial(
+              await database().runPromise(Effect.flip(bypass.submit)),
+              "UnsafeProfile",
+              privateMarkers,
+            );
+
+            expectModelCalls(calls(), turns);
+
+            expectQuestions(questions, 1);
+
+            expectNativeCalls(native.calls(), [hit(session, "alice"), hit(saving, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "refuse an approval that names another input",
+      /** A changed selector, account or revision never reuses the approval. */
+      async function refuseOtherInput() {
+        const native = scenario();
+
+        await fixture(
+          /** Present one approval to changed reads, then to the read that it names. */
+          async function changeApprovedInput({ options }) {
+            const sql = await database().runPromise(loadSql);
+
+            const issued = await database().runPromise(
+              approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
+            );
+
+            const approval = presentApproval(sql, issued);
+
+            const selector = profile("alice", "T-2");
+
+            native.request(selector);
+
+            const otherKey = approvedRead(options, approval, work("selector"), selector);
+
+            await database().runPromise(otherKey.submit);
+
+            expectOutcome(await database().runPromise(nameOutcome(otherKey.grant)), "Denied");
+
+            native.account("bob");
+
+            const bob = profile("bob");
+
+            native.request(bob);
+
+            const otherAccount = approvedRead(options, approval, work("account"), bob);
+
+            await database().runPromise(otherAccount.submit);
+
+            expectOutcome(await database().runPromise(nameOutcome(otherAccount.grant)), "Denied");
+
+            native.account("alice");
+
+            // The source serves only revision v1, so the other revision is on the approval's side.
+            const revised = {
+              ...profile(),
+              access: {
+                ...profile().access,
+                revision: "v2",
+              },
+            };
+
+            const renewed = await database().runPromise(
+              approveRead("revision", bySnapshot, target.snapshot, readDigest(revised)),
+            );
+
+            native.request(profile());
+
+            const outdated = approvedRead(options, presentApproval(sql, renewed));
+
+            const session = await database().runPromise(outdated.submit);
+
+            expectOutcome(await database().runPromise(nameOutcome(outdated.grant)), "Denied");
+
+            expectNativeCalls(native.calls(), []);
+
+            const original = approvedRead(options, approval);
+
+            expectGrant(await database().runPromise(original.grant), "sent");
+
+            expectCompletedRead(await database().runPromise(original.finish), "completed");
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "keep the grant and the approval unused when the consumption stops midway",
+      /** A failure or an interruption rolls back both, and the same grant works later. */
+      async function recoverInterruptedConsumption() {
+        const native = scenario();
+
+        await fixture(
+          /** Stop two checks after their verdict, reconnect, then grant once. */
+          async function stopConsumption({ options }) {
+            const sql = await database().runPromise(loadSql);
+
+            const issued = await database().runPromise(
+              approveRead("read", byOperation, target.operationId, readDigest(profile())),
+            );
+
+            const approval = presentApproval(sql, issued);
+
+            const verdicts: boolean[] = [];
+
+            native.request(profile());
+
+            const session = await database().runPromise(read(options).submit);
+
+            const broken = stopAfterCheck(approval, verdicts, Effect.fail(unavailableLedger()));
+
+            const failing = approvedRead(options, broken);
+
+            expectOutcome(
+              await database().runPromise(nameOutcome(failing.grant)),
+              "UnknownOutcome",
+            );
+
+            const stopped = stopAfterCheck(approval, verdicts, Effect.interrupt);
+
+            const interrupted = approvedRead(options, stopped);
+
+            expectInterrupted(await database().runPromise(Effect.exit(interrupted.grant)));
+
+            expectVerdicts(verdicts, [true, true]);
+
+            expectUngranted(await database().runPromise(savedOperations));
+
+            expectNativeCalls(native.calls(), []);
+
+            expectLedger(await database().runPromise(approvalAudit), issuedEntries);
+
+            expectOutcome(
+              await database().runPromise(judgeApproval(issued.terms, issued.operationId)),
+              "valid",
+            );
+
+            await reconnect();
+
+            const renewed = presentApproval(await database().runPromise(loadSql), issued);
+
+            const again = approvedRead(options, renewed);
+
+            expectGrant(await database().runPromise(again.grant), "sent");
+
+            expectCompletedRead(await database().runPromise(again.finish), "completed");
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+          },
+          native,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "reuse no evidence while another account stands behind the source alias",
+      /** A replaced source gets no request, and the original one restores the same provenance. */
+      async function refuseReplacedSource() {
+        const native = scenario();
+
+        await fixture(
+          /** Complete one approved read, replace the account, then restore it. */
+          async function replaceSource({ options, calls }) {
+            const sql = await database().runPromise(loadSql);
+
+            const issued = await database().runPromise(
+              approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
+            );
+
+            const questions: Target[] = [];
+
+            const approval = countQuestions(presentApproval(sql, issued), questions);
+
+            const original = approvedRead(options, approval);
+
+            native.request(profile());
+
+            const [session, , result] = await database().runPromise(
+              submitGrantAndFinish(original, "sent"),
+            );
+
+            expectSessionProvenance(result, session);
+
+            const turns = calls();
+
+            native.account("bob");
+
+            const replaced = approvedRead(options, approval, work("two"));
+
+            for (const call of [original.observe, original.grantOnce, replaced.submit]) {
+              expectRedactedDenial(
+                await database().runPromise(discardResult(call)),
+                "ChangedAccount",
+                privateMarkers,
+              );
+            }
+
+            expectModelCalls(calls(), turns);
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+
+            native.account("alice");
+
+            expectReadOutcome(await database().runPromise(original.observe), result);
+
+            expectNativeCalls(native.calls(), [hit(session, "alice")]);
+
+            expectQuestions(questions, 1);
+
+            expectOfferedTools(native.offered, [["YouTrack_get_issue"], ["YouTrack_get_issue"]]);
           },
           native,
         );

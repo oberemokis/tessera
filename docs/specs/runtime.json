@@ -14,8 +14,8 @@
     "binding": "Persist the selected adapter, non-secret configuration identity and required capabilities per agent stage at launch. Bind each operation to its original service, session and workspace lease. Recover legacy work only from an unambiguous OpenCode association. Never reinterpret a missing saved binding as a new default. Launch checks the selected executor's operation store before recording anything. Restore inspection reads every supplied store, requires the one that owns the run and reports an operation claimed by two stores as unknown.",
     "nativeCapabilities": "Expose adapter-specific features through typed, namespaced capabilities. Allow a stage to require one without adding it to every adapter. Omit an unavailable optional feature with a diagnostic only if its absence leaves every mandatory control intact. Keep native UI and raw SDK calls out of the workflow contract.",
     "admission": {
-      "probe": "Probe the selected adapter without creating a session, loading untrusted project code or submitting work. Reject known conflicts. Distinguish support for safe preparation from evidence about a live session. Unknown support never counts as a grant.",
-      "prepare": "Where live checks are needed, authorize and isolate setup before activating project code, plugins or automatic MCP connections. Record intent before session creation or inbox changes. Check the effective agent, model, tools, sources and restrictions required by the stage in the assigned worktree. If safe inspection is unavailable, block.",
+      "probe": "Probe the selected adapter without creating a session, loading untrusted project code or submitting work. Reject known conflicts. Distinguish support for safe preparation from evidence about a live session. Unknown support never counts as a grant. A restricted stage names the controls it may lack. Every other control needs evidence before submission and before an answer to a native request. Of these, plugins, MCP servers, hooks and background calls already need it before activation.",
+      "prepare": "Where live checks are needed, authorize and isolate setup before activating project code, plugins or automatic MCP connections. Record intent before session creation or inbox changes. Check the effective agent, model, tools, sources and restrictions required by the stage in the assigned worktree. If safe inspection is unavailable, block. OpenCode loads plugins and MCP servers when a project opens, so a restricted stage needs a dedicated service with its own compiled settings.",
       "dispatch": "Check current authorization before each protected request and before releasing its result. Require evidence for mandatory capabilities and limits before sending work. Prevent incompatible reloads during execution or reject the route. An initialization request is an external effect even when it makes no model call.",
       "resume": "Authorize lookup, locate the original operation and reconcile uncertain preparation or submission before any retry. Revalidate the live binding before continuing. Never replay initialization into an occupied session. Preserve the lease and block on unknown outcomes; do not infer termination from a cancellation receipt."
     },
@@ -32,7 +32,6 @@
   ],
   "openQuestions": [
     "Which guarantees can the remote OpenCode client demonstrate against the selected service build?",
-    "Which workloads justify an ACP or native adapter?",
-    "Which native settings can be verified and held stable in a shared service? Which require a dedicated service or stronger isolation?"
+    "Which workloads justify an ACP or native adapter?"
   ]
 }

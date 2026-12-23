@@ -130,21 +130,13 @@ export function accessUri(scope: string) {
   return `urn:access:${scope}`;
 }
 
-/** Freeze the request independently of later configuration edits. */
-export function compileRead(value: ReadProfile) {
+/** Copy one profile and refuse it unless its fields and selectors are safe to read with. */
+function decodeProfile(value: ReadProfile) {
   const profile = S.decodeUnknownSync(ReadProfile, {
     onExcessProperty: "error",
   })(structuredClone(value));
 
-  const { alias, server, access, contract, tool, query } = profile;
-
-  /** Normalize key order before validating the selector. */
-  function orderedQueryKeys() {
-    return Object.keys(query).sort();
-  }
-
-  // Selector insertion order must not change the input digest or the prompt on replay.
-  const keys = orderedQueryKeys();
+  const keys = Object.keys(profile.query);
 
   /** The query contains zero keys, over 16 keys, or the reserved scope key. */
   function isEmptyOversizedOrScoped() {
@@ -157,10 +149,11 @@ export function compileRead(value: ReadProfile) {
     });
   }
 
-  const action = `${server}_${tool}`;
+  return profile;
+}
 
-  const scope = scopeId(access);
-
+/** Build the exact tool input of a decoded profile. */
+function readInput({ access, query }: ReadProfile) {
   /** Pair each query key with its original selector value. */
   function querySelectorPair(key: string) {
     return [key, query[key]] as const;
@@ -168,22 +161,54 @@ export function compileRead(value: ReadProfile) {
 
   /** Pair each sorted key with its exact query value. */
   function selectorEntries() {
-    return keys.map(querySelectorPair);
+    // Selector insertion order must not change the input digest or the prompt on replay.
+    return Object.keys(query).sort().map(querySelectorPair);
   }
 
-  const input = {
+  return {
     ...Object.fromEntries(selectorEntries()),
-    scope,
+    scope: scopeId(access),
   };
+}
 
-  const source = {
+/** Describe the source, the tool and the input of a decoded profile. */
+function readSource(profile: ReadProfile) {
+  const { alias, server, access, tool, contract } = profile;
+
+  return {
     alias,
     server,
     access,
     tool,
     contract,
-    inputHash: fingerprint(input),
+    inputHash: fingerprint(readInput(profile)),
   };
+}
+
+/**
+ * Identify one exact read by its agent, source, account, project, revision, tool, contract and
+ * selectors. It throws for a profile that `compileRead` refuses.
+ * @param profile Reviewed read profile. The order of its selectors does not count.
+ * @returns Lowercase SHA-256 hex, equal to `restriction.profile` of the compiled read.
+ */
+export function readDigest(profile: ReadProfile): string {
+  return fingerprint({
+    agent: researchAgent,
+    source: readSource(decodeProfile(profile)),
+  });
+}
+
+/** Freeze the request independently of later configuration edits. */
+export function compileRead(value: ReadProfile) {
+  const profile = decodeProfile(value);
+
+  const action = `${profile.server}_${profile.tool}`;
+
+  const input = readInput(profile);
+
+  const { scope } = input;
+
+  const source = readSource(profile);
 
   // The reader exception must follow the blanket denial or the deny rule shadows it.
   const permissions = [
@@ -201,10 +226,7 @@ export function compileRead(value: ReadProfile) {
 
   const restriction = {
     agent: researchAgent,
-    profile: fingerprint({
-      agent: researchAgent,
-      source,
-    }),
+    profile: readDigest(profile),
     permissions,
   };
 

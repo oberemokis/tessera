@@ -78,7 +78,9 @@ one task. Connection pooling and account isolation require explicit validation.
 
 1. Orchestration resolves the stage's source and evidence requirements.
 2. Before native setup, verify trust and isolation for plugins and MCP startup.
-   A connection check can start a process or contact a remote server.
+   A connection check can start a process or contact a remote server. Opening
+   a project in OpenCode does both, so a restricted stage uses a
+   [dedicated service](../runtime/README.md#restricted-opencode-stages).
 3. Under current authorization, prepare or locate the session. Verify the
    effective source, account, scope and tool permissions in that worktree
    before submitting research. A matching alias alone is insufficient.

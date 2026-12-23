@@ -26,6 +26,12 @@ import { controlledRuntime } from "./controlled-fixture.ts";
 import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
 import { admitPreparation, negotiate, type Stage } from "./negotiation.ts";
 import {
+  decideRestriction,
+  type Control,
+  type ControlEvidence,
+  type Restriction,
+} from "./restrictions.ts";
+import {
   AgentRuntime,
   Cancellation,
   Dispatch,
@@ -193,6 +199,11 @@ test(
     expectImports(openCodeImports("api/install.ts"), ["api/install.ts imports runtime/operations"]);
 
     expectImports(boundaryViolations(), []);
+
+    // The shared policy stays host-neutral, although its directory may use OpenCode.
+    expectImports(openCodeImports("runtime/restrictions.ts"), []);
+
+    expectImports(openCodeImports("runtime/negotiation.ts"), []);
   },
 );
 
@@ -688,6 +699,263 @@ test.each<{
 function expectAdmission(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
 }
+
+const restriction: Restriction = {
+  stage: "STAGE-build",
+  optional: ["compaction"],
+};
+
+const restrictedStage: Stage = {
+  ...stage,
+  restriction,
+};
+
+const controlNames: readonly Control[] = [
+  "agent",
+  "model",
+  "tools",
+  "children",
+  "shell",
+  "plugins",
+  "mcp",
+  "skills",
+  "instructions",
+  "hooks",
+  "grants",
+  "warming",
+  "compaction",
+];
+
+const rules: Record<ControlEvidence["verdict"], ControlEvidence["rule"]> = {
+  allow: "Matched",
+  deny: "Differs",
+  unknown: "Unprovable",
+};
+
+/** Report every control as allowed, except one, which gets the given verdict. */
+function observationsWith(control: Control, verdict: ControlEvidence["verdict"]) {
+  /** Report one control as the running service sees it. */
+  function observe(name: Control): ControlEvidence {
+    const observed = name === control ? verdict : "allow";
+
+    return {
+      control: name,
+      verdict: observed,
+      source: "service",
+      rule: rules[observed],
+    };
+  }
+
+  return controlNames.map(observe);
+}
+
+/** Describe how a negotiated outcome carries the shared decision. */
+function carried(decision: ReturnType<typeof decideRestriction>) {
+  if (!decision.admitted) {
+    return {
+      ready: false,
+      blockers: decision.blockers,
+    };
+  }
+
+  const { digest, gaps, isolated } = decision;
+
+  return {
+    ready: true,
+    restriction: {
+      digest,
+      gaps,
+      isolated,
+    },
+  };
+}
+
+/** Describe the fields that entry negotiation returns for every outcome of this stage. */
+function presentFields() {
+  return {
+    target,
+    phase: "entry",
+    optionalGaps: ["usage"],
+    estimates: {
+      tokens: 30,
+    },
+  };
+}
+
+/** Describe the present result of a ready entry. */
+function presentReadyResult() {
+  return {
+    ...presentFields(),
+    ready: true,
+    enabled: ["tools"],
+    hard: {
+      calls: 4,
+    },
+  };
+}
+
+/** Describe the present result of a refused entry that lacks no capability or limit. */
+function presentRefusedResult() {
+  return {
+    ...presentFields(),
+    ready: false,
+    missing: [],
+    unverified: [],
+    denied: [],
+    unsupported: [],
+  };
+}
+
+/** The outcome has exactly these fields. */
+function expectOutcome(observed: Awaited<ReturnType<typeof check>>, expected: object) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The shared decision admits the evidence only as the case requires. */
+function expectSharedAdmission(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+test.each<{
+  /** Supply the verdict of the MCP control. */
+  readonly verdict: ControlEvidence["verdict"];
+  /** Require this decision. */
+  readonly admitted: boolean;
+}>([
+  {
+    verdict: "allow",
+    admitted: true,
+  },
+  {
+    verdict: "deny",
+    admitted: false,
+  },
+  {
+    verdict: "unknown",
+    admitted: false,
+  },
+])(
+  "carry the shared activation decision into negotiation on $verdict",
+  /** Negotiation adds the findings to its present fields and nothing else. */
+  async function carrySharedDecision({ verdict, admitted }) {
+    const observations = observationsWith("mcp", verdict);
+
+    const decision = decideRestriction(restriction, observations, "activation");
+
+    const outcome = await check(restrictedStage, {
+      ...offer(),
+      observations,
+    });
+
+    const present = decision.admitted ? presentReadyResult() : presentRefusedResult();
+
+    expectSharedAdmission(decision.admitted, admitted);
+
+    expectOutcome(outcome, {
+      ...present,
+      ...carried(decision),
+    });
+  },
+);
+
+test(
+  "judge only startup controls during negotiation",
+  /** A denied tools control waits for submission and does not refuse the offer. */
+  async function askActivationGate() {
+    const observations = observationsWith("tools", "deny");
+
+    const outcome = await check(restrictedStage, {
+      ...offer(),
+      observations,
+    });
+
+    const decision = decideRestriction(restriction, observations, "activation");
+
+    expectOutcome(outcome, {
+      ...presentReadyResult(),
+      ...carried(decision),
+    });
+
+    expectSharedAdmission(decision.admitted, true);
+  },
+);
+
+test(
+  "treat an offer without observations as no evidence",
+  /** A restricted stage is refused until the offer observes its startup controls. */
+  async function requireObservations() {
+    const silent = await check(restrictedStage, offer());
+
+    const observed = await check(restrictedStage, {
+      ...offer(),
+      observations: observationsWith("mcp", "allow"),
+    });
+
+    const decision = decideRestriction(restriction, [], "activation");
+
+    expectOutcome(silent, {
+      ...presentRefusedResult(),
+      ...carried(decision),
+    });
+
+    expectSharedAdmission(decision.admitted, false);
+
+    expectNegotiation(observed, {
+      ready: true,
+    });
+  },
+);
+
+test(
+  "leave a stage without a restriction unchanged whatever the offer observes",
+  /** Observations add no key and no refusal to an unrestricted stage. */
+  async function ignoreUnrequestedObservations() {
+    const plain = await check(stage, offer());
+
+    const observed = await check(stage, {
+      ...offer(),
+      observations: observationsWith("mcp", "deny"),
+    });
+
+    expectOutcome(plain, presentReadyResult());
+
+    expectOutcome(observed, presentReadyResult());
+  },
+);
+
+test(
+  "prepare no session for a stage that a restriction blocks",
+  /** A blocker refuses preparation although everything else only lacks proof. */
+  async function refuseBlockedPreparation() {
+    const report = {
+      ...offer(),
+      capabilities: [],
+      unverified: ["tools"],
+      observations: observationsWith("mcp", "deny"),
+    };
+
+    const unrestricted = await check(stage, report);
+
+    const blocked = await check(restrictedStage, report);
+
+    const allowed = await check(restrictedStage, {
+      ...report,
+      observations: observationsWith("mcp", "allow"),
+    });
+
+    const support = {
+      preparation: "isolated",
+    } as const;
+
+    const grants = ["prepareSession"];
+
+    expectAdmission(admitPreparation(unrestricted, support, grants), true);
+
+    expectAdmission(admitPreparation(blocked, support, grants), false);
+
+    expectAdmission(admitPreparation(allowed, support, grants), true);
+  },
+);
 
 /** Supply a typed feature outside the shared contract. */
 const Meter = Context.Service<{
@@ -1586,3 +1854,110 @@ function separateOperationStores({ database }: DatabaseFixture) {
 }
 
 postgresSuite("saved operation stores", separateOperationStores);
+
+const dispatchStage: Stage = {
+  target,
+  required: ["dispatch"],
+  optional: [],
+  permitted: ["dispatch"],
+  hard: {},
+  restriction,
+};
+
+/** Negotiate entry and create a session and send a prompt only for a ready stage. */
+function enterStage(request: Stage) {
+  return Effect.gen(
+    /** Stop at a refusal, before a session exists. */
+    function* followOutcome() {
+      const outcome = yield* negotiate(request, "entry");
+      if (!outcome.ready) {
+        return outcome;
+      }
+
+      const sessions = yield* Sessions;
+
+      const session = yield* sessions.create(request.target);
+
+      const dispatch = yield* Dispatch;
+
+      yield* dispatch.submit({
+        target: request.target,
+        session,
+        payload: "check",
+        hard: outcome.hard,
+        enabled: outcome.enabled,
+      });
+
+      return outcome;
+    },
+  );
+}
+
+/** The outcome carries exactly the findings of the shared decision. */
+function expectCarriedDecision(observed: object, expected: object) {
+  expect(observed).toEqual(expect.objectContaining(expected));
+}
+
+/** The runtime recorded exactly these sessions and prompts. */
+function expectEffects(observed: object, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+/** Submission needs a database client for its claim, so these cases use PostgreSQL. */
+function restrictControlledStages({ database }: DatabaseFixture) {
+  test.each<{
+    /** Supply the verdict of the MCP control. */
+    readonly verdict: ControlEvidence["verdict"];
+    /** Require this number of sessions and of prompts. */
+    readonly effects: number;
+  }>([
+    {
+      verdict: "allow",
+      effects: 1,
+    },
+    {
+      verdict: "deny",
+      effects: 0,
+    },
+    {
+      verdict: "unknown",
+      effects: 0,
+    },
+  ])(
+    "follow the shared decision with the controlled executor on $verdict",
+    /** Equal evidence gives equal findings, and a blocked stage has no effect. */
+    async function followSharedDecision({ verdict, effects }) {
+      const controlled = controlledRuntime();
+
+      const observations = observationsWith("mcp", verdict);
+
+      const registration = controlled.executor({
+        observations,
+      });
+
+      const services = registration.implementation.bind(assignedPlace, Effect.succeed(true));
+
+      const outcome = await database().runPromise(
+        enterStage(dispatchStage).pipe(Effect.provide(services)),
+      );
+
+      const decision = decideRestriction(restriction, observations, "activation");
+
+      expectCarriedDecision(outcome, carried(decision));
+
+      expectEffects(
+        {
+          sessions: controlled.sessions(),
+          prompts: controlled.prompts(),
+        },
+        {
+          sessions: effects,
+          prompts: effects,
+        },
+      );
+    },
+    60000,
+  );
+}
+
+postgresSuite("restricted stages of the controlled executor", restrictControlledStages);

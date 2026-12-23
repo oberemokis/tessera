@@ -1,14 +1,21 @@
 import { fixtureGit } from "./workspace/git-fixture.ts";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Effect, Result, Schema as S, Struct } from "effect";
+import { Effect, Result, Schedule, Schema as S, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import type { Connection } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
 import { Plan, Receipt } from "./api/operations.ts";
-import { orca, orcaOutput, orcaTerminal } from "./api/orca-fixture.ts";
+import {
+  orca,
+  orcaOutput,
+  orcaService,
+  orcaTerminal,
+  terminalService,
+} from "./api/orca-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
 import {
@@ -37,7 +44,11 @@ import { readGuided, stepGuided } from "./guided.ts";
 import { initial, listen, owner, start } from "./local-api-fixture.ts";
 import { migrateOperations } from "./runtime/operations.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
-import { fixture } from "./runtime/service-fixture.ts";
+import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
+import { savedOperations } from "./runtime/access-fixture.ts";
+import { negotiate } from "./runtime/negotiation.ts";
+import { openCode as openCodeAdapter } from "./runtime/opencode.ts";
+import { Dispatch, Observation, RuntimeFailure, Sessions, Target } from "./runtime/runtime.ts";
 import { migrate } from "./state/migrations.ts";
 import {
   importArtifact,
@@ -1916,6 +1927,592 @@ postgresSuite(
           },
           writingModel(reportName, reports.opencode),
         );
+      },
+      180000,
+    );
+  },
+);
+
+/** The restricted service of a starter process, with its approval and what it has started. */
+type Hosted = Effect.Success<ReturnType<typeof terminalService>>;
+
+/** Start one restricted service for the lifetime of the scope. */
+type StartService = (shared: boolean) => Effect.Effect<Hosted, unknown, Scope.Scope>;
+
+/** Change the compiled directory of a hosted service in one way. */
+type CompiledChange = {
+  /** Name the blocker that the creation must report. */
+  readonly blocker: object;
+
+  /** Apply the change and return how to restore the original bytes. */
+  readonly apply: (service: Hosted) => () => void;
+};
+
+const restrictedTarget = S.decodeUnknownSync(Target)({
+  projectId: owner.projectId,
+  runId: start.runId,
+  executionId: start.executionId,
+  stageId: "STAGE-build",
+  attemptId: "ATTEMPT-a",
+  operationId: "OP-restricted",
+  workspace: "left",
+  snapshot: "tree",
+});
+
+const hostWarming = {
+  interval: "2 seconds",
+  duration: "20 seconds",
+};
+
+/** The dedicated service reports each personal setting as present and not loaded. */
+const personalFindings = [
+  {
+    control: "mcp",
+    source: "personal",
+    rule: "Isolated",
+  },
+  {
+    control: "plugins",
+    source: "personal",
+    rule: "Isolated",
+  },
+  {
+    control: "warming",
+    source: "personal",
+    rule: "Isolated",
+  },
+];
+
+/** A shared service cannot prove that it ignores the settings around the checkout. */
+const sharedBlockers = [
+  {
+    source: "ancestor",
+  },
+  {
+    source: "worktree",
+  },
+];
+
+/** Decode one settings document that holds plain JSON. */
+function decodeDocument(text: string) {
+  return S.decodeUnknownSync(S.fromJsonString(S.Record(S.String, S.Unknown)))(text);
+}
+
+/** Add settings to one document and return how to write its original bytes back. */
+function addSettings(path: string, additions: object) {
+  const original = readFileSync(path, "utf8");
+
+  writeFileSync(
+    path,
+    JSON.stringify(
+      {
+        ...decodeDocument(original),
+        ...additions,
+      },
+      null,
+      2,
+    ),
+  );
+
+  /** Write the original bytes back. */
+  function restore() {
+    writeFileSync(path, original);
+  }
+
+  return restore;
+}
+
+/** Describe a local MCP server that records its start in the log of the installation. */
+function hostedServer({ home }: Hosted) {
+  const log = JSON.stringify(join(home, "servers.log"));
+
+  return {
+    type: "local",
+    command: ["/bin/sh", "-c", `echo hosted >> ${log}; sleep 30`],
+  };
+}
+
+/** List the MCP setting that adds the recording server. */
+function hostServers(service: Hosted) {
+  return {
+    servers: {
+      hosted: hostedServer(service),
+    },
+  };
+}
+
+/** Name one directory outside of the checkouts as a reference. */
+function hostReferences({ home }: Hosted) {
+  return {
+    notes: {
+      path: join(home, "notes"),
+    },
+  };
+}
+
+/** Write a plugin that records its load in the log of the installation. */
+function writeHook(directory: string, { home }: Hosted) {
+  const plugins = join(directory, "plugins");
+
+  const source = `
+    import { appendFileSync } from "node:fs";
+
+    appendFileSync(${JSON.stringify(join(home, "plugins.log"))}, "hook\\n");
+
+    /** Register nothing, because loading the module is the recorded effect. */
+    async function setup() {}
+
+    export default { id: "hook", setup };
+  `;
+
+  mkdirSync(plugins, {
+    recursive: true,
+  });
+
+  writeFileSync(join(plugins, "hook.ts"), source);
+}
+
+/** Locate the compiled settings document. */
+function compiledDocument({ settings }: Hosted) {
+  return join(settings, "opencode.jsonc");
+}
+
+/** Add an MCP server to the compiled document. */
+function addCompiledServer(service: Hosted) {
+  return addSettings(compiledDocument(service), {
+    mcp: hostServers(service),
+  });
+}
+
+/** Add a plugin file beside the compiled document. */
+function addCompiledHook(service: Hosted) {
+  writeHook(service.settings, service);
+
+  /** Remove the plugin directory, which did not exist before. */
+  function removeHook() {
+    rmSync(join(service.settings, "plugins"), {
+      recursive: true,
+    });
+  }
+
+  return removeHook;
+}
+
+/** Add a reference, a setting that no rule knows, to the compiled document. */
+function addCompiledReference(service: Hosted) {
+  return addSettings(compiledDocument(service), {
+    references: hostReferences(service),
+  });
+}
+
+/** Switch warming on in the compiled document. */
+function addCompiledWarming(service: Hosted) {
+  return addSettings(compiledDocument(service), {
+    warming: hostWarming,
+  });
+}
+
+const compiledChanges: readonly CompiledChange[] = [
+  {
+    blocker: {
+      control: "mcp",
+      source: "settings",
+    },
+    apply: addCompiledServer,
+  },
+  {
+    blocker: {
+      control: "plugins",
+      source: "settings",
+    },
+    apply: addCompiledHook,
+  },
+  {
+    blocker: {
+      source: "settings",
+      rule: "Unprovable",
+    },
+    apply: addCompiledReference,
+  },
+  {
+    blocker: {
+      control: "warming",
+      source: "settings",
+    },
+    apply: addCompiledWarming,
+  },
+];
+
+/** Add all four settings to the personal directory, which the dedicated service must not load. */
+function addPersonalSettings(service: Hosted) {
+  const personal = join(service.home, ".config", "opencode");
+
+  writeHook(personal, service);
+
+  writeFileSync(
+    join(personal, "opencode.json"),
+    JSON.stringify(
+      {
+        mcp: hostServers(service),
+        references: hostReferences(service),
+        warming: hostWarming,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+/** Read one settings file as it is now. */
+function settingsText(path: string) {
+  return readFileSync(path, "utf8");
+}
+
+/** Read every settings file under the synthetic home and in both checkouts. */
+function hostSettings({ home, settings, first, second }: Hosted) {
+  const personal = join(home, ".config", "opencode");
+
+  const paths = [
+    join(settings, "opencode.jsonc"),
+    join(personal, "opencode.json"),
+    join(personal, "opencode.jsonc"),
+    join(personal, "plugins", "hook.ts"),
+    join(personal, "plugins", "personal.ts"),
+    join(home, "opencode.jsonc"),
+    join(home, "ancestor-plugin", "index.ts"),
+    join(first, ".opencode", "opencode.jsonc"),
+    join(first, ".opencode", "plugins", "worktree.ts"),
+    join(first, "AGENTS.md"),
+    join(second, "AGENTS.md"),
+  ];
+
+  return paths.map(settingsText);
+}
+
+/** Give the adapter the hosted service together with its approval. */
+function adapterFor({ options, route }: Hosted) {
+  return openCodeAdapter({
+    ...options,
+    restricted: route,
+  });
+}
+
+/** Prepare the decision and the creation of the approved stage. */
+function restrictedCalls(service: Hosted) {
+  const layer = adapterFor(service);
+
+  const stage = {
+    target: restrictedTarget,
+    required: ["loadSession"],
+    optional: [],
+    permitted: ["loadSession"],
+    hard: {},
+    restriction: service.route.restriction,
+  };
+
+  return {
+    decide: negotiate(stage, "entry").pipe(Effect.provide(layer)),
+
+    create: Sessions.use(
+      /** Create the only session of the operation. */
+      function createSession(sessions) {
+        return sessions.create(restrictedTarget);
+      },
+    ).pipe(Effect.provide(layer)),
+  };
+}
+
+/** Prepare the prompt and the observation of one restricted session. */
+function restrictedWork(service: Hosted, session: string) {
+  const layer = adapterFor(service);
+
+  const work = {
+    target: restrictedTarget,
+    session,
+  };
+
+  return {
+    submit: Dispatch.use(
+      /** Send the only prompt of the session. */
+      function submitWork(dispatch) {
+        return dispatch.submit({
+          ...work,
+          payload: "Review",
+          enabled: ["loadSession"],
+          hard: {},
+        });
+      },
+    ).pipe(Effect.provide(layer)),
+
+    observe: Observation.use(
+      /** Read the state, which also answers waiting requests. */
+      function observeWork(observer) {
+        return observer.observe(work);
+      },
+    ).pipe(Effect.provide(layer)),
+  };
+}
+
+/** The gate still refuses the call, for example while the service applies a restored file. */
+function isStillRefused({ reason }: RuntimeFailure) {
+  return reason === "Denied";
+}
+
+/** Repeat a call while the gate refuses it, for about ten seconds at most. */
+function awaitAdmission<A, R>(call: Effect.Effect<A, RuntimeFailure, R>) {
+  return call.pipe(
+    Effect.retry({
+      while: isStillRefused,
+      times: 100,
+      schedule: Schedule.spaced(100),
+    }),
+  );
+}
+
+/** Observe until the service reports a definite state, for about twenty seconds at most. */
+function awaitOutcome<A extends { /** Give the state. */ readonly state: string }, E, R>(
+  observation: Effect.Effect<A, E, R>,
+) {
+  return observation.pipe(
+    Effect.repeat({
+      while: awaitingSessionOutcome,
+      times: 200,
+      schedule: Schedule.spaced(100),
+    }),
+  );
+}
+
+/** Ask the starter for the number of model calls of its service so far. */
+function countedCalls({ countCalls }: Hosted) {
+  return Effect.promise(countCalls);
+}
+
+/** Orca started the service exactly when the test asked Orca to. */
+function expectStartedBy(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** Describe a partial match of one finding. */
+function expectedFinding(finding: object) {
+  return expect.objectContaining(finding);
+}
+
+/** The call was denied and names each of these blockers. */
+function expectRefusal(observed: RuntimeFailure, expected: readonly object[]) {
+  expect(observed).toMatchObject({
+    reason: "Denied",
+    blockers: expect.arrayContaining(expected.map(expectedFinding)),
+  });
+}
+
+/** No plugin was loaded and no MCP server was started. */
+function expectNothingStarted(observed: ReturnType<Hosted["started"]>) {
+  expect(observed).toEqual({
+    plugins: [],
+    servers: [],
+  });
+}
+
+/** The model was called exactly this often. */
+function expectModelCalls(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** No operation was saved. */
+function expectNoOperation(observed: readonly unknown[]) {
+  expect(observed).toEqual([]);
+}
+
+/** The stage is ready and reports each personal setting as isolated. */
+function expectIsolatedHost(observed: unknown, expected: readonly object[]) {
+  expect(observed).toMatchObject({
+    ready: true,
+    restriction: {
+      isolated: expect.arrayContaining(expected.map(expectedFinding)),
+    },
+  });
+}
+
+/** The stage reached this state. */
+function expectStageState(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Every settings file keeps its bytes. */
+function expectUnchangedSettings(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** Apply one change to the compiled directory, require the refusal and restore the directory. */
+const refuseCompiledChange = Effect.fn(
+  /** Nothing may start, reach the model or be saved for a refused creation. */
+  function* refuseChange(
+    service: Hosted,
+    create: ReturnType<typeof restrictedCalls>["create"],
+    { apply, blocker }: CompiledChange,
+  ) {
+    const restore = apply(service);
+
+    const failure = yield* Effect.flip(create);
+
+    restore();
+
+    expectRefusal(failure, [blocker]);
+
+    expectNothingStarted(service.started());
+
+    expectModelCalls(yield* countedCalls(service), 0);
+
+    expectNoOperation(yield* savedOperations);
+  },
+);
+
+/** Refuse changed compiled settings, then run one stage beside changed personal settings. */
+const judgeDedicatedService = Effect.fn(
+  /** The same steps and constants apply to each way of starting the service. */
+  function* judgeDedicated(startService: StartService, startedByOrca: boolean) {
+    const service = yield* startService(false);
+
+    expectStartedBy(service.startedByOrca, startedByOrca);
+
+    const calls = restrictedCalls(service);
+
+    for (const change of compiledChanges) {
+      yield* refuseCompiledChange(service, calls.create, change);
+    }
+
+    addPersonalSettings(service);
+
+    const before = hostSettings(service);
+
+    expectIsolatedHost(yield* calls.decide, personalFindings);
+
+    const session = yield* awaitAdmission(calls.create);
+
+    const work = restrictedWork(service, session);
+
+    yield* awaitAdmission(work.submit);
+
+    const result = yield* awaitOutcome(work.observe);
+
+    expectStageState(result.state, "completed");
+
+    expectModelCalls(yield* countedCalls(service), 1);
+
+    // Three intervals of the personal warming pass without a further call.
+    yield* Effect.sleep("6 seconds");
+
+    expectModelCalls(yield* countedCalls(service), 1);
+
+    expectUnchangedSettings(hostSettings(service), before);
+  },
+);
+
+/** Refuse a service that was started like an ordinary user service. */
+const judgeSharedService = Effect.fn(
+  /** The refusal names the settings around the checkout and causes no effect. */
+  function* judgeShared(startService: StartService, startedByOrca: boolean) {
+    const service = yield* startService(true);
+
+    expectStartedBy(service.startedByOrca, startedByOrca);
+
+    const failure = yield* Effect.flip(restrictedCalls(service).create);
+
+    expectRefusal(failure, sharedBlockers);
+
+    expectNothingStarted(service.started());
+
+    expectModelCalls(yield* countedCalls(service), 0);
+  },
+);
+
+/** Run the same host changes against services that were started in the given way. */
+const refuseHostChanges = Effect.fn(
+  /** Each service has its own scope, so the first one stops before the second one starts. */
+  function* changeHost(startService: StartService, startedByOrca: boolean) {
+    yield* migrate;
+
+    yield* startExecution(initial.command, allowTestStart);
+
+    yield* migrateOperations;
+
+    yield* Effect.scoped(judgeDedicatedService(startService, startedByOrca));
+
+    yield* Effect.scoped(judgeSharedService(startService, startedByOrca));
+  },
+);
+
+/** Commit a new repository that Orca can register, and remove it with the scope. */
+const disposableRepository = Effect.acquireRelease(
+  Effect.sync(
+    /** Create the repository below a parent that serves as the home of Git. */
+    function createRepository() {
+      const parent = realpathSync(mkdtempSync(join(tmpdir(), "restricted-orca-")));
+
+      const root = join(parent, "repository");
+
+      mkdirSync(root);
+
+      writeFileSync(join(root, "opencode.jsonc"), "{}\n");
+
+      repository(root, "approved");
+
+      return {
+        parent,
+        root,
+      };
+    },
+  ),
+
+  /** Remove the repository with its parent directory. */
+  function removeRepository({ parent }) {
+    return Effect.sync(
+      /** Delete everything that the repository used. */
+      function removeParent() {
+        rmSync(parent, {
+          recursive: true,
+          force: true,
+        });
+      },
+    );
+  },
+);
+
+/** Start each service from a terminal of a disposable repository in an isolated Orca. */
+const refuseHostChangesFromOrca = Effect.gen(
+  /** Register the repository once, then open one terminal for each service. */
+  function* changeHostFromOrca() {
+    const { root } = yield* disposableRepository;
+
+    const runtime = yield* orca(root);
+
+    /** Start one service in a new terminal of the repository. */
+    function startInOrca(shared: boolean) {
+      return orcaService(runtime, root, shared);
+    }
+
+    yield* refuseHostChanges(startInOrca, true);
+  },
+);
+
+postgresSuite(
+  "restricted OpenCode start",
+  /** AC-09: a plain terminal and Orca get the same restricted profile. */
+  function startRestrictedService({ database }) {
+    test(
+      "refuse the same host changes from a terminal",
+      /** Start each service from a process outside of Orca. */
+      async function startFromTerminal() {
+        await database().runPromise(Effect.scoped(refuseHostChanges(terminalService, false)));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "refuse the same host changes from Orca",
+      /** Start each service from an Orca terminal. */
+      async function startFromOrca() {
+        await database().runPromise(Effect.scoped(refuseHostChangesFromOrca));
       },
       180000,
     );

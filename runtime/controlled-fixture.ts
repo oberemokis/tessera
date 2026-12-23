@@ -8,6 +8,7 @@ import {
   type Registration,
   type Support,
 } from "./adapters.ts";
+import type { ControlEvidence } from "./restrictions.ts";
 import {
   AgentRuntime,
   Cancellation,
@@ -53,6 +54,9 @@ type ExecutorOptions = {
 
   /** Declare, offer and supply the usage report. */
   readonly extension?: true;
+
+  /** Report these observations with every probe. Without them the offer has no such key. */
+  readonly observations?: readonly ControlEvidence[];
 };
 
 /** Record effects by operation. Repeated effects stay visible because nothing is deduplicated. */
@@ -146,6 +150,9 @@ type Behavior = {
 
   /** Specify whether the registration supplies the usage report. */
   readonly extension: boolean;
+
+  /** Supply the observations that every probe adds to its offer, or no key. */
+  readonly observed: Pick<Offer, "observations">;
 };
 
 /** Declare support without listing a capability both as provided and as unverified. */
@@ -165,6 +172,17 @@ function declareSupport({
     capabilities: available.filter(isAlwaysProvided),
     unverified,
     preparation,
+  };
+}
+
+/** Keep the observations key out of the offer unless the registration sets the option. */
+function declareObservations({ observations }: ExecutorOptions): Behavior["observed"] {
+  if (!observations) {
+    return {};
+  }
+
+  return {
+    observations,
   };
 }
 
@@ -197,13 +215,14 @@ function offeredSupport(
 }
 
 /** Build a probe that reads the ledger, because only an existing session can prove a capability. */
-function probing(ledger: Ledger, { support, proves }: Behavior) {
+function probing(ledger: Ledger, { support, proves, observed }: Behavior) {
   /** Report the operation's current support, without limits or estimates. */
   function probe(target: Target, phase: Offer["phase"]) {
     const proven = proves && ledger.created.includes(target.operationId);
 
     return Effect.succeed({
       ...offeredSupport(support, proven),
+      ...observed,
       target,
       phase,
       hard: {},
@@ -371,6 +390,7 @@ export function controlledRuntime() {
       support,
       proves,
       extension,
+      observed: declareObservations(options),
     };
 
     /** Build the services for one step. The place does not affect this runtime. */

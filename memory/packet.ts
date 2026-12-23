@@ -1,14 +1,15 @@
 import { Effect, Result } from "effect";
 import { selectSkills, type Request } from "../agents/selection.ts";
 import type { Skill } from "../agents/skills.ts";
+import { sha256 } from "../digest.ts";
 import { replyInstructions, type Preferences } from "./reply.ts";
 import { retrieve, type Access, type ContextScope, type Need, type Provider } from "./retrieval.ts";
 
-/** Supply a read-only identifier and text for a pin or evidence item. */
+/** Supply a read-only identifier and text for a pin, native instruction or evidence item. */
 type Part = {
-  /** Identify the pin or evidence item within the packet. */
+  /** Identify the pin, native instruction or evidence item. */
   readonly id: string;
-  /** Provide the content for this pin or evidence item. */
+  /** Provide the content of this part. */
   readonly text: string;
 };
 
@@ -46,6 +47,12 @@ export type Plan = {
   /** Provide the pinned content for the requested context scope. */
   pins: (scope: ContextScope) => readonly Part[];
 
+  /**
+   * List the instructions that the host already loads into the session, such as its base prompt.
+   * They cost budget but are never sent. An absent key means that none are known.
+   */
+  native?: readonly Part[];
+
   /** List evidence requests for retrieval within the session scope. */
   needs: readonly Need[];
 
@@ -80,28 +87,60 @@ function valid(value: number) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Subtract output and tool reservations from the window; return -1 for invalid limits. */
-function capacity(plan: Plan) {
+/** Subtract the reservations and the native cost from the window; return -1 for invalid limits. */
+function capacity(plan: Plan, nativeCost: number) {
   const { window, output, tools } = plan;
 
-  /** Validate window, output reserve and tool cost together. */
+  /** Validate window, output reserve, tool cost and native cost together. */
   function validBudgetParts() {
-    return [window, output, tools].every(valid);
+    return [window, output, tools, nativeCost].every(valid);
   }
 
   if (!validBudgetParts()) {
     return -1;
   }
 
-  return window - output - tools;
+  return window - output - tools - nativeCost;
 }
 
-/** Detect blank or duplicate identifiers across pins and needs, or blank pin text. */
-function invalidInputs(pins: readonly Part[], needs: readonly Need[]) {
+/** Fix what one assembly may spend, so that the native instructions are charged only once. */
+type Budget = {
+  /** Measure a serialized payload in the units of the plan. */
+  readonly measure: Plan["measure"];
+
+  /** Add this cost of the native instructions to the usage of every payload. */
+  readonly nativeCost: number;
+
+  /** Limit the payload alone. A negative limit refuses every payload. */
+  readonly capacity: number;
+};
+
+/** Measure the native instructions. A plan without them costs nothing. */
+function measureNative(plan: Plan, native: readonly Part[]) {
+  if (!plan.native) {
+    return 0;
+  }
+
+  return plan.measure(JSON.stringify(native));
+}
+
+/** Charge the native instructions once and leave the rest of the window to the payload. */
+function sessionBudget(plan: Plan, native: readonly Part[]): Budget {
+  const nativeCost = measureNative(plan, native);
+
+  return {
+    measure: plan.measure,
+    nativeCost,
+    capacity: capacity(plan, nativeCost),
+  };
+}
+
+/** Detect blank or duplicate identifiers across parts and needs, or blank part text. */
+function invalidInputs(parts: readonly Part[], needs: readonly Need[]) {
   const ids = new Set<string>();
 
-  for (const { id } of [...pins, ...needs]) {
-    /** A pin or need has a blank identifier or repeats an earlier one. */
+  for (const { id } of [...parts, ...needs]) {
+    /** A part or need has a blank identifier or repeats an earlier one. */
     function hasBlankOrDuplicateId() {
       return !id.trim() || ids.has(id);
     }
@@ -113,12 +152,55 @@ function invalidInputs(pins: readonly Part[], needs: readonly Need[]) {
     ids.add(id);
   }
 
-  /** Return true for empty or whitespace-only pin text. */
-  function hasBlankPinText(pin: Part) {
-    return !pin.text.trim();
+  /** Return true for empty or whitespace-only text. */
+  function hasBlankText(part: Part) {
+    return !part.text.trim();
   }
 
-  return pins.some(hasBlankPinText);
+  return parts.some(hasBlankText);
+}
+
+/** Index the native texts by identifier. Repeated identifiers are refused before this step. */
+function textsById(native: readonly Part[]): ReadonlyMap<string, string> {
+  const texts = new Map<string, string>();
+
+  for (const { id, text } of native) {
+    texts.set(id, text);
+  }
+
+  return texts;
+}
+
+/** Name a pin that conflicts with a native instruction without quoting either text. */
+function pinConflict({ id }: Part) {
+  return {
+    reason: "Conflict",
+    id,
+  };
+}
+
+/** Report every pin that shares its identifier but not its text with a native instruction. */
+function pinConflicts(pins: readonly Part[], native: readonly Part[]) {
+  const loaded = textsById(native);
+
+  /** The host loads another text under the identifier of this pin. */
+  function contradictsNative({ id, text }: Part) {
+    return loaded.has(id) && loaded.get(id) !== text;
+  }
+
+  return pins.filter(contradictsNative).map(pinConflict);
+}
+
+/** Leave out each pin that the host already loads, so that its text counts once. */
+function pinsToSend(pins: readonly Part[], native: readonly Part[]) {
+  const loaded = textsById(native);
+
+  /** The host does not load the text of this pin under its identifier. */
+  function isNotLoaded({ id, text }: Part) {
+    return loaded.get(id) !== text;
+  }
+
+  return pins.filter(isNotLoaded);
 }
 
 /** Select skills using the session role, stage, and an empty native map. */
@@ -177,10 +259,10 @@ function wirePart(part: Part) {
  * Measure a complete evidence packet in its wire representation.
  * @param wire Public metadata sent with the evidence.
  * @param evidence Selected excerpts in delivery order.
- * @param plan Measurement function and capacity constraints.
- * @returns Payload and measured cost, or undefined for an invalid or excessive cost.
+ * @param budget Measurement function, payload capacity and cost of the native instructions.
+ * @returns Payload and total cost, or undefined for an invalid or excessive cost.
  */
-function encode(wire: Wire, evidence: readonly Part[], plan: Plan) {
+function encode(wire: Wire, evidence: readonly Part[], budget: Budget) {
   /** Keep only identifiers and text across all evidence items in order. */
   function preparePayloadEvidence() {
     return evidence.map(wirePart);
@@ -191,20 +273,20 @@ function encode(wire: Wire, evidence: readonly Part[], plan: Plan) {
     evidence: preparePayloadEvidence(),
   });
 
-  const used = plan.measure(payload);
+  const payloadCost = budget.measure(payload);
 
-  /** Measured usage exceeds capacity or is not a nonnegative safe integer. */
-  function isUsageInvalidOrExcessive() {
-    return !valid(used) || used > capacity(plan);
+  /** The payload cost exceeds capacity or is not a nonnegative safe integer. */
+  function isCostInvalidOrExcessive() {
+    return !valid(payloadCost) || payloadCost > budget.capacity;
   }
 
-  if (isUsageInvalidOrExcessive()) {
+  if (isCostInvalidOrExcessive()) {
     return undefined;
   }
 
   return {
     payload,
-    used,
+    used: payloadCost + budget.nativeCost,
   };
 }
 
@@ -225,7 +307,7 @@ function oversizedExcerpt(id: string): Omission {
 }
 
 /** Pack mandatory content or fail, then add nonduplicate optional evidence within budget. */
-function pack(wire: Wire, items: readonly Item[], plan: Plan) {
+function pack(wire: Wire, items: readonly Item[], budget: Budget, native: readonly Part[]) {
   /** Return whether the packet must include this evidence item. */
   function isRequiredEvidence(item: Item) {
     return item.required;
@@ -241,7 +323,7 @@ function pack(wire: Wire, items: readonly Item[], plan: Plan) {
 
   const omitted: Omission[] = [];
 
-  let packet = encode(wire, included, plan);
+  let packet = encode(wire, included, budget);
   if (!packet) {
     return undefined;
   }
@@ -251,9 +333,9 @@ function pack(wire: Wire, items: readonly Item[], plan: Plan) {
     return item.text;
   }
 
-  /** Include both pinned and newly selected text when checking for duplicates. */
+  /** Include native, pinned and newly selected text when checking for duplicates. */
   function comparisonTexts() {
-    return [...wire.pins, ...included].map(textForDuplicateDetection);
+    return [...native, ...wire.pins, ...included].map(textForDuplicateDetection);
   }
 
   const seen = new Set(comparisonTexts());
@@ -266,7 +348,7 @@ function pack(wire: Wire, items: readonly Item[], plan: Plan) {
       return;
     }
 
-    const next = encode(wire, [...included, item], plan);
+    const next = encode(wire, [...included, item], budget);
 
     if (!next) {
       omitted.push(oversizedExcerpt(item.id));
@@ -320,6 +402,36 @@ function prepareSessionPins(plan: Plan, scope: Plan["scope"]) {
   return pins.map(wirePart);
 }
 
+/** Copy only the identifier and text of each native instruction. A plan may have none. */
+function prepareNativeParts({ native = [] }: Plan) {
+  return native.map(wirePart);
+}
+
+/** Identify a native instruction by the digest of its text. */
+function nativeReference({ id, text }: Part) {
+  return {
+    id,
+    digest: sha256(text),
+  };
+}
+
+/** Add the native instructions to the manifest of a plan that supplies them. */
+type NativeManifest = {
+  /** List identifiers and digests without the text. An absent key means that none are known. */
+  readonly native?: readonly ReturnType<typeof nativeReference>[];
+};
+
+/** Describe the native instructions without adding a key to a plan that has none. */
+function nativeManifest(plan: Plan, native: readonly Part[]): NativeManifest {
+  if (!plan.native) {
+    return {};
+  }
+
+  return {
+    native: native.map(nativeReference),
+  };
+}
+
 /** Repository and provider evidence retain their distinct provenance in the manifest. */
 type RetrievedItem = Effect.Success<ReturnType<typeof retrieve>>["items"][number];
 
@@ -339,25 +451,24 @@ function manifestReferences(items: readonly RetrievedItem[], included: ReadonlyS
   return items.filter(isIncludedEvidence).map(referenceWithoutText);
 }
 
-/** Pair the measured instructions with the decisions that produced them. */
-function preparedInstructions(
-  wire: Wire,
-  reply: Result.Result.Success<ReturnType<typeof replyInstructions>>,
-  skills: Result.Result.Success<ReturnType<typeof select>>,
-) {
-  return {
-    ready: true as const,
-    wire,
-    reply,
-    skills,
-  };
-}
-
 /** Validate fixed instructions before any source can observe the retrieval request. */
 function prepareInstructions(plan: Plan, scope: Plan["scope"], turn?: string) {
   const pins = prepareSessionPins(plan, scope);
-  if (invalidInputs(pins, plan.needs)) {
+
+  const native = prepareNativeParts(plan);
+
+  /** A native instruction may repeat a pin, so each list is checked on its own. */
+  function hasInvalidParts() {
+    return invalidInputs(pins, plan.needs) || invalidInputs(native, []);
+  }
+
+  if (hasInvalidParts()) {
     return blocked([invalidPacketInputs()]);
+  }
+
+  const conflicts = pinConflicts(pins, native);
+  if (conflicts.length > 0) {
+    return blocked(conflicts);
   }
 
   const preference = replyInstructions(plan.settings(scope.role), turn);
@@ -374,17 +485,30 @@ function prepareInstructions(plan: Plan, scope: Plan["scope"], turn?: string) {
   const skills = selected.success;
 
   const wire = {
-    pins,
+    pins: pinsToSend(pins, native),
     reply: reply.instructions,
     skills: skills.instructions,
   };
 
+  const budget = sessionBudget(plan, native);
+
   // Do not request protected evidence when even the fixed instructions cannot fit.
-  if (!encode(wire, [], plan)) {
+  if (!encode(wire, [], budget)) {
     return blocked([exhaustedBudget()]);
   }
 
-  return preparedInstructions(wire, reply, skills);
+  return {
+    ready: true as const,
+    wire,
+    reply,
+    skills,
+    native,
+    budget,
+
+    // The manifest also lists the pins that the payload leaves to the host.
+    pins: pinIdentifiers(pins),
+    nativeManifest: nativeManifest(plan, native),
+  };
 }
 
 /** Identify selected instructions, excluding their text from the manifest. */
@@ -406,18 +530,19 @@ function assemblePacket(
   sources: Effect.Success<ReturnType<typeof retrieve>>,
   packet: NonNullable<ReturnType<typeof pack>>,
 ) {
-  const { reply, skills, wire } = instructions;
+  const { reply, skills, pins, nativeManifest: native } = instructions;
 
   const manifest = {
     version: 1,
     scope,
     model,
     used: packet.used,
-    pins: pinIdentifiers(wire.pins),
+    pins,
     skills: skills.selected,
     excludedSkills: skills.excluded,
     references: manifestReferences(sources.items, packet.included),
     omitted: [...sources.gaps, ...packet.omitted],
+    ...native,
   };
 
   return {
@@ -445,7 +570,9 @@ export function assemble<R>(plan: Plan, access: Access<R>, provider?: Provider, 
       return blocked(sources.gaps);
     }
 
-    const packet = pack(instructions.wire, sources.items, plan);
+    const { wire, budget, native } = instructions;
+
+    const packet = pack(wire, sources.items, budget, native);
     if (!packet) {
       return blocked([exhaustedBudget()]);
     }

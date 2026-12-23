@@ -70,6 +70,29 @@ type Observation =
       provenance: Provenance;
     };
 
+/**
+ * Consume one Tessera approval for one exact read. It runs in the transaction that records the
+ * grant. False refuses the read and keeps the audit entry. A failure or an interruption rolls back
+ * both.
+ *
+ * The caller binds the approval to the read: its terms name `target.operationId` and `inputDigest`.
+ * The approvals ledger lets a consumed approval be verified again, so an approval that names a
+ * shared value, such as the snapshot, fits several operations. Each operation still consumes its
+ * read grant once.
+ */
+export type ReadApproval = (call: {
+  /** Identify the operation that asks for the read. */
+  target: Target;
+
+  /** Identify the exact read. This is `readDigest(profile)`. */
+  inputDigest: string;
+}) => SubmissionGuard;
+
+/** Require no Tessera approval. The access policy and the native rules still apply. */
+function requireNoApproval(): SubmissionGuard {
+  return Effect.succeed(true);
+}
+
 /** Submit a single read, permit its exact native call once, or reconcile without granting access. */
 export class Research extends Context.Service<
   Research,
@@ -135,6 +158,7 @@ function research(
   options: Options,
   plan: ReadPlan,
   permit: SubmissionGuard,
+  approval: ReadApproval,
 ) {
   const assigned = assignment(options, sql, plan.restriction);
 
@@ -307,6 +331,20 @@ function research(
     return remote(sendOneTimeApproval);
   }
 
+  /** Consume the approval of this exact read in the transaction that records its grant. */
+  function recordGrant(
+    { store, session }: Effect.Success<ReturnType<typeof reopen>>,
+    target: Target,
+    call: string,
+  ) {
+    const consumption = approval({
+      target,
+      inputDigest: plan.restriction.profile,
+    });
+
+    return withholdFailure(store.grant(session, call, consumption), target, "grant");
+  }
+
   /** Return waiting for no requests, deny mismatches, and approve a sole match once. */
   const grant = Effect.fn(function* (target: Target) {
     const saved = yield* reopen(target, "grant");
@@ -330,7 +368,7 @@ function research(
     }
 
     // Persist first so an ambiguous reply cannot cause a second approval.
-    yield* withholdFailure(saved.store.grant(sessionID, match.key), target, "grant");
+    yield* recordGrant(saved, target, match.key);
 
     yield* source.verify(saved, whileAllowed);
 
@@ -410,11 +448,24 @@ function research(
   });
 }
 
-/** Bind an isolated, trusted OpenCode installation and one reviewed public read profile. */
+/**
+ * Bind an isolated, trusted OpenCode installation and one reviewed public read profile.
+ * @param options Service, project and access rule of the operation. Research cannot enforce the
+ * approved route of a restricted stage, so its key must be absent.
+ * @param profile Reviewed read profile, which is fixed when the layer is built.
+ * @param permit Guard that runs inside the submission transaction.
+ * @param approval Tessera approval that each grant consumes. Without it a grant needs none.
+ * @returns A layer that provides `Research` and fails for an unsafe profile or a restricted route.
+ */
 export function openCodeResearch(
-  options: Options,
+  options: Omit<
+    Options,
+    /** Only the stage adapter enforces an approved route. */
+    "restricted"
+  >,
   profile: ReadProfile,
   permit: SubmissionGuard = Effect.succeed(true),
+  approval: ReadApproval = requireNoApproval,
 ) {
   return Layer.effect(
     Research,
@@ -428,11 +479,16 @@ export function openCodeResearch(
           return compileRead(profile);
         }
 
-        /** Convert profile compilation errors into source failures identifying an unsafe profile. */
+        /** Describe a profile that does not compile or a restriction that would be ignored. */
         function unsafeProfile() {
           return new SourceFailure({
             reason: "UnsafeProfile",
           });
+        }
+
+        // The type cannot refuse a variable that was declared with every option.
+        if ("restricted" in options) {
+          return yield* unsafeProfile();
         }
 
         const plan = yield* Effect.try({
@@ -440,7 +496,7 @@ export function openCodeResearch(
           catch: unsafeProfile,
         });
 
-        return research(sql, options, plan, permit);
+        return research(sql, options, plan, permit, approval);
       },
     ),
   );

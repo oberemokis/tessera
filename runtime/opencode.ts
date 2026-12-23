@@ -1,6 +1,7 @@
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
+import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { legacyAdapter } from "../core/binding.ts";
 import { agentContract, type Executor, type Place, type Registration } from "./adapters.ts";
@@ -13,9 +14,12 @@ import {
   RuntimeFailure,
   Sessions,
   Target,
+  type Offer,
 } from "./runtime.ts";
 import { createAccessPolicy } from "./access-policy.ts";
 import { correlation, history } from "./history.ts";
+import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
+import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
@@ -45,6 +49,12 @@ export type Options = {
 
   /** Optionally override the global fetch function for OpenCode requests. */
   fetch?: typeof fetch;
+
+  /**
+   * Restrict the stage to an approved route. The adapter then refuses whatever it cannot prove.
+   * An absent key leaves the stage unrestricted.
+   */
+  restricted?: RestrictedRoute;
 };
 
 const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
@@ -216,7 +226,37 @@ type Restriction = {
   }[];
 };
 
-/** Scope saved research sessions to the checked project, build and profile. */
+/** Refuse the described service before anything opens the project. */
+type Admission = (info: unknown) => Effect.Effect<void, RuntimeFailure>;
+
+/** Judge a service while it creates the session of a restricted stage. */
+type CreationGate = {
+  /** Judge the service information, which is all that has been requested so far. */
+  admit: Admission;
+
+  /** Ask again which process answers and judge it like `admit`. This opens no project. */
+  readmit: (target: Target) => Effect.Effect<void, RuntimeFailure>;
+
+  /**
+   * Open the project and wait until the service knows the agent of the session. The process is
+   * judged again before each read.
+   */
+  awaitAgent: (target: Target, whileAllowed: GuardedRead) => Effect.Effect<void, RuntimeFailure>;
+};
+
+/** Continue without a check or a request. */
+function passGate() {
+  return Effect.void;
+}
+
+/** Stages without an approved route pass every gate. */
+const openGate: CreationGate = {
+  admit: passGate,
+  readmit: passGate,
+  awaitAgent: passGate,
+};
+
+/** Scope saved restricted sessions to the checked project, build and profile. */
 function researchBinding(project: string, profile: string) {
   return {
     project,
@@ -257,6 +297,29 @@ function isBareOrigin(baseUrl: string) {
 function requireBareOrigin(baseUrl: string) {
   if (!isBareOrigin(baseUrl)) {
     throw Error("Expected a credential-free service origin");
+  }
+}
+
+/** The host, in the form of a parsed URL, always belongs to this machine. */
+function isLoopbackHost(host: string) {
+  // A domain name can also start with these digits, so the host must be an address.
+  const isLoopbackAddress = isIPv4(host) && host.startsWith("127.");
+
+  return isLoopbackAddress || host === "localhost" || host === "[::1]";
+}
+
+/**
+ * Refuse a restricted stage on another machine, without repeating the address in the error.
+ * The process ID and the files that prove the settings belong to this machine. The caller has
+ * already checked that the URL is a bare origin.
+ */
+function requireLocalService(baseUrl: string, route?: RestrictedRoute) {
+  if (!route) {
+    return;
+  }
+
+  if (!isLoopbackHost(new URL(baseUrl).hostname)) {
+    throw Error("Expected a loopback service origin for a restricted stage");
   }
 }
 
@@ -330,7 +393,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     return remote(load);
   }
 
-  /** Verify access and the service version without opening the project. */
+  /** Describe the service after checking access and its version, without opening the project. */
   function checkService(target: Target, action: string) {
     const whileAllowed = guard(target, action);
 
@@ -353,15 +416,23 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
       if (hasUnsupportedVersion()) {
         throw uncertain;
       }
+
+      return info;
     }
 
     return remote(requireSupportedVersion);
   }
 
-  /** Verify access, the service version and the project, then return its ID and the target's store. */
-  const check = Effect.fn(function* (target: Target, action: string) {
-    // Reading the location runs the project's plugins, so refuse an unsupported service first.
-    yield* checkService(target, action);
+  /** Verify access, the service and the project, then describe them with the target's store. */
+  const check = Effect.fn(function* (
+    target: Target,
+    action: string,
+    admit: Admission = openGate.admit,
+  ) {
+    // Reading the location runs the project's plugins, so refuse an unfit service first.
+    const info = yield* checkService(target, action);
+
+    yield* admit(info);
 
     const whileAllowed = guard(target, action);
 
@@ -402,14 +473,22 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
     const store = bind(target, baseUrl, directory, model, research);
 
     return {
+      info,
       project,
       store,
     };
   });
 
-  /** Return verified session details or undefined without a record; report mismatches as uncertain. */
-  const locate = Effect.fn(function* (target: Target, action = "loadSession") {
-    const { project, store } = yield* check(target, action);
+  /**
+   * Return verified session details or undefined without a record; report mismatches as uncertain.
+   * The admission judges the service before the lookup opens the project.
+   */
+  const locate = Effect.fn(function* (
+    target: Target,
+    action = "loadSession",
+    admit: Admission = openGate.admit,
+  ) {
+    const { info, project, store } = yield* check(target, action, admit);
 
     const lookup = yield* Effect.exit(store.lookup);
 
@@ -478,6 +557,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
 
     return {
       ...saved,
+      info,
       store,
       project,
       outcome: session.outcome,
@@ -485,11 +565,18 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
   });
 
   /** Reserve and create the target's session, then store and return its verified ID. */
-  const create = Effect.fn(function* (target: Target) {
-    const { store, project } = yield* check(target, "create");
+  const create = Effect.fn(function* (target: Target, gate: CreationGate = openGate) {
+    const { store, project } = yield* check(target, "create", gate.admit);
+
+    // The wait can end between two guarded reads, so its refusal needs its own access check.
+    yield* withholdFailure(gate.awaitAgent(target, guard(target, "create")), target, "create");
 
     // A lost creation reply must leave a durable reservation that prevents a second session.
     yield* withholdFailure(store.reserve, target, "create");
+
+    // The reservation can wait so long that another process takes the address. A refusal here keeps
+    // the operation spent on purpose, because a reservation is never reclaimed.
+    yield* withholdFailure(gate.readmit(target), target, "create");
 
     const session = yield* remote(
       /** Reauthorize creation and request a fixed-title session with target metadata and applicable restrictions. */
@@ -533,6 +620,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
 
   return {
     client,
+    canAccess,
     checkService,
     authorize,
     guard,
@@ -697,18 +785,54 @@ export function canSubmitSession(
   return saved.session === session && !saved.submitted;
 }
 
-/** Build OpenCode runtime services for capability discovery, sessions, dispatch, observation, reconciliation, and cancellation. */
-function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionGuard) {
-  const assigned = assignment(options, sql);
+/**
+ * Build OpenCode runtime services for capability discovery, sessions, dispatch, observation,
+ * reconciliation, and cancellation. A given route restricts all of them.
+ */
+function adapter(
+  options: Options,
+  sql: SqlClient.SqlClient,
+  permit: SubmissionGuard,
+  route?: RestrictedRoute,
+) {
+  const assigned = assignment(options, sql, route && routeRestriction(route));
+
+  requireLocalService(options.baseUrl, route);
 
   const { client, checkService, authorize, guard, withholdFailure, create, locate, readHistory } =
     assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
 
-  /** Report work status from session history, activity, and outcome; treat invalid records as uncertain. */
-  const observe = Effect.fn(function* ({ target, session }: Work) {
-    const saved = yield* locate(target, "observe");
+  const stage =
+    route &&
+    restrictedStage(route, options, {
+      client,
+      canAccess: assigned.canAccess,
+      checkService,
+      remote,
+    });
+
+  /** Add the startup evidence of a restricted stage. Any other offer stays without the key. */
+  function startupObservations(info: unknown): Pick<Offer, "observations"> {
+    return stage
+      ? {
+          observations: stage.startupEvidence(info),
+        }
+      : {};
+  }
+
+  /** Create the session only on a service that passes the gate of a restricted stage. */
+  function createSession(target: Target) {
+    return create(target, stage);
+  }
+
+  /**
+   * Read the submitted session, its history and the current activity; reject invalid records.
+   * The admission judges the service of a restricted stage before anything opens the project.
+   */
+  const readWork = Effect.fn(function* ({ target, session }: Work, admit?: Admission) {
+    const saved = yield* locate(target, "observe", admit);
 
     if (!saved?.submitted) {
       return yield* uncertain;
@@ -722,12 +846,24 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
 
     const messages = yield* readHistory(session, whileAllowed);
 
-    const result = history(target, messages);
+    const result = history(target, stage ? stage.ownMessages(messages) : messages);
     if (!result) {
       return yield* uncertain;
     }
 
     const active = yield* sessionActivity(whileAllowed);
+
+    return {
+      saved,
+      messages,
+      result,
+      active,
+    };
+  });
+
+  /** Report work status from session history, activity, and outcome. */
+  function workStatus({ saved, result, active }: Effect.Success<ReturnType<typeof readWork>>) {
+    const { session } = saved;
 
     if (isRunningWithoutOutcome(active[session], result.outcome)) {
       return runningObservation();
@@ -742,6 +878,77 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
     }
 
     return settledObservation(session, result);
+  }
+
+  /**
+   * Report work status. A restricted stage proves its startup controls first. It continues a
+   * running session and accepts a completed one only with fresh proof of every control.
+   */
+  const observe = Effect.fn(function* (work: Work) {
+    const current = yield* readWork(work, stage?.admit);
+
+    const status = workStatus(current);
+
+    if (!stage) {
+      return status;
+    }
+
+    const { target } = work;
+
+    const { saved, messages } = current;
+
+    const whileAllowed = guard(target, "observe");
+
+    if (status.state === "running") {
+      yield* stage.resume(target, saved, whileAllowed);
+    }
+
+    // Any other end gives no result, so it needs no proof.
+    if (status.state === "completed") {
+      yield* stage.confirmResult(saved, messages, whileAllowed);
+    }
+
+    return status;
+  });
+
+  /**
+   * Claim the session for its only prompt. The lookup has judged only the startup controls of a
+   * restricted stage, so the stage must pass its submission gate before the claim. The claim can
+   * wait without a bound, and meanwhile another process can take the address or the session can
+   * change. The stage therefore asks again which process answers and judges the session again.
+   * The caller must send the prompt next, with nothing in between.
+   */
+  const claimSession = Effect.fn(function* (
+    target: Target,
+    saved: NonNullable<Effect.Success<ReturnType<typeof locate>>>,
+  ) {
+    if (!stage) {
+      yield* saved.store.claim(saved.session, permit);
+
+      return;
+    }
+
+    const whileAllowed = guard(target, "dispatch");
+
+    // A refusal here does not spend the operation.
+    yield* stage.admitSubmission(saved, whileAllowed);
+
+    yield* stage.claim(saved, permit);
+
+    // The guard of the claim can wait so long that another process takes the address. The next
+    // judgement sends requests that open the project, so the process must be proven before it.
+    const info = yield* checkService(target, "dispatch");
+
+    yield* stage.admit(info);
+
+    const current = {
+      ...saved,
+      info,
+    };
+
+    // The session can change during the same wait. A refusal after the claim leaves the session
+    // without a prompt, so a later `submit` of the same work sends nothing.
+    yield* stage.admitSubmission(current, whileAllowed);
   });
 
   const dispatch = Dispatch.of({
@@ -761,7 +968,7 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
         return yield* denied;
       }
 
-      const saved = yield* locate(target, "dispatch");
+      const saved = yield* locate(target, "dispatch", stage?.admit);
 
       if (!saved) {
         return yield* uncertain;
@@ -776,17 +983,45 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
         return yield* uncertain;
       }
 
-      yield* withholdFailure(saved.store.claim(session, permit), target, "dispatch");
+      yield* withholdFailure(claimSession(target, saved), target, "dispatch");
 
       // A lost transport reply must not let a second submission claim the same session.
       yield* sendPrompt(target, session, payload);
     }),
   });
 
+  /**
+   * Admit the approved process of a restricted stage. Stopping needs no proof of the settings, but
+   * without that proof the project opens only for a session that still runs.
+   */
+  const admitCancellation = Effect.fn(function* ({ target, session }: Work, info: unknown) {
+    if (!stage) {
+      return;
+    }
+
+    yield* stage.admitProcess(info);
+
+    if (stage.mayOpenProject(info)) {
+      return;
+    }
+
+    const active = yield* sessionActivity(guard(target, "observe"));
+
+    if (!isListedAsActive(active, session)) {
+      return yield* uncertain;
+    }
+  });
+
   /** Request interruption only for running sessions; report uncertainty if OpenCode does not confirm. */
   const cancel = Effect.fn(function* (work: Work) {
-    const current = yield* observe(work);
-    if (current.state !== "running") {
+    /** Judge the service for this work. It answers no waiting request. */
+    function admitService(info: unknown) {
+      return admitCancellation(work, info);
+    }
+
+    const current = yield* readWork(work, admitService);
+
+    if (workStatus(current).state !== "running") {
       return yield* uncertain;
     }
 
@@ -812,14 +1047,17 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
     return "requested" as const;
   });
 
-  /** Return the target's verified session identifier or undefined when no record exists. */
+  /**
+   * Return the target's verified session identifier or undefined when no record exists.
+   * A restricted stage proves its startup controls before the lookup.
+   */
   function locateSession(target: Target) {
     /** Extract the saved session identifier or return undefined without a record. */
     function savedSessionId(value: Effect.Success<ReturnType<typeof locate>>) {
       return value?.session;
     }
 
-    return locate(target).pipe(Effect.map(savedSessionId));
+    return locate(target, "loadSession", stage?.admit).pipe(Effect.map(savedSessionId));
   }
 
   return Context.make(AgentRuntime, {
@@ -827,21 +1065,26 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
      * Verify phase access and the service version, then report capabilities without hard
      * requirements or estimates.
      */
-    probe: (target, phase) =>
-      // Reading the location makes OpenCode run the project's plugins, and a probe precedes any
-      // recorded intent. Creating or locating the session verifies the project.
-      checkService(target, phase).pipe(
-        Effect.as({
+    probe: (target, phase) => {
+      /** Describe the current support without naming the service. */
+      function describeOffer(info: unknown) {
+        return {
           target,
           phase,
           capabilities,
           hard: {},
           estimates: {},
-        }),
-      ),
+          ...startupObservations(info),
+        };
+      }
+
+      // Reading the location makes OpenCode run the project's plugins, and a probe precedes any
+      // recorded intent. Creating or locating the session verifies the project.
+      return checkService(target, phase).pipe(Effect.map(describeOffer));
+    },
   }).pipe(
     Context.add(Sessions, {
-      create,
+      create: createSession,
 
       locate: locateSession,
     }),
@@ -858,11 +1101,22 @@ function adapter(options: Options, sql: SqlClient.SqlClient, permit: SubmissionG
   );
 }
 
+/** Copy the approval of a stage, so that a later change by the caller cannot widen it. */
+function copyApproval({ restricted }: Pick<Options, "restricted">): Pick<Options, "restricted"> {
+  return restricted
+    ? {
+        restricted: structuredClone(restricted),
+      }
+    : {};
+}
+
 /** Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction. */
 export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
+  const { restricted: route } = copyApproval(options);
+
   /** Reuse one operation store for each acquired runtime. */
   function bind(sql: SqlClient.SqlClient) {
-    return adapter(options, sql, permit);
+    return adapter(options, sql, permit, route);
   }
 
   return Layer.effectContext(Effect.map(SqlClient.SqlClient, bind));
@@ -884,8 +1138,10 @@ function placeIdentity(place?: Place) {
 
 /**
  * Register OpenCode 2.5.1 as an agent executor without contacting the service.
- * It throws when the service URL is not a bare origin.
- * Registration fixes the URL and model. Each binding takes the current headers and access rule.
+ * It throws when the service URL is not a bare origin. For a restricted stage it also throws when
+ * the service is not on a loopback address.
+ * Registration fixes the URL, the model and the approval of a restricted stage. Each binding takes
+ * the current headers and access rule.
  */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
   const { baseUrl } = options;
@@ -895,13 +1151,19 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
     ...options.model,
   };
 
+  const approval = copyApproval(options);
+
+  const approvalIdentity = approval.restricted ? [routeDigest(approval.restricted)] : [];
+
   // Bindings persist a digest of this URL, so a credential must never reach the identity.
   requireBareOrigin(baseUrl);
 
-  /** Identify the service and model without credential headers. */
+  requireLocalService(baseUrl, approval.restricted);
+
+  /** Identify the service, model and approval without credential headers. */
   function identity(place?: Place) {
     // Saved registration digests depend on this order, so a reordered list would block old runs.
-    return [baseUrl, ...placeIdentity(place), model.providerID, model.id];
+    return [baseUrl, ...placeIdentity(place), model.providerID, model.id, ...approvalIdentity];
   }
 
   /** Build the OpenCode lifecycle services for the assigned place. */
@@ -910,6 +1172,7 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
       {
         // Credentials rotate and access is decided live, so only the target below is fixed.
         ...options,
+        ...approval,
         baseUrl,
         model,
         directory: place.directory,

@@ -15,6 +15,10 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "restricted OpenCode start refuse the same host changes from Orca",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
     "checks a denied mount write before listing the real container workspace",
     "TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image",
   ],

@@ -1,8 +1,9 @@
 import { Effect, Record as Records, Schema as S } from "effect";
 import type { Support } from "./adapters.ts";
+import { decideRestriction, Restriction, type Decision } from "./restrictions.ts";
 import { AgentRuntime, Hard, Names, Offer, Phase, RuntimeFailure, Target } from "./runtime.ts";
 
-/** The stage specifies its target, required and optional capabilities, policy permissions, and hard budgets. */
+/** The stage specifies its target, capabilities, permissions, hard budgets and restriction. */
 const Stage = S.Struct({
   /** The target identifies the work the runtime must assess. */
   target: Target,
@@ -18,9 +19,12 @@ const Stage = S.Struct({
 
   /** Callers supply the stage's remaining hard resource limits. */
   hard: Hard,
+
+  /** Callers restrict the effective settings. An absent key leaves them unjudged. */
+  restriction: S.optionalKey(Restriction),
 });
 
-/** Resolved stage requirements, current policy allowlist and remaining hard budgets. */
+/** Resolved stage requirements, policy allowlist, remaining hard budgets and any restriction. */
 export type Stage = typeof Stage.Type;
 
 const strict = {
@@ -180,6 +184,76 @@ function ceilings(stage: Stage, offer: Offer) {
   };
 }
 
+/** Judge the startup controls of a restricted stage. An unrestricted stage gets no decision. */
+function judgeRestriction({ restriction }: Stage, { observations = [] }: Offer) {
+  if (!restriction) {
+    return undefined;
+  }
+
+  return decideRestriction(restriction, observations, "activation");
+}
+
+/** Pass on the decision about the stage's restriction, if the stage has one. */
+type Judgement = ReturnType<typeof judgeRestriction>;
+
+/** Add the outcome of a judged restriction to a refused offer. */
+type RefusedRestriction = {
+  /**
+   * List what the restriction refuses. The list is empty when only something else refuses the
+   * stage. An absent key means that the stage has no restriction.
+   */
+  readonly blockers?: Extract<
+    Decision,
+    {
+      /** Only a refusal has blockers. */
+      readonly admitted: false;
+    }
+  >["blockers"];
+};
+
+/** Add the outcome of a judged restriction to a ready offer. */
+type AdmittedRestriction = {
+  /** Identify the admitted restriction with its findings. An absent key means there is none. */
+  readonly restriction?: Omit<
+    Extract<
+      Decision,
+      {
+        /** Only an admission has a digest and tolerated findings. */
+        readonly admitted: true;
+      }
+    >,
+    "admitted"
+  >;
+};
+
+/** Describe the restriction of a refused stage without adding a key to an unrestricted one. */
+function refusedRestriction(decision: Judgement): RefusedRestriction {
+  if (!decision) {
+    return {};
+  }
+
+  return {
+    blockers: decision.admitted ? [] : decision.blockers,
+  };
+}
+
+/** Describe the restriction of a ready stage without adding a key to an unrestricted one. */
+function admittedRestriction(decision: Judgement): AdmittedRestriction {
+  if (!decision?.admitted) {
+    return {};
+  }
+
+  const { digest, gaps, isolated } = decision;
+
+  return {
+    restriction: Object.freeze({
+      digest,
+      gaps,
+      isolated,
+    }),
+  };
+}
+
 /** Preserve the target and estimates even when the offer cannot run the stage. */
 function offerContext(
   target: Stage["target"],
@@ -195,13 +269,14 @@ function offerContext(
   };
 }
 
-/** Separate absent and unproven capabilities from policy denials and unsupported ceilings. */
+/** Separate missing capabilities, policy denials, unsupported ceilings and restriction blockers. */
 function refusedOffer(
   details: ReturnType<typeof offerContext>,
   missing: string[],
   unverified: string[],
   denied: string[],
   unsupported: ReturnType<typeof ceilings>["unsupported"],
+  decision: Judgement,
 ) {
   return {
     ...details,
@@ -210,6 +285,7 @@ function refusedOffer(
     unverified,
     denied,
     unsupported,
+    ...refusedRestriction(decision),
   };
 }
 
@@ -218,12 +294,14 @@ function usableOffer(
   details: ReturnType<typeof offerContext>,
   enabled: string[],
   hard: ReturnType<typeof ceilings>["hard"],
+  decision: Judgement,
 ) {
   return {
     ...details,
     ready: true as const,
     enabled: Object.freeze(enabled),
     hard,
+    ...admittedRestriction(decision),
   };
 }
 
@@ -233,18 +311,25 @@ function compare(stage: Stage, offer: Offer) {
 
   const { unsupported, hard } = ceilings(stage, offer);
 
+  const decision = judgeRestriction(stage, offer);
+
   const details = offerContext(stage.target, offer.phase, optionalGaps, offer.estimates);
 
-  /** A required capability lacks support or permission, or a requested limit lacks support. */
-  function hasCapabilityOrBudgetBlockers() {
-    return missing.length || denied.length || unsupported.length;
+  /** A capability or limit lacks support, policy denies one, or the restriction refuses. */
+  function hasUnmetRequirement() {
+    return (
+      missing.length > 0 ||
+      denied.length > 0 ||
+      unsupported.length > 0 ||
+      decision?.admitted === false
+    );
   }
 
-  if (hasCapabilityOrBudgetBlockers()) {
-    return refusedOffer(details, missing, unverified, denied, unsupported);
+  if (hasUnmetRequirement()) {
+    return refusedOffer(details, missing, unverified, denied, unsupported, decision);
   }
 
-  return usableOffer(details, enabled, hard);
+  return usableOffer(details, enabled, hard, decision);
 }
 
 /** Report whether a live session could prove everything that blocks the offer. */
@@ -253,14 +338,16 @@ function lacksOnlyProof({
   unverified,
   denied,
   unsupported,
+  blockers = [],
 }: ReturnType<typeof refusedOffer>) {
   /** A live session can prove this missing requirement. */
   function isProvable(name: string) {
     return unverified.includes(name);
   }
 
-  // A session can prove support, but it cannot change policy or enforce a limit.
-  const lasting = [...denied, ...unsupported];
+  // A session can prove support, but it cannot change policy or enforce a limit. Creating one could
+  // also start the plugin or connection that a restriction blocks.
+  const lasting = [...denied, ...unsupported, ...blockers];
 
   return lasting.length === 0 && missing.every(isProvable);
 }

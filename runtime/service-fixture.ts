@@ -15,7 +15,7 @@ export function awaitingSessionOutcome(observation: {
 }
 
 /** Supply a tool name and its arguments as text. */
-type ModelCall = {
+export type ModelCall = {
   /** Specify which tool the model should call. */
   name: string;
   /** Supply the model's tool arguments as a single string. */
@@ -36,7 +36,7 @@ export type Scenario = {
 };
 
 /** Build the assistant's only tool call, preserving the ID used in session provenance. */
-function toolReply(tool: ModelCall) {
+export function toolReply(tool: ModelCall) {
   return {
     delta: {
       role: "assistant",
@@ -54,7 +54,7 @@ function toolReply(tool: ModelCall) {
 }
 
 /** Finish a normal model turn without invoking any tool. */
-function textReply() {
+export function textReply() {
   return {
     delta: {
       role: "assistant",
@@ -91,7 +91,7 @@ function modelEvent(
 }
 
 /** Stream the selected assistant reply, then the finish reason and the end marker. */
-function complete(
+export function complete(
   response: ServerResponse,
   reply:
     /** A tool call awaiting authorization or execution. */
@@ -256,7 +256,7 @@ async function stopService(child: ChildProcessWithoutNullStreams, closed: Promis
 }
 
 /** Give clients the service address, fixture model, and isolated workspace credentials. */
-function serviceOptions(
+export function serviceOptions(
   baseUrl: string,
   directory: string,
   headers: Record<string, string>,

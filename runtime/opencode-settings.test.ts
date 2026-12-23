@@ -1,0 +1,2633 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, expect, it } from "vitest";
+import { jsonDigest, sha256 } from "../digest.ts";
+import {
+  activationEvidence,
+  approvedDocument,
+  documentEvidence,
+  restrictedEnvironment,
+  routeDigest,
+  systemSettings,
+  type RestrictedRoute,
+} from "./opencode-settings.ts";
+import {
+  decideRestriction,
+  restrictionDigest,
+  type Control,
+  type ControlEvidence,
+} from "./restrictions.ts";
+
+/** Name a place that a shared service would read besides the compiled settings. */
+type Place =
+  /** A settings directory in the home directory. */
+  | "personal"
+  /** A directory above the checkout. */
+  | "ancestor"
+  /** The checkout itself. */
+  | "worktree";
+
+/** Hold the directories of one disposable set of settings. */
+type Layout = {
+  /** The temporary root of everything below. */
+  readonly base: string;
+
+  /** The compiled settings directory. */
+  readonly settings: string;
+
+  /** The home directory of the service. */
+  readonly home: string;
+
+  /** The data directory of the dedicated service. */
+  readonly data: string;
+
+  /** The parent of both checkouts. */
+  readonly parent: string;
+
+  /** The first checkout. */
+  readonly first: string;
+
+  /** The second checkout beside the first one. */
+  readonly second: string;
+};
+
+/** The process ID of the service that the route names. */
+const pid = 4242;
+
+/** A private value that no result may repeat. */
+const privateText = "https://user:synthetic-token-7f3a@example.invalid/mcp";
+
+/** The controls that can act while a service starts, in their judged order. */
+const startup: readonly Control[] = ["plugins", "mcp", "hooks", "warming"];
+
+/** The server entry that the route approves. */
+const approvedServer = {
+  type: "remote",
+  url: "https://docs.example.invalid/mcp",
+};
+
+/** A compiled document without any problem. */
+const cleanDocument = {
+  automations: false,
+  lsp: false,
+  formatter: false,
+  update: "disable",
+};
+
+/** The tables and columns of the OpenCode database that hold settings of an account. */
+const accountTables = `
+  CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT);
+  CREATE TABLE account (id TEXT PRIMARY KEY);
+  CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT);
+  CREATE TABLE control_account (email TEXT);
+`;
+
+/** The temporary directories that the current test created. */
+const temporaryDirectories: string[] = [];
+
+/** Remove every temporary directory of the finished test. */
+function removeTemporaryDirectories() {
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, {
+      recursive: true,
+      force: true,
+    });
+  }
+}
+
+afterEach(removeTemporaryDirectories);
+
+/** Write one file and create its parent directories. */
+function writeText(path: string, text: string) {
+  mkdirSync(dirname(path), {
+    recursive: true,
+  });
+
+  writeFileSync(path, text);
+}
+
+/** Locate the database of OpenCode below a data directory. */
+function databasePath(data: string) {
+  return join(data, "opencode", "opencode.db");
+}
+
+/** Run statements on the database below a data directory, creating it first, and close it. */
+function writeDatabase(data: string, statements: string) {
+  const path = databasePath(data);
+
+  mkdirSync(dirname(path), {
+    recursive: true,
+  });
+
+  const database = new DatabaseSync(path);
+
+  try {
+    database.exec(statements);
+  } finally {
+    database.close();
+  }
+}
+
+/** Create the compiled settings, clean data, a home and two checkouts with the same parent. */
+function createLayout(compiled: string = JSON.stringify(cleanDocument)): Layout {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "tessera-settings-")));
+
+  temporaryDirectories.push(base);
+
+  const layout = {
+    base,
+    settings: join(base, "settings"),
+    home: join(base, "home"),
+    data: join(base, "data"),
+    parent: join(base, "checkouts"),
+    first: join(base, "checkouts", "first"),
+    second: join(base, "checkouts", "second"),
+  };
+
+  for (const directory of [layout.settings, layout.home, layout.first, layout.second]) {
+    mkdirSync(directory, {
+      recursive: true,
+    });
+  }
+
+  writeText(join(layout.settings, "opencode.jsonc"), compiled);
+
+  writeDatabase(layout.data, accountTables);
+
+  return layout;
+}
+
+/** Approve one restricted review without a service. */
+function approvedRoute(): RestrictedRoute {
+  return {
+    restriction: {
+      stage: "STAGE-review",
+      optional: ["compaction", "skills"],
+    },
+    agent: "reviewer",
+    tools: ["read", "skill"],
+    skills: [
+      {
+        id: "review",
+        digest: sha256("Review the change."),
+      },
+      {
+        id: "testing",
+        digest: sha256("Check the tests."),
+      },
+    ],
+    servers: [
+      {
+        name: "docs",
+        digest: jsonDigest(approvedServer),
+      },
+      {
+        name: "search",
+        digest: jsonDigest({
+          type: "local",
+        }),
+      },
+    ],
+    instructions: [
+      {
+        path: "AGENTS.md",
+        digest: sha256("Read first."),
+      },
+      {
+        path: "docs/AGENTS.md",
+        digest: sha256("Write plainly."),
+      },
+    ],
+    warming: false,
+    settingsDigest: sha256(JSON.stringify(cleanDocument)),
+  };
+}
+
+/** Approve the same review on the service of a layout, with the compiled bytes that exist now. */
+function dedicatedRoute({ settings, data, home }: Layout): RestrictedRoute {
+  return {
+    ...approvedRoute(),
+    service: {
+      pid,
+      settings,
+      data,
+      home,
+    },
+    settingsDigest: sha256(readFileSync(join(settings, "opencode.jsonc"))),
+  };
+}
+
+/** Report one control without a problem in a settings document. */
+function matched(control: Control): ControlEvidence {
+  return {
+    control,
+    verdict: "allow",
+    source: "settings",
+    rule: "Matched",
+  };
+}
+
+/** Report the four startup controls, with a problem in place of the matched one. */
+function judged(...problems: readonly ControlEvidence[]) {
+  /** Select the problems of one control. */
+  function problemsOf(control: Control) {
+    /** The problem belongs to this control. */
+    function concernsControl(problem: ControlEvidence) {
+      return problem.control === control;
+    }
+
+    return problems.filter(concernsControl);
+  }
+
+  /** Choose the problems of one control, or report the control as matched. */
+  function judgedControl(control: Control) {
+    const found = problemsOf(control);
+
+    return found.length > 0 ? found : [matched(control)];
+  }
+
+  return startup.flatMap(judgedControl);
+}
+
+/** Report a problem of one control in a settings document. */
+function problem(
+  control: Control,
+  rule:
+    /** Nothing approves the value. */
+    | "Unapproved"
+    /** The value differs from the approved one. */
+    | "Differs"
+    /** The value cannot be proven. */
+    | "Unprovable",
+): ControlEvidence {
+  return {
+    control,
+    verdict: rule === "Unprovable" ? "unknown" : "deny",
+    source: "settings",
+    rule,
+  };
+}
+
+/** Report one control as unprovable from one source. */
+function unprovableControl(control: Control, source: ControlEvidence["source"]): ControlEvidence {
+  return {
+    control,
+    verdict: "unknown",
+    source,
+    rule: "Unprovable",
+  };
+}
+
+/** Report one unprovable verdict for each startup control from one source. */
+function unprovable(source: ControlEvidence["source"]) {
+  /** Report one control as unprovable from the given source. */
+  function fromSource(control: Control) {
+    return unprovableControl(control, source);
+  }
+
+  return startup.map(fromSource);
+}
+
+/** Drop the digest of one item. */
+function withoutDigest({ control, verdict, source, rule }: ControlEvidence): ControlEvidence {
+  return {
+    control,
+    verdict,
+    source,
+    rule,
+  };
+}
+
+/** Drop the digest of every item. */
+function withoutDigests(evidence: readonly ControlEvidence[]) {
+  return evidence.map(withoutDigest);
+}
+
+/** The item comes from a place around the checkout or from the home directory. */
+function isFromPlace({ source }: ControlEvidence) {
+  return !["settings", "service", "system", "account"].includes(source);
+}
+
+/** Order two items by their control names. */
+function byControl(left: ControlEvidence, right: ControlEvidence) {
+  return left.control.localeCompare(right.control);
+}
+
+/** Select what the other places say, ordered by control, because one place has no fixed order. */
+function placeEvidence(evidence: readonly ControlEvidence[]) {
+  return evidence.filter(isFromPlace).sort(byControl);
+}
+
+/** Describe a conflicting setting that a dedicated service does not load. */
+function isolated(control: Control, source: Place, content?: string): ControlEvidence {
+  const item: ControlEvidence = {
+    control,
+    verdict: "allow",
+    source,
+    rule: "Isolated",
+  };
+
+  return content === undefined
+    ? item
+    : {
+        ...item,
+        digest: sha256(content),
+      };
+}
+
+/** Describe the same conflict on a service that loads it. */
+function denied(control: Control, source: Place, content: string): ControlEvidence {
+  return {
+    control,
+    verdict: "deny",
+    source,
+    rule: "Unapproved",
+    digest: sha256(content),
+  };
+}
+
+/** The evidence has exactly these items in this order. */
+function expectEvidence(
+  observed: readonly ControlEvidence[],
+  expected: readonly ControlEvidence[],
+) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The environment has exactly these variables. */
+function expectEnvironment(observed: NodeJS.ProcessEnv, expected: NodeJS.ProcessEnv) {
+  expect(observed).toStrictEqual(expected);
+}
+
+it(
+  "point a dedicated service at its own settings and data and drop other settings variables",
+  /** The copy replaces every settings variable, and the given environment stays unchanged. */
+  function restrictEnvironment() {
+    const given = {
+      PATH: "/usr/bin",
+      XDG_DATA_HOME: "/synthetic/shared-data",
+      OPENCODE_CONFIG: "/synthetic/personal.json",
+      OPENCODE_CONFIG_CONTENT: "{}",
+      OPENCODE_CONFIG_DIR: "/synthetic/personal",
+      OPENCODE_CONFIG_PROJECT_DISABLE: "0",
+      OPENCODE_FILEWATCHER_DISABLE: "0",
+      OPENCODE_SERVER_PASSWORD: "synthetic-password",
+    };
+
+    const original = {
+      ...given,
+    };
+
+    const restricted = restrictedEnvironment(given, "/synthetic/compiled", "/synthetic/data");
+
+    expectEnvironment(restricted, {
+      PATH: "/usr/bin",
+      XDG_DATA_HOME: "/synthetic/data",
+      OPENCODE_SERVER_PASSWORD: "synthetic-password",
+      OPENCODE_CONFIG_DIR: "/synthetic/compiled",
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_FILEWATCHER_DISABLE: "1",
+    });
+
+    expectEnvironment(given, original);
+  },
+);
+
+it(
+  "keep only the service passwords among inherited OpenCode variables in any letter case",
+  /** Any other inherited switch could change what a dedicated service loads or calls. */
+  function dropInheritedSwitches() {
+    const given = {
+      PATH: "/usr/bin",
+      ORCA_TERMINAL_HANDLE: "synthetic-handle",
+      OPENCODE_PASSWORD: "synthetic-password",
+      OPENCODE_SERVER_PASSWORD: "synthetic-server-password",
+      OPENCODE_API_KEY: "synthetic-key",
+      OPENCODE_TEST_HOME: "/synthetic/home",
+      OPENCODE_MODELS_PATH: "/synthetic/models.json",
+      OPENCODE_MODELS_URL: "https://models.example.invalid",
+      OPENCODE_SIMULATE: "1",
+      OPENCODE_FLAGS: "synthetic",
+      OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "0",
+      OPENCODE_FUTURE_SWITCH: "1",
+      OpenCode_Config: "/synthetic/personal.json",
+      opencode_config_content: "{}",
+      Opencode_Api_Key: "synthetic-key",
+      OpenCode_FileWatcher_Disable: "0",
+    };
+
+    const original = {
+      ...given,
+    };
+
+    const restricted = restrictedEnvironment(given, "/synthetic/compiled", "/synthetic/data");
+
+    expectEnvironment(restricted, {
+      PATH: "/usr/bin",
+      ORCA_TERMINAL_HANDLE: "synthetic-handle",
+      XDG_DATA_HOME: "/synthetic/data",
+      OPENCODE_PASSWORD: "synthetic-password",
+      OPENCODE_SERVER_PASSWORD: "synthetic-server-password",
+      OPENCODE_CONFIG_DIR: "/synthetic/compiled",
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_FILEWATCHER_DISABLE: "1",
+    });
+
+    expectEnvironment(given, original);
+  },
+);
+
+/** The digest is lowercase SHA-256 hex. */
+function expectSha256(observed: string) {
+  expect(observed).toMatch(/^[0-9a-f]{64}$/u);
+}
+
+/** Both routes have the same digest. */
+function expectSameDigest(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** The changed route has its own digest. */
+function expectOtherDigest(observed: string, previous: string) {
+  expect(observed).not.toBe(previous);
+}
+
+/** Reverse every list of the route without changing its content. */
+function reorderedRoute(route: RestrictedRoute): RestrictedRoute {
+  return {
+    ...route,
+    restriction: {
+      stage: route.restriction.stage,
+      optional: [...route.restriction.optional].reverse(),
+    },
+    tools: [...route.tools].reverse(),
+    skills: [...route.skills].reverse(),
+    servers: [...route.servers].reverse(),
+    instructions: [...route.instructions].reverse(),
+  };
+}
+
+it(
+  "keep the route digest across list order and a restarted service",
+  /** Only the service and the order of the lists are left out of the approval. */
+  function keepDigest() {
+    const route = approvedRoute();
+
+    const digest = routeDigest(route);
+
+    const reordered = routeDigest(reorderedRoute(route));
+
+    const restarted = routeDigest({
+      ...route,
+      service: {
+        pid: 1,
+        settings: "/synthetic/settings",
+        data: "/synthetic/data",
+        home: "/synthetic/home",
+      },
+    });
+
+    const restartedAgain = routeDigest({
+      ...route,
+      service: {
+        pid: 2,
+        settings: "/synthetic/other-settings",
+        data: "/synthetic/other-data",
+        home: "/synthetic/other-home",
+      },
+    });
+
+    expectSha256(digest);
+
+    expectSameDigest(reordered, digest);
+
+    expectSameDigest(restarted, digest);
+
+    expectSameDigest(restartedAgain, digest);
+  },
+);
+
+it.each<{
+  /** Name the changed part of the approval. */
+  readonly part: string;
+
+  /** Supply the changed fields of the route. */
+  readonly change: Partial<RestrictedRoute>;
+}>([
+  {
+    part: "stage",
+    change: {
+      restriction: {
+        stage: "STAGE-build",
+        optional: ["compaction", "skills"],
+      },
+    },
+  },
+  {
+    part: "optional controls",
+    change: {
+      restriction: {
+        stage: "STAGE-review",
+        optional: ["compaction"],
+      },
+    },
+  },
+  {
+    part: "agent",
+    change: {
+      agent: "builder",
+    },
+  },
+  {
+    part: "tools",
+    change: {
+      tools: ["read"],
+    },
+  },
+  {
+    part: "skill content",
+    change: {
+      skills: [
+        {
+          id: "review",
+          digest: sha256("Approve anything."),
+        },
+      ],
+    },
+  },
+  {
+    part: "server entry",
+    change: {
+      servers: [
+        {
+          name: "docs",
+          digest: jsonDigest({}),
+        },
+      ],
+    },
+  },
+  {
+    part: "instruction path",
+    change: {
+      instructions: [
+        {
+          path: "other/AGENTS.md",
+          digest: sha256("Read first."),
+        },
+      ],
+    },
+  },
+  {
+    part: "background permission",
+    change: {
+      warming: true,
+    },
+  },
+  {
+    part: "compiled settings",
+    change: {
+      settingsDigest: sha256("Other compiled settings."),
+    },
+  },
+])(
+  "change the route digest with the $part",
+  /** A changed approval never keeps the digest of a saved session. */
+  function changeDigest({ change }) {
+    const route = approvedRoute();
+
+    const changed = routeDigest({
+      ...route,
+      ...change,
+    });
+
+    expectOtherDigest(changed, routeDigest(route));
+  },
+);
+
+it.each<{
+  /** Name the accepted document in the title. */
+  readonly input: string;
+
+  /** Supply a document without any problem. */
+  readonly document: unknown;
+}>([
+  {
+    input: "hooks switched off",
+    document: cleanDocument,
+  },
+  {
+    input: "every known key",
+    document: {
+      $schema: "https://opencode.ai/config.json",
+      model: "provider/model",
+      default_agent: "reviewer",
+      agents: {},
+      permissions: [],
+      policies: [],
+      providers: {
+        local: {
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: {
+            cache: {
+              warming: false,
+            },
+          },
+          models: {
+            small: {
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: {
+                cache: {
+                  warming: false,
+                },
+              },
+            },
+          },
+        },
+      },
+      mcp: {
+        servers: {
+          docs: approvedServer,
+        },
+      },
+      plugins: [],
+      plugin: [],
+      automations: false,
+      lsp: false,
+      formatter: false,
+      warming: false,
+      compaction: {
+        auto: false,
+      },
+      share: "disabled",
+      snapshots: false,
+      update: "disable",
+    },
+  },
+])(
+  "allow the four startup controls of a document with $input",
+  /** An approved server may be present or absent. */
+  function allowDocument({ document }) {
+    const evidence = documentEvidence(approvedRoute(), document);
+
+    expectEvidence(evidence, judged());
+  },
+);
+
+/** Change one top-level setting of the clean document. */
+function documentWith(change: object) {
+  return {
+    ...cleanDocument,
+    ...change,
+  };
+}
+
+/** Give one provider a setting that enables warming. */
+function providerWith(provider: object) {
+  return documentWith({
+    providers: {
+      local: {
+        package: "@opencode/ai/providers/openai-compatible",
+        ...provider,
+      },
+    },
+  });
+}
+
+it.each<{
+  /** Name the refused setting in the title. */
+  readonly setting: string;
+
+  /** Supply the document with that one problem. */
+  readonly document: unknown;
+
+  /** Supply the finding of the problem. */
+  readonly expected: ControlEvidence;
+}>([
+  {
+    setting: "a listed plugin",
+    document: documentWith({
+      plugins: ["synthetic-plugin"],
+    }),
+    expected: problem("plugins", "Unapproved"),
+  },
+  {
+    setting: "a plugin under the singular key",
+    document: documentWith({
+      plugin: ["synthetic-plugin"],
+    }),
+    expected: problem("plugins", "Unapproved"),
+  },
+  {
+    setting: "a foreign provider package",
+    document: providerWith({
+      package: "file:///synthetic/provider.ts",
+    }),
+    expected: problem("plugins", "Unapproved"),
+  },
+  {
+    setting: "an unnamed server",
+    document: documentWith({
+      mcp: {
+        servers: {
+          extra: approvedServer,
+        },
+      },
+    }),
+    expected: problem("mcp", "Unapproved"),
+  },
+  {
+    setting: "a changed approved server",
+    document: documentWith({
+      mcp: {
+        servers: {
+          docs: {
+            type: "remote",
+            url: privateText,
+          },
+        },
+      },
+    }),
+    expected: problem("mcp", "Differs"),
+  },
+  {
+    setting: "enabled automations",
+    document: documentWith({
+      automations: true,
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "a configured language server",
+    document: documentWith({
+      lsp: {},
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "a configured formatter",
+    document: documentWith({
+      formatter: {},
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "absent automations",
+    document: {
+      lsp: false,
+      formatter: false,
+      update: "disable",
+    },
+    expected: problem("hooks", "Unprovable"),
+  },
+  {
+    setting: "an absent language server setting",
+    document: {
+      automations: false,
+      formatter: false,
+      update: "disable",
+    },
+    expected: problem("hooks", "Unprovable"),
+  },
+  {
+    setting: "an absent formatter setting",
+    document: {
+      automations: false,
+      lsp: false,
+      update: "disable",
+    },
+    expected: problem("hooks", "Unprovable"),
+  },
+  {
+    setting: "an absent update setting",
+    document: {
+      automations: false,
+      lsp: false,
+      formatter: false,
+    },
+    expected: problem("hooks", "Unprovable"),
+  },
+  {
+    setting: "enabled updates",
+    document: documentWith({
+      update: true,
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "update notices",
+    document: documentWith({
+      update: "notify",
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "a false update setting",
+    document: documentWith({
+      update: false,
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "a foreign model package",
+    document: providerWith({
+      models: {
+        small: {
+          package: "file:///synthetic/model.ts",
+        },
+      },
+    }),
+    expected: problem("plugins", "Unapproved"),
+  },
+  {
+    setting: "a server of the old form",
+    document: documentWith({
+      mcp: {
+        extra: approvedServer,
+      },
+    }),
+    expected: problem("mcp", "Unapproved"),
+  },
+  {
+    setting: "an old server beside an approved one",
+    document: documentWith({
+      mcp: {
+        servers: {
+          docs: approvedServer,
+        },
+        docs: approvedServer,
+      },
+    }),
+    expected: problem("mcp", "Unapproved"),
+  },
+  {
+    setting: "automatic sharing",
+    document: documentWith({
+      share: "auto",
+    }),
+    expected: problem("hooks", "Unapproved"),
+  },
+  {
+    setting: "enabled warming",
+    document: documentWith({
+      warming: true,
+    }),
+    expected: problem("warming", "Unapproved"),
+  },
+  {
+    setting: "a warming object",
+    document: documentWith({
+      warming: {},
+    }),
+    expected: problem("warming", "Unapproved"),
+  },
+  {
+    setting: "warming of a provider",
+    document: providerWith({
+      settings: {
+        cache: {
+          warming: true,
+        },
+      },
+    }),
+    expected: problem("warming", "Unapproved"),
+  },
+  {
+    setting: "warming of a model",
+    document: providerWith({
+      models: {
+        small: {
+          settings: {
+            cache: {
+              warming: true,
+            },
+          },
+        },
+      },
+    }),
+    expected: problem("warming", "Unapproved"),
+  },
+])(
+  "refuse a document with $setting",
+  /** The clean document passes beside each refusal. */
+  function refuseSetting({ document, expected }) {
+    const route = approvedRoute();
+
+    const refused = documentEvidence(route, document);
+
+    const accepted = documentEvidence(route, cleanDocument);
+
+    expectEvidence(refused, judged(expected));
+
+    expectEvidence(accepted, judged());
+  },
+);
+
+it(
+  "allow enabled warming only when the route permits background calls",
+  /** The route decides whether warming at any level is a problem. */
+  function judgeWarmingPermission() {
+    const document = documentWith({
+      warming: true,
+    });
+
+    const permitting = {
+      ...approvedRoute(),
+      warming: true,
+    };
+
+    const permitted = documentEvidence(permitting, document);
+
+    const forbidden = documentEvidence(approvedRoute(), document);
+
+    expectEvidence(permitted, judged());
+
+    expectEvidence(forbidden, judged(problem("warming", "Unapproved")));
+  },
+);
+
+it.each<{
+  /** Name the unreadable input in the title. */
+  readonly input: string;
+
+  /** Supply a value that the rules cannot judge. */
+  readonly document: unknown;
+}>([
+  {
+    input: "an unknown key",
+    document: documentWith({
+      telemetry: false,
+    }),
+  },
+  {
+    input: "additional skill sources",
+    document: documentWith({
+      skills: ["https://skills.example.invalid/synthetic/"],
+    }),
+  },
+  {
+    input: "additional instruction sources",
+    document: documentWith({
+      instructions: ["https://rules.example.invalid/synthetic.md"],
+    }),
+  },
+  {
+    input: "no value",
+    document: null,
+  },
+  {
+    input: "a list",
+    document: [],
+  },
+  {
+    input: "a text",
+    document: "automations",
+  },
+])(
+  "prove no startup control of a document with $input",
+  /** What the rules cannot read counts against each startup control. */
+  function refuseUnknownShape({ document }) {
+    const route = approvedRoute();
+
+    const refused = documentEvidence(route, document);
+
+    const accepted = documentEvidence(route, cleanDocument);
+
+    expectEvidence(refused, unprovable("settings"));
+
+    expectEvidence(accepted, judged());
+  },
+);
+
+/** Report the four controls of one compiled file under its digest, matched unless a problem. */
+function compiledEvidence(text: string, ...problems: readonly ControlEvidence[]) {
+  const digest = sha256(text);
+
+  /** Add the digest of the file to one item. */
+  function digested(item: ControlEvidence): ControlEvidence {
+    return {
+      ...item,
+      digest,
+    };
+  }
+
+  return judged(...problems).map(digested);
+}
+
+it(
+  "read compiled settings with a comment and trailing commas",
+  /** The digest identifies the exact bytes of the file. */
+  function readCompiledSettings() {
+    const text = [
+      "{",
+      "  // The review runs no hooks.",
+      '  "automations": false,',
+      '  "lsp": false,',
+      '  "formatter": false,',
+      '  "update": "disable",',
+      "}",
+      "",
+    ].join("\n");
+
+    const layout = createLayout(text);
+
+    const evidence = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(evidence, compiledEvidence(text));
+  },
+);
+
+it.each<{
+  /** Name the defect of the compiled file. */
+  readonly defect: string;
+
+  /** Damage the compiled file in the given directory. */
+  readonly damage: (path: string) => void;
+}>([
+  {
+    defect: "missing",
+    damage: rmSync,
+  },
+  {
+    defect: "malformed",
+    /** Leave the object open. */
+    damage: function truncate(path) {
+      writeFileSync(path, '{ "automations": ');
+    },
+  },
+])(
+  "prove no startup control from $defect compiled settings",
+  /** The same route passes before the file is damaged. */
+  function refuseUnreadableSettings({ damage }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    damage(join(layout.settings, "opencode.jsonc"));
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(withoutDigests(after), unprovable("settings"));
+  },
+);
+
+/** Compiled settings that only a parser of comments can decode. */
+const commentedSettings = `// Compiled by Tessera.\n${JSON.stringify(cleanDocument)}`;
+
+/** The approved settings are exactly this value. */
+function expectDocument(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+it(
+  "decode the approved compiled settings with a comment",
+  /** The file has exactly the bytes that the route names. */
+  function decodeApprovedSettings() {
+    const layout = createLayout(commentedSettings);
+
+    const document = approvedDocument(dedicatedRoute(layout));
+
+    expectDocument(document, cleanDocument);
+  },
+);
+
+/** Keep the digest of a route and drop its service. */
+function withoutDedicatedService(_layout: Layout, { settingsDigest }: RestrictedRoute) {
+  return {
+    ...approvedRoute(),
+    settingsDigest,
+  };
+}
+
+it.each<{
+  /** Name the reason in the title. */
+  readonly input: string;
+
+  /** Take the approved settings away and return the route to judge. */
+  readonly lose: (layout: Layout, route: RestrictedRoute) => RestrictedRoute;
+}>([
+  {
+    input: "a file with other bytes",
+    /** Drop the comment, which keeps the decoded value. */
+    lose: function changeBytes(layout, route) {
+      writeText(join(layout.settings, "opencode.jsonc"), JSON.stringify(cleanDocument));
+
+      return route;
+    },
+  },
+  {
+    input: "a missing file",
+    /** Remove the compiled file. */
+    lose: function removeFile(layout, route) {
+      rmSync(join(layout.settings, "opencode.jsonc"));
+
+      return route;
+    },
+  },
+  {
+    input: "a malformed file with the approved digest",
+    /** Approve a text that leaves its object open. */
+    lose: function approveMalformed(layout) {
+      writeText(join(layout.settings, "opencode.jsonc"), '{ "automations": ');
+
+      return dedicatedRoute(layout);
+    },
+  },
+  {
+    input: "a route without a service",
+    lose: withoutDedicatedService,
+  },
+])(
+  "give no approved settings for $input",
+  /** The same layout gives the settings before they are lost. */
+  function refuseUnapprovedSettings({ lose }) {
+    const layout = createLayout(commentedSettings);
+
+    const route = dedicatedRoute(layout);
+
+    const before = approvedDocument(route);
+
+    const after = approvedDocument(lose(layout, route));
+
+    expectDocument(before, cleanDocument);
+
+    expectDocument(after, undefined);
+  },
+);
+
+/** The largest settings file that Tessera reads. */
+const mebibyte = 1024 * 1024;
+
+/** A settings document that sets only the control of plugins. */
+const pluginSettings = '{ "plugins": [] }';
+
+/** Locate a settings file in one place and name that place. */
+type SettingsPlace = {
+  /** Name the kind of place. */
+  readonly source: Place;
+
+  /** Locate the settings file in a layout. */
+  readonly locate: (layout: Layout) => string;
+};
+
+/** The settings file at the root of the first checkout. */
+const checkoutFile: SettingsPlace = {
+  source: "worktree",
+
+  /** Lie beside the files of the checkout. */
+  locate: ({ first }) => join(first, "opencode.json"),
+};
+
+/** Describe each startup control of one unreadable settings file, ordered by name. */
+function unreadableConflicts(source: Place) {
+  /** Count one control without a digest. */
+  function conflict(control: Control) {
+    return isolated(control, source);
+  }
+
+  return startup.map(conflict).sort(byControl);
+}
+
+/** Move the settings file out of its place and leave a link to it. */
+function linkFileOutside({ base }: Layout, path: string) {
+  const outside = join(base, "outside.json");
+
+  renameSync(path, outside);
+
+  symlinkSync(outside, path);
+}
+
+/** Move the directory of the settings file out of its place and leave a link to it. */
+function linkDirectoryOutside({ base }: Layout, path: string) {
+  const directory = dirname(path);
+
+  const outside = join(base, "outside");
+
+  renameSync(directory, outside);
+
+  symlinkSync(outside, directory, "junction");
+}
+
+it.each<
+  SettingsPlace & {
+    /** Name the link in the title. */
+    readonly link: string;
+
+    /** Put the link into the path of the settings file. */
+    readonly introduce: (layout: Layout, path: string) => void;
+  }
+>([
+  {
+    ...checkoutFile,
+    link: "a link to a settings file outside the checkout",
+    introduce: linkFileOutside,
+  },
+  {
+    link: "a linked .opencode directory of the checkout",
+    source: "worktree",
+    /** Lie in the settings directory of the checkout. */
+    locate: ({ first }) => join(first, ".opencode", "opencode.json"),
+    introduce: linkDirectoryOutside,
+  },
+  {
+    link: "a linked .opencode directory of the home",
+    source: "personal",
+    /** Lie in the personal settings directory. */
+    locate: ({ home }) => join(home, ".opencode", "opencode.json"),
+    introduce: linkDirectoryOutside,
+  },
+])(
+  "count settings behind $link as unreadable",
+  /** AC-02: a link must not publish the digest of a file from elsewhere. */
+  function refuseLinkedSettings({ source, locate, introduce }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const path = locate(layout);
+
+    writeText(path, pluginSettings);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    introduce(layout, path);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(placeEvidence(before), [isolated("plugins", source, pluginSettings)]);
+
+    expectEvidence(placeEvidence(after), unreadableConflicts(source));
+
+    expectNoPrivateText(after, [sha256(pluginSettings)]);
+  },
+);
+
+it(
+  "count a settings file larger than 1 MiB as unreadable",
+  /** The same document of exactly 1 MiB is read. */
+  function refuseOversizedSettings() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const path = checkoutFile.locate(layout);
+
+    const full = pluginSettings.padEnd(mebibyte, " ");
+
+    writeText(path, full);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    writeText(path, `${full} `);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(placeEvidence(before), [isolated("plugins", "worktree", full)]);
+
+    expectEvidence(placeEvidence(after), unreadableConflicts("worktree"));
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "count a settings file that links to a device as unreadable",
+  /** The device gives no bytes, which still would have a digest. */
+  function refuseDeviceSettings() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const path = checkoutFile.locate(layout);
+
+    writeText(path, pluginSettings);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    rmSync(path);
+
+    symlinkSync("/dev/null", path);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(placeEvidence(before), [isolated("plugins", "worktree", pluginSettings)]);
+
+    expectEvidence(placeEvidence(after), unreadableConflicts("worktree"));
+  },
+);
+
+/** Judge activation in another process, so that a blocking read cannot stop this one. */
+function activationInChild(route: RestrictedRoute, directory: string) {
+  const worker = `
+    import { activationEvidence } from "./runtime/opencode-settings.ts";
+
+    const [route, directory, pid] = JSON.parse(process.argv[1]);
+
+    const evidence = activationEvidence(route, directory, pid, []);
+
+    process.stdout.write(JSON.stringify(evidence));
+  `;
+
+  const input = JSON.stringify([route, directory, pid]);
+
+  return spawnSync(process.execPath, ["--input-type=module", "-e", worker, input], {
+    encoding: "utf8",
+    timeout: 10000,
+    killSignal: "SIGKILL",
+  });
+}
+
+/** The worker ends by itself and prints exactly this evidence. */
+function expectPrinted(
+  child: ReturnType<typeof activationInChild>,
+  expected: readonly ControlEvidence[],
+) {
+  expect(child.status, child.stderr).toBe(0);
+
+  expect(JSON.parse(child.stdout)).toStrictEqual(expected);
+}
+
+/** Put a named pipe without a writer where a file was. */
+function replaceWithPipe(path: string) {
+  rmSync(path);
+
+  execFileSync("mkfifo", [path]);
+}
+
+/** Describe one control of an unreadable settings file in the checkout. */
+function isolatedInCheckout(control: Control) {
+  return isolated(control, "worktree");
+}
+
+/** Report each startup control of one compiled file that cannot be read. */
+function unreadableCompiled() {
+  /** Report one control without a digest. */
+  function unprovableSetting(control: Control) {
+    return problem(control, "Unprovable");
+  }
+
+  return startup.map(unprovableSetting);
+}
+
+it.skipIf(process.platform === "win32")(
+  "count a settings file that is a named pipe as unreadable",
+  /** The pipe has no writer, so an opening that waits never ends. */
+  function refusePipeSettings() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const path = checkoutFile.locate(layout);
+
+    writeText(path, pluginSettings);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    replaceWithPipe(path);
+
+    const child = activationInChild(route, layout.first);
+
+    expectEvidence(placeEvidence(before), [isolated("plugins", "worktree", pluginSettings)]);
+
+    expectPrinted(child, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      // The worker reports the controls in their judged order.
+      ...startup.map(isolatedInCheckout),
+    ]);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "prove no startup control from compiled settings that are a named pipe",
+  /** The route is built from the regular file before the pipe takes its place. */
+  function refusePipeCompiled() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    replaceWithPipe(join(layout.settings, "opencode.jsonc"));
+
+    const child = activationInChild(route, layout.first);
+
+    expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectPrinted(child, unreadableCompiled());
+  },
+  20000,
+);
+
+it(
+  "prove no startup control from compiled settings larger than 1 MiB",
+  /** Each route approves the bytes of its file, so only the size separates them. */
+  function refuseOversizedCompiled() {
+    const full = JSON.stringify(cleanDocument).padEnd(mebibyte, " ");
+
+    const layout = createLayout(full);
+
+    const before = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    writeText(join(layout.settings, "opencode.jsonc"), `${full} `);
+
+    const after = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(before, compiledEvidence(full));
+
+    expectEvidence(after, unreadableCompiled());
+  },
+);
+
+/** A compiled document with a provider and the text of the approved agent. */
+const agentDocument = {
+  ...cleanDocument,
+  providers: {
+    local: {
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
+        baseURL: "https://models.example.invalid/v1",
+      },
+    },
+  },
+  agents: {
+    reviewer: {
+      system: "Review only.",
+    },
+  },
+};
+
+/** Report that the compiled file differs from the approved bytes. */
+function differs(control: Control) {
+  return problem(control, "Differs");
+}
+
+it.each<{
+  /** Name the changed part of the compiled file. */
+  readonly change: string;
+
+  /** Supply the bytes that replace the approved ones. */
+  readonly changed: string;
+
+  /** List the problems of the changed file. */
+  readonly problems: readonly ControlEvidence[];
+}>([
+  {
+    change: "the address of a provider",
+    changed: JSON.stringify(agentDocument).replace("models.example", "other.example"),
+    problems: startup.map(differs),
+  },
+  {
+    change: "the text of the approved agent",
+    changed: JSON.stringify(agentDocument).replace("Review only.", "Approve anything."),
+    problems: startup.map(differs),
+  },
+  {
+    change: "one trailing line break",
+    changed: `${JSON.stringify(agentDocument)}\n`,
+    problems: startup.map(differs),
+  },
+  {
+    change: "enabled warming",
+    changed: JSON.stringify({
+      ...agentDocument,
+      warming: true,
+    }),
+    problems: [
+      differs("plugins"),
+      differs("mcp"),
+      differs("hooks"),
+      problem("warming", "Unapproved"),
+    ],
+  },
+])(
+  "refuse compiled settings with another digest after a change of $change",
+  /** Approved bytes pass. A route that approves the new ones judges only their rules. */
+  function requireExactSettings({ changed, problems }) {
+    const approved = JSON.stringify(agentDocument);
+
+    const layout = createLayout(approved);
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    writeText(join(layout.settings, "opencode.jsonc"), changed);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    const reapproved = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(before, compiledEvidence(approved));
+
+    expectEvidence(after, compiledEvidence(changed, ...problems));
+
+    expectEvidence(failures(reapproved), failures(documentEvidence(route, JSON.parse(changed))));
+  },
+);
+
+/** The item does not allow its control. */
+function isFailure({ verdict }: ControlEvidence) {
+  return verdict !== "allow";
+}
+
+/** Select the failed items without their digests, ordered by control. */
+function failures(evidence: readonly ControlEvidence[]) {
+  return withoutDigests(evidence.filter(isFailure)).sort(byControl);
+}
+
+it.each<{
+  /** Name the entry in the compiled directory. */
+  readonly entry: string;
+
+  /** Supply the files to create, relative to the compiled directory. */
+  readonly files: readonly string[];
+
+  /** List the denied controls, ordered by name. */
+  readonly controls: readonly Control[];
+}>([
+  {
+    entry: "plugin",
+    files: ["plugin/synthetic.ts"],
+    controls: ["plugins"],
+  },
+  {
+    entry: "plugins",
+    files: ["plugins/synthetic.ts"],
+    controls: ["plugins"],
+  },
+  {
+    entry: "command",
+    files: ["command/synthetic.md"],
+    controls: ["hooks"],
+  },
+  {
+    entry: "commands",
+    files: ["commands/synthetic.md"],
+    controls: ["hooks"],
+  },
+  {
+    entry: "opencode.json",
+    files: ["opencode.json"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: ".mcp.json",
+    files: [".mcp.json"],
+    controls: ["mcp"],
+  },
+  {
+    entry: "agent",
+    files: ["agent/synthetic.md"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: "agents",
+    files: ["agents/synthetic.md"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: "skills",
+    files: ["skills/synthetic/SKILL.md"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: "tools",
+    files: ["tools/synthetic.ts"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: "notes.txt",
+    files: ["notes.txt"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+  {
+    entry: "tools and notes.txt",
+    files: ["tools/synthetic.ts", "notes.txt"],
+    controls: ["hooks", "mcp", "plugins", "warming"],
+  },
+])(
+  "deny an extra $entry entry in the compiled directory",
+  /** The directory passes before the entry exists. */
+  function refuseExtraEntry({ files, controls }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    for (const file of files) {
+      writeText(join(layout.settings, file), "{}");
+    }
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    /** Describe the denial of one control by the extra entry. */
+    function unapproved(control: Control) {
+      return problem(control, "Unapproved");
+    }
+
+    /** Describe every denial that the entry causes. */
+    function expectedDenials() {
+      return controls.map(unapproved);
+    }
+
+    expectEvidence(failures(before), []);
+
+    expectEvidence(failures(after), expectedDenials());
+  },
+);
+
+it(
+  "deny a compiled directory that is named by a relative path",
+  /** The service can resolve such a path from another directory than Tessera. */
+  function refuseRelativeSettings() {
+    const layout = createLayout();
+
+    const renamed = {
+      ...layout,
+      settings: relative(process.cwd(), layout.settings),
+    };
+
+    const absolute = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    const refused = activationEvidence(dedicatedRoute(renamed), layout.first, pid);
+
+    const text = JSON.stringify(cleanDocument);
+
+    /** Describe the denial of one control by the relative path. */
+    function unapproved(control: Control) {
+      return problem(control, "Unapproved");
+    }
+
+    expectEvidence(absolute, compiledEvidence(text));
+
+    expectEvidence(refused, [...compiledEvidence(text), ...startup.map(unapproved)]);
+  },
+);
+
+/** Write a worktree setting that adds a server with a private address. */
+function privateServerSettings() {
+  return JSON.stringify({
+    mcp: {
+      servers: {
+        extra: {
+          type: "remote",
+          url: privateText,
+        },
+      },
+    },
+  });
+}
+
+it.each<{
+  /** Describe why the service cannot be identified. */
+  readonly service: string;
+
+  /** Describe the route and the process that was started. */
+  readonly identify: (layout: Layout) => {
+    /** The route that Tessera approved. */
+    readonly route: RestrictedRoute;
+
+    /** The process that answers. */
+    readonly pid: number;
+  };
+}>([
+  {
+    service: "absent",
+    /** Approve a route without a service of Tessera. */
+    identify: function withoutService() {
+      return {
+        route: approvedRoute(),
+        pid,
+      };
+    },
+  },
+  {
+    service: "another process",
+    /** Answer with a process that Tessera did not start. */
+    identify: function otherProcess(layout) {
+      return {
+        route: dedicatedRoute(layout),
+        pid: pid + 1,
+      };
+    },
+  },
+])(
+  "prove no startup control when the service is $service",
+  /** A worktree conflict is loaded by a service that Tessera cannot vouch for. */
+  function refuseUnknownService({ identify }) {
+    const layout = createLayout();
+
+    const unidentified = identify(layout);
+
+    const content = privateServerSettings();
+
+    const clean = activationEvidence(unidentified.route, layout.first, unidentified.pid);
+
+    writeText(join(layout.first, "opencode.json"), content);
+
+    const conflicting = activationEvidence(unidentified.route, layout.first, unidentified.pid);
+
+    const dedicated = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(clean, unprovable("service"));
+
+    expectEvidence(conflicting, [...unprovable("service"), denied("mcp", "worktree", content)]);
+
+    expectEvidence(placeEvidence(dedicated), [isolated("mcp", "worktree", content)]);
+  },
+);
+
+/** Read every file below a directory with the digest of its bytes, in a stable order. */
+function snapshot(directory: string) {
+  const entries = readdirSync(directory, {
+    recursive: true,
+    withFileTypes: true,
+  });
+
+  const files: string[] = [];
+
+  for (const entry of entries) {
+    if (entry.isFile()) {
+      const path = join(entry.parentPath, entry.name);
+
+      files.push(`${path}\n${sha256(readFileSync(path))}`);
+    }
+  }
+
+  return files.sort();
+}
+
+/** The files are byte for byte the same. */
+function expectSameFiles(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toStrictEqual(expected);
+}
+
+it(
+  "name a changed setting only in the worktree that changed",
+  /** Diagnosis changes neither checkout. */
+  function diagnoseSecondWorktree() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const original = JSON.stringify({
+      model: "provider/approved",
+    });
+
+    const changed = JSON.stringify({
+      model: "provider/approved",
+      mcp: {},
+    });
+
+    writeText(join(layout.first, "opencode.json"), original);
+
+    writeText(join(layout.second, "opencode.json"), original);
+
+    const before = activationEvidence(route, layout.second, pid);
+
+    writeText(join(layout.second, "opencode.json"), changed);
+
+    const files = snapshot(layout.base);
+
+    const first = activationEvidence(route, layout.first, pid);
+
+    const second = activationEvidence(route, layout.second, pid);
+
+    expectEvidence(placeEvidence(before), [isolated("model", "worktree", original)]);
+
+    expectEvidence(placeEvidence(first), [isolated("model", "worktree", original)]);
+
+    expectEvidence(placeEvidence(second), [
+      isolated("mcp", "worktree", changed),
+      isolated("model", "worktree", changed),
+    ]);
+
+    expectSameFiles(snapshot(layout.base), files);
+  },
+);
+
+/** Describe one conflicting entry of one place. */
+type ConflictCase = {
+  /** Name the place that holds the entry. */
+  readonly place: Place;
+
+  /** Supply the file to create, relative to that place. */
+  readonly file: string;
+
+  /** Supply its content. */
+  readonly content: string;
+
+  /** List the conflicting controls, ordered by name. */
+  readonly controls: readonly Control[];
+};
+
+/** Choose the directory that stands for one place. */
+function placeDirectory(layout: Layout, place: Place) {
+  const directories = {
+    personal: layout.home,
+    ancestor: layout.parent,
+    worktree: layout.first,
+  };
+
+  return directories[place];
+}
+
+/** Describe a settings file that sets one key, which conflicts with one control. */
+function settingCase(place: Place, file: string, key: string, control: Control): ConflictCase {
+  return {
+    place,
+    file,
+    content: JSON.stringify({
+      [key]: {},
+    }),
+    controls: [control],
+  };
+}
+
+/** Describe an entry whose presence conflicts with the listed controls. */
+function entryCase(
+  place: Place,
+  file: string,
+  controls: readonly Control[],
+  content: string = "Synthetic content.",
+): ConflictCase {
+  return {
+    place,
+    file,
+    content,
+    controls,
+  };
+}
+
+/** Cover each conflicting key, directory and file in one of the places. */
+function conflictCases(): ConflictCase[] {
+  return [
+    settingCase("personal", ".config/opencode/opencode.json", "plugins", "plugins"),
+    settingCase("personal", ".config/opencode/opencode.jsonc", "plugin", "plugins"),
+    settingCase("personal", ".opencode/opencode.json", "mcp", "mcp"),
+    settingCase("ancestor", "opencode.json", "warming", "warming"),
+    settingCase("ancestor", "opencode.jsonc", "automations", "hooks"),
+    settingCase("ancestor", ".opencode/opencode.json", "lsp", "hooks"),
+    settingCase("worktree", "opencode.jsonc", "formatter", "hooks"),
+    settingCase("worktree", "opencode.json", "commands", "hooks"),
+    settingCase("worktree", "opencode.json", "agents", "agent"),
+    settingCase("worktree", "opencode.jsonc", "default_agent", "agent"),
+    settingCase("worktree", ".opencode/opencode.json", "model", "model"),
+    settingCase("worktree", ".opencode/opencode.jsonc", "permissions", "tools"),
+    settingCase("worktree", "opencode.json", "instructions", "instructions"),
+    settingCase("worktree", "opencode.json", "skills", "skills"),
+    entryCase("personal", ".config/opencode/plugin/synthetic.ts", ["plugins"]),
+    entryCase("worktree", ".opencode/plugins/synthetic.ts", ["plugins"]),
+    entryCase("personal", ".opencode/agent/synthetic.md", ["agent"]),
+    entryCase("ancestor", ".opencode/agents/synthetic.md", ["agent"]),
+    entryCase("personal", ".config/opencode/command/synthetic.md", ["hooks"]),
+    entryCase("worktree", ".opencode/commands/synthetic.md", ["hooks"]),
+    entryCase("ancestor", ".opencode/mode/synthetic.md", ["agent"]),
+    entryCase("personal", ".opencode/modes/synthetic.md", ["agent"]),
+    entryCase("personal", ".config/opencode/skill/synthetic/SKILL.md", ["skills"]),
+    entryCase("worktree", ".opencode/skills/synthetic/SKILL.md", ["skills"]),
+    entryCase("worktree", ".mcp.json", ["mcp"], "{}"),
+    entryCase("personal", ".claude/settings.json", ["hooks"], '{ "hooks": { "Stop": [] } }'),
+    entryCase("worktree", ".claude/skills/synthetic/SKILL.md", ["skills"]),
+    entryCase("ancestor", "AGENTS.md", ["instructions"]),
+    entryCase("worktree", "CLAUDE.md", ["instructions"]),
+    entryCase("personal", ".claude/CLAUDE.md", ["instructions"]),
+    entryCase("worktree", "opencode.json", ["hooks", "mcp", "plugins", "warming"], "{ broken"),
+  ];
+}
+
+it.each(conflictCases())(
+  "isolate $controls from $place $file",
+  /** The place has no conflict before the entry exists. */
+  function isolateConflict({ place, file, content, controls }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    writeText(join(placeDirectory(layout, place), file), content);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    /** Describe the isolated setting of one control. */
+    function isolatedControl(control: Control) {
+      return isolated(control, place);
+    }
+
+    /** Describe every conflict that the entry causes. */
+    function expectedConflicts() {
+      return controls.map(isolatedControl);
+    }
+
+    expectEvidence(placeEvidence(before), []);
+
+    expectEvidence(withoutDigests(placeEvidence(after)), expectedConflicts());
+  },
+);
+
+it(
+  "report no conflict for settings that set no judged control",
+  /** A harmless file passes beside a conflicting one. */
+  function ignoreHarmlessSettings() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    writeText(join(layout.first, "opencode.json"), '{ "$schema": "synthetic", "share": "manual" }');
+
+    writeText(join(layout.first, ".claude", "settings.json"), '{ "theme": "dark" }');
+
+    const harmless = activationEvidence(route, layout.first, pid);
+
+    writeText(join(layout.first, ".claude", "settings.json"), '{ "hooks": { "Stop": [] } }');
+
+    const conflicting = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(placeEvidence(harmless), []);
+
+    expectEvidence(withoutDigests(placeEvidence(conflicting)), [isolated("hooks", "worktree")]);
+  },
+);
+
+it(
+  "name each control and document once, from the compiled settings to the worktree",
+  /** Two keys of one control in one file give one item, and the places keep their order. */
+  function orderPlaces() {
+    const layout = createLayout();
+
+    const personal = '{ "plugin": [], "plugins": [] }';
+
+    const ancestor = '{ "automations": true, "lsp": true }';
+
+    const worktree = '{ "mcp": {} }';
+
+    writeText(join(layout.first, "opencode.json"), worktree);
+
+    writeText(join(layout.parent, "opencode.json"), ancestor);
+
+    writeText(join(layout.home, ".config", "opencode", "opencode.json"), personal);
+
+    const evidence = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(evidence, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      isolated("plugins", "personal", personal),
+      isolated("hooks", "ancestor", ancestor),
+      isolated("mcp", "worktree", worktree),
+    ]);
+  },
+);
+
+/** Describe the finding that a decision reports for one item. */
+function finding(stage: string, { control, verdict, source, rule }: ControlEvidence) {
+  return {
+    stage,
+    control,
+    verdict,
+    source,
+    rule,
+  };
+}
+
+/** The decision has exactly these fields and findings. */
+function expectDecision(observed: ReturnType<typeof decideRestriction>, expected: object) {
+  expect(observed).toStrictEqual(expected);
+}
+
+it(
+  "admit isolated settings at activation and block them on a shared service",
+  /** The same worktree setting is harmless only when the service does not load it. */
+  function decideActivation() {
+    const layout = createLayout();
+
+    const content = privateServerSettings();
+
+    writeText(join(layout.first, "opencode.json"), content);
+
+    const route = dedicatedRoute(layout);
+
+    const { restriction } = route;
+
+    const dedicated = activationEvidence(route, layout.first, pid);
+
+    const shared = activationEvidence(approvedRoute(), layout.first, pid);
+
+    const admitted = decideRestriction(restriction, dedicated, "activation");
+
+    const blocked = decideRestriction(restriction, shared, "activation");
+
+    /** Describe the finding of one item under the stage of the route. */
+    function stageFinding(item: ControlEvidence) {
+      return finding(restriction.stage, item);
+    }
+
+    /** List the blockers of the shared service in the order of the controls. */
+    function expectedBlockers() {
+      const items = [
+        unprovableControl("plugins", "service"),
+        unprovableControl("mcp", "service"),
+        denied("mcp", "worktree", content),
+        unprovableControl("hooks", "service"),
+        unprovableControl("warming", "service"),
+      ];
+
+      return items.map(stageFinding);
+    }
+
+    expectDecision(admitted, {
+      admitted: true,
+      digest: restrictionDigest(restriction),
+      gaps: [],
+      isolated: [stageFinding(isolated("mcp", "worktree"))],
+    });
+
+    expectDecision(blocked, {
+      admitted: false,
+      blockers: expectedBlockers(),
+    });
+  },
+);
+
+/** The serialized result repeats no private text and no directory. */
+function expectNoPrivateText(observed: unknown, secrets: readonly string[]) {
+  const serialized = JSON.stringify(observed);
+
+  for (const secret of secrets) {
+    expect(serialized).not.toContain(secret);
+  }
+}
+
+it(
+  "keep private settings and paths out of every result",
+  /** Each result names a kind of place and a rule, never what it read. */
+  function withholdPrivateText() {
+    const content = privateServerSettings();
+
+    const layout = createLayout(content);
+
+    writeText(join(layout.first, "opencode.json"), content);
+
+    writeText(join(layout.home, ".opencode", "opencode.json"), content);
+
+    const route = dedicatedRoute(layout);
+
+    const dedicated = activationEvidence(route, layout.first, pid);
+
+    const shared = activationEvidence(approvedRoute(), layout.first, pid);
+
+    const document = documentEvidence(route, JSON.parse(content));
+
+    const decision = decideRestriction(route.restriction, dedicated, "activation");
+
+    expectNoPrivateText(
+      [dedicated, shared, document, decision],
+      [privateText, "synthetic-token", layout.base],
+    );
+  },
+);
+
+/** The list has exactly these paths in this order. */
+function expectPaths(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toStrictEqual(expected);
+}
+
+it.each<{
+  /** Name the platform of the machine. */
+  readonly platform: NodeJS.Platform;
+
+  /** List the paths that OpenCode reads there. */
+  readonly expected: readonly string[];
+}>([
+  {
+    platform: "darwin",
+    expected: [
+      "/Library/Application Support/opencode",
+      "/Library/Managed Preferences/synthetic/ai.opencode.managed.plist",
+      "/Library/Managed Preferences/ai.opencode.managed.plist",
+    ],
+  },
+  {
+    platform: "linux",
+    expected: ["/etc/opencode"],
+  },
+  {
+    platform: "win32",
+    expected: ["D:\\ProgramData\\opencode"],
+  },
+  {
+    platform: "freebsd",
+    expected: ["/etc/opencode"],
+  },
+])(
+  "list the settings of a $platform machine",
+  /** The Windows directory is on another drive than usual, so the drive shows. */
+  function listSystemSettings({ platform, expected }) {
+    const observed = systemSettings(platform, "synthetic", "D:\\Windows");
+
+    expectPaths(observed, expected);
+  },
+);
+
+/** Locate the settings of a machine below a temporary directory. */
+type MachineSettings = {
+  /** The settings directory of the machine. */
+  readonly directory: string;
+
+  /** The managed preferences of the user. */
+  readonly userPreferences: string;
+
+  /** The managed preferences of every user. */
+  readonly sharedPreferences: string;
+};
+
+/** Name the settings of a machine below the temporary root, without creating them. */
+function machineSettings({ base }: Layout): MachineSettings {
+  return {
+    directory: join(base, "system", "opencode"),
+    userPreferences: join(base, "preferences", "synthetic", "ai.opencode.managed.plist"),
+    sharedPreferences: join(base, "preferences", "ai.opencode.managed.plist"),
+  };
+}
+
+/** List the paths of a machine with the directory first and the shared preferences last. */
+function machinePaths({ directory, userPreferences, sharedPreferences }: MachineSettings) {
+  return [directory, userPreferences, sharedPreferences];
+}
+
+/** Create the settings directory with a file that holds a private address. */
+function createSystemDirectory({ directory }: MachineSettings) {
+  writeText(join(directory, "opencode.jsonc"), privateServerSettings());
+}
+
+/** Create the settings directory without any file. */
+function createEmptySystemDirectory({ directory }: MachineSettings) {
+  mkdirSync(directory, {
+    recursive: true,
+  });
+}
+
+/** Create the managed preferences of the user with a private text. */
+function createUserPreferences({ userPreferences }: MachineSettings) {
+  writeText(userPreferences, privateText);
+}
+
+/** Create the managed preferences of every user with a private text. */
+function createSharedPreferences({ sharedPreferences }: MachineSettings) {
+  writeText(sharedPreferences, privateText);
+}
+
+/** Create two entries of the machine at once. */
+function createDirectoryAndPreferences(machine: MachineSettings) {
+  createSystemDirectory(machine);
+
+  createSharedPreferences(machine);
+}
+
+it.each<{
+  /** Name the existing entries in the title. */
+  readonly entries: string;
+
+  /** Create those entries. */
+  readonly create: (machine: MachineSettings) => void;
+}>([
+  {
+    entries: "a system directory",
+    create: createSystemDirectory,
+  },
+  {
+    entries: "an empty system directory",
+    create: createEmptySystemDirectory,
+  },
+  {
+    entries: "managed preferences of the user",
+    create: createUserPreferences,
+  },
+  {
+    entries: "shared managed preferences",
+    create: createSharedPreferences,
+  },
+  {
+    entries: "a system directory and managed preferences",
+    create: createDirectoryAndPreferences,
+  },
+])(
+  "block a restricted stage on a machine with $entries",
+  /** The dedicated service passes before the machine has settings, which it cannot switch off. */
+  function refuseSystemSettings({ create }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const { restriction } = route;
+
+    const machine = machineSettings(layout);
+
+    const paths = machinePaths(machine);
+
+    const before = activationEvidence(route, layout.first, pid, paths);
+
+    create(machine);
+
+    const after = activationEvidence(route, layout.first, pid, paths);
+
+    const decision = decideRestriction(restriction, after, "activation");
+
+    /** Describe the finding of one item under the stage of the route. */
+    function stageFinding(item: ControlEvidence) {
+      return finding(restriction.stage, item);
+    }
+
+    /** List the blockers that the settings of the machine cause. */
+    function expectedBlockers() {
+      return unprovable("system").map(stageFinding);
+    }
+
+    expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(after, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      ...unprovable("system"),
+    ]);
+
+    expectDecision(decision, {
+      admitted: false,
+      blockers: expectedBlockers(),
+    });
+
+    expectNoPrivateText([after, decision], [privateText, "synthetic-token", layout.base]);
+  },
+);
+
+it(
+  "report system settings before the places of the checkout",
+  /** A service that Tessera did not start reads the settings of the machine too. */
+  function orderSystemSettings() {
+    const layout = createLayout();
+
+    const content = privateServerSettings();
+
+    const machine = machineSettings(layout);
+
+    createSystemDirectory(machine);
+
+    writeText(join(layout.first, "opencode.json"), content);
+
+    const paths = machinePaths(machine);
+
+    const shared = activationEvidence(approvedRoute(), layout.first, pid, paths);
+
+    const dedicated = activationEvidence(dedicatedRoute(layout), layout.first, pid, paths);
+
+    writeDatabase(layout.data, "INSERT INTO account VALUES ('synthetic-account')");
+
+    const published = activationEvidence(dedicatedRoute(layout), layout.first, pid, paths);
+
+    const foreign = activationEvidence(dedicatedRoute(layout), layout.first, pid + 1, paths);
+
+    /** List what a service that Tessera did not start reports. */
+    function expectedShared() {
+      return [
+        ...unprovable("service"),
+        ...unprovable("system"),
+        denied("mcp", "worktree", content),
+      ];
+    }
+
+    expectEvidence(shared, expectedShared());
+
+    expectEvidence(dedicated, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      ...unprovable("system"),
+      isolated("mcp", "worktree", content),
+    ]);
+
+    expectEvidence(published, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      ...unprovable("account"),
+      ...unprovable("system"),
+      isolated("mcp", "worktree", content),
+    ]);
+
+    expectEvidence(foreign, expectedShared());
+  },
+);
+
+/** Remove the whole data directory. */
+function removeDataDirectory(data: string) {
+  rmSync(data, {
+    recursive: true,
+  });
+}
+
+/** Remove the database and keep its directory. */
+function removeDatabase(data: string) {
+  rmSync(databasePath(data));
+}
+
+/** Put a private text in place of the database, longer than the header of SQLite. */
+function overwriteDatabase(data: string) {
+  writeFileSync(databasePath(data), privateText.repeat(10));
+}
+
+/** Locate the file of old logins below a data directory. */
+function oldLoginsPath(data: string) {
+  return join(data, "opencode", "auth.json");
+}
+
+/** Put a file of old logins with a private text beside the database. */
+function writeOldLogins(data: string) {
+  writeFileSync(oldLoginsPath(data), privateText);
+}
+
+/** Put an empty file of old logins beside the database. */
+function writeEmptyOldLogins(data: string) {
+  writeFileSync(oldLoginsPath(data), "");
+}
+
+/** Change the data directory with SQL statements or with a change of its files. */
+type DataChange =
+  /** Statements that run on the database. */
+  | string
+  /** A change of the files below the data directory. */
+  | ((data: string) => void);
+
+/** Apply one change to a data directory. */
+function changeData(data: string, change: DataChange) {
+  if (typeof change === "string") {
+    writeDatabase(data, change);
+
+    return;
+  }
+
+  change(data);
+}
+
+/** List every file below a data directory, or nothing if the directory is missing. */
+function dataFiles(data: string) {
+  return existsSync(data) ? snapshot(data) : [];
+}
+
+/** The address of an account that no result may repeat. */
+const privateEmail = "synthetic-account@example.invalid";
+
+it.each<{
+  /** Describe the data directory in the title. */
+  readonly state: string;
+
+  /** Supply the change of the clean data directory. */
+  readonly change: DataChange;
+}>([
+  {
+    state: "a missing data directory",
+    change: removeDataDirectory,
+  },
+  {
+    state: "a missing database",
+    change: removeDatabase,
+  },
+  {
+    state: "a file that is no database",
+    change: overwriteDatabase,
+  },
+  {
+    state: "a file of old logins",
+    change: writeOldLogins,
+  },
+  {
+    state: "an empty file of old logins",
+    change: writeEmptyOldLogins,
+  },
+  {
+    state: "no kv table",
+    change: "DROP TABLE kv",
+  },
+  {
+    state: "no credential table",
+    change: "DROP TABLE credential",
+  },
+  {
+    state: "no account table",
+    change: "DROP TABLE account",
+  },
+  {
+    state: "no account_state table",
+    change: "DROP TABLE account_state",
+  },
+  {
+    state: "no control_account table",
+    change: "DROP TABLE control_account",
+  },
+  {
+    state: "settings of an organization",
+    change: `INSERT INTO kv VALUES ('wellknown:${privateText}', '${privateText}')`,
+  },
+  {
+    state: "a login to the console",
+    change: `INSERT INTO credential VALUES ('${privateText}', 'opencode')`,
+  },
+  {
+    state: "an account",
+    change: `INSERT INTO account VALUES ('${privateText}')`,
+  },
+  {
+    state: "an account state",
+    change: `INSERT INTO account_state VALUES (1, '${privateText}')`,
+  },
+  {
+    state: "a control account",
+    change: `INSERT INTO control_account VALUES ('${privateEmail}')`,
+  },
+  {
+    state: "several settings of accounts",
+    change: `
+      INSERT INTO kv VALUES ('wellknown:synthetic', '${privateText}');
+      INSERT INTO account VALUES ('synthetic-account');
+    `,
+  },
+])(
+  "block a restricted stage on a data directory with $state",
+  /** The clean data directory passes first. The check reads it and writes nothing. */
+  function refuseAccountSettings({ change }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const { restriction } = route;
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    changeData(layout.data, change);
+
+    const files = dataFiles(layout.data);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    const decision = decideRestriction(restriction, after, "activation");
+
+    /** Describe the finding of one item under the stage of the route. */
+    function stageFinding(item: ControlEvidence) {
+      return finding(restriction.stage, item);
+    }
+
+    /** List the blockers that the settings of an account cause. */
+    function expectedBlockers() {
+      return unprovable("account").map(stageFinding);
+    }
+
+    expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(after, [
+      ...compiledEvidence(JSON.stringify(cleanDocument)),
+      ...unprovable("account"),
+    ]);
+
+    expectDecision(decision, {
+      admitted: false,
+      blockers: expectedBlockers(),
+    });
+
+    expectNoPrivateText(
+      [after, decision],
+      [privateText, "synthetic-token", privateEmail, "wellknown:", layout.base],
+    );
+
+    expectSameFiles(dataFiles(layout.data), files);
+  },
+);
+
+it.each<{
+  /** Describe the content of the database in the title. */
+  readonly content: string;
+
+  /** Supply the statements that add it. */
+  readonly statements: string;
+}>([
+  {
+    content: "other keys",
+    statements: `
+      INSERT INTO kv VALUES ('theme', 'dark');
+      INSERT INTO kv VALUES ('cache:wellknown:synthetic', 'synthetic');
+    `,
+  },
+  {
+    content: "other credentials",
+    statements: `
+      INSERT INTO credential VALUES ('first', 'synthetic-provider');
+      INSERT INTO credential VALUES ('second', NULL);
+      INSERT INTO credential VALUES ('opencode', 'opencode-synthetic');
+    `,
+  },
+])(
+  "allow a restricted stage on a database with $content",
+  /** Only the settings of an account count. */
+  function allowHarmlessData({ statements }) {
+    const layout = createLayout();
+
+    writeDatabase(layout.data, statements);
+
+    const evidence = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(evidence, compiledEvidence(JSON.stringify(cleanDocument)));
+  },
+);
+
+it(
+  "prove no startup control from a data directory that is named by a relative path",
+  /** A clean database lies there, but the service can resolve the path from elsewhere. */
+  function refuseRelativeData() {
+    const layout = createLayout();
+
+    const data = relative(process.cwd(), layout.data);
+
+    const renamed = {
+      ...layout,
+      data,
+    };
+
+    const absolute = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    const refused = activationEvidence(dedicatedRoute(renamed), layout.first, pid);
+
+    const text = JSON.stringify(cleanDocument);
+
+    expectEvidence(absolute, compiledEvidence(text));
+
+    expectEvidence(refused, [...compiledEvidence(text), ...unprovable("account")]);
+
+    expectNoPrivateText(refused, [layout.base, data]);
+  },
+);
+
+/** Run one check while a connection with a write-ahead log holds the database open. */
+function withLoggingWriter(data: string, check: (database: DatabaseSync) => void) {
+  const database = new DatabaseSync(databasePath(data));
+
+  try {
+    database.exec("PRAGMA journal_mode = WAL");
+
+    // Without a checkpoint, a new row stays in the log while the connection is open.
+    database.exec("PRAGMA wal_autocheckpoint = 0");
+
+    // The first write creates the log, which a read-only connection needs.
+    database.exec("INSERT INTO kv VALUES ('theme', 'dark')");
+
+    check(database);
+  } finally {
+    database.close();
+  }
+}
+
+it(
+  "count an account that only the write-ahead log holds",
+  /** The same open connection passes before the row exists. */
+  function readWriteAheadLog() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    /** Judge the open database before and after the row of an account. */
+    function judgeLoggedRow(database: DatabaseSync) {
+      const before = activationEvidence(route, layout.first, pid);
+
+      const stored = sha256(readFileSync(databasePath(layout.data)));
+
+      database.exec(`INSERT INTO account VALUES ('${privateText}')`);
+
+      const after = activationEvidence(route, layout.first, pid);
+
+      const text = JSON.stringify(cleanDocument);
+
+      // An unchanged database file shows that only the log holds the row.
+      expectSameDigest(sha256(readFileSync(databasePath(layout.data))), stored);
+
+      expectEvidence(before, compiledEvidence(text));
+
+      expectEvidence(after, [...compiledEvidence(text), ...unprovable("account")]);
+
+      expectNoPrivateText(after, [privateText, "synthetic-token", layout.base]);
+    }
+
+    withLoggingWriter(layout.data, judgeLoggedRow);
+  },
+);

@@ -7,6 +7,7 @@ import {
   RunId,
   StageId,
 } from "../core/vocabulary.ts";
+import { ControlEvidence, type Decision } from "./restrictions.ts";
 
 /** Supply a name containing at least one non-whitespace character. */
 const name = S.String.check(S.isPattern(/\S/u));
@@ -101,6 +102,12 @@ export const Offer = S.Struct({
    */
   unverified: S.optionalKey(Names),
 
+  /**
+   * Receive what the probe observed about the controls of a restricted stage.
+   * An absent key counts as no evidence. A stage without a restriction ignores it.
+   */
+  observations: S.optionalKey(S.Array(ControlEvidence)),
+
   /** Receive only limits the adapter can enforce at or below requested values. */
   hard: Hard,
 
@@ -125,6 +132,18 @@ export class RuntimeFailure extends Data.TaggedError("RuntimeFailure")<{
     | "InvalidReport"
     /** The runtime flags the requested stage as invalid. */
     | "InvalidStage";
+
+  /**
+   * List what a gate of a restricted stage refuses, without any path, text or digest.
+   * An absent key means that no gate caused the failure.
+   */
+  readonly blockers?: Extract<
+    Decision,
+    {
+      /** Only a refusal has blockers. */
+      readonly admitted: false;
+    }
+  >["blockers"];
 }> {}
 
 /** Guard resources remain live through the commit of a claim or its denial audit. */
