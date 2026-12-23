@@ -1,8 +1,11 @@
 import type { ReadableStream } from "node:stream/web";
+import { isDeepStrictEqual } from "node:util";
 import { Context, Data, Effect, Redacted, Result, Schema as S, type Layer } from "effect";
 import type { Binding } from "../core/binding.ts";
 import {
   decodeRepositoryBinding,
+  isLoopbackAddress,
+  isProtectedAddress,
   parseReference,
   ReferenceRejected,
   type Directory,
@@ -52,6 +55,8 @@ export class RepositoryFailure extends Data.TaggedError("RepositoryFailure")<{
     | "UnsafeTransport"
     /** A controlled adapter was asked to serve an address outside the loopback. */
     | "Untested"
+    /** The registered adapter was built for another installation than the directory lists. */
+    | "Misconfigured"
     /** The host answered with a redirect, which is never followed. */
     | "Redirected"
     /** The host does not serve the configured API version, or reports a release that is not listed. */
@@ -110,10 +115,20 @@ export type RepositoryReply = {
     | null;
 };
 
+/** List every expected refusal of one read. */
+export type ReadRefusal =
+  /** The host supplied no usable answer. */
+  | RepositoryFailure
+  /** The caller may no longer read the target, whatever the host answered. */
+  | AccessDenied;
+
 /** Read from one installation. The host adds the credential, so an adapter never sees it. */
 export type RepositoryApi = {
-  /** Read the resource below the API root. Each segment is encoded alone, including its slashes. */
-  readonly get: (segments: readonly string[]) => Effect.Effect<RepositoryReply, RepositoryFailure>;
+  /**
+   * Read the resource below the API root. Each segment is encoded alone, including its slashes.
+   * Access is checked again after the answer, before the adapter receives it.
+   */
+  readonly get: (segments: readonly string[]) => Effect.Effect<RepositoryReply, ReadRefusal>;
 };
 
 /** Describe where the credential goes. This is static data and never contains the token. */
@@ -127,7 +142,7 @@ export type CredentialHeader = {
 
 /**
  * Translate one provider's wire format into the identities of the shared contract.
- * Each read sends one request, because the host checks access again only between two reads.
+ * A read may send several requests, because the host checks access again after every answer.
  */
 export type RepositoryProvider = {
   /** Declare the evidence behind this adapter for the installation it serves. */
@@ -152,24 +167,24 @@ export type RepositoryProvider = {
     | string
     /** The provider publishes no release. */
     | null,
-    RepositoryFailure
+    ReadRefusal
   >;
 
   /** Read the identifier of the account that owns the credential. */
-  readonly principal: (api: RepositoryApi) => Effect.Effect<string, RepositoryFailure>;
+  readonly principal: (api: RepositoryApi) => Effect.Effect<string, ReadRefusal>;
 
   /** Read the immutable identifier of the repository at a path. */
   readonly repository: (
     api: RepositoryApi,
     path: readonly string[],
-  ) => Effect.Effect<string, RepositoryFailure>;
+  ) => Effect.Effect<string, ReadRefusal>;
 
   /** Read both repositories of one change. */
   readonly change: (
     api: RepositoryApi,
     path: readonly string[],
     number: number,
-  ) => Effect.Effect<RepositoryChange, RepositoryFailure>;
+  ) => Effect.Effect<RepositoryChange, ReadRefusal>;
 };
 
 /** Bind secret access to one lookup, using the same callbacks as the local secret provider. */
@@ -271,6 +286,14 @@ export type RepositoryRefusal =
   | HostBudgetRefused;
 
 /**
+ * List the values that identify an installation, in a fixed order because bindings save a digest.
+ * The SSH hosts are left out, so that adding one does not block a saved operation.
+ */
+function installationIdentity({ webOrigin, apiRoot, apiVersion }: RepositoryInstance) {
+  return [webOrigin, apiRoot, apiVersion];
+}
+
+/**
  * Register a provider for one installation under the installation's name.
  * @param instance Trusted installation that the adapter serves.
  * @param implementation Provider translation for that installation.
@@ -282,9 +305,9 @@ export function registerProvider(
   implementation: RepositoryProvider,
   capabilities: readonly string[] = [],
 ): Registration<RepositoryProvider> {
-  /** Omit the SSH hosts, so that adding one does not block a saved operation. */
+  /** Identify the installation that this adapter was built for. */
   function identity() {
-    return [instance.webOrigin, instance.apiRoot, instance.apiVersion];
+    return installationIdentity(instance);
   }
 
   return {
@@ -371,36 +394,20 @@ const requestDeadline = "30 seconds";
 /** Limit one answer to 5 MiB, so that a host cannot exhaust the memory of this process. */
 const maxAnswerBytes = 5 * 1024 * 1024;
 
-/** List the hosts that only this machine answers. A resolver could send localhost elsewhere. */
-const loopbackHosts = new Set(["127.0.0.1", "[::1]"]);
-
-/** List the variables that send a request to a proxy or let Bun print it with its credential. */
-const exposingVariables = new Set([
+/** List the variables that use a proxy, print the credential or change the certificate checks. */
+const transportVariables = new Set([
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "ALL_PROXY",
   "BUN_CONFIG_VERBOSE_FETCH",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
 ]);
 
-/** Detect an address that never leaves this machine. */
-function isLoopback(address: string) {
-  return loopbackHosts.has(new URL(address).hostname);
-}
-
-/** Accept an address that keeps the credential unreadable on its way. */
-function isProtected(address: string) {
-  return new URL(address).protocol === "https:" || isLoopback(address);
-}
-
-/** Detect a variable of the sending process that exposes its requests. */
-function weakensTransport([name, value]: [string, RepositoryHost["environment"][string]]) {
-  if (name === "NODE_TLS_REJECT_UNAUTHORIZED") {
-    return value === "0";
-  }
-
+/** Detect a variable of the sending process that is set and can weaken its transport. */
+function canWeakenTransport([name, value]: [string, RepositoryHost["environment"][string]]) {
   // HTTP clients read the proxy names in upper and lower case, even for an address on the loopback.
-  // Any text counts, because Bun alone decides which values make it print requests.
-  return exposingVariables.has(name.toUpperCase()) && Boolean(value);
+  // Any text counts, so that safety does not depend on which values the runtime acts on.
+  return transportVariables.has(name.toUpperCase()) && Boolean(value);
 }
 
 /** Accept only a transport that hands the credential to nobody but the configured address. */
@@ -408,7 +415,7 @@ function isSafeTransport(
   { apiRoot }: RepositoryInstance,
   environment: RepositoryHost["environment"],
 ) {
-  return isProtected(apiRoot) && !Object.entries(environment).some(weakensTransport);
+  return isProtectedAddress(apiRoot) && !Object.entries(environment).some(canWeakenTransport);
 }
 
 /** Accept an adapter without live evidence only for an installation on this machine. */
@@ -416,7 +423,19 @@ function hasSufficientEvidence(
   { apiRoot }: RepositoryInstance,
   { verification }: RepositoryProvider,
 ) {
-  return verification === "live" || isLoopback(apiRoot);
+  return verification === "live" || isLoopbackAddress(apiRoot);
+}
+
+/** Refuse an adapter built for another installation, whose evidence says nothing about this one. */
+function requireMatchingAdapter(
+  { identity }: Registration<RepositoryProvider>,
+  instance: RepositoryInstance,
+): Result.Result<void, RepositoryFailure> {
+  if (!isDeepStrictEqual(identity(), installationIdentity(instance))) {
+    return Result.fail(repositoryFailure(instance, "Misconfigured"));
+  }
+
+  return Result.succeed(undefined);
 }
 
 /** Refuse a connection that must not receive a credential, before the credential is read. */
@@ -491,13 +510,33 @@ function resourceAddress(
   return Result.succeed(address);
 }
 
-/** Share one installation, its adapter and its credential between the requests of a lookup. */
-type Connection = {
+/** Pair a caller with the configured target of one read. */
+type Access = {
+  /** Identify who reads and under which limits. */
+  readonly caller: RepositoryCaller;
+
+  /** Supply the configured installation and repository together with any requested change. */
+  readonly target: SelectedRepository;
+};
+
+/** Check with fresh facts that the caller may read the target. Every run resolves them again. */
+function checkAccess({ caller, target }: Access) {
+  const { actorId, projectId, facts } = caller;
+
+  return authorizeScope(
+    {
+      actorId,
+      projectId,
+      alias: target.mapping.alias,
+    },
+    facts,
+  );
+}
+
+/** Share one permitted target, its adapter and its credential between the requests of a lookup. */
+type Connection = Access & {
   /** Send one HTTP request. */
   readonly fetch: RepositoryHost["fetch"];
-
-  /** Supply the installation, whose API root bounds every address. */
-  readonly instance: RepositoryInstance;
 
   /** Supply the adapter, which names the headers of a request. */
   readonly provider: RepositoryProvider;
@@ -511,7 +550,7 @@ type Connection = {
 
 /** Build the only request that carries the credential. No other function reads the token. */
 function authorizedRequest(
-  { instance, provider, token }: Connection,
+  { target, provider, token }: Connection,
   signal: AbortSignal,
 ): RequestInit {
   const { header, prefix } = provider.credential;
@@ -523,7 +562,7 @@ function authorizedRequest(
     redirect: "manual",
     signal,
     headers: {
-      ...provider.headers(instance.apiVersion),
+      ...provider.headers(target.instance.apiVersion),
       [header]: prefix + Redacted.value(token),
     },
   };
@@ -647,7 +686,9 @@ async function receiveReply(
 
 /** Send one request and read its answer. An interruption cancels both. */
 const exchange = Effect.fn(function* (connection: Connection, address: URL) {
-  const { fetch, instance } = connection;
+  const { fetch, target } = connection;
+
+  const { instance } = target;
 
   /** Keep the answer under the signal of its request, so that a slow body can be cancelled too. */
   async function sendAndReceive(signal: AbortSignal) {
@@ -671,7 +712,9 @@ const exchange = Effect.fn(function* (connection: Connection, address: URL) {
 
 /** Offer an adapter the reads of one lookup, which share a single call limit. */
 function connect(connection: Connection): RepositoryApi {
-  const { instance, callLimit } = connection;
+  const { target, callLimit } = connection;
+
+  const { instance } = target;
 
   let sent = 0;
 
@@ -686,13 +729,19 @@ function connect(connection: Connection): RepositoryApi {
     return Result.succeed(undefined);
   }
 
-  /** Read one resource below the API root. */
+  /** Read one resource below the API root, provided that the caller may still see the outcome. */
   const get = Effect.fn(function* (segments: readonly string[]) {
     const address = yield* Effect.fromResult(resourceAddress(instance, segments));
 
     yield* Effect.fromResult(claimCall());
 
-    return yield* exchange(connection, address);
+    const outcome = yield* Effect.result(exchange(connection, address));
+
+    // Check before anyone judges the outcome, so that a withdrawn right also hides a failure.
+    // This covers the next request too, because nothing waits in between.
+    yield* checkAccess(connection);
+
+    return yield* Effect.fromResult(outcome);
   });
 
   return {
@@ -700,34 +749,11 @@ function connect(connection: Connection): RepositoryApi {
   };
 }
 
-/** Pair a caller with the configured target of one read. */
-type Access = {
-  /** Identify who reads and under which limits. */
-  readonly caller: RepositoryCaller;
-
-  /** Supply the configured installation and repository together with any requested change. */
-  readonly target: SelectedRepository;
-};
-
 /** Fix the target and the adapter choice of one run before it reads a secret. */
 type Operation = Access & {
   /** Supply the stage's adapter choice, whether it was just resolved or saved earlier. */
   readonly binding: Binding;
 };
-
-/** Check with fresh facts that the caller may read the target. Every run resolves them again. */
-function checkAccess({ caller, target }: Access) {
-  const { actorId, projectId, facts } = caller;
-
-  return authorizeScope(
-    {
-      actorId,
-      projectId,
-      alias: target.mapping.alias,
-    },
-    facts,
-  );
-}
 
 /** Receive the part of a record that only the host can supply. */
 type ObservedIdentities = Pick<
@@ -766,22 +792,17 @@ function admitChangeTarget(
 const readIdentities = Effect.fn(function* (
   api: RepositoryApi,
   provider: RepositoryProvider,
-  operation: Operation,
+  target: SelectedRepository,
 ) {
-  const { instance, mapping, change } = operation.target;
+  const { instance, mapping, change } = target;
 
-  // The secret provider checked access immediately before the first request.
   const release = yield* provider.release(api);
 
   if (!isListedRelease(instance, release)) {
     return yield* repositoryFailure(instance, "UnsupportedVersion");
   }
 
-  yield* checkAccess(operation);
-
   const principalId = yield* provider.principal(api);
-
-  yield* checkAccess(operation);
 
   const repositoryId = yield* provider.repository(api, mapping.path);
 
@@ -797,11 +818,9 @@ const readIdentities = Effect.fn(function* (
     return observed;
   }
 
-  yield* checkAccess(operation);
-
   const object = yield* provider.change(api, mapping.path, change);
 
-  yield* Effect.fromResult(admitChangeTarget(operation.target, observed, object));
+  yield* Effect.fromResult(admitChangeTarget(target, observed, object));
 
   return {
     ...observed,
@@ -932,9 +951,12 @@ const verifyTarget = Effect.fn(function* (host: RepositoryHost, operation: Opera
 
   const { instance } = target;
 
-  const { implementation: provider } = yield* Effect.fromResult(
-    recallBinding(host.registry, binding),
-  );
+  const registration = yield* Effect.fromResult(recallBinding(host.registry, binding));
+
+  // Requests go to the address of the directory, but the evidence belongs to the registration.
+  yield* Effect.fromResult(requireMatchingAdapter(registration, instance));
+
+  const { implementation: provider } = registration;
 
   yield* Effect.fromResult(requireMeasurableBudget(caller));
 
@@ -948,14 +970,15 @@ const verifyTarget = Effect.fn(function* (host: RepositoryHost, operation: Opera
   /** Send every request of the lookup under one call limit and one deadline. */
   function identify(token: Redacted.Redacted<string>) {
     const api = connect({
+      caller,
+      target,
       fetch: host.fetch,
-      instance,
       provider,
       token,
       callLimit: caller.budget?.limits.calls ?? Infinity,
     });
 
-    return readIdentities(api, provider, operation).pipe(
+    return readIdentities(api, provider, target).pipe(
       Effect.timeoutOrElse({
         duration: requestDeadline,
         orElse: requestsExpired,
@@ -963,10 +986,13 @@ const verifyTarget = Effect.fn(function* (host: RepositoryHost, operation: Opera
     );
   }
 
-  const observed = yield* withToken(host, operation, identify);
+  const outcome = yield* Effect.result(withToken(host, operation, identify));
 
-  // The last answer can outlive the grant, and the record would then disclose what it says.
+  // The grant can end during the last step. Both the record and the category of a failure
+  // disclose something about the target.
   yield* checkAccess(operation);
+
+  const observed = yield* Effect.fromResult(outcome);
 
   return yield* Effect.fromResult(recordLookup(operation, observed));
 });
@@ -1123,8 +1149,10 @@ function isSameChange(
 /**
  * Verify that a saved lookup still names the same target. It accepts no reference, so a new
  * remote, link or default cannot redirect the saved operation.
- * The record keeps its adapter and capabilities. Only the repository's path and the host's
- * listed release may differ from the original lookup.
+ * The caller loads the record from trusted storage. The project, addresses, repository, account and
+ * change are verified. The stage, the origin of the adapter choice and the capabilities are
+ * returned as they were saved.
+ * Only the repository's path and the host's listed release may differ from the original lookup.
  */
 export function confirmRepository(
   host: RepositoryHost,

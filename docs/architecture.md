@@ -158,15 +158,17 @@ and change a reference means. The adapter choice follows
 
 - **Trust.** A host lists installations in a [directory](../core/repository.ts): web
   origin, API root, API version, tested releases and SSH hosts. It maps each alias to an
-  installation, a path, a repository ID and an account ID. A project file can only name
+  installation, a path, a repository ID and an account ID. Two aliases on one
+  installation cannot name the same path or repository ID. A project file can only name
   an alias. An alias, a change link or a Git remote selects a mapping and never becomes
   an address for a request.
 - **Order.** [Current access](../policies/repository-access.ts), adapter, budget and
-  transport are checked before the secret is read. Then the release has to match the
-  installation's list, and the account and repository have to match the mapping. The
-  change is read last and has to name the configured repository as its target. Access is
-  checked again before each further request and before the result is released. A failure
-  never leads to another adapter.
+  transport are checked before the secret is read. The registered adapter must have been
+  built for the addresses and API version in the directory. Then the release has to
+  match the installation's list, and the account and repository have to match the
+  mapping. The change is read last and has to name the configured repository as its
+  target. Access is checked again after each answer, before the answer is judged, and
+  before a result or a failure is released. A failure never leads to another adapter.
 - **Recovery.** The saved binding names the project, alias, installation, addresses, API
   version, release, repository, account and change. It holds no secret. A confirmation
   repeats the checks and takes no new reference. A moved project with the same IDs is
@@ -174,20 +176,34 @@ and change a reference means. The adapter choice follows
   path blocks. Another repository, account, source fork, address or API version blocks.
 - **Third adapter.** It needs an implementation, a registration and tests. An optional
   operation such as a usage report is a capability of its own, which neither GitHub nor
-  GitLab declares. The caller passes its limits with the result of
-  [`inspectHostBudget`](../orchestration/preflight.ts). The host can account for calls
-  and tokens. A limit on cost or duration stops the lookup before the secret is read.
-- **Limits.** The lookup only reads. HTTP works only on the loopback. A proxy variable,
-  disabled certificate checks or Bun's printed requests (`BUN_CONFIG_VERBOSE_FETCH`)
-  stop it. GitLab below a path of its web origin is not supported, because a configured
-  origin has no path. A change from a deleted fork is refused, and so are links to pages
-  below a change or with a query or fragment. The result is a verified identity, not
-  permission to write.
+  GitLab declares. The host can account for calls and tokens. A limit on cost or
+  duration stops the lookup before the secret is read.
+- **Limits.** The lookup only reads. HTTP works only on the loopback. A loopback address
+  can be a tunnel to a real server, and the host cannot see that. A proxy variable, any
+  nonempty value of `NODE_TLS_REJECT_UNAUTHORIZED` or Bun's printed requests
+  (`BUN_CONFIG_VERBOSE_FETCH`) stop the lookup. Additional certificate authorities, such
+  as `NODE_EXTRA_CA_CERTS`, stay the operator's decision and are not inspected. The
+  token's own scopes are not checked, so the operator supplies a read-only one. GitLab
+  below a path of its web origin is not supported, because a configured origin has no
+  path. A change from a deleted fork is refused, and so are links to pages below a
+  change or with a query or fragment. The result is a verified identity, not permission
+  to write.
 - **State of the routes.** An adapter declares its evidence per installation. GitHub's
   own service declares the live check, whose receipt belongs in the
   [reports](reports.json). GitLab and GitHub Enterprise Server declare only controlled
-  fixtures, so the host refuses both outside the loopback.
-  [G-20](https://github.com/oberemokis/tessera/issues/95) owns GitLab's live route.
+  fixtures, so the host refuses both outside the loopback. The GitLab record repeats the
+  configured API version, which nothing compares with the API root.
+  [G-20](https://github.com/oberemokis/tessera/issues/95) owns that check and GitLab's
+  live route.
+- **Open before the first production caller.**
+  - `Unregistered` and `AccessDenied` tell a caller without rights which repositories
+    are configured, so a client must get one common denial.
+  - The call limit counts one lookup or confirmation. The caller has to pass what the
+    stage has left.
+  - The caller has to pass the unchanged result of
+    [`inspectHostBudget`](../orchestration/preflight.ts) for its limits. The host does
+    not recompute it.
+  - Stage and gaps of a saved record are only as trustworthy as its storage.
 
 ## Flat modules
 

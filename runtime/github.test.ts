@@ -6,6 +6,7 @@ import { github } from "./github.ts";
 import {
   repositoryContract,
   RepositoryFailure,
+  type ReadRefusal,
   type RepositoryApi,
   type RepositoryReply,
 } from "./repository-host.ts";
@@ -44,7 +45,7 @@ type AdapterRead = {
   readonly read: (
     api: RepositoryApi,
     path: readonly string[],
-  ) => Effect.Effect<unknown, RepositoryFailure>;
+  ) => Effect.Effect<unknown, ReadRefusal>;
 };
 
 const instance: RepositoryInstance = {
@@ -193,7 +194,7 @@ function expectSame(observed: unknown, expected: unknown) {
 }
 
 /** Require the adapter to refuse an answer or a path as an invalid report. */
-function expectInvalidReport(observed: Result.Result<unknown, RepositoryFailure>) {
+function expectInvalidReport(observed: Result.Result<unknown, ReadRefusal>) {
   expect(observed).toMatchObject({
     _tag: "Failure",
     failure: {

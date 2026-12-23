@@ -299,11 +299,14 @@ const decodeMappings = S.decodeUnknownResult(S.Array(RepositoryMapping), strict)
 /** List the hosts that only this machine answers. A resolver could send localhost elsewhere. */
 const loopbackHosts = new Set(["127.0.0.1", "[::1]"]);
 
-/** Require encryption for every address that leaves this machine, since it receives a credential. */
-function isProtectedAddress(address: string) {
-  const { protocol, hostname } = new URL(address);
+/** Detect a valid address that only this machine answers. */
+export function isLoopbackAddress(address: string) {
+  return loopbackHosts.has(new URL(address).hostname);
+}
 
-  return protocol === "https:" || loopbackHosts.has(hostname);
+/** Require encryption for every address that leaves this machine, since it receives a credential. */
+export function isProtectedAddress(address: string) {
+  return new URL(address).protocol === "https:" || isLoopbackAddress(address);
 }
 
 /** Match a lowercase host name. A user, a port or an address in brackets has another form. */
@@ -403,9 +406,20 @@ function mappingKey(mapping: RepositoryMapping) {
   return repositoryKey(mapping.instance, mapping.path);
 }
 
-/** Detect two mappings that claim the same alias or the same repository path. */
+/** Select the installation and its repository ID, since two hosts can assign the same ID. */
+function mappingIdentity(mapping: RepositoryMapping) {
+  return JSON.stringify([mapping.instance, mapping.repositoryId]);
+}
+
+/** Detect two mappings that claim the same alias, repository path or repository ID. */
 function hasAmbiguousMappings(mappings: readonly RepositoryMapping[]) {
-  return hasRepeats(mappings.map(mappingAlias)) || hasRepeats(mappings.map(mappingKey));
+  return (
+    hasRepeats(mappings.map(mappingAlias)) ||
+    hasRepeats(mappings.map(mappingKey)) ||
+    // Policy authorizes aliases, so a second one would keep a repository readable after the first
+    // one is revoked.
+    hasRepeats(mappings.map(mappingIdentity))
+  );
 }
 
 /** Copy an installation, so that a later change to the caller's input cannot redirect it. */

@@ -264,12 +264,8 @@ function instanceOf(host: RepositoryHost, name: string) {
   return instance;
 }
 
-/** Change the first installation in the directory and in the registry alike. */
-function readdressed(
-  host: RepositoryHost,
-  changes: Partial<RepositoryInstance>,
-  register: (instance: RepositoryInstance) => Registration<RepositoryProvider> = github,
-): RepositoryHost {
+/** Change the first installation in the directory alone. Its adapter keeps the earlier values. */
+function relisted(host: RepositoryHost, changes: Partial<RepositoryInstance>): RepositoryHost {
   const first = {
     ...instanceOf(host, firstSite.instance),
     ...changes,
@@ -277,16 +273,32 @@ function readdressed(
 
   const instances = new Map(host.directory.instances).set(firstSite.instance, first);
 
-  const registry = Result.getOrThrow(
-    createRegistry([register(first), gitlab(instanceOf(host, secondSite.instance))]),
-  );
-
   return {
     ...host,
     directory: {
       ...host.directory,
       instances,
     },
+  };
+}
+
+/** Change the first installation in the directory and in the registry alike. */
+function readdressed(
+  host: RepositoryHost,
+  changes: Partial<RepositoryInstance>,
+  register: (instance: RepositoryInstance) => Registration<RepositoryProvider> = github,
+): RepositoryHost {
+  const listed = relisted(host, changes);
+
+  const registry = Result.getOrThrow(
+    createRegistry([
+      register(instanceOf(listed, firstSite.instance)),
+      gitlab(instanceOf(listed, secondSite.instance)),
+    ]),
+  );
+
+  return {
+    ...listed,
     registry,
   };
 }
@@ -419,6 +431,18 @@ it.each([
       {
         ...widgets,
         alias: "copy",
+      },
+    ],
+  ],
+  [
+    "a repeated repository ID",
+    "Duplicate",
+    instances,
+    [
+      widgets,
+      {
+        ...gadgets,
+        repositoryId: widgets.repositoryId,
       },
     ],
   ],
@@ -889,6 +913,11 @@ const unsafeTransport = {
   reason: "UnsafeTransport",
 };
 
+const misconfigured = {
+  _tag: "RepositoryFailure",
+  reason: "Misconfigured",
+};
+
 const faults: Fault[] = [
   {
     name: "an unregistered origin",
@@ -967,6 +996,11 @@ const faults: Fault[] = [
     expected: unsafeTransport,
   },
   {
+    name: "another setting of the certificate checks",
+    spoil: withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "false"),
+    expected: unsafeTransport,
+  },
+  {
     name: "requests printed as commands",
     spoil: withEnvironment("BUN_CONFIG_VERBOSE_FETCH", "curl"),
     expected: unsafeTransport,
@@ -1022,6 +1056,39 @@ const faults: Fault[] = [
       _tag: "RepositoryFailure",
       reason: "Untested",
     },
+  },
+  {
+    name: "an adapter registered for another API root",
+    /** List the second server, which would then receive the first installation's token. */
+    spoil: ({ host, request }, servers) => ({
+      request,
+      host: relisted(host, {
+        apiRoot: servers.second.apiRoot,
+      }),
+    }),
+    expected: misconfigured,
+  },
+  {
+    name: "an adapter registered for another web origin",
+    /** List GitHub's own origin, while the adapter keeps the loopback one. */
+    spoil: ({ host, request }) => ({
+      request,
+      host: relisted(host, {
+        webOrigin: "https://github.com",
+      }),
+    }),
+    expected: misconfigured,
+  },
+  {
+    name: "an adapter registered for another API version",
+    /** List a newer version than the adapter was built for. */
+    spoil: ({ host, request }) => ({
+      request,
+      host: relisted(host, {
+        apiVersion: "2026-03-10",
+      }),
+    }),
+    expected: misconfigured,
   },
   {
     name: "an unmeasurable required budget",
@@ -1090,6 +1157,7 @@ it.live(
               HOME: "/home/tessera",
               BUN_CONFIG_VERBOSE_FETCH: "",
               HTTP_PROXY: "",
+              NODE_TLS_REJECT_UNAUTHORIZED: "",
             },
           },
           request: lookupOf(firstAlias),
@@ -1178,50 +1246,142 @@ it.live.each<[string, string, Answer]>([
   },
 );
 
-it.live(
-  "return nothing when access is revoked during a request",
-  onServers(
-    Effect.fn(
-      /** A grant withdrawn while the host answers denies the lookup. */
-      function* revokeDuringRequest(servers) {
-        let granted = true;
+/** Hold the grant of the first repository, which a test can withdraw. */
+function revocableGrant() {
+  let granted = true;
 
-        /** Read the current grant, which the host under test can withdraw. */
-        function currentFacts() {
-          return granted
-            ? Effect.succeed(grantedFacts(firstSite.alias))
-            : Effect.fail(
-                new AccessDenied({
-                  reason: "grant",
-                }),
-              );
-        }
+  /** Read the current grant. */
+  function currentFacts() {
+    return granted
+      ? Effect.succeed(grantedFacts(firstSite.alias))
+      : Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+  }
 
-        const request = {
-          ...lookupOf(firstAlias),
-          facts: Effect.suspend(currentFacts),
-        };
+  /** Withdraw the grant for every later check. */
+  function revoke() {
+    granted = false;
+  }
 
-        yield* accepted(lookupRepository(servers.host(), request));
+  return {
+    facts: Effect.suspend(currentFacts),
+    revoke,
+  };
+}
 
-        /** Withdraw the grant, then answer as before. */
-        function revokeThenAnswer() {
-          granted = false;
+/** Describe one read in GitLab's format and an answer that is refused even with a grant. */
+type RefusedAnswer = {
+  /** Name the read. */
+  readonly name: string;
 
-          return success({
-            id: Number(servers.first.repositoryId),
-            full_name: samplePath.join("/"),
+  /** Name the route of the read below the API root. */
+  readonly route: string;
+
+  /** Supply the answer that a lookup never accepts. */
+  readonly answer: Answer;
+};
+
+const refusedAnswers: RefusedAnswer[] = [
+  {
+    name: "release",
+    route: routes.gitlab.release,
+    answer: success({
+      version: "1.2.3",
+      revision: "0000000",
+    }),
+  },
+  {
+    name: "account",
+    route: routes.gitlab.principal,
+    answer: success({
+      id: 99,
+    }),
+  },
+  {
+    name: "repository",
+    route: routes.gitlab.repository(samplePath),
+    answer: success({
+      id: 999,
+    }),
+  },
+  {
+    name: "hidden repository",
+    route: routes.gitlab.repository(samplePath),
+    answer: statusOnly(404),
+  },
+  {
+    name: "change",
+    route: routes.gitlab.change(samplePath, sampleNumber),
+    answer: gitlabMerge({
+      source: "102",
+      target: "999",
+    }),
+  },
+];
+
+/** Name the request targets of a GitLab change lookup up to and including one route. */
+function targetsThrough(servers: Servers, last: string) {
+  const reads = [
+    routes.gitlab.release,
+    routes.gitlab.principal,
+    routes.gitlab.repository(samplePath),
+    routes.gitlab.change(samplePath, sampleNumber),
+  ];
+
+  const { pathname } = new URL(servers.first.apiRoot);
+
+  /** Place a route below the API root. */
+  function belowRoot(route: string) {
+    return pathname + route;
+  }
+
+  return reads.slice(0, reads.indexOf(last) + 1).map(belowRoot);
+}
+
+it.live.each(refusedAnswers)(
+  "deny the lookup and send nothing further when access is revoked during the $name answer",
+  /** A grant withdrawn during a read outranks what the read returns. */
+  function denyRevokedLookup({ route, answer }) {
+    return onServers(
+      Effect.fn(
+        /** The granted lookup succeeds, and the revoked one ends with the answered read. */
+        function* revokeDuringRead(servers) {
+          const host = servers.host({
+            first: "gitlab",
           });
-        }
 
-        servers.first.answerWith(routes.github.repository(samplePath), revokeThenAnswer);
+          const grant = revocableGrant();
 
-        yield* refused(lookupRepository(servers.host(), request), {
-          _tag: "AccessDenied",
-        });
-      },
-    ),
-  ),
+          const request = {
+            ...lookupOf(firstChange),
+            facts: grant.facts,
+          };
+
+          yield* accepted(lookupRepository(host, request));
+
+          const before = servers.first.requests().length;
+
+          /** Withdraw the grant, then send the refused answer. */
+          function revokeThenAnswer() {
+            grant.revoke();
+
+            return answer;
+          }
+
+          servers.first.answerWith(route, revokeThenAnswer);
+
+          yield* refused(lookupRepository(host, request), {
+            _tag: "AccessDenied",
+          });
+
+          expectEqual(targetsSince(servers, before), targetsThrough(servers, route));
+        },
+      ),
+    )();
+  },
 );
 
 it.live(
@@ -1293,6 +1453,37 @@ it.live(
   ),
 );
 
+/** Leave the grant in place while a request waits. */
+function keepGrant() {}
+
+/** Require the refusal of a lookup whose silent host uses up the deadline. */
+function refusedAtDeadline(
+  host: RepositoryHost,
+  request: RepositoryLookup,
+  whileWaiting: () => void,
+  expected: object,
+) {
+  return Effect.gen(
+    /** Start the lookup, act while its request waits, then pass the deadline. */
+    function* passDeadline() {
+      const called = yield* Deferred.make<RequestInit["signal"]>();
+
+      const lookup = yield* refused(
+        lookupRepository(unanswered(host, called), request),
+        expected,
+      ).pipe(Effect.forkChild);
+
+      yield* Deferred.await(called);
+
+      whileWaiting();
+
+      yield* TestClock.adjust("30 seconds");
+
+      yield* Fiber.join(lookup);
+    },
+  );
+}
+
 it.effect(
   "give up a silent host after 30 seconds and abort its request",
   onServers(
@@ -1324,6 +1515,34 @@ it.effect(
         yield* Fiber.join(lookup);
 
         expectEqual(signal?.aborted, true);
+      },
+    ),
+  ),
+);
+
+it.effect(
+  "deny a lookup that runs out of time after access was revoked",
+  onServers(
+    Effect.fn(
+      /** A lasting grant ends as unavailable, and a withdrawn one as denied. */
+      function* revokeDuringSilence(servers) {
+        const host = servers.host();
+
+        yield* refusedAtDeadline(host, lookupOf(firstAlias), keepGrant, {
+          _tag: "RepositoryFailure",
+          reason: "Unavailable",
+        });
+
+        const grant = revocableGrant();
+
+        const request = {
+          ...lookupOf(firstAlias),
+          facts: grant.facts,
+        };
+
+        yield* refusedAtDeadline(host, request, grant.revoke, {
+          _tag: "AccessDenied",
+        });
       },
     ),
   ),
