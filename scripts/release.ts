@@ -172,7 +172,7 @@ type Preview = {
   /** Exact text of the GitHub Release. */
   notes: string;
 
-  /** Commits of the range that no change cites. */
+  /** Commits of the range that no change cites. Hidden characters of a subject appear as text. */
   uncited: RangeCommit[];
 
   /** Outcome of the check. */
@@ -404,6 +404,15 @@ const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
 const hiddenCharacter =
   /[\p{Cc}\p{Cf}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
 
+/** The same characters for a replacement. With the flag `g`, `test` would remember a position. */
+const hiddenCharacters = new RegExp(hiddenCharacter, `${hiddenCharacter.flags}g`);
+
+/**
+ * Length in UTF-16 units from which on release-it cuts the body of a GitHub Release. A cut body
+ * would never equal the approved notes.
+ */
+const notesLimit = 124_000;
+
 /** One section of the changelog entry. */
 type Section = {
   /** Kind of the listed changes. */
@@ -625,13 +634,10 @@ function requireSuccess(result: Finished, problem: string) {
   return result.stdout;
 }
 
-/** Paths inside one saved preview. */
+/** Paths inside one saved preview. The check and the hooks can write to all of them. */
 type Files = {
   /** Clone that holds the release commit and the tag. */
   repository: string;
-
-  /** Repository that exists only while release-it creates the GitHub Release. */
-  release: string;
 
   /** Exact bytes of the release notes. */
   notes: string;
@@ -645,13 +651,10 @@ type Files = {
   /** Test report of the check. */
   report: string;
 
-  /** Directory with the package.json that configures the current release-it step. */
-  settings: string;
-
   /** Marker that exists from the first publication attempt on. It holds the approval. */
   approved: string;
 
-  /** Result of the finished publication. */
+  /** Result of the publication. It counts only once the clone is gone. */
   result: string;
 };
 
@@ -659,14 +662,10 @@ type Files = {
 function filesOf(directory: string): Files {
   return {
     repository: join(directory, "repository"),
-    release: join(directory, "release"),
     notes: join(directory, "notes.md"),
     preview: join(directory, "preview.json"),
     log: join(directory, "check.log"),
     report: join(directory, "report.json"),
-    // `bun install` in the clone searches the directories above it for a workspace, so this
-    // package.json needs a directory of its own.
-    settings: join(directory, "release-it"),
     approved: join(directory, "approved"),
     result: join(directory, "result.json"),
   };
@@ -811,12 +810,15 @@ function acquireLock(lock: string) {
   }
 }
 
-/** Recognize what an interrupted preview or cancellation left behind. */
+/** Recognize what an interrupted command or release-it step left behind. */
 function isLeftover(name: string) {
-  return name === "replaced" || name.startsWith("build-");
+  return name === "replaced" || name.startsWith("build-") || name.startsWith("step-");
 }
 
-/** Delete unfinished builds and dropped previews. Only the holder of the lock may do this. */
+/**
+ * Delete unfinished builds, directories of single steps, dropped previews and clones of finished
+ * publications. Only the holder of the lock may do this.
+ */
 function removeLeftovers(directory: string) {
   for (const name of readdirSync(directory).filter(isLeftover)) {
     discard(join(directory, name));
@@ -874,9 +876,17 @@ function readPreview(path: string) {
   }
 }
 
-/** Recognize a publication that started and has no result. */
+/**
+ * Recognize a finished publication. A hook can write a result during the push, so a result counts
+ * only after `finishPublication` has taken the clone away.
+ */
+function isFinished(files: Files) {
+  return existsSync(files.result) && !existsSync(files.repository);
+}
+
+/** Recognize a publication that started and did not finish. */
 function isUnfinished(files: Files) {
-  return existsSync(files.approved) && !existsSync(files.result);
+  return existsSync(files.approved) && !isFinished(files);
 }
 
 /** Describe the publication that has to be completed, if there is one. */
@@ -1462,6 +1472,16 @@ function renderNotes(repository: string, { base, tag }: Release, body: string) {
   return `${body}\n\nFull changelog: ${link}`;
 }
 
+/** Stop if release-it would cut the notes. */
+function requireSendableNotes({ length }: string) {
+  const isSendable = length < notesLimit;
+  if (!isSendable) {
+    throw Error(
+      `Invalid changes: the release notes have ${length} characters and need fewer than ${notesLimit}`,
+    );
+  }
+}
+
 /**
  * Find the line breaks that leave exactly one blank line after a text.
  * @param before Text that ends with any number of line breaks.
@@ -1503,7 +1523,22 @@ function citedCommits(changes: readonly Change[]): ReadonlySet<string> {
   return new Set(changes.flatMap(citationsOf));
 }
 
-/** Select the commits that no change mentions. */
+/** Write a character as its code point, for example `\u{202e}`. */
+function codePointText(character: string) {
+  const codePoint = character.codePointAt(0) ?? 0;
+
+  return `\\u{${codePoint.toString(16)}}`;
+}
+
+/** Show the hidden characters of a subject, which nobody checked before the commit. */
+function withVisibleSubject({ commit, subject }: RangeCommit): RangeCommit {
+  return {
+    commit,
+    subject: subject.replace(hiddenCharacters, codePointText),
+  };
+}
+
+/** Select the commits that no change mentions and make their subjects safe to show. */
 function listUncited(range: readonly RangeCommit[], changes: readonly Change[]) {
   const cited = citedCommits(changes);
 
@@ -1512,7 +1547,7 @@ function listUncited(range: readonly RangeCommit[], changes: readonly Change[]) 
     return !cited.has(commit);
   }
 
-  return range.filter(isUncited);
+  return range.filter(isUncited).map(withVisibleSubject);
 }
 
 /** Clone the checkout with borrowed objects and without its tags. */
@@ -1572,25 +1607,80 @@ function isCopied({ key }: GitSetting) {
   return copiedSections.includes(section) || copiedKeys.includes(key);
 }
 
-/** Read the settings to copy, with every value and in the order in which Git applies them. */
-function parseCopiedSettings(output: string) {
-  return output.split("\0").filter(Boolean).map(parseSetting).filter(isCopied);
+/** Settings by which Git knows the format of a repository and the abilities of its file system. */
+const formatKeys: readonly string[] = [
+  "core.repositoryformatversion",
+  "core.filemode",
+  "core.bare",
+  "core.ignorecase",
+  "core.precomposeunicode",
+  "core.symlinks",
+  "extensions.objectformat",
+  "extensions.refstorage",
+];
+
+/** Select what Git needs to read the clone at all. Each attempt drops every other setting. */
+function isFormat({ key }: GitSetting) {
+  return formatKeys.includes(key);
 }
 
-/** Copy settings that Git may apply only in the checkout into a file, and return its path. */
-function copySettings(root: string, clone: string) {
-  const settings = parseCopiedSettings(git(root, ["config", "--list", "--null", "--includes"]));
+/**
+ * Read settings with every value and in the order in which Git applies them.
+ * @param directory Working directory of the call.
+ * @param source Flags of `git config` that select the files to read.
+ * @returns One entry for each value.
+ */
+function readSettings(directory: string, source: readonly string[]) {
+  const output = git(directory, ["config", "--list", "--null", ...source]);
 
-  const file = join(clone, ".git", "checkout-settings");
+  return output.split("\0").filter(Boolean).map(parseSetting);
+}
 
-  // Starting empty drops what the user removed since. Git keeps the private mode of the file.
+/** Read the settings of all levels and of the files that they include. */
+function listSettings(directory: string) {
+  return readSettings(directory, ["--includes"]);
+}
+
+/** Write settings in the given order into a new file that only its owner can read. */
+function writeSettings(clone: string, file: string, settings: readonly GitSetting[]) {
+  // The check can leave a link under this name, and a write would follow it out of the clone.
+  discard(file);
+
+  // Git keeps the private mode of the file.
   writePrivate(file, "");
 
   for (const { key, value } of settings) {
     git(clone, ["config", "--file", file, "--add", key, value]);
   }
+}
+
+/** Copy settings that Git may apply only in the checkout into a file, and return its path. */
+function copySettings(root: string, clone: string) {
+  const file = join(clone, ".git", "checkout-settings");
+
+  writeSettings(clone, file, listSettings(root).filter(isCopied));
 
   return file;
+}
+
+/** Make Git read the clone's own configuration file, reduced to the settings of its format. */
+function renewConfig(clone: string) {
+  const config = join(clone, ".git", "config");
+
+  const draft = join(clone, ".git", "renewed-config");
+
+  // Only a linked worktree has this file. Git would take the configuration and the references
+  // from the directory that it names and ignore the file that is renewed here.
+  discard(join(clone, ".git", "commondir"));
+
+  // With `--file`, Git follows no includes, so nothing from another file gets in here.
+  const settings = readSettings(clone, ["--file", config]);
+
+  // The order stays, because the format version has to come before the extensions.
+  writeSettings(clone, draft, settings.filter(isFormat));
+
+  // Git could not read the clone after a crash that left this file half-written.
+  renameSync(draft, config);
 }
 
 /** Name the hooks directory of the clone itself. */
@@ -1605,7 +1695,7 @@ function checkoutHooks(root: string) {
 
 /** Choose the directory from which Git takes the hooks of the clone. */
 function selectHooks(clone: string, directory: string) {
-  // A hook manager may have added values of its own, and Git refuses to replace several by one.
+  // A hook manager may have added values since, and Git refuses to replace several by one.
   git(clone, ["config", "--replace-all", "core.hooksPath", directory]);
 }
 
@@ -1624,30 +1714,77 @@ async function withCheckoutHooks<Result>(
   }
 }
 
-/**
- * Point the clone at GitHub, keep its tag local and use the settings of the checkout. Git takes no
- * hooks from the hooks directory of the checkout until `withCheckoutHooks` selects it.
- */
-function configureClone(root: string, clone: string, url: string) {
-  const copied = copySettings(root, clone);
-
+/** Connect main of the clone with GitHub and keep the new tag local. */
+function connectRemote(clone: string, url: string) {
   const settings = {
-    // The clone moves after the preview, so each attempt replaces this path.
-    "include.path": copied,
     "remote.origin.url": url,
+    "remote.origin.fetch": "+refs/heads/*:refs/remotes/origin/*",
     // release-it fetches first. Without these three a fetch could add tags or delete the new one.
     "remote.origin.tagOpt": "--no-tags",
     "remote.origin.prune": "false",
     "remote.origin.pruneTags": "false",
+    // Without an upstream release-it would push main by name instead of the selected references.
+    "branch.main.remote": "origin",
+    "branch.main.merge": mainRef,
   };
 
   for (const [key, value] of Object.entries(settings)) {
     git(clone, ["config", key, value]);
   }
+}
+
+/** Settings that change what Git pushes or where. Only `selectRefs` may add one of them. */
+const pushKeys: readonly string[] = [
+  "remote.origin.push",
+  "remote.origin.pushurl",
+  "remote.origin.mirror",
+];
+
+/** Name each setting once that would change the push and does not come from `connectRemote`. */
+function foreignPushKeys(clone: string, url: string): ReadonlySet<string> {
+  /** Accept one address only, because Git pushes to every address of a remote. */
+  function isForeign({ key, value }: GitSetting) {
+    return pushKeys.includes(key) || (key === "remote.origin.url" && value !== url);
+  }
+
+  /** Leave out the value, because an address can hold a password. */
+  function keyOf({ key }: GitSetting) {
+    return key;
+  }
+
+  return new Set(listSettings(clone).filter(isForeign).map(keyOf));
+}
+
+/** Stop if the user's own configuration, which the clone inherits, would change the push. */
+function requireOwnPush(clone: string, url: string) {
+  const keys = [...foreignPushKeys(clone, url)].join(", ");
+  if (keys) {
+    const reason = "Git would push something else or to another address";
+
+    throw Error(
+      `Missing prerequisite: remove ${keys} from your Git configuration, because ${reason}`,
+    );
+  }
+}
+
+/**
+ * Point the clone at GitHub alone and use the settings of the checkout, whatever the check or an
+ * earlier attempt left in the clone. Git takes no hooks from the hooks directory of the checkout
+ * until `withCheckoutHooks` selects it. A setting of the user that would change the push throws.
+ */
+function configureClone(root: string, clone: string, url: string) {
+  renewConfig(clone);
+
+  connectRemote(clone, url);
+
+  // The clone moves after the preview, so each attempt names the path that the file has now.
+  git(clone, ["config", "include.path", copySettings(root, clone)]);
 
   // The install and the check run code of the repository. A hook manager among it asks Git for the
   // hooks directory and must not get one that belongs to the user.
   selectHooks(clone, ownHooks(clone));
+
+  requireOwnPush(clone, url);
 }
 
 /** Install the locked dependencies of a repository that has a lockfile. */
@@ -1772,13 +1909,29 @@ type Step = {
   env: NodeJS.ProcessEnv;
 };
 
-/** Save the settings of a step in the form in which release-it reads them from a package.json. */
-function writeStepSettings(directory: string, settings: object) {
-  mkdirSync(directory, {
-    recursive: true,
-    mode: 0o700,
-  });
+/**
+ * Run an action with a new directory and delete the directory afterwards. The check and the hooks
+ * can write beside the clone, so nothing that they could prepare may be in the directory of a step.
+ */
+async function withNewDirectory<Result>(
+  store: Store,
+  action: (directory: string) => Promise<Result>,
+) {
+  const directory = mkdtempSync(join(store.directory, "step-"));
 
+  try {
+    return await action(directory);
+  } finally {
+    discard(directory);
+  }
+}
+
+/**
+ * Save the settings of a step in the form in which release-it reads them from a package.json. The
+ * file must not lie directly beside the clone, because Bun searches the directories above the clone
+ * for a workspace.
+ */
+function writeStepSettings(directory: string, settings: object) {
   const content = {
     "release-it": settings,
   };
@@ -1786,18 +1939,23 @@ function writeStepSettings(directory: string, settings: object) {
   writePrivate(join(directory, "package.json"), JSON.stringify(content));
 }
 
-/** Run release-it with no other settings than those of the step. */
-function runReleaseIt({ settings }: Store, files: Files, step: Step) {
-  writeStepSettings(files.settings, step.settings);
+/** Run release-it with no other settings than those of the step, read from a new directory. */
+function runReleaseIt(store: Store, step: Step) {
+  /** Write the settings and start release-it with them. */
+  function start(directory: string) {
+    writeStepSettings(directory, step.settings);
 
-  // With `--config`, release-it would merge the `release-it` key of the clone's package.json into
-  // the settings, and hooks or plugins named there would take part in the release.
-  const command = [...settings.tool, ...step.args, "--ci", "--configDir", files.settings];
+    // With `--config`, release-it would merge the `release-it` key of the clone's package.json into
+    // the settings, and hooks or plugins named there would take part in the release.
+    const command = [...store.settings.tool, ...step.args, "--ci", "--configDir", directory];
 
-  return run(command, {
-    cwd: step.directory,
-    env: step.env,
-  });
+    return run(command, {
+      cwd: step.directory,
+      env: step.env,
+    });
+  }
+
+  return withNewDirectory(store, start);
 }
 
 /** The two objects that a publication pushes. */
@@ -1840,7 +1998,7 @@ function requireExpectedRelease(clone: string, source: string, { commit, tagObje
 async function recordRelease(store: Store, files: Files, { candidate, version, tag }: Release) {
   /** Commit and tag, which run hooks of the user, so this process gets no token. */
   function record() {
-    return runReleaseIt(store, files, {
+    return runReleaseIt(store, {
       directory: files.repository,
       settings: recordSettings(),
       args: [version],
@@ -1979,6 +2137,12 @@ type Plan = {
 
   /** All commits of the range. */
   range: RangeCommit[];
+
+  /** Sections that the changelog entry and the notes share. */
+  body: string;
+
+  /** Exact text of the GitHub Release, short enough for release-it. */
+  notes: string;
 };
 
 /** Check a request against the checkout and GitHub before anything is built. */
@@ -2006,38 +2170,42 @@ async function planRelease(store: Store, request: ReleaseRequest): Promise<Plan>
 
   requireUnreleased(root, ready, release);
 
+  const body = renderSections(request.changes);
+
+  const notes = renderNotes(ready.repository, release, body);
+
+  requireSendableNotes(notes);
+
   return {
     ready,
     release,
     changes: request.changes,
     range,
+    body,
+    notes,
   };
 }
 
 /** Make a clone whose working files hold the new changelog entry. */
-async function buildClone({ root, settings }: Store, clone: string, plan: Plan, body: string) {
+async function buildClone({ root, settings }: Store, clone: string, plan: Plan) {
   cloneCheckout(root, clone);
 
   configureClone(root, clone, plan.ready.url);
 
   await installDependencies(clone);
 
-  writeChangelog(clone, renderEntry(plan.release.version, settings.now, body));
+  writeChangelog(clone, renderEntry(plan.release.version, settings.now, plan.body));
 }
 
 /** Build the clone, the notes and the preview file in a new directory. */
 async function buildPreview(store: Store, directory: string, plan: Plan) {
-  const { ready, release, changes, range } = plan;
+  const { ready, release, changes, range, notes } = plan;
 
   const files = filesOf(directory);
 
-  const body = renderSections(changes);
-
-  const notes = renderNotes(ready.repository, release, body);
-
   writePrivate(files.notes, notes);
 
-  await buildClone(store, files.repository, plan, body);
+  await buildClone(store, files.repository, plan);
 
   const recorded = await recordRelease(store, files, release);
 
@@ -2068,14 +2236,14 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
 }
 
 /**
- * Move the saved preview, if there is one, to a name that `removeLeftovers` cleans up. A deletion
- * that stops halfway then leaves no damaged preview in the place of the current one.
+ * Move the saved preview or its clone, if it exists, to a name that `removeLeftovers` cleans up. A
+ * deletion that stops halfway then leaves nothing damaged in the old place.
  */
-function setAside({ directory, current }: Store) {
+function setAside({ directory }: Store, path: string) {
   const replaced = join(directory, "replaced");
 
-  if (existsSync(current)) {
-    renameSync(current, replaced);
+  if (existsSync(path)) {
+    renameSync(path, replaced);
   }
 
   return replaced;
@@ -2083,7 +2251,7 @@ function setAside({ directory, current }: Store) {
 
 /** Put a complete build in the place of the saved preview, and only then delete the old one. */
 function replaceCurrent(store: Store, build: string) {
-  const replaced = setAside(store);
+  const replaced = setAside(store, store.current);
 
   renameSync(build, store.current);
 
@@ -2098,6 +2266,27 @@ function requireNothingUnfinished(store: Store) {
   }
 }
 
+/** List everything that a preview consists of before its publication starts. */
+function previewPaths({ repository, notes, preview, log, report }: Files): readonly string[] {
+  return [repository, notes, preview, log, report];
+}
+
+/**
+ * Delete what the check or a hook wrote beside the clone. A planted approval would otherwise count
+ * as a publication that started.
+ */
+function removeUnknownFiles(build: string) {
+  const known = previewPaths(filesOf(build));
+
+  for (const name of readdirSync(build)) {
+    const path = join(build, name);
+
+    if (!known.includes(path)) {
+      discard(path);
+    }
+  }
+}
+
 /** Build a preview and save it as the only one of this repository. */
 async function createPreview(store: Store, request: ReleaseRequest) {
   requireNothingUnfinished(store);
@@ -2108,6 +2297,8 @@ async function createPreview(store: Store, request: ReleaseRequest) {
 
   try {
     const shown = await buildPreview(store, build, plan);
+
+    removeUnknownFiles(build);
 
     replaceCurrent(store, build);
 
@@ -2206,6 +2397,9 @@ function compareParts(observed: Observed, shown: SavedPreview): Parts {
 /** Name of one part of the release at GitHub. */
 type PartName = keyof Parts;
 
+/** All parts in the order in which a message names them. */
+const allParts: readonly PartName[] = ["main", "tag", "release"];
+
 /** List those of the given parts that are in a state, or return an empty string. */
 function describeParts(parts: Parts, names: readonly PartName[], state: Part) {
   /** Compare the state of one part. */
@@ -2218,7 +2412,7 @@ function describeParts(parts: Parts, names: readonly PartName[], state: Part) {
 
 /** Stop before anything is added next to a foreign tag, commit or release. */
 function requireNoConflict(parts: Parts, tag: string) {
-  const conflicts = describeParts(parts, ["main", "tag", "release"], "conflicting");
+  const conflicts = describeParts(parts, allParts, "conflicting");
   if (conflicts) {
     throw Error(`Conflicting publication of ${tag}: GitHub has something else as ${conflicts}`);
   }
@@ -2278,7 +2472,10 @@ function unknownApproval() {
   return Error("Unknown approval: only the latest preview with a passed check can be published");
 }
 
-/** Find the preview that the approval belongs to. */
+/**
+ * Find the preview that the approval belongs to. A preview with a failed check has none, even if
+ * its file names one.
+ */
 function requireKnown(files: Files, approval: string) {
   if (!existsSync(files.preview)) {
     throw unknownApproval();
@@ -2286,7 +2483,7 @@ function requireKnown(files: Files, approval: string) {
 
   const shown = readPreview(files.preview);
 
-  const isKnown = shown.approval === approval;
+  const isKnown = shown.checks.state === "passed" && shown.approval === approval;
   if (!isKnown) {
     throw unknownApproval();
   }
@@ -2440,7 +2637,8 @@ async function confirmParts(
 /**
  * Map the approved objects to the references that GitHub lacks. The check, a hook or a process left
  * over from them can change names in the clone, so no name there decides what is pushed. Nothing
- * here can force or delete a reference, and `pushSettings` keeps Git from adding other tags.
+ * here can force or delete a reference. `configureClone` has dropped all other refspecs, and
+ * `pushSettings` keeps Git from adding other tags.
  */
 function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
   const refs = [
@@ -2464,15 +2662,13 @@ function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
   return refs.flatMap(toRefspec);
 }
 
-/** Limit the next push to the given references. */
+/**
+ * Limit the next push to the given references. `configureClone` has dropped the values of earlier
+ * attempts at the start of this one.
+ */
 function selectRefs(clone: string, refspecs: readonly string[]) {
-  const key = "remote.origin.push";
-
-  // An interrupted attempt may have left other values. Git fails if there are none, which is fine.
-  findWithGit(clone, ["config", "--unset-all", key]);
-
   for (const refspec of refspecs) {
-    git(clone, ["config", "--add", key, refspec]);
+    git(clone, ["config", "--add", "remote.origin.push", refspec]);
   }
 }
 
@@ -2480,7 +2676,7 @@ function selectRefs(clone: string, refspecs: readonly string[]) {
 async function pushSelected({ store, files, shown }: Publication) {
   /** Start the push, which runs hooks of the user, so this process gets no token. */
   function push() {
-    return runReleaseIt(store, files, {
+    return runReleaseIt(store, {
       directory: files.repository,
       settings: pushSettings(),
       args: [],
@@ -2488,10 +2684,19 @@ async function pushSelected({ store, files, shown }: Publication) {
     });
   }
 
+  /** Push and drop a result that a hook wrote, because only `finishPublication` may report one. */
+  async function pushWithoutResult() {
+    try {
+      return await withCheckoutHooks(store.root, files.repository, push);
+    } finally {
+      discard(files.result);
+    }
+  }
+
   try {
-    return await withCheckoutHooks(store.root, files.repository, push);
+    return await pushWithoutResult();
   } catch (error) {
-    // Switching the hooks back can fail after the push arrived, so this is no plain refusal.
+    // The cleanup can fail after the push arrived, so this is no plain refusal.
     throw unknownOutcome(shown.tag, error);
   }
 }
@@ -2550,27 +2755,25 @@ function configureRelease(directory: string, repository: string) {
   }
 }
 
-/** Build a repository that holds the approved commit, tag and notes and nothing else. */
-function buildReleaseRepository(files: Files, shown: SavedPreview) {
-  // A killed attempt leaves its repository behind.
-  discard(files.release);
+/** Fill an empty directory with a repository of the approved commit, tag and notes alone. */
+function buildReleaseRepository(clone: string, directory: string, shown: SavedPreview) {
+  createRepository(directory);
 
-  createRepository(files.release);
+  copyApproved(clone, directory, shown);
 
-  copyApproved(files.repository, files.release, shown);
+  configureRelease(directory, shown.repository);
 
-  configureRelease(files.release, shown.repository);
-
-  writePrivate(join(files.release, notesFile), shown.notes);
+  writePrivate(join(directory, notesFile), shown.notes);
 }
 
-/** Run the only step with the token in a repository of its own, which is gone afterwards. */
-async function runReleaseStep({ store, files, shown, access }: Publication) {
-  try {
-    buildReleaseRepository(files, shown);
+/** Run the only step with the token in a new repository of its own, which is gone afterwards. */
+function runReleaseStep({ store, files, shown, access }: Publication) {
+  /** Build the repository and create the GitHub Release from it. */
+  async function releaseFrom(directory: string) {
+    buildReleaseRepository(files.repository, directory, shown);
 
-    return await runReleaseIt(store, files, {
-      directory: files.release,
+    return runReleaseIt(store, {
+      directory,
       settings: releaseSettings(),
       args: [],
       env: {
@@ -2579,9 +2782,9 @@ async function runReleaseStep({ store, files, shown, access }: Publication) {
         GITHUB_TOKEN: access.token,
       },
     });
-  } finally {
-    discard(files.release);
   }
+
+  return withNewDirectory(store, releaseFrom);
 }
 
 /** Create the GitHub Release and report every failure around that step as an interruption. */
@@ -2605,7 +2808,8 @@ async function releaseMissing(publication: Publication, observed: Observed) {
 
   const { status, stdout, stderr } = await createRelease(publication);
 
-  return confirmParts(publication, ["release"], {
+  // Somebody can move the branch or delete the tag while release-it runs.
+  return confirmParts(publication, allParts, {
     status,
     stdout: hide(stdout, access.token),
     stderr: hide(stderr, access.token),
@@ -2629,29 +2833,23 @@ function describePublished(shown: SavedPreview, [release]: readonly GitHubReleas
   };
 }
 
-/** Delete the repositories that a finished publication no longer needs. */
-function discardRepositories({ repository, release }: Files) {
-  discard(repository);
-
-  // An attempt that was killed after GitHub had created the release leaves this one behind.
-  discard(release);
-}
-
-/** Save the result before the clone goes, so that a crash in between loses nothing. */
-function finishPublication({ files, shown }: Publication, { releases }: Observed) {
+/**
+ * Save the result and then take the clone away, which makes the result count. After a crash in
+ * between, the same approval is published again, finds all parts at GitHub and adds nothing.
+ */
+function finishPublication({ store, files, shown }: Publication, { releases }: Observed) {
   const result = describePublished(shown, releases);
 
   writeAtomically(files.result, JSON.stringify(result));
 
-  discardRepositories(files);
+  // A half-deleted clone in the old place could be neither published again nor cancelled.
+  discard(setAside(store, files.repository));
 
   return result;
 }
 
 /** Return the saved result of a finished publication without contacting GitHub. */
 function repeatResult(files: Files) {
-  discardRepositories(files);
-
   return decodeResult(readFileSync(files.result, "utf8"));
 }
 
@@ -2678,7 +2876,7 @@ async function publishStore(store: Store, approval: string) {
 
   const shown = requireKnown(files, approval);
 
-  if (existsSync(files.result)) {
+  if (isFinished(files)) {
     return repeatResult(files);
   }
 
@@ -2717,7 +2915,7 @@ async function requireUnpublished(store: Store, files: Files) {
 
 /** Recognize a state without a preview that waits for publication. */
 function hasNothingToCancel(files: Files) {
-  return !existsSync(files.preview) || existsSync(files.result);
+  return !existsSync(files.preview) || isFinished(files);
 }
 
 /** Drop the saved preview with its approval. */
@@ -2734,7 +2932,7 @@ async function cancelStore(store: Store): Promise<Cancellation> {
     await requireUnpublished(store, files);
   }
 
-  discard(setAside(store));
+  discard(setAside(store, store.current));
 
   return {
     state: "cancelled",

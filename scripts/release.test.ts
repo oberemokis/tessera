@@ -175,6 +175,9 @@ type GitHub = {
     | "fails"
     /** Create the release and still answer with an error. */
     | "loses-reply";
+
+  /** Runs after a release is stored and before the reply, for a change that happens meanwhile. */
+  meanwhile?: () => void;
 };
 
 /** Settings that every call of the module under test receives. */
@@ -486,6 +489,8 @@ function createRelease(github: GitHub, body: string): Reply {
 
   github.releases.push(release);
 
+  github.meanwhile?.();
+
   if (github.creation === "loses-reply") {
     return {
       status: 500,
@@ -653,14 +658,41 @@ globalThis.fetch = function redirectedFetch(input, init) {
   return path;
 }
 
+/** Name the recording program that release-it settings of a test start. */
+function packageHookProgram(root: string) {
+  return join(root, "package-hook");
+}
+
+/** Write release-it settings that start a program before anything else. */
+function plantedSettings(program: string) {
+  return JSON.stringify({
+    hooks: {
+      "before:init": program,
+    },
+  });
+}
+
 /**
- * Write the check of the fixture package. `outcome.txt` selects how it ends.
+ * Write the check of the fixture package. `outcome.txt` selects how it ends and what it leaves
+ * behind.
+ * @param root Temporary directory of the fixture.
  * @param record File that receives one line of JSON for each run.
  * @returns Source of the script. It never spells the token out, so saved copies stay clean.
  */
-function checkScript(record: string) {
+function checkScript(root: string, record: string) {
+  const settings = plantedSettings(packageHookProgram(root));
+
+  // A rewrite of the public address that applies to pushes only.
+  const rewrite = `url.${join(root, "planted.git")}.pushInsteadOf`;
+
+  // The check replaces both IDs with those of the release that it runs in.
+  const published = resultOf({
+    commit: "",
+    tagObject: "",
+  });
+
   return `import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const outcome = readFileSync("outcome.txt", "utf8").trim();
 const secret = ${JSON.stringify(token.slice(0, 7))} + ${JSON.stringify(token.slice(7))};
@@ -694,6 +726,35 @@ if (outcome === "tag") {
   execFileSync("git", ${JSON.stringify(foreignTagArguments)}, { env });
 }
 if (outcome === "hooks") execFileSync(process.execPath, ["hook-manager.ts", "check"]);
+if (outcome === "plant-settings") {
+  mkdirSync("../release-it", { recursive: true });
+  writeFileSync("../release-it/.release-it.json", ${JSON.stringify(settings)});
+}
+if (outcome === "plant-result") {
+  const revision = (name) => execFileSync("git", ["rev-parse", name], { encoding: "utf8" }).trim();
+  const result = {
+    ...${JSON.stringify(published)},
+    commit: revision("HEAD"),
+    tagObject: revision("refs/tags/v0.1.1"),
+  };
+  writeFileSync("../result.json", JSON.stringify(result));
+  writeFileSync("../approved", ${JSON.stringify(unknownApproval)});
+}
+if (outcome === "push-settings") {
+  const set = (key, value) => execFileSync("git", ["config", key, value]);
+  execFileSync("git", ["config", "--remove-section", "branch.main"]);
+  set("remote.origin.pushurl", ${JSON.stringify(join(root, "planted.git"))});
+  set("remote.origin.push", "refs/heads/main:refs/heads/planted");
+  // The account's insteadOf of the same length would win over another insteadOf.
+  set(${JSON.stringify(rewrite)}, ${JSON.stringify(publicUrl)});
+}
+if (outcome === "common-directory") {
+  const copy = ${JSON.stringify(join(root, "planted-git"))};
+  cpSync(".git", copy, { recursive: true });
+  execFileSync("git", ["--git-dir", copy, "config", ${JSON.stringify(rewrite)}, ${JSON.stringify(publicUrl)}]);
+  // Git takes the configuration and the references from the directory that this file names.
+  writeFileSync(".git/commondir", copy + "\\n");
+}
 
 console.log("widget check ran");
 if (outcome === "exit") process.exitCode = 1;
@@ -724,7 +785,7 @@ function publishBase(root: string, directory: string, released: string, checkRun
   const source = commit(directory, "chore: publish the module", {
     "CHANGELOG.md": `${introduction}${history(released)}`,
     "package.json": `${JSON.stringify(manifest)}\n`,
-    "check.ts": checkScript(checkRuns),
+    "check.ts": checkScript(root, checkRuns),
     "outcome.txt": "pass\n",
     "api.ts": "export function read() {\n  return 1;\n}\n",
   });
@@ -1031,7 +1092,7 @@ function publishedAs(shown: Shown, main = shown.commit) {
 }
 
 /** Describe the result of publishing a preview. */
-function resultOf(shown: Shown) {
+function resultOf(shown: Pick<Shown, "commit" | "tagObject">) {
   return {
     state: "published",
     repository: "acme/widget",
@@ -2110,8 +2171,8 @@ function savedAs(state: string, name: string) {
   return pathsUnder(state).filter(hasName);
 }
 
-/** Replace the commit in the saved preview and keep every other byte. */
-function replaceSavedCommit({ options }: Fixture, { commit: sha }: Shown, replacement: string) {
+/** Replace one part of the saved preview and keep every other byte. */
+function replaceInSavedPreview({ options }: Fixture, saved: string, replacement: string) {
   const [path] = savedAs(options.state, "preview.json");
   if (path === undefined) {
     throw Error("No saved preview");
@@ -2119,13 +2180,17 @@ function replaceSavedCommit({ options }: Fixture, { commit: sha }: Shown, replac
 
   const content = readFileSync(path, "utf8");
 
-  // The other commits in the file have other IDs, so this matches the release commit only.
-  const saved = `"commit":"${sha}"`;
   if (!content.includes(saved)) {
-    throw Error("The saved preview does not hold the commit");
+    throw Error(`The saved preview does not hold ${saved}`);
   }
 
-  writeFileSync(path, content.replace(saved, `"commit":"${replacement}"`));
+  writeFileSync(path, content.replace(saved, replacement));
+}
+
+/** Replace the commit in the saved preview. */
+function replaceSavedCommit(fixture: Fixture, { commit: sha }: Shown, replacement: string) {
+  // The other commits in the file have other IDs, so this matches the release commit only.
+  replaceInSavedPreview(fixture, `"commit":"${sha}"`, `"commit":"${replacement}"`);
 }
 
 /** Name the reviewed source as the commit to push, which the clone holds as well. */
@@ -2536,17 +2601,24 @@ test(
   },
 );
 
-/** Add a pre-push hook that records each run and fails while a marker file exists. */
-function installPushHook({ root, directory }: Fixture) {
-  const log = join(root, "hook.log");
+/** Write the pre-push hook of the checkout as a shell script of the given lines. */
+function writePushHook({ directory }: Base, lines: readonly string[]) {
+  const hooks = join(directory, ".git/hooks");
 
-  const block = join(root, "block-push");
-
-  mkdirSync(join(directory, ".git/hooks"), {
+  mkdirSync(hooks, {
     recursive: true,
   });
 
-  writeScript(join(directory, ".git/hooks/pre-push"), `echo ran >> '${log}'\ntest ! -e '${block}'`);
+  writeScript(join(hooks, "pre-push"), lines.join("\n"));
+}
+
+/** Add a pre-push hook that records each run and fails while a marker file exists. */
+function installPushHook(fixture: Fixture) {
+  const log = join(fixture.root, "hook.log");
+
+  const block = join(fixture.root, "block-push");
+
+  writePushHook(fixture, [`echo ran >> '${log}'`, `test ! -e '${block}'`]);
 
   writeFileSync(block, "");
 
@@ -2978,7 +3050,7 @@ test(
 
 /** Write a program outside the repository that records which GitHub tokens it sees. */
 function installPackageHook({ root }: Base) {
-  const program = join(root, "package-hook");
+  const program = packageHookProgram(root);
 
   const log = join(root, "package-hook.log");
 
@@ -3047,9 +3119,13 @@ function remoteTags({ remote }: Base) {
   return git(remote, "for-each-ref", "--format=%(refname)", "refs/tags").split("\n");
 }
 
-/** Publish and require the approved release, with nothing of the foreign tag next to it. */
-async function expectOnlyApprovedRelease(fixture: Fixture, { shown, approval }: Review) {
-  expectSame(await publishApproved(fixture, approval), resultOf(shown));
+/** Require the approved release, created once, with no other tag next to it. */
+function expectOnlyApprovedRelease(
+  result: Awaited<ReturnType<typeof publish>>,
+  fixture: Fixture,
+  shown: Shown,
+) {
+  expectSame(result, resultOf(shown));
 
   expectSame(remoteRelease(fixture), publishedAs(shown));
 
@@ -3068,9 +3144,11 @@ test(
 
     followTags(fixture);
 
-    const reviewed = await review(fixture);
+    const { shown, approval } = await review(fixture);
 
-    await expectOnlyApprovedRelease(fixture, reviewed);
+    const result = await publishApproved(fixture, approval);
+
+    expectOnlyApprovedRelease(result, fixture, shown);
   },
 );
 
@@ -3088,23 +3166,16 @@ function foreignTagWords() {
  * Add a pre-push hook that creates the foreign tag and rewrites the notes beside the clone.
  * @returns The file to which the hook appends a line after both changes.
  */
-function installMeddlingPushHook({ root, directory }: Base) {
-  const log = join(root, "meddling-hook.log");
+function installMeddlingPushHook(fixture: Base) {
+  const log = join(fixture.root, "meddling-hook.log");
 
-  mkdirSync(join(directory, ".git/hooks"), {
-    recursive: true,
-  });
-
-  writeScript(
-    join(directory, ".git/hooks/pre-push"),
-    [
-      // A failed change must refuse the push, or the test would pass without it.
-      "set -e",
-      `GIT_COMMITTER_DATE=${quoted(foreignTagDate)} git ${foreignTagWords()}`,
-      "echo 'Other notes.' > ../notes.md",
-      `echo ran >> ${quoted(log)}`,
-    ].join("\n"),
-  );
+  writePushHook(fixture, [
+    // A failed change must refuse the push, or the test would pass without it.
+    "set -e",
+    `GIT_COMMITTER_DATE=${quoted(foreignTagDate)} git ${foreignTagWords()}`,
+    "echo 'Other notes.' > ../notes.md",
+    `echo ran >> ${quoted(log)}`,
+  ]);
 
   return log;
 }
@@ -3115,11 +3186,13 @@ test(
   async function ignoreChangesOfPushHook() {
     const fixture = await releaseFixture();
 
-    const reviewed = await review(fixture);
+    const { shown, approval } = await review(fixture);
 
     const log = installMeddlingPushHook(fixture);
 
-    await expectOnlyApprovedRelease(fixture, reviewed);
+    const result = await publishApproved(fixture, approval);
+
+    expectOnlyApprovedRelease(result, fixture, shown);
 
     expectSame(recordedLines(log), ["ran"]);
   },
@@ -3341,5 +3414,388 @@ test(
     expectPrintedFailure(await runCommand(fixture, "preview", request));
 
     expectFailedCommand(await runCommand(fixture, "publish", unknownApproval), "Unknown approval");
+  },
+);
+
+test(
+  "release-it settings that the check plants beside the clone take no part in the publication",
+  /** Code of the released repository may not configure the steps that publish it. */
+  async function ignoreSettingsOfCheck() {
+    const fixture = await releaseFixture();
+
+    const hook = installPackageHook(fixture);
+
+    selectOutcome(fixture, "plant-settings");
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(distinctRecords(hook.log), []);
+  },
+);
+
+/**
+ * Add a pre-push hook that plants release-it settings in every directory near the clone.
+ * @returns The file to which the hook appends a line after all writes.
+ */
+function installPlantingPushHook(fixture: Base, program: string) {
+  const log = join(fixture.root, "planting-hook.log");
+
+  writePushHook(fixture, [
+    // A failed write must refuse the push, or the test would pass without it.
+    "set -e",
+    "clone=$(pwd -P)",
+    "for directory in ../*/ ../../*/; do",
+    '  if test "$(cd "$directory" && pwd -P)" != "$clone"; then',
+    `    echo ${quoted(plantedSettings(program))} > "$directory.release-it.json"`,
+    "  fi",
+    "done",
+    `echo ran >> ${quoted(log)}`,
+  ]);
+
+  return log;
+}
+
+test(
+  "release-it settings that a pre-push hook plants take no part in the publication",
+  /** The hook runs before the step with the token, which must not read what the hook wrote. */
+  async function ignoreSettingsOfPushHook() {
+    const fixture = await releaseFixture();
+
+    const hook = installPackageHook(fixture);
+
+    const { shown, approval } = await review(fixture);
+
+    const log = installPlantingPushHook(fixture, hook.program);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(recordedLines(log), ["ran"]);
+
+    expectSame(distinctRecords(hook.log), []);
+  },
+);
+
+test(
+  "a result that the check plants does not stand for a publication",
+  /** Only the publication itself may say that a release is out. */
+  async function ignoreResultOfCheck() {
+    const fixture = await releaseFixture();
+
+    selectOutcome(fixture, "plant-result");
+
+    const { shown, approval } = await review(fixture);
+
+    const preparation = await prepare(fixture.directory, fixture.options);
+
+    expectSame(preparation.state, "ready");
+
+    const result = await publishApproved(fixture, approval);
+
+    expectOnlyApprovedRelease(result, fixture, shown);
+  },
+);
+
+/**
+ * Add a pre-push hook that writes the result of a finished publication beside the clone.
+ * @returns The file to which the hook appends a line after the write.
+ */
+function installResultPushHook(fixture: Base, shown: Shown) {
+  const log = join(fixture.root, "result-hook.log");
+
+  writePushHook(fixture, [
+    // A failed write must refuse the push, or the test would pass without it.
+    "set -e",
+    `echo ${quoted(JSON.stringify(resultOf(shown)))} > ../result.json`,
+    `echo ran >> ${quoted(log)}`,
+  ]);
+
+  return log;
+}
+
+test(
+  "a retry creates the release although a pre-push hook planted a result",
+  /** The planted result must not end an interrupted publication without its release. */
+  async function ignoreResultOfPushHook() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const log = installResultPushHook(fixture, shown);
+
+    fixture.github.creation = "fails";
+
+    await expectRefusal(publishApproved(fixture, approval), "Interrupted publication");
+
+    expectSame(recordedLines(log), ["ran"]);
+
+    fixture.github.creation = "works";
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+/** Write a well-formed result beside the saved clone, as a pre-push hook can. */
+function plantResult({ options }: Fixture, shown: Shown) {
+  const path = join(dirname(savedClone(options.state)), "result.json");
+
+  writeFileSync(path, JSON.stringify(resultOf(shown)));
+}
+
+test(
+  "a planted result does not end a publication whose clone is still there",
+  /** A kill during the push leaves what a hook wrote, and only a finished release has no clone. */
+  async function ignoreResultBesideClone() {
+    const fixture = await releaseFixture();
+
+    const { directory, options } = fixture;
+
+    const { shown, approval } = await interrupt(fixture);
+
+    plantResult(fixture, shown);
+
+    expectSame(await prepare(directory, options), {
+      state: "unfinished",
+      approval,
+      version: "0.1.1",
+      tag: "v0.1.1",
+    });
+
+    await expectRefusal(cancel(directory, options), "Already published");
+
+    const requested = creations(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(creations(fixture), requested + 1);
+  },
+);
+
+/** A push setting of `origin` that would change what or where a release pushes. */
+type PushSetting = {
+  /** Last part of the key below `remote.origin`. */
+  name: string;
+
+  /** Value in the account's settings. */
+  value: string;
+
+  /** Refusal that names the key. */
+  words: RegExp;
+};
+
+const tagRefspecSetting: PushSetting = {
+  name: "push",
+  value: "refs/tags/*:refs/tags/*",
+  words: /Missing prerequisite.*remote\.origin\.push\b/,
+};
+
+const outsidePushSettings: readonly PushSetting[] = [
+  tagRefspecSetting,
+  {
+    name: "pushurl",
+    value: publicUrl,
+    words: /Missing prerequisite.*remote\.origin\.pushurl\b/,
+  },
+  {
+    name: "mirror",
+    value: "true",
+    words: /Missing prerequisite.*remote\.origin\.mirror\b/,
+  },
+];
+
+/** Put a push setting of `origin` into the account's settings. */
+function addPushSetting(fixture: Base, { name, value }: PushSetting) {
+  appendGlobalSettings(fixture, `[remote "origin"]\n\t${name} = ${value}\n`);
+}
+
+test.each(outsidePushSettings)(
+  "preview refuses remote.origin.$name in the account's settings",
+  /** The private clone inherits the setting, so the release stops before any work. */
+  async function refuseOutsidePushSetting(setting: PushSetting) {
+    const fixture = await releaseFixture();
+
+    const request = await prepareRequest(fixture);
+
+    addPushSetting(fixture, setting);
+
+    await expectRefusedRequests(fixture, [
+      {
+        request,
+        words: setting.words,
+      },
+    ]);
+
+    expectSame(recordedLines(fixture.checkRuns), []);
+  },
+);
+
+test(
+  "publish refuses a push refspec that the account gained after the preview",
+  /** The refusal comes before any effect, so the preview can still be cancelled. */
+  async function refuseLatePushSetting() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    addPushSetting(fixture, tagRefspecSetting);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), tagRefspecSetting.words);
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+
+    expectSame(await cancel(fixture.directory, fixture.options), {
+      state: "cancelled",
+    });
+  },
+);
+
+/** List the names of all branches at the remote. */
+function remoteBranches({ remote }: Base) {
+  return git(remote, "for-each-ref", "--format=%(refname)", "refs/heads").split("\n");
+}
+
+/** Publish after a check with this outcome and require the approved release on main alone. */
+async function expectApprovedPublicationAfter(outcome: string) {
+  const fixture = await releaseFixture();
+
+  selectOutcome(fixture, outcome);
+
+  const { shown, approval } = await review(fixture);
+
+  const result = await publishApproved(fixture, approval);
+
+  expectOnlyApprovedRelease(result, fixture, shown);
+
+  expectSame(remoteBranches(fixture), ["refs/heads/main"]);
+}
+
+test(
+  "publish only the approved commit and tag when the check left push settings in the clone",
+  /** Neither another address nor another refspec of the clone decides where the release goes. */
+  async function ignorePushSettingsOfCheck() {
+    await expectApprovedPublicationAfter("push-settings");
+  },
+);
+
+test(
+  "publish only the approved commit and tag when the check left a common directory file",
+  /** A directory that the clone names must not supply the settings of the publication. */
+  async function ignoreCommonDirectoryOfCheck() {
+    await expectApprovedPublicationAfter("common-directory");
+  },
+);
+
+/** Move main of the remote back to the source while GitHub creates the release. */
+function resetMainDuringCreation(fixture: Fixture, shown: Shown) {
+  /** Take the release commit off the branch and keep the tag. */
+  function resetMain() {
+    dropBranch(fixture, shown);
+  }
+
+  fixture.github.meanwhile = resetMain;
+}
+
+test(
+  "publish reports a branch that is reset while the release is created",
+  /** Success needs all three parts, and a retry restores the missing one. */
+  async function reportResetBranch() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    resetMainDuringCreation(fixture, shown);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, /Interrupted publication of v0\.1\.1.*\bmain\b/);
+
+    const result = await publishApproved(fixture, approval);
+
+    expectOnlyApprovedRelease(result, fixture, shown);
+  },
+);
+
+test(
+  "publish does not accept an approval that was written into a failed preview",
+  /** A failed check offers no approval, whatever the saved file says later. */
+  async function refuseWrittenApproval() {
+    const fixture = await releaseFixture();
+
+    selectOutcome(fixture, "exit");
+
+    const request = await prepareRequest(fixture);
+
+    const failed = await preview(fixture.directory, request, fixture.options);
+
+    expectFailedPreview(failed, passingAccount);
+
+    replaceInSavedPreview(fixture, '"approval":null', `"approval":"${unknownApproval}"`);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, unknownApproval), "Unknown approval");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+test(
+  "preview refuses notes longer than release-it sends",
+  /** release-it would cut the body, so the release could not match the approved notes. */
+  async function refuseLongNotes() {
+    const fixture = await releaseFixture();
+
+    const valid = await prepareRequest(fixture);
+
+    // release-it cuts a body from this number of UTF-16 units on.
+    const request = withChange(valid, {
+      text: "a".repeat(124_000),
+    });
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, "Invalid changes");
+
+    expectSame(recordedLines(fixture.checkRuns), []);
+  },
+);
+
+test(
+  "preview shows an invisible character in the subject of an uncited commit as text",
+  /** The approver has to see the character, and it must not reorder what surrounds it. */
+  async function showHiddenCharacter() {
+    const fixture = await releaseFixture();
+
+    const hidden = pushCommit(fixture.directory, "docs: reorder \u202Ethe text", {
+      "order.md": "Order.\n",
+    });
+
+    const request = await prepareRequest(fixture);
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    expectSame(shown.uncited, [
+      {
+        commit: fixture.commits.notes,
+        subject: "docs: describe the module",
+      },
+      {
+        commit: hidden,
+        subject: "docs: reorder \\u{202e}the text",
+      },
+    ]);
+
+    expectSame(JSON.stringify(shown).includes("\u202E"), false);
   },
 );

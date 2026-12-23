@@ -45,7 +45,8 @@ bun scripts/release.ts preview /tmp/release.json
 
 `kind` is `breaking`, `added`, `changed`, `removed`, `fixed` or `security`. The entry in
 [CHANGELOG.md](../CHANGELOG.md) and the release notes are built from the same list.
-`uncited` names the commits that no change mentions.
+`uncited` names the commits that no change mentions. An invisible character in one of
+their subjects appears as text, such as `\u{202e}`.
 
 The commit, the tag and the check live in a separate clone under
 `$XDG_STATE_HOME/tessera/releases`, by default `~/.local/state/tessera/releases`. Your
@@ -72,16 +73,19 @@ require permission for `bun scripts/release.ts publish` in OpenCode. The rule mu
 every shell tool that the agent has, including MCP tools such as `lean-ctx_ctx_shell`. A
 rule for the built-in shell alone does not stop them.
 
-The clone takes your identity, signing settings and SSH command from the checkout. The
-hooks of the checkout run for the commit, the tag and the push, so the `pre-push` hook
-runs as for any other push. The script pushes objects, so the hook reads their IDs where
-it would otherwise read the names of local refs. The install and the check use the
-clone's own hooks directory, so a hook manager that they start cannot write into yours.
+The clone takes your identity, signing settings and SSH command from the checkout. Each
+attempt writes the clone's own Git settings anew, so what the check leaves there has no
+effect. The hooks of the checkout run for the commit, the tag and the push, so the
+`pre-push` hook runs as for any other push. The script pushes objects, so the hook reads
+their IDs where it would otherwise read the names of local refs. The install and the
+check use the clone's own hooks directory, so a hook manager that they start cannot
+write into yours.
 
 The GitHub Release is created in a temporary repository that holds only the approved
 commit, tag and notes. This step holds the token, so it reads none of your Git settings
-and runs no hooks. A `release-it` key in the repository's `package.json` has no effect on
-`scripts/release.ts`.
+and runs no hooks. Every step reads its release-it settings from a new directory. Neither
+a `release-it` key in the repository's `package.json` nor a file that the check or a hook
+leaves beside the clone has an effect on them.
 
 The clone does not copy credential helpers or URL rewrites. If only a conditional include
 or the checkout's own configuration sets them, the push cannot sign in: move them to your
@@ -90,7 +94,11 @@ global configuration.
 Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push,
 but not to the step that creates the GitHub Release. The script compares only the address
 in `remote.origin.url` with the preview, so a rewrite must not lead to another
-repository. A push URL that only the checkout sets is not used.
+repository.
+
+Your global configuration must not set `remote.origin.push`, `remote.origin.pushurl` or
+`remote.origin.mirror`, or another `remote.origin.url`. Each of them changes what Git
+pushes or where, so the release stops. If only the checkout sets them, they are not used.
 
 To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
 unconfirmed one.
@@ -173,7 +181,7 @@ other message below means that this command changed nothing on GitHub.
 | `Release tags differ` | Compare `git tag` with `git ls-remote --tags origin`. Fetch missing tags. Never move a published one. |
 | `Unsupported remote` | Set `origin` to the GitHub URL without a user name and password. |
 | `Missing credentials` | Run `gh auth login` with an account that can push. |
-| `Missing prerequisite` | Start Docker or install the named program. |
+| `Missing prerequisite` | Start Docker, install the named program or remove the Git setting that the message names. |
 | `Incomplete history` | Run `git fetch --unshallow --tags`. |
 | `No release tag` | Run `git fetch --tags`. If the remote has none either, ask the owner. |
 | `Stale proposal` | The candidate, the base or the tools changed. Propose again and review the new range. Do not just copy the new digest. |
@@ -189,6 +197,10 @@ other message below means that this command changed nothing on GitHub.
 | `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. To give up, see [below](#give-up-a-conflicting-release). |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
 | `Another release command is running` | Wait for it. The lock of a process that has ended is taken over. |
+
+If `publish` itself was killed, a `git push` that it started can still be running. Wait
+until that push has ended before you run `cancel`. Otherwise `cancel` can report success
+for a release that arrives on GitHub afterwards.
 
 ### Give up a conflicting release
 
