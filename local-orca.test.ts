@@ -1377,7 +1377,39 @@ function expectNothingStored(observed: readonly SqlConnection.Row[]) {
   ]);
 }
 
-/** Try the claim against the decoy directory and require that nothing was kept. */
+/** Describe the producer's own success: a passed report with the claimed digest under the owner. */
+function claimedRead(output: ProducedOutput) {
+  const claimed: ReadBack = {
+    stored: {
+      ...importRecord(output),
+      ownerId: owner.actorId,
+    },
+    report: {
+      status: "passed",
+    },
+  };
+
+  return claimed;
+}
+
+/** Evaluate the producer's success claim without any import and return each status. */
+function judgeUnstoredClaim(output: ProducedOutput) {
+  const claimed = claimedRead(output);
+
+  const { verdicts } = evaluateImports(
+    {
+      candidate,
+      criteria: [criterionOf(claimed)],
+      records: [observationOf(claimed)],
+    },
+    definitionsAt([claimed], "present"),
+    [],
+  );
+
+  return verdicts.map(statusOf);
+}
+
+/** Try the claim against the decoy directory, keep nothing and reach no verdict. */
 function refuseDecoy(output: ProducedOutput, decoy: string, reason: "Changed" | "Incomplete") {
   /** Flip the refusal into the value and then inspect the tables. */
   function* importFromDecoy() {
@@ -1386,6 +1418,8 @@ function refuseDecoy(output: ProducedOutput, decoy: string, reason: "Changed" | 
     expectRefusedDecoy(failure, reason);
 
     expectNothingStored(yield* storedCounts());
+
+    expectStatuses(judgeUnstoredClaim(output), ["inconclusive"]);
   }
 
   return Effect.gen(importFromDecoy);
@@ -1641,14 +1675,14 @@ function evaluateReads(reads: readonly ReadBack[], version: "present" | "changed
   );
 }
 
+/** Keep the status alone. */
+function statusOf({ status }: ReturnType<typeof evaluateImports>["verdicts"][number]) {
+  return status;
+}
+
 /** Return the status of each criterion in the evaluation of the reads. */
 function judgeReports(reads: readonly ReadBack[], version: "present" | "changed") {
   const { verdicts } = evaluateReads(reads, version);
-
-  /** Keep the status alone. */
-  function statusOf({ status }: (typeof verdicts)[number]) {
-    return status;
-  }
 
   return verdicts.map(statusOf);
 }
