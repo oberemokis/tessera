@@ -3,6 +3,7 @@ import { Data, Deferred, Effect, Exit, Fiber, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, describe, expect, test } from "vitest";
 import { append, migrateContinuity } from "../memory/continuity.ts";
+import { decodeChangeObservation, type ChangeObservation } from "../runtime/change-observation.ts";
 import { migrate } from "./migrations.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import { startExecution } from "./postgres.ts";
@@ -75,6 +76,112 @@ const imported: ImportRecord = {
   type: "text/plain",
   size: output.byteLength,
   digest: outputDigest,
+};
+
+const waitHead = "a".repeat(40);
+
+const storedTarget: (typeof ChangeObservation.Encoded)["saved"] = {
+  version: 1,
+  binding: {
+    stage: "STAGE-review",
+    contract: {
+      id: "repository-lookup",
+      version: "1",
+    },
+    adapter: "github-primary",
+    origin: {
+      _tag: "stage",
+      from: ["directory.mappings.widgets.instance"],
+    },
+    required: [],
+    optional: [],
+    gaps: [],
+    settings: "c".repeat(64),
+  },
+  projectId: owner.projectId,
+  action: "repository.read",
+  alias: "widgets",
+  webOrigin: "https://github.example.test",
+  apiRoot: "https://github.example.test/api/v3",
+  apiVersion: "2022-11-28",
+  release: "3.19.0",
+  repositoryId: "17",
+  principalId: "29",
+  object: {
+    kind: "change",
+    number: 12,
+    sourceRepositoryId: "17",
+    targetRepositoryId: "17",
+  },
+};
+
+const storedInspection: (typeof ChangeObservation.Encoded)["last"] = {
+  version: 1,
+  observedAt: 1000,
+  candidate: {
+    targetRepositoryId: "17",
+    sourceRepositoryId: "17",
+    head: waitHead,
+    targetBranch: "main",
+    targetTip: "b".repeat(40),
+    comparisonBase: "d".repeat(40),
+    mergeSha: null,
+  },
+  files: {
+    coverage: "complete",
+    items: [],
+  },
+  reviews: {
+    coverage: "forbidden",
+    reason: "refused",
+    items: [],
+  },
+  checks: {
+    coverage: "complete",
+    items: [
+      {
+        citation: {
+          instance: "github-primary",
+          repositoryId: "17",
+          kind: "check",
+          id: "8201",
+          revision: waitHead,
+          digest: "e".repeat(64),
+        },
+        appId: "15368",
+        name: "test",
+        sha: waitHead,
+        status: "running",
+        conclusion: null,
+        startedAt: 500,
+        expectsRun: true,
+      },
+    ],
+  },
+  statuses: {
+    coverage: "complete",
+    items: [],
+  },
+  runs: {
+    coverage: "complete",
+    items: [],
+  },
+  jobs: {
+    coverage: "complete",
+    items: [],
+  },
+};
+
+// A wait after one finished poll, as a process stores it before it stops.
+const storedWait: typeof ChangeObservation.Encoded = {
+  version: 1,
+  saved: storedTarget,
+  head: waitHead,
+  targetBranch: "main",
+  deadline: 3_600_000,
+  polls: 1,
+  notBefore: 16_000,
+  last: storedInspection,
 };
 
 const allowedEntry = {
@@ -1946,6 +2053,44 @@ postgresSuite(
               },
             ]);
           },
+        );
+      },
+    );
+
+    /** Decode the bytes of a stored wait, or fail the test. */
+    function decodedWait(content: Uint8Array) {
+      const stored: unknown = JSON.parse(Buffer.from(content).toString("utf8"));
+
+      return Result.getOrThrow(decodeChangeObservation(stored));
+    }
+
+    /** The restored wait equals the stored one in every field. */
+    function expectStoredWait(observed: unknown, expected: unknown) {
+      expect(observed).toStrictEqual(expected);
+    }
+
+    test(
+      "keep a stored wait readable for its project alone after reconnect",
+      /** A restarted process decodes the same wait from the stored bytes. */
+      async function restoreStoredWait() {
+        const content = Buffer.from(JSON.stringify(storedWait));
+
+        const saved = await database().runPromise(storeArtifact(owner, content, 3600));
+
+        await reconnect();
+
+        const restored = await database().runPromise(readArtifact(owner, saved));
+
+        expectStoredWait(decodedWait(restored), storedWait);
+
+        const stranger = {
+          ...owner,
+          projectId: "PROJECT-b",
+        };
+
+        expectArtifactFailure(
+          await database().runPromise(Effect.result(readArtifact(stranger, saved))),
+          "EvidenceUnavailable",
         );
       },
     );

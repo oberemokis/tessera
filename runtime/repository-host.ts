@@ -1,6 +1,6 @@
 import type { ReadableStream } from "node:stream/web";
 import { isDeepStrictEqual } from "node:util";
-import { Context, Data, Effect, Redacted, Result, Schema as S, type Layer } from "effect";
+import { Clock, Context, Data, Effect, Redacted, Result, Schema as S, type Layer } from "effect";
 import type { Binding } from "../core/binding.ts";
 import {
   decodeRepositoryBinding,
@@ -55,22 +55,27 @@ export class RepositoryFailure extends Data.TaggedError("RepositoryFailure")<{
     | "UnsafeTransport"
     /** A controlled adapter was asked to serve an address outside the loopback. */
     | "Untested"
-    /** The registered adapter was built for another installation than the directory lists. */
+    /** The adapter was built for another installation, or the work reads another provider. */
     | "Misconfigured"
-    /** The host answered with a redirect, which is never followed. */
+    /** The answer is a redirect that the read does not permit. Nothing was sent to its address. */
     | "Redirected"
     /** The host does not serve the configured API version, or reports a release that is not listed. */
     | "UnsupportedVersion"
     /** The host refused the credential or hides the resource from it. */
     | "Refused"
-    /** The host could not be reached or did not complete its answer. */
+    /** The host could not be reached, did not complete its answer or used up the time. */
     | "Unavailable"
-    /** The answer does not have the documented form. */
+    /** The answer does not have the documented form, or its reader failed. */
     | "InvalidReport"
-    /** The lookup reached its call limit. */
+    /** The verification and its work reached their common call limit. */
     | "Exhausted"
     /** The host now reports an identity other than the saved one. */
-    | "Changed";
+    | "Changed"
+    /** The host asks the account to send fewer requests. */
+    | "RateLimited";
+
+  /** Receive the wait in seconds that a rate limit asks for. Absent when the host names none. */
+  readonly retryAfterSeconds?: number;
 }> {}
 
 /** Refuse a stage whose budget sets a limit that the host cannot measure. */
@@ -122,13 +127,34 @@ export type ReadRefusal =
   /** The caller may no longer read the target, whatever the host answered. */
   | AccessDenied;
 
+/** Supply the query of one request as decoded names and values. The host encodes both. */
+export type RepositoryQuery = Readonly<Record<string, string>>;
+
 /** Read from one installation. The host adds the credential, so an adapter never sees it. */
 export type RepositoryApi = {
   /**
    * Read the resource below the API root. Each segment is encoded alone, including its slashes.
-   * Access is checked again after the answer, before the adapter receives it.
+   * Access is checked again after the answer, before the adapter receives it. Without a query the
+   * address ends after the last segment.
    */
-  readonly get: (segments: readonly string[]) => Effect.Effect<RepositoryReply, ReadRefusal>;
+  readonly get: (
+    segments: readonly string[],
+    query?: RepositoryQuery,
+  ) => Effect.Effect<RepositoryReply, ReadRefusal>;
+};
+
+/** Read evidence of a verified repository, including files that the host keeps elsewhere. */
+export type EvidenceApi = RepositoryApi & {
+  /**
+   * Read a file that the host serves through one redirect to its storage. The storage receives no
+   * credential and must belong to the hosts that the reader declares. Both requests count as calls,
+   * and access is checked again before the result is returned. No failure contains the address of
+   * the storage, because its query is a credential.
+   */
+  readonly download: <A>(
+    segments: readonly string[],
+    read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
+  ) => Effect.Effect<A, ReadRefusal>;
 };
 
 /** Describe where the credential goes. This is static data and never contains the token. */
@@ -142,7 +168,7 @@ export type CredentialHeader = {
 
 /**
  * Translate one provider's wire format into the identities of the shared contract.
- * A read may send several requests, because the host checks access again after every answer.
+ * A read may send several requests, because the host checks access before and after each of them.
  */
 export type RepositoryProvider = {
   /** Name the provider. Keep the name stable, because another one blocks every saved binding. */
@@ -398,8 +424,14 @@ export const readReport = Effect.fn(function* <A>(
   return yield* decode(body).pipe(Effect.mapError(invalidReport));
 });
 
-/** Limit all requests of one lookup together, so that a slow host cannot hold a stage open. */
-const requestDeadline = "30 seconds";
+/** Limit the whole verification in milliseconds, so that a slow host cannot hold a stage open. */
+const verificationDeadline = 30_000;
+
+/** Limit one request in milliseconds, so that a silent answer leaves time for the others. */
+const requestDeadline = 30_000;
+
+/** Limit the whole work in milliseconds, even if it handles every failure and asks again. */
+const workDeadline = 120_000;
 
 /** Limit one answer to 5 MiB, so that a host cannot exhaust the memory of this process. */
 const maxAnswerBytes = 5 * 1024 * 1024;
@@ -503,6 +535,7 @@ function isBelow(root: URL, address: URL) {
 function resourceAddress(
   instance: RepositoryInstance,
   segments: readonly string[],
+  query: RepositoryQuery = {},
 ): Result.Result<URL, RepositoryFailure> {
   if (segments.some(isUnusableSegment)) {
     return Result.fail(repositoryFailure(instance, "InvalidReport"));
@@ -515,6 +548,11 @@ function resourceAddress(
 
   if (!isBelow(root, address)) {
     return Result.fail(repositoryFailure(instance, "InvalidReport"));
+  }
+
+  // The parameters encode every reserved character, so no value can add another parameter.
+  for (const [name, value] of Object.entries(query)) {
+    address.searchParams.append(name, value);
   }
 
   return Result.succeed(address);
@@ -543,10 +581,13 @@ function checkAccess({ caller, target }: Access) {
   );
 }
 
-/** Share one permitted target, its adapter and its credential between the requests of a lookup. */
+/** Share one permitted target, its adapter and its credential between all requests of one run. */
 type Connection = Access & {
   /** Send one HTTP request. */
   readonly fetch: RepositoryHost["fetch"];
+
+  /** Supply the variables of the sending process, which are checked before every request. */
+  readonly environment: RepositoryHost["environment"];
 
   /** Supply the adapter, which names the headers of a request. */
   readonly provider: RepositoryProvider;
@@ -556,6 +597,9 @@ type Connection = Access & {
 
   /** Limit the number of requests. Infinity means that the stage sets no limit. */
   readonly callLimit: number;
+
+  /** List the host name suffixes that a download may be redirected to. */
+  readonly downloadHosts: readonly string[];
 };
 
 /** Build the only request that carries the credential. No other function reads the token. */
@@ -578,28 +622,51 @@ function authorizedRequest(
   };
 }
 
+/** Build the request for a storage. It receives no connection, so it cannot reach the token. */
+function storageRequest(signal: AbortSignal): RequestInit {
+  return {
+    method: "GET",
+
+    // Only the first redirect was checked, so the storage must not lead any further.
+    redirect: "manual",
+    signal,
+  };
+}
+
 /** Detect an answer that points to another address. */
 function isRedirect(status: number) {
   return status >= 300 && status < 400;
 }
 
-/** Detect an answer of a host that is overloaded or broken. */
+/** Detect an answer of a host that is broken. */
 function isOutage(status: number) {
-  return status === 429 || status >= 500;
+  return status >= 500;
 }
 
-/** List the answers to an unknown API version. The host fixes the address, so no other cause remains. */
+/** Detect the headers of a refusal that ends after a wait. */
+function asksToWait(headers: Headers) {
+  return headers.has("retry-after") || headers.get("x-ratelimit-remaining") === "0";
+}
+
+/** Detect a request for fewer calls. A plain 403 without its headers refuses the credential. */
+function isRateLimit({ status, headers }: Response) {
+  return status === 429 || (status === 403 && asksToWait(headers));
+}
+
+/** List the answers to an unknown API version. A verification leaves no other cause for them. */
 const versionStatuses = new Set([400, 410]);
 
 /** List the answers that refuse the credential or hide a resource from it. */
 const refusalStatuses = new Set([401, 403, 404]);
 
-/** Classify a status, or return nothing for the only one whose body is read. */
-function statusProblem(status: number):
+/** Classify an answer, or return nothing for the only status whose body is read. */
+function answerProblem(response: Response):
   /** The answer is refused under this category. */
   | RepositoryFailure["reason"]
   /** The answer is successful. */
   | undefined {
+  const { status } = response;
+
   if (status === 200) {
     return undefined;
   }
@@ -612,11 +679,108 @@ function statusProblem(status: number):
     return "UnsupportedVersion";
   }
 
+  if (isRateLimit(response)) {
+    return "RateLimited";
+  }
+
   if (refusalStatuses.has(status)) {
     return "Refused";
   }
 
   return isOutage(status) ? "Unavailable" : "InvalidReport";
+}
+
+/** Read a header that holds a whole number, or return nothing for any other text. */
+function readWholeNumber(headers: Headers, name: string) {
+  const text = headers.get(name) ?? "";
+
+  if (!/^[0-9]+$/u.test(text)) {
+    return undefined;
+  }
+
+  const number = Number(text);
+
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+/** Read the seconds until the host accepts calls again, or return nothing while calls are left. */
+function secondsUntilReset(headers: Headers, now: number) {
+  if (headers.get("x-ratelimit-remaining") !== "0") {
+    return undefined;
+  }
+
+  const reset = readWholeNumber(headers, "x-ratelimit-reset");
+
+  if (reset === undefined) {
+    return undefined;
+  }
+
+  return Math.max(0, Math.ceil(reset - now / 1000));
+}
+
+/** Report a rate limit with the wait that the host names, if it names one. */
+function rateLimitFailure({ id }: RepositoryInstance, headers: Headers, now: number) {
+  const limit = {
+    instance: id,
+    reason: "RateLimited",
+  } as const;
+
+  const retryAfterSeconds =
+    readWholeNumber(headers, "retry-after") ?? secondsUntilReset(headers, now);
+
+  if (retryAfterSeconds === undefined) {
+    return new RepositoryFailure(limit);
+  }
+
+  return new RepositoryFailure({
+    ...limit,
+    retryAfterSeconds,
+  });
+}
+
+/** Keep the category and the headers of a refused answer until the clock is read for its wait. */
+type RefusedAnswer = {
+  /** Receive the category of the refusal. */
+  readonly reason: RepositoryFailure["reason"];
+
+  /** Receive the headers, which never become part of a failure. */
+  readonly headers: Headers;
+};
+
+/** Turn a refused answer into a failure without any of its content. */
+const refuse = Effect.fn(function* (
+  instance: RepositoryInstance,
+  { reason, headers }: RefusedAnswer,
+) {
+  if (reason !== "RateLimited") {
+    return yield* repositoryFailure(instance, reason);
+  }
+
+  const now = yield* Clock.currentTimeMillis;
+
+  return yield* rateLimitFailure(instance, headers, now);
+});
+
+/** Release the connection of an answer whose body nobody reads any further. */
+async function discardBody({ body }: Response) {
+  try {
+    await body?.cancel();
+  } catch {
+    // A broken body, or one that a reader still holds, does not change the classification.
+  }
+}
+
+/** Refuse an answer and release its connection. */
+async function refuseAnswer(
+  response: Response,
+  reason: RefusedAnswer["reason"],
+): Promise<Result.Result<never, RefusedAnswer>> {
+  await discardBody(response);
+
+  return Result.fail({
+    reason,
+    headers: response.headers,
+  });
 }
 
 /**
@@ -665,22 +829,18 @@ async function readBody({ body }: Response): Promise<unknown> {
 
 /** Classify an answer and read its body only if the host reports success. */
 async function receiveReply(
-  instance: RepositoryInstance,
   response: Response,
-): Promise<Result.Result<RepositoryReply, RepositoryFailure>> {
-  const problem = statusProblem(response.status);
+): Promise<Result.Result<RepositoryReply, RefusedAnswer>> {
+  const problem = answerProblem(response);
 
   if (problem) {
-    // Release the connection, because nothing reads the body of a refusal.
-    await response.body?.cancel();
-
-    return Result.fail(repositoryFailure(instance, problem));
+    return refuseAnswer(response, problem);
   }
 
   const body = await readBody(response);
 
   if (body === undefined) {
-    return Result.fail(repositoryFailure(instance, "InvalidReport"));
+    return refuseAnswer(response, "InvalidReport");
   }
 
   /** Read one header without exposing the rest of the answer. */
@@ -694,17 +854,157 @@ async function receiveReply(
   });
 }
 
-/** Send one request and read its answer. An interruption cancels both. */
-const exchange = Effect.fn(function* (connection: Connection, address: URL) {
-  const { fetch, target } = connection;
+/**
+ * Accept the redirect of a download and read only its unchecked address. The address is empty when
+ * the redirect names none. A file that the API sends directly is an invalid report.
+ */
+async function receiveRedirect(response: Response): Promise<Result.Result<string, RefusedAnswer>> {
+  const problem = answerProblem(response);
 
+  if (problem !== "Redirected") {
+    return refuseAnswer(response, problem ?? "InvalidReport");
+  }
+
+  await discardBody(response);
+
+  return Result.succeed(response.headers.get("location") ?? "");
+}
+
+/** Hand the body of a successful answer to its reader. */
+async function receiveFile<A>(
+  response: Response,
+  read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
+): Promise<Result.Result<A, RefusedAnswer>> {
+  const problem = answerProblem(response);
+
+  if (problem) {
+    return refuseAnswer(response, problem);
+  }
+
+  if (!response.body) {
+    return refuseAnswer(response, "InvalidReport");
+  }
+
+  /** Keep what the reader returned. */
+  function acceptFile(value: A): Result.Result<A, RefusedAnswer> {
+    return Result.succeed(value);
+  }
+
+  /** Drop the cause, which can quote the file or the signed address. */
+  function refuseFile() {
+    return refuseAnswer(response, "InvalidReport");
+  }
+
+  // Calling the reader from the promise also catches one that throws before it returns a promise.
+  return Promise.resolve(response.body).then(read).then(acceptFile, refuseFile);
+}
+
+/** Detect an address with a user or a password. */
+function hasUserInfo({ username, password }: URL) {
+  return username !== "" || password !== "";
+}
+
+/** Accept a host name only if a label of its own stands before the suffix. */
+function isBelowSuffix(hostname: string, suffix: string) {
+  const label = hostname.slice(0, -suffix.length);
+
+  return hostname.endsWith(suffix) && label !== "" && !label.endsWith(".");
+}
+
+/** Accept an encrypted address on the default port of a declared storage host. */
+function isDeclaredStorage({ protocol, port, hostname }: URL, suffixes: readonly string[]) {
+  /** Compare the host with one declared suffix. */
+  function isBelowHost(suffix: string) {
+    return isBelowSuffix(hostname, suffix);
+  }
+
+  return protocol === "https:" && port === "" && suffixes.some(isBelowHost);
+}
+
+/** Accept the loopback only for an adapter whose installation is a controlled fixture. */
+function isControlledStorage({ href, protocol }: URL, { verification }: RepositoryProvider) {
+  // Another scheme, such as that of a local file, can name the loopback as its host too.
+  return verification === "controlled" && /^https?:$/u.test(protocol) && isLoopbackAddress(href);
+}
+
+/** Accept a storage that the reader or the controlled adapter permits. */
+function isPermittedStorage(address: URL, { provider, downloadHosts }: Connection) {
+  return (
+    !hasUserInfo(address) &&
+    (isDeclaredStorage(address, downloadHosts) || isControlledStorage(address, provider))
+  );
+}
+
+/** Address the storage of a file, or refuse the redirect without quoting its address. */
+function storageAddress(
+  connection: Connection,
+  location: string,
+): Result.Result<URL, RepositoryFailure> {
+  const { instance } = connection.target;
+
+  // A relative address does not parse alone. It would lead back to the API without a credential.
+  if (!URL.canParse(location)) {
+    return Result.fail(repositoryFailure(instance, "Redirected"));
+  }
+
+  const address = new URL(location);
+
+  if (!isPermittedStorage(address, connection)) {
+    return Result.fail(repositoryFailure(instance, "Redirected"));
+  }
+
+  return Result.succeed(address);
+}
+
+/**
+ * End an effect after a time. The interruption aborts the signal of its open request.
+ * @param instance Installation that used up the time.
+ * @param milliseconds Longest duration of the effect.
+ * @param effect Effect to limit.
+ * @returns The effect, which fails as `Unavailable` when its time is over.
+ */
+function withDeadline<A, E>(
+  instance: RepositoryInstance,
+  milliseconds: number,
+  effect: Effect.Effect<A, E>,
+) {
+  /** Report that the host used up the time. */
+  function timeExpired() {
+    return Effect.fail(repositoryFailure(instance, "Unavailable"));
+  }
+
+  return effect.pipe(
+    Effect.timeoutOrElse({
+      duration: milliseconds,
+      orElse: timeExpired,
+    }),
+  );
+}
+
+/** Describe one request and how its answer becomes a value. */
+type Exchange<A> = {
+  /** Supply the complete address. */
+  readonly address: URL;
+
+  /** Build the options of the request, including any credential. */
+  readonly options: (signal: AbortSignal) => RequestInit;
+
+  /** Read the answer while the signal of its request still applies. */
+  readonly receive: (response: Response) => Promise<Result.Result<A, RefusedAnswer>>;
+};
+
+/** Send one request and read its answer. An interruption cancels both. */
+const exchange = Effect.fn(function* <A>(
+  { fetch, target }: Connection,
+  { address, options, receive }: Exchange<A>,
+) {
   const { instance } = target;
 
   /** Keep the answer under the signal of its request, so that a slow body can be cancelled too. */
   async function sendAndReceive(signal: AbortSignal) {
-    const response = await fetch(address, authorizedRequest(connection, signal));
+    const response = await fetch(address, options(signal));
 
-    return receiveReply(instance, response);
+    return receive(response);
   }
 
   /** Drop the cause, which can quote the address or the credential. */
@@ -712,21 +1012,53 @@ const exchange = Effect.fn(function* (connection: Connection, address: URL) {
     return repositoryFailure(instance, "Unavailable");
   }
 
-  const reply = yield* Effect.tryPromise({
+  const answer = yield* Effect.tryPromise({
     try: sendAndReceive,
     catch: connectionFailure,
   });
 
-  return yield* Effect.fromResult(reply);
+  if (Result.isFailure(answer)) {
+    return yield* refuse(instance, answer.failure);
+  }
+
+  return answer.success;
 });
 
-/** Offer an adapter the reads of one lookup, which share a single call limit. */
-function connect(connection: Connection): RepositoryApi {
-  const { target, callLimit } = connection;
+/** Offer the reads of one run together with the memory of a refused access. */
+type Session = {
+  /** Read from the installation and its storage. */
+  readonly api: EvidenceApi;
+
+  /** Fail if access was refused around any request, even if the reader handled that failure. */
+  readonly requireAccess: () => Result.Result<void, AccessDenied>;
+};
+
+/** Open the reads of one run, which share a single call limit. */
+function connect(connection: Connection): Session {
+  const { target, provider, environment, callLimit } = connection;
 
   const { instance } = target;
 
   let sent = 0;
+
+  let access: Result.Result<void, AccessDenied> = Result.succeed(undefined);
+
+  /** Read the remembered refusal. A right that returns later does not end it. */
+  function requireAccess() {
+    return access;
+  }
+
+  /** Remember a refused access, because the work can handle the failure and continue. */
+  function rememberRefusal(refusal: AccessDenied) {
+    access = Result.fail(refusal);
+
+    return refusal;
+  }
+
+  /** Check the current access of the caller and remember a refusal. */
+  function confirmAccess() {
+    return checkAccess(connection).pipe(Effect.mapError(rememberRefusal));
+  }
 
   /** Count a request before it is sent, so that one without an answer counts too. */
   function claimCall(): Result.Result<void, RepositoryFailure> {
@@ -739,23 +1071,77 @@ function connect(connection: Connection): RepositoryApi {
     return Result.succeed(undefined);
   }
 
-  /** Read one resource below the API root, provided that the caller may still see the outcome. */
-  const get = Effect.fn(function* (segments: readonly string[]) {
-    const address = yield* Effect.fromResult(resourceAddress(instance, segments));
+  /** Send one request, provided that the caller may still see the outcome. */
+  const send = Effect.fn(function* <A>(request: Exchange<A>) {
+    yield* Effect.fromResult(requireAccess());
+
+    // The work can wait between two requests, and the process can change in the meantime.
+    yield* Effect.fromResult(requireTransport(instance, environment, provider));
+
+    // The right can end during such a wait too. A refusal sends nothing and counts no call.
+    yield* confirmAccess();
 
     yield* Effect.fromResult(claimCall());
 
-    const outcome = yield* Effect.result(exchange(connection, address));
+    const outcome = yield* Effect.result(
+      withDeadline(instance, requestDeadline, exchange(connection, request)),
+    );
 
     // Check before anyone judges the outcome, so that a withdrawn right also hides a failure.
-    // This covers the next request too, because nothing waits in between.
-    yield* checkAccess(connection);
+    yield* confirmAccess();
 
     return yield* Effect.fromResult(outcome);
   });
 
+  /** Build the options of a request to the API, the only ones that carry the credential. */
+  function authorized(signal: AbortSignal) {
+    return authorizedRequest(connection, signal);
+  }
+
+  /** Read one resource below the API root. */
+  const get = Effect.fn(function* (segments: readonly string[], query?: RepositoryQuery) {
+    const address = yield* Effect.fromResult(resourceAddress(instance, segments, query));
+
+    return yield* send({
+      address,
+      options: authorized,
+      receive: receiveReply,
+    });
+  });
+
+  /** Ask the API for the address of a file, then read the file without the credential. */
+  const download = Effect.fn(function* <A>(
+    segments: readonly string[],
+    read: (stream: ReadableStream<Uint8Array>) => Promise<A>,
+  ) {
+    const address = yield* Effect.fromResult(resourceAddress(instance, segments));
+
+    const location = yield* send({
+      address,
+      options: authorized,
+      receive: receiveRedirect,
+    });
+
+    const storage = yield* Effect.fromResult(storageAddress(connection, location));
+
+    /** Hand the stored file to the reader of this download. */
+    function receive(response: Response) {
+      return receiveFile(response, read);
+    }
+
+    return yield* send({
+      address: storage,
+      options: storageRequest,
+      receive,
+    });
+  });
+
   return {
-    get,
+    api: {
+      get,
+      download,
+    },
+    requireAccess,
   };
 }
 
@@ -763,6 +1149,9 @@ function connect(connection: Connection): RepositoryApi {
 type Operation = Access & {
   /** Supply the stage's adapter choice, whether it was just resolved or saved earlier. */
   readonly binding: Binding;
+
+  /** Supply the saved record whose change must still be the same. Omit it for a new lookup. */
+  readonly saved?: RepositoryBinding;
 };
 
 /** Receive the part of a record that only the host can supply. */
@@ -944,6 +1333,35 @@ const withToken = Effect.fn(function* <A, E>(
   return yield* Effect.fromResult(delivery.result);
 });
 
+/** Compare the number and both sides of a change. Two records without a change are equal. */
+function isSameChange(
+  { object: saved }: RepositoryBinding,
+  { object: current }: RepositoryBinding,
+) {
+  return (
+    saved?.number === current?.number &&
+    saved?.sourceRepositoryId === current?.sourceRepositoryId &&
+    saved?.targetRepositoryId === current?.targetRepositoryId
+  );
+}
+
+/** Refuse another change than the saved one. A fork can be created again under the same number. */
+function requireSavedChange(
+  { target, saved }: Operation,
+  current: RepositoryBinding,
+): Result.Result<void, RepositoryFailure> {
+  // A new lookup has no earlier record to compare with.
+  if (!saved) {
+    return Result.succeed(undefined);
+  }
+
+  if (!isSameChange(saved, current)) {
+    return Result.fail(repositoryFailure(target.instance, "Changed"));
+  }
+
+  return Result.succeed(undefined);
+}
+
 /** Record what one run verified, or refuse identities that the saved form cannot hold. */
 function recordLookup(
   { caller, target, binding }: Operation,
@@ -971,8 +1389,102 @@ function recordLookup(
   return Result.succeed(record.success);
 }
 
-/** Verify a permitted target with its bound adapter and record the identities that the host reports. */
-const verifyTarget = Effect.fn(function* (host: RepositoryHost, operation: Operation) {
+/** Supply the work of one run. A run that only verifies its target has work without requests. */
+type Work<A> = {
+  /** Name the only acceptable provider. Omit it when nothing reads its wire format. */
+  readonly provider?: string;
+
+  /** List the host name suffixes that a download may be redirected to. */
+  readonly downloadHosts: readonly string[];
+
+  /** Read from the verified target. */
+  readonly read: (verified: VerifiedRead) => Effect.Effect<A, ReadRefusal>;
+};
+
+/** End a run after the verification of its target. */
+const verificationOnly: Work<void> = {
+  downloadHosts: [],
+
+  /** Read nothing. */
+  read() {
+    return Effect.void;
+  },
+};
+
+/** Refuse work that would misread the wire format of the bound provider. */
+function requireReadableProvider(
+  { provider }: Work<unknown>,
+  { name }: RepositoryProvider,
+  instance: RepositoryInstance,
+): Result.Result<void, RepositoryFailure> {
+  // Work without a provider reads no wire format.
+  if (provider === undefined) {
+    return Result.succeed(undefined);
+  }
+
+  if (provider !== name) {
+    return Result.fail(repositoryFailure(instance, "Misconfigured"));
+  }
+
+  return Result.succeed(undefined);
+}
+
+/** Read the identities of the target and record them, including the check of a saved change. */
+const recordIdentities = Effect.fn(function* (
+  api: RepositoryApi,
+  provider: RepositoryProvider,
+  operation: Operation,
+) {
+  const observed = yield* readIdentities(api, provider, operation.target);
+
+  const record = yield* Effect.fromResult(recordLookup(operation, observed));
+
+  yield* Effect.fromResult(requireSavedChange(operation, record));
+
+  return record;
+});
+
+/** Verify the target, then run the work with the same credential and the remaining calls. */
+const verifyThenRead = Effect.fn(function* <A>(
+  connection: Connection,
+  operation: Operation,
+  work: Work<A>,
+) {
+  const { instance, mapping } = operation.target;
+
+  const { api, requireAccess } = connect(connection);
+
+  const binding = yield* withDeadline(
+    instance,
+    verificationDeadline,
+    recordIdentities(api, connection.provider, operation),
+  );
+
+  const reading = work.read({
+    api,
+    binding,
+    path: mapping.path,
+  });
+
+  const outcome = yield* Effect.result(withDeadline(instance, workDeadline, reading));
+
+  // The work can handle a refused access and still return a value, which nobody may receive.
+  yield* Effect.fromResult(requireAccess());
+
+  const value = yield* Effect.fromResult(outcome);
+
+  return {
+    binding,
+    value,
+  };
+});
+
+/** Verify a permitted target with its bound adapter, then run the work that relies on it. */
+const readTarget = Effect.fn(function* <A>(
+  host: RepositoryHost,
+  operation: Operation,
+  work: Work<A>,
+) {
   const { caller, target, binding } = operation;
 
   const { instance } = target;
@@ -984,43 +1496,35 @@ const verifyTarget = Effect.fn(function* (host: RepositoryHost, operation: Opera
 
   const { implementation: provider } = registration;
 
+  yield* Effect.fromResult(requireReadableProvider(work, provider, instance));
+
   yield* Effect.fromResult(requireMeasurableBudget(caller));
 
   yield* Effect.fromResult(requireTransport(instance, host.environment, provider));
 
-  /** Report that the host used up the time of the whole lookup. */
-  function requestsExpired() {
-    return Effect.fail(repositoryFailure(instance, "Unavailable"));
-  }
-
-  /** Send every request of the lookup under one call limit and one deadline. */
-  function identify(token: Redacted.Redacted<string>) {
-    const api = connect({
+  /** Send every request of the run through one connection. */
+  function readWithToken(token: Redacted.Redacted<string>) {
+    const connection: Connection = {
       caller,
       target,
       fetch: host.fetch,
+      environment: host.environment,
       provider,
       token,
       callLimit: caller.budget?.limits.calls ?? Infinity,
-    });
+      downloadHosts: work.downloadHosts,
+    };
 
-    return readIdentities(api, provider, target).pipe(
-      Effect.timeoutOrElse({
-        duration: requestDeadline,
-        orElse: requestsExpired,
-      }),
-    );
+    return verifyThenRead(connection, operation, work);
   }
 
-  const outcome = yield* Effect.result(withToken(host, operation, identify));
+  const outcome = yield* Effect.result(withToken(host, operation, readWithToken));
 
-  // The grant can end during the last step. Both the record and the category of a failure
-  // disclose something about the target.
+  // The grant can end during the last step. The record, the result of the work and the category of
+  // a failure all disclose something about the target.
   yield* checkAccess(operation);
 
-  const observed = yield* Effect.fromResult(outcome);
-
-  return yield* Effect.fromResult(recordLookup(operation, observed));
+  return yield* Effect.fromResult(outcome);
 });
 
 /** Collect the link reader of each installation, since only its adapter knows the form of its pages. */
@@ -1059,6 +1563,24 @@ function bindStage(
   });
 }
 
+/** Settle the target, the access and the adapter of a reference before the host is contacted. */
+const openReference = Effect.fn(function* (host: RepositoryHost, request: RepositoryLookup) {
+  const target = yield* Effect.fromResult(selectTarget(host, request.reference));
+
+  yield* checkAccess({
+    caller: request,
+    target,
+  });
+
+  const binding = yield* Effect.fromResult(bindStage(host, request, target));
+
+  return {
+    caller: request,
+    target,
+    binding,
+  };
+});
+
 /**
  * Verify the repository, account and optional change behind a reference.
  * No secret is read and no request is sent until the reference, the access, the adapter, the
@@ -1069,22 +1591,13 @@ export function lookupRepository(
   request: RepositoryLookup,
 ): Effect.Effect<RepositoryBinding, RepositoryRefusal> {
   return Effect.gen(
-    /** Settle the target, the access and the adapter before the host is contacted. */
+    /** Return the verified identities alone. */
     function* verifyReference() {
-      const target = yield* Effect.fromResult(selectTarget(host, request.reference));
+      const operation = yield* openReference(host, request);
 
-      yield* checkAccess({
-        caller: request,
-        target,
-      });
+      const { binding } = yield* readTarget(host, operation, verificationOnly);
 
-      const binding = yield* Effect.fromResult(bindStage(host, request, target));
-
-      return yield* verifyTarget(host, {
-        caller: request,
-        target,
-        binding,
-      });
+      return binding;
     },
   );
 }
@@ -1160,17 +1673,32 @@ function requireSavedTarget(
   return Result.succeed(undefined);
 }
 
-/** Compare the number and both sides of a change. Two records without a change are equal. */
-function isSameChange(
-  { object: saved }: RepositoryBinding,
-  { object: current }: RepositoryBinding,
+/** Compare a saved record with the caller and the configuration before the host is contacted. */
+const openRecord = Effect.fn(function* (
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller,
 ) {
-  return (
-    saved?.number === current?.number &&
-    saved?.sourceRepositoryId === current?.sourceRepositoryId &&
-    saved?.targetRepositoryId === current?.targetRepositoryId
-  );
-}
+  const record = yield* Effect.fromResult(readRecord(saved));
+
+  yield* Effect.fromResult(requireSameProject(record, caller));
+
+  const target = yield* Effect.fromResult(selectTarget(host, savedReference(record)));
+
+  yield* checkAccess({
+    caller,
+    target,
+  });
+
+  yield* Effect.fromResult(requireSavedTarget(record, target));
+
+  return {
+    caller,
+    target,
+    binding: record.binding,
+    saved: record,
+  };
+});
 
 /**
  * Verify that a saved lookup still names the same target. It accepts no reference, so a new
@@ -1188,31 +1716,90 @@ export function confirmRepository(
   return Effect.gen(
     /** Compare the record with the configuration first, then with the answers of the host. */
     function* verifyRecord() {
-      const record = yield* Effect.fromResult(readRecord(saved));
+      const operation = yield* openRecord(host, saved, caller);
 
-      yield* Effect.fromResult(requireSameProject(record, caller));
+      const { binding } = yield* readTarget(host, operation, verificationOnly);
 
-      const target = yield* Effect.fromResult(selectTarget(host, savedReference(record)));
+      return binding;
+    },
+  );
+}
 
-      yield* checkAccess({
-        caller,
-        target,
-      });
+/** Receive a target whose identities the host has just verified, together with its API. */
+export type VerifiedRead = {
+  /** Read below the API root. All reads share the call limit and the deadline of the work. */
+  readonly api: EvidenceApi;
 
-      yield* Effect.fromResult(requireSavedTarget(record, target));
+  /** Receive the verified identities, including the change if the reference named one. */
+  readonly binding: RepositoryBinding;
 
-      const confirmed = yield* verifyTarget(host, {
-        caller,
-        target,
-        binding: record.binding,
-      });
+  /** List the configured path segments of the repository. */
+  readonly path: readonly string[];
+};
 
-      // A fork can be deleted and created again under the same change number.
-      if (!isSameChange(record, confirmed)) {
-        return yield* repositoryFailure(target.instance, "Changed");
-      }
+/** Supply the work that needs a verified target. */
+export type RepositoryRead<A> = {
+  /** Name the provider whose wire format the work reads. Another provider is `Misconfigured`. */
+  readonly provider: string;
 
-      return confirmed;
+  /**
+   * List the host name suffixes that a download may be redirected to, each with its leading dot.
+   * The loopback is accepted only for a controlled adapter.
+   */
+  readonly downloadHosts: readonly string[];
+
+  /** Read the evidence. A refusal that the work does not handle ends the whole operation. */
+  readonly read: (verified: VerifiedRead) => Effect.Effect<A, ReadRefusal>;
+};
+
+/** Receive what the work returned, together with the identities that it relied on. */
+export type RepositoryReading<A> = {
+  /** Receive the verified identities. Save them to read the same target again later. */
+  readonly binding: RepositoryBinding;
+
+  /** Receive the result of the work. */
+  readonly value: A;
+};
+
+/**
+ * Verify the target behind a reference as `lookupRepository` does, then read from it while the
+ * credential is still available. It sends GET requests only. The verification and the work share
+ * the call limit. The work has a deadline of its own, and so has each of its requests.
+ * Missing evidence is returned to the work as a `RepositoryFailure`, which it may record. A refused
+ * access ends the whole operation, even if the work handles it.
+ */
+export function readWithLookup<A>(
+  host: RepositoryHost,
+  request: RepositoryLookup,
+  work: RepositoryRead<A>,
+): Effect.Effect<RepositoryReading<A>, RepositoryRefusal> {
+  return Effect.gen(
+    /** Settle the reference first, then verify its target and run the work. */
+    function* readReference() {
+      const operation = yield* openReference(host, request);
+
+      return yield* readTarget(host, operation, work);
+    },
+  );
+}
+
+/**
+ * Verify a saved target as `confirmRepository` does, then read from it under the same rules as
+ * `readWithLookup`. It sends GET requests only. A record of another project or of a target that
+ * changed is refused before the work runs.
+ */
+export function readWithSaved<A>(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller,
+  work: RepositoryRead<A>,
+): Effect.Effect<RepositoryReading<A>, RepositoryRefusal> {
+  return Effect.gen(
+    /** Settle the record first, then verify its target and run the work. */
+    function* readRecordedTarget() {
+      const operation = yield* openRecord(host, saved, caller);
+
+      return yield* readTarget(host, operation, work);
     },
   );
 }

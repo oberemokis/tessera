@@ -213,6 +213,85 @@ and change a reference means. The adapter choice follows
     checks actor, project, action and alias. A lookup records the stage as its caller
     states it, so the caller has to pass the stage of its own scope.
 
+### Inspecting a change
+
+The [inspection](../runtime/change-inspection.ts) turns a pull request or a commit into one
+record that a [shared gate](../evaluation/change-gate.ts) can judge. Only
+[one adapter file](../runtime/github-changes.ts) knows GitHub's routes and spellings. No
+production workflow calls either of them yet.
+
+- **Identity.** Every read runs behind the lookup of
+  [Binding a repository](#binding-a-repository) and shares its call limit. The host is
+  asked for the change itself, for the tip of the target branch and for the merge that it
+  prepared. The base commit that GitHub stores with a pull request can be old, so it is not
+  used as the tip.
+- **Evidence.** Files, reviews, discussions, comments, checks, commit statuses, runs and
+  jobs each carry a citation and a coverage of their own: `complete`, `truncated`,
+  `forbidden` or `unavailable`. A list counts as complete only after its last page, without
+  a repeated ID and with the count that the host reports. Checks and jobs of every attempt
+  stay, so a retry does not hide the failure before it.
+- **Moving targets.** The list of files names no commit, so the change is read again right
+  after it. If the head, the target branch or the time of the last update moved, the files are
+  `truncated`, even if the head has returned. After all lists the change, checks, statuses and
+  runs are read once more. A new head empties every part, and a new target branch or tip
+  empties the files. After a change of the target branch the record names no target, and the
+  gate judges nothing. A new attempt or conclusion empties checks, runs and jobs. An edited
+  discussion lowers its coverage. No list is collected a third time.
+- **Gate.** A project declares the candidate (`head`, `merge` or one merge group), and each
+  required check with its app or account, its name and optionally its workflow and event. A
+  result counts only for the exact commit. Checks, runs and jobs must be complete for every
+  required check run, and the files too if it names a workflow. A requirement without a
+  workflow accepts only checks that no run produced. A check of GitHub Actions whose run is
+  not listed counts for nothing. Every run of a named workflow has to
+  supply its check in the newest attempt, also a run that has just started. Anything missing,
+  pending, skipped or not completely read gives `inconclusive`, never a pass.
+- **Logs.** The logs of at most five failed jobs are read last, up to 10 MiB each, and shortened
+  to 200 lines and 16 KiB around the lines that report an error. The download follows one
+  redirect to the storage without the token. No log starts later than 50 seconds after the
+  collection, so the lists are never lost to a slow log. The gate never reads a log.
+- **Waiting.** The [observation](../runtime/change-observation.ts) is a record that the caller
+  stores between polls. It is bound to one head, one target branch, one deadline and 60 polls.
+  Each step and each release of a stored record checks access and identity again. If the
+  host gives no answer, a step returns the earlier inspection unconfirmed, so a caller shows
+  it only after a release. The policy and the awaited subject come from the rules of the
+  caller. A record about another repository, change, head or target branch is refused before
+  any request. Only an inspection of the same step can pass. After the last poll the result is
+  unknown, whatever the record contains.
+- **Text from outside.** [Sources](../memory/change-source.ts) made from an inspection are
+  quoted data without authority. They cannot give an instruction or a right. Known forms of
+  credentials are replaced in reviews, discussions and comments before they enter the
+  inspection, as in logs. The digest of a citation covers the original text.
+- **Limits.**
+  - GitHub does not say which commit a run of `pull_request` checked out. Such a run usually
+    tests a merge, but its check names the head. The merge can belong to an earlier target
+    branch of the change, or to another change with the same head, and neither is detected. The
+    gate counts the run for the head if the project names this event, and adds the caveat
+    `testedCommitUnknown`. A project that needs proof of the tested merge has to select `merge`.
+  - The files show what the change edits since it left the target commit that the change names.
+    That commit can be older than the target tip. The files cannot show that a head behind its
+    target still has an older workflow file. The gate adds the caveat `workflowUnverified`
+    unless the files are compared with the target tip and the run tested the listed commit.
+    Every run of `pull_request` therefore has it.
+  - GitHub lists at most 3,000 files of a change. A list of that size counts as incomplete.
+  - A commit without a change has no list of files, and the same holds for a merge group. The
+    gate adds the same caveat. It also does not prove that the commit belongs to the target
+    repository, because GitHub serves commits of forks there too.
+  - Jobs of one workflow should have different names. The gate counts equal names of earlier
+    attempts, but it cannot know a job that has not been created yet.
+  - GitHub's REST interface does not tell whether a discussion is resolved. The record says
+    unknown.
+  - The redaction knows common forms of credentials. A secret in another form can stay in an
+    excerpt, so the record needs the same protection as the log itself.
+  - Logs of GitHub Enterprise Server can lie on another storage. Such a redirect is refused,
+    and the excerpt is `unavailable`.
+  - Access is checked before and after each request. If it ends right after the first check,
+    that one request can still leave, but its answer is discarded.
+  - Workflows and scripts that a required workflow calls are not compared with the target.
+  - The fork itself is not read. Its files come from the target repository.
+    A change whose fork was deleted is refused, because its source cannot be identified.
+  - Rules of the host such as branch protection are not read. The declared policy is the only
+    source of required checks.
+
 ## Flat modules
 
 Keep the existing directories at the repository root. They are functional
@@ -223,7 +302,7 @@ six-package layout.
 | --- | --- |
 | [core](../core/README.md) | Shared domain schemas, identifiers, commands, events and pure state transitions |
 | [orchestration](../orchestration/README.md) | Planning coordination, scheduling, stage progression, retries and reconciliation |
-| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter, the repository lookup and proposed Git hosting operations |
+| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter, the repository lookup, the inspection of changes and proposed Git hosting operations |
 | [state](../state/README.md) | Storage service contract and durable domain/recovery records |
 | [memory](../memory/README.md) | Reusable knowledge, provenance and cross-session context |
 | [policies](../policies/README.md) | Permission decisions, resource limits and approval rules |

@@ -150,6 +150,9 @@ type Request = typeof Evaluation.Type;
 /** A check status indicates a pass, failure, skip, or inconclusive outcome. */
 type Status = RecordEntry["check"];
 
+/** Share the check status with other judgements, so that all of them report the same outcomes. */
+export type CheckStatus = Status;
+
 /** Sample IDs point to the retained observations, including their raw measurements. */
 export type Verdict = {
   /** Read the identifier of the criterion this verdict assesses. */
