@@ -1621,5 +1621,46 @@
         }
       }
     }
+  },
+  "E-08.1": {
+    "01": {
+      "title": "Stage bindings to independent executors and tools",
+      "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1 and disposable PostgreSQL containers. bun run check exited 0 with 1182 passed, 390 of them on PostgreSQL, 0 failed and 6 skipped of 1188. The skipped cases need a running Orca, Windows, a container image or the macOS sandbox switch. Lost replies, revoked grants and moved targets are injected faults, the controlled runtime and its tools are simulations, and the model provider behind the OpenCode service is a controlled endpoint. An earlier full run on a loaded machine failed one Research test with MissingTool, in code this change does not touch; the test then passed alone three times and its suite once. An independent security review of the same revision covered access, stored records and recovery.",
+      "criteria": {
+        "E-08.1:AC-01": {
+          "result": "pass",
+          "observations": "The guided path and the nested harness path finished through a registered OpenCode 2.5.1 service with a controlled provider and through a controlled runtime with no OpenCode call. With the executor fixed, builtin-digest and webcrypto-digest ran the same content-digest check on separate runs; then only the executor changed. Each run stored its adapter, contract version, origin and settings fingerprint, and counters matched the selected adapter. A harness with only a deterministic check also ran with the executor registry removed."
+        },
+        "E-08.1:AC-02": {
+          "result": "pass",
+          "observations": "Both launch paths, installation checks and restore read records through the adapter's store. An import scan allows runtime/opencode.ts and runtime/operations.ts only in runtime adapters, api/install.ts, fixtures, workers and tests. A launch whose selected store is missing or outdated was refused with no run record, worktree or session, while a run on another adapter and a check-only run proceeded. Installation still requires the OpenCode table. Stored bytes of earlier launch and harness definitions stayed the same, and an earlier OpenCode run continued on its original operation."
+        },
+        "E-08.1:AC-03": {
+          "result": "pass",
+          "observations": "Reversed registration gave the same binding. A stage adapter won over the default, and OpenCode was used only for a profile that names neither. Duplicate, unknown and incompatible registrations failed before a run record, worktree or session. The selection function receives no client, ADE, workspace owner or model fallback, and the settings schema accepts an adapter only on the stages that can use one."
+        },
+        "E-08.1:AC-04": {
+          "result": "pass",
+          "observations": "The controlled runtime offers a typed usage report and OpenCode does not declare it. As an optional need its absence was stored as a gap and the run finished; as a required need the launch was refused with no worktree or session. A hard budget with only an estimate was refused. An enabled extension without its service is an invalid report. The consumer imports no SDK type, and declared support never adds a grant."
+        },
+        "E-08.1:AC-05": {
+          "result": "pass",
+          "observations": "Declared support is checked before a worktree exists, because the live target is known only after allocation; the live probe runs before a session and again before the prompt. The OpenCode probe reads only the service version: with a marker plugin in the project it created no session and loaded no plugin, while creating a session did load it. A capability that only a session can prove was admitted only with isolated support and the prepareSession grant, after the intent was saved. Without the grant no worktree appeared, unsafe preparation was refused, and an unproven capability sent no prompt. A native grant withdrawn before the prompt held the run without a prompt; withdrawn afterwards it stopped the run with one interrupt."
+        },
+        "E-08.1:AC-06": {
+          "result": "pass",
+          "observations": "Session and prompt replies were lost on the controlled runtime, and dispatch and interrupt replies on OpenCode; each client then restarted. Every run looked up its original operation through the saved adapter and target. A missing session, a missing row, a row in a second store and a changed target blocked with the lease retained. Effect counters showed no duplicate session, prompt or interrupt. The controlled runtime accepts a cancellation without acting on it, so interrupt recovery is shown on OpenCode only. Restore reported only what every supplied store agreed on and never dispatched."
+        },
+        "E-08.1:AC-07": {
+          "result": "pass",
+          "observations": "After a wait the default was changed and removed, the adapter was removed and its target was moved. The saved run kept its requirements, contract version, adapter and settings fingerprint, and continued or blocked without a substitute, while a new run adopted the edit. A host with another directory or workspace was refused before a session or prompt, and the run continued once the original place was back. A missing later tool or executor let a submitted prompt finish or time out and then held the run before its next stage. A second operator client with reversed registrations and another default continued the same run after a database reconnect with the same operation, session, writer lease and stored definition, and one prompt in total. Both clients ran in one process. The Orca window switch was skipped on this revision, so it is not part of this evidence."
+        },
+        "E-08.1:AC-08": {
+          "result": "pass",
+          "observations": "One table of cases ran against both digest implementations: success, denial with zero calls, failure, an undeclared capability and a lost reply that stays uncertain without a second call. Adding webcrypto-digest takes its 13-line function in orchestration/content-digest-fixture.ts, one entry in the host registry and one row in the shared test table. No workflow step, policy rule, recovery decision, evidence schema or acceptance ID changes for it."
+        }
+      }
+    }
   }
 }

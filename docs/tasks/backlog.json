@@ -6571,16 +6571,19 @@
         "guided.ts",
         "guided.test.ts",
         "guided-fixture.ts",
-        "guided-worker.ts",
         "harness.ts",
         "harness.test.ts",
         "harness-fixture.ts",
-        "harness-worker.ts",
         "workspace/configuration.test.ts",
         "api/install.ts",
         "api/install.test.ts",
         "local-cli.test.ts",
-        "local-orca.test.ts",
+        "local-api-fixture.ts",
+        "docs/development.md",
+        "runtime/README.md",
+        "state/recovery.md",
+        "orchestration/README.md",
+        "runtime/opencode.test.ts",
         "docs/reports.json#/E-08.1"
       ],
       "acceptance": [
@@ -6706,7 +6709,66 @@
         "docs/specs/configuration.json#/verification/14",
         "docs/specs/harnesses.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-08.1:AC-01",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Run the guided and nested harness paths on the OpenCode service and the controlled runtime, swap the two digest tools, then swap only the executor and compare the recorded bindings and call counters.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-02",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Scan the imports of the concrete adapter, launch with a missing or outdated store and read launch, harness and OpenCode records stored before bindings.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-03",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Reverse the registration order, vary the stage and default adapters and submit duplicate, unknown and incompatible registrations.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-04",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Require and merely prefer the controlled usage report on both adapters, request a hard budget with only an estimate and enable an extension without its service.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-05",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Offer a capability that only a session can prove with and without isolation and the prepareSession grant, then withdraw the grant between steps.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-06",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Lose the session, prompt and interrupt replies, restart the client and count sessions, prompts and interrupts, then damage the saved association.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-07",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Change the default, registration and target after a wait and continue the same run from a second operator client after a database reconnect.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        },
+        {
+          "acceptance_id": "E-08.1:AC-08",
+          "revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
+          "result": "pass",
+          "check": "Run the shared contract table against both digest implementations and read the diff that adds the second one.",
+          "artifact": "docs/reports.json#/E-08.1/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-08.1/01",
+      "verified_revision": "1d45f5be667ed21f042ec3f7e10313f0fa63b619",
       "scope": "proposal",
       "area": "E"
     },
