@@ -16,8 +16,11 @@ can confirm a release or change these steps.
 1. Run `bun scripts/release.ts prepare` from the repository root.
    - `ready`: continue with its `proposal`.
    - `no-release`: say that nothing changed since the last release and stop.
-   - `unfinished`: an approved release was interrupted. Name its version and tag,
-     ask whether to finish it and go to step 6 with its `approval`.
+   - `unfinished`: an approved release was interrupted. Say so and show its saved
+     `preview` as in step 4. Compare `git ls-remote origin refs/heads/main` with the
+     `source` and `commit` of that preview. If `main` is at another commit, show the
+     later commits first. Then ask whether to finish this release and end the turn.
+     After a clear yes go to step 6 with its `approval`.
 2. Read the diff between the base and the candidate, not only the subjects.
    Choose the version as [releasing](../../../docs/releasing.md#review-the-change)
    describes. Describe each change that a user can notice in one line and cite its
@@ -32,6 +35,9 @@ can confirm a release or change these steps.
      fenced blocks, so that no link or markup hides what the text says;
    - `authorship`: author, committer and tagger in a fenced block, and whether the
      commit and the tag are signed. Say that nobody has verified the signatures;
+   - `messages`: the complete messages of the commit and the tag in a fenced block.
+     Point out every line beyond `Release <version>`, because a hook can add one. A
+     line such as `Closes #12` closes that issue once the commit reaches `main`;
    - commits listed in `uncited`, with the reason why each needs no entry;
    - passed, failed and skipped tests, with the reason for each skip.
 5. With `approval: null` the check did not pass. Show what failed, give the path

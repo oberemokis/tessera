@@ -106,6 +106,12 @@ type Unfinished = {
 
   /** Tag of the unfinished release. */
   tag: string;
+
+  /**
+   * The saved preview, so that a person sees again what they confirm. Only `publish` compares it
+   * with the approval.
+   */
+  preview: SavedPreview;
 };
 
 /** What `prepare` found. */
@@ -161,6 +167,24 @@ const Authorship = S.Struct({
 /** One decoded authorship. */
 type Authorship = typeof Authorship.Type;
 
+/** Complete messages of the release commit and the tag, which become public with them. */
+const Messages = S.Struct({
+  /**
+   * Message of the commit, which a hook of the checkout can change. Line feeds stay, and every
+   * other hidden character appears as text.
+   */
+  commit: S.String,
+
+  /**
+   * Message of the annotated tag in the same form. That of a signed tag ends with the signature. It
+   * is not cut off, because a text behind a false signature line would otherwise stay unseen.
+   */
+  tag: S.String,
+});
+
+/** One decoded pair of messages. */
+type Messages = typeof Messages.Type;
+
 /** Everything that a person approves before the release. */
 type Preview = {
   /** Owner and name of the GitHub repository. */
@@ -189,6 +213,9 @@ type Preview = {
 
   /** People and signatures of the commit and the tag. */
   authorship: Authorship;
+
+  /** Complete messages of the commit and the tag. */
+  messages: Messages;
 
   /** Difference that the release commit makes in the changelog. */
   changelog: string;
@@ -285,6 +312,9 @@ const SavedPreview = S.Struct({
   /** People and signatures of the commit and the tag. */
   authorship: Authorship,
 
+  /** Complete messages of the commit and the tag. */
+  messages: Messages,
+
   /** Difference in the changelog. */
   changelog: S.String,
 
@@ -356,6 +386,18 @@ const GitHubRepository = S.Struct({
   ),
 });
 
+/** The part of an answer about one reference that a publication compares. */
+const GitHubReference = S.Struct({
+  /** Full name of the reference, such as `refs/heads/main`. */
+  ref: S.String,
+
+  /** Object that the reference points to. */
+  object: S.Struct({
+    /** Full SHA of a commit, or of the tag object for an annotated tag. */
+    sha: text,
+  }),
+});
+
 /** The part of a release answer that a publication compares. */
 const GitHubRelease = S.Struct({
   /** Tag that the release belongs to. */
@@ -395,6 +437,8 @@ const decodeResult = S.decodeUnknownSync(S.fromJsonString(Published));
 const decodeReport = S.decodeUnknownSync(S.fromJsonString(TestReport));
 
 const decodeRepository = S.decodeUnknownSync(GitHubRepository);
+
+const decodeReference = S.decodeUnknownSync(GitHubReference);
 
 const decodeReleases = S.decodeUnknownSync(S.Array(GitHubRelease));
 
@@ -965,13 +1009,14 @@ function findUnfinished({ current }: Store): Unfinished | undefined {
     return undefined;
   }
 
-  const { tag } = readPreview(files.preview);
+  const shown = readPreview(files.preview);
 
   return {
     state: "unfinished",
     approval: readFileSync(files.approved, "utf8"),
-    version: versionOf(tag),
-    tag,
+    version: versionOf(shown.tag),
+    tag: shown.tag,
+    preview: shown,
   };
 }
 
@@ -1036,7 +1081,10 @@ function parseRefs(output: string): Refs {
   return refs;
 }
 
-/** Ask GitHub for main and the version tags without fetching anything. */
+/**
+ * Ask `origin` for main and the version tags without fetching anything. A URL rewrite or an SSH
+ * alias of the user decides which repository answers.
+ */
 async function listRemote(root: string) {
   const command = ["git", "ls-remote", "--refs", "origin", mainRef, `${tagPrefix}v*`];
 
@@ -1158,9 +1206,9 @@ type Access = {
   token: string;
 };
 
-/** Read JSON from an address below the repository. */
-async function fetchAnswer({ api, repository, token }: Access, path: string): Promise<unknown> {
-  const response = await fetch(`${api}/repos/${repository}${path}`, {
+/** Request an address below the repository and leave the judgement of the status to the caller. */
+function requestGitHub({ api, repository, token }: Access, path: string) {
+  return fetch(`${api}/repos/${repository}${path}`, {
     headers: {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${token}`,
@@ -1170,11 +1218,40 @@ async function fetchAnswer({ api, repository, token }: Access, path: string): Pr
     redirect: "error",
     signal: AbortSignal.timeout(requestTimeout),
   });
+}
+
+/** Read the JSON of a successful response. Every other status throws. */
+async function readJson(response: Response): Promise<unknown> {
   if (!response.ok) {
     throw Error(`status ${response.status}`);
   }
 
   return await response.json();
+}
+
+/** Read JSON from an address below the repository. */
+async function fetchAnswer(access: Access, path: string) {
+  return readJson(await requestGitHub(access, path));
+}
+
+/** Read JSON from an address, or return undefined if GitHub says that nothing is there. */
+async function fetchExisting(access: Access, path: string) {
+  const response = await requestGitHub(access, path);
+
+  const isMissing = response.status === 404;
+  if (isMissing) {
+    return undefined;
+  }
+
+  return readJson(response);
+}
+
+/** Report a failed request without the token. */
+function requestError({ repository, token }: Access, path: string, error: unknown) {
+  const reason = oneLine(hide(messageOf(error), token));
+
+  // The original error may quote the request headers, so it is not attached as a cause.
+  return Error(`GitHub request failed for ${repository}${path}: ${reason}`);
 }
 
 /** Read and decode one answer of the GitHub API. */
@@ -1186,10 +1263,37 @@ async function readGitHub<Answer>(
   try {
     return decode(await fetchAnswer(access, path));
   } catch (error) {
-    const reason = oneLine(hide(messageOf(error), access.token));
+    throw requestError(access, path, error);
+  }
+}
 
-    // The original error may quote the request headers, so it is not attached as a cause.
-    throw Error(`GitHub request failed for ${access.repository}${path}: ${reason}`);
+/** Read the object out of an answer and refuse an answer about another reference. */
+function referencedObject(answer: unknown, name: string) {
+  const { ref, object } = decodeReference(answer);
+
+  const isRequested = ref === name;
+  if (!isRequested) {
+    throw Error(`the answer names ${ref}`);
+  }
+
+  return object.sha;
+}
+
+/**
+ * Ask GitHub itself for the object of a reference.
+ * @param access Access to the repository.
+ * @param name Full name that starts with `refs/`.
+ * @returns The full SHA, or undefined if the reference does not exist. Every other failure throws.
+ */
+async function findReference(access: Access, name: string) {
+  const path = `/git/ref/${name.slice("refs/".length)}`;
+
+  try {
+    const answer = await fetchExisting(access, path);
+
+    return answer === undefined ? undefined : referencedObject(answer, name);
+  } catch (error) {
+    throw requestError(access, path, error);
   }
 }
 
@@ -2007,6 +2111,10 @@ function releaseSettings() {
       release: true,
       releaseName: tagTemplate,
       host: "github.com",
+      // This is the default, stated so that another one cannot post comments with the token.
+      comments: {
+        submit: false,
+      },
     },
   };
 }
@@ -2266,22 +2374,73 @@ function hasTagSignature(object: string) {
   return object.split("\n").some(isSignatureStart);
 }
 
-/**
- * Read who made the commit and the tag, and whether both carry a signature. Nobody has verified
- * these signatures. The raw objects show neither a mailmap nor the result of `log.showSignature`.
- */
-function readAuthorship(clone: string, { commit, tagObject }: Recorded): Authorship {
-  const commitHeaders = headersOf(git(clone, ["cat-file", "commit", commit]));
+/** Complete text of the two recorded objects, headers and message together. */
+type RawObjects = {
+  /** The commit object. */
+  commit: string;
 
-  const tagContent = git(clone, ["cat-file", "tag", tagObject]);
+  /** The tag object. */
+  tag: string;
+};
+
+/**
+ * Read the commit and the tag as Git stores them. This shows neither a mailmap nor the result of
+ * `log.showSignature`.
+ */
+function readObjects(clone: string, { commit, tagObject }: Recorded): RawObjects {
+  return {
+    commit: git(clone, ["cat-file", "commit", commit]),
+    tag: git(clone, ["cat-file", "tag", tagObject]),
+  };
+}
+
+/**
+ * Describe who made the commit and the tag, and whether both carry a signature. Nobody has verified
+ * these signatures.
+ */
+function describeAuthorship({ commit, tag }: RawObjects): Authorship {
+  const commitHeaders = headersOf(commit);
 
   return {
     author: personOf(commitHeaders, "author"),
     committer: personOf(commitHeaders, "committer"),
-    tagger: personOf(headersOf(tagContent), "tagger"),
+    tagger: personOf(headersOf(tag), "tagger"),
     isCommitSigned: hasCommitSignature(commitHeaders),
-    isTagSigned: hasTagSignature(tagContent),
+    isTagSigned: hasTagSignature(tag),
   };
+}
+
+/** Read everything behind the first empty line of a commit or tag object. */
+function rawMessage(object: string) {
+  const end = object.indexOf("\n\n");
+
+  const hasMessage = end !== -1;
+
+  return hasMessage ? object.slice(end + 2) : "";
+}
+
+/** Show the hidden characters of each line as text and keep the line feeds. */
+function showHiddenInLines(value: string) {
+  return value.split("\n").map(showHidden).join("\n");
+}
+
+/** Describe the complete messages of the commit and the tag, which a hook can have changed. */
+function describeMessages({ commit, tag }: RawObjects): Messages {
+  return {
+    commit: showHiddenInLines(rawMessage(commit)),
+    tag: showHiddenInLines(rawMessage(tag)),
+  };
+}
+
+/** Stop if a message holds a secret, because the preview shows it and the release publishes it. */
+function requireSafeMessages({ commit, tag }: RawObjects, token: string) {
+  const hasSecret =
+    holdsSecret(rawMessage(commit), [token]) || holdsSecret(rawMessage(tag), [token]);
+  if (hasSecret) {
+    throw Error(
+      "Invalid release message: the message of the release commit or the tag holds a secret",
+    );
+  }
 }
 
 /** Compute the digest of everything that a person approves, in a fixed order. */
@@ -2301,6 +2460,10 @@ function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array
       tagger: shown.authorship.tagger,
       isCommitSigned: shown.authorship.isCommitSigned,
       isTagSigned: shown.authorship.isTagSigned,
+    },
+    messages: {
+      commit: shown.messages.commit,
+      tag: shown.messages.tag,
     },
     changelog: shown.changelog,
     notes: shown.notes,
@@ -2420,7 +2583,9 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
 
   const recorded = await recordRelease(store, files, release);
 
-  const authorship = readAuthorship(files.repository, recorded);
+  const objects = readObjects(files.repository, recorded);
+
+  requireSafeMessages(objects, ready.access.token);
 
   const changelog = changelogDiff(files.repository, ready.source, recorded.commit);
 
@@ -2435,7 +2600,8 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
     title: release.tag,
     commit: recorded.commit,
     tagObject: recorded.tagObject,
-    authorship,
+    authorship: describeAuthorship(objects),
+    messages: describeMessages(objects),
     changelog,
     notes,
     uncited: listUncited(range, changes),
@@ -2463,13 +2629,14 @@ function setAside({ directory }: Store, path: string) {
   return replaced;
 }
 
-/** Put a complete build in the place of the saved preview, and only then delete the old one. */
-function replaceCurrent(store: Store, build: string) {
-  const replaced = setAside(store, store.current);
+/** Drop the saved preview with its approval, if there is one. */
+function dropPreview(store: Store) {
+  discard(setAside(store, store.current));
+}
 
-  renameSync(build, store.current);
-
-  discard(replaced);
+/** Move a complete build into the place of the saved preview, which `dropPreview` has emptied. */
+function replaceCurrent({ current }: Store, build: string) {
+  renameSync(build, current);
 }
 
 /** Stop while an approved release waits for its completion. */
@@ -2501,11 +2668,18 @@ function removeUnknownFiles(build: string) {
   }
 }
 
-/** Build a preview and save it as the only one of this repository. */
+/**
+ * Build a preview and save it as the only one of this repository. A refused request keeps the
+ * earlier preview.
+ */
 async function createPreview(store: Store, request: ReleaseRequest) {
   requireNothingUnfinished(store);
 
   const plan = await planRelease(store, request);
+
+  // The accepted request asks for another release, so the earlier approval ends here even if the
+  // build fails.
+  dropPreview(store);
 
   const build = mkdtempSync(join(store.directory, "build-"));
 
@@ -2513,6 +2687,9 @@ async function createPreview(store: Store, request: ReleaseRequest) {
     const shown = await buildPreview(store, build, plan);
 
     removeUnknownFiles(build);
+
+    // The install, the check and the hooks can write to this place while they run.
+    dropPreview(store);
 
     replaceCurrent(store, build);
 
@@ -2662,20 +2839,24 @@ async function containsRelease(clone: string, main: string, { source, commit }: 
 
   requireSuccess(result, "git fetch failed");
 
+  // A URL rewrite can lead the fetch to a repository without the main of GitHub. The comparison
+  // then fails, and main counts as conflicting.
   return findWithGit(clone, ["merge-base", "--is-ancestor", commit, main]) !== undefined;
 }
 
 /** Read the three parts of the release from GitHub. */
-async function observeRemote({ store, files, shown, access }: Publication): Promise<Observed> {
-  const refs = await listRemote(store.root);
+async function observeRemote({ files, shown, access }: Publication): Promise<Observed> {
+  // A URL rewrite or an SSH alias leads the push and `git ls-remote` elsewhere, while the GitHub
+  // Release always goes to the real repository. So GitHub itself has to show both references.
+  const main = await findReference(access, mainRef);
 
-  const main = refs.get(mainRef);
+  const tag = await findReference(access, `${tagPrefix}${shown.tag}`);
 
   const releases = await listReleases(access);
 
   return {
     main,
-    tag: refs.get(`${tagPrefix}${shown.tag}`),
+    tag,
     isContained: main ? await containsRelease(files.repository, main, shown) : false,
     releases: releases.filter(hasTag(shown.tag)),
   };
@@ -2714,12 +2895,15 @@ function recomputeDigest(files: Files, shown: SavedPreview) {
 
     const source = resolveCommit(files.repository, `${commit}^`);
 
+    const objects = readObjects(files.repository, recorded);
+
     const actual = {
       ...shown,
       source,
       commit,
       tagObject,
-      authorship: readAuthorship(files.repository, recorded),
+      authorship: describeAuthorship(objects),
+      messages: describeMessages(objects),
       changelog: changelogDiff(files.repository, source, commit),
     };
 
@@ -2788,7 +2972,7 @@ function requireSameStart({ store, shown }: Publication, { main }: Observed) {
 
   const isSame = main === shown.source;
   if (!isSame) {
-    throw stalePreview("main at origin moved");
+    throw stalePreview("main at GitHub moved");
   }
 }
 
@@ -3056,13 +3240,27 @@ function describePublished(shown: SavedPreview, [release]: readonly GitHubReleas
  * Save the result and then take the clone away, which makes the result count. After a crash in
  * between, the same approval is published again, finds all parts at GitHub and adds nothing.
  */
-function finishPublication({ store, files, shown }: Publication, { releases }: Observed) {
-  const result = describePublished(shown, releases);
-
+function saveResult({ store, files }: Publication, result: Published) {
   writeAtomically(files.result, JSON.stringify(result));
 
   // A half-deleted clone in the old place could be neither published again nor cancelled.
   discard(setAside(store, files.repository));
+}
+
+/** Report the complete release and save its result, so that a repeat needs no contact to GitHub. */
+function finishPublication(publication: Publication, { releases }: Observed) {
+  const { shown } = publication;
+
+  const result = describePublished(shown, releases);
+
+  try {
+    saveResult(publication, result);
+  } catch (error) {
+    // Everything is public already, so this is no plain refusal.
+    const state = "GitHub has every part, but the result could not be saved";
+
+    throw interruptedPublication(shown.tag, state, messageOf(error), error);
+  }
 
   return result;
 }
@@ -3157,7 +3355,7 @@ async function cancelStore(store: Store): Promise<Cancellation> {
     await requireUnpublished(store, files);
   }
 
-  discard(setAside(store, store.current));
+  dropPreview(store);
 
   return {
     state: "cancelled",
@@ -3177,8 +3375,8 @@ export async function prepare(root: string, options: Options = {}): Promise<Prep
 }
 
 /**
- * Build and check the release in a private clone. This changes neither the checkout nor GitHub, and
- * it replaces the saved preview of the repository.
+ * Build and check the release in a private clone. This changes neither the checkout nor GitHub. An
+ * accepted request drops the saved preview of the repository, even if the build then fails.
  * @param root Any directory inside the repository.
  * @param request Parsed JSON with the version decision and the changes.
  * @param options Other settings than the defaults.

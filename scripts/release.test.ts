@@ -36,6 +36,9 @@ const publicUrl = "https://github.com/acme/widget.git";
 
 const releasesPath = "/repos/acme/widget/releases";
 
+/** The part of the path before the name of a reference, without its leading `refs/`. */
+const referencesPath = "/repos/acme/widget/git/ref/";
+
 /** A value that no real service accepts and that is easy to find in any output. */
 const token = "fixture-github-token";
 
@@ -157,6 +160,9 @@ type GitHub = {
 
   /** Releases in the order of creation. */
   releases: ReleaseRecord[];
+
+  /** Path of the bare repository whose references the API shows. */
+  repository: string;
 
   /** Every call in the order of arrival. */
   calls: Call[];
@@ -562,6 +568,46 @@ function replyAboutAccess(github: GitHub, path: string): Reply {
   };
 }
 
+/** Describe a reference the way GitHub does, from the line that Git printed about it. */
+function referenceReply(name: string, line: string): Reply {
+  const isMissing = line === "";
+  if (isMissing) {
+    return {
+      status: 404,
+      content: {
+        message: "Not Found",
+      },
+    };
+  }
+
+  const [sha, type] = line.split(" ");
+
+  return {
+    status: 200,
+    content: {
+      ref: name,
+      object: {
+        sha,
+        type,
+      },
+    },
+  };
+}
+
+/** Answer the question about one reference of the repository that the API shows. */
+function replyAboutReference({ repository }: GitHub, name: string): Reply {
+  const format = "--format=%(objectname) %(objecttype)";
+
+  try {
+    return referenceReply(name, git(repository, "for-each-ref", format, name));
+  } catch {
+    // `disconnectAfterPush` makes the repository unreadable, and no error may escape the server.
+    return {
+      status: 503,
+    };
+  }
+}
+
 /** Answer one call the way GitHub would for the only repository of the fixture. */
 function replyTo(github: GitHub, call: Call): Reply {
   if (github.broken) {
@@ -575,6 +621,10 @@ function replyTo(github: GitHub, call: Call): Reply {
 
   if (path === releasesPath) {
     return replyAboutReleases(github, call);
+  }
+
+  if (path.startsWith(referencesPath)) {
+    return replyAboutReference(github, `refs/${path.slice(referencesPath.length)}`);
   }
 
   return replyAboutAccess(github, path);
@@ -607,7 +657,7 @@ function hasPort(address: string | AddressInfo | null): address is AddressInfo {
 }
 
 /** Serve a fake GitHub API on the loopback interface until the test ends. */
-async function startGitHub(released: string) {
+async function startGitHub(released: string, remote: string) {
   const github: GitHub = {
     url: "",
     releases: [
@@ -615,6 +665,7 @@ async function startGitHub(released: string) {
         tag_name: `v${released}`,
       }),
     ],
+    repository: remote,
     calls: [],
     push: true,
     broken: false,
@@ -871,7 +922,7 @@ async function baseFixture(released = "0.1.0"): Promise<Base> {
 
   const source = publishBase(root, directory, released, checkRuns);
 
-  const github = await startGitHub(released);
+  const github = await startGitHub(released, remote);
 
   const preload = writePreload(root, github.url);
 
@@ -1264,6 +1315,10 @@ function expectPreview(shown: Shown, fixture: Fixture, decision: ReturnType<type
     commit: expect.stringMatching(/^[0-9a-f]{40}$/),
     tagObject: expect.stringMatching(/^[0-9a-f]{40}$/),
     authorship: unsignedBy(testPerson),
+    messages: {
+      commit: "Release 0.1.1\n",
+      tag: "Release 0.1.1\n",
+    },
     changelog: expect.any(String),
     notes: notesOf(expectedSections(fixture.commits), "0.1.0", "0.1.1"),
     uncited: [
@@ -2309,6 +2364,14 @@ function editSavedAuthorship(fixture: Fixture) {
   replaceInSavedPreview(fixture, saved, '"author":"Other <other@example.invalid>"');
 }
 
+/** Show another message of the release commit in the saved preview. */
+function editSavedMessage(fixture: Fixture) {
+  // Both texts are JSON, where the line feed is a backslash and an `n`.
+  const saved = '"commit":"Release 0.1.1\\n"';
+
+  replaceInSavedPreview(fixture, saved, '"commit":"Release 9.9.9\\n"');
+}
+
 const staleInputs: readonly StaleInput[] = [
   {
     input: "edited notes",
@@ -2329,6 +2392,10 @@ const staleInputs: readonly StaleInput[] = [
   {
     input: "a changed authorship in the saved preview",
     change: editSavedAuthorship,
+  },
+  {
+    input: "a changed message in the saved preview",
+    change: editSavedMessage,
   },
   {
     input: "a new commit in the checkout",
@@ -2384,6 +2451,7 @@ test(
       approval,
       version: "0.1.1",
       tag: "v0.1.1",
+      preview: shown,
     });
 
     await expectRefusal(preview(directory, request, options), "Unfinished release");
@@ -2695,15 +2763,20 @@ test(
   },
 );
 
-/** Write the pre-push hook of the checkout as a shell script of the given lines. */
-function writePushHook({ directory }: Base, lines: readonly string[]) {
+/** Write one hook of the checkout as a shell script of the given lines. */
+function writeCheckoutHook({ directory }: Base, name: string, lines: readonly string[]) {
   const hooks = join(directory, ".git/hooks");
 
   mkdirSync(hooks, {
     recursive: true,
   });
 
-  writeScript(join(hooks, "pre-push"), lines.join("\n"));
+  writeScript(join(hooks, name), lines.join("\n"));
+}
+
+/** Write the pre-push hook of the checkout as a shell script of the given lines. */
+function writePushHook(fixture: Base, lines: readonly string[]) {
+  writeCheckoutHook(fixture, "pre-push", lines);
 }
 
 /** Add a pre-push hook that records each run and fails while a marker file exists. */
@@ -3743,6 +3816,7 @@ test(
       approval,
       version: "0.1.1",
       tag: "v0.1.1",
+      preview: shown,
     });
 
     await expectRefusal(cancel(directory, options), "Already published");
@@ -4106,22 +4180,47 @@ function expectApprovable({ approval, checks }: Shown) {
   expect(approval).toMatch(/^[0-9a-f]{64}$/);
 }
 
-test(
-  "preview leaves the index of the checkout alone when the environment names it",
-  /** An inherited variable must not turn the index of the checkout into that of the clone. */
-  async function protectInheritedIndex() {
+/** A variable with which the user's shell can name a file of the checkout. */
+type InheritedFile = {
+  /** Name of the environment variable. */
+  variable: string;
+
+  /** Path of the file below the checkout. */
+  path: string;
+
+  /** What the file holds, as a part of the test title. */
+  file: string;
+};
+
+const inheritedFiles: readonly InheritedFile[] = [
+  {
+    variable: "GIT_INDEX_FILE",
+    path: ".git/index",
+    file: "index",
+  },
+  {
+    variable: "GIT_CONFIG",
+    path: ".git/config",
+    file: "configuration",
+  },
+];
+
+test.each(inheritedFiles)(
+  "preview leaves the $file of the checkout alone when the environment names it",
+  /** An inherited variable must not turn a file of the checkout into that of the clone. */
+  async function protectInheritedFile({ variable, path }: InheritedFile) {
     const fixture = await releaseFixture();
 
     const checkout = checkoutState(fixture.directory);
 
-    vi.stubEnv("GIT_INDEX_FILE", join(fixture.directory, ".git/index"));
+    vi.stubEnv(variable, join(fixture.directory, path));
 
     const request = await prepareRequest(fixture);
 
     const shown = await preview(fixture.directory, request, fixture.options);
 
-    // The observation reads the index of the checkout without the inherited name.
-    vi.stubEnv("GIT_INDEX_FILE", undefined);
+    // The observation reads the files of the checkout without the inherited name.
+    vi.stubEnv(variable, undefined);
 
     expectSame(checkoutState(fixture.directory), checkout);
 
@@ -4208,5 +4307,201 @@ test(
     expectSame(remoteRelease(fixture), publishedAs(shown));
 
     expectSame(savedAs(fixture.options.state, "replaced-repository"), []);
+  },
+);
+
+/**
+ * Give GitHub a repository of its own, while the rewrite still leads every push to the remote of
+ * the fixture.
+ * @returns The new repository, which starts with the references of that remote.
+ */
+function separateGitHub({ root, remote, github }: Fixture) {
+  const hosted = join(root, "hosted.git");
+
+  git(root, "clone", "--quiet", "--mirror", remote, hosted);
+
+  github.repository = hosted;
+
+  return hosted;
+}
+
+test(
+  "publish does not take the target of a URL rewrite for GitHub",
+  /** A push that arrived somewhere else publishes nothing, whatever Git reads back from there. */
+  async function refuseRewrittenTarget() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const hosted = separateGitHub(fixture);
+
+    const references = git(hosted, "for-each-ref");
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, /Interrupted publication of v0\.1\.1.*\bmain\b.*\btag\b/);
+
+    expectSame(creations(fixture), 0);
+
+    expectSame(git(hosted, "for-each-ref"), references);
+
+    // The push did arrive at the other repository, so only GitHub itself shows the difference.
+    expectSame(remoteRelease(fixture), {
+      ...publishedAs(shown),
+      releases: [],
+    });
+
+    git(fixture.remote, "push", "--quiet", hosted, "refs/heads/main", "refs/tags/v0.1.1");
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(creations(fixture), 1);
+  },
+);
+
+/**
+ * Add a commit-msg hook to the checkout that appends one line to the message.
+ * @param line Format for `printf` without the final line break.
+ */
+function installMessageHook(fixture: Base, line: string) {
+  writeCheckoutHook(fixture, "commit-msg", [`printf '${line}\\n' >> "$1"`]);
+}
+
+/** Require that the commit at the remote carries the line of the hook. */
+function expectPublishedLine({ remote }: Base, { commit: sha }: Shown) {
+  expect(git(remote, "log", "-1", "--format=%B", sha)).toContain("Closes #12");
+}
+
+test(
+  "preview shows what a commit-msg hook adds to the release commit",
+  /** The approver reads the message before it is public, hidden characters included. */
+  async function showHookMessage() {
+    const fixture = await releaseFixture();
+
+    // The octal bytes are a right-to-left override.
+    installMessageHook(fixture, "Closes #12 \\342\\200\\256hidden");
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(shown.messages, {
+      commit: "Release 0.1.1\nCloses #12 \\u{202e}hidden\n",
+      tag: "Release 0.1.1\n",
+    });
+
+    expectSame(JSON.stringify(shown).includes("\u202E"), false);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    // The control shows that the hook really changed the message.
+    expectPublishedLine(fixture, shown);
+  },
+);
+
+test(
+  "preview refuses a release commit whose message holds a secret",
+  /** A message that a hook filled with the token is neither checked, shown nor saved. */
+  async function refuseSecretMessage() {
+    const fixture = await releaseFixture();
+
+    installMessageHook(fixture, token);
+
+    const request = await prepareRequest(fixture);
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, "Invalid release message");
+
+    expectSame(recordedLines(fixture.checkRuns), []);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
+/** Require that the saved preview still holds the approval. */
+function expectSavedApproval({ options }: Fixture, approval: string) {
+  const saved = savedAs(options.state, "preview.json");
+
+  expect(withContents(options.state, saved)).toEqual([
+    [expect.any(String), expect.stringContaining(`"approval":"${approval}"`)],
+  ]);
+}
+
+test(
+  "a changed request withdraws the earlier approval even if its build fails",
+  /** The older preview must not stay publishable after the agent asked for another release. */
+  async function withdrawReplacedApproval() {
+    const fixture = await releaseFixture();
+
+    const { directory, options } = fixture;
+
+    const { request, approval } = await review(fixture);
+
+    const invalid = withChange(request, {
+      text: "",
+    });
+
+    // A request that is refused before any work keeps the approval.
+    await expectRefusal(preview(directory, invalid, options), "Invalid");
+
+    expectSavedApproval(fixture, approval);
+
+    writeCheckoutHook(fixture, "pre-commit", ["exit 1"]);
+
+    const changed = withChange(request, {
+      text: "Correct the value of read().",
+    });
+
+    await expectRefusal(preview(directory, changed, options), "release-it failed");
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Unknown approval");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+/**
+ * Add a pre-push hook that fills the place to which the clone moves after a publication.
+ * @returns The file to which the hook appends a line after both writes.
+ */
+function installBlockingPushHook(fixture: Base) {
+  const log = join(fixture.root, "blocking-hook.log");
+
+  writePushHook(fixture, [
+    // A failed write must refuse the push, or the test would pass without it.
+    "set -e",
+    // The hook runs in the clone, two levels below the saved state of the repository.
+    "mkdir -p ../../replaced",
+    "echo kept > ../../replaced/file",
+    `echo ran >> ${quoted(log)}`,
+  ]);
+
+  return log;
+}
+
+test(
+  "publish reports an interruption when everything is public but the result cannot be saved",
+  /** The release is out, so the failure must not read as if nothing changed. */
+  async function reportUnsavedResult() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const log = installBlockingPushHook(fixture);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    expectSame(recordedLines(log), ["ran"]);
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(creations(fixture), 1);
   },
 );

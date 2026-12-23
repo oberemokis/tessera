@@ -252,8 +252,13 @@ const strictGit = {
   GIT_GRAFT_FILE: "/dev/null/none",
 };
 
-/** Unset what a Git hook inherits, because these variables outrank the directory of a call. */
+/**
+ * Unset what a Git hook or a shell hands on, because these variables outrank the directory of a
+ * call.
+ */
 const givenRepository = {
+  // Without a file option, `git config` reads and writes the file that this variable names.
+  GIT_CONFIG: undefined,
   GIT_DIR: undefined,
   GIT_COMMON_DIR: undefined,
   GIT_WORK_TREE: undefined,

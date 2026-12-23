@@ -26,6 +26,7 @@ bun scripts/release.ts preview /tmp/release.json
 
 `prepare` checks the requirements and returns the [proposal](#propose). It answers
 `no-release` if nothing changed and `unfinished` if an approved release was interrupted.
+`unfinished` comes with the saved preview, so you see again what you confirm.
 
 `preview` takes the reviewed decision and the changes that users can notice:
 
@@ -56,18 +57,24 @@ published.
 
 ## Confirm
 
-`approval` is a digest of the commit, the tag, their authors, the version, the changelog,
-the notes and the check results. `authorship` names the author, the committer and the
-tagger, and says whether the commit and the tag carry a signature. Nobody has verified
-that signature. Confirming the preview means running:
+`approval` is a digest of the commit, the tag, their authors and messages, the version,
+the changelog, the notes and the check results. `authorship` names the author, the
+committer and the tagger, and says whether the commit and the tag carry a signature.
+Nobody has verified that signature.
+
+`messages` shows the complete messages of the commit and the tag, because a hook of the
+checkout can change them. Hidden characters appear as text. A message that holds a secret
+stops the preview.
+
+Confirming the preview means running:
 
 ```sh
 bun scripts/release.ts publish <approval>
 ```
 
 release-it pushes the commit and the tag together and creates the GitHub Release. The
-script then reads all three back and compares them with the preview. Afterwards run
-`git pull` to get the release commit.
+script then reads all three back from GitHub itself, through its API, and compares them
+with the preview. Afterwards run `git pull` to get the release commit.
 
 The script cannot tell who confirmed. Only the skill makes the agent wait for your
 answer, and an agent with a shell could publish by other means as well. If that matters,
@@ -99,14 +106,17 @@ global configuration.
 Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push,
 but not to the step that creates the GitHub Release. The script compares only the address
 in `remote.origin.url` with the preview, so a rewrite must not lead to another
-repository.
+repository. If one does, the push arrives there. The script then finds nothing at GitHub,
+creates no release and reports `Interrupted publication`. It does not take back the push
+to the other repository. An SSH alias for `github.com` has the same effect.
 
 Your global configuration must not set `remote.origin.push`, `remote.origin.pushurl` or
 `remote.origin.mirror`, or another `remote.origin.url`. Each of them changes what Git
 pushes or where, so the release stops. If only the checkout sets them, they are not used.
 
-To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
-unconfirmed one.
+To drop a preview, run `bun scripts/release.ts cancel`. A new preview drops the earlier
+one as soon as its request is accepted, even if the build then fails. A refused request
+changes nothing.
 
 ## Propose
 
@@ -192,12 +202,13 @@ other message below means that this command changed nothing on GitHub.
 | `Stale proposal` | The candidate, the base or the tools changed. Propose again and review the new range. Do not just copy the new digest. |
 | `Already released` | The version has a release, a draft or a changelog entry. Propose again. |
 | `Invalid request`, `Invalid changes`, `Invalid decision`, `Invalid evidence` | Correct the file. The message names the reason. |
+| `Invalid release message` | A hook wrote a secret into the commit message. Correct the hook and preview again. |
 | `Invalid version` | Choose one step above the base, as the [policy](#version-policy) says. |
 | `No release` | The candidate is already released. Stop. |
 | `Stale preview` | `main`, your checkout or the preview changed. Prepare and confirm a new one. |
 | `release-it failed` | The clone does not hold the expected commit or tag. Read the reason in the message, fix it and preview again. |
 | `Unknown approval` | No preview has this approval. Prepare a new one. |
-| `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. If the message says that `main` moved on right after the push, review the later commits first: the next attempt accepts them. |
+| `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. If the message says that `main` moved on right after the push, review the later commits first: the next attempt accepts them. If it keeps saying that GitHub lacks `main` and the tag, the push may go to another repository: check `git ls-remote --get-url origin` and your SSH aliases. |
 | `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
 | `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. To give up, see [below](#give-up-a-conflicting-release). |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
