@@ -41,7 +41,7 @@ export type ControlledHostOptions = {
 
   /**
    * Answer "absent" for an operation without an effect, and refuse each of its attempts up to the
-   * observed one from then on, whenever it was sent. A later attempt is accepted.
+   * highest observed one from then on, whenever it was sent. A later attempt is accepted.
    * By default the host lists the visible effects instead and accepts every attempt.
    */
   readonly finalAbsence?: boolean;
@@ -315,6 +315,13 @@ function visibleEffects({ effects }: Ledger, action: string, place: Place) {
   return effects.filter(isAtPlace).map(visibleEvidence);
 }
 
+/** Close every attempt up to the given one. A lower number never reopens a closed attempt. */
+function closeAttempts({ closed }: Ledger, operationId: string, attempt: number) {
+  const lastClosed = closed.get(operationId) ?? attempt;
+
+  closed.set(operationId, Math.max(lastClosed, attempt));
+}
+
 /** Answer an observation from the ledger, and close the attempts so far if absence is final. */
 function answerObservation(
   { rules, ledger }: Host,
@@ -327,7 +334,7 @@ function answerObservation(
   }
 
   if (isFinallyAbsent()) {
-    ledger.closed.set(operationId, attempt);
+    closeAttempts(ledger, operationId, attempt);
 
     return "absent";
   }

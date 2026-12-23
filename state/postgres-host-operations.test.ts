@@ -1199,6 +1199,87 @@ postgresSuite(
       },
     );
 
+    test.each<[string, object]>([
+      [
+        "locator",
+        {
+          locator: "refs/heads/other",
+        },
+      ],
+      [
+        "payload digest",
+        {
+          payloadDigest: "e".repeat(64),
+        },
+      ],
+      [
+        "expected revision",
+        {
+          expected: "rev-other",
+        },
+      ],
+    ])(
+      "a mark of a write with another %s gives approval and keeps the operation",
+      /** The refusal is audited under the stored request, whose own command then marks it. */
+      async function refuseMarkOfOtherWrite(_name, changes) {
+        const { command, ticket } = await reserved("first");
+
+        const changed = {
+          ...command,
+          intent: intentFor("first", changes),
+        };
+
+        await expectDenied(mark(ticket, changed), "approval");
+
+        expectValue(await operations(), [recordedRow(command)]);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "ACTOR-owner",
+            event: "write",
+            result: "denied",
+            reason: "approval",
+          },
+        ]);
+
+        expectValue(await mark(ticket, command), {
+          ...ticket,
+          fence: 1,
+          state: "dispatched",
+        });
+      },
+    );
+
+    test(
+      "a mark of a write with another release of the destination is accepted",
+      /** The release is no input of the write, so both intents have one input digest. */
+      async function markOtherRelease() {
+        const { command, ticket } = await reserved("first");
+
+        const changed = {
+          ...command,
+          intent: intentFor("first", {
+            destination: {
+              ...destination,
+              release: "19.0.0",
+            },
+          }),
+        };
+
+        expectValue(await mark(ticket, changed), {
+          ...ticket,
+          fence: 1,
+          state: "dispatched",
+        });
+      },
+    );
+
     test(
       "settleOperation rejects an effect ID outside its form and keeps the request open",
       /** The same ticket then accepts a valid receipt. */

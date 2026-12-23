@@ -228,8 +228,9 @@ effects; this runner does not retry.
 host. `runHostOperation` performs a write. `reconcileHostOperation` settles
 one whose outcome is open. The trusted caller supplies the
 [store](../state/postgres-host-operations.ts), the adapter, the confirmation
-of both repositories and the current authority checks. A refused confirmation
-stops the call before the adapter is used.
+of both repositories and the current authority checks. The repositories are
+confirmed right before each request, and also before an observation. A refused
+confirmation ends the call before that step.
 
 Read access to the source and the destination is checked before the lookup, in
 the transaction that permits a request, and before an outcome is returned.
@@ -250,10 +251,12 @@ The stored state decides what a call may do:
 A call sends at most one request, and each request needs a valid approval.
 Reconciliation repeats an open request only if the host reports final absence
 or still recognizes the operation ID. An unanswered observation sends nothing.
-A refused repeat stays `uncertain`, because the refusal says nothing about the
-first request. An existing effect can be attributed without a valid approval. Access,
-the policy and the expiry are checked in the transaction that permits a request.
-A change after that commit can miss a request that leaves within ten seconds.
+An observation with several effects under the operation ID, or with one that does
+not match the write, stays `uncertain` and sends nothing. A refused repeat stays
+`uncertain`, because the refusal says nothing about the first request. An existing
+effect can be attributed without a valid approval. Access, the policy and the
+expiry are checked in the transaction that permits a request. A change after that
+commit can miss a request that leaves within ten seconds.
 
 A sender can stop between its mark and its request. Two rules keep a late request
 from causing a second effect. Each request carries the number of its attempt, and
@@ -271,18 +274,26 @@ An adapter must guarantee the following:
 - `"refused"` means that this request has no effect.
 - An observation is `"absent"` only if no attempt up to the given number had an
   effect and the host refuses each of them from then on, even one that is sent
-  later. An adapter that cannot enforce this returns the list of effects. An empty
-  list proves nothing.
+  later. A later observation with a lower number does not reopen an attempt. An
+  adapter that cannot enforce this returns the list of effects. An empty list
+  proves nothing.
 - `idempotencyMs` is the time in which the host answers a repeated operation ID
   with its first effect, less the time that one request can take. It is `null`
   if the host treats every request as new. The database measures it, so its clock
   must not be set back. An age below zero never permits a repeat.
 - Evidence has the declared shape. An answer with any other part counts as
   missing. An observed effect carries an operation ID only if the host stored it.
+- A locator and a revision can start with `-`. An adapter that runs a command
+  separates options from values.
 
 Only a [controlled host](host-operation-fixture.ts) exists so far. A process
 that stopped after `dispatched` may still have sent its request. The last check
 before a request and its arrival are not one step, so a delay in the network is
 covered only by the guarantees of the host. A call that ends with `stale` may
 have sent its request, and a later reconciliation returns the outcome. An
-`uncertain` write has no override. A revoked approval needs a new request ID.
+`uncertain` write has no override. `recorded` in a restored older copy does not
+prove that nothing was sent.
+
+`approval` does not say that nothing was sent: a request before it may have acted.
+A revoked approval needs a new request ID, which can then repeat the effect, so
+somebody has to check the target first.

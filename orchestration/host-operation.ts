@@ -56,7 +56,8 @@ export type HostObservation =
   /**
    * No attempt up to the given number had an effect, and none of them can have one later.
    * This includes an attempt that its sender has not sent yet, so the host must refuse it on
-   * arrival. An adapter that cannot enforce this returns the list instead.
+   * arrival. A later observation with a lower number does not reopen an attempt. An adapter that
+   * cannot enforce this returns the list instead.
    */
   | "absent";
 
@@ -232,6 +233,8 @@ type Proof =
   | HostReceipt
   /** No request had an effect, and none sent so far can have one later. */
   | "absent"
+  /** The operation ID is on several effects, or on one that does not match the write. */
+  | "contested"
   /** The answer proves nothing, so the outcome stays open. */
   | undefined;
 
@@ -496,9 +499,13 @@ function provenByObservation(
   return attribute(intent, operationId, observation);
 }
 
-/** Store a proven outcome, and leave an open one as it is. */
+/** Store a proven outcome, and leave an open or contested one as it is. */
 const settle = Effect.fn(function* (ticket: Ticket, proof: Proof, { store }: HostServices) {
   if (proof === undefined) {
+    return ticket;
+  }
+
+  if (proof === "contested") {
     return ticket;
   }
 
@@ -541,7 +548,7 @@ const sendInTime = Effect.fn(function* (
     .pipe(Effect.map(checkReply), Effect.catchTag("HostUnknown", missingAnswer));
 });
 
-/** Send one request if the store permits it, and store what the reply proves. */
+/** Confirm both repositories, send one request if the store permits it, and store its proof. */
 const sendOnce = Effect.fn(function* (
   ticket: Ticket,
   command: HostCommand,
@@ -550,6 +557,10 @@ const sendOnce = Effect.fn(function* (
   const { intent } = command;
 
   const { store, adapter } = services;
+
+  // Confirm here, because the account can change during an observation, which has no time limit.
+  // The clock is read afterwards, so a slow confirmation does not use up the send limit.
+  yield* confirmRepositories(intent, services);
 
   const checks = checksFor(intent, services);
 
@@ -580,8 +591,6 @@ const sendRecorded = Effect.fn(function* (
     return ticket;
   }
 
-  yield* confirmRepositories(command.intent, services);
-
   return yield* sendOnce(ticket, command, services);
 });
 
@@ -592,13 +601,15 @@ function observeAttempts(intent: HostIntent, ticket: Ticket, { adapter }: HostSe
     .pipe(Effect.map(checkObservation), Effect.catchTag("HostUnknown", missingAnswer));
 }
 
-/** Observe an open request. Without an effect the store decides on a repeat. */
+/** Confirm both repositories and observe an open request. A repeat needs an uncontested answer. */
 const recoverOpen = Effect.fn(function* (
   ticket: Ticket,
   command: HostCommand,
   services: HostServices,
 ) {
   const { intent } = command;
+
+  yield* confirmRepositories(intent, services);
 
   const observation = yield* observeAttempts(intent, ticket, services);
 
@@ -607,9 +618,14 @@ const recoverOpen = Effect.fn(function* (
     return ticket;
   }
 
-  // An observation without proof keeps the version, so a reply on its way can still settle it.
   const proof = provenByObservation(intent, ticket, observation);
 
+  // A repeat could add an effect, and its reply shows only one, which would hide the dispute.
+  if (proof === "contested") {
+    return ticket;
+  }
+
+  // An observation without proof keeps the version, so a reply on its way can still settle it.
   const settled = yield* settle(ticket, proof, services);
 
   if (settled.state === "observed") {
@@ -628,8 +644,6 @@ const settleOrSend = Effect.fn(function* (
   if (ticket.state === "observed") {
     return ticket;
   }
-
-  yield* confirmRepositories(command.intent, services);
 
   if (hasOpenRequest(ticket)) {
     return yield* recoverOpen(ticket, command, services);
@@ -687,7 +701,8 @@ const perform = Effect.fn(function* (
  * it sends nothing: "dispatched" gives "uncertain", "absent" gives "absent", and "observed" gives
  * the stored receipt.
  *
- * A sender that needs `sendWithinMs` or longer from the start of its mark sends nothing.
+ * Both repositories are confirmed right before the request. A sender that needs `sendWithinMs` or
+ * longer from the start of its mark sends nothing.
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
@@ -711,6 +726,10 @@ export function runHostOperation(
  * It may send in the states "recorded" and "absent". In the state "dispatched" it observes the host
  * first. It then sends only if the host proves absence or still recognizes the operation ID, and
  * otherwise returns "uncertain". In the state "observed" it never sends and returns the receipt.
+ *
+ * An observation with several effects under the operation ID, or with one that does not match the
+ * write, gives "uncertain" and sends nothing. Both repositories are confirmed right before each
+ * request, and also before an observation.
  *
  * Each request needs the same current authority as the first one, for the original destination.
  * Read access, the bytes, the adapter, the send limit and the shape of the intent are checked as in

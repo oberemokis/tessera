@@ -545,6 +545,104 @@ function observingThen(adapter: HostAdapter, after: Effect.Effect<void>): HostAd
   };
 }
 
+/** List a second effect with another effect ID beside each observed effect. */
+function observingTwice(adapter: HostAdapter): HostAdapter {
+  /** Keep a proven absence and double any listed effect. */
+  function double(observation: HostObservation) {
+    if (observation === "absent") {
+      return observation;
+    }
+
+    /** Give the same effect another identifier. */
+    function second(effect: HostEvidence) {
+      return {
+        ...effect,
+        effectId: `${effect.effectId}-second`,
+      };
+    }
+
+    return [...observation, ...observation.map(second)];
+  }
+
+  /** Observe through the real adapter and double the answer. */
+  function observe(latest: HostAttempt) {
+    return Effect.map(adapter.observe(latest), double);
+  }
+
+  return {
+    ...adapter,
+    observe,
+  };
+}
+
+/** Observe each effect with another content than the approved one. */
+function observingOtherContent(adapter: HostAdapter): HostAdapter {
+  return observingWith(adapter, {
+    payloadDigest: "0".repeat(64),
+  });
+}
+
+/** Observe each effect as caused by another account. */
+function observingOtherAccount(adapter: HostAdapter): HostAdapter {
+  return observingWith(adapter, {
+    principalId: "900999",
+  });
+}
+
+/** Note each request and each observation in a log, before the adapter acts. */
+function recordingCalls(adapter: HostAdapter, log: string[]): HostAdapter {
+  /** Note the request, then send it. */
+  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
+    /** Add the request to the log. */
+    function note() {
+      log.push("request");
+    }
+
+    return Effect.andThen(Effect.sync(note), adapter.dispatch(attempt, payload));
+  }
+
+  /** Note the observation, then run it. */
+  function observe(latest: HostAttempt) {
+    /** Add the observation to the log. */
+    function note() {
+      log.push("observation");
+    }
+
+    return Effect.andThen(Effect.sync(note), adapter.observe(latest));
+  }
+
+  return {
+    ...adapter,
+    dispatch,
+    observe,
+  };
+}
+
+/** Note each alias whose saved binding is confirmed. */
+function recordingConfirmations(log: string[]): HostServices["confirm"] {
+  /** Add the alias to the log, then confirm the saved binding. */
+  function confirm(saved: RepositoryBinding) {
+    log.push(saved.alias);
+
+    return confirmSaved(saved);
+  }
+
+  return confirm;
+}
+
+/** Refuse to confirm each alias that the test lists at the time of the confirmation. */
+function refusingListed(
+  refused: ReadonlySet<string>,
+  refusal: RepositoryDenied,
+): HostServices["confirm"] {
+  /** Look up the alias in the current list. */
+  function confirm(saved: RepositoryBinding) {
+    return refused.has(saved.alias) ? Effect.fail(refusal) : Effect.succeed(saved);
+  }
+
+  return confirm;
+}
+
 /** Run a step after the real mark is committed and before its request leaves. */
 function markingThen(after: Effect.Effect<void>): HostStore {
   /** Mark in the real store, then run the step. */
@@ -692,6 +790,14 @@ const uncoveredEntry = {
   event: "write",
   result: "denied",
   reason: "approval",
+};
+
+/** Describe the audit entry of a repository that could not be confirmed. */
+const unconfirmedEntry = {
+  actor_id: owner,
+  event: "write",
+  result: "denied",
+  reason: "repository",
 };
 
 /** List the ledger effects that the command caused. */
@@ -2113,12 +2219,7 @@ function verifyRepeatedTerms(client: Client) {
 
   const recordedOperation: OpenOperation = {
     stop: stopRecorded,
-    entry: {
-      actor_id: owner,
-      event: "write",
-      result: "denied",
-      reason: "repository",
-    },
+    entry: unconfirmedEntry,
     sent: [],
     settled: [1],
   };
@@ -3291,6 +3392,270 @@ function verifyRecovery({ approve, run, reconcile, operations, elapse }: Client)
   );
 }
 
+/** Evidence that claims the operation without proving it never leads to another request. */
+function verifyContestedEvidence({ approve, run, reconcile, operations, storedRows }: Client) {
+  /** Show the real effect in a way that contests its attribution. */
+  type Contest = {
+    /** Name the evidence. */
+    readonly name: string;
+
+    /** Change what the adapter observes. */
+    readonly contest: (adapter: HostAdapter) => HostAdapter;
+  };
+
+  it.each<Contest>([
+    {
+      name: "two effects with the operation ID",
+      contest: observingTwice,
+    },
+    {
+      name: "one effect with another payload digest",
+      contest: observingOtherContent,
+    },
+    {
+      name: "one effect with another account",
+      contest: observingOtherAccount,
+    },
+  ])(
+    "$name: reconciliation is uncertain and repeats nothing",
+    /** The idempotent host would answer a repeat, and the true observation settles the write. */
+    async function stopContestedRepeat({ contest }) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextReply();
+
+      expectValue(await run(command, services), uncertain);
+
+      const before = await storedRows();
+
+      const contested = servicesFor(scene, command, {
+        adapter: contest(services.adapter),
+      });
+
+      expectValue(await reconcile(command, contested), uncertain);
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      expectValue(await storedRows(), before);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
+/** A repeated request needs repositories that are confirmed again after the observation. */
+function verifyRepeatConfirmation({ approve, run, reconcile, operations, trail }: Client) {
+  it.each(["gadgets", "widgets"])(
+    "a confirmation of %s refused during the observation forbids a second send",
+    /** The request stays open, and it is sent once the confirmation succeeds again. */
+    async function stopUnconfirmedRepeat(alias) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const refused = new Set<string>();
+
+      const refusal = new RepositoryDenied({
+        reason: "repository",
+      });
+
+      const services = servicesFor(scene, command, {
+        confirm: refusingListed(refused, refusal),
+      });
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      /** Start to refuse the repository while the host is observed. */
+      function startRefusing() {
+        refused.add(alias);
+      }
+
+      const losing: HostServices = {
+        ...services,
+        adapter: observingThen(services.adapter, Effect.sync(startRefusing)),
+      };
+
+      expectValue(await reconcile(command, losing), {
+        failed: refusal,
+      });
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 0);
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      expectValue(await trail(command), [unconfirmedEntry]);
+
+      refused.delete(alias);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1, 2]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  /** Pair one kind of reconciliation with the calls that it makes. */
+  type Confirmations = {
+    /** Name the reconciliation. */
+    readonly name: string;
+
+    /** Queue the fault of the first request. */
+    readonly fault: (scene: Scene) => Promise<LateArrival>;
+
+    /** Change what the reconciliation observes. */
+    readonly observing: (adapter: HostAdapter) => HostAdapter;
+
+    /** Describe the answer of the reconciliation. */
+    readonly answer: Ending["answer"];
+
+    /** List the confirmed aliases, the observation and the request of it in order. */
+    readonly calls: readonly string[];
+  };
+
+  /** Keep the observation as the host gives it. */
+  function unchanged(adapter: HostAdapter) {
+    return adapter;
+  }
+
+  it.each<Confirmations>([
+    {
+      name: "a reconciliation that sends confirms both repositories twice",
+      fault: loseTheRequest,
+      observing: unchanged,
+      answer: observedBy,
+      calls: ["gadgets", "widgets", "observation", "gadgets", "widgets", "request"],
+    },
+    {
+      name: "a reconciliation that attributes the effect confirms both repositories once",
+      fault: loseTheReply,
+      observing: unchanged,
+      answer: observedBy,
+      calls: ["gadgets", "widgets", "observation"],
+    },
+    {
+      name: "a reconciliation with contested evidence confirms both repositories once",
+      fault: loseTheReply,
+      observing: observingOtherContent,
+      answer: answeredUncertain,
+      calls: ["gadgets", "widgets", "observation"],
+    },
+  ])(
+    "$name",
+    /** The first run confirms both once before its request. */
+    async function countConfirmations({ fault, observing, answer, calls }) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const log: string[] = [];
+
+      const services = servicesFor(scene, command, {
+        confirm: recordingConfirmations(log),
+      });
+
+      const recorded: HostServices = {
+        ...services,
+        adapter: recordingCalls(services.adapter, log),
+      };
+
+      await fault(scene);
+
+      expectValue(await run(command, recorded), uncertain);
+
+      expectValue(log.splice(0), ["gadgets", "widgets", "request"]);
+
+      const reconciling: HostServices = {
+        ...services,
+        adapter: recordingCalls(observing(services.adapter), log),
+      };
+
+      const recovered = await reconcile(command, reconciling);
+
+      expectValue(recovered, answer(scene, command));
+
+      expectValue(log, calls);
+    },
+  );
+}
+
+it(
+  "a lower observation of the controlled host reopens no attempt",
+  /** The host refuses every attempt up to the highest observed one, and accepts a later one. */
+  async function keepAttemptsClosed() {
+    const { host } = sceneWith({
+      finalAbsence: true,
+    });
+
+    const intent = intentFor("first", commentWrite);
+
+    const payload = bytesOf(commentWrite.content);
+
+    /** Identify one attempt of the same operation. */
+    function numbered(attempt: number): HostAttempt {
+      return {
+        intent,
+        operationId: "OP-1",
+        attempt,
+      };
+    }
+
+    /** Ask the comment adapter what it shows up to one attempt. */
+    function observe(attempt: number) {
+      return Effect.runPromise(host.comments.observe(numbered(attempt)));
+    }
+
+    /** Send one attempt through the comment adapter. */
+    function send(attempt: number) {
+      return Effect.runPromise(host.comments.dispatch(numbered(attempt), payload));
+    }
+
+    expectValue(await observe(3), "absent");
+
+    expectValue(await observe(1), "absent");
+
+    expectValue(await send(3), "refused");
+
+    expectValue(host.effects().length, 0);
+
+    expectValue(await send(5), {
+      operationId: "OP-1",
+      effectId: "effect-1",
+      principalId: destination.principalId,
+      repositoryId: destination.repositoryId,
+      locator: commentWrite.locator,
+      revision: null,
+      payloadDigest: intent.payloadDigest,
+    });
+
+    expectValue(host.effects().length, 1);
+  },
+);
+
 postgresSuite(
   "host operations",
   /** Run each group against the real store and the controlled host. */
@@ -3316,5 +3681,9 @@ postgresSuite(
     verifyReadIdentity(client);
 
     verifyUntrustedValues(client);
+
+    verifyContestedEvidence(client);
+
+    verifyRepeatConfirmation(client);
   },
 );

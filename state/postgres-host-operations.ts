@@ -16,6 +16,7 @@ import type { AccessDenied } from "../policies/access.ts";
 import { approvesIntent } from "../policies/approval.ts";
 import {
   boundRepositories,
+  hostInputDigest,
   mayDispatch,
   type HostAuthority,
   type HostChecks,
@@ -443,7 +444,13 @@ const dispatchAge = Effect.fn(function* ({ projectId, actorId, requestId }: Oper
   return row?.elapsed_ms ?? Number.POSITIVE_INFINITY;
 });
 
-/** Check the version, the risk of a second effect, read access and the grant before a request. */
+/** Compare the inputs of two writes. Parts that can change for the same target do not count. */
+function describesSameWrite(requested: HostIntent, stored: HostIntent) {
+  // The caller supplied the digest in the row, so only digests computed here prove a match.
+  return hostInputDigest(requested) === hostInputDigest(stored);
+}
+
+/** Check the version, the write, the risk of a second effect, read access and then the grant. */
 const markLocked = Effect.fn(function* (
   held: Ticket,
   command: HostAuthority,
@@ -461,6 +468,15 @@ const markLocked = Effect.fn(function* (
   }
 
   const { ticket, inputDigest } = current;
+
+  const storedIntent = yield* intentFrom(current.intent);
+
+  if (!describesSameWrite(command.intent, storedIntent)) {
+    // Name the stored write, because the ticket belongs to it and not to the one in the command.
+    yield* insertDenial(writeDenial(storedIntent, "approval"));
+
+    return refusal("approval");
+  }
 
   // Read the age under the lock, because the wait for the lock counts as well.
   const elapsedMs = yield* dispatchAge(ticket);
@@ -487,12 +503,16 @@ const markLocked = Effect.fn(function* (
 
 /**
  * Commit that a request is about to be sent. The caller sends only after this step succeeds.
- * Read access, the terms, the grant, the policy and the expiry are checked in the same transaction.
- * A ticket that is no longer current is denied with the reason "stale", lost read access with
- * "forbidden", and terms for another write or lost authority with "approval". Lost read access and
- * terms for another write are audited, and they change neither the operation nor the approval.
+ * The command must describe the stored write. This, read access, the terms, the grant, the policy
+ * and the expiry are checked in the same transaction.
+ *
+ * A ticket that is no longer current is denied with the reason "stale", and lost read access with
+ * "forbidden". A command for another write, terms for another write and lost authority are denied
+ * with "approval". Lost read access and another write in the command or the terms are audited, and
+ * they change neither the operation nor the approval. For a command with another write, the entry
+ * names the stored one.
  * @param ticket Current version of the operation.
- * @param command Write with its approval and grant.
+ * @param command Stored write with its approval and grant.
  * @param checks Current authority of the caller. Both run inside the transaction without a network.
  * @param idempotencyMs Time in which the host recognizes a repeated operation ID.
  */

@@ -211,6 +211,55 @@ it.each<[string, string]>([
   },
 );
 
+/** Name a field of the intent that holds a revision. */
+type RevisionField =
+  /** The object must still have this revision. */
+  | "expected"
+  /** The content comes from this revision. */
+  | "sourceRevision";
+
+/** Say whether the default write decodes with this revision in one field. */
+function decodesRevision(field: RevisionField, revision: string) {
+  const decoded = decodeHostIntent({
+    ...description,
+    [field]: revision,
+  });
+
+  return Result.isSuccess(decoded);
+}
+
+it.each<[RevisionField, string, string]>([
+  ["expected", "only a current segment", "."],
+  ["expected", "only a parent segment", ".."],
+  ["sourceRevision", "only a current segment", "."],
+  ["sourceRevision", "only a parent segment", ".."],
+])(
+  "refuse %s with %s",
+  /** A plain revision decodes, and this path segment does not. */
+  function refuseRevision(field, _name, revision) {
+    expectDecoding(decodesRevision(field, "rev-plain"), true);
+
+    expectDecoding(decodesRevision(field, revision), false);
+  },
+);
+
+it.each<[RevisionField, string, string]>([
+  ["expected", "three dots", "..."],
+  ["expected", "a dot inside", "v1.2"],
+  ["expected", "a leading dot", ".a"],
+  ["expected", "256 characters", "a".repeat(256)],
+  ["sourceRevision", "three dots", "..."],
+  ["sourceRevision", "a dot inside", "v1.2"],
+  ["sourceRevision", "a leading dot", ".a"],
+  ["sourceRevision", "256 characters", "a".repeat(256)],
+])(
+  "accept %s with %s",
+  /** Only a revision of exactly one or two dots is special. */
+  function acceptRevision(field, _name, revision) {
+    expectDecoding(decodesRevision(field, revision), true);
+  },
+);
+
 /** The decoder accepts or refuses exactly as stated. */
 function expectDecoding(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
@@ -474,7 +523,7 @@ it(
   "attribute the receipt of exact evidence",
   /** One item carries the operation ID and matches the whole write. */
   function attributeExactEvidence() {
-    expectReceipt(attribute(intent, operationId, [exact]), receipt);
+    expectAttribution(attribute(intent, operationId, [exact]), receipt);
   },
 );
 
@@ -498,6 +547,17 @@ it.each<[string, readonly HostEvidence[]]>([
       },
     ],
   ],
+])(
+  "attribute nothing when %s",
+  /** The exact item alone gives a receipt, and no effect of this evidence claims the operation. */
+  function leaveOutcomeOpen(_name, evidence) {
+    expectAttribution(attribute(intent, operationId, [exact]), receipt);
+
+    expectAttribution(attribute(intent, operationId, evidence), undefined);
+  },
+);
+
+it.each<[string, readonly HostEvidence[]]>([
   [
     "two items carry the operation ID",
     [
@@ -556,12 +616,12 @@ it.each<[string, readonly HostEvidence[]]>([
     ],
   ],
 ])(
-  "attribute nothing when %s",
-  /** The exact item alone gives a receipt, and this evidence leaves the outcome open. */
-  function leaveOutcomeOpen(_name, evidence) {
-    expectReceipt(attribute(intent, operationId, [exact]), receipt);
+  "contest the attribution when %s",
+  /** The exact item alone gives a receipt, and this evidence claims the operation without proof. */
+  function contestAttribution(_name, evidence) {
+    expectAttribution(attribute(intent, operationId, [exact]), receipt);
 
-    expectReceipt(attribute(intent, operationId, evidence), undefined);
+    expectAttribution(attribute(intent, operationId, evidence), "contested");
   },
 );
 
@@ -575,9 +635,9 @@ it(
       effectId: "effect-2",
     };
 
-    expectReceipt(attribute(intent, operationId, [lookalike, exact]), receipt);
+    expectAttribution(attribute(intent, operationId, [lookalike, exact]), receipt);
 
-    expectReceipt(attribute(intent, operationId, [lookalike]), undefined);
+    expectAttribution(attribute(intent, operationId, [lookalike]), undefined);
   },
 );
 
@@ -667,7 +727,7 @@ function expectRepositories(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
 }
 
-/** The attribution gives exactly this receipt, or nothing. */
-function expectReceipt(observed: unknown, expected: unknown) {
+/** The attribution gives exactly this receipt, "contested" or nothing. */
+function expectAttribution(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
 }

@@ -168,7 +168,8 @@ function matchesWrite(effect: HostEvidence, { destination, locator, payloadDiges
  * @param intent Decoded description of the write.
  * @param operationId Identifier that the request carried.
  * @param evidence Effects from one reply or one observation.
- * @returns The receipt of that effect, or nothing while the outcome stays open.
+ * @returns The receipt of that effect, "contested" if the ID is on several effects or on one that
+ * does not match, or nothing if no effect carries it. Without a receipt the outcome stays open.
  */
 export function attribute(
   intent: HostIntent,
@@ -177,9 +178,11 @@ export function attribute(
 ):
   /** Exactly one effect belongs to the operation. */
   | HostReceipt
-  /** No effect or more than one could belong to it, so the outcome stays open. */
+  /** The operation ID is on several effects, or on one that does not match the write. */
+  | "contested"
+  /** No effect carries the operation ID. */
   | undefined {
-  // Count before matching: a second effect with this ID leaves the outcome open, even a wrong one.
+  // Count before matching: a second effect with this ID contests the first, even a wrong one.
   const [effect, ...others] = claimedEffects(evidence, operationId);
 
   if (!effect) {
@@ -187,11 +190,11 @@ export function attribute(
   }
 
   if (others.length > 0) {
-    return undefined;
+    return "contested";
   }
 
   if (!matchesWrite(effect, intent)) {
-    return undefined;
+    return "contested";
   }
 
   return {

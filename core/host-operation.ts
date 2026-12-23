@@ -25,8 +25,12 @@ const locator = S.String.check(
   S.isPattern(/^(?=.{1,256}$)(?!(?:.*\/)?\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u),
 );
 
-/** Supply a host's version of an object. The pattern leaves no room for free text. */
-const revision = S.String.check(S.isPattern(/^[A-Za-z0-9._:-]{1,256}$/u));
+/**
+ * Supply a host's version of an object. The pattern leaves no room for free text.
+ * A revision is neither "." nor "..". An adapter can put it into an address, where either could
+ * lead to another resource.
+ */
+const revision = S.String.check(S.isPattern(/^(?!\.{1,2}$)[A-Za-z0-9._:-]{1,256}$/u));
 
 /** Use the form that an approval accepts for its candidate, since both must be equal. */
 const candidate = S.String.check(S.isPattern(/^[a-zA-Z0-9_-]{1,128}$/u));
@@ -197,7 +201,10 @@ export class HostDenied extends Data.TaggedError("HostDenied")<{
   readonly reason:
     /** The caller may not read the source or the destination, whether or not a record exists. */
     | "forbidden"
-    /** The approval does not cover the write, or its grant is no longer valid. */
+    /**
+     * The approval does not cover the write, or its grant is no longer valid. An earlier request of
+     * the same operation may already have had an effect.
+     */
     | "approval"
     /** The request ID belongs to a write with other inputs. */
     | "conflict"
