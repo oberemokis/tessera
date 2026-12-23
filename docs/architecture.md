@@ -177,11 +177,12 @@ and change a reference means. The adapter choice follows
   GitLab declares. The caller passes its limits with the result of
   [`inspectHostBudget`](../orchestration/preflight.ts). The host can account for calls
   and tokens. A limit on cost or duration stops the lookup before the secret is read.
-- **Limits.** The lookup only reads. HTTP works only on the loopback. A proxy variable or
-  disabled certificate checks stop it. GitLab below a path of its web origin is not
-  supported, because a configured origin has no path. A change from a deleted fork is
-  refused, and so are links to pages below a change or with a query or fragment. The
-  result is a verified identity, not permission to write.
+- **Limits.** The lookup only reads. HTTP works only on the loopback. A proxy variable,
+  disabled certificate checks or Bun's printed requests (`BUN_CONFIG_VERBOSE_FETCH`)
+  stop it. GitLab below a path of its web origin is not supported, because a configured
+  origin has no path. A change from a deleted fork is refused, and so are links to pages
+  below a change or with a query or fragment. The result is a verified identity, not
+  permission to write.
 - **State of the routes.** An adapter declares its evidence per installation. GitHub's
   own service declares the live check, whose receipt belongs in the
   [reports](reports.json). GitLab and GitHub Enterprise Server declare only controlled

@@ -967,6 +967,16 @@ const faults: Fault[] = [
     expected: unsafeTransport,
   },
   {
+    name: "requests printed as commands",
+    spoil: withEnvironment("BUN_CONFIG_VERBOSE_FETCH", "curl"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "printed requests",
+    spoil: withEnvironment("BUN_CONFIG_VERBOSE_FETCH", "1"),
+    expected: unsafeTransport,
+  },
+  {
     name: "an HTTP API root outside the loopback",
     /** Send the credential in clear text. */
     spoil: ({ host, request }) => ({
@@ -1065,6 +1075,34 @@ it.live.each(faults)(
       ),
     )();
   },
+);
+
+it.live(
+  "complete a lookup while the variables that weaken transport are empty",
+  onServers(
+    Effect.fn(
+      /** Only a set value refuses, so an ordinary variable and empty texts change nothing. */
+      function* lookUpWithEmptyVariables(servers) {
+        const attempt: Attempt = {
+          host: {
+            ...servers.host(),
+            environment: {
+              HOME: "/home/tessera",
+              BUN_CONFIG_VERBOSE_FETCH: "",
+              HTTP_PROXY: "",
+            },
+          },
+          request: lookupOf(firstAlias),
+        };
+
+        const found = yield* accepted(lookupRepository(attempt.host, attempt.request));
+
+        expectFields(found, {
+          repositoryId: servers.first.repositoryId,
+        });
+      },
+    ),
+  ),
 );
 
 it.live(

@@ -374,8 +374,13 @@ const maxAnswerBytes = 5 * 1024 * 1024;
 /** List the hosts that only this machine answers. A resolver could send localhost elsewhere. */
 const loopbackHosts = new Set(["127.0.0.1", "[::1]"]);
 
-/** List the variables that send a request to a proxy instead of the configured address. */
-const proxyVariables = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
+/** List the variables that send a request to a proxy or let Bun print it with its credential. */
+const exposingVariables = new Set([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "BUN_CONFIG_VERBOSE_FETCH",
+]);
 
 /** Detect an address that never leaves this machine. */
 function isLoopback(address: string) {
@@ -393,8 +398,9 @@ function weakensTransport([name, value]: [string, RepositoryHost["environment"][
     return value === "0";
   }
 
-  // HTTP clients read these names in upper and lower case, even for an address on the loopback.
-  return proxyVariables.has(name.toUpperCase()) && Boolean(value);
+  // HTTP clients read the proxy names in upper and lower case, even for an address on the loopback.
+  // Any text counts, because Bun alone decides which values make it print requests.
+  return exposingVariables.has(name.toUpperCase()) && Boolean(value);
 }
 
 /** Accept only a transport that hands the credential to nobody but the configured address. */
