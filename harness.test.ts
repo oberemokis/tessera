@@ -418,6 +418,21 @@ function createHarnessContext({ database, connection, reconnect }: DatabaseFixtu
     throw Error("Did not reach a durable wait");
   }
 
+  /** Step until the status matches, failing on the first rejection as the durable driver does. */
+  async function stepUntilStatus(host: HarnessHost, status: string) {
+    // `until` polls again after a rejection, which would hide a step that ends the durable workflow.
+    for (let i = 0; i < 32; i++) {
+      const current = await read(host);
+      if (current.status === status) {
+        return current;
+      }
+
+      await step(current.ticket, host);
+    }
+
+    throw Error(`Did not reach the ${status} status`);
+  }
+
   /** Advance until the pending action or status matches, or fail after 30 seconds. */
   async function until(host: HarnessHost, target: string) {
     /** Return a current match or step once and report the pending action or status. */
@@ -464,6 +479,7 @@ function createHarnessContext({ database, connection, reconnect }: DatabaseFixtu
     step,
     cancel,
     drain,
+    stepUntilStatus,
     until,
   };
 }
@@ -3164,6 +3180,32 @@ function pairedPlan(firstChoice: object, secondChoice: object) {
   ]);
 }
 
+/** Put the given stages under the root, one unit each, with the last one as the result. */
+function sequencePlan(
+  stages: readonly {
+    /** Identify the stage, so the root can name its result. */
+    readonly id: string;
+  }[],
+) {
+  const children: unknown[] = [];
+
+  for (const stage of stages) {
+    children.push({
+      ...stage,
+      parent: root.id,
+    });
+  }
+
+  return plan([
+    {
+      ...root,
+      units: stages.length,
+      result: stages.at(-1)?.id,
+    },
+    ...children,
+  ]);
+}
+
 /** Read the exact bytes and digest of every stored harness definition. */
 const storedDefinitions = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -3370,6 +3412,30 @@ function nativeHost(
   };
 }
 
+/**
+ * Grant the usage name for a fixed number of readings and withdraw it for every later one.
+ * Counting readings lets the withdrawal fall between any two readings of one step.
+ */
+function grantsForReadings(host: HarnessHost, readings: number): HarnessHost {
+  let remaining = readings;
+
+  /** Spend one granted reading, then report no grant at all. */
+  function readNativeGrants() {
+    if (remaining === 0) {
+      return [];
+    }
+
+    remaining -= 1;
+
+    return ["usage"];
+  }
+
+  return {
+    ...host,
+    nativeGrants: readNativeGrants,
+  };
+}
+
 /** Apply the next queued change inside the submission claim, after the probe has passed. */
 function changingAtClaim(
   registration: Registration<Executor>,
@@ -3421,7 +3487,16 @@ function expectReportEnabled(
 }
 
 /** Choose, keep and recover one executor binding for each agent stage. */
-function adapterBindings({ database, start, read, step, cancel, drain, until }: HarnessContext) {
+function adapterBindings({
+  database,
+  start,
+  read,
+  step,
+  cancel,
+  drain,
+  stepUntilStatus,
+  until,
+}: HarnessContext) {
   /** Refuse each substitute host and leave the saved run as it was. */
   async function expectSubstitutesDenied(
     ticket: HarnessTicket,
@@ -3910,32 +3985,6 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
       ...host,
       admit: recordAdmission,
     };
-  }
-
-  /** Put the given stages under the root, one unit each, with the last one as the result. */
-  function sequencePlan(
-    stages: readonly {
-      /** Identify the stage, so the root can name its result. */
-      readonly id: string;
-    }[],
-  ) {
-    const children: unknown[] = [];
-
-    for (const stage of stages) {
-      children.push({
-        ...stage,
-        parent: root.id,
-      });
-    }
-
-    return plan([
-      {
-        ...root,
-        units: stages.length,
-        result: stages.at(-1)?.id,
-      },
-      ...children,
-    ]);
   }
 
   /** Name both defaults of a host, neither of which any registry holds. */
@@ -4710,6 +4759,102 @@ function adapterBindings({ database, start, read, step, cancel, drain, until }: 
           native.add("usage");
 
           expectHarnessState(await until(host, "cancelled"), {
+            spent: 1,
+            output: null,
+          });
+
+          expectServiceCount(runtime.interrupts(), 1);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each([0, 1, 2, 3])(
+    "interrupt a submitted prompt when its required grant is withdrawn after %i more readings",
+    /** A withdrawal between two readings of one step must still stop the run and interrupt. */
+    async function stopOnWithdrawalMidStep(readings) {
+      await fixture(
+        /** Withdraw the grant at a chosen reading during observation and follow the stop. */
+        async function withdrawAtReading(service) {
+          const controlled = controlledRuntime();
+
+          const runtime = runningUntilCancelled(
+            controlled.executor({
+              unverified: ["usage"],
+            }),
+          );
+
+          const host = nativeHost(service.options, runtime.registration, new Set(["usage"]));
+
+          await start(neededPlan(usageNeeds), host);
+
+          await until(host, "observe");
+
+          const withdrawing = grantsForReadings(host, readings);
+
+          expectHarnessState(await stepUntilStatus(withdrawing, "cancelled"), {
+            spent: 1,
+            output: null,
+          });
+
+          expectServiceCount(runtime.interrupts(), 1);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep watching a submitted prompt after the runtime stops offering a required name",
+    /** A lost offer must not end the watch, or nobody could interrupt the agent at the deadline. */
+    async function watchWithoutOfferedName() {
+      await fixture(
+        /** Submit while the name is proven, then watch on a probe that no longer offers it. */
+        async function watchThenExpire(service) {
+          const controlled = controlledRuntime();
+
+          const native = new Set(["usage"]);
+
+          const offering = controlled.executor({
+            unverified: ["usage"],
+          });
+
+          // Both registrations share one identity and declaration, so the saved binding resolves.
+          const runtime = runningUntilCancelled(
+            controlled.executor({
+              unverified: ["usage"],
+              proves: false,
+            }),
+          );
+
+          const host = nativeHost(service.options, offering, native);
+
+          const reduced = nativeHost(service.options, runtime.registration, native);
+
+          await start(neededPlan(usageNeeds), host);
+
+          const observing = await until(host, "observe");
+
+          expectHarnessTicket(await step(observing.ticket, reduced), observing.ticket);
+
+          expectHarnessTicket(await step(observing.ticket, reduced), observing.ticket);
+
+          expectServiceCount(runtime.interrupts(), 0);
+
+          await database().runPromise(stopCondition("expiry"));
+
+          expectHarnessState(await stepUntilStatus(reduced, "timeout"), {
             spent: 1,
             output: null,
           });
@@ -5907,6 +6052,49 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
           });
 
           await until(host, "succeeded");
+
+          expectRecorded(digest.calls, ["reply"]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "finish a run whose earlier tool was removed during its last stage",
+    /** No stage remains after the last result, so a finished check needs its tool no longer. */
+    async function finishWithoutEarlierTool() {
+      await fixture(
+        /** Reach the last prompt with the tool, then finish the run on a host without it. */
+        async function finishOnReducedHost(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const host = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          await start(sequencePlan([toolCheck(), agent]), host);
+
+          const observing = await until(host, "observe");
+
+          const recorded = await step(observing.ticket, reduced);
+
+          expectHarnessTicket(await step(recorded, reduced), recorded);
+
+          expectHarnessState(await read(reduced), {
+            status: "succeeded",
+            spent: 2,
+            output: {
+              producer: agent.id,
+            },
+          });
 
           expectRecorded(digest.calls, ["reply"]);
 

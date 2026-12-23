@@ -117,7 +117,11 @@ export type GuidedHost = {
   /** Supply the project for workspace allocation, checkout inspection, and checkpoints. */
   project: Project;
 
-  /** Supply a rule that decides access by guided run key and action. */
+  /**
+   * Supply a rule that decides access by guided run key and action.
+   * Allowing `start` also lets the caller learn which adapters and tools are registered, because
+   * launch checks the bindings before `authorize` runs.
+   */
   allow: (key: Key, action: Action) => boolean;
 
   /**

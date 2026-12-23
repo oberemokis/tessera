@@ -225,29 +225,38 @@ const settle = Effect.fn(function* (
   );
 });
 
-/** Limit cleanup to what it uses. A stage's own needs must not keep a stopping run from ending. */
-function cleanupNeeds(...required: readonly string[]): AgentNeeds {
+/** Require only the lifecycle capabilities that watching or ending work uses, not the stage's own needs. */
+function lifecycleNeeds(...required: readonly string[]): AgentNeeds {
   return {
     required,
     optional: [],
   };
 }
 
-/** Use the stage's needs normally; when stopping, require lookup, observation, or observation with cancellation. */
+/**
+ * Select what this step must negotiate. Work before the prompt requires all the stage's needs.
+ * Watching a submitted prompt requires observation alone, and a stopping run only what ends it.
+ */
 function currentNeeds(work: Pending, stopping: boolean, needs: AgentNeeds) {
+  // The host's guard decides whether a withdrawn right stops a submitted prompt.
+  // A refusal here would only end the watch and leave nobody to interrupt the agent.
+  if (work._tag === "observe") {
+    return lifecycleNeeds("observe");
+  }
+
   if (!stopping) {
     return needs;
   }
 
   if (work._tag === "locate") {
-    return cleanupNeeds("loadSession");
+    return lifecycleNeeds("loadSession");
   }
 
   if (work._tag === "interrupt") {
-    return cleanupNeeds("observe", "requestCancellation");
+    return lifecycleNeeds("observe", "requestCancellation");
   }
 
-  return cleanupNeeds("observe");
+  return lifecycleNeeds("observe");
 }
 
 /** Call a check stage's tool for its validated output. The caller owns the choice of implementation. */

@@ -593,12 +593,22 @@ function isObserving({ progress }: HarnessRun) {
   return progress.attempts.at(-1)?._tag === "observe";
 }
 
-/** Report whether this step can start no other stage, because the run drains or awaits an agent's result. */
-function startsNoOtherStage(run: HarnessRun) {
-  return isStopping(run) || isObserving(run);
+/** Report whether the run has no pending attempt and no stage left to start. */
+function hasNothingLeft(run: HarnessRun) {
+  const { pending, next } = projectHarness(run);
+
+  return !pending && !next;
 }
 
-/** Report whether every saved executor and tool resolves, unless this step can start no other stage. */
+/** Report whether this step can start no other stage: the run drains, awaits an agent's result or is done. */
+function startsNoOtherStage(run: HarnessRun) {
+  return isStopping(run) || isObserving(run) || hasNothingLeft(run);
+}
+
+/**
+ * Report whether every saved executor and tool resolves, including those of finished stages.
+ * A step that can start no other stage needs none of them.
+ */
 function suppliesLater(host: HarnessHost, run: HarnessRun) {
   // A held step would end the durable wake, and then nobody could interrupt the agent at the deadline.
   return startsNoOtherStage(run) || recallsEvery(host, run);
@@ -759,14 +769,10 @@ function grantsNegotiated(host: HarnessHost, run: HarnessRun, negotiated: readon
   return grantsEvery(host, agentNeeds(stage).optional.filter(wasGranted));
 }
 
-/** Report whether a submitted prompt is still at work after policy withdrew a name its stage requires. */
-function outlivesGrants(host: HarnessHost, run: HarnessRun) {
-  return isObserving(run) && !grantsPendingNeeds(host, run);
-}
-
-/** Report whether a run that need not stop has its required grants and any later choices this step needs. */
-function canContinue(host: HarnessHost, run: HarnessRun) {
-  return suppliesLater(host, run) && grantsPendingNeeds(host, run);
+/** Decide what a withdrawn required grant does: stop a submitted prompt, or hold work that has none. */
+function decideWithoutGrant(run: HarnessRun): ReturnType<Guard> {
+  // Holding a submitted prompt would leave the external agent at work with a revoked capability.
+  return isObserving(run) ? "stop" : "hold";
 }
 
 /**
@@ -793,14 +799,14 @@ function authority(host: HarnessHost, run: HarnessRun): ReturnType<Guard> {
     return "stop";
   }
 
-  // Holding a submitted prompt would leave the external agent at work with a revoked capability.
-  if (outlivesGrants(host, run)) {
-    return "stop";
+  // Read the grants only once: a name withdrawn between two readings could hold a submitted prompt.
+  if (!grantsPendingNeeds(host, run)) {
+    return decideWithoutGrant(run);
   }
 
   // Holding keeps the attempt as it was, so a restored tool, executor or grant can continue the run.
   // A submitted prompt is never held here. Once it is done, the next step holds before a later stage.
-  return canContinue(host, run) ? "allow" : "hold";
+  return suppliesLater(host, run) ? "allow" : "hold";
 }
 
 /** Guard a move with the authority the host gives the run when the move is written. */
