@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, resolve, sep, type posix } from "node:path";
 import { Data, Effect, Predicate, Result, Schema as S } from "effect";
 import { sha256 } from "../digest.ts";
 import type { Place, Registration, Support } from "./adapters.ts";
@@ -159,9 +159,35 @@ function vanishedRefusal(cause: unknown) {
   return systemRefusal(cause);
 }
 
-/** Detect a claimed path that is absolute, has a parent segment or names no file below the root. */
-function isOutsideRoot(root: string, path: string) {
-  return isAbsolute(path) || path.split("/").includes("..") || resolve(root, path) === root;
+/** Supply the path rules of one operating system. */
+type PathRules = Pick<typeof posix, "isAbsolute" | "resolve" | "sep">;
+
+/** Follow the path rules of the running system. */
+const systemRules: PathRules = {
+  isAbsolute,
+  resolve,
+  sep,
+};
+
+/**
+ * Detect a claimed path that is absolute, has a parent segment or names no file below the root.
+ * @param root Absolute directory below the root of its file system.
+ * @param path Claimed path of the file.
+ * @param rules Path rules to decide by. The default follows the running system.
+ * @returns True if the path must be refused. A parent segment between slashes is always refused,
+ * even if the path would return below the root.
+ */
+export function isOutsideRoot(root: string, path: string, rules: PathRules = systemRules) {
+  const resolved = rules.resolve(root, path);
+
+  return (
+    rules.isAbsolute(path) ||
+    path.split("/").includes("..") ||
+    resolved === root ||
+    // On Windows a backslash separates segments too, and `D:report.json` names another drive
+    // without being absolute. Only the resolved path shows that either one leaves the root.
+    !resolved.startsWith(root + rules.sep)
+  );
 }
 
 /** Resolve every symbolic link of a path, or refuse if it leads nowhere. */

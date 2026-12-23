@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Data, Deferred, Effect, Fiber, Result } from "effect";
+import { Data, Deferred, Effect, Exit, Fiber, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, describe, expect, test } from "vitest";
 import { append, migrateContinuity } from "../memory/continuity.ts";
@@ -16,6 +16,7 @@ import {
   readImport,
   type ImportRecord,
   type ImportRefused,
+  type LoadedOutput,
   type Reference,
 } from "./postgres-artifacts.ts";
 
@@ -99,8 +100,35 @@ type ReadQuestion = {
   readonly operationId: string;
 };
 
+/** Describe what the permit of an import is asked about: the whole record and its owner. */
+type ImportQuestion = ImportRecord & {
+  /** Name the owner of the import. */
+  readonly ownerId: string;
+};
+
+/** Answer at this moment whether the import in question is allowed. */
+type ImportPermit = (question: ImportQuestion) => Effect.Effect<boolean>;
+
 /** Stand for the failure of the source that delivers an output. */
 class SourceLost extends Data.TaggedError("SourceLost") {}
+
+/** Describe bytes as a reader delivers them, confirmed by default as the recorded type. */
+function loaded(content: Uint8Array, type: LoadedOutput["type"] = imported.type): LoadedOutput {
+  return {
+    bytes: content,
+    type,
+  };
+}
+
+/** Allow whatever import is asked about. */
+function allowImport() {
+  return Effect.succeed(true);
+}
+
+/** Refuse whatever import is asked about. */
+function refuseImport() {
+  return Effect.succeed(false);
+}
 
 /** Allow every private history write of the handoff. */
 function allowHistory() {
@@ -560,8 +588,8 @@ postgresSuite(
         /** Run one import for the owner and keep its typed outcome. */
         function attempt<E>(
           record: ImportRecord,
-          load: Effect.Effect<Uint8Array, E>,
-          permit = Effect.succeed(true),
+          load: Effect.Effect<LoadedOutput, E>,
+          permit: ImportPermit = allowImport,
           seconds = 3600,
         ) {
           return database().runPromise(
@@ -571,7 +599,9 @@ postgresSuite(
 
         /** Import a record with bytes that are loaded without a fault. */
         function importOutput(record = imported, content = output, seconds = 3600) {
-          return attempt(record, Effect.succeed(content), Effect.succeed(true), seconds);
+          const load = Effect.succeed(loaded(content, record.type));
+
+          return attempt(record, load, allowImport, seconds);
         }
 
         /** Name one of the owner's imports. */
@@ -715,7 +745,7 @@ postgresSuite(
 
             yield* Deferred.await(release);
 
-            return output;
+            return loaded(output);
           }
 
           const fiber = yield* importArtifact(
@@ -723,7 +753,7 @@ postgresSuite(
             record,
             Effect.gen(loadWhenReleased),
             3600,
-            Effect.succeed(true),
+            allowImport,
           ).pipe(Effect.result, Effect.forkChild);
 
           // An import that ends without loading must fail the test instead of hanging it.
@@ -909,13 +939,13 @@ postgresSuite(
           /** Name the fault in the case title. */
           readonly fault: string;
           /** Deliver the faulty bytes or fail. */
-          readonly load: Effect.Effect<Uint8Array, SourceLost>;
+          readonly load: Effect.Effect<LoadedOutput, SourceLost>;
           /** Require these fields of the typed error. */
           readonly failure: object;
         }>([
           {
             fault: "a truncated file",
-            load: Effect.succeed(output.subarray(0, 4)),
+            load: Effect.succeed(loaded(output.subarray(0, 4))),
             failure: {
               _tag: "ImportRefused",
               reason: "Mismatch",
@@ -923,7 +953,15 @@ postgresSuite(
           },
           {
             fault: "other bytes of equal length",
-            load: Effect.succeed(otherOutput),
+            load: Effect.succeed(loaded(otherOutput)),
+            failure: {
+              _tag: "ImportRefused",
+              reason: "Mismatch",
+            },
+          },
+          {
+            fault: "bytes confirmed as another type",
+            load: Effect.succeed(loaded(output, "application/json")),
             failure: {
               _tag: "ImportRefused",
               reason: "Mismatch",
@@ -958,7 +996,7 @@ postgresSuite(
         /** Start a second import of the operation while the first one still loads. */
         function* overlapImports(
           second: ImportRecord,
-          permit = Effect.succeed(true),
+          permit: ImportPermit = allowImport,
           whileWaiting: Effect.Effect<void> = Effect.void,
         ) {
           const held = yield* holdImport(imported);
@@ -966,7 +1004,7 @@ postgresSuite(
           const rival = yield* importArtifact(
             owner,
             second,
-            Effect.succeed(output),
+            Effect.succeed(loaded(output)),
             3600,
             permit,
           ).pipe(Effect.result, Effect.forkChild);
@@ -1124,7 +1162,7 @@ postgresSuite(
             function loadOutput() {
               loads += 1;
 
-              return output;
+              return loaded(output);
             }
 
             /** Ask the case's rule at the moment of each question. */
@@ -1132,10 +1170,12 @@ postgresSuite(
               return allows(loads);
             }
 
-            expectRefused(
-              await attempt(imported, Effect.sync(loadOutput), Effect.sync(decide)),
-              "Denied",
-            );
+            /** Answer each question from the rule. */
+            function askRule() {
+              return Effect.sync(decide);
+            }
+
+            expectRefused(await attempt(imported, Effect.sync(loadOutput), askRule), "Denied");
 
             expectLoads(loads, expected);
 
@@ -1169,7 +1209,7 @@ postgresSuite(
             expectImported(await importOutput(), outputRef);
 
             expectRefused(
-              await attempt(imported, Effect.succeed(output), Effect.succeed(false)),
+              await attempt(imported, Effect.succeed(loaded(output)), refuseImport),
               "Denied",
             );
 
@@ -1440,8 +1480,13 @@ postgresSuite(
             held = false;
           }
 
+          /** Answer each question from the right as it stands then. */
+          function askRight() {
+            return Effect.sync(isHeld);
+          }
+
           return {
-            permit: Effect.sync(isHeld),
+            permit: askRight,
             withdraw: Effect.sync(endRight),
           };
         }
@@ -1519,17 +1564,17 @@ postgresSuite(
           },
         );
 
-        /** Fork a transaction that locks the row of the imported bytes until it is released. */
-        function* holdBytes() {
+        /** Fork a transaction that takes a lock and keeps it until it is released. */
+        function* holdLock<A, E>(take: Effect.Effect<A, E>) {
           const sql = yield* SqlClient.SqlClient;
 
           const locked = yield* Deferred.make<void>();
 
           const release = yield* Deferred.make<void>();
 
-          /** Lock the row, announce it and keep the transaction open until the release. */
+          /** Take the lock, announce it and keep the transaction open until the release. */
           function* lockUntilReleased() {
-            yield* sql`select 1 from tessera_artifacts where digest=${outputDigest} for update`;
+            yield* take;
 
             yield* Deferred.succeed(locked, undefined);
 
@@ -1547,6 +1592,15 @@ postgresSuite(
             fiber,
             release,
           };
+        }
+
+        /** Lock the row of the imported bytes until it is released. */
+        function* holdBytes() {
+          const sql = yield* SqlClient.SqlClient;
+
+          return yield* holdLock(
+            sql`select 1 from tessera_artifacts where digest=${outputDigest} for update`,
+          );
         }
 
         /** Start an operation on locked bytes, act while it waits, then free the bytes. */
@@ -1575,7 +1629,7 @@ postgresSuite(
         }
 
         /** Repeat the committed import under a permit, with a load that must not run. */
-        function repeatUnder(permit: Effect.Effect<boolean>) {
+        function repeatUnder(permit: ImportPermit) {
           return Effect.result(
             importArtifact(owner, imported, Effect.fail("load ran"), 3600, permit),
           );
@@ -1601,9 +1655,7 @@ postgresSuite(
             expectRedacted(entries, [outputDigest, imported.operationId]);
 
             expectImported(
-              await database().runPromise(
-                waitForBytes(repeatUnder(Effect.succeed(true)), Effect.void),
-              ),
+              await database().runPromise(waitForBytes(repeatUnder(allowImport), Effect.void)),
               outputRef,
             );
           },
@@ -1617,17 +1669,12 @@ postgresSuite(
 
             const right = withdrawableRight();
 
-            /** Answer the read from the right that the case withdraws. */
-            function answerRead() {
-              return right.permit;
-            }
-
             /** Allow the read for as long as it lasts. */
             function allowRead() {
               return Effect.succeed(true);
             }
 
-            const refused = readUnder(owner, imported.operationId, answerRead);
+            const refused = readUnder(owner, imported.operationId, right.permit);
 
             expectFailure(await database().runPromise(waitForBytes(refused, right.withdraw)), {
               _tag: "EvidenceUnavailable",
@@ -1642,12 +1689,12 @@ postgresSuite(
           },
         );
 
-        /** Build a read permit that allows one operation and keeps every question. */
-        function permitFor(operationId: string) {
-          const asked: ReadQuestion[] = [];
+        /** Build a permit that allows one operation and keeps every question. */
+        function permitFor<Question extends ReadQuestion>(operationId: string) {
+          const asked: Question[] = [];
 
           /** Keep the question and allow it only for the chosen operation. */
-          function decide(question: ReadQuestion) {
+          function decide(question: Question) {
             asked.push(question);
 
             return Effect.succeed(question.operationId === operationId);
@@ -1659,8 +1706,8 @@ postgresSuite(
           };
         }
 
-        /** A permit was asked at least once, and only about this owner and operation. */
-        function expectAskedOnlyAbout(asked: readonly ReadQuestion[], expected: ReadQuestion) {
+        /** A permit was asked at least once, and every question was exactly this one. */
+        function expectAskedOnlyAbout<Question>(asked: readonly Question[], expected: Question) {
           expect(asked.length).toBeGreaterThan(0);
 
           for (const question of asked) {
@@ -1711,6 +1758,151 @@ postgresSuite(
               ...other,
               ownerId: owner.actorId,
             });
+          },
+        );
+
+        test(
+          "asks for exactly the import that is about to be stored",
+          /** The permit sees the whole record and its owner, so it can decide about one operation. */
+          async function askForExactImport() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+            };
+
+            const permit = permitFor<ImportQuestion>(imported.operationId);
+
+            const load = Effect.succeed(loaded(output));
+
+            expectImported(await attempt(imported, load, permit.decide), outputRef);
+
+            expectAskedOnlyAbout(permit.asked, {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectRefused(await attempt(other, load, permit.decide), "Denied");
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+          },
+        );
+
+        test(
+          "records a denial although the caller is interrupted while it is written",
+          /** A refusal that was already decided stays on record when its caller gives up. */
+          async function keepInterruptedDenial() {
+            /** Interrupt the refused import while its audit entry waits for the table. */
+            function* interruptWaitingDenial() {
+              const sql = yield* SqlClient.SqlClient;
+
+              const lock = yield* holdLock(
+                sql`lock table tessera_audit in share row exclusive mode`,
+              );
+
+              const denied = yield* importArtifact(
+                owner,
+                imported,
+                Effect.succeed(loaded(output)),
+                3600,
+                refuseImport,
+              ).pipe(Effect.result, Effect.forkChild);
+
+              yield* blockedOrEnded(denied);
+
+              // The interruption must be under way before the lock lets the audit entry through.
+              const interrupting = yield* Fiber.interrupt(denied).pipe(
+                Effect.forkChild({
+                  startImmediately: true,
+                }),
+              );
+
+              // The interruption has to reach the waiting import while the lock is still held.
+              yield* sql`select pg_sleep(0.3)`;
+
+              yield* Deferred.succeed(lock.release, undefined);
+
+              yield* Fiber.join(lock.fiber);
+
+              yield* Fiber.join(interrupting);
+            }
+
+            await database().runPromise(Effect.gen(interruptWaitingDenial));
+
+            const entries = await audit();
+
+            expectAudit(entries, [deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectImported(await importOutput(), outputRef);
+          },
+        );
+
+        test(
+          "records one denial although the caller is interrupted during the rollback",
+          /** A refusal that an interruption replaces stays on record, and only once. */
+          async function keepDenialHiddenByInterruption() {
+            /** Refuse at once and interrupt the asking fiber on a later turn of the event loop. */
+            function refuseAndScheduleInterruption(caller: Fiber.Fiber<unknown, unknown>) {
+              /** Interrupt the import while it waits for its rollback. */
+              function interruptCaller() {
+                caller.interruptUnsafe();
+              }
+
+              /** Schedule the interruption and refuse without another pause. */
+              function scheduleAndRefuse() {
+                setImmediate(interruptCaller);
+
+                return false;
+              }
+
+              return Effect.sync(scheduleAndRefuse);
+            }
+
+            /** Hand the fiber that runs the import to the refusal. */
+            function refuseAndInterrupt() {
+              return Effect.withFiber(refuseAndScheduleInterruption);
+            }
+
+            /** The interruption reached the import. Effect can report the refusal beside it. */
+            function expectInterrupted(observed: Exit.Exit<unknown, unknown>) {
+              expect(Exit.hasInterrupts(observed)).toBe(true);
+            }
+
+            const load = Effect.succeed(loaded(output));
+
+            const exit = await database().runPromiseExit(
+              importArtifact(owner, imported, load, 3600, refuseAndInterrupt),
+            );
+
+            expectInterrupted(exit);
+
+            const entries = await audit();
+
+            expectAudit(entries, [deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectImported(await importOutput(), outputRef);
           },
         );
 

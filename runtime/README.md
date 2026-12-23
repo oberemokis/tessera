@@ -100,6 +100,11 @@ A reader refuses:
 - a file that is cut, exchanged or changed during the read;
 - a missing file, or content of another size, digest or type.
 
+The path rules follow the running system. A unit test covers the Windows rules, but only
+for the path check. No reader has run on Windows, which offers no `O_NOFOLLOW`. A link
+in place of the file is noticed there only by the later comparison of the file's
+identity.
+
 The reader opens only local files. It fetches no address, runs no command and uploads or
 shares nothing. This follows from the code; no test asserts it. Orca share links were not
 observed.

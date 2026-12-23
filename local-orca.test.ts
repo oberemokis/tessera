@@ -11,13 +11,16 @@ import { Plan, Receipt } from "./api/operations.ts";
 import { orca, orcaOutput, orcaTerminal } from "./api/orca-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
-import { evaluateImports, type StartedCheck } from "./evaluation/evidence.ts";
+import {
+  evaluateImports,
+  type StartedCheck,
+  type StartedOperation,
+} from "./evaluation/evidence.ts";
 import { createRegistry, recallBinding, resolveBinding, type Place } from "./runtime/adapters.ts";
 import {
   openCodeOutputs,
   orcaOutputs,
   outputContract,
-  type NativeBytes,
   type OutputReader,
 } from "./runtime/native-output.ts";
 import type { Scenario as ModelScenario } from "./runtime/service-fixture.ts";
@@ -1330,16 +1333,11 @@ function importRecord({ adapter, operationId, claim }: ProducedOutput): ImportRe
   };
 }
 
-/** Hand over the bytes that a reader verified. */
-function verifiedBytes({ bytes }: NativeBytes) {
-  return bytes;
-}
-
 /** Read the claimed file with the reader that the adapter binds to this place. */
 function loadClaimed({ adapter, claim }: ProducedOutput, place: Place) {
   const reader = boundReader(adapter, place);
 
-  return reader.read(place, claim).pipe(Effect.map(verifiedBytes));
+  return reader.read(place, claim);
 }
 
 /** Import one claimed file through its reader, looking in the given directory. */
@@ -1351,7 +1349,17 @@ function importOutput(output: ProducedOutput, directory = output.place.directory
 
   const load = loadClaimed(output, place);
 
-  return importArtifact(owner, importRecord(output), load, 0, Effect.succeed(true));
+  /** Allow the import of this output's operation and of no other. */
+  function permitOutput({
+    operationId,
+  }: {
+    /** Name the operation that asks to be imported. */
+    readonly operationId: string;
+  }) {
+    return Effect.succeed(operationId === output.operationId);
+  }
+
+  return importArtifact(owner, importRecord(output), load, 0, permitOutput);
 }
 
 /** Count the import records and stored objects of the whole database. */
@@ -1659,8 +1667,13 @@ function observationOf({ stored, report }: ReadBack) {
 }
 
 /** List the operations in which the host ran this producer's check. An agent's write is none. */
-function startedOperations(producer: string): ReadonlySet<string> {
-  return new Set(producer === "orca" ? [orcaCheckOperation] : []);
+function startedOperations(producer: string): readonly StartedOperation[] {
+  const hostCheck = {
+    ownerId: owner.actorId,
+    operationId: orcaCheckOperation,
+  };
+
+  return producer === "orca" ? [hostCheck] : [];
 }
 
 /** Pair each criterion with its check, using the definition at the given version. */

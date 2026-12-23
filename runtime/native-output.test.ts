@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { inspect } from "node:util";
 import { Effect, Result } from "effect";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -25,6 +25,7 @@ import {
   type Registration,
 } from "./adapters.ts";
 import {
+  isOutsideRoot,
   openCodeOutputs,
   orcaOutputs,
   outputContract,
@@ -383,6 +384,58 @@ test.each<{
     };
 
     expectOutcome(await outcomeOf(directory, redirected), refused("Outside"));
+  },
+);
+
+/** Decide each claimed path below the Windows root `C:\work` by Windows rules. */
+function judgeWindowsPaths(paths: readonly string[]) {
+  /** Keep the path beside its decision, so that a failure names it. */
+  function judgeWindowsPath(path: string) {
+    return {
+      path,
+      outside: isOutsideRoot("C:\\work", path, win32),
+    };
+  }
+
+  return paths.map(judgeWindowsPath);
+}
+
+/** Describe the same decision for each path. */
+function decidedAs(paths: readonly string[], outside: boolean) {
+  /** Pair the path with the shared decision. */
+  function decidePath(path: string) {
+    return {
+      path,
+      outside,
+    };
+  }
+
+  return paths.map(decidePath);
+}
+
+/** Each path is decided as stated. */
+function expectDecisions(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+test(
+  "keeps a Windows path that leaves the root outside",
+  /** Separators, drive letters and the root itself are judged by the rules of Windows. */
+  function judgeByWindowsRules() {
+    const leaving = [
+      "..\\other\\report.json",
+      "logs\\..\\..\\report.json",
+      "D:report.json",
+      "D:\\other\\report.json",
+      "\\other\\report.json",
+      ".",
+    ];
+
+    const inside = ["logs\\report.json", "logs/report.json"];
+
+    expectDecisions(judgeWindowsPaths(leaving), decidedAs(leaving, true));
+
+    expectDecisions(judgeWindowsPaths(inside), decidedAs(inside, false));
   },
 );
 

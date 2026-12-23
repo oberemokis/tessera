@@ -156,12 +156,14 @@ Only the owner and explicitly granted readers can retrieve the bytes.
 
 `importArtifact` stores a [native output](../runtime/README.md#native-outputs) once per
 owner and operation. One transaction reserves the operation, loads the bytes, checks
-their size and digest, stores them and writes the audit entry. It asks permission before
-the reservation, after it and before the commit. A failed import keeps neither its
-record nor its bytes; a refused permission adds only a redacted audit entry. An allowed
-import is audited under the policy `client-v1`, as the audited reads are. A permitted
-repeat returns the same reference without reading the file again. Another record for the
-same operation is a `Conflict`.
+their size, digest and confirmed media type against the record, stores them and writes
+the audit entry. The permit receives the record with its owner. It is asked before the
+reservation, after it and before the commit. A failed import keeps neither its record
+nor its bytes; a refused permission adds only a redacted audit entry. That denial is
+recorded even if the caller is interrupted. An allowed import is audited under the
+policy `client-v1`, as the audited reads are. A permitted repeat returns the same
+reference without reading the file again. Another record for the same operation is a
+`Conflict`.
 
 The import row does not keep the bytes alive: imports without a pin follow normal
 retention. A collected import stays expired, even if equal bytes are stored again. A

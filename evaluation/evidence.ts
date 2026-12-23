@@ -403,13 +403,22 @@ export type ImportedOutput = {
   readonly definition: string;
 };
 
+/** Name one operation that the harness started itself. */
+export type StartedOperation = {
+  /** Supply the identifier of the actor who owns the operation and its outputs. */
+  readonly ownerId: string;
+
+  /** Supply the identifier of the operation, which is unique only for this owner. */
+  readonly operationId: string;
+};
+
 /** Describe a criterion's present check and the operations in which the harness ran it. */
 export type StartedCheck = {
   /** Supply the digest of the check definition that is in force now. */
   readonly definition: string;
 
-  /** Supply the identifiers of the operations in which the harness itself ran this check. */
-  readonly operations: ReadonlySet<string>;
+  /** Supply the operations in which the harness itself ran this check. */
+  readonly operations: readonly StartedOperation[];
 };
 
 /** Accept an evaluation without `verified`, so that no caller can vouch for its own reports. */
@@ -437,6 +446,17 @@ function reportIdentity({ ownerId, digest }: ImportedOutput) {
   };
 }
 
+/** Check that the harness itself started the operation that produced this output. */
+function isStarted(output: ImportedOutput, operations: readonly StartedOperation[]) {
+  /** Compare the output's owner and operation with those of one entry. */
+  function producedOutput({ ownerId, operationId }: StartedOperation) {
+    // Operation identifiers are unique only for one owner, so another owner can use the same one.
+    return ownerId === output.ownerId && operationId === output.operationId;
+  }
+
+  return operations.some(producedOutput);
+}
+
 /** List the reports that this criterion's present check produced for the candidate. */
 function currentReports(
   plan: Plan,
@@ -460,7 +480,7 @@ function currentReports(
       isDeepStrictEqual(output.candidate, candidate) &&
       // An agent can write a file that looks exactly like a passed report, so only the operations
       // that the harness started itself can prove a check.
-      operations.has(output.operationId)
+      isStarted(output, operations)
     );
   }
 

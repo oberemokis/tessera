@@ -1,6 +1,12 @@
 import { Result } from "effect";
 import { expect, it } from "vitest";
-import { evaluate, evaluateImports, type ImportedOutput, type StartedCheck } from "./evidence.ts";
+import {
+  evaluate,
+  evaluateImports,
+  type ImportedOutput,
+  type StartedCheck,
+  type StartedOperation,
+} from "./evidence.ts";
 
 /** Observe the first criterion evaluated for this trial. */
 type TrialStatus =
@@ -497,15 +503,20 @@ const imported: ImportedOutput = {
   definition,
 };
 
-/** Describe the present test check after the harness ran it in this operation. */
-function startedCheck(operationId: string): StartedCheck {
+/** Describe the present test check after the harness ran it in the operation of this owner. */
+function startedCheck({ ownerId, operationId }: StartedOperation): StartedCheck {
+  const started = {
+    ownerId,
+    operationId,
+  };
+
   return {
     definition,
-    operations: new Set([operationId]),
+    operations: [started],
   };
 }
 
-const checks = new Map([[tests.id, startedCheck(imported.operationId)]]);
+const checks = new Map([[tests.id, startedCheck(imported)]]);
 
 const attached: ImportedOutput = {
   ...imported,
@@ -697,7 +708,7 @@ it(
   function requirePresentDefinition() {
     expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
 
-    const unrelated = new Map([["lint", startedCheck(imported.operationId)]]);
+    const unrelated = new Map([["lint", startedCheck(imported)]]);
 
     expectTrialStatus(
       assessImports([run], [imported], unrelated).verdicts[0]?.status,
@@ -759,12 +770,12 @@ it(
 
     // Both checks ran in the import's operation, so only tool and definition tell them apart.
     const lintCheck = {
-      ...startedCheck(imported.operationId),
+      ...startedCheck(imported),
       definition: "e".repeat(64),
     };
 
     const present = new Map([
-      [tests.id, startedCheck(imported.operationId)],
+      [tests.id, startedCheck(imported)],
       [lint.id, lintCheck],
     ]);
 
@@ -819,11 +830,36 @@ it(
       operationId: "OP-agent-write",
     };
 
-    const startedToo = new Map([[tests.id, startedCheck(written.operationId)]]);
+    const startedToo = new Map([[tests.id, startedCheck(written)]]);
 
     expectTrialStatus(assessImports([run], [written], startedToo).verdicts[0]?.status, "passed");
 
     expectTrialStatus(assessImports([run], [written]).verdicts[0]?.status, "inconclusive");
+  },
+);
+
+it(
+  "ignores a report of another owner under the same operation name",
+  /** Each owner names operations alone, so a name does not tell whose command ran. */
+  function separateOwnersOfOperation() {
+    const foreign = {
+      ...imported,
+      ownerId: "ACTOR-other",
+    };
+
+    const named = {
+      ...run,
+      report: {
+        ownerId: foreign.ownerId,
+        digest: foreign.digest,
+      },
+    };
+
+    const imports = [imported, foreign];
+
+    expectTrialStatus(assessImports([run], imports).verdicts[0]?.status, "passed");
+
+    expectTrialStatus(assessImports([named], imports).verdicts[0]?.status, "inconclusive");
   },
 );
 
@@ -844,9 +880,14 @@ it(
 
     /** Evaluate both criteria when the second check ran in this operation. */
     function assessBoth(operationId: string) {
+      const second = {
+        ownerId: imported.ownerId,
+        operationId,
+      };
+
       const present = new Map([
-        [tests.id, startedCheck(imported.operationId)],
-        [repeated.id, startedCheck(operationId)],
+        [tests.id, startedCheck(imported)],
+        [repeated.id, startedCheck(second)],
       ]);
 
       const request = {

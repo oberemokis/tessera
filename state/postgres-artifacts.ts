@@ -428,7 +428,7 @@ export class ImportRefused extends Data.TaggedError("ImportRefused")<{
     | "Denied"
     /** The same operation already has a different record. */
     | "Conflict"
-    /** The loaded bytes do not have the recorded size or digest. */
+    /** The loaded output does not have the recorded size, digest or media type. */
     | "Mismatch";
 }> {}
 
@@ -462,6 +462,18 @@ type StoredImport = ImportRecord & {
   readonly ownerId: string;
 };
 
+/** Answer at this moment whether exactly this import may be stored. */
+type ImportPermit = (request: StoredImport) => Effect.Effect<boolean>;
+
+/** Supply an output as its reader delivers it. */
+export type LoadedOutput = {
+  /** Supply the complete content of the output. */
+  readonly bytes: Uint8Array;
+
+  /** Supply the media type that the reader confirmed for these bytes. */
+  readonly type: ImportRecord["type"];
+};
+
 /** Receive the columns that lead from an import to its bytes and its origin. */
 type ImportRow = {
   /** The digest locates the bytes under the import's owner. */
@@ -490,6 +502,43 @@ const requirePermit = Effect.fn(function* (permit: Effect.Effect<boolean>) {
     return yield* new PermitRefused();
   }
 });
+
+/**
+ * Ask about one import and remember a refusal outside its transaction. An interruption can replace
+ * the refusal when the transaction ends, so the failure alone does not show every refusal.
+ * @param permit Decides whether the import may be stored.
+ * @param request Decoded record of the import and its owner.
+ * @returns A check that fails unless the permit allows the import, and whether one has failed.
+ */
+function watchPermit(permit: ImportPermit, request: StoredImport) {
+  let refused = false;
+
+  /** Ask at this moment and note a refusal before the transaction can end. */
+  function* askAndRemember() {
+    const allowed = yield* permit(request);
+
+    if (allowed !== true) {
+      refused = true;
+    }
+
+    return allowed;
+  }
+
+  /** Let the import proceed only if it is allowed at this moment. */
+  function requireAllowed() {
+    return requirePermit(Effect.gen(askAndRemember));
+  }
+
+  /** Tell whether the permit has refused so far. */
+  function wasRefused() {
+    return refused;
+  }
+
+  return {
+    requireAllowed,
+    wasRefused,
+  };
+}
 
 /** Replace a cause that would reveal something about an import with the uniform failure. */
 function hideCause() {
@@ -594,38 +643,42 @@ const repeatImport = Effect.fn(function* (owner: Principal, record: ImportRecord
 });
 
 /**
- * Compare loaded bytes with the size and digest that their record states. The other facts of the
+ * Compare a loaded output with the size, digest and media type that its record states. The type is
+ * the one its reader confirmed; nothing here derives it from the bytes. The other facts of the
  * record are statements of the trusted caller. The foreign key covers only the run and execution.
  */
-function matchesRecord(bytes: Uint8Array, { size, digest }: ImportRecord) {
-  return bytes.byteLength === size && sha256(bytes) === digest;
+function matchesRecord({ bytes, type }: LoadedOutput, record: ImportRecord) {
+  return (
+    type === record.type && bytes.byteLength === record.size && sha256(bytes) === record.digest
+  );
 }
 
 /**
  * Load the output of a reserved operation and store it under the owner.
  * @param owner Principal who will own the bytes.
- * @param record Decoded record that states the expected size and digest.
- * @param load Supplies the bytes. Its own failure passes through unchanged.
+ * @param record Decoded record that states the expected size, digest and media type.
+ * @param load Supplies the bytes and their confirmed media type. Its own failure passes through
+ * unchanged.
  * @param seconds Minimum retention of the bytes in whole seconds.
  * @returns The owner and digest under which the bytes are stored.
  */
 function storeOutput<E, R>(
   owner: Principal,
   record: ImportRecord,
-  load: Effect.Effect<Uint8Array, E, R>,
+  load: Effect.Effect<LoadedOutput, E, R>,
   seconds: number,
 ) {
-  /** Store only bytes that match the record. */
+  /** Store only an output that matches the record. */
   function* loadAndStore() {
-    const bytes = yield* load;
+    const loaded = yield* load;
 
-    if (!matchesRecord(bytes, record)) {
+    if (!matchesRecord(loaded, record)) {
       return yield* new ImportRefused({
         reason: "Mismatch",
       });
     }
 
-    return yield* storeArtifact(owner, bytes, seconds);
+    return yield* storeArtifact(owner, loaded.bytes, seconds);
   }
 
   return Effect.gen(loadAndStore);
@@ -649,32 +702,75 @@ const auditImport = Effect.fn(function* ({ projectId, actorId }: Principal, oper
  ${allowed ? "allow" : "forbidden"})`;
 });
 
-/** Record a refused import after its rollback. A failed audit replaces the refusal. */
-const denyImport = Effect.fn(function* (owner: Principal) {
-  yield* auditImport(owner);
+/** Report a refusing permit to the caller as `Denied`. This writes no audit entry. */
+function reportDenied() {
+  return Effect.fail(
+    new ImportRefused({
+      reason: "Denied",
+    }),
+  );
+}
 
-  return yield* new ImportRefused({
-    reason: "Denied",
-  });
-});
+/** Return an effect to the interruptibility it had outside the protected region. */
+type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+
+/**
+ * Run an import's transaction and record a refusal after its rollback, at most once.
+ * @param owner Principal who asked for the import.
+ * @param transaction Complete import. An interruption can end it while it loads or waits.
+ * @param wasRefused Tells whether the permit refused, whatever the transaction's outcome shows.
+ * @returns The outcome of the transaction, with a refusing permit reported as `Denied`. A failed
+ * audit replaces that outcome.
+ */
+function recordDenials<A, E, R>(
+  owner: Principal,
+  transaction: Effect.Effect<A, E | PermitRefused, R>,
+  wasRefused: () => boolean,
+) {
+  /** Let an interruption end the transaction, but not the audit entry that follows it. */
+  function runAndRecord(restore: Restore) {
+    /** Write the denial after the rollback, then continue with the transaction's own outcome. */
+    function* recordRefusal() {
+      const outcome = yield* Effect.exit(restore(transaction));
+
+      // This is the only place that writes a denial. The outcome cannot decide it: an interruption
+      // during the rollback can replace the refusal or stand beside it. Judging by either reason
+      // would miss the entry or write it twice.
+      if (wasRefused()) {
+        yield* auditImport(owner);
+      }
+
+      return yield* outcome;
+    }
+
+    return Effect.gen(recordRefusal).pipe(Effect.catchIf(isPermitRefused, reportDenied));
+  }
+
+  return Effect.uninterruptibleMask(runAndRecord);
+}
 
 /**
  * Store an output once per operation with the record of its origin. Any failure or interruption
  * leaves neither the record nor the bytes. Another import of the operation waits for this one.
+ * A denial is recorded even if the caller is interrupted. Do not call this inside another
+ * transaction, because the rollback of the outer one would also remove the denial.
  * The bytes have to be free of secrets, because nothing here inspects their content.
  * @param owner Trusted principal who will own the bytes.
  * @param record Origin, check and expected content of the output.
- * @param load Supplies the output's bytes. Its own failure reaches the caller unchanged.
+ * @param load Supplies the output's bytes and the media type that its reader confirmed. Its own
+ * failure reaches the caller unchanged.
  * @param seconds Minimum retention of the bytes in whole seconds.
- * @param permit Decides at each question whether the import is allowed. Only true allows it.
+ * @param permit Decides at each question whether the import is allowed. Only true allows it. It
+ * receives the decoded record with its owner and has to apply the policy `client-v1`, whose name
+ * the audit entry states, to exactly this operation.
  * @returns The owner and digest under which the bytes are stored.
  */
 export function importArtifact<E, R>(
   owner: Principal,
   record: ImportRecord,
-  load: Effect.Effect<Uint8Array, E, R>,
+  load: Effect.Effect<LoadedOutput, E, R>,
   seconds: number,
-  permit: Effect.Effect<boolean>,
+  permit: ImportPermit,
 ): Effect.Effect<
   Reference,
   ImportRefused | StoreFailure | EvidenceUnavailable | E,
@@ -690,9 +786,14 @@ export function importArtifact<E, R>(
 
     const sql = yield* SqlClient.SqlClient;
 
+    const { requireAllowed, wasRefused } = watchPermit(permit, {
+      ...decoded,
+      ownerId: principal.actorId,
+    });
+
     /** Reserve the operation, obtain its bytes and record the decision. Ask before each step. */
     function* importInOrder() {
-      yield* requirePermit(permit);
+      yield* requireAllowed();
 
       // memory/continuity.ts locks an execution and then an artifact. The row's foreign key locks
       // the execution too, so the row must precede the bytes. The reverse order could deadlock.
@@ -700,7 +801,7 @@ export function importArtifact<E, R>(
 
       // The reservation may have waited for another import, long enough to lose the right. Without
       // it, the caller must not learn whether that import has a different record.
-      yield* requirePermit(permit);
+      yield* requireAllowed();
 
       const ref = reserved
         ? yield* storeOutput(principal, decoded, load, seconds)
@@ -708,21 +809,18 @@ export function importArtifact<E, R>(
 
       // The right can also end during the load or the wait for the bytes. The rollback then undoes
       // the reservation and the store.
-      yield* requirePermit(permit);
+      yield* requireAllowed();
 
       yield* auditImport(principal, decoded.operationId);
 
       return ref;
     }
 
-    /** Write the denial outside the import's transaction, which has just been rolled back. */
-    function recordDenial() {
-      return denyImport(principal);
-    }
-
-    return yield* sql
-      .withTransaction(Effect.gen(importInOrder))
-      .pipe(Effect.catchIf(isPermitRefused, recordDenial));
+    return yield* recordDenials(
+      principal,
+      sql.withTransaction(Effect.gen(importInOrder)),
+      wasRefused,
+    );
   }
 
   return Effect.gen(validateAndImport);
