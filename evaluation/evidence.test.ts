@@ -946,6 +946,17 @@ const retryImport: ImportedOutput = {
   operationId: "OP-tests-retry",
 };
 
+const failedRun = {
+  ...run,
+  check: "failed",
+};
+
+const passingRetry = {
+  ...run,
+  observation: "run-2",
+  report: retryReport,
+};
+
 it.each<{
   /** Name the gap in the case title. */
   readonly gap: string;
@@ -973,18 +984,7 @@ it.each<{
   "does not pass when the report of a failed run is $gap",
   /** A lost report of a failed run must not leave the passing retry as a pass. */
   function requireEveryReport({ leftovers }) {
-    const failed = {
-      ...run,
-      check: "failed",
-    };
-
-    const retried = {
-      ...run,
-      observation: "run-2",
-      report: retryReport,
-    };
-
-    const records = [failed, retried];
+    const records = [failedRun, passingRetry];
 
     const bothRan = testsRanIn(imported, retryImport);
 
@@ -1002,6 +1002,73 @@ it.each<{
 
     expectTrialStatus(
       assessImports(records, [retryImport], retryRan).verdicts[0]?.status,
+      "passed",
+    );
+  },
+);
+
+it.each<{
+  /** Name the gap in the case title. */
+  readonly gap: string;
+  /** Supply what the harness recorded for the first run in place of its failed observation. */
+  readonly leftovers: readonly (typeof failedRun)[];
+}>([
+  {
+    gap: "is missing",
+    leftovers: [],
+  },
+  {
+    gap: "names an unplanned trial",
+    leftovers: [
+      {
+        ...failedRun,
+        trial: "other",
+      },
+    ],
+  },
+  {
+    gap: "belongs to another candidate",
+    leftovers: [
+      {
+        ...failedRun,
+        candidate: {
+          ...candidate,
+          revision: "snapshot-5",
+        },
+      },
+    ],
+  },
+  {
+    gap: "comes from a cache",
+    leftovers: [
+      {
+        ...failedRun,
+        source: "cache",
+      },
+    ],
+  },
+])(
+  "does not pass when the observation of a failed run $gap",
+  /** A stored report that no observation names can hide a failure behind the passing retry. */
+  function requireNamedReports({ leftovers }) {
+    const imports = [imported, retryImport];
+
+    const bothRan = testsRanIn(imported, retryImport);
+
+    expectTrialStatus(
+      assessImports([failedRun, passingRetry], imports, bothRan).verdicts[0]?.status,
+      "failed",
+    );
+
+    expectTrialStatus(
+      assessImports([...leftovers, passingRetry], imports, bothRan).verdicts[0]?.status,
+      "inconclusive",
+    );
+
+    const retryRan = testsRanIn(retryImport);
+
+    expectTrialStatus(
+      assessImports([passingRetry], [retryImport], retryRan).verdicts[0]?.status,
       "passed",
     );
   },

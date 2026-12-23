@@ -324,12 +324,16 @@ function snapshot<T>(value: T): Readonly<T> {
 /** Supply decoded evidence whose verified reports are decided separately for each criterion. */
 type UnverifiedRequest = Omit<Request, "verified">;
 
-/** Supply the reports that count for one criterion and state whether a known run lacks one. */
+/** Supply the reports that count for one criterion and state whether they cover every known run. */
 type CountedReports = {
   /** List the reports that can support an observation of this criterion. */
   readonly verified: Request["verified"];
 
-  /** State whether every started operation known to the caller has a report in the list. */
+  /**
+   * State whether every started operation known to the caller has a report in the list that an
+   * observation of this criterion names. A missing report and one that nobody judged both make
+   * this false.
+   */
   readonly complete: boolean;
 };
 
@@ -346,7 +350,10 @@ function withoutPass(verdict: Verdict): Verdict {
 }
 
 /** Reject ambiguous histories and recompute each verdict from the reports that count for it. */
-function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => CountedReports) {
+function judge(
+  request: UnverifiedRequest,
+  reportsFor: (plan: Plan, records: readonly RecordEntry[]) => CountedReports,
+) {
   /** Extract the plan's criterion identifier for duplicate detection. */
   function extractCriterionId(plan: NonNullable<typeof request.criteria>[number]) {
     return plan.id;
@@ -367,11 +374,12 @@ function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => CountedRe
 
   /** Compute this criterion's verdict using the request and retained observations. */
   function deriveCriterionVerdict(plan: NonNullable<typeof request.criteria>[number]) {
-    const { verified, complete } = reportsFor(plan);
+    const { verified, complete } = reportsFor(plan, records);
 
     const verdict = assess(plan, request.candidate, records, verified);
 
-    // The missing report can belong to a failed run, which a pass beside it would hide.
+    // A report that is missing or that nobody judged can belong to a failed run, which a pass
+    // beside it would hide.
     return complete ? verdict : withoutPass(verdict);
   }
 
@@ -516,7 +524,10 @@ function hasReport(operation: StartedOperation, reports: readonly ImportedOutput
   return reports.some(cameFromOperation);
 }
 
-/** Check that no started operation lacks a report of its own, even if another has equal bytes. */
+/**
+ * Check that every started operation left one of these named reports. An operation fails the check
+ * if its own report is missing, even if another has equal bytes, or if no observation names it.
+ */
 function everyOperationReported(
   operations: readonly StartedOperation[],
   reports: readonly ImportedOutput[],
@@ -552,10 +563,43 @@ function currentReports(
   return imports.filter(isCurrentReport);
 }
 
-/** Select a criterion's current reports and decide whether every run of its check left one. */
+/** Check that the observation names this report by its owner and digest. */
+function namesReport(entry: RecordEntry, report: ImportedOutput) {
+  return isDeepStrictEqual(entry.report, reportIdentity(report));
+}
+
+/**
+ * Select the reports that an observation of this criterion names. Two operations of one owner can
+ * share an observation if their reports have equal bytes, which is harmless because equal reports
+ * state the same result.
+ */
+function namedReports(
+  plan: Plan,
+  candidate: Request["candidate"],
+  records: readonly RecordEntry[],
+  reports: readonly ImportedOutput[],
+) {
+  /** Look for an observation that names this report. */
+  function isNamed(report: ImportedOutput) {
+    /** Skip an observation that the verdict ignores, because it judges no report. */
+    function countsAndNamesReport(entry: RecordEntry) {
+      return matches(entry, plan, candidate) && namesReport(entry, report);
+    }
+
+    return records.some(countsAndNamesReport);
+  }
+
+  return reports.filter(isNamed);
+}
+
+/**
+ * Select a criterion's current reports and decide whether they are complete. They are not if the
+ * report of a started run is missing or if no observation of this criterion names it.
+ */
 function countedReports(
   plan: Plan,
   candidate: Request["candidate"],
+  records: readonly RecordEntry[],
   check: StartedCheck | undefined,
   imports: readonly ImportedOutput[],
 ): CountedReports {
@@ -569,18 +613,20 @@ function countedReports(
 
   const reports = currentReports(plan, candidate, check, imports);
 
+  const named = namedReports(plan, candidate, records, reports);
+
   return {
     verified: reportIdentities(reports),
-    complete: everyOperationReported(check.operations, reports),
+    complete: everyOperationReported(check.operations, named),
   };
 }
 
 /**
  * Recompute each verdict, counting an import only for the check that produced it. A criterion
- * passes only if every started operation of its check has a current report. Otherwise the lost
- * report of a failed run would leave a pass beside it as the verdict. The observations come from
- * the trusted harness, and their status is not compared with the content of the report. One import
- * can support several trials of its criterion.
+ * passes only if every started operation of its check has a current report that an observation of
+ * this criterion names. Otherwise a pass could hide a failed run whose report is missing or was
+ * never judged. The observations come from the trusted harness, and their status is not compared
+ * with the content of the report. One import can support several trials of its criterion.
  * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
  * @param checks Present check for each criterion identifier. Without one, no report is current.
  * @param imports Outputs whose bytes are stored under their owner and digest.
@@ -594,9 +640,9 @@ export function evaluateImports(
   const request = decodeUnverified(input);
 
   // One shared list would let a report of one criterion support another with the same bytes.
-  /** Select this criterion's own reports and note whether a started run lacks one. */
-  function importedReports(plan: Plan) {
-    return countedReports(plan, request.candidate, checks.get(plan.id), imports);
+  /** Select this criterion's own reports and note whether one is missing or was never judged. */
+  function importedReports(plan: Plan, records: readonly RecordEntry[]) {
+    return countedReports(plan, request.candidate, records, checks.get(plan.id), imports);
   }
 
   return judge(request, importedReports);
