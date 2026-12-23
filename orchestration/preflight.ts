@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { Result } from "effect";
+import type { HostBudget, HostBudgetProblem } from "../core/repository.ts";
 import type { resolveRun } from "./settings.ts";
 import { binding, validateOrder } from "./route.ts";
 
@@ -473,6 +474,42 @@ function diff(before: Snapshot, after: Snapshot) {
   }
 
   return changed.sort();
+}
+
+/**
+ * Name the resource settings that never block a repository host. A lookup sends its requests one
+ * after another, so every concurrency limit holds, and exhaustion is a policy rather than a limit.
+ */
+const unblockingSettings = new Set(["concurrency", "exhaustion"]);
+
+/** Report a stage limit that the repository host cannot measure, before any secret is read. */
+export function inspectHostBudget(
+  budget: HostBudget,
+  stage: string,
+  measured: readonly string[],
+):
+  /** Receive the stage whose limit cannot be measured. */
+  | HostBudgetProblem
+  /** Every limit that is set can be measured. */
+  | null {
+  /** Judge the settings that are present, so that a limit added later blocks until it is measured. */
+  function isUnmeasuredLimit([setting, value]: [string, unknown]) {
+    return value !== undefined && !unblockingSettings.has(setting) && !measured.includes(setting);
+  }
+
+  /** Detect a limit that the host would exceed without anyone noticing. */
+  function hasUnmeasuredLimit() {
+    return Object.entries(budget).some(isUnmeasuredLimit);
+  }
+
+  if (!hasUnmeasuredLimit()) {
+    return null;
+  }
+
+  return {
+    reason: "UnmeasurableBudget",
+    stage,
+  };
 }
 
 /** Inspect a frozen snapshot against fresh grants. No extension loading or execution authority. */

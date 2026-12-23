@@ -1,0 +1,2086 @@
+import { inspect } from "node:util";
+import { expect, it } from "@effect/vitest";
+import { Deferred, Effect, Fiber, Result, SchemaIssue } from "effect";
+import { TestClock } from "effect/testing";
+import {
+  createDirectory,
+  decodeRepositoryBinding,
+  parseReference,
+  type ReadChange,
+  type RepositoryInstance,
+  type RepositoryMapping,
+  type RepositoryReference,
+} from "../core/repository.ts";
+import { inspectHostBudget } from "../orchestration/preflight.ts";
+import { AccessDenied } from "../policies/access.ts";
+import { createRegistry, resolveBinding, type Registration } from "./adapters.ts";
+import { github } from "./github.ts";
+import { gitlab } from "./gitlab.ts";
+import {
+  confirmRepository,
+  lookupRepository,
+  repositoryContract,
+  repositoryMeasures,
+  repositoryUsage,
+  type RepositoryHost,
+  type RepositoryLookup,
+  type RepositoryProvider,
+} from "./repository-host.ts";
+import {
+  controlledRepository,
+  firstSite,
+  redirect,
+  repositoryServers,
+  routes,
+  samplePath,
+  sampleNumber,
+  secondSite,
+  success,
+  syntheticToken,
+  type Answer,
+  type HostOptions,
+  type ProviderForm,
+  type ReceivedRequest,
+} from "./repository-host-fixture.ts";
+
+/** Receive the loopback servers and the host builder of one test. */
+type Servers = Effect.Success<ReturnType<typeof repositoryServers>>;
+
+const actorId = "ACTOR-owner";
+
+const projectId = "PROJECT-a";
+
+const stage = "STAGE-review";
+
+const releaseHeader = {
+  "x-github-enterprise-version": "3.19.0",
+};
+
+const firstAlias: RepositoryReference = {
+  kind: "alias",
+  alias: firstSite.alias,
+};
+
+const firstChange: RepositoryReference = {
+  kind: "alias",
+  alias: firstSite.alias,
+  change: sampleNumber,
+};
+
+/** Turn a scenario into a test body with fresh servers that close when it ends. */
+function onServers<E>(scenario: (servers: Servers) => Effect.Effect<void, E>) {
+  /** Open the servers for this run only. */
+  return function run() {
+    return Effect.scoped(Effect.flatMap(repositoryServers(), scenario));
+  };
+}
+
+/** Grant one actor of one project the read of one configured repository. */
+function grantedFacts(alias: string, project = projectId) {
+  const context = {
+    actorId,
+    projectId: project,
+    stageId: stage,
+    environment: "preview",
+  };
+
+  return {
+    ...context,
+    resource: {
+      projectId: project,
+      target: alias,
+    },
+    action: "repository.read",
+    lineage: [
+      {
+        ...context,
+        target: alias,
+        role: "reviewer",
+      },
+    ],
+    tools: ["repository.read"],
+  };
+}
+
+/** Identify the caller who may read one alias. */
+function callerFor(alias: string) {
+  return {
+    actorId,
+    projectId,
+    facts: Effect.succeed(grantedFacts(alias)),
+  };
+}
+
+/** Ask for one reference on behalf of a caller who may read the given alias. */
+function lookupOf(
+  reference: RepositoryReference,
+  alias: string = firstSite.alias,
+): RepositoryLookup {
+  return {
+    ...callerFor(alias),
+    stage,
+    reference,
+    required: [],
+    optional: [],
+  };
+}
+
+/** Name the limits that a test can set on a stage. */
+type StageLimits = {
+  /** Limit the requests sent to the host. */
+  readonly calls?: number;
+
+  /** Limit the money spent, which no host measures. */
+  readonly cost?: number;
+};
+
+/** Limit a stage and attach the real inspection of those limits. */
+function budgetOf(limits: StageLimits) {
+  return {
+    limits,
+    problem: inspectHostBudget(limits, stage, repositoryMeasures),
+  };
+}
+
+/** Require a successful operation and return its value. */
+function expectAccepted<A, E>(observed: Result.Result<A, E>) {
+  expect(observed).toMatchObject({
+    _tag: "Success",
+  });
+
+  return Result.getOrThrow(observed);
+}
+
+/** Require a typed refusal with the given fields. */
+function expectRefusal(observed: Result.Result<unknown, unknown>, expected: object) {
+  expect(observed).toMatchObject({
+    _tag: "Failure",
+    failure: expected,
+  });
+}
+
+/** Run an operation that must succeed. */
+function accepted<A, E>(operation: Effect.Effect<A, E>) {
+  return Effect.map(Effect.result(operation), expectAccepted<A, E>);
+}
+
+/** Run an operation that must be refused. */
+function refused<A, E>(operation: Effect.Effect<A, E>, expected: object) {
+  /** Compare the outcome with the expected refusal. */
+  function compare(result: Result.Result<A, E>) {
+    expectRefusal(result, expected);
+  }
+
+  return Effect.map(Effect.result(operation), compare);
+}
+
+/** Require an exact value. */
+function expectEqual(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require the listed fields of a value. */
+function expectFields(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Require that no marker occurs in a serialized value. */
+function expectWithout(observed: string, markers: readonly string[]) {
+  for (const marker of markers) {
+    expect(observed).not.toContain(marker);
+  }
+}
+
+/** Receive the part of a logged request that names its target. */
+type RequestTarget = {
+  /** Receive the request target as sent. */
+  readonly path: string;
+};
+
+/** Require every request target to stay below the configured API root. */
+function expectBelowApiRoot(observed: readonly RequestTarget[]) {
+  expect(observed.length).toBeGreaterThan(0);
+
+  for (const { path } of observed) {
+    expect(path.startsWith("/custom/api/")).toBe(true);
+  }
+}
+
+/** Count every request attempt, including one for an address that no server owns. */
+function counted(host: RepositoryHost) {
+  let attempts = 0;
+
+  const fetch = new Proxy(host.fetch, {
+    /** Count the attempt before sending it. */
+    apply(target, self, parameters) {
+      attempts += 1;
+
+      return Reflect.apply(target, self, parameters);
+    },
+  });
+
+  return {
+    host: {
+      ...host,
+      fetch,
+    },
+
+    /** Read the number of attempts so far. */
+    sent: () => attempts,
+  };
+}
+
+/** Replace the transport with one that reports the abort signal of a request and never answers. */
+function unanswered(
+  host: RepositoryHost,
+  called: Deferred.Deferred<RequestInit["signal"]>,
+): RepositoryHost {
+  const fetch = new Proxy(host.fetch, {
+    /** Report the call, then leave it pending. */
+    apply(_target, _self, [, init]: [URL, RequestInit]) {
+      Effect.runSync(Deferred.succeed(called, init.signal));
+
+      return new Promise<Response>(
+        /** Neither resolve nor reject. */
+        function keepPending() {},
+      );
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+/** Read a configured installation of a fixture host. */
+function instanceOf(host: RepositoryHost, name: string) {
+  const instance = host.directory.instances.get(name);
+
+  if (!instance) {
+    throw Error("Missing fixture installation");
+  }
+
+  return instance;
+}
+
+/** Change the first installation in the directory and in the registry alike. */
+function readdressed(
+  host: RepositoryHost,
+  changes: Partial<RepositoryInstance>,
+  register: (instance: RepositoryInstance) => Registration<RepositoryProvider> = github,
+): RepositoryHost {
+  const first = {
+    ...instanceOf(host, firstSite.instance),
+    ...changes,
+  };
+
+  const instances = new Map(host.directory.instances).set(firstSite.instance, first);
+
+  const registry = Result.getOrThrow(
+    createRegistry([register(first), gitlab(instanceOf(host, secondSite.instance))]),
+  );
+
+  return {
+    ...host,
+    directory: {
+      ...host.directory,
+      instances,
+    },
+    registry,
+  };
+}
+
+/** Change the configured mapping of the first repository, or add it under another alias. */
+function remapped(
+  host: RepositoryHost,
+  changes: Partial<RepositoryMapping>,
+  alias: string = firstSite.alias,
+): RepositoryHost {
+  const current = host.directory.mappings.get(firstSite.alias);
+
+  if (!current) {
+    throw Error("Missing fixture mapping");
+  }
+
+  const mappings = new Map(host.directory.mappings).set(alias, {
+    ...current,
+    ...changes,
+    alias,
+  });
+
+  return {
+    ...host,
+    directory: {
+      ...host.directory,
+      mappings,
+    },
+  };
+}
+
+const exampleInstance: RepositoryInstance = {
+  id: "host-a",
+  webOrigin: "https://git.example.com",
+  apiRoot: "https://git.example.com/api/v3",
+  apiVersion: "2022-11-28",
+  releases: ["3.19.0"],
+  sshHosts: ["ssh.example.com"],
+};
+
+const otherInstance: RepositoryInstance = {
+  id: "host-b",
+  webOrigin: "https://lab.example.com",
+  apiRoot: "https://lab.example.com/api/v4",
+  apiVersion: "v4",
+  releases: ["18.6.0"],
+  sshHosts: ["ssh.lab.example.com"],
+};
+
+const widgets: RepositoryMapping = {
+  alias: "widgets",
+  instance: "host-a",
+  path: ["acme", "widgets"],
+  repositoryId: "101",
+  principalId: "11",
+};
+
+const gadgets: RepositoryMapping = {
+  ...widgets,
+  alias: "gadgets",
+  path: ["acme", "gadgets"],
+  repositoryId: "103",
+};
+
+const mirrored: RepositoryMapping = {
+  ...widgets,
+  alias: "mirrored",
+  instance: "host-b",
+};
+
+const instances = [exampleInstance, otherInstance];
+
+const mappings = [widgets, gadgets, mirrored];
+
+it.each([
+  [
+    "a repeated installation ID",
+    "Duplicate",
+    [
+      exampleInstance,
+      {
+        ...otherInstance,
+        id: "host-a",
+      },
+    ],
+    [widgets],
+  ],
+  [
+    "a shared web origin",
+    "Duplicate",
+    [
+      exampleInstance,
+      {
+        ...otherInstance,
+        webOrigin: exampleInstance.webOrigin,
+      },
+    ],
+    mappings,
+  ],
+  [
+    "a shared SSH host",
+    "Duplicate",
+    [
+      exampleInstance,
+      {
+        ...otherInstance,
+        sshHosts: exampleInstance.sshHosts,
+      },
+    ],
+    mappings,
+  ],
+  [
+    "a repeated alias",
+    "Duplicate",
+    instances,
+    [
+      widgets,
+      {
+        ...gadgets,
+        alias: "widgets",
+      },
+    ],
+  ],
+  [
+    "a repeated repository path",
+    "Duplicate",
+    instances,
+    [
+      widgets,
+      {
+        ...widgets,
+        alias: "copy",
+      },
+    ],
+  ],
+  [
+    "an unknown installation",
+    "Invalid",
+    instances,
+    [
+      {
+        ...widgets,
+        instance: "host-c",
+      },
+    ],
+  ],
+  [
+    "a missing repository ID",
+    "Invalid",
+    instances,
+    [
+      {
+        ...widgets,
+        repositoryId: undefined,
+      },
+    ],
+  ],
+  [
+    "a missing principal ID",
+    "Invalid",
+    instances,
+    [
+      {
+        ...widgets,
+        principalId: undefined,
+      },
+    ],
+  ],
+  [
+    "an ID that is not decimal",
+    "Invalid",
+    instances,
+    [
+      {
+        ...widgets,
+        repositoryId: "R_101",
+      },
+    ],
+  ],
+  [
+    "a web origin with a path",
+    "Invalid",
+    [
+      {
+        ...exampleInstance,
+        webOrigin: "https://git.example.com/code",
+      },
+    ],
+    [widgets],
+  ],
+  [
+    "a web origin with user info",
+    "Invalid",
+    [
+      {
+        ...exampleInstance,
+        webOrigin: "https://user@git.example.com",
+      },
+    ],
+    [widgets],
+  ],
+  [
+    "HTTP outside the loopback",
+    "Invalid",
+    [
+      {
+        ...exampleInstance,
+        webOrigin: "http://git.example.com",
+      },
+    ],
+    [widgets],
+  ],
+])(
+  "refuse a directory with %s",
+  /** The valid directory is accepted, and the one fault alone refuses it. */
+  function refuseFaultyDirectory(_name, reason, faultyInstances, faultyMappings) {
+    expectAccepted(createDirectory(instances, mappings));
+
+    expectRefusal(createDirectory(faultyInstances, faultyMappings), {
+      _tag: "DirectoryRejected",
+      reason,
+    });
+  },
+);
+
+/** Recognize the pull request form of a link. */
+const readPull: ReadChange = (segments) => {
+  if (segments.at(-2) !== "pull") {
+    return undefined;
+  }
+
+  return {
+    path: segments.slice(0, -2),
+    number: Number(segments.at(-1)),
+  };
+};
+
+/** Recognize the merge request form of a link. */
+const readMerge: ReadChange = (segments) => {
+  if (segments.at(-2) !== "merge_requests") {
+    return undefined;
+  }
+
+  return {
+    path: segments.slice(0, -3),
+    number: Number(segments.at(-1)),
+  };
+};
+
+/** Match a reference against the example directory. */
+function parseExample(reference: RepositoryReference) {
+  const directory = expectAccepted(createDirectory(instances, mappings));
+
+  const readers = new Map([
+    ["host-a", readPull],
+    ["host-b", readMerge],
+  ]);
+
+  return parseReference(directory, reference, readers);
+}
+
+/** Refer to a repository by a web link. */
+function link(url: string): RepositoryReference {
+  return {
+    kind: "link",
+    url,
+  };
+}
+
+/** Refer to a repository by a remote that pushes where it fetches, unless told otherwise. */
+function remote(fetch: string, ...others: string[]): RepositoryReference {
+  return {
+    kind: "remote",
+    fetch,
+    push: [fetch, ...others],
+  };
+}
+
+const pullLink = "https://git.example.com/acme/widgets/pull/7";
+
+const sshRemote = "git@ssh.example.com:acme/widgets.git";
+
+const widgetsByName: RepositoryReference = {
+  kind: "alias",
+  alias: "widgets",
+};
+
+it.each([
+  ["widgets", widgetsByName],
+  ["widgets", link(pullLink)],
+  ["mirrored", link("https://lab.example.com/acme/widgets/-/merge_requests/7")],
+  ["widgets", remote(sshRemote)],
+  ["widgets", remote("git@ssh.example.com:acme/widgets")],
+  ["widgets", remote("ssh://git@ssh.example.com/acme/widgets.git")],
+  ["widgets", remote("ssh://git@ssh.example.com/acme/widgets")],
+  ["widgets", remote("https://git.example.com/acme/widgets.git")],
+])(
+  "resolve a reference to the %s mapping: %o",
+  /** Every supported form selects the configured repository. */
+  function resolveSupportedForm(alias, reference) {
+    expectFields(expectAccepted(parseExample(reference)), {
+      mapping: {
+        alias,
+      },
+    });
+  },
+);
+
+it.each([
+  "https://user@git.example.com/acme/widgets/pull/7",
+  "https://git.example.com:8443/acme/widgets/pull/7",
+  "ftp://git.example.com/acme/widgets/pull/7",
+  "https://git.example.com/acme/%77idgets/pull/7",
+  "https://git.example.com/acme\\widgets/pull/7",
+  "https://git.example.com/acme/widgets/pull/7?tab=files",
+  "https://git.example.com/acme/widgets/pull/7#note",
+  "https://git.example.com/acme/./widgets/pull/7",
+  "https://git.example.com/other/../acme/widgets/pull/7",
+  "https://git.example.com/acme//widgets/pull/7",
+  "https://git.example.com.evil.test/acme/widgets/pull/7",
+  "https://git.example.com@evil.test/acme/widgets/pull/7",
+  "https://unknown.test/acme/widgets/pull/7",
+  "https://git.example.com/Acme/widgets/pull/7",
+  "https://git.example.com/acme/widgets/extra/pull/7",
+])(
+  "never resolve the link %s",
+  /** The plain link resolves, and the altered one selects nothing. */
+  function rejectAlteredLink(url) {
+    expectAccepted(parseExample(link(pullLink)));
+
+    expectUnresolved(parseExample(link(url)));
+  },
+);
+
+it.each([
+  "git@unknown.test:acme/widgets.git",
+  "git@ssh.example.com:acme/../acme/widgets.git",
+  "git@ssh.example.com:Acme/widgets.git",
+  "ssh://git@ssh.example.com:2222/acme/widgets.git",
+  "https://user:secret@git.example.com/acme/widgets.git",
+])(
+  "never resolve the remote %s",
+  /** The plain remote resolves, and the altered one selects nothing. */
+  function rejectAlteredRemote(url) {
+    expectAccepted(parseExample(remote(sshRemote)));
+
+    expectUnresolved(parseExample(remote(url)));
+  },
+);
+
+/** Require a refusal that selects no repository. */
+function expectUnresolved(observed: ReturnType<typeof parseExample>) {
+  expectRefusal(observed, {
+    _tag: "ReferenceRejected",
+    reason: expect.stringMatching(/^(Malformed|Unregistered)$/u),
+  });
+}
+
+it.each([
+  ["another mapping", "git@ssh.example.com:acme/gadgets.git"],
+  ["another installation", "git@ssh.lab.example.com:acme/widgets.git"],
+  ["nothing", "git@unknown.test:acme/widgets.git"],
+])(
+  "report a conflict when one push address leads to %s",
+  /** A push address must name the repository that is fetched. */
+  function rejectDivergentPush(_name, push) {
+    expectAccepted(parseExample(remote(sshRemote)));
+
+    expectRefusal(parseExample(remote(sshRemote, push)), {
+      _tag: "ReferenceRejected",
+      reason: "Conflict",
+    });
+  },
+);
+
+it.live(
+  "bind an alias, a change link and a remote on both providers to verified identities",
+  onServers(
+    Effect.fn(
+      /** Every reference form on both providers yields the identities below the API root. */
+      function* bindEveryReference(servers) {
+        const host = servers.host();
+
+        const sites = [
+          {
+            site: firstSite,
+            server: servers.first,
+            version: "2022-11-28",
+            release: "3.19.0",
+            page: "pull",
+          },
+          {
+            site: secondSite,
+            server: servers.second,
+            version: "v4",
+            release: "18.6.0",
+            page: "-/merge_requests",
+          },
+        ];
+
+        for (const { site, server, version, release, page } of sites) {
+          const identities = {
+            alias: site.alias,
+            binding: {
+              adapter: site.instance,
+            },
+            apiVersion: version,
+            release,
+            repositoryId: server.repositoryId,
+            principalId: server.principalId,
+          };
+
+          const references: RepositoryReference[] = [
+            {
+              kind: "alias",
+              alias: site.alias,
+            },
+            remote(`git@${site.instance}.ssh.test:${samplePath.join("/")}.git`),
+          ];
+
+          for (const reference of references) {
+            const found = yield* accepted(lookupRepository(host, lookupOf(reference, site.alias)));
+
+            expectFields(found, identities);
+          }
+
+          const url = `${server.origin}/${samplePath.join("/")}/${page}/${sampleNumber}`;
+
+          const changed = yield* accepted(lookupRepository(host, lookupOf(link(url), site.alias)));
+
+          expectFields(changed, {
+            ...identities,
+            object: {
+              kind: "change",
+              number: sampleNumber,
+              sourceRepositoryId: server.forkId,
+              targetRepositoryId: server.repositoryId,
+            },
+          });
+        }
+
+        expectBelowApiRoot(servers.first.requests());
+
+        expectBelowApiRoot(servers.second.requests());
+      },
+    ),
+  ),
+);
+
+it.live(
+  "keep the same path and number on two origins apart",
+  onServers(
+    Effect.fn(
+      /** Each lookup of the same change reaches only the server of its installation. */
+      function* separateEqualPaths(servers) {
+        yield* accepted(lookupRepository(servers.host(), lookupOf(firstChange)));
+
+        expectEqual(servers.second.requests(), []);
+
+        const sent = servers.first.requests().length;
+
+        const reference: RepositoryReference = {
+          kind: "alias",
+          alias: secondSite.alias,
+          change: sampleNumber,
+        };
+
+        const found = yield* accepted(
+          lookupRepository(servers.host(), lookupOf(reference, secondSite.alias)),
+        );
+
+        expectFields(found, {
+          repositoryId: servers.second.repositoryId,
+        });
+
+        expectEqual(servers.first.requests().length, sent);
+      },
+    ),
+  ),
+);
+
+it.live.each<NonNullable<HostOptions["first"]>>(["github", "gitlab", "controlled"])(
+  "record the registry's binding of the stage for %s",
+  /** One workflow function serves every provider. */
+  function recordStageBinding(form) {
+    return onServers(
+      Effect.fn(
+        /** The saved binding matches the one that the registry resolves for the stage. */
+        function* compareWithResolvedBinding(servers) {
+          const host = servers.host({
+            first: form,
+          });
+
+          const found = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+          const { origin: _origin, ...resolved } = Result.getOrThrow(
+            resolveBinding(host.registry, {
+              stage,
+              contract: repositoryContract,
+              explicit: {
+                adapter: firstSite.instance,
+                from: ["test"],
+              },
+              required: [],
+              optional: [],
+            }),
+          );
+
+          expectFields(found.binding, resolved);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "block a missing required capability before any secret, but record a missing optional one",
+  onServers(
+    Effect.fn(
+      /** An optional gap is recorded, and a required one stops before any secret or request. */
+      function* compareRequiredAndOptional(servers) {
+        const { host, sent } = counted(
+          servers.host({
+            first: "controlled",
+          }),
+        );
+
+        const found = yield* accepted(
+          lookupRepository(host, {
+            ...lookupOf(firstAlias),
+            optional: [repositoryUsage.capability],
+          }),
+        );
+
+        expectFields(found.binding, {
+          gaps: [repositoryUsage.capability],
+        });
+
+        const before = [sent(), servers.secretReads()];
+
+        yield* refused(
+          lookupRepository(host, {
+            ...lookupOf(firstAlias),
+            required: [repositoryUsage.capability],
+          }),
+          {
+            _tag: "BindingFailure",
+            reason: "Unsupported",
+          },
+        );
+
+        expectEqual([sent(), servers.secretReads()], before);
+      },
+    ),
+  ),
+);
+
+/** Pair the host and the request of one lookup. */
+type Attempt = {
+  /** Supply the trusted side of the lookup. */
+  readonly host: RepositoryHost;
+
+  /** Supply what is asked for. */
+  readonly request: RepositoryLookup;
+};
+
+/** Describe the one fault that turns an accepted lookup into a refused one. */
+type Fault = {
+  /** Name the fault. */
+  readonly name: string;
+
+  /** Select the wire format of the first installation. */
+  readonly form?: "controlled";
+
+  /** Introduce the fault into an accepted attempt. */
+  readonly spoil: (attempt: Attempt, servers: Servers) => Attempt;
+
+  /** Receive the fields of the refusal. */
+  readonly expected: object;
+};
+
+/** Set one variable of the sending process. */
+function withEnvironment(name: string, value: string) {
+  /** Keep the request and weaken the transport. */
+  return function spoil({ host, request }: Attempt): Attempt {
+    return {
+      request,
+      host: {
+        ...host,
+        environment: {
+          [name]: value,
+        },
+      },
+    };
+  };
+}
+
+const unsafeTransport = {
+  _tag: "RepositoryFailure",
+  reason: "UnsafeTransport",
+};
+
+const faults: Fault[] = [
+  {
+    name: "an unregistered origin",
+    /** Point the link at the server that no directory lists. */
+    spoil: ({ host, request }, servers) => ({
+      host,
+      request: {
+        ...request,
+        reference: link(`${servers.unapproved.origin}/acme/widgets/pull/7`),
+      },
+    }),
+    expected: {
+      _tag: "ReferenceRejected",
+      reason: "Unregistered",
+    },
+  },
+  {
+    name: "a push conflict",
+    /** Push to the other installation. */
+    spoil: ({ host, request }) => ({
+      host,
+      request: {
+        ...request,
+        reference: remote(
+          "git@host-a.ssh.test:acme/widgets.git",
+          "git@host-b.ssh.test:acme/widgets.git",
+        ),
+      },
+    }),
+    expected: {
+      _tag: "ReferenceRejected",
+      reason: "Conflict",
+    },
+  },
+  {
+    name: "a denied scope",
+    /** Grant only the other alias. */
+    spoil: ({ host, request }) => ({
+      host,
+      request: {
+        ...request,
+        facts: Effect.succeed(grantedFacts(secondSite.alias)),
+      },
+    }),
+    expected: {
+      _tag: "AccessDenied",
+    },
+  },
+  {
+    name: "an alias granted to another project",
+    /** Grant the alias elsewhere. */
+    spoil: ({ host, request }) => ({
+      host,
+      request: {
+        ...request,
+        facts: Effect.succeed(grantedFacts(firstSite.alias, "PROJECT-b")),
+      },
+    }),
+    expected: {
+      _tag: "AccessDenied",
+    },
+  },
+  {
+    name: "an HTTP proxy variable",
+    spoil: withEnvironment("HTTP_PROXY", "http://proxy.example.test:8080"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "an HTTPS proxy variable",
+    spoil: withEnvironment("HTTPS_PROXY", "http://proxy.example.test:8080"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "disabled certificate checks",
+    spoil: withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "an HTTP API root outside the loopback",
+    /** Send the credential in clear text. */
+    spoil: ({ host, request }) => ({
+      request,
+      host: readdressed(host, {
+        apiRoot: "http://api.example.test/api",
+      }),
+    }),
+    expected: unsafeTransport,
+  },
+  {
+    name: "a controlled adapter outside the loopback",
+    form: "controlled",
+    /** Serve a real address with an adapter that only fixtures exercised. */
+    spoil: ({ host, request }) => ({
+      request,
+      host: readdressed(
+        host,
+        {
+          apiRoot: "https://api.example.test/api",
+        },
+        controlledRepository,
+      ),
+    }),
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Untested",
+    },
+  },
+  {
+    name: "a GitHub adapter at an untested installation",
+    /** Serve an Enterprise Server, whose reserved domain no resolver answers. */
+    spoil({ host, request }) {
+      return {
+        request,
+        host: readdressed(host, {
+          webOrigin: "https://github.example.test",
+          apiRoot: "https://github.example.test/api/v3",
+        }),
+      };
+    },
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Untested",
+    },
+  },
+  {
+    name: "an unmeasurable required budget",
+    /** Limit the cost, which no host measures. */
+    spoil: ({ host, request }) => ({
+      host,
+      request: {
+        ...request,
+        budget: budgetOf({
+          cost: 1,
+        }),
+      },
+    }),
+    expected: {
+      _tag: "HostBudgetRefused",
+      reason: "UnmeasurableBudget",
+      stage,
+    },
+  },
+];
+
+it.live.each(faults)(
+  "send nothing and read no secret for $name",
+  /** The unaltered attempt succeeds, and the one fault stops it before any effect. */
+  function refuseBeforeEffects({ form, spoil, expected }) {
+    return onServers(
+      Effect.fn(
+        /** The fault refuses the accepted attempt without a secret read or a request. */
+        function* spoilAcceptedAttempt(servers) {
+          const { host, sent } = counted(
+            servers.host({
+              first: form ?? "github",
+            }),
+          );
+
+          const attempt = {
+            host,
+            request: lookupOf(firstAlias),
+          };
+
+          yield* accepted(lookupRepository(attempt.host, attempt.request));
+
+          const before = [sent(), servers.secretReads()];
+
+          const spoiled = spoil(attempt, servers);
+
+          yield* refused(lookupRepository(spoiled.host, spoiled.request), expected);
+
+          expectEqual([sent(), servers.secretReads()], before);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "never follow a redirect",
+  onServers(
+    Effect.fn(
+      /** A redirected account request is refused, and its target receives nothing. */
+      function* redirectPrincipal(servers) {
+        const host = servers.host();
+
+        yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        const target = servers.unapproved.apiRoot + routes.github.principal;
+
+        servers.first.answer(routes.github.principal, redirect(target));
+
+        yield* refused(lookupRepository(host, lookupOf(firstAlias)), {
+          reason: "Redirected",
+        });
+
+        expectEqual(servers.unapproved.requests(), []);
+      },
+    ),
+  ),
+);
+
+it.live.each<[string, string, Answer]>([
+  [
+    "repository",
+    routes.github.repository(samplePath),
+    success({
+      id: 999,
+      full_name: samplePath.join("/"),
+    }),
+  ],
+  [
+    "principal",
+    routes.github.principal,
+    success(
+      {
+        id: 99,
+      },
+      releaseHeader,
+    ),
+  ],
+])(
+  "stop before the change when the host names another %s",
+  /** A foreign identity ends the lookup. */
+  function rejectForeignIdentity([reason, route, answer]) {
+    return onServers(
+      Effect.fn(
+        /** A replaced identity is denied before the pull request is read. */
+        function* replaceIdentity(servers) {
+          const host = servers.host();
+
+          yield* accepted(lookupRepository(host, lookupOf(firstChange)));
+
+          const before = servers.first.requests().length;
+
+          servers.first.answer(route, answer);
+
+          yield* refused(lookupRepository(host, lookupOf(firstChange)), {
+            _tag: "RepositoryDenied",
+            reason,
+          });
+
+          const later = servers.first.requests().slice(before);
+
+          expectWithout(JSON.stringify(later), ["/pulls/"]);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "return nothing when access is revoked during a request",
+  onServers(
+    Effect.fn(
+      /** A grant withdrawn while the host answers denies the lookup. */
+      function* revokeDuringRequest(servers) {
+        let granted = true;
+
+        /** Read the current grant, which the host under test can withdraw. */
+        function currentFacts() {
+          return granted
+            ? Effect.succeed(grantedFacts(firstSite.alias))
+            : Effect.fail(
+                new AccessDenied({
+                  reason: "grant",
+                }),
+              );
+        }
+
+        const request = {
+          ...lookupOf(firstAlias),
+          facts: Effect.suspend(currentFacts),
+        };
+
+        yield* accepted(lookupRepository(servers.host(), request));
+
+        /** Withdraw the grant, then answer as before. */
+        function revokeThenAnswer() {
+          granted = false;
+
+          return success({
+            id: Number(servers.first.repositoryId),
+            full_name: samplePath.join("/"),
+          });
+        }
+
+        servers.first.answerWith(routes.github.repository(samplePath), revokeThenAnswer);
+
+        yield* refused(lookupRepository(servers.host(), request), {
+          _tag: "AccessDenied",
+        });
+      },
+    ),
+  ),
+);
+
+it.live(
+  "refuse a release that the installation does not list",
+  onServers(
+    Effect.fn(
+      /** The listed release is accepted, and another report of the installation is refused. */
+      function* reportUnlistedRelease(servers) {
+        const request = lookupOf(
+          {
+            kind: "alias",
+            alias: secondSite.alias,
+          },
+          secondSite.alias,
+        );
+
+        yield* accepted(lookupRepository(servers.host(), request));
+
+        servers.second.answer(
+          routes.gitlab.release,
+          success({
+            version: "1.2.3",
+            revision: "0000000",
+          }),
+        );
+
+        yield* refused(lookupRepository(servers.host(), request), {
+          reason: "UnsupportedVersion",
+        });
+      },
+    ),
+  ),
+);
+
+it.live(
+  "stop at the call limit without a further request",
+  onServers(
+    Effect.fn(
+      /** Ten calls suffice, and a limit of one stops after the first request. */
+      function* exhaustCallLimit(servers) {
+        const { host, sent } = counted(servers.host());
+
+        yield* accepted(
+          lookupRepository(host, {
+            ...lookupOf(firstAlias),
+            budget: budgetOf({
+              calls: 10,
+            }),
+          }),
+        );
+
+        const before = sent();
+
+        yield* refused(
+          lookupRepository(host, {
+            ...lookupOf(firstAlias),
+            budget: budgetOf({
+              calls: 1,
+            }),
+          }),
+          {
+            reason: "Exhausted",
+          },
+        );
+
+        expectEqual(sent() - before, 1);
+      },
+    ),
+  ),
+);
+
+it.effect(
+  "give up a silent host after 30 seconds and abort its request",
+  onServers(
+    Effect.fn(
+      /** The answering host is accepted, and the silent one is awaited exactly until the deadline. */
+      function* expireSilentHost(servers) {
+        const host = servers.host();
+
+        yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        const called = yield* Deferred.make<RequestInit["signal"]>();
+
+        const lookup = yield* refused(
+          lookupRepository(unanswered(host, called), lookupOf(firstAlias)),
+          {
+            _tag: "RepositoryFailure",
+            reason: "Unavailable",
+          },
+        ).pipe(Effect.forkChild);
+
+        const signal = yield* Deferred.await(called);
+
+        yield* TestClock.adjust("29 seconds");
+
+        expectEqual([lookup.pollUnsafe(), signal?.aborted], [undefined, false]);
+
+        yield* TestClock.adjust("1 second");
+
+        yield* Fiber.join(lookup);
+
+        expectEqual(signal?.aborted, true);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "keep rotated tokens out of bindings, errors and causes",
+  onServers(
+    Effect.fn(
+      /** Rotation keeps the binding, and an echoed token reaches neither it nor the failure. */
+      function* rotateAndEcho(servers) {
+        const host = servers.host();
+
+        const markers = [syntheticToken(firstSite.instance), "synthetic-rotated-marker-7f3a"];
+
+        const initial = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        servers.rotate(firstSite.instance, "synthetic-rotated-marker-7f3a");
+
+        const rotated = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        expectEqual(rotated, initial);
+
+        // A hostile host echoes the credential, which must not reach the failure.
+        servers.first.answer(routes.github.repository(samplePath), {
+          status: 401,
+          headers: {},
+          body: {
+            message: markers.join(" "),
+          },
+        });
+
+        const failed = yield* Effect.result(lookupRepository(host, lookupOf(firstAlias)));
+
+        expectRefusal(failed, {
+          reason: "Refused",
+        });
+
+        const serialized = JSON.stringify([initial, rotated, failed]);
+
+        expectWithout(
+          serialized +
+            inspect(failed, {
+              depth: Infinity,
+            }),
+          markers,
+        );
+      },
+    ),
+  ),
+);
+
+/** Describe a host answer that sends the credential back. */
+type Echo = {
+  /** Name the answer. */
+  readonly name: string;
+
+  /** Receive the category of the resulting failure. */
+  readonly reason:
+    /** The answer points elsewhere. */
+    | "Redirected"
+    /** The host reports its own fault. */
+    | "Unavailable"
+    /** The answer does not have the documented form. */
+    | "InvalidReport";
+
+  /** Build the answer that carries the token. */
+  readonly answer: (token: string, servers: Servers) => Answer;
+};
+
+const echoes: Echo[] = [
+  {
+    name: "a redirect",
+    reason: "Redirected",
+    /** Put the token into the target of the redirect. */
+    answer: (token, servers) => redirect(`${servers.unapproved.apiRoot}/${token}`),
+  },
+  {
+    name: "a status 500",
+    reason: "Unavailable",
+    /** Put the token into the body of the fault. */
+    answer: (token) => ({
+      status: 500,
+      headers: {},
+      body: {
+        message: token,
+      },
+    }),
+  },
+  {
+    name: "an answer of another shape",
+    reason: "InvalidReport",
+    /** Put the token where the identifier belongs. */
+    answer: (token) =>
+      success({
+        id: token,
+      }),
+  },
+];
+
+it.live.each(echoes)(
+  "keep the token out of the failure for $name that echoes it",
+  /** The failure keeps its category and never quotes the answer. */
+  function hideEchoedToken({ reason, answer }) {
+    return onServers(
+      Effect.fn(
+        /** Accept a sound answer, then require a failure without the echoed token. */
+        function* echoCredential(servers) {
+          const host = servers.host();
+
+          const token = syntheticToken(firstSite.instance);
+
+          yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+          servers.first.answer(routes.github.repository(samplePath), answer(token, servers));
+
+          const failed = yield* Effect.result(lookupRepository(host, lookupOf(firstAlias)));
+
+          expectRefusal(failed, {
+            _tag: "RepositoryFailure",
+            reason,
+          });
+
+          expectWithout(
+            JSON.stringify(failed) +
+              inspect(failed, {
+                depth: Infinity,
+              }),
+            [token],
+          );
+        },
+      ),
+    )();
+  },
+);
+
+/** Answer with a status and an empty object. */
+function statusOnly(status: number): Answer {
+  return {
+    status,
+    headers: {},
+    body: {},
+  };
+}
+
+it.live.each<[string, string, Answer]>([
+  ["status 401", "Refused", statusOnly(401)],
+  ["status 403", "Refused", statusOnly(403)],
+  ["status 404", "Refused", statusOnly(404)],
+  ["status 500", "Unavailable", statusOnly(500)],
+  ["an answer of another shape", "InvalidReport", success([])],
+])(
+  "report %s as %s",
+  /** Each host answer has one stable category. */
+  function classifyAnswer([_name, reason, answer]) {
+    return onServers(
+      Effect.fn(
+        /** The replaced repository answer is refused under its category. */
+        function* answerRepository(servers) {
+          const host = servers.host();
+
+          yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+          servers.first.answer(routes.github.repository(samplePath), answer);
+
+          yield* refused(lookupRepository(host, lookupOf(firstAlias)), {
+            _tag: "RepositoryFailure",
+            reason,
+          });
+        },
+      ),
+    )();
+  },
+);
+
+/** Look up the sample change and pass the result through text, as a journal would. */
+function savedLookup(servers: Servers, form: ProviderForm = "github") {
+  /** Reload the record from its JSON form. */
+  function reload(found: unknown): unknown {
+    return JSON.parse(JSON.stringify(found));
+  }
+
+  const host = servers.host({
+    first: form,
+  });
+
+  return Effect.map(accepted(lookupRepository(host, lookupOf(firstChange))), reload);
+}
+
+it.live(
+  "confirm a saved binding with a newly built host",
+  onServers(
+    Effect.fn(
+      /** A newly built host confirms the reloaded record unchanged. */
+      function* confirmReloaded(servers) {
+        const saved = yield* savedLookup(servers);
+
+        const decoded = expectAccepted(decodeRepositoryBinding(saved));
+
+        const confirmed = yield* accepted(
+          confirmRepository(servers.host(), saved, callerFor(firstSite.alias)),
+        );
+
+        expectEqual(confirmed, decoded);
+      },
+    ),
+  ),
+);
+
+/** Select where the decoder located its first fault, or nothing for an accepted value. */
+function faultPath(observed: ReturnType<typeof decodeRepositoryBinding>) {
+  if (Result.isSuccess(observed)) {
+    return undefined;
+  }
+
+  return SchemaIssue.makeFormatterStandardSchemaV1()(observed.failure.issue).issues[0]?.path;
+}
+
+it.live(
+  "refuse a saved binding with an unknown field without a request",
+  onServers(
+    Effect.fn(
+      /** The record confirms, and one added field refuses it before a request. */
+      function* extendSavedBinding(servers) {
+        const saved = yield* savedLookup(servers);
+
+        const { host, sent } = counted(servers.host());
+
+        yield* accepted(confirmRepository(host, saved, callerFor(firstSite.alias)));
+
+        const before = sent();
+
+        const extended = Object.assign({}, saved, {
+          extra: true,
+        });
+
+        const decoded = decodeRepositoryBinding(extended);
+
+        expectRefusal(decoded, {
+          _tag: "SchemaError",
+        });
+
+        expectEqual(faultPath(decoded), ["extra"]);
+
+        yield* refused(confirmRepository(host, extended, callerFor(firstSite.alias)), {
+          _tag: "ReferenceRejected",
+          reason: "Malformed",
+        });
+
+        expectEqual(sent(), before);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "confirm a moved project that keeps its identifiers",
+  onServers(
+    Effect.fn(
+      /** A new path with the same identifiers still confirms the saved record. */
+      function* moveProject(servers) {
+        const saved = yield* savedLookup(servers);
+
+        const path = ["acme", "renamed"] as const;
+
+        servers.first.answer(
+          routes.github.repository(path),
+          success({
+            id: Number(servers.first.repositoryId),
+            full_name: path.join("/"),
+          }),
+        );
+
+        servers.first.answer(
+          routes.github.change(path, sampleNumber),
+          success({
+            number: sampleNumber,
+            head: {
+              repo: {
+                id: Number(servers.first.forkId),
+              },
+            },
+            base: {
+              repo: {
+                id: Number(servers.first.repositoryId),
+              },
+            },
+          }),
+        );
+
+        servers.first.answer(routes.github.repository(samplePath), statusOnly(404));
+
+        const host = remapped(servers.host(), {
+          path,
+        });
+
+        const confirmed = yield* accepted(
+          confirmRepository(host, saved, callerFor(firstSite.alias)),
+        );
+
+        expectFields(confirmed, {
+          repositoryId: servers.first.repositoryId,
+        });
+      },
+    ),
+  ),
+);
+
+/** Describe one change of the target since the binding was saved. */
+type Drift = {
+  /** Name the change. */
+  readonly name: string;
+
+  /** Apply the change to the server or to the trusted configuration. */
+  readonly drift: (host: RepositoryHost, servers: Servers) => RepositoryHost;
+
+  /** Receive the fields of the refusal. */
+  readonly expected: object;
+};
+
+/** Let the sample path lead to another repository. */
+function replaceRepository(servers: Servers) {
+  servers.first.answer(
+    routes.github.repository(samplePath),
+    success({
+      id: 999,
+      full_name: samplePath.join("/"),
+    }),
+  );
+}
+
+/** Identify a repository that no server and no mapping names by default. */
+const foreignRepositoryId = "987654321";
+
+/** Identify both repositories that a change answer names, in decimal digits. */
+type ChangeSides = {
+  /** Identify the repository that the commits come from. */
+  readonly source: string;
+
+  /** Identify the repository that would accept the commits. */
+  readonly target: string;
+};
+
+/** Answer for the sample change in GitHub's form. */
+function githubPull({ source, target }: ChangeSides): Answer {
+  return success({
+    number: sampleNumber,
+    head: {
+      repo: {
+        id: Number(source),
+      },
+    },
+    base: {
+      repo: {
+        id: Number(target),
+      },
+    },
+  });
+}
+
+/** Answer for the sample change in GitLab's form. */
+function gitlabMerge({ source, target }: ChangeSides): Answer {
+  return success({
+    iid: sampleNumber,
+    source_project_id: Number(source),
+    target_project_id: Number(target),
+  });
+}
+
+/** Answer for the sample change in the controlled form. */
+function controlledProposal({ source, target }: ChangeSides): Answer {
+  return success({
+    number: sampleNumber,
+    from: source,
+    to: target,
+  });
+}
+
+/** Describe where one wire format serves the sample change and how it answers. */
+type ChangeForm = {
+  /** Name the route of the sample change below the API root. */
+  readonly route: string;
+
+  /** Build the answer that names the given repositories. */
+  readonly answer: (sides: ChangeSides) => Answer;
+};
+
+const changeForms: Readonly<Record<ProviderForm, ChangeForm>> = {
+  github: {
+    route: routes.github.change(samplePath, sampleNumber),
+    answer: githubPull,
+  },
+  gitlab: {
+    route: routes.gitlab.change(samplePath, sampleNumber),
+    answer: gitlabMerge,
+  },
+  controlled: {
+    route: routes.controlled.change(samplePath, sampleNumber),
+    answer: controlledProposal,
+  },
+};
+
+/** Let the change answer name the given repositories, while every other answer stays. */
+function answerChange(servers: Servers, form: ProviderForm, sides: ChangeSides) {
+  const { route, answer } = changeForms[form];
+
+  servers.first.answer(route, answer(sides));
+}
+
+/** Let only the change answer move the target to a foreign repository. */
+function retargetChange(servers: Servers, form: ProviderForm) {
+  answerChange(servers, form, {
+    source: servers.first.forkId,
+    target: foreignRepositoryId,
+  });
+}
+
+/** Require the refusal of a foreign repository, which never quotes its identifier. */
+function expectForeignTargetDenied(observed: Result.Result<unknown, unknown>) {
+  expectRefusal(observed, {
+    _tag: "RepositoryDenied",
+    reason: "repository",
+  });
+
+  expectWithout(
+    JSON.stringify(observed) +
+      inspect(observed, {
+        depth: Infinity,
+      }),
+    [foreignRepositoryId],
+  );
+}
+
+const drifts: Drift[] = [
+  {
+    name: "another repository ID",
+    /** Replace the repository behind the path. */
+    drift(host, servers) {
+      replaceRepository(servers);
+
+      return host;
+    },
+    expected: {
+      _tag: "RepositoryDenied",
+      reason: "repository",
+    },
+  },
+  {
+    name: "a repository ID that configuration also adopted",
+    /** Update the mapping, so that only the saved record still protects the target. */
+    drift(host, servers) {
+      replaceRepository(servers);
+
+      return remapped(host, {
+        repositoryId: "999",
+      });
+    },
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Changed",
+    },
+  },
+  {
+    name: "another principal",
+    /** Let the credential belong to another account. */
+    drift(host, servers) {
+      servers.first.answer(
+        routes.github.principal,
+        success(
+          {
+            id: 99,
+          },
+          releaseHeader,
+        ),
+      );
+
+      return host;
+    },
+    expected: {
+      _tag: "RepositoryDenied",
+      reason: "principal",
+    },
+  },
+  {
+    name: "another API root",
+    /** Reconfigure the address. */
+    drift: (host, servers) =>
+      readdressed(host, {
+        apiRoot: `${servers.first.apiRoot}/moved`,
+      }),
+    expected: {
+      reason: "Changed",
+    },
+  },
+  {
+    name: "another API version",
+    /** Reconfigure the version. */
+    drift: (host) =>
+      readdressed(host, {
+        apiVersion: "2026-03-10",
+      }),
+    expected: {
+      reason: "Changed",
+    },
+  },
+  {
+    name: "another source fork",
+    /** Keep the target and let the change come from another repository. */
+    drift(host, servers) {
+      answerChange(servers, "github", {
+        source: foreignRepositoryId,
+        target: servers.first.repositoryId,
+      });
+
+      return host;
+    },
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Changed",
+    },
+  },
+];
+
+it.live.each(drifts)(
+  "block confirmation after $name",
+  /** The unchanged target confirms, and the one change blocks. */
+  function blockDriftedTarget({ drift, expected }) {
+    return onServers(
+      Effect.fn(
+        /** The unchanged target confirms, and the drifted one is refused. */
+        function* driftAfterConfirmation(servers) {
+          const saved = yield* savedLookup(servers);
+
+          const host = servers.host();
+
+          yield* accepted(confirmRepository(host, saved, callerFor(firstSite.alias)));
+
+          yield* refused(
+            confirmRepository(drift(host, servers), saved, callerFor(firstSite.alias)),
+            expected,
+          );
+        },
+      ),
+    )();
+  },
+);
+
+const providerForms: ProviderForm[] = ["github", "gitlab", "controlled"];
+
+it.live.each(providerForms)(
+  "refuse a looked-up change that targets another repository on %s",
+  /** The path can change hands between the repository answer and the change answer. */
+  function refuseForeignTarget(form) {
+    return onServers(
+      Effect.fn(
+        /** The unchanged change is accepted, and the retargeted one is denied. */
+        function* retargetBeforeLookup(servers) {
+          const host = servers.host({
+            first: form,
+          });
+
+          yield* accepted(lookupRepository(host, lookupOf(firstChange)));
+
+          retargetChange(servers, form);
+
+          const observed = yield* Effect.result(lookupRepository(host, lookupOf(firstChange)));
+
+          expectForeignTargetDenied(observed);
+        },
+      ),
+    )();
+  },
+);
+
+it.live.each(providerForms)(
+  "refuse a confirmed change that targets another repository on %s",
+  /** A saved change is denied as foreign, before it is compared with the record. */
+  function refuseForeignSavedTarget(form) {
+    return onServers(
+      Effect.fn(
+        /** The unchanged change confirms, and the retargeted one is denied. */
+        function* retargetBeforeConfirmation(servers) {
+          const saved = yield* savedLookup(servers, form);
+
+          const host = servers.host({
+            first: form,
+          });
+
+          yield* accepted(confirmRepository(host, saved, callerFor(firstSite.alias)));
+
+          retargetChange(servers, form);
+
+          const observed = yield* Effect.result(
+            confirmRepository(host, saved, callerFor(firstSite.alias)),
+          );
+
+          expectForeignTargetDenied(observed);
+        },
+      ),
+    )();
+  },
+);
+
+/** Select the target of one logged request. */
+function requestTarget({ path }: RequestTarget) {
+  return path;
+}
+
+/** Read the request targets that a server saw after a given position. */
+function targetsSince(servers: Servers, start: number) {
+  return servers.first.requests().slice(start).map(requestTarget);
+}
+
+it.live(
+  "ask for the saved target after a new alias appears for the installation",
+  onServers(
+    Effect.fn(
+      /** Confirmation asks for exactly the saved targets despite the newer alias. */
+      function* compareTargets(servers) {
+        const saved = yield* savedLookup(servers);
+
+        const original = targetsSince(servers, 0);
+
+        const host = remapped(
+          servers.host(),
+          {
+            path: ["acme", "other"],
+          },
+          "newer-default",
+        );
+
+        yield* accepted(confirmRepository(host, saved, callerFor(firstSite.alias)));
+
+        expectEqual(targetsSince(servers, original.length), original);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "send nothing when access to a saved binding is revoked",
+  onServers(
+    Effect.fn(
+      /** The granted caller confirms, and the revoked one sends nothing and reads no secret. */
+      function* confirmThenRevoke(servers) {
+        const saved = yield* savedLookup(servers);
+
+        const { host, sent } = counted(servers.host());
+
+        yield* accepted(confirmRepository(host, saved, callerFor(firstSite.alias)));
+
+        const before = [sent(), servers.secretReads()];
+
+        const revoked = {
+          ...callerFor(firstSite.alias),
+          facts: Effect.fail(
+            new AccessDenied({
+              reason: "grant",
+            }),
+          ),
+        };
+
+        yield* refused(confirmRepository(host, saved, revoked), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual([sent(), servers.secretReads()], before);
+      },
+    ),
+  ),
+);
+
+/** Receive the two headers of a request that can carry a credential. */
+type CredentialHeaders = Pick<
+  ReceivedRequest,
+  /** Receive the authorization header. */
+  | "authorization"
+  /** Receive GitLab's private token header. */
+  | "privateToken"
+>;
+
+/** Keep the two headers that can carry a credential. */
+function credentialHeaders({ authorization, privateToken }: ReceivedRequest): CredentialHeaders {
+  return {
+    authorization,
+    privateToken,
+  };
+}
+
+/** Require the four requests of a change lookup, each with exactly these credential headers. */
+function expectCredentialOnEveryRequest(
+  observed: readonly ReceivedRequest[],
+  expected: CredentialHeaders,
+) {
+  expect(observed.map(credentialHeaders)).toEqual([expected, expected, expected, expected]);
+}
+
+/** Describe how one wire format names a change and receives the credential. */
+type WireForm = {
+  /** Select the wire format of the first installation. */
+  readonly form: NonNullable<HostOptions["first"]>;
+
+  /** Name the part of a change link between the repository path and the number. */
+  readonly page: string;
+
+  /** Receive the credential headers of every request. */
+  readonly expected: CredentialHeaders;
+};
+
+const wireForms: WireForm[] = [
+  {
+    form: "github",
+    page: "pull",
+    expected: {
+      authorization: `Bearer ${syntheticToken(firstSite.instance)}`,
+      privateToken: null,
+    },
+  },
+  {
+    form: "gitlab",
+    page: "-/merge_requests",
+    expected: {
+      authorization: null,
+      privateToken: syntheticToken(firstSite.instance),
+    },
+  },
+  {
+    form: "controlled",
+    page: "proposals",
+    expected: {
+      authorization: `Controlled ${syntheticToken(firstSite.instance)}`,
+      privateToken: null,
+    },
+  },
+];
+
+it.live.each(wireForms)(
+  "send only the installation's own token, in the header of $form",
+  /** Each adapter puts the token of its installation into its own header. */
+  function sendOwnCredential({ form, page, expected }) {
+    return onServers(
+      Effect.fn(
+        /** Look up a change by its link, then compare the headers of every request. */
+        function* lookUpChangeLink(servers) {
+          const host = servers.host({
+            first: form,
+          });
+
+          const url = `${servers.first.origin}/${samplePath.join("/")}/${page}/${sampleNumber}`;
+
+          yield* accepted(lookupRepository(host, lookupOf(link(url))));
+
+          expectCredentialOnEveryRequest(servers.first.requests(), expected);
+
+          expectEqual(servers.second.requests(), []);
+
+          expectEqual(servers.unapproved.requests(), []);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "send only the rotated token when a saved binding is confirmed",
+  onServers(
+    Effect.fn(
+      /** The same host sends the old token before the rotation and only the new one after it. */
+      function* confirmAfterRotation(servers) {
+        const host = servers.host();
+
+        const rotated = "synthetic-rotated-marker-2c9e";
+
+        const saved = yield* accepted(lookupRepository(host, lookupOf(firstChange)));
+
+        const sent = servers.first.requests().length;
+
+        expectCredentialOnEveryRequest(servers.first.requests(), {
+          authorization: `Bearer ${syntheticToken(firstSite.instance)}`,
+          privateToken: null,
+        });
+
+        servers.rotate(firstSite.instance, rotated);
+
+        const confirmed = yield* accepted(
+          confirmRepository(host, saved, callerFor(firstSite.alias)),
+        );
+
+        expectEqual(confirmed, saved);
+
+        expectCredentialOnEveryRequest(servers.first.requests().slice(sent), {
+          authorization: `Bearer ${rotated}`,
+          privateToken: null,
+        });
+      },
+    ),
+  ),
+);

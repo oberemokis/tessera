@@ -150,6 +150,44 @@ The [delivery plan](PLAN.md#capability-adapters) separates these contracts
 from proving a second real executor. Concrete browser providers and the
 second executor remain delivery choices.
 
+### Binding a repository
+
+The [repository host](../runtime/repository-host.ts) verifies which repository, account
+and change a reference means. The adapter choice follows
+[Binding a stage](#binding-a-stage). No production workflow calls the lookup yet.
+
+- **Trust.** A host lists installations in a [directory](../core/repository.ts): web
+  origin, API root, API version, tested releases and SSH hosts. It maps each alias to an
+  installation, a path, a repository ID and an account ID. A project file can only name
+  an alias. An alias, a change link or a Git remote selects a mapping and never becomes
+  an address for a request.
+- **Order.** [Current access](../policies/repository-access.ts), adapter, budget and
+  transport are checked before the secret is read. Then the release has to match the
+  installation's list, and the account and repository have to match the mapping. The
+  change is read last and has to name the configured repository as its target. Access is
+  checked again before each further request and before the result is released. A failure
+  never leads to another adapter.
+- **Recovery.** The saved binding names the project, alias, installation, addresses, API
+  version, release, repository, account and change. It holds no secret. A confirmation
+  repeats the checks and takes no new reference. A moved project with the same IDs is
+  accepted once the mapping has the new path. Until then a redirect or a missing old
+  path blocks. Another repository, account, source fork, address or API version blocks.
+- **Third adapter.** It needs an implementation, a registration and tests. An optional
+  operation such as a usage report is a capability of its own, which neither GitHub nor
+  GitLab declares. The caller passes its limits with the result of
+  [`inspectHostBudget`](../orchestration/preflight.ts). The host can account for calls
+  and tokens. A limit on cost or duration stops the lookup before the secret is read.
+- **Limits.** The lookup only reads. HTTP works only on the loopback. A proxy variable or
+  disabled certificate checks stop it. GitLab below a path of its web origin is not
+  supported, because a configured origin has no path. A change from a deleted fork is
+  refused, and so are links to pages below a change or with a query or fragment. The
+  result is a verified identity, not permission to write.
+- **State of the routes.** An adapter declares its evidence per installation. GitHub's
+  own service declares the live check, whose receipt belongs in the
+  [reports](reports.json). GitLab and GitHub Enterprise Server declare only controlled
+  fixtures, so the host refuses both outside the loopback.
+  [G-20](https://github.com/oberemokis/tessera/issues/95) owns GitLab's live route.
+
 ## Flat modules
 
 Keep the existing directories at the repository root. They are functional
@@ -160,7 +198,7 @@ six-package layout.
 | --- | --- |
 | [core](../core/README.md) | Shared domain schemas, identifiers, commands, events and pure state transitions |
 | [orchestration](../orchestration/README.md) | Planning coordination, scheduling, stage progression, retries and reconciliation |
-| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter and proposed Git hosting services |
+| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter, the repository lookup and proposed Git hosting operations |
 | [state](../state/README.md) | Storage service contract and durable domain/recovery records |
 | [memory](../memory/README.md) | Reusable knowledge, provenance and cross-session context |
 | [policies](../policies/README.md) | Permission decisions, resource limits and approval rules |

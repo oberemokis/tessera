@@ -1,4 +1,5 @@
 import { Schema as S } from "effect";
+import { RepositoryAlias } from "./repository.ts";
 
 /** Supply a string containing at least one character. */
 const text = S.NonEmptyString;
@@ -284,6 +285,17 @@ export const groups = {
 
       /** Optionally identify the workspace's base revision with nonempty text. */
       baseRevision: optional(text),
+
+      /** Optionally select the workspace's repository among those the trusted host registered. */
+      repository: optional(
+        S.Struct({
+          /**
+           * Name a repository that trusted host configuration registers. Origins, credentials and
+           * accounts do not belong in a project file, which anyone with write access can change.
+           */
+          alias: RepositoryAlias,
+        }),
+      ),
 
       /** Optionally replace or extend the workspace setup list. */
       setup: optional(list),

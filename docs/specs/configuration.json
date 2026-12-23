@@ -151,7 +151,7 @@
         "failurePolicy",
         "cancellationPolicy"
       ],
-      "workspace": ["provider", "ownership", "baseRevision", "setup", "retention"],
+      "workspace": ["provider", "ownership", "baseRevision", "repository", "setup", "retention"],
       "policies": ["permissions", "approvals", "dataAccess"],
       "resources": ["cost", "duration", "tokens", "calls", "concurrency", "exhaustion"],
       "evaluation": ["checks", "thresholds", "evidence", "maxCorrections", "humanReview"],

@@ -5,7 +5,7 @@ import { Result } from "effect";
 import { expect, test } from "vitest";
 import { resolveConfiguration } from "../workspace/configuration.ts";
 import { resolveRun } from "./settings.ts";
-import { inspectRun, type Policy } from "./preflight.ts";
+import { inspectHostBudget, inspectRun, type Policy } from "./preflight.ts";
 
 /** Observe the first preflight rejection. */
 type ValidationReason =
@@ -550,6 +550,59 @@ test(
       ).validation?.reason,
       "EmptyRoute",
     );
+  },
+);
+
+/** Name the limits that a repository host accounts for. */
+const hostMeasures = ["calls", "tokens"];
+
+/** Require the inspection to report exactly this outcome. */
+function expectHostBudget(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+test.each([
+  {
+    cost: 1,
+  },
+  {
+    duration: 1000,
+  },
+])(
+  "block a host budget that sets the unmeasured limit %o",
+  /** A limit that nobody measures names the stage that set it. */
+  function blockUnmeasuredLimit(budget) {
+    expectHostBudget(inspectHostBudget(budget, "lookup", hostMeasures), {
+      reason: "UnmeasurableBudget",
+      stage: "lookup",
+    });
+  },
+);
+
+test.each([
+  [
+    "measured calls and tokens",
+    {
+      calls: 1,
+      tokens: 1,
+    },
+  ],
+  ["no limit", {}],
+])(
+  "let a host budget with %s pass",
+  /** Adding an unmeasured limit blocks, so only that addition can be the cause. */
+  function passMeasuredLimits(_name, budget) {
+    const limited = {
+      ...budget,
+      cost: 1,
+    };
+
+    expectHostBudget(inspectHostBudget(limited, "lookup", hostMeasures), {
+      reason: "UnmeasurableBudget",
+      stage: "lookup",
+    });
+
+    expectHostBudget(inspectHostBudget(budget, "lookup", hostMeasures), null);
   },
 );
 

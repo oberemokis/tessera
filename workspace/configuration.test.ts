@@ -371,3 +371,61 @@ test(
 function expectEntryNestingLimit(observed: Result.Result<unknown, unknown>, expected: object) {
   expect(observed).toMatchObject(expected);
 }
+
+/** Declare the workspace's repository with the given fields. */
+function repositorySetting(repository: object) {
+  return load(
+    JSON.stringify({
+      version: 1,
+      workspace: {
+        repository,
+      },
+    }),
+  );
+}
+
+/** Require the outcome of a repository setting. */
+function expectRepositorySetting(observed: Result.Result<unknown, unknown>, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+test(
+  "accept a workspace repository that names only an alias",
+  /** A project selects a trusted mapping by name. */
+  function acceptRepositoryAlias() {
+    expectRepositorySetting(
+      repositorySetting({
+        alias: "widgets",
+      }),
+      {
+        _tag: "Success",
+      },
+    );
+  },
+);
+
+test.each(["webOrigin", "apiRoot", "credential", "principalId", "path"])(
+  "refuse the field %s in a workspace repository",
+  /** A project cannot add an address, a credential or an identity to the trusted mapping. */
+  function rejectRepositoryOverride(field) {
+    const alias = {
+      alias: "widgets",
+    };
+
+    expectRepositorySetting(repositorySetting(alias), {
+      _tag: "Success",
+    });
+
+    expectRepositorySetting(
+      repositorySetting({
+        ...alias,
+        [field]: "https://git.example.com",
+      }),
+      {
+        failure: {
+          reason: "InvalidSetting",
+        },
+      },
+    );
+  },
+);

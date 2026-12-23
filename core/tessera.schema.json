@@ -180,6 +180,12 @@
         "provider": { "type": "string", "minLength": 1 },
         "ownership": { "type": "string", "minLength": 1 },
         "baseRevision": { "type": "string", "minLength": 1 },
+        "repository": {
+          "type": "object",
+          "properties": { "alias": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" } },
+          "required": ["alias"],
+          "additionalProperties": false
+        },
         "setup": { "$ref": "#/$defs/ListEdit" },
         "retention": { "type": "string", "minLength": 1 }
       },
@@ -655,6 +661,14 @@
                   "provider": { "type": "string", "minLength": 1 },
                   "ownership": { "type": "string", "minLength": 1 },
                   "baseRevision": { "type": "string", "minLength": 1 },
+                  "repository": {
+                    "type": "object",
+                    "properties": {
+                      "alias": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+                    },
+                    "required": ["alias"],
+                    "additionalProperties": false
+                  },
                   "setup": { "$ref": "#/$defs/ListEdit" },
                   "retention": { "type": "string", "minLength": 1 }
                 },
