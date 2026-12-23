@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import { beforeClientCommands } from "../state/migrations.ts";
+import { beforeClientCommands, beforeImports } from "../state/migrations.ts";
+import { readArtifact, setReader, storeArtifact } from "../state/postgres-artifacts.ts";
 import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
 import { holdRestore } from "../state/restore-hold.ts";
 
@@ -119,6 +120,62 @@ function expectOnlyEnum(rows: readonly object[], value: string) {
   ]);
 }
 
+const artifactOwner = {
+  projectId: "PROJECT-a",
+  actorId: "ACTOR-owner",
+};
+
+const artifactReader = {
+  ...artifactOwner,
+  actorId: "ACTOR-reader",
+};
+
+const retainedContent = Buffer.from("retained input");
+
+/** Name an earlier schema that the installer upgrades. */
+type PreviousSchema = {
+  /** Name the last migration of that schema in the case title. */
+  readonly version: number;
+  /** Build that schema. */
+  readonly schema: typeof beforeImports;
+};
+
+/** Store a run, an artifact and a grant under an earlier schema. */
+function* seedArtifacts(schema: PreviousSchema["schema"]) {
+  yield* schema;
+
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`insert into tessera_runs values ('PROJECT-a', 'RUN-saved', 7)`;
+
+  const ref = yield* storeArtifact(artifactOwner, retainedContent, 3600);
+
+  yield* setReader(artifactOwner, ref.digest, artifactReader.actorId, true);
+
+  return ref;
+}
+
+/** Read the migration history together with every stored artifact and grant. */
+function* installedRecords() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`
+    select
+      (select jsonb_agg(m order by m.migration_id) from tessera_migrations m) as migrations,
+      (select jsonb_agg(a) from tessera_artifacts a) as artifacts,
+      (select jsonb_agg(r) from tessera_readers r) as readers`;
+}
+
+/** The queried rows are exactly these. */
+function expectRows(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** The granted reader receives the bytes stored before the upgrade. */
+function expectContent(observed: Buffer, expected: Buffer) {
+  expect(observed).toEqual(expected);
+}
+
 /** Exercise failure boundaries against a fresh database for every scenario. */
 function installation({ database, connection }: DatabaseFixture) {
   /** A probe or upgrade cannot silently bootstrap a new volume. */
@@ -156,6 +213,56 @@ function installation({ database, connection }: DatabaseFixture) {
     expectOnlyEnum(objects, "original");
   }
 
+  /** A schema without the record table of imported outputs is not ready. */
+  async function inventory() {
+    const db = database();
+
+    const target = connection();
+
+    const sql = await db.runPromise(SqlClient.SqlClient);
+
+    ready(invoke(target, "init"));
+
+    const found = await db.runPromise(
+      sql`select to_regclass('public.tessera_imports') is not null as present`,
+    );
+
+    expectRows(found, [
+      {
+        present: true,
+      },
+    ]);
+
+    await db.runPromise(sql`drop table tessera_imports`);
+
+    refused(invoke(target, "check"));
+  }
+
+  /** Artifacts and grants stored by an earlier schema stay usable, and a second run is a no-op. */
+  async function preserve({ schema }: PreviousSchema) {
+    const db = database();
+
+    const target = connection();
+
+    const ref = await db.runPromise(Effect.fn(seedArtifacts)(schema));
+
+    ready(invoke(target, "upgrade"));
+
+    retained(await db.runPromise(Effect.gen(storedState)), 6);
+
+    const upgraded = await db.runPromise(Effect.gen(installedRecords));
+
+    ready(invoke(target, "upgrade"));
+
+    ready(invoke(target, "check"));
+
+    expectRows(await db.runPromise(Effect.gen(installedRecords)), upgraded);
+
+    const content = await db.runPromise(readArtifact(artifactReader, ref));
+
+    expectContent(Buffer.from(content), retainedContent);
+  }
+
   /** A late catalog conflict must roll back migration 005 before retry. */
   async function retry() {
     const db = database();
@@ -184,7 +291,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 5);
+    retained(upgraded, 6);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -251,6 +358,19 @@ function installation({ database, connection }: DatabaseFixture) {
   test("keeps a restored database on hold", quarantine, 30_000);
 
   test("rejects a conflicting migration history", incompatible, 30_000);
+
+  test("counts the table of imported outputs in the inventory", inventory, 30_000);
+
+  test.each<PreviousSchema>([
+    {
+      version: 4,
+      schema: beforeClientCommands,
+    },
+    {
+      version: 5,
+      schema: beforeImports,
+    },
+  ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }
 
 postgresSuite("local installation", installation);

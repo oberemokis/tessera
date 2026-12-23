@@ -115,6 +115,22 @@ function* migrateClientCommands() {
 
 const clientCommands = Effect.gen(migrateClientCommands);
 
+/** Create the table that keeps one record of origin for each imported output. */
+function* createImportTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // No foreign key to tessera_artifacts: collectArtifacts deletes bytes, and the record of an old
+  // import must not stop that.
+  yield* sql`create table tessera_imports(
+    project_id text, owner_id text, operation_id text,
+    run_id text not null, execution_id text not null,
+    digest text not null, record jsonb not null,
+    primary key(project_id,owner_id,operation_id),
+    foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+}
+
+const imports = Effect.gen(createImportTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -142,11 +158,22 @@ export const beforeClientCommands = run({
   loader: Migrator.fromRecord(previous),
 });
 
+const withClientCommands = {
+  ...previous,
+  "005_client_commands": clientCommands,
+};
+
+/** Restore the last schema without records of imported outputs for upgrade tests. */
+export const beforeImports = run({
+  table,
+  loader: Migrator.fromRecord(withClientCommands),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...previous,
-    "005_client_commands": clientCommands,
+    ...withClientCommands,
+    "006_imports": imports,
   }),
 });

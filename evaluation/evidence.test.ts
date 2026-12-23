@@ -1,6 +1,6 @@
 import { Result } from "effect";
 import { expect, it } from "vitest";
-import { evaluate } from "./evidence.ts";
+import { evaluate, evaluateImports, type ImportedOutput } from "./evidence.ts";
 
 /** Observe the first criterion evaluated for this trial. */
 type TrialStatus =
@@ -482,5 +482,315 @@ it(
     }
 
     expectInvalidEvidence(Result.try(assessUnexpectedOverride), "Failure");
+  },
+);
+
+const definition = "d".repeat(64);
+
+const definitions = new Map([[tests.id, definition]]);
+
+const imported: ImportedOutput = {
+  ownerId: report.ownerId,
+  digest: report.digest,
+  kind: "report",
+  candidate,
+  tool: tests.tool,
+  definition,
+};
+
+const attached: ImportedOutput = {
+  ...imported,
+  kind: "attachment",
+};
+
+/** Evaluate the test criterion from imports, defaulting to the matching report. */
+function assessImports(
+  records: unknown[],
+  imports: readonly ImportedOutput[] = [imported],
+  present: ReadonlyMap<string, string> = definitions,
+  assessed = candidate,
+) {
+  return evaluateImports(
+    {
+      candidate: assessed,
+      criteria: [tests],
+      records,
+    },
+    present,
+    imports,
+  );
+}
+
+it(
+  "passes with a matching imported report and stays inconclusive without an import",
+  /** Only the import turns the recorded pass into a verdict. */
+  function requireImportedReport() {
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+
+    expectTrialStatus(assessImports([run], []).verdicts[0]?.status, "inconclusive");
+  },
+);
+
+/** The evaluation names each planned criterion with its status and samples. */
+function expectVerdicts(observed: unknown, expected: readonly object[]) {
+  expect(observed).toEqual(expected);
+}
+
+it(
+  "names the criterion as inconclusive when its pass refers only to an attachment",
+  /** A screenshot or comment leaves the missing check visible instead of passing it. */
+  function rejectAttachmentAsProof() {
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+
+    expectVerdicts(assessImports([run], [attached]).verdicts, [
+      {
+        criterion: "tests",
+        status: "inconclusive",
+        samples: [],
+      },
+    ]);
+  },
+);
+
+it(
+  "keeps a failing report failed beside a successful attachment",
+  /** An attached success cannot outweigh the check's own failure. */
+  function retainReportedFailure() {
+    const failed = {
+      ...run,
+      check: "failed",
+    };
+
+    const screenshot = {
+      ownerId: report.ownerId,
+      digest: "c".repeat(64),
+    };
+
+    const success = {
+      ...run,
+      observation: "run-2",
+      report: screenshot,
+    };
+
+    const imports = [
+      imported,
+      {
+        ...attached,
+        digest: screenshot.digest,
+      },
+    ];
+
+    expectTrialStatus(assessImports([failed, success], imports).verdicts[0]?.status, "failed");
+  },
+);
+
+it(
+  "does not accept a failure that refers only to an attachment",
+  /** An attachment establishes no outcome in either direction. */
+  function rejectAttachmentAsFailure() {
+    const failed = {
+      ...run,
+      check: "failed",
+    };
+
+    expectTrialStatus(assessImports([failed]).verdicts[0]?.status, "failed");
+
+    expectTrialStatus(assessImports([failed], [attached]).verdicts[0]?.status, "inconclusive");
+  },
+);
+
+it.each<{
+  /** Name the differing fact in the case title. */
+  readonly fact: string;
+  /** Replace that fact of the matching import. */
+  readonly change: Partial<ImportedOutput>;
+}>([
+  {
+    fact: "project",
+    change: {
+      candidate: {
+        ...candidate,
+        project: "other",
+      },
+    },
+  },
+  {
+    fact: "revision",
+    change: {
+      candidate: {
+        ...candidate,
+        revision: "snapshot-5",
+      },
+    },
+  },
+  {
+    fact: "input digest",
+    change: {
+      candidate: {
+        ...candidate,
+        inputs: "0".repeat(64),
+      },
+    },
+  },
+  {
+    fact: "tool",
+    change: {
+      tool: "echo",
+    },
+  },
+  {
+    fact: "check definition",
+    change: {
+      definition: "e".repeat(64),
+    },
+  },
+])(
+  "ignores an import made for another $fact",
+  /** A stored report counts only for the check that produced it. */
+  function rejectForeignImport({ change }) {
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+
+    const foreign = {
+      ...imported,
+      ...change,
+    };
+
+    expectTrialStatus(assessImports([run], [foreign]).verdicts[0]?.status, "inconclusive");
+  },
+);
+
+it(
+  "keeps an earlier candidate's import valid for that candidate only",
+  /** A new revision ignores the old report without invalidating it for the old revision. */
+  function retainEarlierImport() {
+    const later = {
+      ...candidate,
+      revision: "snapshot-5",
+    };
+
+    const rerun = {
+      ...run,
+      candidate: later,
+    };
+
+    expectTrialStatus(
+      assessImports([rerun], [imported], definitions, later).verdicts[0]?.status,
+      "inconclusive",
+    );
+
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+  },
+);
+
+it(
+  "leaves a criterion without a present definition inconclusive",
+  /** An import cannot be current for a check that no definition describes. */
+  function requirePresentDefinition() {
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+
+    const unrelated = new Map([["lint", definition]]);
+
+    expectTrialStatus(
+      assessImports([run], [imported], unrelated).verdicts[0]?.status,
+      "inconclusive",
+    );
+  },
+);
+
+it.each([
+  {
+    list: "a filled",
+    verified: [report],
+  },
+  {
+    list: "an empty",
+    verified: [],
+  },
+])(
+  "rejects an input that carries $list verified list",
+  /** A caller cannot vouch for reports, not even by vouching for none. */
+  function rejectSuppliedVerification({ verified }) {
+    expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
+
+    /** Evaluate the matching import with a caller-supplied verified list. */
+    function assessVouchedInput() {
+      return evaluateImports(
+        {
+          candidate,
+          criteria: [tests],
+          verified,
+          records: [run],
+        },
+        definitions,
+        [imported],
+      );
+    }
+
+    expectInvalidEvidence(Result.try(assessVouchedInput), "Failure");
+  },
+);
+
+it(
+  "passes only the criterion an import was made for when two records name the same report",
+  /** Equal bytes under one owner do not carry an import over to another check. */
+  function separateCriteriaSharingReport() {
+    const lint = {
+      ...tests,
+      id: "lint",
+      tool: "oxlint",
+    };
+
+    const linted = {
+      ...run,
+      criterion: lint.id,
+      tool: lint.tool,
+      observation: "lint-1",
+      command: ["oxlint"],
+    };
+
+    const present = new Map([
+      [tests.id, definition],
+      [lint.id, "e".repeat(64)],
+    ]);
+
+    const evaluation = evaluateImports(
+      {
+        candidate,
+        criteria: [tests, lint],
+        records: [run, linted],
+      },
+      present,
+      [imported],
+    );
+
+    expectVerdicts(evaluation.verdicts, [
+      {
+        criterion: "tests",
+        status: "passed",
+        samples: ["run-1"],
+      },
+      {
+        criterion: "lint",
+        status: "inconclusive",
+        samples: [],
+      },
+    ]);
+  },
+);
+
+it.each([
+  {
+    order: "after",
+    imports: [attached, imported],
+  },
+  {
+    order: "before",
+    imports: [imported, attached],
+  },
+])(
+  "counts a report listed $order an attachment with the same bytes",
+  /** The order of equal bytes does not decide whether a report exists. */
+  function preferReportRole({ imports }) {
+    expectTrialStatus(assessImports([run], imports).verdicts[0]?.status, "passed");
   },
 );

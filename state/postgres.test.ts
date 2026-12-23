@@ -56,7 +56,13 @@ postgresSuite(
 
         await database().runPromise(sql`insert into tessera_runs values('PROJECT-a','RUN-old',3)`);
 
-        expectFourUpgradeMigrations(await database().runPromise(migrate), 4);
+        expectUpgradeMigrations(await database().runPromise(migrate), [
+          [2, "pending"],
+          [3, "approvals"],
+          [4, "artifacts"],
+          [5, "client_commands"],
+          [6, "imports"],
+        ]);
 
         expectOriginalRunVersion(
           await database().runPromise(sql`select version from tessera_runs where run_id='RUN-old'`),
@@ -74,9 +80,9 @@ postgresSuite(
       expect(observed).toHaveLength(expected);
     }
 
-    /** Upgrading from the initial schema applies four more migrations. */
-    function expectFourUpgradeMigrations(observed: unknown, expected: number) {
-      expect(observed).toHaveLength(expected);
+    /** Upgrading from the initial schema applies every later migration in order. */
+    function expectUpgradeMigrations(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
     }
 
     /** The existing run retains version 3 after the journal upgrade. */
@@ -106,7 +112,10 @@ postgresSuite(
 
         expectSharedRequestBlocked(await open("APPROVAL-new", "ACTOR-second"), 0);
 
-        expectSingleApprovalMigration(await database().runPromise(migrate), 1);
+        expectLaterMigrations(await database().runPromise(migrate), [
+          [5, "client_commands"],
+          [6, "imports"],
+        ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
 
@@ -139,9 +148,9 @@ postgresSuite(
       expect(observed).toHaveLength(expected);
     }
 
-    /** The approval upgrade applies exactly one remaining migration. */
-    function expectSingleApprovalMigration(observed: unknown, expected: number) {
-      expect(observed).toHaveLength(expected);
+    /** The upgrade applies the approval key migration and every later one. */
+    function expectLaterMigrations(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
     }
 
     /** After migration, the second actor can reuse the same request key. */
@@ -479,7 +488,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectFiveMigrations(await database().runPromise(migrate), 5);
+        expectEveryMigration(await database().runPromise(migrate), 6);
 
         const command = {
           ...start,
@@ -522,8 +531,8 @@ postgresSuite(
       },
     );
 
-    /** A fresh database applies all five migrations. */
-    function expectFiveMigrations(observed: unknown, expected: number) {
+    /** A fresh database applies all six migrations. */
+    function expectEveryMigration(observed: unknown, expected: number) {
       expect(observed).toHaveLength(expected);
     }
 

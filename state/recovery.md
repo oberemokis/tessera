@@ -83,12 +83,13 @@ and repeat on a new copy from a verified backup.
 
 - Use the [pinned stack](../docs/development.md). This rehearsal covers
   PostgreSQL 18.7 and the [journal migrations](migrations.ts) through
-  `005_client_commands`. Compare every migration ID and name. On a verified
-  001–004 prefix, apply `migrate` once to the held copy, verify 005 and
-  repeat to check there is no further work. This is a forward-only change:
-  two operators can now reuse a request ID. Never edit migration history
-  or roll records back to the old uniqueness rule.
-- The [inspector](restore.ts) requires the full 001–005 sequence, the guided
+  `006_imports`. Compare every migration ID and name. On a verified
+  001–004 or 001–005 prefix, apply `migrate` once to the held copy, verify
+  the sequence through 006 and repeat to check there is no further work.
+  This is a forward-only change: since 005, two operators can reuse a
+  request ID. Never edit migration history or roll records back to the old
+  uniqueness rule.
+- The [inspector](restore.ts) requires the full 001–006 sequence, the guided
   tables, the operation tables that the supplied readers query, DBOS 5.7.0
   schema version 136, `tessera-guided-v1`, application version `v1` and the
   matching `js_superjson` ticket envelope. Missing tables, conflicting inputs,

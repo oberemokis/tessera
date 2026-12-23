@@ -82,6 +82,54 @@ migration, schema check and reads. Launch checks only the selected executor's
 store and records nothing if the check fails. [Restore](../state/recovery.md)
 reads operations through the same stores.
 
+## Native outputs
+
+A trusted host registers one [output reader](native-output.ts) per producer and selects
+it through the [registry](#executor-registry). `openCodeOutputs` and `orcaOutputs` read
+files that OpenCode and Orca work leaves in its assigned directory. A reader receives
+that place and a claim: relative path, size, SHA-256 and media type. It returns the
+bytes only if they prove the claim. It accepts `image/png`, `application/json` and
+`text/plain` up to 5 MiB. The PNG check covers the signature and chunk order, not the
+image data.
+
+A reader refuses:
+
+- a path outside the assigned root, or a root reached through a link;
+- a symbolic link as the file or a parent, and a file with a second hard link;
+- a directory, pipe or other non-regular file;
+- a file that is cut, exchanged or changed during the read;
+- a missing file, or content of another size, digest or type.
+
+The reader opens only local files. It fetches no address, runs no command and uploads or
+shares nothing. This follows from the code; no test asserts it. Orca share links were not
+observed.
+
+The claim must come from the producer's side. A claim calculated from the file itself
+proves nothing.
+
+- OpenCode 2.5.1 keeps the path and content of a completed, untruncated `write` call in
+  the session history. The host calculates the size and digest from there and states the
+  media type.
+- Orca has no channel for the size and digest. The host that starts the command must
+  supply the claim. Today only a [test producer](../api/orca-producer.ts) does.
+
+The artifact interface of OpenCode 2.5.1 is experimental and off by default. In a probe
+it answered "Artifacts are disabled", so Tessera does not use it. Its absence never
+justifies reading another place.
+
+One risk remains. The runtime offers no `openat`, so a process that can write to a parent
+directory could exchange that directory and restore it between two checks. The content
+must still match the claimed digest.
+
+[Controlled tests](native-output.test.ts) cover every refusal listed above. The
+[live test](../local-orca.test.ts) "import OpenCode and Orca outputs and read each from
+the other client" uses a real OpenCode session with a scripted model and a real Orca
+terminal. It covers one JSON report from each and a decoy in another directory. It
+deletes both native files, then checks that a second actor reads each stored report
+through the other client only while a grant exists. It does not cover images, text files
+or links. No production host connects a reader to the
+[import](../state/README.md#protected-evidence) yet.
+
 ## OpenCode service
 
 [openCodeStore](operations.ts) owns the operation table. Run its `migrate` after

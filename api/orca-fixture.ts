@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { Effect, Redacted, Schedule, Schema as S } from "effect";
 import { launchArguments } from "../launch.ts";
+import type { OutputType } from "../runtime/native-output.ts";
 import { type Connection, stopChild } from "./cli-fixture.ts";
 import { fixture, stop } from "./local-fixture.ts";
 
@@ -46,6 +47,31 @@ const created = S.Struct({
     }),
   }),
 });
+
+/** Receive the producer's directory with its claim, which stays unverified like any other. */
+const produced = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** Receive the working directory that the producer observed itself. */
+      root: S.String,
+
+      /** Receive what the producer says about the file it wrote. */
+      claim: S.Struct({
+        /** Receive the file's path relative to the producer's directory. */
+        path: S.String,
+
+        /** Receive the number of bytes the producer wrote. */
+        size: S.Int,
+
+        /** Receive the SHA-256 hex digest of those bytes. */
+        digest: S.String,
+
+        /** Receive the media type requested for the file. */
+        type: S.String,
+      }),
+    }),
+  ),
+);
 
 /** Return the configured Orca executable path or throw if it's missing or relative. */
 function executable() {
@@ -172,7 +198,7 @@ export const orca = Effect.fn(function* (repository: string) {
 });
 
 /**
- * Quote one argument for the POSIX shell running the terminal driver.
+ * Quote one argument for the POSIX shell running the terminal script.
  * @param value Literal argument, including any embedded single quotes.
  * @returns One shell word that preserves the argument's original text.
  */
@@ -180,16 +206,16 @@ function quote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-/** Create a worktree terminal that runs the driver and stays open. */
-function create(runtime: Runtime, root: string, path: string) {
-  /** Quote the runtime, driver and file path separately. */
-  function driverArguments() {
-    const driver = join(import.meta.dirname, "orca-driver.ts");
+/** Create a worktree terminal that runs a script of this directory and stays open. */
+function create(runtime: Runtime, root: string, script: string, path: string) {
+  /** Quote the runtime, script and socket path separately. */
+  function scriptArguments() {
+    const file = join(import.meta.dirname, script);
 
-    return [process.execPath, ...launchArguments, driver, path].map(quote);
+    return [process.execPath, ...launchArguments, file, path].map(quote);
   }
 
-  const command = driverArguments().join(" ");
+  const command = scriptArguments().join(" ");
 
   return runtime.command(
     created,
@@ -243,12 +269,17 @@ async function listen(path: string) {
   };
 }
 
-/** Create a command runner with a shared 90-second window for reading driver replies. */
-function commands(socket: Socket, { binary, profile }: Runtime, checkout: string) {
-  const lines = createInterface({
+/** Read a terminal's replies line by line within one 90-second window. */
+function replyLines(socket: Socket) {
+  return createInterface({
     input: socket,
     signal: AbortSignal.timeout(90000),
   })[Symbol.asyncIterator]();
+}
+
+/** Create a command runner with a shared 90-second window for reading driver replies. */
+function commands(socket: Socket, { binary, profile }: Runtime, checkout: string) {
+  const lines = replyLines(socket);
 
   return (
     /** Prepare a terminal command using the checkout as the default worktree root. */
@@ -281,28 +312,34 @@ function commands(socket: Socket, { binary, profile }: Runtime, checkout: string
   );
 }
 
-/** Run real CLI processes inside a PTY at this checkout. Close the terminal on disconnect. */
-export const orcaTerminal = Effect.fn(function* (runtime: Runtime, root: string) {
+/**
+ * Open a terminal at the worktree for the lifetime of the scope and wait for its script to connect.
+ * @param runtime Isolated Orca runtime that owns the terminal.
+ * @param root Worktree in which the terminal starts.
+ * @param script File name of a script beside this module that takes the socket path.
+ * @returns The connected script's socket.
+ */
+const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script: string) {
   const { directory } = yield* temporary;
 
   const path = join(directory, "io");
 
   const listener = yield* Effect.acquireRelease(
     Effect.promise(
-      /** Start listening for the terminal driver at the temporary socket path. */
-      function openDriverListener() {
+      /** Start listening for the terminal script at the temporary socket path. */
+      function openScriptListener() {
         return listen(path);
       },
     ),
 
-    /** Close the driver connection and stop listening when the terminal scope ends. */
-    function closeDriverListener(listener) {
+    /** Close the script's connection and stop listening when the terminal scope ends. */
+    function closeScriptListener(listener) {
       return Effect.promise(listener.close);
     },
   );
 
   yield* Effect.acquireRelease(
-    create(runtime, root, path),
+    create(runtime, root, script, path),
     /** Close the terminal by handle on release, treating failure as fatal. */
     function closeOrcaTerminal({ result }) {
       return runtime
@@ -311,12 +348,62 @@ export const orcaTerminal = Effect.fn(function* (runtime: Runtime, root: string)
     },
   );
 
-  const socket = yield* Effect.promise(
-    /** Wait for the terminal driver to connect and return its socket. */
-    function awaitDriverConnection() {
+  return yield* Effect.promise(
+    /** Wait for the terminal script to connect and return its socket. */
+    function awaitScriptConnection() {
       return listener.channel;
     },
   ).pipe(Effect.timeout(12000));
+});
+
+/** Run real CLI processes inside a PTY at this checkout. Close the terminal on disconnect. */
+export const orcaTerminal = Effect.fn(function* (runtime: Runtime, root: string) {
+  const socket = yield* openTerminal(runtime, root, "orca-driver.ts");
 
   return commands(socket, runtime, root);
+});
+
+/** Describe the file that a worktree terminal must write. */
+type Output = {
+  /** Supply the new file's path relative to the worktree. Its directory must exist. */
+  readonly path: string;
+
+  /** Supply the file's complete text. */
+  readonly content: string;
+
+  /** Supply the media type that the producer claims. */
+  readonly type: OutputType;
+};
+
+/** Send the output to the producer and decode its one answer, or throw on disconnect. */
+async function requestOutput(socket: Socket, output: Output) {
+  const lines = replyLines(socket);
+
+  socket.write(JSON.stringify(output) + "\n");
+
+  const next = await lines.next();
+  if (next.done) {
+    throw Error("Orca producer disconnected");
+  }
+
+  return produced(next.value);
+}
+
+/**
+ * Let a process inside a worktree terminal write one new file and claim it. The terminal closes
+ * with the scope.
+ * @param runtime Isolated Orca runtime that owns the terminal.
+ * @param root Worktree in which the terminal starts.
+ * @param output File to write. Its content travels over the socket, never in the command.
+ * @returns The producer's own directory and its unverified claim.
+ */
+export const orcaOutput = Effect.fn(function* (runtime: Runtime, root: string, output: Output) {
+  const socket = yield* openTerminal(runtime, root, "orca-producer.ts");
+
+  return yield* Effect.promise(
+    /** Exchange the requested output for the producer's answer. */
+    function awaitProducer() {
+      return requestOutput(socket, output);
+    },
+  );
 });

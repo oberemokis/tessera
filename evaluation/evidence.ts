@@ -252,17 +252,22 @@ function supported(entry: RecordEntry, plan: Plan, verified: Request["verified"]
 }
 
 /** Compute one criterion's verdict and retain each trial's first supported passing observation ID. */
-function assess(plan: Plan, request: Request, records: readonly RecordEntry[]): Verdict {
+function assess(
+  plan: Plan,
+  candidate: Request["candidate"],
+  records: readonly RecordEntry[],
+  verified: Request["verified"],
+): Verdict {
   const samples = new Map<string, string>();
 
   const outcomes = new Set<Status>();
 
   for (const entry of records) {
-    if (!matches(entry, plan, request.candidate)) {
+    if (!matches(entry, plan, candidate)) {
       continue;
     }
 
-    const status = supported(entry, plan, request.verified);
+    const status = supported(entry, plan, verified);
 
     outcomes.add(status);
 
@@ -316,10 +321,11 @@ function snapshot<T>(value: T): Readonly<T> {
   return Object.freeze(value);
 }
 
-/** Decode trusted harness data, reject ambiguous histories and recompute each verdict. */
-export function evaluate(input: unknown) {
-  const request = decode(input);
+/** Supply decoded evidence whose verified reports are decided separately for each criterion. */
+type UnverifiedRequest = Omit<Request, "verified">;
 
+/** Reject ambiguous histories and recompute each verdict from the reports that count for it. */
+function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => Request["verified"]) {
   /** Extract the plan's criterion identifier for duplicate detection. */
   function extractCriterionId(plan: NonNullable<typeof request.criteria>[number]) {
     return plan.id;
@@ -340,7 +346,7 @@ export function evaluate(input: unknown) {
 
   /** Compute this criterion's verdict using the request and retained observations. */
   function deriveCriterionVerdict(plan: NonNullable<typeof request.criteria>[number]) {
-    return assess(plan, request, records);
+    return assess(plan, request.candidate, records, reportsFor(plan));
   }
 
   /** Compute verdicts for all criteria in plan order. */
@@ -355,4 +361,114 @@ export function evaluate(input: unknown) {
     records,
     verdicts,
   });
+}
+
+/** Decode trusted harness data, reject ambiguous histories and recompute each verdict. */
+export function evaluate(input: unknown) {
+  const request = decode(input);
+
+  /** Let every criterion rely on the one list that the trusted harness supplied. */
+  function suppliedReports() {
+    return request.verified;
+  }
+
+  return judge(request, suppliedReports);
+}
+
+/** Describe one stored output and the check that produced it, as the import recorded them. */
+export type ImportedOutput = {
+  /** Supply the identifier of the actor who owns the stored bytes. */
+  readonly ownerId: string;
+
+  /** Supply the lowercase SHA-256 hex digest of the stored bytes. */
+  readonly digest: string;
+
+  /** State the role of the output in its check. */
+  readonly kind:
+    /** The output is the check's own report. */
+    | "report"
+    /** The output accompanies a report and proves nothing by itself. */
+    | "attachment";
+
+  /** Supply the candidate that the check examined. */
+  readonly candidate: Request["candidate"];
+
+  /** Supply the identifier of the tool that ran the check. */
+  readonly tool: string;
+
+  /** Supply the digest of the check definition in force when the output was produced. */
+  readonly definition: string;
+};
+
+/** Accept an evaluation without `verified`, so that no caller can vouch for its own reports. */
+const UnverifiedEvaluation = S.Struct({
+  /** Specify the candidate that observations must match to influence verdicts. */
+  candidate: Evaluation.fields.candidate,
+
+  /** Supply at least one criterion and use distinct criterion identifiers. */
+  criteria: Evaluation.fields.criteria,
+
+  /** Supply zero or more trial observations from the evaluation harness. */
+  records: Evaluation.fields.records,
+});
+
+/** Reject malformed evidence and any undeclared field, including a supplied `verified`. */
+const decodeUnverified = S.decodeUnknownSync(UnverifiedEvaluation, {
+  onExcessProperty: "error",
+});
+
+/** Reduce an import to the owner and digest that an observation names as its report. */
+function reportIdentity({ ownerId, digest }: ImportedOutput) {
+  return {
+    ownerId,
+    digest,
+  };
+}
+
+/** List the reports that this criterion's present check produced for the candidate. */
+function currentReports(
+  plan: Plan,
+  candidate: Request["candidate"],
+  definition: string | undefined,
+  imports: readonly ImportedOutput[],
+): Request["verified"] {
+  // Without a present definition, nothing shows that a stored report is still current.
+  if (definition === undefined) {
+    return [];
+  }
+
+  /** Match the import's role, tool, definition and candidate to this criterion's check. */
+  function isCurrentReport(output: ImportedOutput) {
+    return (
+      output.kind === "report" &&
+      output.tool === plan.tool &&
+      output.definition === definition &&
+      isDeepStrictEqual(output.candidate, candidate)
+    );
+  }
+
+  return imports.filter(isCurrentReport).map(reportIdentity);
+}
+
+/**
+ * Recompute each verdict, counting an import only for the check that produced it.
+ * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
+ * @param definitions Digest of the present check definition for each criterion identifier.
+ * @param imports Outputs whose bytes are stored under their owner and digest.
+ * @returns The same frozen result as evaluate.
+ */
+export function evaluateImports(
+  input: unknown,
+  definitions: ReadonlyMap<string, string>,
+  imports: readonly ImportedOutput[],
+): ReturnType<typeof evaluate> {
+  const request = decodeUnverified(input);
+
+  // One shared list would let a report of one criterion support another with the same bytes.
+  /** Select this criterion's own reports. */
+  function importedReports(plan: Plan) {
+    return currentReports(plan, request.candidate, definitions.get(plan.id), imports);
+  }
+
+  return judge(request, importedReports);
 }

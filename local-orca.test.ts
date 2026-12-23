@@ -1,13 +1,28 @@
 import { fixtureGit } from "./workspace/git-fixture.ts";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { Effect, Schema as S, Struct } from "effect";
+import { OpenCode, type OpenCodeClient } from "@opencode/client";
+import { Effect, Result, Schema as S, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import type { Connection } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
 import { Plan, Receipt } from "./api/operations.ts";
-import { orca, orcaTerminal } from "./api/orca-fixture.ts";
+import { orca, orcaOutput, orcaTerminal } from "./api/orca-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
+import { sha256 } from "./digest.ts";
+import { evaluateImports } from "./evaluation/evidence.ts";
+import { createRegistry, recallBinding, resolveBinding, type Place } from "./runtime/adapters.ts";
+import {
+  openCodeOutputs,
+  orcaOutputs,
+  outputContract,
+  type NativeBytes,
+  type OutputReader,
+} from "./runtime/native-output.ts";
+import type { Scenario as ModelScenario } from "./runtime/service-fixture.ts";
+import { startExecution } from "./state/postgres.ts";
+import { allowTestStart } from "./state/start-fixture.ts";
 import {
   approverClient,
   operatorClient,
@@ -21,7 +36,14 @@ import { migrateOperations } from "./runtime/operations.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { fixture } from "./runtime/service-fixture.ts";
 import { migrate } from "./state/migrations.ts";
-import { setReader, storeArtifact, type Reference } from "./state/postgres-artifacts.ts";
+import {
+  importArtifact,
+  readImport,
+  setReader,
+  storeArtifact,
+  type ImportRecord,
+  type Reference,
+} from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 import { migrateGuided } from "./state/postgres-guided.ts";
 
@@ -840,9 +862,947 @@ const handoff = Effect.fn(function* (service: Service, ownership: Ownership) {
   expectServiceCount(service.calls(), 1);
 });
 
+/** Both producers use this relative name, so only the root tells their files apart. */
+const reportName = "report.json";
+
+/** Each producer writes its own check report. Only the Orca check passed. */
+const reports = {
+  opencode: '{"status":"failed","source":"opencode"}\n',
+  orca: '{"status":"passed","source":"orca"}\n',
+};
+
+/** Describe the check whose two reports are imported. */
+const candidate = {
+  project: owner.projectId,
+  revision: "snapshot-1",
+  inputs: "a".repeat(64),
+};
+
+/** Name the tool that both criteria require. */
+const checkTool = "fixture-check";
+
+/** Name the client that reads what the owner imported. */
+const colleague = {
+  projectId: owner.projectId,
+  actorId: initial.approverId,
+};
+
+/** A request offers the write tool when one of its tools carries that name. */
+const WriteOffer = S.Struct({
+  /** Receive the description of one offered function. */
+  function: S.Struct({
+    /** Only the write tool matches. */
+    name: S.Literal("write"),
+  }),
+});
+
+/** Check one tool against the offer of the write tool. */
+const matchesWriteOffer = S.is(WriteOffer);
+
+/** Recognize the offer among tools of any shape. */
+function isWriteOffer(tool: unknown) {
+  return matchesWriteOffer(tool);
+}
+
+/** Read the tools of a model request. A title request carries none. */
+const decodeModelRequest = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** Receive the offered tools, if the request has any. */
+      tools: S.optional(S.Array(S.Unknown)),
+    }),
+  ),
+);
+
+/** Let the model write one file with the first request that allows it, under open permissions. */
+function writingModel(path: string, content: string): ModelScenario {
+  let written = false;
+
+  /** Keep the configuration outside the project, which the test turns into a repository. */
+  function configureWriter(home: string, directory: string, model: object) {
+    const config = join(home, "config", "opencode");
+
+    mkdirSync(config, {
+      recursive: true,
+    });
+
+    const settings = {
+      ...model,
+      permissions: [
+        {
+          action: "*",
+          resource: "*",
+          effect: "allow",
+        },
+      ],
+    };
+
+    writeFileSync(join(config, "opencode.jsonc"), JSON.stringify(settings));
+
+    return directory;
+  }
+
+  /** Detect the write tool among the offered tools. */
+  function offersWrite(body: string) {
+    return decodeModelRequest(body).tools?.some(isWriteOffer) ?? false;
+  }
+
+  /** The model still owes its one write, and this request offers the tool. */
+  function shouldWrite(body: string) {
+    return !written && offersWrite(body);
+  }
+
+  /** Call the tool once and end every other turn with text. */
+  function writeOnce(body: string) {
+    if (!shouldWrite(body)) {
+      return undefined;
+    }
+
+    written = true;
+
+    return {
+      name: "write",
+      arguments: JSON.stringify({
+        path,
+        content,
+      }),
+    };
+  }
+
+  return {
+    setup: configureWriter,
+    respond: writeOnce,
+  };
+}
+
+/** Make the project a repository with an Orca worktree and a third directory holding a decoy. */
+function prepareRoots(project: string) {
+  const home = dirname(project);
+
+  fixtureGit(home, project, "init", "-q");
+
+  fixtureGit(
+    home,
+    project,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "fixture",
+  );
+
+  const worktree = join(home, "linked");
+
+  git(project, "add", "-q", "--detach", worktree);
+
+  const decoy = join(home, "decoy");
+
+  mkdirSync(decoy);
+
+  writeFileSync(join(decoy, reportName), '{"status":"passed","source":"decoy"}\n');
+
+  return {
+    project,
+    worktree,
+    decoy,
+  };
+}
+
+/** Receive the project directory, the Orca worktree and the decoy directory. */
+type Roots = ReturnType<typeof prepareRoots>;
+
+/** Describe one file as its producer claims it, with the place where its reader may look. */
+type ProducedOutput = {
+  /** Select the reader and name the producer. */
+  readonly adapter: "opencode" | "orca";
+
+  /** Identify the one operation that imports this file. */
+  readonly operationId: string;
+
+  /** Supply the directory and lease that the reader is bound to. */
+  readonly place: Place;
+
+  /** Carry the producer's unverified statement about its file. */
+  readonly claim: {
+    /** Name the file relative to the producer's directory. */
+    readonly path: string;
+
+    /** State the number of bytes written. */
+    readonly size: number;
+
+    /** State the SHA-256 hex digest of those bytes. */
+    readonly digest: string;
+
+    /** State the media type of the file. */
+    readonly type: string;
+  };
+};
+
+/** A finished write call that OpenCode recorded with its whole input. */
+const CompletedWrite = S.Struct({
+  /** The content item is a tool call. */
+  type: S.Literal("tool"),
+
+  /** The called tool is the write tool. */
+  name: S.Literal("write"),
+
+  /** Receive what the session recorded about the call. */
+  state: S.Struct({
+    /** The call finished successfully. */
+    status: S.Literal("completed"),
+
+    /** Receive the arguments of the call. */
+    input: S.Struct({
+      /** Receive the path of the written file. */
+      path: S.String,
+
+      /** Receive the complete text of the written file. */
+      content: S.String,
+    }),
+
+    /** Receive the facts about the recorded call. */
+    metadata: S.Struct({
+      /** The session kept the whole call. */
+      truncated: S.Literal(false),
+    }),
+  }),
+});
+
+/** Check one content item against the completed write. */
+const matchesCompletedWrite = S.is(CompletedWrite);
+
+/** Recognize a completed, untruncated write. */
+function isCompletedWrite(item: unknown): item is typeof CompletedWrite.Type {
+  return matchesCompletedWrite(item);
+}
+
+/** Check one message against the shape of an assistant reply. */
+const matchesAssistant = S.is(
+  S.Struct({
+    /** The message is an assistant reply. */
+    type: S.Literal("assistant"),
+
+    /** Receive the parts of the reply. */
+    content: S.Array(S.Unknown),
+  }),
+);
+
+/** Take the content of an assistant message and nothing from any other. */
+function assistantContent(message: unknown): readonly unknown[] {
+  return matchesAssistant(message) ? message.content : [];
+}
+
+/** Check one message against the idle marker. */
+const matchesIdle = S.is(
+  S.Struct({
+    /** The message ends a turn. */
+    type: S.Literal("idle"),
+  }),
+);
+
+/** Recognize the message that ends a turn. */
+function isIdle(message: unknown) {
+  return matchesIdle(message);
+}
+
+/** The newest idle message reports a successful turn. */
+function expectSucceededTurn(messages: readonly unknown[]) {
+  expect(messages.find(isIdle)).toMatchObject({
+    outcome: "succeeded",
+  });
+}
+
+/** Collect the completed writes of every assistant message. */
+function completedWrites(messages: readonly unknown[]) {
+  return messages.flatMap(assistantContent).filter(isCompletedWrite);
+}
+
+/** Return the only completed write, or throw if there is none or more than one. */
+function onlyWrite(messages: readonly unknown[]) {
+  const writes = completedWrites(messages);
+
+  const [write] = writes;
+
+  if (!write) {
+    throw Error("Expected a completed write");
+  }
+
+  if (writes.length > 1) {
+    throw Error("Expected only one completed write");
+  }
+
+  return write;
+}
+
+/** Claim the one recorded write from its input, without opening the file. */
+function claimRecordedWrite(messages: readonly unknown[]) {
+  const { path, content } = onlyWrite(messages).state.input;
+
+  const bytes = Buffer.from(content);
+
+  return {
+    path,
+    size: bytes.byteLength,
+    digest: sha256(bytes),
+    type: "application/json",
+  };
+}
+
+/** Create a session in the project and remove it when the scope closes. */
+function openSession(client: OpenCodeClient, service: Service) {
+  /** Ask the service for a session with the fixture model. */
+  function createSession() {
+    return client.session.create({
+      location: {
+        directory: service.options.directory,
+      },
+      model: service.options.model,
+    });
+  }
+
+  /** Remove the session natively. */
+  function removeSession({ id }: Awaited<ReturnType<typeof createSession>>) {
+    /** Send the removal request. */
+    function requestRemoval() {
+      return client.session.remove({
+        sessionID: id,
+      });
+    }
+
+    return Effect.promise(requestRemoval);
+  }
+
+  return Effect.acquireRelease(Effect.promise(createSession), removeSession);
+}
+
+/** Prompt the session, wait until it is idle and return its messages, newest first. */
+async function runTurn(client: OpenCodeClient, sessionID: string) {
+  await client.session.prompt({
+    sessionID,
+    text: "Write the check report.",
+  });
+
+  await client.experimental.session.wait(
+    {
+      sessionID,
+    },
+    {
+      signal: AbortSignal.timeout(60000),
+    },
+  );
+
+  const page = await client.message.list({
+    sessionID,
+  });
+
+  return page.data;
+}
+
+/** Let a real OpenCode session write its report and claim it from the session's own record. */
+function produceWithOpenCode(service: Service, roots: Roots) {
+  /** Keep the session open for the caller's scope. */
+  function* writeThroughSession() {
+    const client = OpenCode.make({
+      baseUrl: service.options.baseUrl,
+      headers: service.options.headers,
+      fetch,
+    });
+
+    const session = yield* openSession(client, service);
+
+    /** Run the one turn of this session. */
+    function runWritingTurn() {
+      return runTurn(client, session.id);
+    }
+
+    const messages = yield* Effect.promise(runWritingTurn);
+
+    expectSucceededTurn(messages);
+
+    return {
+      adapter: "opencode",
+      operationId: "OP-opencode",
+      place: {
+        directory: roots.project,
+        workspace: "lease-opencode",
+      },
+      claim: claimRecordedWrite(messages),
+    } satisfies ProducedOutput;
+  }
+
+  return Effect.gen(writeThroughSession);
+}
+
+/** Orca's own process works in the worktree that the test registered. */
+function expectReportedRoot(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Let a process in a real Orca terminal write its report and claim it. */
+function produceWithOrca(roots: Roots) {
+  /** Keep the terminal open for the caller's scope. */
+  function* writeThroughTerminal() {
+    const runtime = yield* orca(roots.project);
+
+    const produced = yield* orcaOutput(runtime, roots.worktree, {
+      path: reportName,
+      content: reports.orca,
+      type: "application/json",
+    });
+
+    expectReportedRoot(produced.root, roots.worktree);
+
+    return {
+      adapter: "orca",
+      operationId: "OP-orca",
+      place: {
+        directory: produced.root,
+        workspace: "lease-orca",
+      },
+      claim: produced.claim,
+    } satisfies ProducedOutput;
+  }
+
+  return Effect.gen(writeThroughTerminal);
+}
+
+/** Select the producer's reader for this place from the one shared registry. */
+function boundReader(adapter: string, place: Place): OutputReader {
+  const registry = Result.getOrThrow(createRegistry([openCodeOutputs, orcaOutputs]));
+
+  const binding = Result.getOrThrow(
+    resolveBinding(
+      registry,
+      {
+        stage: "collect",
+        contract: outputContract,
+        explicit: {
+          adapter,
+          from: ["stages.collect.adapter"],
+        },
+        required: ["readOutput"],
+        optional: [],
+      },
+      place,
+    ),
+  );
+
+  return Result.getOrThrow(recallBinding(registry, binding, place)).implementation;
+}
+
+/** Name the criterion and the present definition of one producer's check. */
+function checkOf(adapter: string) {
+  const criterion = adapter + "-check";
+
+  return {
+    criterion,
+    definition: sha256(Buffer.from(criterion + " v1")),
+  };
+}
+
+/** Record the producer's claim together with the check it belongs to. */
+function importRecord({ adapter, operationId, claim }: ProducedOutput): ImportRecord {
+  return {
+    operationId,
+    runId: target.runId,
+    executionId: target.executionId,
+    attemptId: "ATTEMPT-one",
+    candidate,
+    tool: checkTool,
+    definition: checkOf(adapter).definition,
+    kind: "report",
+    producer: adapter,
+    host: "local-host",
+    type: "application/json",
+    size: claim.size,
+    digest: claim.digest,
+  };
+}
+
+/** Hand over the bytes that a reader verified. */
+function verifiedBytes({ bytes }: NativeBytes) {
+  return bytes;
+}
+
+/** Read the claimed file with the reader that the adapter binds to this place. */
+function loadClaimed({ adapter, claim }: ProducedOutput, place: Place) {
+  const reader = boundReader(adapter, place);
+
+  return reader.read(place, claim).pipe(Effect.map(verifiedBytes));
+}
+
+/** Import one claimed file through its reader, looking in the given directory. */
+function importOutput(output: ProducedOutput, directory = output.place.directory) {
+  const place = {
+    directory,
+    workspace: output.place.workspace,
+  };
+
+  const load = loadClaimed(output, place);
+
+  return importArtifact(owner, importRecord(output), load, 0, Effect.succeed(true));
+}
+
+/** Count the import records and stored objects of the whole database. */
+function storedCounts() {
+  /** Query both tables in one statement. */
+  function* countRows() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select (select count(*)::int from tessera_imports) as imports,
+      (select count(*)::int from tessera_artifacts) as objects`;
+  }
+
+  return Effect.gen(countRows);
+}
+
+/** The reader refuses the decoy for the stated reason. */
+function expectRefusedDecoy(observed: unknown, reason: "Changed" | "Incomplete") {
+  expect(observed).toMatchObject({
+    _tag: "OutputRefused",
+    reason,
+  });
+}
+
+/** A refused read leaves neither a record nor bytes. */
+function expectNothingStored(observed: readonly SqlConnection.Row[]) {
+  expect(observed).toEqual([
+    {
+      imports: 0,
+      objects: 0,
+    },
+  ]);
+}
+
+/** Try the claim against the decoy directory and require that nothing was kept. */
+function refuseDecoy(output: ProducedOutput, decoy: string, reason: "Changed" | "Incomplete") {
+  /** Flip the refusal into the value and then inspect the tables. */
+  function* importFromDecoy() {
+    const failure = yield* Effect.flip(importOutput(output, decoy));
+
+    expectRefusedDecoy(failure, reason);
+
+    expectNothingStored(yield* storedCounts());
+  }
+
+  return Effect.gen(importFromDecoy);
+}
+
+/** Each reference names the owner and the digest of its producer's content. */
+function expectImportedReference(observed: Reference, content: string) {
+  expect(observed).toEqual({
+    ownerId: owner.actorId,
+    digest: sha256(Buffer.from(content)),
+  });
+}
+
+/** Produce both reports and import them. Closing the scope ends the session and the terminal. */
+function importFromProducers(service: Service, roots: Roots) {
+  /** Refuse the decoy before importing each output from its own root. */
+  function* produceAndImport() {
+    const fromOpenCode = yield* produceWithOpenCode(service, roots);
+
+    const fromOrca = yield* produceWithOrca(roots);
+
+    // The decoy is shorter than OpenCode's report and longer than Orca's.
+    yield* refuseDecoy(fromOpenCode, roots.decoy, "Incomplete");
+
+    yield* refuseDecoy(fromOrca, roots.decoy, "Changed");
+
+    const openCodeImport = {
+      record: importRecord(fromOpenCode),
+      reference: yield* importOutput(fromOpenCode),
+    };
+
+    const orcaImport = {
+      record: importRecord(fromOrca),
+      reference: yield* importOutput(fromOrca),
+    };
+
+    expectImportedReference(openCodeImport.reference, reports.opencode);
+
+    expectImportedReference(orcaImport.reference, reports.orca);
+
+    return {
+      openCode: openCodeImport,
+      orca: orcaImport,
+    };
+  }
+
+  return Effect.scoped(Effect.gen(produceAndImport));
+}
+
+/** Receive the record and reference of one completed import. */
+type Imported = Effect.Success<ReturnType<typeof importFromProducers>>["orca"];
+
+/** Delete both native files, so that only Tessera still holds their bytes. */
+function removeNativeFiles({ project, worktree }: Roots) {
+  for (const root of [project, worktree]) {
+    rmSync(join(root, reportName));
+  }
+}
+
+/** Allow every request of the reading actor. */
+function allowColleague() {
+  return true;
+}
+
+/** The reading actor launches nothing. */
+function prepareNothing() {
+  return Effect.succeed(undefined);
+}
+
+/** Open a server for the actor who did not import the outputs. */
+function serveColleague(service: Service) {
+  /** Register the reviewer's host and listen for both clients. */
+  function* listenForColleague() {
+    /** Register the reviewer against the fixture service. */
+    function openReviewerHost() {
+      return approverClient(service.options);
+    }
+
+    const guided = yield* Effect.promise(openReviewerHost);
+
+    const { server } = yield* listen({
+      ...colleague,
+      allow: allowColleague,
+      prepare: prepareNothing,
+      guided,
+    });
+
+    return {
+      server,
+      actorId: colleague.actorId,
+    };
+  }
+
+  return Effect.gen(listenForColleague);
+}
+
+/** Request one reference through a new client and release the client afterwards. */
+function requestEvidence(app: App, roots: Roots, actor: Actor, reference: Reference) {
+  /** Connect in the Orca worktree and ask once. */
+  function* askThroughClient() {
+    const client = yield* connect(app, roots.project, roots.worktree, actor);
+
+    return yield* client.evidence(reference);
+  }
+
+  return Effect.scoped(Effect.gen(askThroughClient));
+}
+
+/** The client is told that the evidence does not exist. */
+function expectMissingEvidence(observed: unknown) {
+  expect(observed).toEqual({
+    error: "missing",
+  });
+}
+
+/** The client receives exactly the bytes that the other producer wrote. */
+function expectWrittenBytes(observed: unknown, reference: Reference, content: string) {
+  expect(observed).toEqual({
+    ...reference,
+    base64: Buffer.from(content).toString("base64"),
+  });
+}
+
+/** Read the record of an import as the other actor. */
+function readAsColleague({ record }: Imported) {
+  const key = {
+    ownerId: owner.actorId,
+    operationId: record.operationId,
+  };
+
+  return readImport(colleague, key, Effect.succeed(true));
+}
+
+/** The stored record names the producer, tool, candidate and definition of its origin. */
+function expectOrigin(observed: object, { record }: Imported) {
+  expect(observed).toEqual({
+    ...record,
+    ownerId: owner.actorId,
+  });
+}
+
+/** Receive the bytes that a client returned for a granted reference. */
+const decodeEvidenceReply = S.decodeUnknownSync(
+  S.Struct({
+    /** Receive the content in Base64. */
+    base64: S.String,
+  }),
+);
+
+/** Receive the status that a check report states about itself. */
+const decodeReport = S.decodeUnknownSync(
+  S.fromJsonString(
+    S.Struct({
+      /** Receive the outcome of the check. */
+      status: S.Literals(["passed", "failed"]),
+    }),
+  ),
+);
+
+/** Deny the other actor, grant the read, and return the record and bytes that actor then sees. */
+function exchangeRead(app: App, roots: Roots, actor: Actor, imported: Imported, content: string) {
+  const { reference } = imported;
+
+  /** Observe the same reference through one client before and after the grant. */
+  function* readAcrossGrant() {
+    const client = yield* connect(app, roots.project, roots.worktree, actor);
+
+    expectMissingEvidence(yield* client.evidence(reference));
+
+    yield* setReader(owner, reference.digest, actor.actorId, true);
+
+    const reply = yield* client.evidence(reference);
+
+    expectWrittenBytes(reply, reference, content);
+
+    const stored = yield* readAsColleague(imported);
+
+    expectOrigin(stored, imported);
+
+    const { base64 } = decodeEvidenceReply(reply);
+
+    return {
+      stored,
+      report: decodeReport(Buffer.from(base64, "base64").toString("utf8")),
+    };
+  }
+
+  // Close this client here, so that the check after revocation has to connect again.
+  return Effect.scoped(Effect.gen(readAcrossGrant));
+}
+
+/** Receive an import record with the report read back from its bytes. */
+type ReadBack = Effect.Success<ReturnType<typeof exchangeRead>>;
+
+/** Require one trial of the producer's own check. */
+function criterionOf({ stored }: ReadBack) {
+  return {
+    id: checkOf(stored.producer).criterion,
+    tool: checkTool,
+    trials: ["unit"],
+    metric: null,
+  };
+}
+
+/** Observe the status that the read bytes state, citing the stored report. */
+function observationOf({ stored, report }: ReadBack) {
+  return {
+    candidate: stored.candidate,
+    criterion: checkOf(stored.producer).criterion,
+    tool: stored.tool,
+    trial: "unit",
+    observation: stored.operationId,
+    source: "fresh",
+    command: ["check"],
+    operation: "completed",
+    check: report.status,
+    failures: [],
+    measurement: null,
+    report: {
+      ownerId: stored.ownerId,
+      digest: stored.digest,
+    },
+  };
+}
+
+/** Pair each criterion with the definition of its check at the given version. */
+function definitionsAt(reads: readonly ReadBack[], version: "present" | "changed") {
+  /** Change the digest only for the changed version. */
+  function definitionEntry({ stored }: ReadBack): [string, string] {
+    const { criterion, definition } = checkOf(stored.producer);
+
+    return [criterion, version === "present" ? definition : sha256(Buffer.from(definition))];
+  }
+
+  return new Map(reads.map(definitionEntry));
+}
+
+/** Select the imported output of one read. */
+function storedOutput({ stored }: ReadBack) {
+  return stored;
+}
+
+/** Evaluate the imported reports against the definitions at the given version. */
+function evaluateReads(reads: readonly ReadBack[], version: "present" | "changed") {
+  return evaluateImports(
+    {
+      candidate,
+      criteria: reads.map(criterionOf),
+      records: reads.map(observationOf),
+    },
+    definitionsAt(reads, version),
+    reads.map(storedOutput),
+  );
+}
+
+/** Return the status of each criterion in the evaluation of the reads. */
+function judgeReports(reads: readonly ReadBack[], version: "present" | "changed") {
+  const { verdicts } = evaluateReads(reads, version);
+
+  /** Keep the status alone. */
+  function statusOf({ status }: (typeof verdicts)[number]) {
+    return status;
+  }
+
+  return verdicts.map(statusOf);
+}
+
+/** The verdicts follow the report contents in the order OpenCode, then Orca. */
+function expectStatuses(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** Reading an ungranted import fails like reading a missing one. */
+function expectUnavailableImport(observed: unknown) {
+  expect(observed).toMatchObject({
+    _tag: "EvidenceUnavailable",
+  });
+}
+
+/** Withdraw the grant and require both a new client and the record read to refuse. */
+function withdrawRead(app: App, roots: Roots, actor: Actor, imported: Imported) {
+  const { reference } = imported;
+
+  /** Revoke first, then ask through each path. */
+  function* readAfterRevocation() {
+    yield* setReader(owner, reference.digest, actor.actorId, false);
+
+    expectMissingEvidence(yield* requestEvidence(app, roots, actor, reference));
+
+    expectUnavailableImport(yield* Effect.flip(readAsColleague(imported)));
+  }
+
+  return Effect.gen(readAfterRevocation);
+}
+
+/** Write identical bytes into one producer's root and describe them as that producer's output. */
+function writeSharedOutput(adapter: ProducedOutput["adapter"], directory: string) {
+  const path = "shared.json";
+
+  const bytes = Buffer.from('{"status":"passed","source":"shared"}\n');
+
+  writeFileSync(join(directory, path), bytes);
+
+  return {
+    adapter,
+    operationId: "OP-shared-" + adapter,
+    place: {
+      directory,
+      workspace: "lease-" + adapter,
+    },
+    claim: {
+      path,
+      size: bytes.byteLength,
+      digest: sha256(bytes),
+      type: "application/json",
+    },
+  } satisfies ProducedOutput;
+}
+
+/** Equal bytes share a digest. */
+function expectSameDigest(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Each of the two records keeps its own producer. */
+function expectProducers(observed: readonly string[]) {
+  expect(observed).toEqual(["opencode", "orca"]);
+}
+
+/** Import identical bytes through both readers and check that the records stay apart. */
+function importSharedBytes({ project, worktree }: Roots) {
+  /** Import under two operations and read both records as their owner. */
+  function* importTwice() {
+    const first = writeSharedOutput("opencode", project);
+
+    const second = writeSharedOutput("orca", worktree);
+
+    const firstReference = yield* importOutput(first);
+
+    const secondReference = yield* importOutput(second);
+
+    expectSameDigest(secondReference.digest, firstReference.digest);
+
+    const firstKey = {
+      ownerId: owner.actorId,
+      operationId: first.operationId,
+    };
+
+    const secondKey = {
+      ownerId: owner.actorId,
+      operationId: second.operationId,
+    };
+
+    const firstRecord = yield* readImport(owner, firstKey, Effect.succeed(true));
+
+    const secondRecord = yield* readImport(owner, secondKey, Effect.succeed(true));
+
+    expectProducers([firstRecord.producer, secondRecord.producer]);
+  }
+
+  return Effect.gen(importTwice);
+}
+
+/** Import real outputs of both clients and give each to the other once the producers are gone. */
+function exchangeImports(service: Service) {
+  /** Put the named steps in order. */
+  function* runExchange() {
+    yield* migrate;
+
+    yield* migrateOperations;
+
+    yield* migrateGuided;
+
+    /** Authorize the one execution that the import records belong to. */
+    function authorizeExecution() {
+      return allowTestStart(initial.command);
+    }
+
+    yield* startExecution(initial.command, authorizeExecution);
+
+    const roots = prepareRoots(service.options.directory);
+
+    const imported = yield* importFromProducers(service, roots);
+
+    removeNativeFiles(roots);
+
+    const actor = yield* serveColleague(service);
+
+    const orcaRead = yield* exchangeRead("OpenCode", roots, actor, imported.orca, reports.orca);
+
+    const openCodeRead = yield* exchangeRead(
+      "Orca",
+      roots,
+      actor,
+      imported.openCode,
+      reports.opencode,
+    );
+
+    const reads = [openCodeRead, orcaRead];
+
+    expectStatuses(judgeReports(reads, "present"), ["failed", "passed"]);
+
+    expectStatuses(judgeReports(reads, "changed"), ["inconclusive", "inconclusive"]);
+
+    yield* withdrawRead("OpenCode", roots, actor, imported.orca);
+
+    yield* withdrawRead("Orca", roots, actor, imported.openCode);
+
+    yield* importSharedBytes(roots);
+  }
+
+  return Effect.gen(runExchange);
+}
+
 postgresSuite(
   "Orca client handoff",
-  /** Orca and OpenCode share one dispatch across handoffs for both worktree ownership modes. */
+  /** Orca and OpenCode share one dispatch in both worktree modes and exchange imported outputs. */
   function switchClientsDuringExecution({ database }) {
     for (const ownership of ["managed", "external"] as const) {
       test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
@@ -860,5 +1820,21 @@ postgresSuite(
         180000,
       );
     }
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "import OpenCode and Orca outputs and read each from the other client",
+
+      /** Start the service fixture with a model that writes OpenCode's report. */
+      function startImportFixture() {
+        return fixture(
+          /** Run the exchange against the test database using the supplied service. */
+          async function runDatabaseImport(service) {
+            await database().runPromise(Effect.scoped(exchangeImports(service)));
+          },
+          writingModel(reportName, reports.opencode),
+        );
+      },
+      180000,
+    );
   },
 );

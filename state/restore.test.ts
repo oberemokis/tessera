@@ -118,6 +118,13 @@ const changeSchema = Effect.gen(function* () {
   yield* sql`update tessera_migrations set name='other' where migration_id=3`;
 });
 
+/** Leave a copy whose history ends before the migration for imported outputs. */
+function* loseImportsMigration() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`delete from tessera_migrations where migration_id=6`;
+}
+
 /** Create a service-specific observer for locating sessions and reconciling submitted prompts. */
 function observer(service: Options) {
   return (
@@ -806,8 +813,9 @@ postgresSuite(
 
         await restore(backup());
 
-        expectOnlyClientCommandsMigration(await database().runPromise(migrate), [
+        expectRemainingMigrations(await database().runPromise(migrate), [
           [5, "client_commands"],
+          [6, "imports"],
         ]);
 
         expectOriginalArtifactBytes(
@@ -820,8 +828,8 @@ postgresSuite(
       30000,
     );
 
-    /** The restored store applies only migration 5 for client commands. */
-    function expectOnlyClientCommandsMigration(observed: unknown, expected: unknown) {
+    /** The restored store applies only the migrations for client commands and imports. */
+    function expectRemainingMigrations(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -1254,6 +1262,7 @@ postgresSuite(
               [changeVersion, "workflow"],
               [changeEngine, "schema"],
               [changeSchema, "schema"],
+              [Effect.gen(loseImportsMigration), "schema"],
             ] as const) {
               await restore(after);
 

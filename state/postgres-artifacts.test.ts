@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { Effect, Result } from "effect";
+import { Data, Deferred, Effect, Fiber, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
+import { append, migrateContinuity } from "../memory/continuity.ts";
 import { migrate } from "./migrations.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import { startExecution } from "./postgres.ts";
@@ -11,6 +12,10 @@ import {
   readArtifact,
   collectArtifacts,
   setReader,
+  importArtifact,
+  readImport,
+  type ImportRecord,
+  type ImportRefused,
   type Reference,
 } from "./postgres-artifacts.ts";
 
@@ -32,6 +37,66 @@ const ref = {
   ownerId: owner.actorId,
   digest,
 };
+
+const colleague = {
+  ...owner,
+  actorId: "ACTOR-third",
+};
+
+const output = Buffer.from("two tests passed\n");
+
+const otherOutput = Buffer.from("two tests failed\n");
+
+const outputDigest = createHash("sha256").update(output).digest("hex");
+
+const otherDigest = createHash("sha256").update(otherOutput).digest("hex");
+
+const outputRef = {
+  ownerId: owner.actorId,
+  digest: outputDigest,
+};
+
+const imported: ImportRecord = {
+  operationId: "OP-check",
+  runId: "RUN-a",
+  executionId: "EXEC-0",
+  attemptId: "ATTEMPT-1",
+  candidate: {
+    project: "project",
+    revision: "snapshot-4",
+    inputs: "a".repeat(64),
+  },
+  tool: "vitest",
+  definition: "d".repeat(64),
+  kind: "report",
+  producer: "opencode",
+  host: "host-a",
+  type: "text/plain",
+  size: output.byteLength,
+  digest: outputDigest,
+};
+
+const allowedEntry = {
+  project_id: owner.projectId,
+  actor_id: owner.actorId,
+  action: "write.import",
+  result: "allowed",
+};
+
+const deniedEntry = {
+  ...allowedEntry,
+  result: "denied",
+  target: "redacted",
+  policy: "redacted",
+};
+
+/** Stand for the failure of the source that delivers an output. */
+class SourceLost extends Data.TaggedError("SourceLost") {}
+
+/** Allow every private history write of the handoff. */
+function allowHistory() {
+  return true;
+}
 
 postgresSuite(
   "protected evidence",
@@ -469,6 +534,867 @@ postgresSuite(
           expect(observedRemoved).toEqual(expectedRemoved);
           expect(observedDenied).toMatchObject(expectedFailure);
         }
+      },
+    );
+
+    describe(
+      "imported outputs",
+      /** Store each output once per operation, with its origin, under the owner's control. */
+      function storeImportedOutputs() {
+        beforeEach(
+          /** Start the execution that every import record names. */
+          async function startImportingExecution() {
+            await database().runPromise(start([]));
+          },
+        );
+
+        /** Run one import for the owner and keep its typed outcome. */
+        function attempt<E>(
+          record: ImportRecord,
+          load: Effect.Effect<Uint8Array, E>,
+          permit = Effect.succeed(true),
+          seconds = 3600,
+        ) {
+          return database().runPromise(
+            Effect.result(importArtifact(owner, record, load, seconds, permit)),
+          );
+        }
+
+        /** Import a record with bytes that are loaded without a fault. */
+        function importOutput(record = imported, content = output, seconds = 3600) {
+          return attempt(record, Effect.succeed(content), Effect.succeed(true), seconds);
+        }
+
+        /** Read one of the owner's import records, by default as the owner. */
+        function readRecord(who = owner, operationId = imported.operationId, allowed = true) {
+          const key = {
+            ownerId: owner.actorId,
+            operationId,
+          };
+
+          return database().runPromise(
+            Effect.result(readImport(who, key, Effect.succeed(allowed))),
+          );
+        }
+
+        /** Count the stored objects. */
+        async function objects() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          return database().runPromise(sql`select count(*)::int as objects from tessera_artifacts`);
+        }
+
+        /** Count the import records together with the stored objects. */
+        async function stored() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          return database().runPromise(sql`select
+            (select count(*)::int from tessera_imports) as imports,
+            (select count(*)::int from tessera_artifacts) as objects`);
+        }
+
+        /** List the import decisions in the order they were recorded. */
+        async function audit() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          return database().runPromise(
+            sql`select * from tessera_audit where action='write.import' order by id`,
+          );
+        }
+
+        /** An import succeeds with exactly this owner and digest. */
+        function expectImported(observed: unknown, expected: object) {
+          expect(observed).toMatchObject({
+            _tag: "Success",
+            success: expected,
+          });
+        }
+
+        /** An operation fails with these fields of its typed error. */
+        function expectFailure(observed: unknown, expected: object) {
+          expect(observed).toMatchObject({
+            _tag: "Failure",
+            failure: expected,
+          });
+        }
+
+        /** An import is refused for this reason. */
+        function expectRefused(observed: unknown, reason: ImportRefused["reason"]) {
+          expectFailure(observed, {
+            _tag: "ImportRefused",
+            reason,
+          });
+        }
+
+        /** A read returns exactly the record and its owner. */
+        function expectRecord(observed: unknown, expected: object) {
+          expect(observed).toMatchObject({
+            _tag: "Success",
+          });
+
+          expect(observed).toHaveProperty("success", expected);
+        }
+
+        /** The stored rows or counts are exactly these. */
+        function expectRows(observed: unknown, expected: readonly object[]) {
+          expect(observed).toEqual(expected);
+        }
+
+        /** The audit holds exactly these decisions, each with at least the named fields. */
+        function expectAudit(observed: unknown, expected: readonly object[]) {
+          expect(observed).toMatchObject(expected);
+        }
+
+        /** No denial mentions any of the private values. */
+        function expectRedacted(observed: readonly object[], hidden: readonly string[]) {
+          /** Only denials must hide what was asked for. */
+          function isDenial(entry: object) {
+            return "result" in entry && entry.result === "denied";
+          }
+
+          /** Write a sequence number as text, because JSON has no large integers. */
+          function writeSequence(_key: string, value: unknown) {
+            return typeof value === "bigint" ? String(value) : value;
+          }
+
+          /** Join the denials into one text to search. */
+          function denialText() {
+            return JSON.stringify(observed.filter(isDenial), writeSequence);
+          }
+
+          const denials = denialText();
+
+          for (const value of hidden) {
+            expect(denials).not.toContain(value);
+          }
+        }
+
+        /** The load ran, or was asked for, exactly as described. */
+        function expectLoads(observed: unknown, expected: unknown) {
+          expect(observed).toBe(expected);
+        }
+
+        /** The owner reads exactly the imported bytes. */
+        function expectBytes(observed: Uint8Array, expected: Uint8Array) {
+          expect(Buffer.from(observed)).toEqual(expected);
+        }
+
+        /** Fork an import whose load stays open until released, and report whether it was reached. */
+        function* holdImport(record: ImportRecord) {
+          const loading = yield* Deferred.make<void>();
+
+          const release = yield* Deferred.make<void>();
+
+          /** Announce the load, then wait for the release before delivering the bytes. */
+          function* loadWhenReleased() {
+            yield* Deferred.succeed(loading, undefined);
+
+            yield* Deferred.await(release);
+
+            return output;
+          }
+
+          const fiber = yield* importArtifact(
+            owner,
+            record,
+            Effect.gen(loadWhenReleased),
+            3600,
+            Effect.succeed(true),
+          ).pipe(Effect.result, Effect.forkChild);
+
+          // An import that ends without loading must fail the test instead of hanging it.
+          const reached = yield* Effect.raceFirst(
+            Deferred.await(loading).pipe(Effect.as(true)),
+            Fiber.await(fiber).pipe(Effect.as(false)),
+          );
+
+          return {
+            fiber,
+            release,
+            reached,
+          };
+        }
+
+        /** Poll the database until one of its sessions waits for a lock. */
+        function* awaitLockWaiter() {
+          const sql = yield* SqlClient.SqlClient;
+
+          let waiting = 0;
+
+          while (waiting === 0) {
+            const rows = yield* sql`select 1 from pg_stat_activity
+              where datname=current_database() and wait_event_type='Lock'`;
+
+            waiting = rows.length;
+          }
+        }
+
+        /** Resolve once the competitor is blocked by a lock or has already ended. */
+        function blockedOrEnded<A, E>(competitor: Fiber.Fiber<A, E>) {
+          return Effect.raceFirst(
+            Effect.gen(awaitLockWaiter),
+            Fiber.await(competitor).pipe(Effect.asVoid),
+          );
+        }
+
+        test(
+          "returns the reference of an import and keeps its bytes and record readable",
+          /** An allowed import stores the bytes, the record and one audit entry. */
+          async function storeOneImport() {
+            expectImported(await importOutput(), outputRef);
+
+            expectBytes(await database().runPromise(readArtifact(owner, outputRef)), output);
+
+            expectRecord(await readRecord(), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectAudit(await audit(), [allowedEntry]);
+          },
+        );
+
+        test(
+          "leaves no row and no bytes when an import is interrupted before its commit",
+          /** The interrupted operation stays free for the same call. */
+          async function discardInterruptedImport() {
+            /** Interrupt the import while its load is still open. */
+            function* interruptHeldImport() {
+              const held = yield* holdImport(imported);
+
+              yield* Fiber.interrupt(held.fiber);
+
+              return held.reached;
+            }
+
+            expectLoads(await database().runPromise(Effect.gen(interruptHeldImport)), true);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectImported(await importOutput(), outputRef);
+          },
+        );
+
+        test(
+          "returns the same reference without loading when a committed import is repeated",
+          /** A caller that lost the answer repeats the call after reconnecting. */
+          async function repeatCommittedImport() {
+            expectImported(await importOutput(), outputRef);
+
+            await reconnect();
+
+            expectImported(await attempt(imported, Effect.fail("load ran")), outputRef);
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+          },
+        );
+
+        test.each<{
+          /** Name the differing fact in the case title. */
+          readonly fact: string;
+          /** Replace that fact of the stored record. */
+          readonly change: Partial<ImportRecord>;
+          /** Load bytes that fit the changed record. */
+          readonly content: Buffer<ArrayBuffer>;
+        }>([
+          {
+            fact: "digest",
+            change: {
+              digest: otherDigest,
+            },
+            content: otherOutput,
+          },
+          {
+            fact: "kind",
+            change: {
+              kind: "attachment",
+            },
+            content: output,
+          },
+          {
+            fact: "candidate",
+            change: {
+              candidate: {
+                ...imported.candidate,
+                revision: "snapshot-5",
+              },
+            },
+            content: output,
+          },
+          {
+            fact: "tool",
+            change: {
+              tool: "oxlint",
+            },
+            content: output,
+          },
+          {
+            fact: "definition",
+            change: {
+              definition: "e".repeat(64),
+            },
+            content: output,
+          },
+          {
+            fact: "attempt",
+            change: {
+              attemptId: "ATTEMPT-2",
+            },
+            content: output,
+          },
+        ])(
+          "refuses another $fact under the same operation as Conflict and keeps the first record",
+          /** One operation admits one record. */
+          async function refuseSecondRecord({ change, content }) {
+            expectImported(await importOutput(), outputRef);
+
+            const changed = {
+              ...imported,
+              ...change,
+            };
+
+            expectRefused(await importOutput(changed, content), "Conflict");
+
+            expectRecord(await readRecord(), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+
+            expectAudit(await audit(), [allowedEntry]);
+          },
+        );
+
+        test.each<{
+          /** Name the fault in the case title. */
+          readonly fault: string;
+          /** Deliver the faulty bytes or fail. */
+          readonly load: Effect.Effect<Uint8Array, SourceLost>;
+          /** Require these fields of the typed error. */
+          readonly failure: object;
+        }>([
+          {
+            fault: "a truncated file",
+            load: Effect.succeed(output.subarray(0, 4)),
+            failure: {
+              _tag: "ImportRefused",
+              reason: "Mismatch",
+            },
+          },
+          {
+            fault: "other bytes of equal length",
+            load: Effect.succeed(otherOutput),
+            failure: {
+              _tag: "ImportRefused",
+              reason: "Mismatch",
+            },
+          },
+          {
+            fault: "a failing load",
+            load: Effect.fail(new SourceLost()),
+            failure: {
+              _tag: "SourceLost",
+            },
+          },
+        ])(
+          "stores nothing for $fault and reports its typed failure",
+          /** The same operation succeeds once the source delivers the recorded bytes. */
+          async function discardFaultyLoad({ load, failure }) {
+            expectFailure(await attempt(imported, load), failure);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectAudit(await audit(), []);
+
+            expectImported(await importOutput(), outputRef);
+          },
+        );
+
+        /** Start a second import of the operation while the first one still loads. */
+        function* overlapImports(second: ImportRecord) {
+          const held = yield* holdImport(imported);
+
+          const rival = yield* importArtifact(
+            owner,
+            second,
+            Effect.succeed(output),
+            3600,
+            Effect.succeed(true),
+          ).pipe(Effect.result, Effect.forkChild);
+
+          yield* blockedOrEnded(rival);
+
+          yield* Deferred.succeed(held.release, undefined);
+
+          return {
+            first: yield* Fiber.join(held.fiber),
+            second: yield* Fiber.join(rival),
+          };
+        }
+
+        test(
+          "gives concurrent imports of one record the same reference and one row",
+          /** The competitor observes the committed import instead of storing its own. */
+          async function joinConcurrentImports() {
+            const observed = await database().runPromise(
+              Effect.gen(
+                /** Overlap two calls with equal records. */
+                function* overlapEqualRecords() {
+                  return yield* overlapImports(imported);
+                },
+              ),
+            );
+
+            expectImported(observed.first, outputRef);
+
+            expectImported(observed.second, outputRef);
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+          },
+        );
+
+        test(
+          "lets exactly one of two concurrent records of an operation succeed",
+          /** The other record is a conflict, whichever commits first. */
+          async function separateConcurrentRecords() {
+            const observed = await database().runPromise(
+              Effect.gen(
+                /** Overlap two calls whose records name different tools. */
+                function* overlapDifferentRecords() {
+                  return yield* overlapImports({
+                    ...imported,
+                    tool: "oxlint",
+                  });
+                },
+              ),
+            );
+
+            /** Name an outcome by its success or its refusal. */
+            function outcomeName(result: typeof observed.first) {
+              if (Result.isSuccess(result)) {
+                return "Success";
+              }
+
+              return "reason" in result.failure ? result.failure.reason : result.failure._tag;
+            }
+
+            /** One call succeeds and the other one conflicts, in either order. */
+            function expectOneWinner(names: unknown, expected: readonly string[]) {
+              expect(names).toEqual(expect.arrayContaining([...expected]));
+            }
+
+            expectOneWinner(
+              [outcomeName(observed.first), outcomeName(observed.second)],
+              ["Success", "Conflict"],
+            );
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+          },
+        );
+
+        test(
+          "shares one object between two operations while keeping each provenance",
+          /** Equal bytes from two adapters stay two records. */
+          async function separateProvenance() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+              producer: "orca",
+            };
+
+            expectImported(await importOutput(), outputRef);
+
+            expectImported(await importOutput(other), outputRef);
+
+            expectRows(await stored(), [
+              {
+                imports: 2,
+                objects: 1,
+              },
+            ]);
+
+            expectRecord(await readRecord(), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectRecord(await readRecord(owner, other.operationId), {
+              ...other,
+              ownerId: owner.actorId,
+            });
+          },
+        );
+
+        /** Refuse from the start. */
+        function neverAllowed() {
+          return false;
+        }
+
+        /** Allow only until the bytes have been loaded. */
+        function allowedUntilLoaded(loads: number) {
+          return loads === 0;
+        }
+
+        test.each<{
+          /** Name the moment of the refusal in the case title. */
+          readonly moment: string;
+          /** Decide from the number of loads so far. */
+          readonly allows: (loads: number) => boolean;
+          /** Require this number of loads. */
+          readonly expected: number;
+        }>([
+          {
+            moment: "before the load",
+            allows: neverAllowed,
+            expected: 0,
+          },
+          {
+            moment: "after the load",
+            allows: allowedUntilLoaded,
+            expected: 1,
+          },
+        ])(
+          "denies an import refused $moment, keeping no bytes and a redacted audit entry",
+          /** The denial is recorded although the import's own transaction stores nothing. */
+          async function denyImport({ allows, expected }) {
+            let loads = 0;
+
+            /** Count the load and deliver the output. */
+            function loadOutput() {
+              loads += 1;
+
+              return output;
+            }
+
+            /** Ask the case's rule at the moment of each question. */
+            function decide() {
+              return allows(loads);
+            }
+
+            expectRefused(
+              await attempt(imported, Effect.sync(loadOutput), Effect.sync(decide)),
+              "Denied",
+            );
+
+            expectLoads(loads, expected);
+
+            expectRows(await objects(), [
+              {
+                objects: 0,
+              },
+            ]);
+
+            const entries = await audit();
+
+            expectAudit(entries, [deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectImported(await importOutput(), outputRef);
+          },
+        );
+
+        test(
+          "denies a repeated import once the permit is withdrawn",
+          /** A stored reference is not returned to a caller who may no longer import. */
+          async function denyRepetition() {
+            expectImported(await importOutput(), outputRef);
+
+            expectRefused(
+              await attempt(imported, Effect.succeed(output), Effect.succeed(false)),
+              "Denied",
+            );
+
+            const entries = await audit();
+
+            expectAudit(entries, [allowedEntry, deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+          },
+        );
+
+        test(
+          "fails an import whose audit entry cannot be written and stores nothing",
+          /** No output is stored without its record of the decision. */
+          async function requireImportAudit() {
+            const sql = await database().runPromise(SqlClient.SqlClient);
+
+            await database().runPromise(
+              sql`alter table tessera_audit add constraint fault check(action<>'write.import')`,
+            );
+
+            expectFailure(await importOutput(), {
+              _tag: "SqlError",
+            });
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            await database().runPromise(sql`alter table tessera_audit drop constraint fault`);
+
+            expectImported(await importOutput(), outputRef);
+          },
+        );
+
+        /** Grant the test reader access to the imported bytes. */
+        function grantOutput() {
+          return database().runPromise(setReader(owner, outputDigest, reader.actorId, true));
+        }
+
+        test(
+          "gives a granted reader the record and the bytes",
+          /** The grant on the bytes is the grant on their record. */
+          async function shareImport() {
+            expectImported(await importOutput(), outputRef);
+
+            await grantOutput();
+
+            expectRecord(await readRecord(reader), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectBytes(await database().runPromise(readArtifact(reader, outputRef)), output);
+          },
+        );
+
+        /** Leave the grant in place. */
+        async function keepGrant() {}
+
+        /** Withdraw the test reader's access to the imported bytes. */
+        function withdrawGrant() {
+          return database().runPromise(setReader(owner, outputDigest, reader.actorId, false));
+        }
+
+        /** Withdraw the access, then drop every connection that could remember it. */
+        async function withdrawAndReconnect() {
+          await withdrawGrant();
+
+          await reconnect();
+        }
+
+        test.each<{
+          /** Name the fault in the case title. */
+          readonly fault: string;
+          /** Read as this principal. */
+          readonly who: typeof owner;
+          /** Answer this from the read's permit. */
+          readonly allowed: boolean;
+          /** Change the access after the control read. */
+          readonly disturb: () => Promise<void>;
+        }>([
+          {
+            fault: "a withdrawn grant",
+            who: reader,
+            allowed: true,
+            disturb: withdrawGrant,
+          },
+          {
+            fault: "a withdrawn grant after reconnecting",
+            who: reader,
+            allowed: true,
+            disturb: withdrawAndReconnect,
+          },
+          {
+            fault: "an actor without a grant",
+            who: colleague,
+            allowed: true,
+            disturb: keepGrant,
+          },
+          {
+            fault: "the granted actor in another project",
+            who: {
+              ...reader,
+              projectId: "PROJECT-b",
+            },
+            allowed: true,
+            disturb: keepGrant,
+          },
+          {
+            fault: "a refusing permit",
+            who: reader,
+            allowed: false,
+            disturb: keepGrant,
+          },
+        ])(
+          "refuses $fault exactly like an unknown operation",
+          /** A refusal does not reveal whether the operation exists. */
+          async function hideImport({ who, allowed, disturb }) {
+            expectImported(await importOutput(), outputRef);
+
+            await grantOutput();
+
+            expectRecord(await readRecord(reader), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            await disturb();
+
+            const unknown = await readRecord(owner, "OP-unknown");
+
+            expectFailure(unknown, {
+              _tag: "EvidenceUnavailable",
+            });
+
+            /** The refusal equals the one for an operation that never existed. */
+            function expectSameRefusal(observed: unknown, expected: unknown) {
+              expect(observed).toEqual(expected);
+            }
+
+            expectSameRefusal(await readRecord(who, imported.operationId, allowed), unknown);
+          },
+        );
+
+        test(
+          "cannot read or restore a collected import",
+          /** A repetition after collection creates no object again. */
+          async function keepCollectedImportUnavailable() {
+            expectImported(await importOutput(imported, output, 0), outputRef);
+
+            expectRecord(await readRecord(), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+
+            expectCollectedDigests(await collect(), [outputDigest]);
+
+            expectFailure(await readRecord(), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            expectFailure(await importOutput(), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            expectRows(await objects(), [
+              {
+                objects: 0,
+              },
+            ]);
+          },
+        );
+
+        test(
+          "completes beside a handoff that settles the same execution with its bytes",
+          /** Neither the import nor the settlement deadlocks the other. */
+          async function settleBesideImport() {
+            const scope = {
+              ...owner,
+              runId: imported.runId,
+              execution: imported.executionId,
+              role: "developer",
+              snapshot: "tree",
+              stage: "build",
+              root: "/fixture",
+            };
+
+            /** Append one handoff event under an authority that allows the whole history. */
+            function handOff(version: number, event: object) {
+              return append(scope, version, event, allowHistory);
+            }
+
+            await database().runPromise(migrateContinuity);
+
+            await database().runPromise(
+              handOff(0, {
+                kind: "input",
+                instruction: "Check the output",
+                decisions: [],
+                criteria: ["tests"],
+                work: [],
+              }),
+            );
+
+            await database().runPromise(
+              handOff(1, {
+                kind: "begin",
+                operation: imported.operationId,
+                criterion: "tests",
+              }),
+            );
+
+            // The settlement cites bytes that already exist while the import is still open.
+            await database().runPromise(storeArtifact(owner, output, 3600));
+
+            /** Settle the execution while the import holds its reservation. */
+            function* settleDuringImport() {
+              const held = yield* holdImport(imported);
+
+              const settling = yield* handOff(2, {
+                kind: "settle",
+                operation: imported.operationId,
+                outcome: "passed",
+                ref: outputRef,
+              }).pipe(Effect.result, Effect.forkChild);
+
+              yield* blockedOrEnded(settling);
+
+              yield* Deferred.succeed(held.release, undefined);
+
+              return {
+                imported: yield* Fiber.join(held.fiber),
+                settled: yield* Fiber.join(settling),
+              };
+            }
+
+            const observed = await database().runPromise(Effect.gen(settleDuringImport));
+
+            expectImported(observed.imported, outputRef);
+
+            /** The settlement commits the third handoff version. */
+            function expectSettled(result: unknown, expected: number) {
+              expect(result).toMatchObject({
+                _tag: "Success",
+                success: expected,
+              });
+            }
+
+            expectSettled(observed.settled, 3);
+          },
+        );
       },
     );
 
