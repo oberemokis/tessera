@@ -986,6 +986,41 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals }: Cli
     },
   );
 
+  it(
+    "a reconciliation that lost its place is stale, and its successor settles the write",
+    /** The second one closes the request of the first one before it sends its own. */
+    async function fenceReconciliation() {
+      const scene = sceneWith({
+        storesOperation: true,
+        finalAbsence: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      const gate = await Effect.runPromise(scene.host.holdNext());
+
+      const first = reconcile(command, services);
+
+      await heldAtHost(gate, first);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      await Effect.runPromise(gate.open);
+
+      expectValue(await first, refusedAs("stale"));
+
+      expectValue(trafficOf(scene), traffic(3, 1));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
   /** Change one input of a stored command. */
   type ChangedInput = {
     /** Name the input. */
@@ -1475,6 +1510,38 @@ function verifyAuthority({ approve, run, reconcile, operations, refusals, expire
       scene.world.readable.add(alias);
 
       expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+    },
+  );
+
+  it.each(["gadgets", "widgets"])(
+    "read access to %s lost after a missing reply withholds the outcome from every call",
+    /** The outcome stays open until the access returns, and then the effect is attributed. */
+    async function withholdOpenOutcome(alias) {
+      const scene = sceneWith({
+        storesOperation: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextReply();
+
+      expectValue(await run(command, services), uncertain);
+
+      scene.world.readable.delete(alias);
+
+      expectValue(await run(command, services), refusedAs("forbidden"));
+
+      expectValue(await reconcile(command, services), refusedAs("forbidden"));
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      scene.world.readable.add(alias);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
 
       expectValue(trafficOf(scene), traffic(1, 1));
     },
