@@ -360,7 +360,26 @@ export type GrantChecks<R> = {
     | undefined;
 };
 
-/** Evaluate approval events, giving revocation of invalid grants priority over local refusals. */
+/** Detect an expected grant that is not the operation of the stored approval. */
+function expectsOtherGrant(
+  prior:
+    /** The stored approval names its operation, if it has one. */
+    | Stored
+    /** Without a stored approval no expected grant can match. */
+    | undefined,
+  expected?: string,
+) {
+  if (expected === undefined) {
+    return false;
+  }
+
+  return prior?.operation_id !== expected;
+}
+
+/**
+ * Evaluate approval events, giving revocation of invalid grants priority over local refusals.
+ * An expected grant of another operation is denied before both, and the approval stays as it is.
+ */
 const evaluate = Effect.fn(function* <R>(
   input: Approval,
   facts: Facts,
@@ -370,10 +389,16 @@ const evaluate = Effect.fn(function* <R>(
     /** Without prior approval data, evaluation cannot revoke an approval or recover an operation ID. */
     | undefined,
   checks?: GrantChecks<R>,
+  expected?: string,
 ) {
   const rejected = guard(input, facts, prior);
   if (rejected) {
     return denied(rejected);
+  }
+
+  // The holder of a foreign grant must not be able to revoke this approval.
+  if (expectsOtherGrant(prior, expected)) {
+    return denied("mismatch");
   }
 
   // Inspection may outlast the grant. Revocation takes precedence over a local refusal.
@@ -397,11 +422,15 @@ const evaluate = Effect.fn(function* <R>(
   return yield* apply(input, prior);
 });
 
-/** Decode the request, then decide and audit it together in one transaction. */
+/**
+ * Decode the request, then decide and audit it together in one transaction.
+ * With an expected grant only the approval that created this operation is accepted.
+ */
 const recordDecision = Effect.fn("Approval.decide")(function* <E, R = never>(
   raw: unknown,
   resolve: Effect.Effect<unknown, E>,
   checks?: GrantChecks<R>,
+  expected?: string,
 ) {
   const input = yield* decodeApproval(raw);
 
@@ -417,7 +446,7 @@ const recordDecision = Effect.fn("Approval.decide")(function* <E, R = never>(
 
         const prior = permitted(input, facts) ? yield* lookup(input.scope) : undefined;
 
-        const decision: Decision = yield* evaluate(input, facts, prior, checks);
+        const decision: Decision = yield* evaluate(input, facts, prior, checks, expected);
 
         yield* audit(input, facts, prior, decision);
 
@@ -441,7 +470,10 @@ export const decideApproval = Effect.fn(function* <E>(
   return publicDenial(decision.reason);
 });
 
-/** Distinguish a new revocation from observing a gate that was already closed. */
+/**
+ * Distinguish a new revocation from observing a gate that was already closed.
+ * A grant of another operation is audited as "mismatch" and never revokes the approval.
+ */
 export const verifyGrant = Effect.fn(function* <E, R = never>(
   scope: Scope,
   grant: string,
@@ -455,6 +487,7 @@ export const verifyGrant = Effect.fn(function* <E, R = never>(
     },
     resolve,
     checks,
+    grant,
   );
   if (decision.revoked) {
     return "revoked" as const;

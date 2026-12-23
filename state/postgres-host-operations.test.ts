@@ -4,18 +4,20 @@ import { beforeEach, expect, test } from "vitest";
 import {
   decodeHostIntent,
   type HostConflict,
+  type HostDenialEvent,
   type HostDenialReason,
   type HostDenied,
   type Ticket,
 } from "../core/host-operation.ts";
+import type { RepositoryBinding } from "../core/repository.ts";
+import { AccessDenied } from "../policies/access.ts";
 import { type Approval, decodeApproval } from "../policies/approval.ts";
-import type { HostAuthority } from "../policies/host-write.ts";
+import type { HostAuthority, HostChecks } from "../policies/host-write.ts";
 import { migrate } from "./migrations.ts";
 import { decideApproval } from "./postgres-approvals.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import {
   auditHostDenial,
-  claimOperation,
   markDispatched,
   reserveOperation,
   settleOperation,
@@ -209,10 +211,27 @@ function sendingTicket(result: Ticket | "unsafe") {
   return result;
 }
 
-/** List the aliases of a conflict in a stable order, and keep a ticket as it is. */
-function conflictAliases(result: Ticket | HostConflict) {
+/** Hold what names the repository of a binding. */
+type RepositoryNames = Pick<
+  RepositoryBinding,
+  /** Select the name in the configuration. */
+  | "alias"
+  /** Select the repository at the host. */
+  | "repositoryId"
+>;
+
+/** Select what names the repository of a binding. */
+function namesOf({ alias, repositoryId }: RepositoryNames) {
+  return {
+    alias,
+    repositoryId,
+  };
+}
+
+/** List the repositories of a conflict in their stored order, and keep a ticket as it is. */
+function conflictRepositories(result: Ticket | HostConflict) {
   if ("conflict" in result) {
-    return [...result.conflict].sort();
+    return result.conflict.map(namesOf);
   }
 
   return result;
@@ -418,13 +437,14 @@ postgresSuite(
         /** The host treats every request as a new one. */
         | null = null,
       write = writeFor(command.scope),
+      read: HostChecks["read"] = Effect.void,
     ) {
-      return database().runPromise(markDispatched(ticket, command, write, idempotencyMs));
-    }
+      const checks = {
+        read,
+        write,
+      };
 
-    /** Take the operation over. */
-    function claim(ticket: Ticket) {
-      return database().runPromise(claimOperation(ticket));
+      return database().runPromise(markDispatched(ticket, command, checks, idempotencyMs));
     }
 
     /** Store an outcome. */
@@ -452,6 +472,26 @@ postgresSuite(
 
       return database().runPromise(
         sql`select * from tessera_audit where request_id=${`REQUEST-${key}`} order by id`,
+      );
+    }
+
+    /** Read how the later checks of the approval of one request key ended. */
+    async function retries(key: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select result,reason from tessera_audit
+          where request_id=${`REQUEST-${key}`} and event='retry' order by id`,
+      );
+    }
+
+    /** Read the refused writes and outcomes of one request key. */
+    async function hostRefusals(key: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select actor_id,event,result,reason from tessera_audit
+          where request_id=${`REQUEST-${key}`} and event in ('write','result') order by id`,
       );
     }
 
@@ -521,7 +561,7 @@ postgresSuite(
 
     test(
       "an identical replay returns the same operation, and changed input gives a conflict",
-      /** A conflict names the stored aliases and changes neither the row nor the approval. */
+      /** A conflict names the stored repositories and changes neither the row nor the approval. */
       async function compareRepeatedCommands() {
         const { command, ticket } = await reserved("first");
 
@@ -542,7 +582,7 @@ postgresSuite(
 
         const conflict = await reserve(changed, changedDigest);
 
-        expectValue(conflictAliases(conflict), ["gadgets", "widgets"]);
+        expectValue(conflictRepositories(conflict), [namesOf(source), namesOf(destination)]);
 
         expectValue(await operations(), before);
 
@@ -586,9 +626,9 @@ postgresSuite(
     );
 
     test(
-      "a conflict lists an alias once if the source and the destination share it",
-      /** Equal aliases appear once, and the replay with equal input is no conflict. */
-      async function mergeEqualAliases() {
+      "a conflict carries both stored bindings if the source and the destination are equal",
+      /** Each role keeps its binding, and the replay with equal input is no conflict. */
+      async function keepEqualBindings() {
         const command = await approve(
           "first",
           {},
@@ -601,9 +641,43 @@ postgresSuite(
 
         expectValue(await reserve(command), ticket);
 
-        expectValue(await reserve(command, changedDigest), {
-          conflict: ["widgets"],
-        });
+        const conflict = await reserve(command, changedDigest);
+
+        expectValue(conflictRepositories(conflict), [namesOf(destination), namesOf(destination)]);
+      },
+    );
+
+    test(
+      "a grant that is not the approval's reserves nothing and is audited as a mismatch",
+      /** The consumed approval stays usable for its own grant. */
+      async function refuseOtherGrant() {
+        const command = await approve("first");
+
+        const forged = {
+          ...command,
+          grant: "OP-forged",
+        };
+
+        await expectDenied(reserve(forged), "approval");
+
+        expectValue(await operations(), []);
+
+        expectValue(await retries("first"), [
+          {
+            result: "denied",
+            reason: "mismatch",
+          },
+        ]);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await reserve(command), recordedTicket(command));
+
+        expectValue(await operations(), [recordedRow(command)]);
       },
     );
 
@@ -960,31 +1034,110 @@ postgresSuite(
     );
 
     test(
-      "a stale fence can neither mark nor settle after another client claimed the operation",
-      /** Each claim hands the operation to the successor alone. */
+      "a ticket from before an accepted change can neither mark nor settle",
+      /** Each mark and each outcome hands the operation to the holder of the new ticket. */
       async function fenceStaleParticipant() {
         const { command, ticket } = await reserved("first");
 
-        const claimed = await claim(ticket);
+        const sent = sendingTicket(await mark(ticket, command, minute));
 
-        expectValue(claimed, {
-          ...ticket,
-          fence: 1,
-        });
+        await expectDenied(mark(ticket, command, minute), "stale");
 
-        await expectDenied(mark(ticket, command), "stale");
+        await expectDenied(settle(ticket, receipt), "stale");
 
-        await expectDenied(claim(ticket), "stale");
+        const repeated = sendingTicket(await mark(sent, command, minute));
 
-        const sent = sendingTicket(await mark(claimed, command));
-
-        const successor = await claim(sent);
+        await expectDenied(mark(sent, command, minute), "stale");
 
         await expectDenied(settle(sent, receipt), "stale");
 
-        expectValue(await settle(successor, receipt), {
+        const absent = await settle(repeated, "absent");
+
+        await expectDenied(mark(repeated, command, minute), "stale");
+
+        await expectDenied(settle(repeated, receipt), "stale");
+
+        const resent = sendingTicket(await mark(absent, command, minute));
+
+        expectValue(await settle(resent, receipt), {
           ...ticket,
-          fence: 4,
+          fence: 5,
+          state: "observed",
+          receipt,
+        });
+      },
+    );
+
+    test(
+      "a mark without read access is forbidden and keeps the operation and the approval",
+      /** The same ticket is marked once the read check passes. */
+      async function refuseMarkWithoutRead() {
+        const { command, ticket } = await reserved("first");
+
+        const unreadable = Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+
+        const refused = mark(ticket, command, null, writeFor(command.scope), unreadable);
+
+        await expectDenied(refused, "forbidden");
+
+        expectValue(await operations(), [recordedRow(command)]);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "unresolved",
+            event: "write",
+            result: "denied",
+            reason: "forbidden",
+          },
+        ]);
+
+        expectValue(await mark(ticket, command), {
+          ...ticket,
+          fence: 1,
+          state: "dispatched",
+        });
+      },
+    );
+
+    test(
+      "settleOperation rejects an effect ID outside its form and keeps the request open",
+      /** The same ticket then accepts a valid receipt. */
+      async function refuseInvalidReceipt() {
+        const { command, ticket } = await reserved("first");
+
+        const sent = sendingTicket(await mark(ticket, command));
+
+        const stored = await operations();
+
+        const invalid = {
+          ...receipt,
+          effectId: "effect#1",
+        };
+
+        await expectFailed(settle(sent, invalid));
+
+        expectValue(await operations(), stored);
+
+        expectFields(stored, [
+          {
+            state: "dispatched",
+            receipt: null,
+          },
+        ]);
+
+        expectValue(await settle(sent, receipt), {
+          ...ticket,
+          fence: 2,
           state: "observed",
           receipt,
         });
@@ -1136,18 +1289,16 @@ postgresSuite(
       return reserveOperation(command, inputDigest, writeFor(command.scope));
     }
 
-    /** Prepare a claim of a recorded operation. */
-    async function prepareClaim() {
-      const { ticket } = await reserved("first");
-
-      return claimOperation(ticket);
-    }
-
     /** Prepare the mark of a recorded operation. */
     async function prepareMark() {
       const { command, ticket } = await reserved("first");
 
-      return markDispatched(ticket, command, writeFor(command.scope), null);
+      const checks = {
+        read: Effect.void,
+        write: writeFor(command.scope),
+      };
+
+      return markDispatched(ticket, command, checks, null);
     }
 
     /** Prepare the settlement of a dispatched operation. */
@@ -1161,17 +1312,13 @@ postgresSuite(
 
     /** Prepare the audit of a refusal. */
     async function prepareAudit() {
-      return auditHostDenial(intentFor("first"), "forbidden");
+      return auditHostDenial(intentFor("first"), "forbidden", "write");
     }
 
     test.each<StoreCall>([
       {
         name: "reserveOperation",
         prepare: prepareReservation,
-      },
-      {
-        name: "claimOperation",
-        prepare: prepareClaim,
       },
       {
         name: "markDispatched",
@@ -1197,10 +1344,10 @@ postgresSuite(
       },
     );
 
-    test(
-      "auditHostDenial writes one entry for each reason with safe fields only",
-      /** The trail names the caller, the target alias and the reason, without the intent. */
-      async function auditEveryReason() {
+    test.each<HostDenialEvent>(["write", "result"])(
+      "auditHostDenial writes each reason of the event %s with safe fields only",
+      /** A forbidden caller stays unnamed, since no read check confirms that identity. */
+      async function auditEveryReason(event) {
         const reasons: readonly HostDenialReason[] = [
           "forbidden",
           "approval",
@@ -1211,7 +1358,7 @@ postgresSuite(
         const intent = intentFor("first");
 
         for (const reason of reasons) {
-          await database().runPromise(auditHostDenial(intent, reason));
+          await database().runPromise(auditHostDenial(intent, reason, event));
         }
 
         const entries = await auditTrail("first");
@@ -1220,8 +1367,9 @@ postgresSuite(
         function entryOf(reason: HostDenialReason) {
           return {
             project_id: intent.projectId,
-            actor_id: intent.actorId,
+            actor_id: reason === "forbidden" ? "unresolved" : intent.actorId,
             target: intent.destination.alias,
+            event,
             result: "denied",
             reason,
           };

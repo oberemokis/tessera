@@ -1,7 +1,14 @@
 import { expect, it } from "@effect/vitest";
 import { Result } from "effect";
 import { decodeHostIntent, type HostEvidence, type HostState } from "../core/host-operation.ts";
-import { attribute, hostInputDigest, mayDispatch } from "./host-write.ts";
+import {
+  attribute,
+  boundRepositories,
+  hostInputDigest,
+  mayDispatch,
+  readsOriginal,
+  type ReadAuthority,
+} from "./host-write.ts";
 
 const destination = {
   version: 1,
@@ -516,6 +523,92 @@ it(
     expectReceipt(attribute(intent, operationId, [lookalike]), undefined);
   },
 );
+
+/** The authority of the original caller for the repository of the destination. */
+const originalRead: ReadAuthority = {
+  actorId: intent.actorId,
+  projectId: intent.projectId,
+  repository: {
+    apiRoot: destination.apiRoot,
+    repositoryId: destination.repositoryId,
+  },
+};
+
+it.each<[string, Partial<ReadAuthority>]>([
+  [
+    "another actor",
+    {
+      actorId: "ACTOR-other",
+    },
+  ],
+  [
+    "another project",
+    {
+      projectId: "PROJECT-b",
+    },
+  ],
+  [
+    "another API address",
+    {
+      repository: {
+        ...originalRead.repository,
+        apiRoot: "https://git.example.test/api/v5",
+      },
+    },
+  ],
+  [
+    "another repository ID",
+    {
+      repository: {
+        ...originalRead.repository,
+        repositoryId: "999",
+      },
+    },
+  ],
+])(
+  "refuse a read that answers for %s",
+  /** The original caller and repository pass, and the one difference refuses. */
+  function refuseOtherRead(_name, change) {
+    expectOriginal(readsOriginal(intent, intent.destination, originalRead), true);
+
+    const changed = {
+      ...originalRead,
+      ...change,
+    };
+
+    expectOriginal(readsOriginal(intent, intent.destination, changed), false);
+  },
+);
+
+it(
+  "bind the source and then the destination of a write",
+  /** The order follows the roles of the repositories. */
+  function listBothRepositories() {
+    expectRepositories(boundRepositories(intent), [intent.source, intent.destination]);
+  },
+);
+
+it(
+  "bind one repository twice if it is the source and the destination",
+  /** Each role keeps its own entry. */
+  function keepEqualRepositories() {
+    const shared = intentWith({
+      source: destination,
+    });
+
+    expectRepositories(boundRepositories(shared), [shared.destination, shared.destination]);
+  },
+);
+
+/** The read check answers for the original caller and repository exactly this. */
+function expectOriginal(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** The write binds exactly these repositories in this order. */
+function expectRepositories(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
 /** The attribution gives exactly this receipt, or nothing. */
 function expectReceipt(observed: unknown, expected: unknown) {

@@ -1,7 +1,7 @@
 import { Deferred, Effect } from "effect";
 import { HostUnknown, type HostEvidence, type HostIntent } from "../core/host-operation.ts";
 import { sha256 } from "../digest.ts";
-import type { HostAdapter, HostObservation, HostReply } from "./host-operation.ts";
+import type { HostAdapter, HostAttempt, HostObservation, HostReply } from "./host-operation.ts";
 
 /** Name the write that moves a ref from its expected value. */
 const refUpdate = "ref.update";
@@ -28,9 +28,9 @@ export type ControlledHostOptions = {
   readonly storesOperation?: boolean;
 
   /**
-   * Answer "absent" for an operation without an effect, and reject each of its requests that was
-   * sent before that answer. A request sent afterwards is accepted, even with the same ID.
-   * By default the host lists the visible effects instead and still accepts a late request.
+   * Answer "absent" for an operation without an effect, and refuse each of its attempts up to the
+   * observed one from then on, whenever it was sent. A later attempt is accepted.
+   * By default the host lists the visible effects instead and accepts every attempt.
    */
   readonly finalAbsence?: boolean;
 };
@@ -51,6 +51,9 @@ export type SentRequest = {
 
   /** Supply the operation ID that the request carries. */
   readonly operationId: string;
+
+  /** Supply the number of the attempt that the request carries. */
+  readonly attempt: number;
 };
 
 /** Record one effect as the host knows it, which can be more than an observation shows. */
@@ -83,7 +86,7 @@ type Ledger = {
   /** Map each ref to its current value. A missing entry is a ref that does not exist. */
   readonly refs: Map<string, string>;
 
-  /** Map each operation reported as absent to the number of requests sent before that answer. */
+  /** Map each operation reported as absent to its highest refused attempt. */
   readonly closed: Map<string, number>;
 };
 
@@ -107,9 +110,6 @@ type Host = {
 
 /** Describe one request that has arrived at the host. */
 type Arrival = SentRequest & {
-  /** Count the requests that were sent before this one, by either adapter. */
-  readonly position: number;
-
   /** Supply the write that the request asks for. */
   readonly intent: HostIntent;
 
@@ -254,11 +254,11 @@ function addComment(host: Host, arrival: Arrival): HostReply {
   return replyWith(effect, operationId);
 }
 
-/** Detect a request that was sent before the host reported its operation as absent. */
-function isClosed({ closed }: Ledger, { operationId, position }: Arrival) {
-  const sentBefore = closed.get(operationId) ?? 0;
+/** Detect an attempt that the host has already reported as absent. */
+function isClosed({ closed }: Ledger, { operationId, attempt }: Arrival) {
+  const lastClosed = closed.get(operationId);
 
-  return position < sentBefore;
+  return lastClosed !== undefined && attempt <= lastClosed;
 }
 
 /** Act on a request when it arrives, unless a later answer has already ruled out its effect. */
@@ -303,24 +303,24 @@ function visibleEffects({ effects }: Ledger, action: string, place: Place) {
   return effects.filter(isAtPlace).map(visibleEvidence);
 }
 
-/** Answer an observation from the ledger, and close the earlier requests if absence is final. */
+/** Answer an observation from the ledger, and close the attempts so far if absence is final. */
 function answerObservation(
   { rules, ledger }: Host,
-  { action, operationId }: SentRequest,
-  place: Place,
+  action: string,
+  { intent, operationId, attempt }: HostAttempt,
 ): HostObservation {
-  /** The host promises that no request sent so far can still have an effect. */
+  /** The host promises that no attempt so far can still have an effect. */
   function isFinallyAbsent() {
     return rules.finalAbsence && hasNoEffect(ledger, operationId);
   }
 
   if (isFinallyAbsent()) {
-    ledger.closed.set(operationId, ledger.requests.length);
+    ledger.closed.set(operationId, attempt);
 
     return "absent";
   }
 
-  return visibleEffects(ledger, action, place);
+  return visibleEffects(ledger, action, intent);
 }
 
 /** Deliver a request and its reply without a fault. */
@@ -350,22 +350,21 @@ function adapterFor(
   idempotencyMs: HostAdapter["idempotencyMs"],
 ): HostAdapter {
   /** Send one request with the next queued fault. */
-  function dispatch(intent: HostIntent, operationId: string, payload: Uint8Array) {
-    /** Count the request when it leaves, because a lost one never reaches the host. */
-    function send() {
-      const position = host.ledger.requests.length;
+  function dispatch({ intent, operationId, attempt }: HostAttempt, payload: Uint8Array) {
+    const request: SentRequest = {
+      action,
+      operationId,
+      attempt,
+    };
 
-      host.ledger.requests.push({
-        action,
-        operationId,
-      });
+    /** Record the request when it leaves, because a lost one never reaches the host. */
+    function send() {
+      host.ledger.requests.push(request);
 
       /** Let the host act at the moment the request arrives. */
       function arrive() {
         return receive(host, {
-          action,
-          operationId,
-          position,
+          ...request,
           intent,
           payload,
         });
@@ -380,17 +379,10 @@ function adapterFor(
   }
 
   /** Read the ledger. No queued fault applies to an observation. */
-  function observe(intent: HostIntent, operationId: string) {
+  function observe(latest: HostAttempt) {
     /** Answer at the moment the observation runs. */
     function answer() {
-      return answerObservation(
-        host,
-        {
-          action,
-          operationId,
-        },
-        intent,
-      );
+      return answerObservation(host, action, latest);
     }
 
     return Effect.sync(answer);

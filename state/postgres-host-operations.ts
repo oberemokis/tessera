@@ -7,13 +7,19 @@ import {
   HostDenied,
   Ticket,
   type HostConflict,
+  type HostDenialEvent,
   type HostDenialReason,
   type HostIntent,
   type HostReceipt,
 } from "../core/host-operation.ts";
 import type { AccessDenied } from "../policies/access.ts";
 import { approvesIntent, type Approval } from "../policies/approval.ts";
-import { mayDispatch, type HostAuthority } from "../policies/host-write.ts";
+import {
+  boundRepositories,
+  mayDispatch,
+  type HostAuthority,
+  type HostChecks,
+} from "../policies/host-write.ts";
 import { verifyGrant } from "./postgres-approvals.ts";
 import { lockRequest } from "./postgres-commands.ts";
 import { recoveryClient, requireDatabase } from "./restore-hold.ts";
@@ -98,12 +104,15 @@ type Denial = {
   readonly event:
     /** A consumed approval was checked again. */
     | "retry"
-    /** A remote write was requested. */
-    | "write";
+    /** A write or its outcome was refused. */
+    | HostDenialEvent;
 
   /** Name the category of the refusal. */
   readonly reason: HostDenialReason;
 };
+
+/** Stand in for an actor whom no check confirmed, so that no claimed name is recorded. */
+const unresolvedActor = "unresolved";
 
 /** Validate one version, and reject fields that a ticket does not declare. */
 const decodeTicket = S.decodeUnknownEffect(Ticket, {
@@ -168,15 +177,24 @@ const insertDenial = Effect.fn(function* (denial: Denial) {
     'denied',${reason})`;
 });
 
+/** Name the actor of a refused write, or nobody if no check confirmed who asked. */
+function deniedActor({ actorId }: HostIntent, reason: HostDenialReason) {
+  return reason === "forbidden" ? unresolvedActor : actorId;
+}
+
 /** Describe the refusal of a write without its content, its revisions or any host identifier. */
-function writeDenial(intent: HostIntent, reason: HostDenialReason): Denial {
+function writeDenial(
+  intent: HostIntent,
+  reason: HostDenialReason,
+  event: HostDenialEvent = "write",
+): Denial {
   return {
     projectId: intent.projectId,
     requestId: intent.requestId,
-    actorId: intent.actorId,
+    actorId: deniedActor(intent, reason),
     action: intent.action,
     target: intent.destination.alias,
-    event: "write",
+    event,
     reason,
   };
 }
@@ -186,7 +204,7 @@ function unresolvedDenial({ projectId, requestId }: Approval["scope"]): Denial {
   return {
     projectId,
     requestId,
-    actorId: "unresolved",
+    actorId: unresolvedActor,
     action: "approval",
     target: "redacted",
     event: "retry",
@@ -210,6 +228,16 @@ const holdsGrant = Effect.fn(function* (
   );
 
   return grant === "valid";
+});
+
+/** Check read access now. A denial leaves an audit entry and is returned as a value. */
+const holdsRead = Effect.fn(function* (intent: HostIntent, read: HostChecks["read"]) {
+  /** Audit the denial as a value, because a failure here would undo its entry. */
+  function denyRead() {
+    return Effect.as(insertDenial(writeDenial(intent, "forbidden")), false);
+  }
+
+  return yield* Effect.as(read, true).pipe(Effect.catchTag("AccessDenied", denyRead));
 });
 
 /** Validate one version of an operation. A row of another shape is a defect and no refusal. */
@@ -268,16 +296,22 @@ function receiptColumn(receipt: Ticket["receipt"]) {
   return receipt === null ? null : JSON.stringify(receipt);
 }
 
+/** Count one accepted change. Another shape is a defect, so the transaction rolls back. */
+function nextVersion(changed: Ticket) {
+  return decodeTicket({
+    ...changed,
+    fence: changed.fence + 1,
+  }).pipe(Effect.orDie);
+}
+
 /** Store a changed version of a locked operation, which makes every earlier ticket stale. */
 const advance = Effect.fn(function* (changed: Ticket) {
   const sql = yield* SqlClient.SqlClient;
 
-  const { projectId, actorId, requestId, state } = changed;
+  // A stored version that cannot be read again would block its operation forever.
+  const next = yield* nextVersion(changed);
 
-  const next: Ticket = {
-    ...changed,
-    fence: changed.fence + 1,
-  };
+  const { projectId, actorId, requestId, state } = next;
 
   // The first dispatch sets the time once, because the host counts its guarantee from there.
   yield* sql`update tessera_host_operations
@@ -318,13 +352,6 @@ const insertOperation = Effect.fn(function* (command: HostAuthority, digest: str
   });
 });
 
-/** Name both repositories of the stored write, and a shared alias once. */
-function conflictWith({ source, destination }: HostIntent): HostConflict {
-  return {
-    conflict: [...new Set([source.alias, destination.alias])],
-  };
-}
-
 /** Answer a repeated command with its operation, or with a conflict if its inputs changed. */
 const replay = Effect.fn(function* (stored: StoredOperation, digest: string) {
   if (stored.inputDigest === digest) {
@@ -333,7 +360,11 @@ const replay = Effect.fn(function* (stored: StoredOperation, digest: string) {
 
   const intent = yield* intentFrom(stored.intent);
 
-  return conflictWith(intent);
+  const conflict: HostConflict = {
+    conflict: boundRepositories(intent),
+  };
+
+  return conflict;
 });
 
 /** Look for the command first, and check the approval only for a new write. */
@@ -388,22 +419,6 @@ export function reserveOperation(
   return commitDecision(reserveLocked(command, digest, write));
 }
 
-/** Advance the version without a change of the state. */
-const claimLocked = Effect.fn(function* (held: Ticket) {
-  const current = yield* lockCurrent(held);
-
-  if (!current) {
-    return refusal("stale");
-  }
-
-  return yield* advance(current);
-});
-
-/** Take over an operation, so that every other holder of its ticket becomes stale. */
-export function claimOperation(ticket: Ticket): StoreStep<Ticket, HostDenied> {
-  return commitDecision(claimLocked(ticket));
-}
-
 /** Read how long ago the first request was sent, by the clock of the database. */
 const dispatchAge = Effect.fn(function* ({ projectId, actorId, requestId }: OperationKey) {
   const sql = yield* SqlClient.SqlClient;
@@ -423,11 +438,11 @@ const dispatchAge = Effect.fn(function* ({ projectId, actorId, requestId }: Oper
   return row?.elapsed_ms ?? Number.POSITIVE_INFINITY;
 });
 
-/** Check the version, the risk of a second effect and the grant before a request is sent. */
+/** Check the version, the risk of a second effect, read access and the grant before a request. */
 const markLocked = Effect.fn(function* (
   held: Ticket,
-  { scope }: HostAuthority,
-  write: Effect.Effect<unknown, AccessDenied>,
+  { intent, scope }: HostAuthority,
+  { read, write }: HostChecks,
   idempotencyMs:
     /** The host recognizes a repeated operation ID for this many milliseconds. */
     | number
@@ -447,6 +462,11 @@ const markLocked = Effect.fn(function* (
     return "unsafe" as const;
   }
 
+  // Read access comes first, because a failed grant check can revoke the approval.
+  if (!(yield* holdsRead(intent, read))) {
+    return refusal("forbidden");
+  }
+
   // The stored grant decides, so the approval of another operation cannot send this one.
   if (!(yield* holdsGrant(scope, current.operationId, write))) {
     return refusal("approval");
@@ -460,17 +480,19 @@ const markLocked = Effect.fn(function* (
 
 /**
  * Commit that a request is about to be sent. The caller sends only after this step succeeds.
- * The grant, the policy and the expiry are checked again in the same transaction. A ticket that is
- * no longer current is denied with the reason "stale", and lost authority with "approval".
+ * Read access, the grant, the policy and the expiry are checked in the same transaction. A ticket
+ * that is no longer current is denied with the reason "stale", lost read access with "forbidden",
+ * and lost authority for the write with "approval". Lost read access is audited, and it changes
+ * neither the operation nor the approval.
  * @param ticket Current version of the operation.
  * @param command Write with its approval and grant.
- * @param write Current authority of the caller. It runs inside the transaction without a network.
+ * @param checks Current authority of the caller. Both run inside the transaction without a network.
  * @param idempotencyMs Time in which the host recognizes a repeated operation ID.
  */
 export function markDispatched(
   ticket: Ticket,
   command: HostAuthority,
-  write: Effect.Effect<unknown, AccessDenied>,
+  checks: HostChecks,
   idempotencyMs:
     /** The host recognizes a repeated operation ID for this many milliseconds. */
     | number
@@ -483,7 +505,7 @@ export function markDispatched(
   | "unsafe",
   HostDenied
 > {
-  return commitDecision(markLocked(ticket, command, write, idempotencyMs));
+  return commitDecision(markLocked(ticket, command, checks, idempotencyMs));
 }
 
 /** Add an outcome to the version of a sent request. */
@@ -547,14 +569,17 @@ export function settleOperation(
 }
 
 /** Record a refusal that no other step records, with safe metadata of the intent only. */
-export function auditHostDenial(intent: HostIntent, reason: HostDenialReason): StoreStep<void> {
-  return commitStep(insertDenial(writeDenial(intent, reason)));
+export function auditHostDenial(
+  intent: HostIntent,
+  reason: HostDenialReason,
+  event: HostDenialEvent,
+): StoreStep<void> {
+  return commitStep(insertDenial(writeDenial(intent, reason, event)));
 }
 
 /** Offer the PostgreSQL steps as the store that a host operation asks for. */
 export const hostOperationStore = {
   reserveOperation,
-  claimOperation,
   markDispatched,
   settleOperation,
   auditHostDenial,

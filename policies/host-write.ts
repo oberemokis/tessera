@@ -1,6 +1,8 @@
+import type { Effect } from "effect";
 import type { HostEvidence, HostIntent, HostReceipt, HostState } from "../core/host-operation.ts";
 import type { RepositoryBinding } from "../core/repository.ts";
 import { jsonDigest } from "../digest.ts";
+import type { AccessDenied } from "./access.ts";
 import type { Approval } from "./approval.ts";
 
 /** Pair a write with the approval that is said to cover it. */
@@ -14,6 +16,66 @@ export type HostAuthority = {
   /** Supply the operation ID that the consumed approval created. */
   readonly grant: string;
 };
+
+/** Resolve the caller's current authority. Both checks run in a transaction without a network. */
+export type HostChecks = {
+  /** Check read access to the source and the destination of the write. */
+  readonly read: Effect.Effect<unknown, AccessDenied>;
+
+  /** Resolve the current facts for the approval. */
+  readonly write: Effect.Effect<unknown, AccessDenied>;
+};
+
+/** Report who reads now, and where the alias of a saved repository leads now. */
+export type ReadAuthority = {
+  /** Identify the authenticated caller. The value never comes from the intent. */
+  readonly actorId: string;
+
+  /** Identify the project that the caller works in. The value never comes from the intent. */
+  readonly projectId: string;
+
+  /** Identify the repository behind the alias in the current configuration. */
+  readonly repository: Pick<
+    RepositoryBinding,
+    /** Select the host. */
+    | "apiRoot"
+    /** Select the repository at that host. */
+    | "repositoryId"
+  >;
+};
+
+/** Compare the authenticated caller with the actor and the project of a write. */
+function isOriginalCaller(intent: HostIntent, { actorId, projectId }: ReadAuthority) {
+  return actorId === intent.actorId && projectId === intent.projectId;
+}
+
+/** Compare the repository behind an alias with the saved one. IDs are unique at one host only. */
+function isOriginalRepository(saved: RepositoryBinding, { repository }: ReadAuthority) {
+  return repository.apiRoot === saved.apiRoot && repository.repositoryId === saved.repositoryId;
+}
+
+/**
+ * Decide whether a read check answers for the original caller and the original repository.
+ * @param intent Decoded description of the write.
+ * @param saved Source or destination that was checked.
+ * @param authority Result of the check.
+ * @returns Whether the caller, the project, the host and the repository are still the same.
+ */
+export function readsOriginal(
+  intent: HostIntent,
+  saved: RepositoryBinding,
+  authority: ReadAuthority,
+): boolean {
+  return isOriginalCaller(intent, authority) && isOriginalRepository(saved, authority);
+}
+
+/** List the source and the destination of a write, even if both are the same repository. */
+export function boundRepositories({
+  source,
+  destination,
+}: HostIntent): readonly RepositoryBinding[] {
+  return [source, destination];
+}
 
 /** List the identity of a change in a fixed order, or null for the repository itself. */
 function changeInputs({ object }: RepositoryBinding) {

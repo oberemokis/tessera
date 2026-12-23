@@ -228,16 +228,22 @@ effects; this runner does not retry.
 host. `runHostOperation` performs a write. `reconcileHostOperation` settles
 one whose outcome is open. The trusted caller supplies the
 [store](../state/postgres-host-operations.ts), the adapter, the confirmation
-of both repositories and the current authority checks. Read access is checked
-before the lookup and again before an outcome is returned. A refused
-confirmation stops the call before the adapter is used.
+of both repositories and the current authority checks. A refused confirmation
+stops the call before the adapter is used.
+
+Read access to the source and the destination is checked before the lookup, in
+the transaction that permits a request, and before an outcome is returned.
+`read` reports who asks and where the alias leads now. Another actor, project,
+API address or repository is `forbidden`, even with access of its own. The audit
+trail then names the actor `unresolved`. The route that builds the intent must
+check that the run belongs to the project and the actor.
 
 The stored state decides what a call may do:
 
 - `recorded`: no request was sent. Both functions send the write.
 - `dispatched`: a request may have arrived. A run returns `uncertain`.
-  Reconciliation takes the operation over and observes the host first.
-- `absent`: no request had an effect, and none sent so far can have one later.
+  Reconciliation observes the host first.
+- `absent`: no attempt had an effect, and none so far can have one later.
   A run returns `absent`. Reconciliation sends the write again.
 - `observed`: one effect belongs to the operation. Both return its receipt.
 
@@ -247,19 +253,30 @@ or still recognizes the operation ID. An unanswered observation sends nothing.
 A refused repeat stays `uncertain`, because the refusal says nothing about the
 first request. An existing effect can be attributed without a valid approval.
 
+A sender can stop between its mark and its request. Two rules keep a late request
+from causing a second effect. Each request carries the number of its attempt, and
+the host refuses every attempt that it has reported as absent. A sender that needs
+ten seconds or more from the start of its mark sends nothing. That time is also
+subtracted from the period in which a repeat is allowed.
+
 An adapter must guarantee the following:
 
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
 - The host itself enforces the expected revision.
-- `"refused"` means that this request has no effect. An observation is
-  `"absent"` only if no earlier request had an effect and none can have one
-  later. An empty list proves nothing.
+- `"refused"` means that this request has no effect.
+- An observation is `"absent"` only if no attempt up to the given number had an
+  effect and the host refuses each of them from then on, even one that is sent
+  later. An adapter that cannot enforce this returns the list of effects. An empty
+  list proves nothing.
 - `idempotencyMs` is the time in which the host answers a repeated operation ID
   with its first effect, less the time that one request can take. It is `null`
   if the host treats every request as new.
-- Evidence passes `decodeHostEvidence`. An observed effect carries an operation
-  ID only if the host stored it.
+- Evidence has the declared shape. An answer with any other part counts as
+  missing. An observed effect carries an operation ID only if the host stored it.
 
 Only a [controlled host](host-operation-fixture.ts) exists so far. A process
-that stopped after `dispatched` may still have sent its request. An `uncertain`
-write has no override. A revoked approval needs a new request ID.
+that stopped after `dispatched` may still have sent its request. The last check
+before a request and its arrival are not one step, so a delay in the network is
+covered only by the guarantees of the host. A call that ends with `stale` may
+have sent its request, and a later reconciliation returns the outcome. An
+`uncertain` write has no override. A revoked approval needs a new request ID.

@@ -1,10 +1,14 @@
-import { Effect } from "effect";
+import { Clock, Effect, Result } from "effect";
 import type { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
 import {
+  decodeHostEvidence,
+  decodeHostEvidenceList,
+  decodeHostIntent,
   HostDenied,
   type HostConflict,
+  type HostDenialEvent,
   type HostDenialReason,
   type HostEvidence,
   type HostIntent,
@@ -14,9 +18,23 @@ import {
 } from "../core/host-operation.ts";
 import type { RepositoryBinding } from "../core/repository.ts";
 import { sha256 } from "../digest.ts";
-import type { AccessDenied } from "../policies/access.ts";
-import { attribute, hostInputDigest, type HostAuthority } from "../policies/host-write.ts";
+import { AccessDenied } from "../policies/access.ts";
+import {
+  attribute,
+  boundRepositories,
+  hostInputDigest,
+  readsOriginal,
+  type HostAuthority,
+  type HostChecks,
+  type ReadAuthority,
+} from "../policies/host-write.ts";
 import type { RepositoryRefusal } from "../runtime/repository-host.ts";
+
+/**
+ * Limit the milliseconds between the start of a mark and its request.
+ * A sender that wakes up later must not send, because somebody else may have sent by then.
+ */
+export const sendWithinMs = 10_000;
 
 /** Ask for one remote write. */
 export type HostCommand = HostAuthority & {
@@ -35,8 +53,24 @@ export type HostReply =
 export type HostObservation =
   /** The host lists effects that could belong to the operation. An empty list proves nothing. */
   | readonly HostEvidence[]
-  /** No earlier request had an effect, and none can have one later. */
+  /**
+   * No attempt up to the given number had an effect, and none of them can have one later.
+   * This includes an attempt that its sender has not sent yet, so the host must refuse it on
+   * arrival. An adapter that cannot enforce this returns the list instead.
+   */
   | "absent";
+
+/** Identify one attempt to send an operation. */
+export type HostAttempt = {
+  /** Describe the write. */
+  readonly intent: HostIntent;
+
+  /** Identify the operation. Every attempt carries the same value. */
+  readonly operationId: string;
+
+  /** Number the attempt. A later attempt of the same operation has a higher number. */
+  readonly attempt: number;
+};
 
 /** Translate one kind of write for one host. It never repeats a request on its own. */
 export type HostAdapter = {
@@ -55,16 +89,12 @@ export type HostAdapter = {
 
   /** Send one request. The host itself enforces the expected revision of the intent. */
   readonly dispatch: (
-    intent: HostIntent,
-    operationId: string,
+    attempt: HostAttempt,
     payload: Uint8Array,
   ) => Effect.Effect<HostReply, HostUnknown>;
 
-  /** Look for the effect of an operation without changing anything that others can see. */
-  readonly observe: (
-    intent: HostIntent,
-    operationId: string,
-  ) => Effect.Effect<HostObservation, HostUnknown>;
+  /** Look for the effect of every attempt up to this one. It causes no effect of its own. */
+  readonly observe: (latest: HostAttempt) => Effect.Effect<HostObservation, HostUnknown>;
 };
 
 /** Run one step in a transaction of its own. It is blocked inside a caller's transaction. */
@@ -94,14 +124,11 @@ export type HostStore = {
     HostDenied
   >;
 
-  /** Take over an operation, so that every other holder of its ticket becomes stale. */
-  readonly claimOperation: (ticket: Ticket) => StoreStep<Ticket, HostDenied>;
-
-  /** Check the authority again and commit that a request is about to be sent. */
+  /** Check read access and the approval again, and commit that a request is about to be sent. */
   readonly markDispatched: (
     ticket: Ticket,
     command: HostAuthority,
-    write: Effect.Effect<unknown, AccessDenied>,
+    checks: HostChecks,
     idempotencyMs: HostAdapter["idempotencyMs"],
   ) => StoreStep<
     /** The caller holds the only ticket that may send. */
@@ -122,7 +149,11 @@ export type HostStore = {
   ) => StoreStep<Ticket, HostDenied>;
 
   /** Record a refusal that no other step records. */
-  readonly auditHostDenial: (intent: HostIntent, reason: HostDenialReason) => StoreStep<void>;
+  readonly auditHostDenial: (
+    intent: HostIntent,
+    reason: HostDenialReason,
+    event: HostDenialEvent,
+  ) => StoreStep<void>;
 };
 
 /** Supply everything that a host operation trusts. No field comes from a request. */
@@ -142,10 +173,10 @@ export type HostServices = {
   readonly write: Effect.Effect<unknown, AccessDenied>;
 
   /**
-   * Check whether the caller may read a repository now, without a network.
-   * It is asked for the source and the destination, and only once if both have the same alias.
+   * Check whether the authenticated caller may read behind the alias of a repository now.
+   * It runs without a network. Its result is compared with the original caller and repository.
    */
-  readonly read: (alias: string) => Effect.Effect<unknown, AccessDenied>;
+  readonly read: (saved: RepositoryBinding) => Effect.Effect<ReadAuthority, AccessDenied>;
 };
 
 /** Receive what is known about a write after one call. */
@@ -205,36 +236,92 @@ type Advance = (
   services: HostServices,
 ) => Effect.Effect<Ticket, HostFailure, SqlClient.SqlClient>;
 
+/** Hold both times of one moment, because neither clock alone shows every pause. */
+type Moment = {
+  /** Supply the wall time in milliseconds. It can be set back during a pause. */
+  readonly wallMs: number;
+
+  /** Supply the monotonic time in nanoseconds. It can stand still while the machine sleeps. */
+  readonly monotonicNanos: bigint;
+};
+
+/** Take over the intent and the bytes, so that no later change by the caller reaches the host. */
+const takeOver = Effect.fn(function* (command: HostCommand) {
+  // Another shape is a defect, because a refusal would store its free text in the audit trail.
+  const intent = yield* Effect.fromResult(decodeHostIntent(command.intent)).pipe(Effect.orDie);
+
+  const own: HostCommand = {
+    intent,
+    scope: command.scope,
+    grant: command.grant,
+    // The constructor always copies, while `slice` of a Node buffer shares its memory.
+    payload: new Uint8Array(command.payload),
+  };
+
+  return own;
+});
+
 /** Audit a refusal, then fail with its reason. A failed audit entry fails the call instead. */
 const refuse = Effect.fn(function* (
   intent: HostIntent,
   reason: AuditedRefusal,
+  event: HostDenialEvent,
   { store }: HostServices,
 ) {
-  yield* store.auditHostDenial(intent, reason);
+  yield* store.auditHostDenial(intent, reason, event);
 
   return yield* new HostDenied({
     reason,
   });
 });
 
-/** List the aliases of the source and the destination, and a shared alias once. */
-function aliasesOf({ source, destination }: HostIntent) {
-  return [...new Set([source.alias, destination.alias])];
-}
-
-/** Require read access to every alias now. The first missing access is audited as "forbidden". */
-const requireRead = Effect.fn(function* (
+/** Check one repository now. Access of another caller or to another repository is denied. */
+const checkRead = Effect.fn(function* (
   intent: HostIntent,
-  aliases: readonly string[],
-  services: HostServices,
+  saved: RepositoryBinding,
+  { read }: HostServices,
 ) {
-  /** Refuse each alias alike, so that the caller cannot tell which one is out of reach. */
-  function refuseRead() {
-    return refuse(intent, "forbidden", services);
+  const authority = yield* read(saved);
+
+  // The check can succeed for whoever asks now, and an alias can lead elsewhere by now.
+  if (!readsOriginal(intent, saved, authority)) {
+    return yield* new AccessDenied({
+      reason: "identity",
+    });
   }
 
-  yield* Effect.forEach(aliases, services.read).pipe(Effect.catchTag("AccessDenied", refuseRead));
+  return authority;
+});
+
+/** Check read access to each repository in order. The first denial ends the check. */
+function checkReads(
+  intent: HostIntent,
+  repositories: readonly RepositoryBinding[],
+  services: HostServices,
+) {
+  /** Check one repository for the caller of the write. */
+  function check(saved: RepositoryBinding) {
+    return checkRead(intent, saved, services);
+  }
+
+  return Effect.forEach(repositories, check);
+}
+
+/** Require read access to each repository now. The first refusal is audited as "forbidden". */
+const requireRead = Effect.fn(function* (
+  intent: HostIntent,
+  repositories: readonly RepositoryBinding[],
+  event: HostDenialEvent,
+  services: HostServices,
+) {
+  /** Refuse each repository alike, so that the caller cannot tell which one is out of reach. */
+  function refuseRead() {
+    return refuse(intent, "forbidden", event, services);
+  }
+
+  yield* checkReads(intent, repositories, services).pipe(
+    Effect.catchTag("AccessDenied", refuseRead),
+  );
 });
 
 /** Detect bytes or an adapter that the approved intent does not name. */
@@ -245,7 +332,7 @@ function differsFromIntent({ intent, payload }: HostCommand, { adapter }: HostSe
 /** Require the bytes and the adapter that the intent names. A difference is audited. */
 const requireMatch = Effect.fn(function* (command: HostCommand, services: HostServices) {
   if (differsFromIntent(command, services)) {
-    yield* refuse(command.intent, "approval", services);
+    yield* refuse(command.intent, "approval", "write", services);
   }
 });
 
@@ -256,9 +343,9 @@ const refuseConflict = Effect.fn(function* (
   services: HostServices,
 ) {
   // The stored write can name other repositories, and a conflict reveals that it exists.
-  yield* requireRead(intent, conflict, services);
+  yield* requireRead(intent, conflict, "write", services);
 
-  return yield* refuse(intent, "conflict", services);
+  return yield* refuse(intent, "conflict", "write", services);
 });
 
 /** Store the write or find its operation. Other inputs under the same request ID are refused. */
@@ -283,17 +370,65 @@ const confirmRepositories = Effect.fn(function* (
 ) {
   /** Audit the refusal, then fail with the cause that the host lookup gave. */
   function returnRefusal(refusal: RepositoryRefusal) {
-    return Effect.andThen(store.auditHostDenial(intent, "repository"), Effect.fail(refusal));
+    return Effect.andThen(
+      store.auditHostDenial(intent, "repository", "write"),
+      Effect.fail(refusal),
+    );
   }
 
-  yield* Effect.forEach([intent.source, intent.destination], confirm).pipe(
-    Effect.catch(returnRefusal),
-  );
+  yield* Effect.forEach(boundRepositories(intent), confirm).pipe(Effect.catch(returnRefusal));
 });
 
 /** Keep a missing answer as a value of its own, so that nobody takes it for a proof. */
 function missingAnswer() {
   return Effect.succeed("unanswered" as const);
+}
+
+/** Keep the decoded effect of a reply. An effect of another shape counts as no answer. */
+function checkReply(reply: HostReply) {
+  if (reply === "refused") {
+    return reply;
+  }
+
+  const evidence = decodeHostEvidence(reply);
+
+  return Result.isSuccess(evidence) ? evidence.success : "unanswered";
+}
+
+/** Keep the decoded effects of an observation. One effect of another shape spoils them all. */
+function checkObservation(observation: HostObservation) {
+  if (observation === "absent") {
+    return observation;
+  }
+
+  // Without the spoiled effect the rest could look like a single match.
+  const evidence = decodeHostEvidenceList(observation);
+
+  return Result.isSuccess(evidence) ? evidence.success : "unanswered";
+}
+
+/** Read both clocks. */
+const readMoment = Effect.fn(function* () {
+  const moment: Moment = {
+    wallMs: yield* Clock.currentTimeMillis,
+    monotonicNanos: yield* Clock.monotonicTimeNanos,
+  };
+
+  return moment;
+});
+
+/** Measure the milliseconds between two moments by the clock that moved further. */
+function elapsedMs(start: Moment, end: Moment) {
+  const wallMs = end.wallMs - start.wallMs;
+
+  const monotonicMs = Number(end.monotonicNanos - start.monotonicNanos) / 1_000_000;
+
+  return Math.max(wallMs, monotonicMs);
+}
+
+/** Subtract the send limit from the lifetime of an ID, because a request can leave that late. */
+function repeatableMs({ idempotencyMs }: HostAdapter) {
+  return idempotencyMs === null ? null : idempotencyMs - sendWithinMs;
 }
 
 /** Detect an operation with a request that may still have an effect. */
@@ -316,7 +451,7 @@ function provenByReply(
   }
 
   if (reply === "refused") {
-    // The refusal covers this request only, and an earlier one may still have an effect.
+    // It covers this attempt only, and an earlier request may still have an effect.
     return hasOpenRequest(before) ? undefined : "absent";
   }
 
@@ -345,26 +480,65 @@ const settle = Effect.fn(function* (ticket: Ticket, proof: Proof, { store }: Hos
   return yield* store.settleOperation(ticket, proof);
 });
 
+/** Bind the checks that the store repeats in the transaction of a mark. */
+function checksFor(intent: HostIntent, services: HostServices): HostChecks {
+  return {
+    read: checkReads(intent, boundRepositories(intent), services),
+    write: services.write,
+  };
+}
+
+/** Number an attempt by the version of its mark, since every later mark has a higher one. */
+function attemptOf(intent: HostIntent, { operationId, fence }: Ticket): HostAttempt {
+  return {
+    intent,
+    operationId,
+    attempt: fence,
+  };
+}
+
+/** Send one marked request and check its reply. A sender that is too late sends nothing. */
+const sendInTime = Effect.fn(function* (
+  started: Moment,
+  marked: Ticket,
+  { intent, payload }: HostCommand,
+  { adapter }: HostServices,
+) {
+  const now = yield* readMoment();
+
+  // An unsent request has no effect, which is exactly what a refusal of the host says.
+  if (elapsedMs(started, now) >= sendWithinMs) {
+    return "refused" as const;
+  }
+
+  return yield* adapter
+    .dispatch(attemptOf(intent, marked), payload)
+    .pipe(Effect.map(checkReply), Effect.catchTag("HostUnknown", missingAnswer));
+});
+
 /** Send one request if the store permits it, and store what the reply proves. */
 const sendOnce = Effect.fn(function* (
   ticket: Ticket,
   command: HostCommand,
   services: HostServices,
 ) {
-  const { intent, payload } = command;
+  const { intent } = command;
 
-  const { store, adapter, write } = services;
+  const { store, adapter } = services;
 
-  const marked = yield* store.markDispatched(ticket, command, write, adapter.idempotencyMs);
+  const checks = checksFor(intent, services);
+
+  // Start before the mark, because the lifetime of the operation ID can start inside of it.
+  const started = yield* readMoment();
+
+  const marked = yield* store.markDispatched(ticket, command, checks, repeatableMs(adapter));
 
   if (marked === "unsafe") {
     return ticket;
   }
 
   // The mark is committed first, so a stopped process never leaves an unrecorded request behind.
-  const reply = yield* adapter
-    .dispatch(intent, marked.operationId, payload)
-    .pipe(Effect.catchTag("HostUnknown", missingAnswer));
+  const reply = yield* sendInTime(started, marked, command, services);
 
   const proof = provenByReply(intent, ticket, reply);
 
@@ -386,7 +560,14 @@ const sendRecorded = Effect.fn(function* (
   return yield* sendOnce(ticket, command, services);
 });
 
-/** Take over an open request and observe it. Without an effect the store decides on a repeat. */
+/** Observe every attempt up to the version of a ticket, and check the answer of the host. */
+function observeAttempts(intent: HostIntent, ticket: Ticket, { adapter }: HostServices) {
+  return adapter
+    .observe(attemptOf(intent, ticket))
+    .pipe(Effect.map(checkObservation), Effect.catchTag("HostUnknown", missingAnswer));
+}
+
+/** Observe an open request. Without an effect the store decides on a repeat. */
 const recoverOpen = Effect.fn(function* (
   ticket: Ticket,
   command: HostCommand,
@@ -394,23 +575,17 @@ const recoverOpen = Effect.fn(function* (
 ) {
   const { intent } = command;
 
-  const { store, adapter } = services;
-
-  // The claim makes the ticket of an earlier sender stale, so only one participant can settle.
-  const claimed = yield* store.claimOperation(ticket);
-
-  const observation = yield* adapter
-    .observe(intent, claimed.operationId)
-    .pipe(Effect.catchTag("HostUnknown", missingAnswer));
+  const observation = yield* observeAttempts(intent, ticket, services);
 
   // An unanswered observation could hide an effect, so it never leads to another request.
   if (observation === "unanswered") {
-    return claimed;
+    return ticket;
   }
 
-  const proof = provenByObservation(intent, claimed, observation);
+  // An observation without proof keeps the version, so a reply on its way can still settle it.
+  const proof = provenByObservation(intent, ticket, observation);
 
-  const settled = yield* settle(claimed, proof, services);
+  const settled = yield* settle(ticket, proof, services);
 
   if (settled.state === "observed") {
     return settled;
@@ -455,16 +630,18 @@ function outcomeOf({ operationId, state, receipt }: Ticket): HostOutcome {
 
 /** Check a command, advance its operation, and check access again before the outcome returns. */
 const perform = Effect.fn(function* (
-  command: HostCommand,
+  received: HostCommand,
   services: HostServices,
   advance: Advance,
 ) {
+  const command = yield* takeOver(received);
+
   const { intent } = command;
 
-  const aliases = aliasesOf(intent);
+  const repositories = boundRepositories(intent);
 
   // Every later answer depends on stored operations, so access comes before the lookup.
-  yield* requireRead(intent, aliases, services);
+  yield* requireRead(intent, repositories, "write", services);
 
   yield* requireMatch(command, services);
 
@@ -473,7 +650,7 @@ const perform = Effect.fn(function* (
   const latest = yield* advance(reserved, command, services);
 
   // The caller can lose access while the host or the store works.
-  yield* requireRead(intent, aliases, services);
+  yield* requireRead(intent, repositories, "result", services);
 
   return outcomeOf(latest);
 });
@@ -485,8 +662,13 @@ const perform = Effect.fn(function* (
  * it sends nothing: "dispatched" gives "uncertain", "absent" gives "absent", and "observed" gives
  * the stored receipt.
  *
- * Read access to the source and the destination is checked before the lookup, and again before any
- * outcome is returned.
+ * A sender that needs `sendWithinMs` or longer from the start of its mark sends nothing.
+ *
+ * Read access to the source and the destination is checked before the lookup, in the transaction
+ * that commits the mark, and before any outcome is returned. Each check must answer for the actor
+ * and the project of the intent, and for the saved repositories.
+ *
+ * An intent of another shape is a defect, and nothing is stored or audited for it.
  */
 export function runHostOperation(
   command: HostCommand,
@@ -503,7 +685,8 @@ export function runHostOperation(
  * otherwise returns "uncertain". In the state "observed" it never sends and returns the receipt.
  *
  * Each request needs the same current authority as the first one, for the original destination.
- * Read access is checked as in `runHostOperation`.
+ * Read access, the send limit and the shape of the intent are checked as in `runHostOperation`,
+ * so read access is also checked in the transaction that commits each mark.
  */
 export function reconcileHostOperation(
   command: HostCommand,

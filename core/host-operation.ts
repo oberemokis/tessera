@@ -39,7 +39,10 @@ export const HostIntent = S.Struct({
   /** Identify the command. One actor reuses it only to repeat the same write. */
   requestId,
 
-  /** Identify the run that the write belongs to. */
+  /**
+   * Identify the run that the write belongs to.
+   * The route that builds the intent checks that the run belongs to the project and the actor.
+   */
   runId,
 
   /** Name the write, for example "ref.update". It selects the adapter. */
@@ -122,7 +125,7 @@ export const HostState = S.Literals([
   "recorded",
   /** A request may have reached the host, and its outcome is unknown. */
   "dispatched",
-  /** No request sent so far had an effect, and none of them can have one later. */
+  /** No attempt so far had an effect, and none can have one later, even if it is still unsent. */
   "absent",
   /** One effect belongs to the operation, and its receipt is stored. */
   "observed",
@@ -160,9 +163,16 @@ export type Ticket = typeof Ticket.Type;
 
 /** Report that a request ID already belongs to a write with other inputs. */
 export type HostConflict = {
-  /** List the aliases of the stored source and destination. Equal aliases appear once. */
-  readonly conflict: readonly string[];
+  /** List the stored source and destination, since an alias alone can lead elsewhere by now. */
+  readonly conflict: readonly RepositoryBinding[];
 };
+
+/** Name what a refused call wanted, so that the trail never shows a completed write as refused. */
+export type HostDenialEvent =
+  /** The call wanted to perform the write or to find its operation. */
+  | "write"
+  /** The call finished its work, and only its outcome is withheld. */
+  | "result";
 
 /** Name the refusals that leave an entry in the audit trail. */
 export type HostDenialReason =
@@ -185,7 +195,10 @@ export class HostDenied extends Data.TaggedError("HostDenied")<{
     | "approval"
     /** The request ID belongs to a write with other inputs. */
     | "conflict"
-    /** Another participant changed the operation first. */
+    /**
+     * Another participant changed the operation first. A request of this call may already have been
+     * sent, and a later reconcile returns the outcome.
+     */
     | "stale";
 }> {}
 
@@ -202,6 +215,9 @@ export const decodeHostIntent = S.decodeUnknownResult(HostIntent, strict);
 
 /** Decode an adapter's evidence, returning a schema failure for any other shape. */
 export const decodeHostEvidence = S.decodeUnknownResult(HostEvidence, strict);
+
+/** Decode all effects of an observation. One effect of another shape fails the whole list. */
+export const decodeHostEvidenceList = S.decodeUnknownResult(S.Array(HostEvidence), strict);
 
 /** Decode a stored receipt, returning a schema failure for any other shape. */
 export const decodeHostReceipt = S.decodeUnknownResult(HostReceipt, strict);

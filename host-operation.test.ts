@@ -1,4 +1,4 @@
-import { Effect, Result } from "effect";
+import { Clock, Deferred, Effect, Result } from "effect";
 import { SqlClient } from "effect/sql";
 import { beforeEach, expect, it } from "vitest";
 import {
@@ -21,16 +21,20 @@ import {
 import {
   reconcileHostOperation,
   runHostOperation,
+  sendWithinMs,
   type HostAdapter,
+  type HostAttempt,
   type HostCommand,
   type HostFailure,
+  type HostObservation,
   type HostOutcome,
   type HostReply,
   type HostServices,
+  type HostStore,
 } from "./orchestration/host-operation.ts";
 import { AccessDenied } from "./policies/access.ts";
 import { decodeApproval, type Approval } from "./policies/approval.ts";
-import { hostInputDigest } from "./policies/host-write.ts";
+import { hostInputDigest, type ReadAuthority } from "./policies/host-write.ts";
 import { authorizeScope, RepositoryDenied } from "./policies/repository-access.ts";
 import { migrate } from "./state/migrations.ts";
 import { decideApproval } from "./state/postgres-approvals.ts";
@@ -129,8 +133,14 @@ type World = {
   /** Identify the actor of the current session. */
   actorId: string;
 
-  /** List the aliases that the owner may read. */
+  /** List the actors who may read. */
+  readonly readers: Set<string>;
+
+  /** List the aliases that a reader may read. */
   readonly readable: Set<string>;
+
+  /** Map each alias to the repository that it leads to now. */
+  readonly leads: Map<string, ReadAuthority["repository"]>;
 
   /** Name the owner's role for writes. */
   role: Role;
@@ -300,9 +310,14 @@ function factsFor(
   };
 }
 
-/** Resolve the owner's read grant for one alias, or deny it once the test removes the alias. */
+/** Detect a session whose actor may read the alias. */
+function mayRead({ actorId, readers, readable }: World, alias: string) {
+  return readers.has(actorId) && readable.has(alias);
+}
+
+/** Resolve the session's read grant for one alias, or deny it once the test removes it. */
 function readFacts(world: World, alias: string): Effect.Effect<unknown, AccessDenied> {
-  if (!world.readable.has(alias)) {
+  if (!mayRead(world, alias)) {
     return Effect.fail(
       new AccessDenied({
         reason: "grant",
@@ -311,7 +326,7 @@ function readFacts(world: World, alias: string): Effect.Effect<unknown, AccessDe
   }
 
   const context = {
-    actorId: owner,
+    actorId: world.actorId,
     projectId,
     stageId: "STAGE-publish",
     environment: "preview",
@@ -335,10 +350,32 @@ function readFacts(world: World, alias: string): Effect.Effect<unknown, AccessDe
   });
 }
 
+/** Read where an alias leads now. */
+function leadOf({ leads }: World, alias: string) {
+  const repository = leads.get(alias);
+
+  if (!repository) {
+    throw Error("The alias leads nowhere");
+  }
+
+  return repository;
+}
+
+/** Pair an alias with the repository that it leads to. */
+function leadTo(alias: string, repositoryId: string): [string, ReadAuthority["repository"]] {
+  return [
+    alias,
+    {
+      apiRoot: destination.apiRoot,
+      repositoryId,
+    },
+  ];
+}
+
 /** Build the read check of the current session. */
 function readAccess(world: World): HostServices["read"] {
   /** Authorize the session's actor against the facts of this moment. */
-  function read(alias: string) {
+  function read({ alias }: RepositoryBinding) {
     const scope = {
       actorId: world.actorId,
       projectId,
@@ -350,7 +387,16 @@ function readAccess(world: World): HostServices["read"] {
       return readFacts(world, alias);
     }
 
-    return authorizeScope(scope, Effect.suspend(resolve));
+    /** Report the authorized actor and the repository behind the alias. */
+    function report(): ReadAuthority {
+      return {
+        actorId: scope.actorId,
+        projectId,
+        repository: leadOf(world, alias),
+      };
+    }
+
+    return Effect.map(authorizeScope(scope, Effect.suspend(resolve)), report);
   }
 
   return read;
@@ -361,10 +407,10 @@ function recordingAccess(world: World, asked: string[]): HostServices["read"] {
   const read = readAccess(world);
 
   /** Remember the alias, then check it. */
-  function recordAndRead(alias: string) {
-    asked.push(alias);
+  function recordAndRead(saved: RepositoryBinding) {
+    asked.push(saved.alias);
 
-    return read(alias);
+    return read(saved);
   }
 
   return recordAndRead;
@@ -417,10 +463,10 @@ function refusingAlias(alias: string, refusal: RepositoryDenied): HostServices["
   return confirm;
 }
 
-/** Change what the adapter reports in its reply. */
-function replyingWith(adapter: HostAdapter, change: Partial<HostEvidence>): HostAdapter {
+/** Change what the adapter reports in its reply. The change may add undeclared fields. */
+function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
   /** Send through the real adapter and alter the evidence. */
-  function dispatch(intent: HostIntent, operationId: string, payload: Uint8Array) {
+  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
     /** Keep a refusal and alter any effect. */
     function alter(reply: HostReply) {
       if (reply === "refused") {
@@ -433,7 +479,7 @@ function replyingWith(adapter: HostAdapter, change: Partial<HostEvidence>): Host
       };
     }
 
-    return Effect.map(adapter.dispatch(intent, operationId, payload), alter);
+    return Effect.map(adapter.dispatch(attempt, payload), alter);
   }
 
   return {
@@ -442,16 +488,72 @@ function replyingWith(adapter: HostAdapter, change: Partial<HostEvidence>): Host
   };
 }
 
-/** Act after the reply arrived and before the caller receives it. */
-function actingAfterReply(adapter: HostAdapter, act: () => void): HostAdapter {
-  /** Send through the real adapter, then act. */
-  function dispatch(intent: HostIntent, operationId: string, payload: Uint8Array) {
-    return Effect.tap(adapter.dispatch(intent, operationId, payload), Effect.sync(act));
+/** Run a step after the reply arrived and before the caller receives it. */
+function actingAfterReply(adapter: HostAdapter, after: Effect.Effect<void>): HostAdapter {
+  /** Send through the real adapter, then run the step. */
+  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
+    return Effect.tap(adapter.dispatch(attempt, payload), after);
   }
 
   return {
     ...adapter,
     dispatch,
+  };
+}
+
+/** Change each effect that an observation lists. */
+function observingWith(adapter: HostAdapter, change: object): HostAdapter {
+  /** Keep a proven absence and alter any listed effect. */
+  function alter(observation: HostObservation) {
+    if (observation === "absent") {
+      return observation;
+    }
+
+    /** Apply the change to one effect. */
+    function altered(effect: HostEvidence) {
+      return {
+        ...effect,
+        ...change,
+      };
+    }
+
+    return observation.map(altered);
+  }
+
+  /** Observe through the real adapter and alter the answer. */
+  function observe(latest: HostAttempt) {
+    return Effect.map(adapter.observe(latest), alter);
+  }
+
+  return {
+    ...adapter,
+    observe,
+  };
+}
+
+/** Run a step after the observation and before the caller receives it. */
+function observingThen(adapter: HostAdapter, after: Effect.Effect<void>): HostAdapter {
+  /** Observe through the real adapter, then run the step. */
+  function observe(latest: HostAttempt) {
+    return Effect.tap(adapter.observe(latest), after);
+  }
+
+  return {
+    ...adapter,
+    observe,
+  };
+}
+
+/** Run a step after the real mark is committed and before its request leaves. */
+function markingThen(after: Effect.Effect<void>): HostStore {
+  /** Mark in the real store, then run the step. */
+  function markDispatched(...mark: Parameters<HostStore["markDispatched"]>) {
+    return Effect.tap(hostOperationStore.markDispatched(...mark), after);
+  }
+
+  return {
+    ...hostOperationStore,
+    markDispatched,
   };
 }
 
@@ -477,7 +579,13 @@ function adapterOf(host: Scene["host"], action: string) {
 function sceneWith(guarantees: Guarantees = {}): Scene {
   const world: World = {
     actorId: owner,
+    readers: new Set([owner]),
     readable: new Set(["gadgets", "widgets", "sprockets"]),
+    leads: new Map([
+      leadTo("gadgets", "900003"),
+      leadTo("widgets", "900001"),
+      leadTo("sprockets", "900004"),
+    ]),
     role: "implementer",
     policy: "policy-1",
     now: 1_000_000,
@@ -533,22 +641,44 @@ function traffic(requests: number, effects: number) {
   };
 }
 
-/** Describe the requests of one command, which all carry its grant. */
-function requestsOf({ intent, grant }: HostCommand, count: number) {
-  /** Describe one request. */
-  function request() {
+/** Describe the requests of one command, which all carry its grant, by their attempts. */
+function requestsOf({ intent, grant }: HostCommand, attempts: readonly number[]) {
+  /** Describe the request of one attempt. */
+  function request(attempt: number) {
     return {
       action: intent.action,
       operationId: grant,
+      attempt,
     };
   }
 
-  return Array.from(
-    {
-      length: count,
-    },
-    request,
-  );
+  return attempts.map(request);
+}
+
+/** List the content digests of the effects that the command caused. */
+function digestsOf(scene: Scene, command: HostCommand) {
+  /** Select the content digest of one effect. */
+  function digestOf({ evidence }: LedgerEffect) {
+    return evidence.payloadDigest;
+  }
+
+  return effectsOf(scene, command).map(digestOf);
+}
+
+/** Describe the audit entry of a call that no read check confirms. */
+function forbiddenEntry(
+  event:
+    /** The call is refused before its work. */
+    | "write"
+    /** Only the outcome is withheld. */
+    | "result",
+) {
+  return {
+    actor_id: "unresolved",
+    event,
+    result: "denied",
+    reason: "forbidden",
+  };
 }
 
 /** List the ledger effects that the command caused. */
@@ -606,14 +736,105 @@ function observedRow(scene: Scene, command: HostCommand) {
   return rowOf(command, "observed", ownReceipt(scene, command));
 }
 
-/** Fail a held scenario whose call ends before its request reaches the gate. */
+/** Fail a held scenario whose call ends before it reaches the gate. */
 function rejectEarlyAnswer(): never {
-  throw Error("The call ended before its request reached the host");
+  throw Error("The call ended before it reached the gate");
 }
 
-/** Wait until the request of the call stands at the gate. */
+/** Wait until the call stands at the gate. */
 async function heldAtHost(gate: RequestGate, call: Promise<Answer>) {
   await Promise.race([Effect.runPromise(gate.arrived), call.then(rejectEarlyAnswer)]);
+}
+
+/** Stop one call at a chosen step until the test lets it go on. */
+type Pause = RequestGate & {
+  /** Report that the call stands here, then wait for the test. */
+  readonly wait: Effect.Effect<void>;
+};
+
+/** Build a gate for a step of the sender. */
+function* buildPause() {
+  const arrived = yield* Deferred.make<void>();
+
+  const opened = yield* Deferred.make<void>();
+
+  const pause: Pause = {
+    wait: Effect.andThen(Deferred.succeed(arrived, undefined), Deferred.await(opened)),
+    arrived: Deferred.await(arrived),
+    open: Effect.asVoid(Deferred.succeed(opened, undefined)),
+  };
+
+  return pause;
+}
+
+/** Hold a clock that stands still until the test moves it. */
+type FrozenClock = {
+  /** Provide this clock to one call. */
+  readonly clock: Clock.Clock;
+
+  /** Move the wall time and the monotonic time forward, each by its own milliseconds. */
+  readonly move: (wallMs: number, monotonicMs: number) => void;
+};
+
+/** Freeze both times of the current clock. */
+function* buildFrozenClock() {
+  const current = yield* Clock.Clock;
+
+  const startMillis = current.currentTimeMillisUnsafe();
+
+  const startNanos = current.monotonicTimeNanosUnsafe();
+
+  const moved = {
+    wall: 0,
+    monotonic: 0,
+  };
+
+  /** Read the frozen wall time in milliseconds. */
+  function wallMillis() {
+    return startMillis + moved.wall;
+  }
+
+  /** Read the frozen wall time in nanoseconds. */
+  function wallNanos() {
+    return BigInt(wallMillis()) * 1_000_000n;
+  }
+
+  /** Read the frozen monotonic time. */
+  function monotonicNanos() {
+    return startNanos + BigInt(moved.monotonic) * 1_000_000n;
+  }
+
+  // A clock can hold these readings as stored effects, which need their own replacement.
+  const readings = {
+    currentTimeMillis: Effect.sync(wallMillis),
+    currentTimeNanos: Effect.sync(wallNanos),
+    monotonicTimeNanos: Effect.sync(monotonicNanos),
+  };
+
+  const clock: Clock.Clock = {
+    ...current,
+    ...readings,
+    currentTimeMillisUnsafe: wallMillis,
+    currentTimeNanosUnsafe: wallNanos,
+    monotonicTimeNanosUnsafe: monotonicNanos,
+
+    /** Keep the sleeps of the current clock, which a spread alone can lose. */
+    sleep(duration) {
+      return current.sleep(duration);
+    },
+  };
+
+  const frozen: FrozenClock = {
+    clock,
+
+    /** Advance the frozen times. */
+    move(wallMs, monotonicMs) {
+      moved.wall += wallMs;
+      moved.monotonic += monotonicMs;
+    },
+  };
+
+  return frozen;
 }
 
 /** The observed value equals the expected one. */
@@ -750,6 +971,13 @@ function clientFor({ database }: DatabaseFixture) {
     return database().runPromise(answered(reconcileHostOperation(command, services)));
   }
 
+  /** Perform the write on a clock that the test controls. */
+  function runOn({ clock }: FrozenClock, command: HostCommand, services: HostServices) {
+    const call = answered(runHostOperation(command, services));
+
+    return database().runPromise(Effect.provideService(call, Clock.Clock, clock));
+  }
+
   /** Read the state of every stored operation. */
   async function operations() {
     const sql = await database().runPromise(SqlClient.SqlClient);
@@ -778,6 +1006,16 @@ function clientFor({ database }: DatabaseFixture) {
     );
   }
 
+  /** Read the entries that the calls of one command leave in the audit trail. */
+  async function trail({ intent }: HostCommand) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select actor_id,event,result,reason from tessera_audit
+        where request_id=${intent.requestId} and event in ('write','result') order by id`,
+    );
+  }
+
   /** Read every row of the database. */
   function everyRow() {
     return database().runPromise(Effect.gen(selectEveryRow));
@@ -801,16 +1039,16 @@ function clientFor({ database }: DatabaseFixture) {
     };
   }
 
-  /** Let two minutes pass for the database and for the host. */
-  async function endLifetime({ world }: Scene) {
+  /** Let time pass for the database and for the host. */
+  async function elapse({ world }: Scene, milliseconds: number) {
     const sql = await database().runPromise(SqlClient.SqlClient);
 
     await database().runPromise(
       sql`update tessera_host_operations
-        set first_dispatched_at=first_dispatched_at-interval '2 minutes'`,
+        set first_dispatched_at=first_dispatched_at-${milliseconds}*interval '1 millisecond'`,
     );
 
-    world.now += 2 * minute;
+    world.now += milliseconds;
   }
 
   return {
@@ -819,12 +1057,14 @@ function clientFor({ database }: DatabaseFixture) {
     approve,
     run,
     reconcile,
+    runOn,
     operations,
     records,
     refusals,
+    trail,
     everyRow,
     expire,
-    endLifetime,
+    elapse,
   };
 }
 
@@ -953,9 +1193,9 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals }: Cli
   );
 
   it(
-    "a participant that lost its place is stale, and its successor attributes the effect",
-    /** A reconciliation fences the sender while its request is open. */
-    async function fenceSender() {
+    "a reconciliation beside a held request changes nothing, and the sender completes",
+    /** Without a proof the reconciliation leaves the ticket of the sender current. */
+    async function keepSenderCurrent() {
       const scene = sceneWith({
         storesOperation: true,
       });
@@ -972,13 +1212,15 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals }: Cli
 
       expectValue(await reconcile(command, services), uncertain);
 
-      await Effect.runPromise(gate.open);
-
-      expectValue(await first, refusedAs("stale"));
-
       expectValue(await operations(), [rowOf(command, "dispatched")]);
 
-      expectValue(await reconcile(command, services), observedBy(scene, command));
+      expectValue(trafficOf(scene), traffic(1, 0));
+
+      await Effect.runPromise(gate.open);
+
+      expectValue(await first, observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
 
       expectValue(trafficOf(scene), traffic(1, 1));
 
@@ -1236,7 +1478,7 @@ function verifyLostStore(
       const command = await approve("first");
 
       const losing = servicesFor(scene, command, {
-        adapter: actingAfterReply(scene.host.comments, disconnectDatabase),
+        adapter: actingAfterReply(scene.host.comments, Effect.sync(disconnectDatabase)),
       });
 
       expectStoreFailure(await run(command, losing));
@@ -1261,7 +1503,9 @@ function verifyLostStore(
 }
 
 /** Each request and each answer needs current authority. */
-function verifyAuthority({ approve, run, reconcile, operations, refusals, expire }: Client) {
+function verifyAuthority(client: Client) {
+  const { approve, run, reconcile, operations, refusals, trail, expire } = client;
+
   /** Take authority away between reservation and dispatch. */
   type LostAuthority = {
     /** Name the loss. */
@@ -1507,6 +1751,12 @@ function verifyAuthority({ approve, run, reconcile, operations, refusals, expire
 
       expectValue(await operations(), [observedRow(scene, command)]);
 
+      expectValue(await trail(command), [forbiddenEntry("result")]);
+
+      expectValue(await run(command, services), refusedAs("forbidden"));
+
+      expectValue(await trail(command), [forbiddenEntry("result"), forbiddenEntry("write")]);
+
       scene.world.readable.add(alias);
 
       expectValue(await run(command, services), observedBy(scene, command));
@@ -1561,22 +1811,22 @@ function verifyAuthority({ approve, run, reconcile, operations, refusals, expire
 
   it.each<ReadChecks>([
     {
-      name: "two repositories are each",
+      name: "two repositories",
       write: commentWrite,
       aliases: ["gadgets", "widgets"],
     },
     {
-      name: "one repository as source and destination is",
+      name: "one repository as source and destination",
       write: {
         ...commentWrite,
         source: destination,
       },
-      aliases: ["widgets"],
+      aliases: ["widgets", "widgets"],
     },
   ])(
-    "$name checked for read access once before the lookup and once before the outcome",
-    /** The number of checks follows the repositories and not their roles. */
-    async function checkEachAliasOnce({ write, aliases }) {
+    "$name: read access is checked before the lookup, in the mark and before the outcome",
+    /** Each check asks for the source and the destination. */
+    async function checkBothSidesThrice({ write, aliases }) {
       const scene = sceneWith();
 
       const command = await approve("first", write);
@@ -1589,7 +1839,7 @@ function verifyAuthority({ approve, run, reconcile, operations, refusals, expire
 
       expectValue(await run(command, services), observedBy(scene, command));
 
-      expectValue(asked, [...aliases, ...aliases]);
+      expectValue(asked, [...aliases, ...aliases, ...aliases]);
     },
   );
 
@@ -1759,8 +2009,626 @@ async function moveRefElsewhere({ host }: Scene, { intent }: HostCommand) {
   host.moveRef(intent, "rev-elsewhere");
 }
 
+/** Answer that no request had an effect. */
+function answeredAbsent() {
+  return absent;
+}
+
+/** Answer that the outcome stays open. */
+function answeredUncertain() {
+  return uncertain;
+}
+
+/** Describe the row of a command without any effect. */
+function absentRow(_scene: Scene, command: HostCommand) {
+  return rowOf(command, "absent");
+}
+
+/** Describe the row of a command whose request is open. */
+function dispatchedRow(_scene: Scene, command: HostCommand) {
+  return rowOf(command, "dispatched");
+}
+
+/** Name what one call returns and stores. */
+type Ending = {
+  /** Describe the answer of the call. */
+  readonly answer: (scene: Scene, command: HostCommand) => Answer;
+
+  /** Describe the stored row after the call. */
+  readonly stored: (scene: Scene, command: HostCommand) => ReturnType<typeof rowOf>;
+};
+
+/** A sender that stops between its mark and its request never adds a second effect. */
+function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elapse }: Client) {
+  it(
+    "a paused sender is refused by the host after a successor proves absence",
+    /** The successor sends attempt 3 while attempt 1 is still unsent. */
+    async function refusePausedAttempt() {
+      const scene = sceneWith({
+        finalAbsence: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      const pause = await Effect.runPromise(Effect.gen(buildPause));
+
+      const pausing = servicesFor(scene, command, {
+        store: markingThen(pause.wait),
+      });
+
+      const sender = run(command, pausing);
+
+      await heldAtHost(pause, sender);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      await Effect.runPromise(pause.open);
+
+      expectValue(await sender, refusedAs("stale"));
+
+      expectValue(scene.host.requests(), requestsOf(command, [3, 1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  /** Choose which time passes for the paused sender. */
+  type ClockMove = {
+    /** Name the case. */
+    readonly name: string;
+
+    /** Move the wall clock by these milliseconds. */
+    readonly wallMs: number;
+
+    /** Move the monotonic clock by these milliseconds. */
+    readonly monotonicMs: number;
+  };
+
+  it.each<ClockMove>([
+    {
+      name: "only the wall clock moves",
+      wallMs: 2 * minute,
+      monotonicMs: 0,
+    },
+    {
+      name: "only the monotonic clock moves",
+      wallMs: 0,
+      monotonicMs: 2 * minute,
+    },
+  ])(
+    "a paused sender on an idempotent host sends nothing once $name",
+    /** The host has forgotten the ID, and the ref accepts the same update again. */
+    async function stopLateRepeat({ wallMs, monotonicMs }) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const services = servicesFor(scene, command);
+
+      const frozen = await Effect.runPromise(Effect.gen(buildFrozenClock));
+
+      const pause = await Effect.runPromise(Effect.gen(buildPause));
+
+      const pausing = servicesFor(scene, command, {
+        store: markingThen(pause.wait),
+      });
+
+      const sender = runOn(frozen, command, pausing);
+
+      await heldAtHost(pause, sender);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      await elapse(scene, 2 * minute);
+
+      await moveRefBack(scene, command);
+
+      frozen.move(wallMs, monotonicMs);
+
+      await Effect.runPromise(pause.open);
+
+      expectValue(await sender, refusedAs("stale"));
+
+      expectValue(scene.host.requests(), requestsOf(command, [2]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  /** Delay one sender between its mark and its request. */
+  type LateSend = Ending & {
+    /** Name the case. */
+    readonly name: string;
+
+    /** Move both clocks by these milliseconds after the mark. */
+    readonly delayMs: number;
+
+    /** List the attempts that leave during the run. */
+    readonly sent: readonly number[];
+
+    /** List all attempts after a later reconciliation. */
+    readonly settled: readonly number[];
+  };
+
+  it.each<LateSend>([
+    {
+      name: "one millisecond within the limit",
+      delayMs: sendWithinMs - 1,
+      answer: observedBy,
+      stored: observedRow,
+      sent: [1],
+      settled: [1],
+    },
+    {
+      name: "at the limit",
+      delayMs: sendWithinMs,
+      answer: answeredAbsent,
+      stored: absentRow,
+      sent: [],
+      settled: [3],
+    },
+  ])(
+    "a sender $name gives one effect after reconciliation",
+    /** A sender beyond the limit sends nothing, which proves absence for a first attempt. */
+    async function limitLateSend({ delayMs, answer, stored, sent, settled }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      const frozen = await Effect.runPromise(Effect.gen(buildFrozenClock));
+
+      /** Let the delay pass on both clocks. */
+      function passDelay() {
+        frozen.move(delayMs, delayMs);
+      }
+
+      const delayed = servicesFor(scene, command, {
+        store: markingThen(Effect.sync(passDelay)),
+      });
+
+      const first = await runOn(frozen, command, delayed);
+
+      expectValue(scene.host.requests(), requestsOf(command, sent));
+
+      expectValue(first, answer(scene, command));
+
+      expectValue(await operations(), [stored(scene, command)]);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, settled));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it(
+    "an early reconciliation keeps the proof of a reply that is still on its way",
+    /** Without a stored ID only the reply of the sender can attribute the effect. */
+    async function keepLateReply() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      const pause = await Effect.runPromise(Effect.gen(buildPause));
+
+      const holding = servicesFor(scene, command, {
+        adapter: actingAfterReply(scene.host.comments, pause.wait),
+      });
+
+      const sender = run(command, holding);
+
+      await heldAtHost(pause, sender);
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+
+      expectValue(await reconcile(command, services), uncertain);
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      await Effect.runPromise(pause.open);
+
+      expectValue(await sender, observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
+/** A receipt and a request need the original reader of the original repositories. */
+function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Client) {
+  it(
+    "another actor with read access is forbidden the owner's receipt",
+    /** The command names the owner, but another session asks. */
+    async function refuseOtherReader() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      scene.world.readers.add("ACTOR-other");
+
+      scene.world.actorId = "ACTOR-other";
+
+      expectValue(await run(command, services), refusedAs("forbidden"));
+
+      expectValue(await reconcile(command, services), refusedAs("forbidden"));
+
+      expectValue(await trail(command), [forbiddenEntry("write"), forbiddenEntry("write")]);
+
+      scene.world.actorId = owner;
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it.each(["gadgets", "widgets"])(
+    "the alias %s that leads to another repository forbids the receipt",
+    /** The receipt returns once the alias leads back. */
+    async function refuseRedirectedAlias(alias) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      const original = leadOf(scene.world, alias);
+
+      scene.world.leads.set(alias, {
+        ...original,
+        repositoryId: "900777",
+      });
+
+      expectValue(await run(command, services), refusedAs("forbidden"));
+
+      expectValue(await reconcile(command, services), refusedAs("forbidden"));
+
+      scene.world.leads.set(alias, original);
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it.each(["gadgets", "widgets"])(
+    "read access to %s lost during the confirmation forbids the first send",
+    /** The approval stays usable, so the write is sent once the access is back. */
+    async function refuseFirstSend(alias) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      /** Withdraw the access while the repositories are confirmed. */
+      function loseAccess() {
+        scene.world.readable.delete(alias);
+      }
+
+      const losing = servicesFor(scene, command, {
+        confirm: confirmingAfter(loseAccess),
+      });
+
+      expectValue(await run(command, losing), refusedAs("forbidden"));
+
+      expectValue(scene.host.requests(), []);
+
+      expectValue(scene.host.effects().length, 0);
+
+      expectValue(await operations(), [rowOf(command, "recorded")]);
+
+      scene.world.readable.add(alias);
+
+      const services = servicesFor(scene, command);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it.each(["gadgets", "widgets"])(
+    "read access to %s lost during the observation forbids a second send",
+    /** The proven absence stays stored, and the write is sent once the access is back. */
+    async function refuseRepeatedSend(alias) {
+      const scene = sceneWith({
+        finalAbsence: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      /** Withdraw the access while the host is observed. */
+      function loseAccess() {
+        scene.world.readable.delete(alias);
+      }
+
+      const losing = servicesFor(scene, command, {
+        adapter: observingThen(scene.host.comments, Effect.sync(loseAccess)),
+      });
+
+      expectValue(await reconcile(command, losing), refusedAs("forbidden"));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 0);
+
+      expectValue(await operations(), [rowOf(command, "absent")]);
+
+      scene.world.readable.add(alias);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1, 3]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
+/** The call rejects with a defect. */
+async function expectRejected(observed: Promise<unknown>) {
+  await expect(observed).rejects.toBeDefined();
+}
+
+/** Only decoded values of the caller and the host decide about a write. */
+function verifyUntrustedValues({ approve, run, reconcile, operations, trail }: Client) {
+  /** List the ways in which an effect of a host fails to decode. */
+  const invalidEffects: readonly [string, object][] = [
+    [
+      "an effect ID outside its form",
+      {
+        effectId: "effect#1",
+      },
+    ],
+    [
+      "an undeclared field",
+      {
+        body: "private-comment-marker",
+      },
+    ],
+  ];
+
+  it.each(invalidEffects)(
+    "a reply with %s is uncertain and stores no receipt",
+    /** A later observation of the real effect attributes it. */
+    async function rejectInvalidReply(_name, change) {
+      const scene = sceneWith({
+        storesOperation: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      const invalid = servicesFor(scene, command, {
+        adapter: replyingWith(scene.host.comments, change),
+      });
+
+      expectValue(await run(command, invalid), uncertain);
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it.each(invalidEffects)(
+    "an observation with %s is uncertain and sends nothing",
+    /** The idempotent host would allow a repeat after a readable answer. */
+    async function rejectInvalidObservation(_name, change) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextReply();
+
+      expectValue(await run(command, services), uncertain);
+
+      const invalid = servicesFor(scene, command, {
+        adapter: observingWith(services.adapter, change),
+      });
+
+      expectValue(await reconcile(command, invalid), uncertain);
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [rowOf(command, "dispatched")]);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(scene.host.effects().length, 1);
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it(
+    "an undecoded intent rejects without an audit entry or a row",
+    /** Free text never reaches the database. The proper command passes afterwards. */
+    async function refuseUndecodedIntent() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      const undecoded = {
+        ...command,
+        intent: {
+          ...command.intent,
+          action: "free text",
+        },
+      };
+
+      await expectRejected(run(undecoded, services));
+
+      await expectRejected(reconcile(undecoded, services));
+
+      expectValue(await trail(command), []);
+
+      expectValue(await operations(), []);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it(
+    "a payload that changes during the confirmation is sent as approved",
+    /** The host receives the bytes whose digest the intent names. */
+    async function sendApprovedBytes() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      /** Overwrite the array of the caller in place. */
+      function overwritePayload() {
+        command.payload.fill(0);
+      }
+
+      const services = servicesFor(scene, command, {
+        confirm: confirmingAfter(overwritePayload),
+      });
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(digestsOf(scene, command), [command.intent.payloadDigest]);
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
 /** Recovery resolves an attributable effect and repeats only what is safe. */
-function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Client) {
+function verifyRecovery({ approve, run, reconcile, operations, elapse }: Client) {
+  /** Let the lifetime of the operation ID end. */
+  async function endLifetime(scene: Scene) {
+    await elapse(scene, 2 * minute);
+  }
+
+  /** Age a lost request on an idempotent host. */
+  type AgedRequest = Ending & {
+    /** Name the age. */
+    readonly name: string;
+
+    /** Let these milliseconds pass after the first request. */
+    readonly ageMs: number;
+
+    /** List all attempts after reconciliation. */
+    readonly attempts: readonly number[];
+
+    /** Count all effects. */
+    readonly effects: number;
+  };
+
+  it.each<AgedRequest>([
+    {
+      name: "45 seconds",
+      ageMs: 45_000,
+      answer: observedBy,
+      stored: observedRow,
+      attempts: [1, 2],
+      effects: 1,
+    },
+    {
+      name: "55 seconds",
+      ageMs: 55_000,
+      answer: answeredUncertain,
+      stored: dispatchedRow,
+      attempts: [1],
+      effects: 0,
+    },
+  ])(
+    "the send limit shortens the lifetime for a request lost $name ago",
+    /** A repeat needs the whole send limit to remain inside the lifetime. */
+    async function shortenLifetime({ ageMs, answer, stored, attempts, effects }) {
+      const scene = sceneWith({
+        idempotencyMs: minute,
+      });
+
+      const command = await approve("first", refWrite);
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      await elapse(scene, ageMs);
+
+      const recovered = await reconcile(command, services);
+
+      expectValue(scene.host.requests(), requestsOf(command, attempts));
+
+      expectValue(recovered, answer(scene, command));
+
+      expectValue(scene.host.effects().length, effects);
+
+      expectValue(await operations(), [stored(scene, command)]);
+    },
+  );
+
   /** Combine a host, a fault and the expected recovery. */
   type Recovery = {
     /** Name the case. */
@@ -1785,8 +2653,8 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       /** The outcome stays open. */
       | "uncertain";
 
-    /** Count all requests. */
-    readonly requests: number;
+    /** List the attempts of all requests. */
+    readonly attempts: readonly number[];
 
     /** Count all effects. */
     readonly effects: number;
@@ -1812,7 +2680,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheReply,
       meanwhile: nothingHappens,
       result: "observed",
-      requests: 1,
+      attempts: [1],
       effects: 1,
     },
     {
@@ -1822,7 +2690,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheReply,
       meanwhile: nothingHappens,
       result: "uncertain",
-      requests: 1,
+      attempts: [1],
       effects: 1,
     },
     {
@@ -1832,7 +2700,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheRequest,
       meanwhile: nothingHappens,
       result: "uncertain",
-      requests: 1,
+      attempts: [1],
       effects: 0,
     },
     {
@@ -1844,7 +2712,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheRequest,
       meanwhile: nothingHappens,
       result: "observed",
-      requests: 2,
+      attempts: [1, 3],
       effects: 1,
     },
     {
@@ -1856,7 +2724,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: delayTheRequest,
       meanwhile: nothingHappens,
       result: "observed",
-      requests: 2,
+      attempts: [1, 3],
       effects: 1,
     },
     {
@@ -1866,7 +2734,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: delayTheRequest,
       meanwhile: nothingHappens,
       result: "uncertain",
-      requests: 1,
+      attempts: [1],
       effects: 1,
     },
     {
@@ -1878,7 +2746,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheReply,
       meanwhile: nothingHappens,
       result: "observed",
-      requests: 1,
+      attempts: [1],
       effects: 1,
     },
     {
@@ -1890,7 +2758,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: delayTheRequest,
       meanwhile: nothingHappens,
       result: "observed",
-      requests: 2,
+      attempts: [1, 2],
       effects: 1,
     },
     {
@@ -1902,7 +2770,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheRequest,
       meanwhile: endLifetime,
       result: "uncertain",
-      requests: 1,
+      attempts: [1],
       effects: 0,
     },
     {
@@ -1912,7 +2780,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheReply,
       meanwhile: moveRefBack,
       result: "uncertain",
-      requests: 1,
+      attempts: [1],
       effects: 1,
     },
     {
@@ -1924,7 +2792,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
       fault: loseTheRequest,
       meanwhile: moveRefElsewhere,
       result: "uncertain",
-      requests: 2,
+      attempts: [1, 2],
       effects: 0,
     },
   ])(
@@ -1941,7 +2809,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
 
       expectValue(await run(command, services), uncertain);
 
-      expectValue(scene.host.requests(), requestsOf(command, 1));
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
 
       await recovery.meanwhile(scene, command);
 
@@ -1951,7 +2819,7 @@ function verifyRecovery({ approve, run, reconcile, operations, endLifetime }: Cl
 
       expectValue(recovered, answerFor(recovery.result, scene, command));
 
-      expectValue(scene.host.requests(), requestsOf(command, recovery.requests));
+      expectValue(scene.host.requests(), requestsOf(command, recovery.attempts));
 
       expectValue(scene.host.effects().length, recovery.effects);
 
@@ -2159,5 +3027,11 @@ postgresSuite(
     verifyAuthority(client);
 
     verifyRecovery(client);
+
+    verifyPausedSenders(client);
+
+    verifyReadIdentity(client);
+
+    verifyUntrustedValues(client);
   },
 );
