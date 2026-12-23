@@ -924,3 +924,126 @@ it(
     ]);
   },
 );
+
+/** Describe the present test check after the harness ran it in each of these operations. */
+function testsRanIn(...operations: StartedOperation[]): ReadonlyMap<string, StartedCheck> {
+  const check = {
+    definition,
+    operations,
+  };
+
+  return new Map([[tests.id, check]]);
+}
+
+const retryReport = {
+  ownerId: report.ownerId,
+  digest: "c".repeat(64),
+};
+
+const retryImport: ImportedOutput = {
+  ...imported,
+  digest: retryReport.digest,
+  operationId: "OP-tests-retry",
+};
+
+it.each<{
+  /** Name the gap in the case title. */
+  readonly gap: string;
+  /** Supply what the first operation left in place of its current report. */
+  readonly leftovers: readonly ImportedOutput[];
+}>([
+  {
+    gap: "missing",
+    leftovers: [],
+  },
+  {
+    gap: "only an attachment",
+    leftovers: [attached],
+  },
+  {
+    gap: "from an earlier definition",
+    leftovers: [
+      {
+        ...imported,
+        definition: "e".repeat(64),
+      },
+    ],
+  },
+])(
+  "does not pass when the report of a failed run is $gap",
+  /** A lost report of a failed run must not leave the passing retry as a pass. */
+  function requireEveryReport({ leftovers }) {
+    const failed = {
+      ...run,
+      check: "failed",
+    };
+
+    const retried = {
+      ...run,
+      observation: "run-2",
+      report: retryReport,
+    };
+
+    const records = [failed, retried];
+
+    const bothRan = testsRanIn(imported, retryImport);
+
+    expectTrialStatus(
+      assessImports(records, [imported, retryImport], bothRan).verdicts[0]?.status,
+      "failed",
+    );
+
+    expectTrialStatus(
+      assessImports(records, [...leftovers, retryImport], bothRan).verdicts[0]?.status,
+      "inconclusive",
+    );
+
+    const retryRan = testsRanIn(retryImport);
+
+    expectTrialStatus(
+      assessImports(records, [retryImport], retryRan).verdicts[0]?.status,
+      "passed",
+    );
+  },
+);
+
+it(
+  "does not let one report stand in for another run with equal bytes",
+  /** Equal bytes from two operations still require one import for each of them. */
+  function requireReportPerOperation() {
+    const planned = {
+      ...tests,
+      trials: ["unit", "integration"],
+    };
+
+    const integration = {
+      ...run,
+      trial: "integration",
+      observation: "run-2",
+    };
+
+    const repeated = {
+      ...imported,
+      operationId: "OP-tests-integration",
+    };
+
+    const present = testsRanIn(imported, repeated);
+
+    /** Evaluate both planned trials from these imports. */
+    function assessTrials(imports: readonly ImportedOutput[]) {
+      const request = {
+        candidate,
+        criteria: [planned],
+        records: [run, integration],
+      };
+
+      return evaluateImports(request, present, imports).verdicts[0]?.status;
+    }
+
+    expectTrialStatus(assessTrials([imported, repeated]), "passed");
+
+    expectTrialStatus(assessTrials([imported]), "inconclusive");
+
+    expectTrialStatus(assessTrials([repeated]), "inconclusive");
+  },
+);

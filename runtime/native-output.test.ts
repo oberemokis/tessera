@@ -785,6 +785,22 @@ test.each<{
 );
 
 test(
+  "refuses a file whose parent directory becomes a link during the read as Link",
+  /** The path still reaches the opened file, so only its parent shows the exchange. */
+  async function refuseExchangedParent() {
+    const claim = await writeClaimed("logs/report.txt", text, "text/plain");
+
+    expectOutcome(await outcomeOf(root, claim), delivered(text, "text/plain"));
+
+    const options = {
+      afterOpen: linkParentOutside,
+    };
+
+    expectOutcome(await outcomeOf(root, claim, options), refused("Link"));
+  },
+);
+
+test(
   "reads only the file of the given root when two roots share a file name",
   /** A claim from one root cannot obtain or accept the other root's file. */
   async function separateRoots() {

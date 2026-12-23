@@ -95,7 +95,8 @@ image data.
 A reader refuses:
 
 - a path outside the assigned root, or a root reached through a link;
-- a symbolic link as the file or a parent, and a file with a second hard link;
+- a symbolic link as the file or a parent, also when a parent link appears during the
+  read, and a file with a second hard link;
 - a directory, pipe or other non-regular file;
 - a file that is cut, exchanged or changed during the read;
 - a missing file, or content of another size, digest or type.

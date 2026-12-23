@@ -324,8 +324,29 @@ function snapshot<T>(value: T): Readonly<T> {
 /** Supply decoded evidence whose verified reports are decided separately for each criterion. */
 type UnverifiedRequest = Omit<Request, "verified">;
 
+/** Supply the reports that count for one criterion and state whether a known run lacks one. */
+type CountedReports = {
+  /** List the reports that can support an observation of this criterion. */
+  readonly verified: Request["verified"];
+
+  /** State whether every started operation known to the caller has a report in the list. */
+  readonly complete: boolean;
+};
+
+/** Lower a pass to inconclusive and keep its samples. Return any other verdict unchanged. */
+function withoutPass(verdict: Verdict): Verdict {
+  if (verdict.status !== "passed") {
+    return verdict;
+  }
+
+  return {
+    ...verdict,
+    status: "inconclusive",
+  };
+}
+
 /** Reject ambiguous histories and recompute each verdict from the reports that count for it. */
-function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => Request["verified"]) {
+function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => CountedReports) {
   /** Extract the plan's criterion identifier for duplicate detection. */
   function extractCriterionId(plan: NonNullable<typeof request.criteria>[number]) {
     return plan.id;
@@ -346,7 +367,12 @@ function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => Request["
 
   /** Compute this criterion's verdict using the request and retained observations. */
   function deriveCriterionVerdict(plan: NonNullable<typeof request.criteria>[number]) {
-    return assess(plan, request.candidate, records, reportsFor(plan));
+    const { verified, complete } = reportsFor(plan);
+
+    const verdict = assess(plan, request.candidate, records, verified);
+
+    // The missing report can belong to a failed run, which a pass beside it would hide.
+    return complete ? verdict : withoutPass(verdict);
   }
 
   /** Compute verdicts for all criteria in plan order. */
@@ -363,13 +389,23 @@ function judge(request: UnverifiedRequest, reportsFor: (plan: Plan) => Request["
   });
 }
 
-/** Decode trusted harness data, reject ambiguous histories and recompute each verdict. */
+/**
+ * Decode trusted harness data, reject ambiguous histories and recompute each verdict. Imported
+ * outputs must go through evaluateImports, because `verified` says nothing about the role, tool,
+ * definition or operation of a report.
+ * @param input Evaluation with the reports that the harness verified. Malformed input throws.
+ * @returns The frozen candidate, distinct observations and one verdict for each criterion.
+ */
 export function evaluate(input: unknown) {
   const request = decode(input);
 
   /** Let every criterion rely on the one list that the trusted harness supplied. */
-  function suppliedReports() {
-    return request.verified;
+  function suppliedReports(): CountedReports {
+    return {
+      verified: request.verified,
+      // This input names no started operations, so no report can be known to be missing.
+      complete: true,
+    };
   }
 
   return judge(request, suppliedReports);
@@ -417,7 +453,10 @@ export type StartedCheck = {
   /** Supply the digest of the check definition that is in force now. */
   readonly definition: string;
 
-  /** Supply the operations in which the harness itself ran this check. */
+  /**
+   * List every operation in which the harness itself ran this check for the evaluated candidate,
+   * also a run that failed or left no report.
+   */
   readonly operations: readonly StartedOperation[];
 };
 
@@ -446,31 +485,57 @@ function reportIdentity({ ownerId, digest }: ImportedOutput) {
   };
 }
 
+/** List the reports by the owner and digest that observations name. */
+function reportIdentities(reports: readonly ImportedOutput[]): Request["verified"] {
+  return reports.map(reportIdentity);
+}
+
+/** Check that this operation of this owner produced the output. */
+function isProducedBy(output: ImportedOutput, { ownerId, operationId }: StartedOperation) {
+  // Operation identifiers are unique only for one owner, so another owner can use the same one.
+  return ownerId === output.ownerId && operationId === output.operationId;
+}
+
 /** Check that the harness itself started the operation that produced this output. */
 function isStarted(output: ImportedOutput, operations: readonly StartedOperation[]) {
-  /** Compare the output's owner and operation with those of one entry. */
-  function producedOutput({ ownerId, operationId }: StartedOperation) {
-    // Operation identifiers are unique only for one owner, so another owner can use the same one.
-    return ownerId === output.ownerId && operationId === output.operationId;
+  /** Attribute the output to one started operation. */
+  function producedOutput(operation: StartedOperation) {
+    return isProducedBy(output, operation);
   }
 
   return operations.some(producedOutput);
 }
 
-/** List the reports that this criterion's present check produced for the candidate. */
+/** Check that this operation left at least one of the reports. */
+function hasReport(operation: StartedOperation, reports: readonly ImportedOutput[]) {
+  /** Attribute one report to the operation. */
+  function cameFromOperation(report: ImportedOutput) {
+    return isProducedBy(report, operation);
+  }
+
+  return reports.some(cameFromOperation);
+}
+
+/** Check that no started operation lacks a report of its own, even if another has equal bytes. */
+function everyOperationReported(
+  operations: readonly StartedOperation[],
+  reports: readonly ImportedOutput[],
+) {
+  /** Look for a report of one started operation. */
+  function leftReport(operation: StartedOperation) {
+    return hasReport(operation, reports);
+  }
+
+  return operations.every(leftReport);
+}
+
+/** List the imported reports that this criterion's present check produced for the candidate. */
 function currentReports(
   plan: Plan,
   candidate: Request["candidate"],
-  check: StartedCheck | undefined,
+  { definition, operations }: StartedCheck,
   imports: readonly ImportedOutput[],
-): Request["verified"] {
-  // Without a present check, nothing shows that a stored report is still current.
-  if (check === undefined) {
-    return [];
-  }
-
-  const { definition, operations } = check;
-
+) {
   /** Match the import's role, tool, definition, candidate and operation to this check. */
   function isCurrentReport(output: ImportedOutput) {
     return (
@@ -484,13 +549,38 @@ function currentReports(
     );
   }
 
-  return imports.filter(isCurrentReport).map(reportIdentity);
+  return imports.filter(isCurrentReport);
+}
+
+/** Select a criterion's current reports and decide whether every run of its check left one. */
+function countedReports(
+  plan: Plan,
+  candidate: Request["candidate"],
+  check: StartedCheck | undefined,
+  imports: readonly ImportedOutput[],
+): CountedReports {
+  // Without a present check, nothing shows that a stored report is still current.
+  if (check === undefined) {
+    return {
+      verified: [],
+      complete: false,
+    };
+  }
+
+  const reports = currentReports(plan, candidate, check, imports);
+
+  return {
+    verified: reportIdentities(reports),
+    complete: everyOperationReported(check.operations, reports),
+  };
 }
 
 /**
- * Recompute each verdict, counting an import only for the check that produced it. The observations
- * come from the trusted harness, and their status is not compared with the content of the report.
- * One import can support several trials of its criterion.
+ * Recompute each verdict, counting an import only for the check that produced it. A criterion
+ * passes only if every started operation of its check has a current report. Otherwise the lost
+ * report of a failed run would leave a pass beside it as the verdict. The observations come from
+ * the trusted harness, and their status is not compared with the content of the report. One import
+ * can support several trials of its criterion.
  * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
  * @param checks Present check for each criterion identifier. Without one, no report is current.
  * @param imports Outputs whose bytes are stored under their owner and digest.
@@ -504,9 +594,9 @@ export function evaluateImports(
   const request = decodeUnverified(input);
 
   // One shared list would let a report of one criterion support another with the same bytes.
-  /** Select this criterion's own reports. */
+  /** Select this criterion's own reports and note whether a started run lacks one. */
   function importedReports(plan: Plan) {
-    return currentReports(plan, request.candidate, checks.get(plan.id), imports);
+    return countedReports(plan, request.candidate, checks.get(plan.id), imports);
   }
 
   return judge(request, importedReports);

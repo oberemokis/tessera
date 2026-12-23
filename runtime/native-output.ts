@@ -216,8 +216,9 @@ const requireCanonicalRoot = Effect.fn(function* (root: string) {
 const requirePlainParent = Effect.fn(function* (path: string) {
   const parent = dirname(path);
 
-  // Node offers no openat: another process of the same user can exchange a parent after this check
-  // and change it back. Only the digest of the claim then refuses foreign bytes.
+  // This runs before the file is opened and again after it was read. Node offers no openat: another
+  // process of the same user can still exchange a parent between the two checks and restore it.
+  // Only the digest of the claim then refuses foreign bytes.
   const canonical = yield* canonicalPath(parent);
 
   if (canonical !== parent) {
@@ -366,7 +367,7 @@ function hasChanged(current: BigIntStats, opened: BigIntStats) {
   );
 }
 
-/** Refuse a file that was cut, exchanged or changed while it was read. */
+/** Refuse a file that was cut, exchanged, changed or moved behind a link while it was read. */
 const requireUndisturbed = Effect.fn(function* (
   file: FileHandle,
   path: string,
@@ -388,6 +389,10 @@ const requireUndisturbed = Effect.fn(function* (
   if (hasChanged(current, opened)) {
     return yield* refuse("Changed");
   }
+
+  // A parent moved out of the root and replaced by a link still leads to the same file, so none of
+  // the comparisons above notices it.
+  yield* requirePlainParent(path);
 });
 
 /** Read an open file completely, provided that it fits the claim and stays the same meanwhile. */
