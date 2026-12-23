@@ -40,7 +40,15 @@ class RestoreMismatch extends Data.TaggedError("RestoreMismatch")<{
     | "adapter";
 }> {}
 
-const migrations = ["journal", "pending", "approvals", "artifacts", "client_commands", "imports"];
+const migrations = [
+  "journal",
+  "pending",
+  "approvals",
+  "artifacts",
+  "client_commands",
+  "imports",
+  "host_operations",
+];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */
 const checkSchema = Effect.gen(function* () {

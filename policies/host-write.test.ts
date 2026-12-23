@@ -1,0 +1,523 @@
+import { expect, it } from "@effect/vitest";
+import { Result } from "effect";
+import { decodeHostIntent, type HostEvidence, type HostState } from "../core/host-operation.ts";
+import { attribute, hostInputDigest, mayDispatch } from "./host-write.ts";
+
+const destination = {
+  version: 1,
+  binding: {
+    stage: "STAGE-publish",
+    contract: {
+      id: "repository-host",
+      version: "1",
+    },
+    adapter: "forge",
+    origin: {
+      _tag: "stage",
+      from: ["default.jsonc"],
+    },
+    required: [],
+    optional: [],
+    gaps: [],
+    settings: "c".repeat(64),
+  },
+  projectId: "PROJECT-a",
+  action: "repository.read",
+  alias: "widgets",
+  webOrigin: "https://git.example.test",
+  apiRoot: "https://git.example.test/api/v4",
+  apiVersion: "v4",
+  release: "18.6.0",
+  repositoryId: "101",
+  principalId: "11",
+};
+
+const source = {
+  ...destination,
+  alias: "gadgets",
+  repositoryId: "103",
+};
+
+const description = {
+  projectId: "PROJECT-a",
+  actorId: "ACTOR-owner",
+  requestId: "REQUEST-1",
+  runId: "RUN-a",
+  action: "ref.update",
+  source,
+  sourceRevision: "rev-source",
+  destination,
+  locator: "refs/heads/main",
+  expected: "rev-old",
+  candidate: "rev-new",
+  payloadDigest: "a".repeat(64),
+};
+
+/** Decode the default write with some fields replaced, as a caller of the policy receives it. */
+function intentWith(changes: object = {}) {
+  return Result.getOrThrow(
+    decodeHostIntent({
+      ...description,
+      ...changes,
+    }),
+  );
+}
+
+const intent = intentWith();
+
+const operationId = "OP-1";
+
+const exact: HostEvidence = {
+  operationId,
+  effectId: "effect-1",
+  principalId: destination.principalId,
+  repositoryId: destination.repositoryId,
+  locator: intent.locator,
+  revision: "rev-new",
+  payloadDigest: intent.payloadDigest,
+};
+
+const receipt = {
+  effectId: "effect-1",
+  revision: "rev-new",
+};
+
+const hour = 3_600_000;
+
+/** Name one row of the retry table with its neighbour that may send. */
+type DispatchCase = {
+  /** Name the refused situation in the case title. */
+  readonly name: string;
+
+  /** Supply the state, the guarantee and the elapsed time that forbid a request. */
+  readonly refused: readonly [HostState, number | null, number];
+
+  /** Supply the nearest inputs that allow a request. */
+  readonly allowed: readonly [HostState, number | null, number];
+};
+
+it.each<[string, HostState, number | null, number]>([
+  ["a recorded operation without idempotency", "recorded", null, 0],
+  ["a recorded operation with idempotency", "recorded", hour, 2 * hour],
+  ["an absent effect without idempotency", "absent", null, 2 * hour],
+  ["an absent effect with idempotency", "absent", hour, 2 * hour],
+  ["a dispatched request at once", "dispatched", hour, 0],
+  ["a dispatched request just inside the lifetime", "dispatched", hour, hour - 1],
+])(
+  "allow a request for %s",
+  /** The state or the host's guarantee rules out a second effect. */
+  function allowRequest(_name, state, idempotencyMs, elapsedMs) {
+    expectDispatch(mayDispatch(state, idempotencyMs, elapsedMs), true);
+  },
+);
+
+it.each<DispatchCase>([
+  {
+    name: "a dispatched request at the end of the lifetime",
+    refused: ["dispatched", hour, hour],
+    allowed: ["dispatched", hour, hour - 1],
+  },
+  {
+    name: "a dispatched request after the lifetime",
+    refused: ["dispatched", hour, hour + 1],
+    allowed: ["dispatched", hour, hour - 1],
+  },
+  {
+    name: "a dispatched request without idempotency",
+    refused: ["dispatched", null, 0],
+    allowed: ["dispatched", hour, 0],
+  },
+  {
+    name: "an observed effect without idempotency",
+    refused: ["observed", null, 0],
+    allowed: ["absent", null, 0],
+  },
+  {
+    name: "an observed effect with idempotency",
+    refused: ["observed", hour, 0],
+    allowed: ["dispatched", hour, 0],
+  },
+])(
+  "forbid a request for $name",
+  /** The neighbour may send, and the one difference forbids it. */
+  function forbidRequest({ refused, allowed }) {
+    expectDispatch(mayDispatch(...allowed), true);
+
+    expectDispatch(mayDispatch(...refused), false);
+  },
+);
+
+/** The retry rule answers exactly this. */
+function expectDispatch(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+it.each<[string, object]>([
+  [
+    "the project",
+    {
+      projectId: "PROJECT-b",
+    },
+  ],
+  [
+    "the actor",
+    {
+      actorId: "ACTOR-other",
+    },
+  ],
+  [
+    "the request",
+    {
+      requestId: "REQUEST-2",
+    },
+  ],
+  [
+    "the run",
+    {
+      runId: "RUN-b",
+    },
+  ],
+  [
+    "the action",
+    {
+      action: "comment.create",
+    },
+  ],
+  [
+    "the source revision",
+    {
+      sourceRevision: "rev-other",
+    },
+  ],
+  [
+    "a missing source revision",
+    {
+      sourceRevision: null,
+    },
+  ],
+  [
+    "the locator",
+    {
+      locator: "refs/heads/other",
+    },
+  ],
+  [
+    "the expected revision",
+    {
+      expected: "rev-other",
+    },
+  ],
+  [
+    "a missing expected revision",
+    {
+      expected: null,
+    },
+  ],
+  [
+    "the candidate",
+    {
+      candidate: "rev-other",
+    },
+  ],
+  [
+    "the payload",
+    {
+      payloadDigest: "b".repeat(64),
+    },
+  ],
+])(
+  "change the input digest with %s",
+  /** The same intent keeps its digest, and one changed field gives another one. */
+  function noticeChangedInput(_name, change) {
+    const digest = hostInputDigest(intent);
+
+    expectSameDigest(hostInputDigest(intentWith()), digest);
+
+    expectOtherDigest(hostInputDigest(intentWith(change)), digest);
+  },
+);
+
+/** List the changes of a binding that move a write to another target. */
+const targetChanges: readonly [string, object][] = [
+  [
+    "adapter",
+    {
+      binding: {
+        ...destination.binding,
+        adapter: "other-forge",
+      },
+    },
+  ],
+  [
+    "adapter settings",
+    {
+      binding: {
+        ...destination.binding,
+        settings: "d".repeat(64),
+      },
+    },
+  ],
+  [
+    "project",
+    {
+      projectId: "PROJECT-b",
+    },
+  ],
+  [
+    "alias",
+    {
+      alias: "sprockets",
+    },
+  ],
+  [
+    "web origin",
+    {
+      webOrigin: "https://other.example.test",
+    },
+  ],
+  [
+    "API root",
+    {
+      apiRoot: "https://git.example.test/api/v5",
+    },
+  ],
+  [
+    "API version",
+    {
+      apiVersion: "v5",
+    },
+  ],
+  [
+    "repository",
+    {
+      repositoryId: "999",
+    },
+  ],
+  [
+    "principal",
+    {
+      principalId: "99",
+    },
+  ],
+  [
+    "change object",
+    {
+      object: {
+        kind: "change",
+        number: 7,
+        sourceRepositoryId: "103",
+        targetRepositoryId: "101",
+      },
+    },
+  ],
+];
+
+it.each(targetChanges)(
+  "change the input digest with the %s of either binding",
+  /** The source and the destination each decide about the effect. */
+  function noticeChangedBinding(_name, change) {
+    const digest = hostInputDigest(intent);
+
+    const movedSource = intentWith({
+      source: {
+        ...source,
+        ...change,
+      },
+    });
+
+    const movedDestination = intentWith({
+      destination: {
+        ...destination,
+        ...change,
+      },
+    });
+
+    expectOtherDigest(hostInputDigest(movedSource), digest);
+
+    expectOtherDigest(hostInputDigest(movedDestination), digest);
+  },
+);
+
+it.each<[string, object]>([
+  [
+    "release",
+    {
+      release: "19.0.0",
+    },
+  ],
+  [
+    "missing release",
+    {
+      release: null,
+    },
+  ],
+  [
+    "origin of the adapter choice",
+    {
+      binding: {
+        ...destination.binding,
+        origin: {
+          _tag: "default",
+          from: ["project.jsonc"],
+        },
+      },
+    },
+  ],
+])(
+  "keep the input digest when only the %s of a binding differs",
+  /** Such a change leaves the target as it is, unlike a change of the principal. */
+  function ignoreUnrelatedDifference(_name, change) {
+    const digest = hostInputDigest(intent);
+
+    const changed = intentWith({
+      source: {
+        ...source,
+        ...change,
+      },
+      destination: {
+        ...destination,
+        ...change,
+      },
+    });
+
+    const moved = intentWith({
+      source: changed.source,
+      destination: {
+        ...changed.destination,
+        principalId: "99",
+      },
+    });
+
+    expectSameDigest(hostInputDigest(changed), digest);
+
+    expectOtherDigest(hostInputDigest(moved), digest);
+  },
+);
+
+/** Equal inputs keep one lowercase hexadecimal SHA-256 digest. */
+function expectSameDigest(observed: string, expected: string) {
+  expect(observed).toMatch(/^[a-f0-9]{64}$/u);
+
+  expect(observed).toBe(expected);
+}
+
+/** A changed input gives another digest. */
+function expectOtherDigest(observed: string, original: string) {
+  expect(observed).not.toBe(original);
+}
+
+it(
+  "attribute the receipt of exact evidence",
+  /** One item carries the operation ID and matches the whole write. */
+  function attributeExactEvidence() {
+    expectReceipt(attribute(intent, operationId, [exact]), receipt);
+  },
+);
+
+it.each<[string, readonly HostEvidence[]]>([
+  ["there is no evidence", []],
+  [
+    "the evidence has no operation ID",
+    [
+      {
+        ...exact,
+        operationId: null,
+      },
+    ],
+  ],
+  [
+    "the evidence has another operation ID",
+    [
+      {
+        ...exact,
+        operationId: "OP-2",
+      },
+    ],
+  ],
+  [
+    "two items carry the operation ID",
+    [
+      exact,
+      {
+        ...exact,
+        effectId: "effect-2",
+      },
+    ],
+  ],
+  [
+    "another item with the operation ID does not match",
+    [
+      exact,
+      {
+        ...exact,
+        effectId: "effect-2",
+        payloadDigest: "b".repeat(64),
+      },
+    ],
+  ],
+  [
+    "another principal acted",
+    [
+      {
+        ...exact,
+        principalId: "99",
+      },
+    ],
+  ],
+  [
+    "another repository changed",
+    [
+      {
+        ...exact,
+        repositoryId: source.repositoryId,
+      },
+    ],
+  ],
+  [
+    "another locator changed",
+    [
+      {
+        ...exact,
+        locator: "refs/heads/other",
+      },
+    ],
+  ],
+  [
+    "the content differs",
+    [
+      {
+        ...exact,
+        payloadDigest: "b".repeat(64),
+      },
+    ],
+  ],
+])(
+  "attribute nothing when %s",
+  /** The exact item alone gives a receipt, and this evidence leaves the outcome open. */
+  function leaveOutcomeOpen(_name, evidence) {
+    expectReceipt(attribute(intent, operationId, [exact]), receipt);
+
+    expectReceipt(attribute(intent, operationId, evidence), undefined);
+  },
+);
+
+it(
+  "attribute the exact item beside a lookalike",
+  /** A lookalike without the operation ID does not disturb the attribution. */
+  function ignoreLookalike() {
+    const lookalike = {
+      ...exact,
+      operationId: null,
+      effectId: "effect-2",
+    };
+
+    expectReceipt(attribute(intent, operationId, [lookalike, exact]), receipt);
+
+    expectReceipt(attribute(intent, operationId, [lookalike]), undefined);
+  },
+);
+
+/** The attribution gives exactly this receipt, or nothing. */
+function expectReceipt(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}

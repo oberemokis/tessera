@@ -1,4 +1,5 @@
 import { Effect, Schema as S } from "effect";
+import type { HostIntent } from "../core/host-operation.ts";
 import { Command, DomainEvent, StageId } from "../core/vocabulary.ts";
 import { authorize } from "./access.ts";
 
@@ -310,3 +311,28 @@ export const invalidation = Effect.fn(function* (input: Approval, facts: Facts, 
 
   return access._tag === "Failure" ? access.failure.reason : undefined;
 });
+
+/**
+ * Decide whether an approval covers exactly this remote write.
+ * It must allow "repository.write" for the same project, actor, request, candidate and inputs, and
+ * its target must be the alias of the destination. Expiry and revocation are checked elsewhere.
+ * @param scope Terms of the approval.
+ * @param intent Decoded description of the write.
+ * @param inputDigest Digest of the write's inputs.
+ * @returns Whether every term matches the write.
+ */
+export function approvesIntent(
+  scope: Approval["scope"],
+  intent: HostIntent,
+  inputDigest: string,
+): boolean {
+  return (
+    scope.action === "repository.write" &&
+    scope.projectId === intent.projectId &&
+    scope.actorId === intent.actorId &&
+    scope.requestId === intent.requestId &&
+    scope.target === intent.destination.alias &&
+    scope.candidate === intent.candidate &&
+    scope.inputDigest === inputDigest
+  );
+}

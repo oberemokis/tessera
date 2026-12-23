@@ -10,7 +10,15 @@ import { migrateGuided } from "../state/postgres-guided.ts";
 import { migrateHarness } from "../state/postgres-harness.ts";
 import { requireDatabase } from "../state/restore-hold.ts";
 
-const journal = ["journal", "pending", "approvals", "artifacts", "client_commands", "imports"];
+const journal = [
+  "journal",
+  "pending",
+  "approvals",
+  "artifacts",
+  "client_commands",
+  "imports",
+  "host_operations",
+];
 
 const tables = [
   "tessera_runs",
@@ -26,6 +34,7 @@ const tables = [
   "tessera_evidence",
   "tessera_client_commands",
   "tessera_imports",
+  "tessera_host_operations",
   "tessera_guided",
   "tessera_guided_steps",
   "tessera_harness",
@@ -39,9 +48,9 @@ function matchesMigration(index: number, id: unknown, name: unknown) {
   return id === index + 1 && name === journal[index];
 }
 
-/** Only the schemas before client commands or imports and the current revision can be upgraded. */
+/** Only the schemas since the artifacts, which is migration 4, can be upgraded. */
 function supportedUpgrade(count: number) {
-  return count === 4 || count === 5 || count === journal.length;
+  return count >= 4 && count <= journal.length;
 }
 
 /** Bind all operations to the same transaction so a late failure rolls back the journal too. */

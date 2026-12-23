@@ -132,6 +132,28 @@ function* createImportTable() {
 
 const imports = Effect.gen(createImportTable);
 
+/** Create the table that keeps each remote write and its outcome, without the content sent. */
+function* createHostOperationTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // One approval covers one write, so a second request key cannot reuse it. An outcome needs an
+  // earlier request, and only an attributed effect has a receipt.
+  yield* sql`create table tessera_host_operations(
+    project_id text, actor_id text, request_id text,
+    approval_id text not null, operation_id text not null,
+    intent jsonb not null, input_digest text not null,
+    state text not null check(state in ('recorded','dispatched','absent','observed')),
+    fence integer not null default 0 check(fence>=0),
+    first_dispatched_at timestamptz, receipt jsonb,
+    primary key(project_id,actor_id,request_id),
+    unique(project_id,approval_id),
+    foreign key(project_id,approval_id) references tessera_intents,
+    check(state='recorded' or first_dispatched_at is not null),
+    check((state='observed')=(receipt is not null)))`;
+}
+
+const hostOperations = Effect.gen(createHostOperationTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -170,11 +192,22 @@ export const beforeImports = run({
   loader: Migrator.fromRecord(withClientCommands),
 });
 
+const withImports = {
+  ...withClientCommands,
+  "006_imports": imports,
+};
+
+/** Restore the last schema without host operations for upgrade tests. */
+export const beforeHostOperations = run({
+  table,
+  loader: Migrator.fromRecord(withImports),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withClientCommands,
-    "006_imports": imports,
+    ...withImports,
+    "007_host_operations": hostOperations,
   }),
 });

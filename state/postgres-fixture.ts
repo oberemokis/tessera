@@ -38,6 +38,9 @@ export type DatabaseFixture = {
 
   /** Tests can block new connections and terminate existing database sessions. */
   disconnectDatabase: () => void;
+
+  /** Tests can allow connections again after a disconnect. The stored data is unchanged. */
+  reopenDatabase: () => void;
 };
 
 /** Only the explicit opt-in enables tests that start a database container. */
@@ -226,6 +229,21 @@ export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) =>
             `alter database ${database} allow_connections false`,
             "-c",
             `select pg_terminate_backend(pid) from pg_stat_activity where datname='${database}'`,
+          );
+        },
+
+        /** Allow new connections to the current database again. */
+        reopenDatabase() {
+          docker(
+            "exec",
+            container,
+            "psql",
+            "-U",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            `alter database ${database} allow_connections true`,
           );
         },
 

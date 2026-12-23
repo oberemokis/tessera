@@ -122,7 +122,14 @@ const changeSchema = Effect.gen(function* () {
 function* loseImportsMigration() {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`delete from tessera_migrations where migration_id=6`;
+  yield* sql`delete from tessera_migrations where migration_id>=6`;
+}
+
+/** Leave a copy whose history ends before the migration for host operations. */
+function* loseHostOperationsMigration() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`delete from tessera_migrations where migration_id=7`;
 }
 
 /** Create a service-specific observer for locating sessions and reconciling submitted prompts. */
@@ -816,6 +823,7 @@ postgresSuite(
         expectRemainingMigrations(await database().runPromise(migrate), [
           [5, "client_commands"],
           [6, "imports"],
+          [7, "host_operations"],
         ]);
 
         expectOriginalArtifactBytes(
@@ -828,7 +836,7 @@ postgresSuite(
       30000,
     );
 
-    /** The restored store applies only the migrations for client commands and imports. */
+    /** The restored store applies only the migrations that follow version 4. */
     function expectRemainingMigrations(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
@@ -1263,6 +1271,7 @@ postgresSuite(
               [changeEngine, "schema"],
               [changeSchema, "schema"],
               [Effect.gen(loseImportsMigration), "schema"],
+              [Effect.gen(loseHostOperationsMigration), "schema"],
             ] as const) {
               await restore(after);
 

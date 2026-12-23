@@ -20,7 +20,8 @@ can consult its existing cursor and submission fence.
    credentials in their original secret stores.
 3. Dump the entire PostgreSQL database in one snapshot, including `public`
    and `dbos`. This covers the journal, audit, approvals, receipts, outbox,
-   frozen definitions, steps, operation bindings and DBOS history. The
+   frozen definitions, steps, operation bindings, remote writes in
+   `tessera_host_operations` and DBOS history. The
    [artifact store](postgres-artifacts.ts) is in this database: include
    content, grants, expiry and evidence pins together. A hash or an export
    of the journal alone cannot replace the bytes.
@@ -83,13 +84,13 @@ and repeat on a new copy from a verified backup.
 
 - Use the [pinned stack](../docs/development.md). This rehearsal covers
   PostgreSQL 18.7 and the [journal migrations](migrations.ts) through
-  `006_imports`. Compare every migration ID and name. On a verified
-  001–004 or 001–005 prefix, apply `migrate` once to the held copy, verify
-  the sequence through 006 and repeat to check there is no further work.
+  `007_host_operations`. Compare every migration ID and name. On a verified
+  001–004, 001–005 or 001–006 prefix, apply `migrate` once to the held copy,
+  verify the sequence through 007 and repeat to check there is no further work.
   This is a forward-only change: since 005, two operators can reuse a
   request ID. Never edit migration history or roll records back to the old
   uniqueness rule.
-- The [inspector](restore.ts) requires the full 001–006 sequence, the guided
+- The [inspector](restore.ts) requires the full 001–007 sequence, the guided
   tables, the operation tables that the supplied readers query, DBOS 5.7.0
   schema version 136, `tessera-guided-v1`, application version `v1` and the
   matching `js_superjson` ticket envelope. Missing tables, conflicting inputs,

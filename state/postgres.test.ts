@@ -62,6 +62,7 @@ postgresSuite(
           [4, "artifacts"],
           [5, "client_commands"],
           [6, "imports"],
+          [7, "host_operations"],
         ]);
 
         expectOriginalRunVersion(
@@ -115,6 +116,7 @@ postgresSuite(
         expectLaterMigrations(await database().runPromise(migrate), [
           [5, "client_commands"],
           [6, "imports"],
+          [7, "host_operations"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -488,7 +490,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 6);
+        expectEveryMigration(await database().runPromise(migrate), 7);
 
         const command = {
           ...start,
@@ -531,9 +533,135 @@ postgresSuite(
       },
     );
 
-    /** A fresh database applies all six migrations. */
+    /** A fresh database applies all seven migrations. */
     function expectEveryMigration(observed: unknown, expected: number) {
       expect(observed).toHaveLength(expected);
+    }
+
+    /** Store one operation row under a consumed approval, as a reservation leaves it. */
+    function* insertRecordedOperation() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`insert into tessera_approvals(project_id,approval_id,request_id,scope,status)
+        values('PROJECT-a','APPROVAL-checked','REQUEST-checked','{"actorId":"ACTOR-a"}','consumed')`;
+
+      yield* sql`insert into tessera_intents values('PROJECT-a','APPROVAL-checked','OP-checked')`;
+
+      yield* sql`insert into tessera_host_operations(
+          project_id,actor_id,request_id,approval_id,operation_id,intent,input_digest,state)
+        values('PROJECT-a','ACTOR-a','REQUEST-checked','APPROVAL-checked','OP-checked','{}',
+          ${"a".repeat(64)},'recorded')`;
+    }
+
+    /** Name the columns of an operation row that the table compares with each other. */
+    type StoredOutcome = {
+      /** Supply the state to store. */
+      readonly state: string;
+
+      /** Say whether the row has the time of its first dispatch. */
+      readonly timed: boolean;
+
+      /** Say whether the row has a receipt. */
+      readonly receipted: boolean;
+    };
+
+    /** Pair a row that the table refuses with its nearest accepted neighbour. */
+    type CheckedOutcome = {
+      /** Name the refused row in the case title. */
+      readonly name: string;
+
+      /** Supply the row that breaks one rule. */
+      readonly refused: StoredOutcome;
+
+      /** Supply the row that keeps every rule. */
+      readonly allowed: StoredOutcome;
+    };
+
+    /** Rewrite the stored operation with one combination of state, time and receipt. */
+    async function writeOutcome({ state, timed, receipted }: StoredOutcome) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      const receipt = receipted ? `{"effectId":"effect-1","revision":"rev-new"}` : null;
+
+      return database().runPromise(
+        sql`update tessera_host_operations set state=${state},
+          first_dispatched_at=case when ${timed} then clock_timestamp() end,
+          receipt=${receipt}::jsonb`,
+      );
+    }
+
+    test.each<CheckedOutcome>([
+      {
+        name: "an unknown state",
+        refused: {
+          state: "unknown",
+          timed: true,
+          receipted: false,
+        },
+        allowed: {
+          state: "absent",
+          timed: true,
+          receipted: false,
+        },
+      },
+      {
+        name: "a receipt without the state observed",
+        refused: {
+          state: "absent",
+          timed: true,
+          receipted: true,
+        },
+        allowed: {
+          state: "observed",
+          timed: true,
+          receipted: true,
+        },
+      },
+      {
+        name: "an observed row without a receipt",
+        refused: {
+          state: "observed",
+          timed: true,
+          receipted: false,
+        },
+        allowed: {
+          state: "observed",
+          timed: true,
+          receipted: true,
+        },
+      },
+      {
+        name: "a dispatched row without its time",
+        refused: {
+          state: "dispatched",
+          timed: false,
+          receipted: false,
+        },
+        allowed: {
+          state: "dispatched",
+          timed: true,
+          receipted: false,
+        },
+      },
+    ])(
+      "the host operation table refuses $name",
+      /** The neighbouring row is stored, and the one difference breaks a check. */
+      async function checkStoredOutcome({ refused, allowed }) {
+        await database().runPromise(migrate);
+
+        await database().runPromise(Effect.gen(insertRecordedOperation));
+
+        await writeOutcome(allowed);
+
+        await expectRefusedByTable(writeOutcome(refused));
+      },
+    );
+
+    /** The database rejects the statement. */
+    async function expectRefusedByTable(observed: Promise<unknown>) {
+      await expect(observed).rejects.toMatchObject({
+        _tag: "SqlError",
+      });
     }
 
     /** Both concurrent submissions receive the same start receipt. */

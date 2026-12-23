@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import { beforeClientCommands, beforeImports } from "../state/migrations.ts";
+import { beforeClientCommands, beforeHostOperations, beforeImports } from "../state/migrations.ts";
 import { readArtifact, setReader, storeArtifact } from "../state/postgres-artifacts.ts";
 import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
 import { holdRestore } from "../state/restore-hold.ts";
@@ -238,6 +238,31 @@ function installation({ database, connection }: DatabaseFixture) {
     refused(invoke(target, "check"));
   }
 
+  /** A schema without the table of host operations is not ready. */
+  async function hostInventory() {
+    const db = database();
+
+    const target = connection();
+
+    const sql = await db.runPromise(SqlClient.SqlClient);
+
+    ready(invoke(target, "init"));
+
+    const found = await db.runPromise(
+      sql`select to_regclass('public.tessera_host_operations') is not null as present`,
+    );
+
+    expectRows(found, [
+      {
+        present: true,
+      },
+    ]);
+
+    await db.runPromise(sql`drop table tessera_host_operations`);
+
+    refused(invoke(target, "check"));
+  }
+
   /** Artifacts and grants stored by an earlier schema stay usable, and a second run is a no-op. */
   async function preserve({ schema }: PreviousSchema) {
     const db = database();
@@ -248,7 +273,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 6);
+    retained(await db.runPromise(Effect.gen(storedState)), 7);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -291,7 +316,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 6);
+    retained(upgraded, 7);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -361,6 +386,8 @@ function installation({ database, connection }: DatabaseFixture) {
 
   test("counts the table of imported outputs in the inventory", inventory, 30_000);
 
+  test("counts the table of host operations in the inventory", hostInventory, 30_000);
+
   test.each<PreviousSchema>([
     {
       version: 4,
@@ -369,6 +396,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 5,
       schema: beforeImports,
+    },
+    {
+      version: 6,
+      schema: beforeHostOperations,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

@@ -1,7 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { Effect, type Exit } from "effect";
+import { Effect, Result, type Exit } from "effect";
+import { decodeHostIntent } from "../core/host-operation.ts";
 import {
   type Approval,
+  approvesIntent,
   decodeApproval,
   decodeAuthority,
   type Facts,
@@ -252,4 +254,138 @@ it.effect(
 /** Decoding fails before any policy can run. */
 function expectDecodingFailure(observed: Exit.Exit<unknown, unknown>, expected: "Failure") {
   expect(observed._tag).toBe(expected);
+}
+
+const destination = {
+  version: 1,
+  binding: {
+    stage: "STAGE-publish",
+    contract: {
+      id: "repository-host",
+      version: "1",
+    },
+    adapter: "forge",
+    origin: {
+      _tag: "stage",
+      from: ["default.jsonc"],
+    },
+    required: [],
+    optional: [],
+    gaps: [],
+    settings: "c".repeat(64),
+  },
+  projectId: "PROJECT-a",
+  action: "repository.read",
+  alias: scope.target,
+  webOrigin: "https://git.example.test",
+  apiRoot: "https://git.example.test/api/v4",
+  apiVersion: "v4",
+  release: null,
+  repositoryId: "101",
+  principalId: "11",
+};
+
+/** Decode the write that the default scope approves. */
+function approvedWrite() {
+  return Result.getOrThrow(
+    decodeHostIntent({
+      projectId: scope.projectId,
+      actorId: scope.actorId,
+      requestId: scope.requestId,
+      runId: "RUN-a",
+      action: "ref.update",
+      source: {
+        ...destination,
+        alias: "repo-source",
+        repositoryId: "103",
+      },
+      sourceRevision: "rev-source",
+      destination,
+      locator: "refs/heads/main",
+      expected: "rev-old",
+      candidate: scope.candidate,
+      payloadDigest: "b".repeat(64),
+    }),
+  );
+}
+
+it.effect.each<[string, object]>([
+  [
+    "another action",
+    {
+      action: "repository.read",
+    },
+  ],
+  [
+    "the start of an execution",
+    {
+      action: "execution.start",
+    },
+  ],
+  [
+    "another project",
+    {
+      projectId: "PROJECT-b",
+    },
+  ],
+  [
+    "another actor",
+    {
+      actorId: "ACTOR-other",
+    },
+  ],
+  [
+    "another request",
+    {
+      requestId: "REQUEST-2",
+    },
+  ],
+  [
+    "another candidate",
+    {
+      candidate: "revision-b",
+    },
+  ],
+  [
+    "another input digest",
+    {
+      inputDigest: "d".repeat(64),
+    },
+  ],
+  [
+    "another target",
+    {
+      target: "repo-b",
+    },
+  ],
+  [
+    "the source repository as its target",
+    {
+      target: "repo-source",
+    },
+  ],
+])(
+  "an approval of exactly the write does not extend to %s",
+  /** The exact scope covers the write, and the one difference does not. */
+  function refuseOtherScope([, changes]) {
+    return Effect.gen(
+      /** Decode both scopes as the ledger does before asking the policy. */
+      function* compareScopes() {
+        const exact = yield* approvalOf("approve");
+
+        const other = yield* approvalOf("approve", changes);
+
+        const intent = approvedWrite();
+
+        expectCoverage(approvesIntent(exact.scope, intent, scope.inputDigest), true);
+
+        expectCoverage(approvesIntent(other.scope, intent, scope.inputDigest), false);
+      },
+    );
+  },
+);
+
+/** The approval covers the write, or it does not. */
+function expectCoverage(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
 }

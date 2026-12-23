@@ -183,3 +183,11 @@ survives grant revocation and expiry for the lifetime of the journal row.
 Collect expired uploads per owner at READ COMMITTED. Collection skips locked
 objects and rechecks pins after locking. No automatic purge of journal history
 or streaming of objects larger than memory is provided.
+
+## Host operations
+
+Migration `007_host_operations` adds `tessera_host_operations`, which keeps one
+[remote write](../orchestration/README.md#host-writes) per project, actor and
+request key. A row holds the intent, its input digest, the state and the
+receipt, but never the payload. One approval covers one row. The
+[installer](../api/install.ts) accepts schemas 4 through 7 for an upgrade.
