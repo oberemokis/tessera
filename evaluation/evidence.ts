@@ -331,8 +331,8 @@ type CountedReports = {
 
   /**
    * State whether every started operation known to the caller has a report in the list that an
-   * observation of this criterion names. A missing report and one that nobody judged both make
-   * this false.
+   * observation of this criterion names, and that observation passes or fails by itself. A missing
+   * report and one that nobody judged both make this false.
    */
   readonly complete: boolean;
 };
@@ -526,7 +526,7 @@ function hasReport(operation: StartedOperation, reports: readonly ImportedOutput
 
 /**
  * Check that every started operation left one of these named reports. An operation fails the check
- * if its own report is missing, even if another has equal bytes, or if no observation names it.
+ * if its own report is missing, even if another has equal bytes, or if no observation judges it.
  */
 function everyOperationReported(
   operations: readonly StartedOperation[],
@@ -568,10 +568,15 @@ function namesReport(entry: RecordEntry, report: ImportedOutput) {
   return isDeepStrictEqual(entry.report, reportIdentity(report));
 }
 
+/** Check that an observation with this outcome judges the report that it names. */
+function judgesReport(outcome: Status) {
+  return outcome === "passed" || outcome === "failed";
+}
+
 /**
- * Select the reports that an observation of this criterion names. Two operations of one owner can
- * share an observation if their reports have equal bytes, which is harmless because equal reports
- * state the same result.
+ * Select the reports that an observation of this criterion names, if that observation passes or
+ * fails by itself. Two operations of one owner can share an observation if their reports have equal
+ * bytes, which is harmless because equal reports state the same result.
  */
 function namedReports(
   plan: Plan,
@@ -579,14 +584,20 @@ function namedReports(
   records: readonly RecordEntry[],
   reports: readonly ImportedOutput[],
 ) {
-  /** Look for an observation that names this report. */
+  const verified = reportIdentities(reports);
+
+  /** Look for an observation that names and judges this report. */
   function isNamed(report: ImportedOutput) {
-    /** Skip an observation that the verdict ignores, because it judges no report. */
-    function countsAndNamesReport(entry: RecordEntry) {
-      return matches(entry, plan, candidate) && namesReport(entry, report);
+    /** Skip an observation that the verdict ignores or that neither passes nor fails. */
+    function countsAndJudgesReport(entry: RecordEntry) {
+      return (
+        matches(entry, plan, candidate) &&
+        namesReport(entry, report) &&
+        judgesReport(supported(entry, plan, verified))
+      );
     }
 
-    return records.some(countsAndNamesReport);
+    return records.some(countsAndJudgesReport);
   }
 
   return reports.filter(isNamed);
@@ -594,7 +605,8 @@ function namedReports(
 
 /**
  * Select a criterion's current reports and decide whether they are complete. They are not if the
- * report of a started run is missing or if no observation of this criterion names it.
+ * report of a started run is missing, or if no observation of this criterion that passes or fails
+ * by itself names it.
  */
 function countedReports(
   plan: Plan,
@@ -624,9 +636,13 @@ function countedReports(
 /**
  * Recompute each verdict, counting an import only for the check that produced it. A criterion
  * passes only if every started operation of its check has a current report that an observation of
- * this criterion names. Otherwise a pass could hide a failed run whose report is missing or was
- * never judged. The observations come from the trusted harness, and their status is not compared
- * with the content of the report. One import can support several trials of its criterion.
+ * this criterion names, and that observation must pass or fail by itself. A reported pass with a
+ * failed required item or without the planned metric does neither. Otherwise a pass could hide a
+ * failed run whose report is missing or was never judged. After a run that ended early or skipped
+ * the check, a passing retry on the same candidate therefore stays inconclusive, unless both
+ * reports have equal bytes. The observations come from the trusted harness, and their status is
+ * not compared with the content of the report. One import can support several trials of its
+ * criterion.
  * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
  * @param checks Present check for each criterion identifier. Without one, no report is current.
  * @param imports Outputs whose bytes are stored under their owner and digest.

@@ -1047,9 +1047,27 @@ it.each<{
       },
     ],
   },
+  {
+    gap: "reports an operation that failed",
+    leftovers: [
+      {
+        ...failedRun,
+        operation: "failed",
+      },
+    ],
+  },
+  {
+    gap: "reports a skipped check",
+    leftovers: [
+      {
+        ...failedRun,
+        check: "skipped",
+      },
+    ],
+  },
 ])(
   "does not pass when the observation of a failed run $gap",
-  /** A stored report that no observation names can hide a failure behind the passing retry. */
+  /** A stored report that no observation judges can hide a failure behind the passing retry. */
   function requireNamedReports({ leftovers }) {
     const imports = [imported, retryImport];
 
