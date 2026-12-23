@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { Effect, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
@@ -343,6 +344,23 @@ async function expectAccepted(observed: Promise<unknown>) {
   await expect(observed).resolves.not.toBe("unsafe");
 }
 
+/** Fail a scenario whose call resolves although it has to reject. */
+function rejectResolved(): never {
+  throw Error("The call did not reject");
+}
+
+/** Print a rejection with all its causes and fields. */
+function printRejection(rejection: unknown) {
+  return inspect(rejection, {
+    depth: null,
+  });
+}
+
+/** Print the defect of a call, and fail if the call resolves. */
+function printedRejection(call: Promise<unknown>) {
+  return call.then(rejectResolved, printRejection);
+}
+
 /** Serialize PostgreSQL bigint columns as text. JSON has no such type. */
 function printable(_key: string, value: unknown) {
   return typeof value === "bigint" ? String(value) : value;
@@ -473,6 +491,13 @@ postgresSuite(
       return database().runPromise(
         sql`select * from tessera_audit where request_id=${`REQUEST-${key}`} order by id`,
       );
+    }
+
+    /** Read the audit trail of every project and request. */
+    async function everyAuditEntry() {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(sql`select * from tessera_audit order by id`);
     }
 
     /** Read how the later checks of the approval of one request key ended. */
@@ -615,7 +640,9 @@ postgresSuite(
           intent,
         };
 
-        await expectFailed(reserve(undeclared));
+        const printed = await printedRejection(reserve(undeclared));
+
+        expectOmitted(printed, [intent.body]);
 
         expectValue(await operations(), []);
 
@@ -1098,6 +1125,69 @@ postgresSuite(
             event: "write",
             result: "denied",
             reason: "forbidden",
+          },
+        ]);
+
+        expectValue(await mark(ticket, command), {
+          ...ticket,
+          fence: 1,
+          state: "dispatched",
+        });
+      },
+    );
+
+    test.each<[string, object]>([
+      [
+        "request",
+        {
+          requestId: "private scope text",
+        },
+      ],
+      [
+        "project",
+        {
+          projectId: "PROJECT-other",
+        },
+      ],
+      [
+        "candidate",
+        {
+          candidate: "rev-other",
+        },
+      ],
+    ])(
+      "a mark under terms for another %s gives approval and keeps the operation",
+      /** The refusal is audited under the stored write, whose own terms then mark it. */
+      async function refuseMarkWithOtherTerms(_name, terms) {
+        const { command, ticket } = await reserved("first");
+
+        const changed = {
+          ...command,
+          scope: {
+            ...command.scope,
+            ...terms,
+          },
+        };
+
+        // The facts follow the changed terms, so an unchecked term would reach the audit trail.
+        await expectDenied(mark(ticket, changed), "approval");
+
+        expectValue(await operations(), [recordedRow(command)]);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectOmitted(await everyAuditEntry(), ["private scope text", "PROJECT-other"]);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "ACTOR-owner",
+            event: "write",
+            result: "denied",
+            reason: "approval",
           },
         ]);
 

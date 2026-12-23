@@ -251,7 +251,9 @@ A call sends at most one request, and each request needs a valid approval.
 Reconciliation repeats an open request only if the host reports final absence
 or still recognizes the operation ID. An unanswered observation sends nothing.
 A refused repeat stays `uncertain`, because the refusal says nothing about the
-first request. An existing effect can be attributed without a valid approval.
+first request. An existing effect can be attributed without a valid approval. Access,
+the policy and the expiry are checked in the transaction that permits a request.
+A change after that commit can miss a request that leaves within ten seconds.
 
 A sender can stop between its mark and its request. Two rules keep a late request
 from causing a second effect. Each request carries the number of its attempt, and
@@ -261,6 +263,9 @@ subtracted from the period in which a repeat is allowed.
 
 An adapter must guarantee the following:
 
+- `action`, `apiRoot` and `principalId` name the only kind of write, API address and
+  account that it uses. A write that names another one is refused with `approval`
+  before anything is stored.
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
@@ -270,7 +275,8 @@ An adapter must guarantee the following:
   list proves nothing.
 - `idempotencyMs` is the time in which the host answers a repeated operation ID
   with its first effect, less the time that one request can take. It is `null`
-  if the host treats every request as new.
+  if the host treats every request as new. The database measures it, so its clock
+  must not be set back. An age below zero never permits a repeat.
 - Evidence has the declared shape. An answer with any other part counts as
   missing. An observed effect carries an operation ID only if the host stored it.
 

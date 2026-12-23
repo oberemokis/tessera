@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { Clock, Deferred, Effect, Result } from "effect";
 import { SqlClient } from "effect/sql";
 import { beforeEach, expect, it } from "vitest";
@@ -153,7 +154,7 @@ type World = {
 };
 
 /** Choose what the controlled host guarantees. */
-type Guarantees = Omit<ControlledHostOptions, "now">;
+type Guarantees = Omit<ControlledHostOptions, "account" | "now">;
 
 /** Pair the trusted facts with the controlled host of one test. */
 type Scene = {
@@ -598,6 +599,10 @@ function sceneWith(guarantees: Guarantees = {}): Scene {
 
   const host = controlledHost({
     ...guarantees,
+    account: {
+      apiRoot: destination.apiRoot,
+      principalId: destination.principalId,
+    },
     now,
   });
 
@@ -680,6 +685,14 @@ function forbiddenEntry(
     reason: "forbidden",
   };
 }
+
+/** Describe the audit entry of a write that its approval or its adapter does not cover. */
+const uncoveredEntry = {
+  actor_id: owner,
+  event: "write",
+  result: "denied",
+  reason: "approval",
+};
 
 /** List the ledger effects that the command caused. */
 function effectsOf({ host }: Scene, { grant }: HostCommand) {
@@ -872,6 +885,22 @@ function expectOmitted(observed: readonly string[], grant: string, contents: rea
   }
 }
 
+/** No audit row holds any of the markers. */
+function expectUnrecorded(observed: unknown, markers: readonly string[]) {
+  const text = JSON.stringify(observed);
+
+  for (const marker of markers) {
+    expect(text).not.toContain(marker);
+  }
+}
+
+/** No printed rejection holds the marker. */
+function expectUnprinted(observed: readonly string[], marker: string) {
+  for (const printed of observed) {
+    expect(printed).not.toContain(marker);
+  }
+}
+
 /** Read every row of every table as text. */
 function* selectEveryRow() {
   const sql = yield* SqlClient.SqlClient;
@@ -996,6 +1025,20 @@ function clientFor({ database }: DatabaseFixture) {
     );
   }
 
+  /** Read every column of every stored operation. */
+  async function storedRows() {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(sql`select * from tessera_host_operations order by request_id`);
+  }
+
+  /** Read every row of the audit trail as text, whatever project and request it names. */
+  async function auditRows() {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(sql`select entry::text as line from tessera_audit as entry`);
+  }
+
   /** Read the reasons of the refused writes of one command. */
   async function refusals({ intent }: HostCommand) {
     const sql = await database().runPromise(SqlClient.SqlClient);
@@ -1012,7 +1055,8 @@ function clientFor({ database }: DatabaseFixture) {
 
     return database().runPromise(
       sql`select actor_id,event,result,reason from tessera_audit
-        where request_id=${intent.requestId} and event in ('write','result') order by id`,
+        where project_id=${intent.projectId} and request_id=${intent.requestId}
+        and event in ('write','result') order by id`,
     );
   }
 
@@ -1060,6 +1104,8 @@ function clientFor({ database }: DatabaseFixture) {
     runOn,
     operations,
     records,
+    storedRows,
+    auditRows,
     refusals,
     trail,
     everyRow,
@@ -1727,6 +1773,53 @@ function verifyAuthority(client: Client) {
     },
   );
 
+  /** Keep the adapter of the action and replace some of its fields. */
+  function adapterWith(adapter: HostAdapter, change: object): HostAdapter {
+    return {
+      ...adapter,
+      ...change,
+    };
+  }
+
+  it.each<[string, object]>([
+    [
+      "API address",
+      {
+        apiRoot: "https://git.example.test/api/v5",
+      },
+    ],
+    [
+      "account",
+      {
+        principalId: "900999",
+      },
+    ],
+  ])(
+    "an adapter of another %s gives approval without a row or a request",
+    /** The refusal is audited once, and the right adapter then sends the same command. */
+    async function refuseOtherAccount(_name, change) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const misused = servicesFor(scene, command, {
+        adapter: adapterWith(scene.host.comments, change),
+      });
+
+      expectValue(await run(command, misused), refusedAs("approval"));
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(await operations(), []);
+
+      expectValue(await trail(command), [uncoveredEntry]);
+
+      expectValue(await run(command, servicesFor(scene, command)), observedBy(scene, command));
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+    },
+  );
+
   it.each(["gadgets", "widgets"])(
     "read access to %s lost during the request withholds the receipt",
     /** The effect is stored, and the receipt returns with the access. */
@@ -1960,6 +2053,141 @@ function verifyAuthority(client: Client) {
       expectValue(trafficOf(scene), traffic(2, 1));
 
       expectValue(await operations(), [observedRow(scene, delivered), rowOf(dropped, "absent")]);
+    },
+  );
+}
+
+/** A later call of an operation that can still send needs terms that cover the write. */
+function verifyRepeatedTerms(client: Client) {
+  const { approve, run, reconcile, operations, storedRows, auditRows, trail } = client;
+
+  /** Stop the first run at a refused confirmation, which leaves the write recorded. */
+  async function stopRecorded(scene: Scene, command: HostCommand) {
+    const refusal = new RepositoryDenied({
+      reason: "repository",
+    });
+
+    const stopping = servicesFor(scene, command, {
+      confirm: refusingAlias("widgets", refusal),
+    });
+
+    expectValue(await run(command, stopping), {
+      failed: refusal,
+    });
+  }
+
+  /** Lose the first request, then the read access of its recovery, which leaves it absent. */
+  async function stopAbsent(scene: Scene, command: HostCommand) {
+    scene.host.loseNextRequest();
+
+    expectValue(await run(command, servicesFor(scene, command)), uncertain);
+
+    /** Withdraw the access while the host is observed. */
+    function loseAccess() {
+      scene.world.readable.delete("widgets");
+    }
+
+    const losing = servicesFor(scene, command, {
+      adapter: observingThen(scene.host.comments, Effect.sync(loseAccess)),
+    });
+
+    expectValue(await reconcile(command, losing), refusedAs("forbidden"));
+
+    scene.world.readable.add("widgets");
+  }
+
+  /** Describe an operation that a later call can still send. */
+  type OpenOperation = {
+    /** Bring the operation into its state. */
+    readonly stop: (scene: Scene, command: HostCommand) => Promise<void>;
+
+    /** Supply the audit entry that reaching the state leaves. */
+    readonly entry: object;
+
+    /** List the attempts that left before the state was reached. */
+    readonly sent: readonly number[];
+
+    /** List all attempts after the unchanged command sent the write. */
+    readonly settled: readonly number[];
+  };
+
+  const recordedOperation: OpenOperation = {
+    stop: stopRecorded,
+    entry: {
+      actor_id: owner,
+      event: "write",
+      result: "denied",
+      reason: "repository",
+    },
+    sent: [],
+    settled: [1],
+  };
+
+  const absentOperation: OpenOperation = {
+    stop: stopAbsent,
+    entry: forbiddenEntry("write"),
+    sent: [1],
+    settled: [1, 3],
+  };
+
+  const freeTextRequest = {
+    requestId: "private scope text",
+  };
+
+  const otherProject = {
+    projectId: "PROJECT-other",
+  };
+
+  it.each<[string, string, OpenOperation, object]>([
+    ["recorded", "free text as the request", recordedOperation, freeTextRequest],
+    ["recorded", "another project", recordedOperation, otherProject],
+    ["absent", "free text as the request", absentOperation, freeTextRequest],
+    ["absent", "another project", absentOperation, otherProject],
+  ])(
+    "a %s write reconciled under terms with %s gives approval and keeps them out of the audit",
+    /** Nothing leaves or changes, and the unchanged command then sends the write. */
+    async function refuseOtherTerms(_state, _term, operation, terms) {
+      const scene = sceneWith({
+        finalAbsence: true,
+      });
+
+      const command = await approve("first");
+
+      await operation.stop(scene, command);
+
+      expectValue(scene.host.requests(), requestsOf(command, operation.sent));
+
+      const before = await storedRows();
+
+      const changed: HostCommand = {
+        ...command,
+        scope: {
+          ...command.scope,
+          ...terms,
+        },
+      };
+
+      // The facts follow the changed terms, so an unchecked term would reach the audit trail.
+      const services = servicesFor(scene, changed);
+
+      expectValue(await reconcile(changed, services), refusedAs("approval"));
+
+      expectValue(scene.host.requests(), requestsOf(command, operation.sent));
+
+      expectValue(await storedRows(), before);
+
+      expectUnrecorded(await auditRows(), [freeTextRequest.requestId, otherProject.projectId]);
+
+      expectValue(await trail(command), [operation.entry, uncoveredEntry]);
+
+      expectValue(
+        await reconcile(command, servicesFor(scene, command)),
+        observedBy(scene, command),
+      );
+
+      expectValue(scene.host.requests(), requestsOf(command, operation.settled));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
     },
   );
 }
@@ -2405,9 +2633,21 @@ function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Clie
   );
 }
 
-/** The call rejects with a defect. */
-async function expectRejected(observed: Promise<unknown>) {
-  await expect(observed).rejects.toBeDefined();
+/** Fail a scenario whose call resolves although it has to reject. */
+function rejectResolved(): never {
+  throw Error("The call did not reject");
+}
+
+/** Print a rejection with all its causes and fields. */
+function printRejection(rejection: unknown) {
+  return inspect(rejection, {
+    depth: null,
+  });
+}
+
+/** Print the defect of a call, and fail if the call resolves. */
+function printedRejection(call: Promise<unknown>) {
+  return call.then(rejectResolved, printRejection);
 }
 
 /** Only decoded values of the caller and the host decide about a write. */
@@ -2514,9 +2754,11 @@ function verifyUntrustedValues({ approve, run, reconcile, operations, trail }: C
         },
       };
 
-      await expectRejected(run(undecoded, services));
+      const printedRun = await printedRejection(run(undecoded, services));
 
-      await expectRejected(reconcile(undecoded, services));
+      const printedReconcile = await printedRejection(reconcile(undecoded, services));
+
+      expectUnprinted([printedRun, printedReconcile], undecoded.intent.action);
 
       expectValue(await trail(command), []);
 
@@ -2552,6 +2794,45 @@ function verifyUntrustedValues({ approve, run, reconcile, operations, trail }: C
       expectValue(await run(command, services), observedBy(scene, command));
 
       expectValue(digestsOf(scene, command), [command.intent.payloadDigest]);
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it(
+    "terms that change during the confirmation leave the call as approved",
+    /** The call works on its own copy of the terms of the approval. */
+    async function keepApprovedTerms() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const scope = {
+        ...command.scope,
+      };
+
+      const held: HostCommand = {
+        ...command,
+        scope,
+      };
+
+      /** Overwrite the request in the terms of the caller in place. */
+      function replaceRequest() {
+        Object.assign(scope, {
+          requestId: "private scope text",
+        });
+      }
+
+      // The trusted facts come from the untouched command.
+      const services = servicesFor(scene, command, {
+        confirm: confirmingAfter(replaceRequest),
+      });
+
+      expectValue(await run(held, services), observedBy(scene, command));
+
+      expectValue(scope.requestId, "private scope text");
 
       expectValue(scene.host.requests(), requestsOf(command, [1]));
 
@@ -3025,6 +3306,8 @@ postgresSuite(
     verifyLostStore(client, fixture);
 
     verifyAuthority(client);
+
+    verifyRepeatedTerms(client);
 
     verifyRecovery(client);
 

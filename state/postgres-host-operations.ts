@@ -13,7 +13,7 @@ import {
   type HostReceipt,
 } from "../core/host-operation.ts";
 import type { AccessDenied } from "../policies/access.ts";
-import { approvesIntent, type Approval } from "../policies/approval.ts";
+import { approvesIntent } from "../policies/approval.ts";
 import {
   boundRepositories,
   mayDispatch,
@@ -199,8 +199,11 @@ function writeDenial(
   };
 }
 
-/** Describe a retry whose caller could not be identified, so that no claimed name is recorded. */
-function unresolvedDenial({ projectId, requestId }: Approval["scope"]): Denial {
+/**
+ * Describe a retry whose caller could not be identified, so that no claimed name is recorded.
+ * The project and the request come from the write, because undecoded terms can hold free text.
+ */
+function unresolvedDenial({ projectId, requestId }: HostIntent): Denial {
   return {
     projectId,
     requestId,
@@ -212,15 +215,23 @@ function unresolvedDenial({ projectId, requestId }: Approval["scope"]): Denial {
   };
 }
 
-/** Check the grant, the policy and the expiry now. Every refusal leaves an audit entry. */
+/** Check the terms, the grant, the policy and the expiry now. Every refusal is audited. */
 const holdsGrant = Effect.fn(function* (
-  scope: Approval["scope"],
+  { intent, scope }: HostAuthority,
+  digest: string,
   operationId: string,
   write: Effect.Effect<unknown, AccessDenied>,
 ) {
+  // Compare first, because the grant check writes the request of the terms to the audit trail.
+  if (!approvesIntent(scope, intent, digest)) {
+    yield* insertDenial(writeDenial(intent, "approval"));
+
+    return false;
+  }
+
   /** Audit unreadable facts here, because the grant check records only an identified caller. */
   function denyUnresolved() {
-    return Effect.as(insertDenial(unresolvedDenial(scope)), "denied" as const);
+    return Effect.as(insertDenial(unresolvedDenial(intent)), "denied" as const);
   }
 
   const grant = yield* verifyGrant(scope, operationId, write).pipe(
@@ -280,7 +291,7 @@ function isCurrent(held: Ticket, stored: Ticket) {
   return held.operationId === stored.operationId && held.fence === stored.fence;
 }
 
-/** Lock an operation and return its version, or nothing once another participant changed it. */
+/** Lock an operation and return it, or nothing once another participant changed it. */
 const lockCurrent = Effect.fn(function* (held: Ticket) {
   const stored = yield* lockOperation(held);
 
@@ -288,7 +299,7 @@ const lockCurrent = Effect.fn(function* (held: Ticket) {
     return undefined;
   }
 
-  return isCurrent(held, stored.ticket) ? stored.ticket : undefined;
+  return isCurrent(held, stored.ticket) ? stored : undefined;
 });
 
 /** Encode a receipt for its column. A JSON null would count as a receipt. */
@@ -373,7 +384,7 @@ const reserveLocked = Effect.fn(function* (
   digest: string,
   write: Effect.Effect<unknown, AccessDenied>,
 ) {
-  const { intent, scope, grant } = command;
+  const { intent, grant } = command;
 
   // No row exists before the first reservation, so the request key itself needs a lock.
   yield* lockRequest(intent);
@@ -384,13 +395,7 @@ const reserveLocked = Effect.fn(function* (
     return yield* replay(stored, digest);
   }
 
-  if (!approvesIntent(scope, intent, digest)) {
-    yield* insertDenial(writeDenial(intent, "approval"));
-
-    return refusal("approval");
-  }
-
-  if (!(yield* holdsGrant(scope, grant, write))) {
+  if (!(yield* holdsGrant(command, digest, grant, write))) {
     return refusal("approval");
   }
 
@@ -441,7 +446,7 @@ const dispatchAge = Effect.fn(function* ({ projectId, actorId, requestId }: Oper
 /** Check the version, the risk of a second effect, read access and the grant before a request. */
 const markLocked = Effect.fn(function* (
   held: Ticket,
-  { intent, scope }: HostAuthority,
+  command: HostAuthority,
   { read, write }: HostChecks,
   idempotencyMs:
     /** The host recognizes a repeated operation ID for this many milliseconds. */
@@ -455,35 +460,37 @@ const markLocked = Effect.fn(function* (
     return refusal("stale");
   }
 
-  // Read the age under the lock, because the wait for the lock counts as well.
-  const elapsedMs = yield* dispatchAge(current);
+  const { ticket, inputDigest } = current;
 
-  if (!mayDispatch(current.state, idempotencyMs, elapsedMs)) {
+  // Read the age under the lock, because the wait for the lock counts as well.
+  const elapsedMs = yield* dispatchAge(ticket);
+
+  if (!mayDispatch(ticket.state, idempotencyMs, elapsedMs)) {
     return "unsafe" as const;
   }
 
   // Read access comes first, because a failed grant check can revoke the approval.
-  if (!(yield* holdsRead(intent, read))) {
+  if (!(yield* holdsRead(command.intent, read))) {
     return refusal("forbidden");
   }
 
-  // The stored grant decides, so the approval of another operation cannot send this one.
-  if (!(yield* holdsGrant(scope, current.operationId, write))) {
+  // The stored digest and grant decide, so the approval of another write cannot send this one.
+  if (!(yield* holdsGrant(command, inputDigest, ticket.operationId, write))) {
     return refusal("approval");
   }
 
   return yield* advance({
-    ...current,
+    ...ticket,
     state: "dispatched",
   });
 });
 
 /**
  * Commit that a request is about to be sent. The caller sends only after this step succeeds.
- * Read access, the grant, the policy and the expiry are checked in the same transaction. A ticket
- * that is no longer current is denied with the reason "stale", lost read access with "forbidden",
- * and lost authority for the write with "approval". Lost read access is audited, and it changes
- * neither the operation nor the approval.
+ * Read access, the terms, the grant, the policy and the expiry are checked in the same transaction.
+ * A ticket that is no longer current is denied with the reason "stale", lost read access with
+ * "forbidden", and terms for another write or lost authority with "approval". Lost read access and
+ * terms for another write are audited, and they change neither the operation nor the approval.
  * @param ticket Current version of the operation.
  * @param command Write with its approval and grant.
  * @param checks Current authority of the caller. Both run inside the transaction without a network.
@@ -546,11 +553,11 @@ const settleLocked = Effect.fn(function* (
 ) {
   const current = yield* lockCurrent(held);
 
-  if (current?.state !== "dispatched") {
+  if (current?.ticket.state !== "dispatched") {
     return refusal("stale");
   }
 
-  return yield* advance(withOutcome(current, outcome));
+  return yield* advance(withOutcome(current.ticket, outcome));
 });
 
 /**

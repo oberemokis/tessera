@@ -205,12 +205,22 @@ function hasNoOpenRequest(state: HostState) {
   return state === "recorded" || state === "absent";
 }
 
+/** Detect an age from zero up to the lifetime of an operation ID, without the lifetime itself. */
+function isWithinLifetime(elapsedMs: number, lifetimeMs: number) {
+  return elapsedMs >= 0 && elapsedMs < lifetimeMs;
+}
+
 /**
  * Decide whether a request can be sent without the risk of a second effect.
  * An expected revision is no argument here: a ref that moved back accepts the same update twice.
+ *
+ * A dispatched operation is repeated only at an age from zero up to the lifetime. A negative age
+ * shows that the clock was set back. The true age is then unknown, and the host may already have
+ * forgotten the operation ID.
  * @param state What is known about earlier requests.
  * @param idempotencyMs Time in which the host recognizes a repeated operation ID.
- * @param elapsedMs Milliseconds since the first request was sent. A recorded operation ignores it.
+ * @param elapsedMs Milliseconds since the first request was sent. Only a dispatched operation
+ * depends on it.
  * @returns Whether the state and the host's guarantee rule out a second effect.
  */
 export function mayDispatch(
@@ -230,5 +240,9 @@ export function mayDispatch(
     return false;
   }
 
-  return idempotencyMs !== null && elapsedMs < idempotencyMs;
+  if (idempotencyMs === null) {
+    return false;
+  }
+
+  return isWithinLifetime(elapsedMs, idempotencyMs);
 }

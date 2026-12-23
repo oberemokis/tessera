@@ -130,6 +130,11 @@ it.each<DispatchCase>([
     allowed: ["dispatched", hour, hour - 1],
   },
   {
+    name: "a dispatched request with a negative age",
+    refused: ["dispatched", hour, -1],
+    allowed: ["dispatched", hour, 0],
+  },
+  {
     name: "a dispatched request without idempotency",
     refused: ["dispatched", null, 0],
     allowed: ["dispatched", hour, 0],
@@ -156,6 +161,58 @@ it.each<DispatchCase>([
 
 /** The retry rule answers exactly this. */
 function expectDispatch(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** Say whether the default write decodes with this locator. */
+function decodesLocator(locator: string) {
+  const decoded = decodeHostIntent({
+    ...description,
+    locator,
+  });
+
+  return Result.isSuccess(decoded);
+}
+
+it.each<[string, string]>([
+  ["a leading parent segment", "../other"],
+  ["an inner parent segment", "a/../b"],
+  ["a trailing parent segment", "a/.."],
+  ["a leading current segment", "./a"],
+  ["an inner current segment", "a/./b"],
+  ["only a current segment", "."],
+  ["only a parent segment", ".."],
+  ["a leading slash", "/refs/heads/main"],
+  ["an empty segment", "refs//main"],
+  ["a trailing slash", "refs/heads/"],
+  ["257 characters", "a".repeat(257)],
+])(
+  "refuse a locator with %s",
+  /** A plain ref decodes, and this locator does not. */
+  function refuseLocator(_name, locator) {
+    expectDecoding(decodesLocator(intent.locator), true);
+
+    expectDecoding(decodesLocator(locator), false);
+  },
+);
+
+it.each<[string, string]>([
+  ["a ref", "refs/heads/main"],
+  ["a comment thread", "changes/7/comments"],
+  ["two dots inside a segment", "refs/heads/v1.2..x"],
+  ["a leading dot", ".github"],
+  ["three dots", "..."],
+  ["256 characters", "a".repeat(256)],
+])(
+  "accept a locator with %s",
+  /** Only whole segments of one or two dots and empty segments are special. */
+  function acceptLocator(_name, locator) {
+    expectDecoding(decodesLocator(locator), true);
+  },
+);
+
+/** The decoder accepts or refuses exactly as stated. */
+function expectDecoding(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
 }
 

@@ -16,8 +16,14 @@ const action = S.String.check(
   S.isPattern(/^(?=.{1,64}$)[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$/u),
 );
 
-/** Name an object within a repository, such as a ref or the thread that receives a comment. */
-const locator = S.String.check(S.isPattern(/^[A-Za-z0-9._/-]{1,256}$/u));
+/**
+ * Name an object within a repository, such as a ref or the thread that receives a comment.
+ * One slash separates the segments, and no segment is empty, "." or "..". An adapter can put the
+ * locator into an address, where any of these could lead out of the repository.
+ */
+const locator = S.String.check(
+  S.isPattern(/^(?=.{1,256}$)(?!(?:.*\/)?\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u),
+);
 
 /** Supply a host's version of an object. The pattern leaves no room for free text. */
 const revision = S.String.check(S.isPattern(/^[A-Za-z0-9._:-]{1,256}$/u));

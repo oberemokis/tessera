@@ -9,8 +9,20 @@ const refUpdate = "ref.update";
 /** Name the write that adds a comment without any condition. */
 const commentCreate = "comment.create";
 
-/** Choose the guarantees that the host gives. */
+/** Name the host and the account that an adapter serves. */
+type Account = Pick<
+  HostAdapter,
+  /** Name the API address. */
+  | "apiRoot"
+  /** Identify the account at that host. */
+  | "principalId"
+>;
+
+/** Choose the account and the guarantees of the host. */
 export type ControlledHostOptions = {
+  /** Supply the address and the account that both adapters serve. */
+  readonly account: Account;
+
   /** Supply the host's current time in milliseconds. The test decides when it advances. */
   readonly now: () => number;
 
@@ -99,7 +111,7 @@ type Delivery = (act: Act) => Effect.Effect<HostReply, HostUnknown>;
 /** Share one ledger between both adapters and the controls of a test. */
 type Host = {
   /** Supply the guarantees that the test chose. */
-  readonly rules: Required<ControlledHostOptions>;
+  readonly rules: Required<Omit<ControlledHostOptions, "account">>;
 
   /** Supply the memory of the host. */
   readonly ledger: Ledger;
@@ -346,6 +358,7 @@ function loseReply(act: Act) {
 /** Build the adapter for one kind of write over the shared ledger. */
 function adapterFor(
   host: Host,
+  { apiRoot, principalId }: Account,
   action: string,
   idempotencyMs: HostAdapter["idempotencyMs"],
 ): HostAdapter {
@@ -390,6 +403,8 @@ function adapterFor(
 
   return {
     action,
+    apiRoot,
+    principalId,
     idempotencyMs,
     dispatch,
     observe,
@@ -484,7 +499,13 @@ function faultControls({ faults }: Host) {
  * Each queued fault applies to one request of either adapter, in the order of the calls.
  */
 export function controlledHost(options: ControlledHostOptions) {
-  const { now, idempotencyMs = null, storesOperation = false, finalAbsence = false } = options;
+  const {
+    account,
+    now,
+    idempotencyMs = null,
+    storesOperation = false,
+    finalAbsence = false,
+  } = options;
 
   const host: Host = {
     rules: {
@@ -533,10 +554,10 @@ export function controlledHost(options: ControlledHostOptions) {
     ...faultControls(host),
 
     /** Supply the adapter for "ref.update". It enforces the expected value. */
-    refs: adapterFor(host, refUpdate, idempotencyMs),
+    refs: adapterFor(host, account, refUpdate, idempotencyMs),
 
     /** Supply the adapter for "comment.create". It ignores the expected value. */
-    comments: adapterFor(host, commentCreate, null),
+    comments: adapterFor(host, account, commentCreate, null),
 
     addLookalike,
     moveRef,

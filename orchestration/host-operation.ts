@@ -77,6 +77,12 @@ export type HostAdapter = {
   /** Name the action of the intents that this adapter accepts. */
   readonly action: string;
 
+  /** Name the API address that every request and every observation of this adapter uses. */
+  readonly apiRoot: string;
+
+  /** Identify the account at that host whose credential this adapter uses. */
+  readonly principalId: string;
+
   /**
    * State for how many milliseconds the host answers a repeated operation ID with its first effect.
    * The value already excludes the time that one request can take.
@@ -161,7 +167,7 @@ export type HostServices = {
   /** Supply the durable store of intents and outcomes. */
   readonly store: HostStore;
 
-  /** Supply the adapter for the action of the intent. */
+  /** Supply the adapter for the action, the host and the account of the intent. */
   readonly adapter: HostAdapter;
 
   /** Ask the host whether a saved repository and account are still the same. */
@@ -245,14 +251,17 @@ type Moment = {
   readonly monotonicNanos: bigint;
 };
 
-/** Take over the intent and the bytes, so that no later change by the caller reaches the host. */
+/** Take over the command, so that a later change by the caller has no effect on the call. */
 const takeOver = Effect.fn(function* (command: HostCommand) {
   // Another shape is a defect, because a refusal would store its free text in the audit trail.
   const intent = yield* Effect.fromResult(decodeHostIntent(command.intent)).pipe(Effect.orDie);
 
   const own: HostCommand = {
     intent,
-    scope: command.scope,
+    // The terms hold no nested value, so a spread leaves nothing shared with the caller.
+    scope: {
+      ...command.scope,
+    },
     grant: command.grant,
     // The constructor always copies, while `slice` of a Node buffer shares its memory.
     payload: new Uint8Array(command.payload),
@@ -324,15 +333,31 @@ const requireRead = Effect.fn(function* (
   );
 });
 
-/** Detect bytes or an adapter that the approved intent does not name. */
-function differsFromIntent({ intent, payload }: HostCommand, { adapter }: HostServices) {
-  return sha256(payload) !== intent.payloadDigest || adapter.action !== intent.action;
+/** Compare the bytes to send with the digest that the intent names. */
+function hasIntendedBytes({ intent, payload }: HostCommand) {
+  return sha256(payload) === intent.payloadDigest;
+}
+
+/** Compare the action, the host and the account of an adapter with the ones of a write. */
+function servesIntent(adapter: HostAdapter, { action, destination }: HostIntent) {
+  return (
+    adapter.action === action &&
+    adapter.apiRoot === destination.apiRoot &&
+    adapter.principalId === destination.principalId
+  );
 }
 
 /** Require the bytes and the adapter that the intent names. A difference is audited. */
 const requireMatch = Effect.fn(function* (command: HostCommand, services: HostServices) {
-  if (differsFromIntent(command, services)) {
-    yield* refuse(command.intent, "approval", "write", services);
+  const { intent } = command;
+
+  if (!hasIntendedBytes(command)) {
+    yield* refuse(intent, "approval", "write", services);
+  }
+
+  // The confirmation covers the saved host and account only, not the ones an adapter would use.
+  if (!servesIntent(services.adapter, intent)) {
+    yield* refuse(intent, "approval", "write", services);
   }
 });
 
@@ -668,6 +693,9 @@ const perform = Effect.fn(function* (
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
  * and the project of the intent, and for the saved repositories.
  *
+ * Other bytes than the intent names are refused with "approval" before the lookup, and so is an
+ * adapter for another action, host or account.
+ *
  * An intent of another shape is a defect, and nothing is stored or audited for it.
  */
 export function runHostOperation(
@@ -685,8 +713,8 @@ export function runHostOperation(
  * otherwise returns "uncertain". In the state "observed" it never sends and returns the receipt.
  *
  * Each request needs the same current authority as the first one, for the original destination.
- * Read access, the send limit and the shape of the intent are checked as in `runHostOperation`,
- * so read access is also checked in the transaction that commits each mark.
+ * Read access, the bytes, the adapter, the send limit and the shape of the intent are checked as in
+ * `runHostOperation`, so read access is also checked in the transaction that commits each mark.
  */
 export function reconcileHostOperation(
   command: HostCommand,
