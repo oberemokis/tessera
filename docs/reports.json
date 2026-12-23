@@ -1691,5 +1691,38 @@
         }
       }
     }
+  },
+  "E-11": {
+    "01": {
+      "title": "Native outputs as protected evidence",
+      "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1, the installed Orca application 1.4.310 and disposable PostgreSQL containers. bun run check on this revision exited 0 with 1518 passed, 430 of them on PostgreSQL, 0 failed and 7 skipped of 1525. The skipped cases need a running Orca, Windows, a container image or the macOS sandbox switch. The three Orca cases then passed separately with Orca running. On an earlier commit the live import also passed with outbound connections beyond this machine denied; the commits after it changed only the evaluation, its tests and one sentence of its documentation. One of five such runs failed before that: the Orca client answered unavailable after the grant and released nothing. A five-second limit of an unchanged Orca call on a loaded machine is the likely cause, which was not proven. Live are the OpenCode server and session, the Orca terminal and both clients. The model behind OpenCode is a controlled endpoint, and the claim for the Orca file comes from a producer written for this test. Interrupted transfers, exchanged files and refused permissions are injected faults. The artifact interface of OpenCode 2.5.1 answered that artifacts are disabled and was not used. No production host connects a reader to the import yet.",
+      "criteria": {
+        "E-11:AC-01": {
+          "result": "pass",
+          "observations": "A real OpenCode 2.5.1 session with a scripted model and a process in a real Orca terminal each wrote report.json in its own root with different contents. The claim for OpenCode came from the session history, the one for Orca from the producing process. Each reader accepted only the claimed size, digest and type below the assigned root. A decoy of the same name in a third directory was refused for both, and nothing was stored. After both native files were deleted, a second actor read Orca's report through the OpenCode client and OpenCode's report through the Orca client by owner and digest, with the exact bytes. Links as the file or a parent, a second hard link, directories, pipes and content of another type were refused in controlled tests. A reader accepts only a relative path, so a link cannot stand in for a file."
+        },
+        "E-11:AC-02": {
+          "result": "pass",
+          "observations": "An import interrupted before its commit left no record and no bytes, and the same call then succeeded. A repeat after a commit, on a new connection, returned the same reference without reading the file. Concurrent equal imports gave one row; of two different records for one operation exactly one was stored. Changed bytes, a path exchanged during the read and a shortened file were refused with nothing released. On an earlier commit with the same import code, the import suites and the live import ran with outbound network traffic beyond this machine denied. The denial covered the importing process and every process the test started, including the OpenCode server, so none of them created an upload or share link. The Orca application itself ran outside this restriction and was not examined."
+        },
+        "E-11:AC-03": {
+          "result": "pass",
+          "observations": "A recorded success without an import stayed inconclusive and the evaluation named the criterion. The same held when the success referred only to an attachment, the kind used for a screenshot or comment. A failing report stayed failed beside a successful attachment. Only a report with the same candidate, tool and definition passed, and only for an operation that the harness had started itself. A criterion also stayed inconclusive while one of these operations had no current report, or while no observation that itself passed or failed named that report. A lost, unnamed or skipped result of an earlier run therefore did not leave the passing repeat as the verdict. One documented exception remains: if the repeat wrote a report with the same bytes, its pass also covers the earlier one. In the live test the OpenCode agent wrote a file that claimed success; it was imported as an attachment and its criterion stayed inconclusive, also when the import was presented as a report. This guarantee belongs to evaluateImports and trusts the import records and the list of started operations its caller supplies."
+        },
+        "E-11:AC-04": {
+          "result": "pass",
+          "observations": "Imports made for another revision, input digest, tool or definition were ignored, one case each. An earlier candidate's import still passed for that candidate and stayed inconclusive for the new one. In the live test the passed Orca report became inconclusive once the check definition changed. The stored record keeps the original candidate, inputs, tool and definition."
+        },
+        "E-11:AC-05": {
+          "result": "pass",
+          "observations": "After revocation a newly connected client got the same answer as for a missing object, and the record read failed like an unknown operation. The same uniform refusal covered an actor without a grant, another project, a refused permission and a reconnect. The permission is asked for the exact operation, so access to equal bytes does not open the record of another import. A right withdrawn while a read or a repeated import waited for the bytes was refused too. Tessera creates no previews or exports of an import, so this criterion is shown for the originals and their records only. After retention the bytes were collected; the record could no longer be read, and a repeated import failed with EvidenceUnavailable and created no object, even after another operation had stored equal bytes."
+        },
+        "E-11:AC-06": {
+          "result": "pass",
+          "observations": "The OpenCode, Orca and controlled readers gave the same bytes, facts and refusals for one table of cases and returned the same kind of reference. Two imports of identical bytes shared one object and kept separate records with their producers. After each real producer had succeeded, a refused read stored nothing and its check stayed inconclusive on both routes. The controlled reader needed only its registration in the test; storage access and evaluation rules did not change."
+        }
+      }
+    }
   }
 }

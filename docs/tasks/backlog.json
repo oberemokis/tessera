@@ -6115,10 +6115,24 @@
         "runtime/README.md",
         "state/postgres-artifacts.ts",
         "evaluation/evidence.ts",
-        "api/operations.ts",
         "state/postgres-artifacts.test.ts",
         "evaluation/evidence.test.ts",
         "local-orca.test.ts",
+        "runtime/native-output.ts",
+        "runtime/native-output.test.ts",
+        "state/migrations.ts",
+        "state/restore.ts",
+        "state/restore.test.ts",
+        "state/postgres.test.ts",
+        "api/install.ts",
+        "api/install.test.ts",
+        "state/README.md",
+        "state/recovery.md",
+        "api/README.md",
+        "api/orca-fixture.ts",
+        "api/orca-producer.ts",
+        "scripts/test-report.ts",
+        "README.md",
         "docs/reports.json#/E-11"
       ],
       "acceptance": [
@@ -6208,7 +6222,52 @@
         "docs/specs/tools.json#/verification/1",
         "docs/specs/tools.json#/verification/0"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-11:AC-01",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Let a real OpenCode session and a process in a real Orca terminal each write report.json in its own root, import both, delete the native files and read each reference from the other client.",
+          "artifact": "docs/reports.json#/E-11/01"
+        },
+        {
+          "acceptance_id": "E-11:AC-02",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Interrupt the import before its commit, repeat it after a commit whose answer was lost, race equal and different records, and change, exchange or cut the file before and during the read.",
+          "artifact": "docs/reports.json#/E-11/01"
+        },
+        {
+          "acceptance_id": "E-11:AC-03",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Evaluate a recorded success with no import, with an attachment only, and beside a failing report.",
+          "artifact": "docs/reports.json#/E-11/01"
+        },
+        {
+          "acceptance_id": "E-11:AC-04",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Change the candidate, the inputs and the check definition and evaluate the earlier import again.",
+          "artifact": "docs/reports.json#/E-11/01"
+        },
+        {
+          "acceptance_id": "E-11:AC-05",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Revoke the grant, ask again as another actor and after a reconnect, and collect the bytes after retention.",
+          "artifact": "docs/reports.json#/E-11/01"
+        },
+        {
+          "acceptance_id": "E-11:AC-06",
+          "revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
+          "result": "pass",
+          "check": "Run one table of cases through the OpenCode, Orca and controlled readers with identical bytes and refuse the read after each real producer succeeded.",
+          "artifact": "docs/reports.json#/E-11/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-11/01",
+      "verified_revision": "ec3c4f71d89b575bcb532696cef2ca2ccb4afa1a",
       "scope": "proposal",
       "area": "E"
     },
