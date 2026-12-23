@@ -254,6 +254,30 @@ it.effect(
   },
 );
 
+it.effect(
+  "return the number that the pull request answer names",
+  /** The host compares the numbers, so the adapter must not replace the answered one. */
+  function readAnsweredNumber() {
+    return Effect.gen(
+      /** Answer the read of pull request 7 with number 8. */
+      function* compareAnsweredNumber() {
+        const { api } = recordingApi({
+          body: {
+            ...pull,
+            number: 8,
+          },
+        });
+
+        const observed = yield* changeRead.read(api, samplePath);
+
+        expectFields(observed, {
+          number: 8,
+        });
+      },
+    );
+  },
+);
+
 /** Replace the source side of the sample pull request. */
 function pullFrom(repo: unknown) {
   return {
@@ -284,13 +308,6 @@ function pullWithoutBase() {
 it.effect.each<[string, unknown]>([
   ["the head of a deleted fork", pullFrom(null)],
   ["a missing base", pullWithoutBase()],
-  [
-    "another number",
-    {
-      ...pull,
-      number: 8,
-    },
-  ],
   [
     "a source ID that is a string",
     pullFrom({
@@ -519,7 +536,7 @@ it.each([
 
 it(
   "register a live adapter under the installation's name",
-  /** Only GitHub's own two addresses together count as observed. Every other pair is controlled. */
+  /** Only GitHub's own two addresses with an observed API version count as live. */
   function registerLiveAdapter() {
     const ownService: RepositoryInstance = {
       ...instance,
@@ -527,13 +544,21 @@ it(
       apiRoot: "https://api.github.com",
     };
 
-    expectFields(github(ownService), {
-      adapter: ownService.id,
-      contract: repositoryContract,
-      implementation: {
-        verification: "live",
-      },
-    });
+    for (const apiVersion of ["2022-11-28", "2026-03-10"]) {
+      const observed = {
+        ...ownService,
+        apiVersion,
+      };
+
+      expectFields(github(observed), {
+        adapter: ownService.id,
+        contract: repositoryContract,
+        implementation: {
+          name: "github",
+          verification: "live",
+        },
+      });
+    }
 
     const untested: readonly RepositoryInstance[] = [
       instance,
@@ -545,11 +570,16 @@ it(
         ...ownService,
         webOrigin: instance.webOrigin,
       },
+      {
+        ...ownService,
+        apiVersion: "2099-01-01",
+      },
     ];
 
     for (const other of untested) {
       expectFields(github(other), {
         implementation: {
+          name: "github",
           verification: "controlled",
         },
       });

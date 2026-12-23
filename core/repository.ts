@@ -296,6 +296,9 @@ const decodeInstances = S.decodeUnknownResult(S.Array(RepositoryInstance), stric
 /** Decode the configured repositories, returning a schema failure for any other shape. */
 const decodeMappings = S.decodeUnknownResult(S.Array(RepositoryMapping), strict);
 
+/** Decode an untrusted reference, returning a schema failure for any other shape. */
+const decodeReference = S.decodeUnknownResult(RepositoryReference, strict);
+
 /** List the hosts that only this machine answers. A resolver could send localhost elsewhere. */
 const loopbackHosts = new Set(["127.0.0.1", "[::1]"]);
 
@@ -773,15 +776,12 @@ function selectByRemote(directory: Directory, remote: RemoteReference): Selectio
   return fetched;
 }
 
-/**
- * Match a reference to exactly one configured repository without contacting a host.
- * Readers are keyed by installation name. A refusal names its category and never the reference.
- */
-export function parseReference(
+/** Select the repository that a decoded reference names in one of its three forms. */
+function selectByForm(
   directory: Directory,
   reference: RepositoryReference,
   readers: ReadonlyMap<string, ReadChange>,
-): Result.Result<SelectedRepository, ReferenceRejected> {
+): Selection {
   if (reference.kind === "alias") {
     return selectByAlias(directory, reference);
   }
@@ -791,4 +791,23 @@ export function parseReference(
   }
 
   return selectByRemote(directory, reference);
+}
+
+/**
+ * Match an untrusted reference to exactly one configured repository without contacting a host.
+ * Readers are keyed by installation name. A refusal names its category and never the reference.
+ */
+export function parseReference(
+  directory: Directory,
+  reference: unknown,
+  readers: ReadonlyMap<string, ReadChange>,
+): Result.Result<SelectedRepository, ReferenceRejected> {
+  // Decode before matching, because an empty push list would pass the comparison of the push
+  // addresses.
+  const decoded = decodeReference(reference);
+  if (Result.isFailure(decoded)) {
+    return rejectReference("Malformed");
+  }
+
+  return selectByForm(directory, decoded.success, readers);
 }

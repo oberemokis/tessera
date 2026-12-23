@@ -145,6 +145,9 @@ export type CredentialHeader = {
  * A read may send several requests, because the host checks access again after every answer.
  */
 export type RepositoryProvider = {
+  /** Name the provider. Keep the name stable, because another one blocks every saved binding. */
+  readonly name: string;
+
   /** Declare the evidence behind this adapter for the installation it serves. */
   readonly verification:
     /** The adapter was observed against this installation. */
@@ -179,7 +182,10 @@ export type RepositoryProvider = {
     path: readonly string[],
   ) => Effect.Effect<string, ReadRefusal>;
 
-  /** Read both repositories of one change. */
+  /**
+   * Read the number and both repositories of one change. The adapter returns the number that the
+   * answer names, and the host refuses any number other than the requested one.
+   */
   readonly change: (
     api: RepositoryApi,
     path: readonly string[],
@@ -286,11 +292,15 @@ export type RepositoryRefusal =
   | HostBudgetRefused;
 
 /**
- * List the values that identify an installation, in a fixed order because bindings save a digest.
+ * List the values that identify a registration, in a fixed order because bindings save a digest.
+ * The provider's name comes first, so that a saved binding shows which provider verified it.
  * The SSH hosts are left out, so that adding one does not block a saved operation.
  */
-function installationIdentity({ webOrigin, apiRoot, apiVersion }: RepositoryInstance) {
-  return [webOrigin, apiRoot, apiVersion];
+function registrationIdentity(
+  { name }: RepositoryProvider,
+  { webOrigin, apiRoot, apiVersion }: RepositoryInstance,
+) {
+  return [name, webOrigin, apiRoot, apiVersion];
 }
 
 /**
@@ -298,16 +308,16 @@ function installationIdentity({ webOrigin, apiRoot, apiVersion }: RepositoryInst
  * @param instance Trusted installation that the adapter serves.
  * @param implementation Provider translation for that installation.
  * @param capabilities Names of the optional features the adapter really supplies.
- * @returns A registration whose identity covers the addresses and the API version.
+ * @returns A registration whose identity covers the provider, the addresses and the API version.
  */
 export function registerProvider(
   instance: RepositoryInstance,
   implementation: RepositoryProvider,
   capabilities: readonly string[] = [],
 ): Registration<RepositoryProvider> {
-  /** Identify the installation that this adapter was built for. */
+  /** Identify the provider and the installation that this adapter was built for. */
   function identity() {
-    return installationIdentity(instance);
+    return registrationIdentity(implementation, instance);
   }
 
   return {
@@ -428,10 +438,10 @@ function hasSufficientEvidence(
 
 /** Refuse an adapter built for another installation, whose evidence says nothing about this one. */
 function requireMatchingAdapter(
-  { identity }: Registration<RepositoryProvider>,
+  { identity, implementation }: Registration<RepositoryProvider>,
   instance: RepositoryInstance,
 ): Result.Result<void, RepositoryFailure> {
-  if (!isDeepStrictEqual(identity(), installationIdentity(instance))) {
+  if (!isDeepStrictEqual(identity(), registrationIdentity(implementation, instance))) {
     return Result.fail(repositoryFailure(instance, "Misconfigured"));
   }
 
@@ -773,6 +783,19 @@ function isListedRelease({ releases }: RepositoryInstance, release: ObservedIden
   return release === null ? releases.length === 0 : releases.includes(release);
 }
 
+/** Refuse an answer with another number, because it describes a change that nobody asked for. */
+function requireRequestedChange(
+  { instance }: SelectedRepository,
+  requested: number,
+  { number }: RepositoryChange,
+): Result.Result<void, RepositoryFailure> {
+  if (number !== requested) {
+    return Result.fail(repositoryFailure(instance, "InvalidReport"));
+  }
+
+  return Result.succeed(undefined);
+}
+
 /**
  * Admit a change only if the configured repository is its target. The path can be given to another
  * repository after the first check, whose change would then pass under the configured identity.
@@ -819,6 +842,9 @@ const readIdentities = Effect.fn(function* (
   }
 
   const object = yield* provider.change(api, mapping.path, change);
+
+  // The target of another change says nothing about the requested one, so compare the number first.
+  yield* Effect.fromResult(requireRequestedChange(target, change, object));
 
   yield* Effect.fromResult(admitChangeTarget(target, observed, object));
 

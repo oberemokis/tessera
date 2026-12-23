@@ -632,6 +632,7 @@ function controlledProvider(instance: string): RepositoryProvider {
   });
 
   return {
+    name: "controlled",
     verification: "controlled",
     credential: {
       header: "authorization",

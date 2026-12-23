@@ -124,7 +124,7 @@ export function gitlab(instance: RepositoryInstance): Registration<RepositoryPro
     return String(id);
   });
 
-  /** Read both projects of a merge request. */
+  /** Read the answered number and both projects of a merge request. */
   const change = Effect.fn(function* (api: RepositoryApi, path: readonly string[], number: number) {
     const target = yield* Effect.fromResult(projectSegments(path));
 
@@ -132,14 +132,11 @@ export function gitlab(instance: RepositoryInstance): Registration<RepositoryPro
 
     const merge = yield* readReport(api, instance, segments, decodeMerge);
 
-    // Another number means that the answer describes a change nobody asked for.
-    if (merge.iid !== number) {
-      return yield* repositoryFailure(instance, "InvalidReport");
-    }
-
     const observed: RepositoryChange = {
       kind: "change",
-      number,
+
+      // The requested number would hide from the host that the answer names another change.
+      number: merge.iid,
       sourceRepositoryId: String(merge.source_project_id),
       targetRepositoryId: String(merge.target_project_id),
     };
@@ -148,6 +145,8 @@ export function gitlab(instance: RepositoryInstance): Registration<RepositoryPro
   });
 
   return registerProvider(instance, {
+    name: "gitlab",
+
     // Nobody has observed this adapter against a real installation, so it may serve only fixtures.
     verification: "controlled",
     credential: {

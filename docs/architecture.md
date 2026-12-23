@@ -163,17 +163,19 @@ and change a reference means. The adapter choice follows
   an alias. An alias, a change link or a Git remote selects a mapping and never becomes
   an address for a request.
 - **Order.** [Current access](../policies/repository-access.ts), adapter, budget and
-  transport are checked before the secret is read. The registered adapter must have been
-  built for the addresses and API version in the directory. Then the release has to
-  match the installation's list, and the account and repository have to match the
-  mapping. The change is read last and has to name the configured repository as its
-  target. Access is checked again after each answer, before the answer is judged, and
-  before a result or a failure is released. A failure never leads to another adapter.
+  transport are checked before the secret is read. The registered adapter must be of the
+  provider that the binding records, and built for the addresses and API version in the
+  directory. Then the release has to match the installation's list, and the account and
+  repository have to match the mapping. The change is read last. It has to carry the
+  requested number and name the configured repository as its target. Access is checked
+  again after each answer, before the answer is judged, and before a result or a failure
+  is released. A failure never leads to another adapter.
 - **Recovery.** The saved binding names the project, alias, installation, addresses, API
   version, release, repository, account and change. It holds no secret. A confirmation
   repeats the checks and takes no new reference. A moved project with the same IDs is
   accepted once the mapping has the new path. Until then a redirect or a missing old
-  path blocks. Another repository, account, source fork, address or API version blocks.
+  path blocks. Another provider, repository, account, source fork, address or API
+  version blocks.
 - **Third adapter.** It needs an implementation, a registration and tests. An optional
   operation such as a usage report is a capability of its own, which neither GitHub nor
   GitLab declares. The host can account for calls and tokens. A limit on cost or
@@ -190,20 +192,26 @@ and change a reference means. The adapter choice follows
   to write.
 - **State of the routes.** An adapter declares its evidence per installation. GitHub's
   own service declares the live check, whose receipt belongs in the
-  [reports](reports.json). GitLab and GitHub Enterprise Server declare only controlled
-  fixtures, so the host refuses both outside the loopback. The GitLab record repeats the
-  configured API version, which nothing compares with the API root.
+  [reports](reports.json). The check covers the API versions `2022-11-28` and
+  `2026-03-10`. Any other version of that service counts as controlled and is refused.
+  GitLab and GitHub Enterprise Server declare only controlled fixtures, so the host
+  refuses both outside the loopback. The GitLab record repeats the configured API
+  version, which nothing compares with the API root.
   [G-20](https://github.com/oberemokis/tessera/issues/95) owns that check and GitLab's
   live route.
 - **Open before the first production caller.**
-  - `Unregistered` and `AccessDenied` tell a caller without rights which repositories
-    are configured, so a client must get one common denial.
+  - `AccessDenied` and every `ReferenceRejected` reason (`Unregistered`, `Conflict`,
+    `Malformed`) can tell a caller without rights which repositories or installations
+    are configured. Until access is confirmed, a client must get one common denial for
+    all of them.
   - The call limit counts one lookup or confirmation. The caller has to pass what the
     stage has left.
   - The caller has to pass the unchanged result of
     [`inspectHostBudget`](../orchestration/preflight.ts) for its limits. The host does
     not recompute it.
-  - Stage and gaps of a saved record are only as trustworthy as its storage.
+  - Stage and gaps of a saved record are only as trustworthy as its storage. Policy
+    checks actor, project, action and alias. A lookup records the stage as its caller
+    states it, so the caller has to pass the stage of its own scope.
 
 ## Flat modules
 

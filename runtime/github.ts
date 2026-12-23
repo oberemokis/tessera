@@ -94,12 +94,20 @@ function isOwnService({ webOrigin, apiRoot }: RepositoryInstance) {
   return webOrigin === "https://github.com" && apiRoot === "https://api.github.com";
 }
 
+/** List the API versions that the live check observed at GitHub's own service. */
+const observedVersions = new Set(["2022-11-28", "2026-03-10"]);
+
+/** Require the observed service and version, since another version can answer in another form. */
+function isObservedLive(instance: RepositoryInstance) {
+  return isOwnService(instance) && observedVersions.has(instance.apiVersion);
+}
+
 /**
  * Decide the evidence of one installation. Only GitHub's own service is observed live. An
  * Enterprise Server runs its own release, so that observation proves nothing about it.
  */
 function installationEvidence(instance: RepositoryInstance): RepositoryProvider["verification"] {
-  return isOwnService(instance) ? "live" : "controlled";
+  return isObservedLive(instance) ? "live" : "controlled";
 }
 
 /** Register GitHub or GitHub Enterprise Server for one installation. */
@@ -139,7 +147,7 @@ export function github(instance: RepositoryInstance): Registration<RepositoryPro
     return String(id);
   });
 
-  /** Read both repositories of a pull request. */
+  /** Read the answered number and both repositories of a pull request. */
   const change = Effect.fn(function* (api: RepositoryApi, path: readonly string[], number: number) {
     const target = yield* Effect.fromResult(repositorySegments(path));
 
@@ -147,14 +155,11 @@ export function github(instance: RepositoryInstance): Registration<RepositoryPro
 
     const pull = yield* readReport(api, instance, segments, decodePull);
 
-    // Another number means that the answer describes a change nobody asked for.
-    if (pull.number !== number) {
-      return yield* repositoryFailure(instance, "InvalidReport");
-    }
-
     const observed: RepositoryChange = {
       kind: "change",
-      number,
+
+      // The requested number would hide from the host that the answer names another change.
+      number: pull.number,
       sourceRepositoryId: String(pull.head.repo.id),
       targetRepositoryId: String(pull.base.repo.id),
     };
@@ -163,6 +168,7 @@ export function github(instance: RepositoryInstance): Registration<RepositoryPro
   });
 
   return registerProvider(instance, {
+    name: "github",
     verification: installationEvidence(instance),
     credential: {
       header: "authorization",

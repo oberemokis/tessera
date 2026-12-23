@@ -561,7 +561,7 @@ const readMerge: ReadChange = (segments) => {
 };
 
 /** Match a reference against the example directory. */
-function parseExample(reference: RepositoryReference) {
+function parseExample(reference: unknown) {
   const directory = expectAccepted(createDirectory(instances, mappings));
 
   const readers = new Map([
@@ -682,6 +682,52 @@ it.each([
     expectRefusal(parseExample(remote(sshRemote, push)), {
       _tag: "ReferenceRejected",
       reason: "Conflict",
+    });
+  },
+);
+
+it.each<[string, unknown]>([
+  [
+    "a remote with no push address",
+    {
+      kind: "remote",
+      fetch: sshRemote,
+      push: [],
+    },
+  ],
+  [
+    "a reference of an unknown kind",
+    {
+      kind: "path",
+      alias: "widgets",
+    },
+  ],
+  [
+    "an unknown field beside a valid alias",
+    {
+      kind: "alias",
+      alias: "widgets",
+      extra: true,
+    },
+  ],
+  [
+    "an alias reference without its alias",
+    {
+      kind: "alias",
+    },
+  ],
+  ["a value that is not an object", "widgets"],
+])(
+  "refuse %s as malformed",
+  /** The plain references resolve, and a wrong form is refused before it is matched. */
+  function rejectMalformedReference(_name, reference) {
+    expectAccepted(parseExample(widgetsByName));
+
+    expectAccepted(parseExample(remote(sshRemote)));
+
+    expectRefusal(parseExample(reference), {
+      _tag: "ReferenceRejected",
+      reason: "Malformed",
     });
   },
 );
@@ -988,6 +1034,21 @@ const faults: Fault[] = [
   {
     name: "an HTTPS proxy variable",
     spoil: withEnvironment("HTTPS_PROXY", "http://proxy.example.test:8080"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "a proxy variable for every protocol",
+    spoil: withEnvironment("ALL_PROXY", "http://proxy.example.test:8080"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "a lowercase proxy variable for every protocol",
+    spoil: withEnvironment("all_proxy", "http://proxy.example.test:8080"),
+    expected: unsafeTransport,
+  },
+  {
+    name: "a lowercase HTTP proxy variable",
+    spoil: withEnvironment("http_proxy", "http://proxy.example.test:8080"),
     expected: unsafeTransport,
   },
   {
@@ -1877,19 +1938,22 @@ function replaceRepository(servers: Servers) {
 /** Identify a repository that no server and no mapping names by default. */
 const foreignRepositoryId = "987654321";
 
-/** Identify both repositories that a change answer names, in decimal digits. */
+/** Describe what a change answer names, with both repositories in decimal digits. */
 type ChangeSides = {
   /** Identify the repository that the commits come from. */
   readonly source: string;
 
   /** Identify the repository that would accept the commits. */
   readonly target: string;
+
+  /** Name another change than the sample one. */
+  readonly number?: number;
 };
 
 /** Answer for the sample change in GitHub's form. */
-function githubPull({ source, target }: ChangeSides): Answer {
+function githubPull({ source, target, number = sampleNumber }: ChangeSides): Answer {
   return success({
-    number: sampleNumber,
+    number,
     head: {
       repo: {
         id: Number(source),
@@ -1904,18 +1968,18 @@ function githubPull({ source, target }: ChangeSides): Answer {
 }
 
 /** Answer for the sample change in GitLab's form. */
-function gitlabMerge({ source, target }: ChangeSides): Answer {
+function gitlabMerge({ source, target, number = sampleNumber }: ChangeSides): Answer {
   return success({
-    iid: sampleNumber,
+    iid: number,
     source_project_id: Number(source),
     target_project_id: Number(target),
   });
 }
 
 /** Answer for the sample change in the controlled form. */
-function controlledProposal({ source, target }: ChangeSides): Answer {
+function controlledProposal({ source, target, number = sampleNumber }: ChangeSides): Answer {
   return success({
-    number: sampleNumber,
+    number,
     from: source,
     to: target,
   });
@@ -2049,6 +2113,16 @@ const drifts: Drift[] = [
     },
   },
   {
+    name: "another provider for the same installation",
+    /** Register GitLab where GitHub was, at unchanged addresses and API version. */
+    drift(host) {
+      return readdressed(host, {}, gitlab);
+    },
+    expected: {
+      reason: "Changed",
+    },
+  },
+  {
     name: "another source fork",
     /** Keep the target and let the change come from another repository. */
     drift(host, servers) {
@@ -2111,6 +2185,41 @@ it.live.each(providerForms)(
           const observed = yield* Effect.result(lookupRepository(host, lookupOf(firstChange)));
 
           expectForeignTargetDenied(observed);
+        },
+      ),
+    )();
+  },
+);
+
+/** Let only the change answer name another number, while both repositories stay. */
+function renumberChange(servers: Servers, form: ProviderForm) {
+  answerChange(servers, form, {
+    source: servers.first.forkId,
+    target: servers.first.repositoryId,
+    number: sampleNumber + 1,
+  });
+}
+
+it.live.each(providerForms)(
+  "refuse a looked-up change with another number on %s",
+  /** An answer about a change that nobody asked for proves nothing about the requested one. */
+  function refuseOtherNumber(form) {
+    return onServers(
+      Effect.fn(
+        /** The unchanged change is accepted, and the renumbered one is an invalid report. */
+        function* renumberBeforeLookup(servers) {
+          const host = servers.host({
+            first: form,
+          });
+
+          yield* accepted(lookupRepository(host, lookupOf(firstChange)));
+
+          renumberChange(servers, form);
+
+          yield* refused(lookupRepository(host, lookupOf(firstChange)), {
+            _tag: "RepositoryFailure",
+            reason: "InvalidReport",
+          });
         },
       ),
     )();

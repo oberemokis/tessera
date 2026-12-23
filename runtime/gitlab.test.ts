@@ -226,6 +226,31 @@ it.effect.each([
   },
 );
 
+it.effect(
+  "return the number that the merge request answer names",
+  /** The host compares the numbers, so the adapter returns the project's own answered number. */
+  function readAnsweredNumber() {
+    return Effect.gen(
+      /** Answer the read of merge request 7 with number 8 and a global ID of 7. */
+      function* compareAnsweredNumber() {
+        const { api } = recordingApi({
+          body: {
+            ...merge,
+            id: 7,
+            iid: 8,
+          },
+        });
+
+        const observed = yield* changeRead.read(api, nestedPath);
+
+        expectFields(observed, {
+          number: 8,
+        });
+      },
+    );
+  },
+);
+
 /** Drop the target project of the sample merge request. */
 function mergeWithoutTarget() {
   const { target_project_id: _target, ...rest } = merge;
@@ -254,21 +279,6 @@ function mergeFrom(source: unknown) {
 it.effect.each<[string, unknown]>([
   ["the source of a deleted fork", mergeFrom(null)],
   ["a missing target", mergeWithoutTarget()],
-  [
-    "another number",
-    {
-      ...merge,
-      iid: 8,
-    },
-  ],
-  [
-    "another number beside a global ID equal to the requested one",
-    {
-      ...merge,
-      id: 7,
-      iid: 8,
-    },
-  ],
   ["only a global ID equal to the requested number", mergeWithGlobalIdOnly()],
   ["a source ID that is a string", mergeFrom("102")],
   [
@@ -537,6 +547,7 @@ it(
       adapter: instance.id,
       contract: repositoryContract,
       implementation: {
+        name: "gitlab",
         verification: "controlled",
       },
     });
