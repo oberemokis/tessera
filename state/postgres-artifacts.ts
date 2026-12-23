@@ -276,8 +276,36 @@ function artifactDigests(rows: readonly ArtifactKey[]) {
   return rows.map(artifactDigest);
 }
 
-/** Delete the owner's expired, unlocked, unpinned artifacts and return their digests. */
-const reclaim = Effect.fn(function* ({ projectId, actorId }: Principal) {
+/**
+ * Mark the owner's imports of removed bytes as expired, inside the collection's transaction.
+ * @param owner Principal who owned the bytes.
+ * @param removed Digests of the deleted artifacts. An empty list changes nothing.
+ */
+const expireImports = Effect.fn(function* (
+  { projectId, actorId }: Principal,
+  removed: readonly string[],
+) {
+  if (!removed.length) {
+    return;
+  }
+
+  const sql = yield* SqlClient.SqlClient;
+
+  // Equal bytes can be stored again under the same digest. An expired import must not come back
+  // with them.
+  yield* sql`update tessera_imports set expired=true
+ where project_id=${projectId} and owner_id=${actorId}
+ and digest in (select jsonb_array_elements_text(${JSON.stringify(removed)}::jsonb))`;
+});
+
+/**
+ * Delete the owner's expired, unlocked, unpinned artifacts and expire their imports.
+ * @param owner Principal whose artifacts are collected.
+ * @returns The digests of the deleted artifacts.
+ */
+const reclaim = Effect.fn(function* (owner: Principal) {
+  const { projectId, actorId } = owner;
+
   const sql = yield* SqlClient.SqlClient;
 
   const expired = yield* sql<ArtifactKey>`select digest from tessera_artifacts
@@ -295,7 +323,11 @@ const reclaim = Effect.fn(function* ({ projectId, actorId }: Principal) {
  and not exists(select 1 from tessera_evidence e where e.project_id=a.project_id
  and e.owner_id=a.owner_id and e.digest=a.digest) returning digest`;
 
-  return artifactDigests(removed);
+  const digests = artifactDigests(removed);
+
+  yield* expireImports(owner, digests);
+
+  return digests;
 });
 
 /** Reclaim only expired, unpinned objects belonging to this authenticated owner. */
@@ -345,7 +377,11 @@ export const ImportRecord = S.Struct({
   /** Supply the lowercase SHA-256 hex digest of the check definition in force at that time. */
   definition: ArtifactReference.fields.digest,
 
-  /** State the role of the output in its check. */
+  /**
+   * State the role of the output in its check. Use `report` only for the output of a check that the
+   * harness started itself. A file from an agent's own tool call is an `attachment`. The database
+   * cannot verify this, `evaluateImports` does.
+   */
   kind: S.Literals([
     /** The output is the check's own report. */
     "report",
@@ -414,6 +450,9 @@ const ImportKey = S.Struct({
 /** Supply an import key with plain strings in place of branded identifiers. */
 type ImportKey = typeof ImportKey.Encoded;
 
+/** Answer at this moment whether the import with this key may be read. */
+type ReadPermit = (key: ImportKey) => Effect.Effect<boolean>;
+
 /** Fail on a malformed owner or operation identifier. */
 const decodeImportKey = S.decodeUnknownEffect(ImportKey);
 
@@ -430,6 +469,9 @@ type ImportRow = {
 
   /** The stored record proves nothing until it is decoded. */
   record: unknown;
+
+  /** Collection removed the bytes of this import, even if equal bytes are stored again. */
+  expired: boolean;
 };
 
 /** Carry a refusing permit past the rollback. It stays private, so no load can fail with it. */
@@ -458,14 +500,19 @@ function hideCause() {
  * Find the record of one operation inside the caller's transaction.
  * @param projectId Authenticated project of the caller.
  * @param key Owner and operation of the import.
- * @returns The bytes' digest and the decoded record. A missing or undecodable row is unavailable.
+ * @returns The bytes' digest and the decoded record. A missing, expired or undecodable row is
+ * unavailable.
  */
 const findImport = Effect.fn(function* (projectId: string, { ownerId, operationId }: ImportKey) {
   const sql = yield* SqlClient.SqlClient;
 
-  const [row] = yield* sql<ImportRow>`select digest,record from tessera_imports
+  const [row] = yield* sql<ImportRow>`select digest,record,expired from tessera_imports
  where project_id=${projectId} and owner_id=${ownerId} and operation_id=${operationId}`;
   if (!row) {
+    return yield* new EvidenceUnavailable();
+  }
+
+  if (row.expired) {
     return yield* new EvidenceUnavailable();
   }
 
@@ -475,6 +522,28 @@ const findImport = Effect.fn(function* (projectId: string, { ownerId, operationI
     digest: row.digest,
     record,
   };
+});
+
+/**
+ * Lock and check the bytes of a found import inside the caller's transaction.
+ * @param principal Authenticated actor who needs access to the bytes.
+ * @param key Owner and operation of the import.
+ * @param digest Digest of the bytes that the lookup returned.
+ */
+const verifyImport = Effect.fn(function* (principal: Principal, key: ImportKey, digest: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const reader = createArtifactReader(sql);
+
+  yield* reader.verify(principal, {
+    ownerId: key.ownerId,
+    digest,
+  });
+
+  // Since the lookup, collection can have removed the bytes and another import stored equal ones.
+  // Look again while the lock on the bytes keeps collection out. Do not lock the import row:
+  // collection locks the bytes first and then updates the row, so the reverse could deadlock.
+  yield* findImport(principal.projectId, key);
 });
 
 /**
@@ -499,14 +568,9 @@ const reserveImport = Effect.fn(function* (owner: Principal, record: ImportRecor
  * Answer a repeated import from what the first one committed, without loading the output again.
  * @param owner Principal who owns the bytes.
  * @param record Decoded record that must equal the present one.
- * @param permit Decides whether the reference may still be returned.
  * @returns The present reference, once its bytes have proved intact.
  */
-const repeatImport = Effect.fn(function* (
-  owner: Principal,
-  record: ImportRecord,
-  permit: Effect.Effect<boolean>,
-) {
+const repeatImport = Effect.fn(function* (owner: Principal, record: ImportRecord) {
   const key = {
     ownerId: owner.actorId,
     operationId: record.operationId,
@@ -521,24 +585,18 @@ const repeatImport = Effect.fn(function* (
     });
   }
 
-  // The reservation may have waited for another import, long enough to lose the right.
-  yield* requirePermit(permit);
+  yield* verifyImport(owner, key, present.digest);
 
-  const ref = {
+  return {
     ownerId: owner.actorId,
     digest: present.digest,
   };
-
-  const sql = yield* SqlClient.SqlClient;
-
-  const reader = createArtifactReader(sql);
-
-  yield* reader.verify(owner, ref);
-
-  return ref;
 });
 
-/** Compare loaded bytes with the size and digest that their record states. */
+/**
+ * Compare loaded bytes with the size and digest that their record states. The other facts of the
+ * record are statements of the trusted caller. The foreign key covers only the run and execution.
+ */
 function matchesRecord(bytes: Uint8Array, { size, digest }: ImportRecord) {
   return bytes.byteLength === size && sha256(bytes) === digest;
 }
@@ -549,7 +607,6 @@ function matchesRecord(bytes: Uint8Array, { size, digest }: ImportRecord) {
  * @param record Decoded record that states the expected size and digest.
  * @param load Supplies the bytes. Its own failure passes through unchanged.
  * @param seconds Minimum retention of the bytes in whole seconds.
- * @param permit Decides whether the import is still allowed after the load.
  * @returns The owner and digest under which the bytes are stored.
  */
 function storeOutput<E, R>(
@@ -557,9 +614,8 @@ function storeOutput<E, R>(
   record: ImportRecord,
   load: Effect.Effect<Uint8Array, E, R>,
   seconds: number,
-  permit: Effect.Effect<boolean>,
 ) {
-  /** Store only bytes that match the record, then ask for the permit once more. */
+  /** Store only bytes that match the record. */
   function* loadAndStore() {
     const bytes = yield* load;
 
@@ -569,12 +625,7 @@ function storeOutput<E, R>(
       });
     }
 
-    const ref = yield* storeArtifact(owner, bytes, seconds);
-
-    // The right can be withdrawn while the file is read. The rollback then undoes this store.
-    yield* requirePermit(permit);
-
-    return ref;
+    return yield* storeArtifact(owner, bytes, seconds);
   }
 
   return Effect.gen(loadAndStore);
@@ -610,11 +661,12 @@ const denyImport = Effect.fn(function* (owner: Principal) {
 /**
  * Store an output once per operation with the record of its origin. Any failure or interruption
  * leaves neither the record nor the bytes. Another import of the operation waits for this one.
+ * The bytes have to be free of secrets, because nothing here inspects their content.
  * @param owner Trusted principal who will own the bytes.
  * @param record Origin, check and expected content of the output.
  * @param load Supplies the output's bytes. Its own failure reaches the caller unchanged.
  * @param seconds Minimum retention of the bytes in whole seconds.
- * @param permit Decides whether the import is allowed. Only true allows it.
+ * @param permit Decides at each question whether the import is allowed. Only true allows it.
  * @returns The owner and digest under which the bytes are stored.
  */
 export function importArtifact<E, R>(
@@ -638,7 +690,7 @@ export function importArtifact<E, R>(
 
     const sql = yield* SqlClient.SqlClient;
 
-    /** Reserve the operation, obtain its bytes and record the permission, in this order. */
+    /** Reserve the operation, obtain its bytes and record the decision. Ask before each step. */
     function* importInOrder() {
       yield* requirePermit(permit);
 
@@ -646,9 +698,17 @@ export function importArtifact<E, R>(
       // the execution too, so the row must precede the bytes. The reverse order could deadlock.
       const reserved = yield* reserveImport(principal, decoded);
 
+      // The reservation may have waited for another import, long enough to lose the right. Without
+      // it, the caller must not learn whether that import has a different record.
+      yield* requirePermit(permit);
+
       const ref = reserved
-        ? yield* storeOutput(principal, decoded, load, seconds, permit)
-        : yield* repeatImport(principal, decoded, permit);
+        ? yield* storeOutput(principal, decoded, load, seconds)
+        : yield* repeatImport(principal, decoded);
+
+      // The right can also end during the load or the wait for the bytes. The rollback then undoes
+      // the reservation and the store.
+      yield* requirePermit(permit);
 
       yield* auditImport(principal, decoded.operationId);
 
@@ -672,50 +732,50 @@ export function importArtifact<E, R>(
  * Find an import that this reader may see, inside the caller's transaction.
  * @param reader Authenticated principal who asks for the record.
  * @param key Untrusted owner and operation of the import.
- * @param permit Decides whether the read is allowed.
+ * @param permit Decides whether this import may be read.
  * @returns The record and its owner, once the grant and the stored bytes have been checked.
  */
 const findReadableImport = Effect.fn(function* (
   reader: Principal,
   key: ImportKey,
-  permit: Effect.Effect<boolean>,
+  permit: ReadPermit,
 ) {
-  yield* requirePermit(permit).pipe(Effect.mapError(hideCause));
-
   const decoded = yield* decodeImportKey(key).pipe(Effect.mapError(hideCause));
+
+  /** Ask about exactly this import and refuse it like a missing one. */
+  function requireReadPermit() {
+    return requirePermit(permit(decoded)).pipe(Effect.mapError(hideCause));
+  }
+
+  yield* requireReadPermit();
 
   const { digest, record } = yield* findImport(reader.projectId, decoded);
 
-  const { ownerId } = decoded;
+  // This requires the reader's grant on the bytes. The bytes themselves stay in the database.
+  yield* verifyImport(reader, decoded, digest);
 
-  const sql = yield* SqlClient.SqlClient;
-
-  const artifacts = createArtifactReader(sql);
-
-  // The grant on the bytes is the grant on their record. The bytes themselves stay in the database.
-  yield* artifacts.verify(reader, {
-    ownerId,
-    digest,
-  });
+  // The locks may have been waited for, long enough to lose the right.
+  yield* requireReadPermit();
 
   return {
     ...record,
-    ownerId,
+    ownerId: decoded.ownerId,
   };
 });
 
 /**
- * Read the record of one import. This writes no audit entry: the caller audits reads, as `api`
- * does for artifacts.
+ * Read the record of one import. A reader's grant belongs to the bytes, which several operations
+ * can share, so the permit decides about the one operation. This writes no audit entry: the
+ * caller audits reads, as `api` does for artifacts.
  * @param reader Authenticated principal who asks for the record.
  * @param key Owner and operation of the import.
- * @param permit Decides whether the read is allowed. Only true allows it.
- * @returns The record and its owner. Missing, corrupt and unauthorized imports fail alike.
+ * @param permit Decides whether the import with the given key may be read. Only true allows it.
+ * @returns The record and its owner. Missing, expired, corrupt and unauthorized imports fail alike.
  */
 export function readImport(
   reader: Principal,
   key: ImportKey,
-  permit: Effect.Effect<boolean>,
+  permit: ReadPermit,
 ): Effect.Effect<StoredImport, ReadFailure, SqlClient.SqlClient> {
   /** Hold the locks on the bytes and the grant until the record has been read. */
   function* readInTransaction() {

@@ -1,6 +1,6 @@
 import { Result } from "effect";
 import { expect, it } from "vitest";
-import { evaluate, evaluateImports, type ImportedOutput } from "./evidence.ts";
+import { evaluate, evaluateImports, type ImportedOutput, type StartedCheck } from "./evidence.ts";
 
 /** Observe the first criterion evaluated for this trial. */
 type TrialStatus =
@@ -487,16 +487,25 @@ it(
 
 const definition = "d".repeat(64);
 
-const definitions = new Map([[tests.id, definition]]);
-
 const imported: ImportedOutput = {
   ownerId: report.ownerId,
   digest: report.digest,
+  operationId: "OP-tests",
   kind: "report",
   candidate,
   tool: tests.tool,
   definition,
 };
+
+/** Describe the present test check after the harness ran it in this operation. */
+function startedCheck(operationId: string): StartedCheck {
+  return {
+    definition,
+    operations: new Set([operationId]),
+  };
+}
+
+const checks = new Map([[tests.id, startedCheck(imported.operationId)]]);
 
 const attached: ImportedOutput = {
   ...imported,
@@ -507,7 +516,7 @@ const attached: ImportedOutput = {
 function assessImports(
   records: unknown[],
   imports: readonly ImportedOutput[] = [imported],
-  present: ReadonlyMap<string, string> = definitions,
+  present: ReadonlyMap<string, StartedCheck> = checks,
   assessed = candidate,
 ) {
   return evaluateImports(
@@ -674,7 +683,7 @@ it(
     };
 
     expectTrialStatus(
-      assessImports([rerun], [imported], definitions, later).verdicts[0]?.status,
+      assessImports([rerun], [imported], checks, later).verdicts[0]?.status,
       "inconclusive",
     );
 
@@ -688,7 +697,7 @@ it(
   function requirePresentDefinition() {
     expectTrialStatus(assessImports([run]).verdicts[0]?.status, "passed");
 
-    const unrelated = new Map([["lint", definition]]);
+    const unrelated = new Map([["lint", startedCheck(imported.operationId)]]);
 
     expectTrialStatus(
       assessImports([run], [imported], unrelated).verdicts[0]?.status,
@@ -721,7 +730,7 @@ it.each([
           verified,
           records: [run],
         },
-        definitions,
+        checks,
         [imported],
       );
     }
@@ -748,9 +757,15 @@ it(
       command: ["oxlint"],
     };
 
+    // Both checks ran in the import's operation, so only tool and definition tell them apart.
+    const lintCheck = {
+      ...startedCheck(imported.operationId),
+      definition: "e".repeat(64),
+    };
+
     const present = new Map([
-      [tests.id, definition],
-      [lint.id, "e".repeat(64)],
+      [tests.id, startedCheck(imported.operationId)],
+      [lint.id, lintCheck],
     ]);
 
     const evaluation = evaluateImports(
@@ -792,5 +807,79 @@ it.each([
   /** The order of equal bytes does not decide whether a report exists. */
   function preferReportRole({ imports }) {
     expectTrialStatus(assessImports([run], imports).verdicts[0]?.status, "passed");
+  },
+);
+
+it(
+  "ignores a matching report whose operation the harness did not start",
+  /** A file in which an agent wrote its own success is no check report. */
+  function rejectUnstartedOperation() {
+    const written = {
+      ...imported,
+      operationId: "OP-agent-write",
+    };
+
+    const startedToo = new Map([[tests.id, startedCheck(written.operationId)]]);
+
+    expectTrialStatus(assessImports([run], [written], startedToo).verdicts[0]?.status, "passed");
+
+    expectTrialStatus(assessImports([run], [written]).verdicts[0]?.status, "inconclusive");
+  },
+);
+
+it(
+  "does not let an operation of one criterion support another with the same tool and definition",
+  /** Each criterion relies on the operations of its own check alone. */
+  function separateStartedOperations() {
+    const repeated = {
+      ...tests,
+      id: "tests-again",
+    };
+
+    const observed = {
+      ...run,
+      criterion: repeated.id,
+      observation: "run-2",
+    };
+
+    /** Evaluate both criteria when the second check ran in this operation. */
+    function assessBoth(operationId: string) {
+      const present = new Map([
+        [tests.id, startedCheck(imported.operationId)],
+        [repeated.id, startedCheck(operationId)],
+      ]);
+
+      const request = {
+        candidate,
+        criteria: [tests, repeated],
+        records: [run, observed],
+      };
+
+      return evaluateImports(request, present, [imported]).verdicts;
+    }
+
+    const passed = {
+      criterion: "tests",
+      status: "passed",
+      samples: ["run-1"],
+    };
+
+    expectVerdicts(assessBoth(imported.operationId), [
+      passed,
+      {
+        criterion: "tests-again",
+        status: "passed",
+        samples: ["run-2"],
+      },
+    ]);
+
+    expectVerdicts(assessBoth("OP-tests-again"), [
+      passed,
+      {
+        criterion: "tests-again",
+        status: "inconclusive",
+        samples: [],
+      },
+    ]);
   },
 );

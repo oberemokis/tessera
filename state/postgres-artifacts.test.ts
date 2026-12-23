@@ -90,6 +90,15 @@ const deniedEntry = {
   policy: "redacted",
 };
 
+/** Describe what the permit of a read is asked about. */
+type ReadQuestion = {
+  /** Name the owner of the import. */
+  readonly ownerId: string;
+
+  /** Name the operation that produced the output. */
+  readonly operationId: string;
+};
+
 /** Stand for the failure of the source that delivers an output. */
 class SourceLost extends Data.TaggedError("SourceLost") {}
 
@@ -565,16 +574,31 @@ postgresSuite(
           return attempt(record, Effect.succeed(content), Effect.succeed(true), seconds);
         }
 
-        /** Read one of the owner's import records, by default as the owner. */
-        function readRecord(who = owner, operationId = imported.operationId, allowed = true) {
-          const key = {
+        /** Name one of the owner's imports. */
+        function keyOf(operationId: string) {
+          return {
             ownerId: owner.actorId,
             operationId,
           };
+        }
 
-          return database().runPromise(
-            Effect.result(readImport(who, key, Effect.succeed(allowed))),
-          );
+        /** Read one of the owner's import records under a permit and keep its typed outcome. */
+        function readUnder(
+          who: typeof owner,
+          operationId: string,
+          permit: (question: ReadQuestion) => Effect.Effect<boolean>,
+        ) {
+          return Effect.result(readImport(who, keyOf(operationId), permit));
+        }
+
+        /** Read one of the owner's import records, by default as the owner. */
+        function readRecord(who = owner, operationId = imported.operationId, allowed = true) {
+          /** Give the case's answer for any operation. */
+          function answerRead() {
+            return Effect.succeed(allowed);
+          }
+
+          return database().runPromise(readUnder(who, operationId, answerRead));
         }
 
         /** Count the stored objects. */
@@ -932,7 +956,11 @@ postgresSuite(
         );
 
         /** Start a second import of the operation while the first one still loads. */
-        function* overlapImports(second: ImportRecord) {
+        function* overlapImports(
+          second: ImportRecord,
+          permit = Effect.succeed(true),
+          whileWaiting: Effect.Effect<void> = Effect.void,
+        ) {
           const held = yield* holdImport(imported);
 
           const rival = yield* importArtifact(
@@ -940,10 +968,12 @@ postgresSuite(
             second,
             Effect.succeed(output),
             3600,
-            Effect.succeed(true),
+            permit,
           ).pipe(Effect.result, Effect.forkChild);
 
           yield* blockedOrEnded(rival);
+
+          yield* whileWaiting;
 
           yield* Deferred.succeed(held.release, undefined);
 
@@ -1393,6 +1423,336 @@ postgresSuite(
             }
 
             expectSettled(observed.settled, 3);
+          },
+        );
+
+        /** Build a permit that allows until its right is withdrawn. */
+        function withdrawableRight() {
+          let held = true;
+
+          /** Report whether the right is still held. */
+          function isHeld() {
+            return held;
+          }
+
+          /** Answer every later question with a refusal. */
+          function endRight() {
+            held = false;
+          }
+
+          return {
+            permit: Effect.sync(isHeld),
+            withdraw: Effect.sync(endRight),
+          };
+        }
+
+        /** An operation ends with these fields of its outcome. */
+        function expectOutcome(observed: unknown, expected: object) {
+          expect(observed).toMatchObject(expected);
+        }
+
+        test.each<{
+          /** Name the waiting record in the case title. */
+          readonly record: string;
+          /** Replace these facts of the first record in the waiting call. */
+          readonly change: Partial<ImportRecord>;
+          /** Require this outcome of the same call under a lasting permit. */
+          readonly control: object;
+        }>([
+          {
+            record: "a conflicting record",
+            change: {
+              tool: "oxlint",
+            },
+            control: {
+              _tag: "Failure",
+              failure: {
+                _tag: "ImportRefused",
+                reason: "Conflict",
+              },
+            },
+          },
+          {
+            record: "an equal record",
+            change: {},
+            control: {
+              _tag: "Success",
+              success: outputRef,
+            },
+          },
+        ])(
+          "denies a waiting import of $record whose permit was withdrawn",
+          /** A caller who lost the right learns nothing about the committed import. */
+          async function denyWaitingImport({ change, control }) {
+            const second = {
+              ...imported,
+              ...change,
+            };
+
+            const right = withdrawableRight();
+
+            /** Withdraw the second call's right while it waits for the first one. */
+            function* overlapAndWithdraw() {
+              return yield* overlapImports(second, right.permit, right.withdraw);
+            }
+
+            const observed = await database().runPromise(Effect.gen(overlapAndWithdraw));
+
+            expectImported(observed.first, outputRef);
+
+            expectRefused(observed.second, "Denied");
+
+            const entries = await audit();
+
+            expectAudit(entries, [allowedEntry, deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectOutcome(await importOutput(second), control);
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+          },
+        );
+
+        /** Fork a transaction that locks the row of the imported bytes until it is released. */
+        function* holdBytes() {
+          const sql = yield* SqlClient.SqlClient;
+
+          const locked = yield* Deferred.make<void>();
+
+          const release = yield* Deferred.make<void>();
+
+          /** Lock the row, announce it and keep the transaction open until the release. */
+          function* lockUntilReleased() {
+            yield* sql`select 1 from tessera_artifacts where digest=${outputDigest} for update`;
+
+            yield* Deferred.succeed(locked, undefined);
+
+            yield* Deferred.await(release);
+          }
+
+          const fiber = yield* sql
+            .withTransaction(Effect.gen(lockUntilReleased))
+            .pipe(Effect.forkChild);
+
+          // A transaction that ends before it locks must fail the test instead of hanging it.
+          yield* Effect.raceFirst(Deferred.await(locked), Fiber.join(fiber));
+
+          return {
+            fiber,
+            release,
+          };
+        }
+
+        /** Start an operation on locked bytes, act while it waits, then free the bytes. */
+        function waitForBytes<A, E>(
+          operation: Effect.Effect<A, E, SqlClient.SqlClient>,
+          whileWaiting: Effect.Effect<void>,
+        ) {
+          /** Keep the lock until the operation waits for it and the action is done. */
+          function* lockStartAndRelease() {
+            const lock = yield* holdBytes();
+
+            const waiting = yield* operation.pipe(Effect.forkChild);
+
+            yield* blockedOrEnded(waiting);
+
+            yield* whileWaiting;
+
+            yield* Deferred.succeed(lock.release, undefined);
+
+            yield* Fiber.join(lock.fiber);
+
+            return yield* Fiber.join(waiting);
+          }
+
+          return Effect.gen(lockStartAndRelease);
+        }
+
+        /** Repeat the committed import under a permit, with a load that must not run. */
+        function repeatUnder(permit: Effect.Effect<boolean>) {
+          return Effect.result(
+            importArtifact(owner, imported, Effect.fail("load ran"), 3600, permit),
+          );
+        }
+
+        test(
+          "denies a repeated import whose permit is withdrawn while it waits for the bytes",
+          /** The right must still hold when the reference is returned. */
+          async function denyWaitingRepetition() {
+            expectImported(await importOutput(), outputRef);
+
+            const right = withdrawableRight();
+
+            expectRefused(
+              await database().runPromise(waitForBytes(repeatUnder(right.permit), right.withdraw)),
+              "Denied",
+            );
+
+            const entries = await audit();
+
+            expectAudit(entries, [allowedEntry, deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectImported(
+              await database().runPromise(
+                waitForBytes(repeatUnder(Effect.succeed(true)), Effect.void),
+              ),
+              outputRef,
+            );
+          },
+        );
+
+        test(
+          "refuses a read whose permit is withdrawn while it waits for the bytes",
+          /** The right must still hold when the record is returned. */
+          async function refuseWaitingRead() {
+            expectImported(await importOutput(), outputRef);
+
+            const right = withdrawableRight();
+
+            /** Answer the read from the right that the case withdraws. */
+            function answerRead() {
+              return right.permit;
+            }
+
+            /** Allow the read for as long as it lasts. */
+            function allowRead() {
+              return Effect.succeed(true);
+            }
+
+            const refused = readUnder(owner, imported.operationId, answerRead);
+
+            expectFailure(await database().runPromise(waitForBytes(refused, right.withdraw)), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            const allowed = readUnder(owner, imported.operationId, allowRead);
+
+            expectRecord(await database().runPromise(waitForBytes(allowed, Effect.void)), {
+              ...imported,
+              ownerId: owner.actorId,
+            });
+          },
+        );
+
+        /** Build a read permit that allows one operation and keeps every question. */
+        function permitFor(operationId: string) {
+          const asked: ReadQuestion[] = [];
+
+          /** Keep the question and allow it only for the chosen operation. */
+          function decide(question: ReadQuestion) {
+            asked.push(question);
+
+            return Effect.succeed(question.operationId === operationId);
+          }
+
+          return {
+            asked,
+            decide,
+          };
+        }
+
+        /** A permit was asked at least once, and only about this owner and operation. */
+        function expectAskedOnlyAbout(asked: readonly ReadQuestion[], expected: ReadQuestion) {
+          expect(asked.length).toBeGreaterThan(0);
+
+          for (const question of asked) {
+            expect(question).toStrictEqual(expected);
+          }
+        }
+
+        test(
+          "asks for each operation although two of them share their bytes",
+          /** A grant on equal bytes does not carry one operation's decision to another. */
+          async function askForEachOperation() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+              producer: "orca",
+            };
+
+            expectImported(await importOutput(), outputRef);
+
+            expectImported(await importOutput(other), outputRef);
+
+            await grantOutput();
+
+            const first = permitFor(imported.operationId);
+
+            expectRecord(
+              await database().runPromise(readUnder(reader, imported.operationId, first.decide)),
+              {
+                ...imported,
+                ownerId: owner.actorId,
+              },
+            );
+
+            expectAskedOnlyAbout(first.asked, keyOf(imported.operationId));
+
+            const second = permitFor(imported.operationId);
+
+            expectFailure(
+              await database().runPromise(readUnder(reader, other.operationId, second.decide)),
+              {
+                _tag: "EvidenceUnavailable",
+              },
+            );
+
+            expectAskedOnlyAbout(second.asked, keyOf(other.operationId));
+
+            expectRecord(await readRecord(reader, other.operationId), {
+              ...other,
+              ownerId: owner.actorId,
+            });
+          },
+        );
+
+        test(
+          "keeps a collected import expired after another operation imports the same bytes",
+          /** Bytes that are stored again restore no earlier import. */
+          async function keepExpiredBesideEqualBytes() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+              producer: "orca",
+            };
+
+            expectImported(await importOutput(imported, output, 0), outputRef);
+
+            expectImported(await importOutput(), outputRef);
+
+            expectCollectedDigests(await collect(), [outputDigest]);
+
+            expectImported(await importOutput(other), outputRef);
+
+            expectFailure(await importOutput(), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            expectFailure(await readRecord(), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            expectRecord(await readRecord(owner, other.operationId), {
+              ...other,
+              ownerId: owner.actorId,
+            });
+
+            expectImported(await importOutput(other), outputRef);
+
+            expectRows(await stored(), [
+              {
+                imports: 2,
+                objects: 1,
+              },
+            ]);
           },
         );
       },

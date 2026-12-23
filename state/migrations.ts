@@ -120,11 +120,12 @@ function* createImportTable() {
   const sql = yield* SqlClient.SqlClient;
 
   // No foreign key to tessera_artifacts: collectArtifacts deletes bytes, and the record of an old
-  // import must not stop that.
+  // import must not stop that. The record stays and becomes expired.
   yield* sql`create table tessera_imports(
     project_id text, owner_id text, operation_id text,
     run_id text not null, execution_id text not null,
     digest text not null, record jsonb not null,
+    expired boolean not null default false,
     primary key(project_id,owner_id,operation_id),
     foreign key(project_id,run_id,execution_id) references tessera_executions)`;
 }

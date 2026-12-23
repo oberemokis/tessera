@@ -109,9 +109,12 @@ proves nothing.
 
 - OpenCode 2.5.1 keeps the path and content of a completed, untruncated `write` call in
   the session history. The host calculates the size and digest from there and states the
-  media type.
+  media type. Import such a file as an attachment.
 - Orca has no channel for the size and digest. The host that starts the command must
   supply the claim. Today only a [test producer](../api/orca-producer.ts) does.
+
+Only the output of a command that the host started itself can be a report. An agent can
+write a file that looks like one, and a matching claim does not change that.
 
 The artifact interface of OpenCode 2.5.1 is experimental and off by default. In a probe
 it answered "Artifacts are disabled", so Tessera does not use it. Its absence never
@@ -124,11 +127,16 @@ must still match the claimed digest.
 [Controlled tests](native-output.test.ts) cover every refusal listed above. The
 [live test](../local-orca.test.ts) "import OpenCode and Orca outputs and read each from
 the other client" uses a real OpenCode session with a scripted model and a real Orca
-terminal. It covers one JSON report from each and a decoy in another directory. It
-deletes both native files, then checks that a second actor reads each stored report
-through the other client only while a grant exists. It does not cover images, text files
-or links. No production host connects a reader to the
-[import](../state/README.md#protected-evidence) yet.
+terminal. It imports one JSON file from each and refuses a decoy in another directory.
+The OpenCode file is an attachment that claims success, and its criterion stays
+`inconclusive`. The Orca file is the report of a command that the test started, and its
+criterion passes. The test deletes both native files, then checks that a second actor
+reads each stored file through the other client only while a grant exists. It does not
+cover images, text files or links.
+
+A production host has to refuse files with secrets before the
+[import](../state/README.md#protected-evidence). No such host exists: only tests connect
+a reader to the import.
 
 ## OpenCode service
 

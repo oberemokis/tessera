@@ -11,7 +11,7 @@ import { Plan, Receipt } from "./api/operations.ts";
 import { orca, orcaOutput, orcaTerminal } from "./api/orca-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
-import { evaluateImports } from "./evaluation/evidence.ts";
+import { evaluateImports, type StartedCheck } from "./evaluation/evidence.ts";
 import { createRegistry, recallBinding, resolveBinding, type Place } from "./runtime/adapters.ts";
 import {
   openCodeOutputs,
@@ -865,13 +865,16 @@ const handoff = Effect.fn(function* (service: Service, ownership: Ownership) {
 /** Both producers use this relative name, so only the root tells their files apart. */
 const reportName = "report.json";
 
-/** Each producer writes its own check report. Only the Orca check passed. */
+/** Each producer writes one file that states success. OpenCode's is only its agent's claim. */
 const reports = {
-  opencode: '{"status":"failed","source":"opencode"}\n',
+  opencode: '{"status":"passed","source":"opencode"}\n',
   orca: '{"status":"passed","source":"orca"}\n',
 };
 
-/** Describe the check whose two reports are imported. */
+/** Name the operation in which the host itself starts the command in the Orca terminal. */
+const orcaCheckOperation = "OP-orca";
+
+/** Describe the candidate of the check whose two files are imported. */
 const candidate = {
   project: owner.projectId,
   revision: "snapshot-1",
@@ -1257,7 +1260,7 @@ function produceWithOrca(roots: Roots) {
 
     return {
       adapter: "orca",
-      operationId: "OP-orca",
+      operationId: orcaCheckOperation,
       place: {
         directory: produced.root,
         workspace: "lease-orca",
@@ -1303,6 +1306,11 @@ function checkOf(adapter: string) {
   };
 }
 
+/** A file from an agent's write call is no check report. The host's own command delivers one. */
+function roleOf(adapter: string): ImportRecord["kind"] {
+  return adapter === "orca" ? "report" : "attachment";
+}
+
 /** Record the producer's claim together with the check it belongs to. */
 function importRecord({ adapter, operationId, claim }: ProducedOutput): ImportRecord {
   return {
@@ -1313,7 +1321,7 @@ function importRecord({ adapter, operationId, claim }: ProducedOutput): ImportRe
     candidate,
     tool: checkTool,
     definition: checkOf(adapter).definition,
-    kind: "report",
+    kind: roleOf(adapter),
     producer: adapter,
     host: "local-host",
     type: "application/json",
@@ -1402,7 +1410,7 @@ function judgeUnstoredClaim(output: ProducedOutput) {
       criteria: [criterionOf(claimed)],
       records: [observationOf(claimed)],
     },
-    definitionsAt([claimed], "present"),
+    checksAt([claimed], "present"),
     [],
   );
 
@@ -1543,6 +1551,11 @@ function expectWrittenBytes(observed: unknown, reference: Reference, content: st
   });
 }
 
+/** Allow the read of any import. */
+function allowRead() {
+  return Effect.succeed(true);
+}
+
 /** Read the record of an import as the other actor. */
 function readAsColleague({ record }: Imported) {
   const key = {
@@ -1550,7 +1563,7 @@ function readAsColleague({ record }: Imported) {
     operationId: record.operationId,
   };
 
-  return readImport(colleague, key, Effect.succeed(true));
+  return readImport(colleague, key, allowRead);
 }
 
 /** The stored record names the producer, tool, candidate and definition of its origin. */
@@ -1645,16 +1658,37 @@ function observationOf({ stored, report }: ReadBack) {
   };
 }
 
-/** Pair each criterion with the definition of its check at the given version. */
-function definitionsAt(reads: readonly ReadBack[], version: "present" | "changed") {
+/** List the operations in which the host ran this producer's check. An agent's write is none. */
+function startedOperations(producer: string): ReadonlySet<string> {
+  return new Set(producer === "orca" ? [orcaCheckOperation] : []);
+}
+
+/** Pair each criterion with its check, using the definition at the given version. */
+function checksAt(reads: readonly ReadBack[], version: "present" | "changed") {
   /** Change the digest only for the changed version. */
-  function definitionEntry({ stored }: ReadBack): [string, string] {
+  function checkEntry({ stored }: ReadBack): [string, StartedCheck] {
     const { criterion, definition } = checkOf(stored.producer);
 
-    return [criterion, version === "present" ? definition : sha256(Buffer.from(definition))];
+    const check = {
+      definition: version === "present" ? definition : sha256(Buffer.from(definition)),
+      operations: startedOperations(stored.producer),
+    };
+
+    return [criterion, check];
   }
 
-  return new Map(reads.map(definitionEntry));
+  return new Map(reads.map(checkEntry));
+}
+
+/** Present an import as a check report without making its operation a started one. */
+function asReport({ stored, report }: ReadBack): ReadBack {
+  return {
+    stored: {
+      ...stored,
+      kind: "report",
+    },
+    report,
+  };
 }
 
 /** Select the imported output of one read. */
@@ -1670,7 +1704,7 @@ function evaluateReads(reads: readonly ReadBack[], version: "present" | "changed
       criteria: reads.map(criterionOf),
       records: reads.map(observationOf),
     },
-    definitionsAt(reads, version),
+    checksAt(reads, version),
     reads.map(storedOutput),
   );
 }
@@ -1687,7 +1721,7 @@ function judgeReports(reads: readonly ReadBack[], version: "present" | "changed"
   return verdicts.map(statusOf);
 }
 
-/** The verdicts follow the report contents in the order OpenCode, then Orca. */
+/** The verdicts appear in the order of the reads. */
 function expectStatuses(observed: readonly string[], expected: readonly string[]) {
   expect(observed).toEqual(expected);
 }
@@ -1773,9 +1807,9 @@ function importSharedBytes({ project, worktree }: Roots) {
       operationId: second.operationId,
     };
 
-    const firstRecord = yield* readImport(owner, firstKey, Effect.succeed(true));
+    const firstRecord = yield* readImport(owner, firstKey, allowRead);
 
-    const secondRecord = yield* readImport(owner, secondKey, Effect.succeed(true));
+    const secondRecord = yield* readImport(owner, secondKey, allowRead);
 
     expectProducers([firstRecord.producer, secondRecord.producer]);
   }
@@ -1820,9 +1854,11 @@ function exchangeImports(service: Service) {
 
     const reads = [openCodeRead, orcaRead];
 
-    expectStatuses(judgeReports(reads, "present"), ["failed", "passed"]);
+    expectStatuses(judgeReports(reads, "present"), ["inconclusive", "passed"]);
 
     expectStatuses(judgeReports(reads, "changed"), ["inconclusive", "inconclusive"]);
+
+    expectStatuses(judgeReports([asReport(openCodeRead)], "present"), ["inconclusive"]);
 
     yield* withdrawRead("OpenCode", roots, actor, imported.orca);
 

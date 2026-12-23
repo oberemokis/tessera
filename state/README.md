@@ -155,15 +155,21 @@ project, owner and SHA-256. A repeated upload can extend minimum retention.
 Only the owner and explicitly granted readers can retrieve the bytes.
 
 `importArtifact` stores a [native output](../runtime/README.md#native-outputs) once per
-owner and operation. One transaction asks permission, reserves the operation, loads the
-bytes, checks their size and digest, stores them, asks permission again and writes the
-audit entry. A failed import keeps neither its record nor its bytes; a refused permission
-adds only a redacted audit entry. A permitted repeat returns the same reference without
-reading the file again. Another record for the same operation is a `Conflict`. The import
-row does not keep the bytes alive: imports without a pin follow normal retention. After
-collection a repeat fails with `EvidenceUnavailable` and does not create the import again.
-`readImport` returns no metadata without current access to the bytes. It writes no audit
-entry, so the caller audits reads.
+owner and operation. One transaction reserves the operation, loads the bytes, checks
+their size and digest, stores them and writes the audit entry. It asks permission before
+the reservation, after it and before the commit. A failed import keeps neither its
+record nor its bytes; a refused permission adds only a redacted audit entry. An allowed
+import is audited under the policy `client-v1`, as the audited reads are. A permitted
+repeat returns the same reference without reading the file again. Another record for the
+same operation is a `Conflict`.
+
+The import row does not keep the bytes alive: imports without a pin follow normal
+retention. A collected import stays expired, even if equal bytes are stored again. A
+repeat then fails with `EvidenceUnavailable` and does not create the import again.
+
+A reader grant belongs to the bytes, which several operations can share. `readImport`
+therefore asks its permit for the exact owner and operation, and also requires current
+access to the bytes. It writes no audit entry, so the caller audits reads.
 
 Pass the ordered mandatory references from the trusted workflow as the third
 argument to `startExecution`. They form part of request identity. Every start

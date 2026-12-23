@@ -383,6 +383,9 @@ export type ImportedOutput = {
   /** Supply the lowercase SHA-256 hex digest of the stored bytes. */
   readonly digest: string;
 
+  /** Supply the identifier of the operation that produced the output. */
+  readonly operationId: string;
+
   /** State the role of the output in its check. */
   readonly kind:
     /** The output is the check's own report. */
@@ -398,6 +401,15 @@ export type ImportedOutput = {
 
   /** Supply the digest of the check definition in force when the output was produced. */
   readonly definition: string;
+};
+
+/** Describe a criterion's present check and the operations in which the harness ran it. */
+export type StartedCheck = {
+  /** Supply the digest of the check definition that is in force now. */
+  readonly definition: string;
+
+  /** Supply the identifiers of the operations in which the harness itself ran this check. */
+  readonly operations: ReadonlySet<string>;
 };
 
 /** Accept an evaluation without `verified`, so that no caller can vouch for its own reports. */
@@ -429,21 +441,26 @@ function reportIdentity({ ownerId, digest }: ImportedOutput) {
 function currentReports(
   plan: Plan,
   candidate: Request["candidate"],
-  definition: string | undefined,
+  check: StartedCheck | undefined,
   imports: readonly ImportedOutput[],
 ): Request["verified"] {
-  // Without a present definition, nothing shows that a stored report is still current.
-  if (definition === undefined) {
+  // Without a present check, nothing shows that a stored report is still current.
+  if (check === undefined) {
     return [];
   }
 
-  /** Match the import's role, tool, definition and candidate to this criterion's check. */
+  const { definition, operations } = check;
+
+  /** Match the import's role, tool, definition, candidate and operation to this check. */
   function isCurrentReport(output: ImportedOutput) {
     return (
       output.kind === "report" &&
       output.tool === plan.tool &&
       output.definition === definition &&
-      isDeepStrictEqual(output.candidate, candidate)
+      isDeepStrictEqual(output.candidate, candidate) &&
+      // An agent can write a file that looks exactly like a passed report, so only the operations
+      // that the harness started itself can prove a check.
+      operations.has(output.operationId)
     );
   }
 
@@ -451,15 +468,17 @@ function currentReports(
 }
 
 /**
- * Recompute each verdict, counting an import only for the check that produced it.
+ * Recompute each verdict, counting an import only for the check that produced it. The observations
+ * come from the trusted harness, and their status is not compared with the content of the report.
+ * One import can support several trials of its criterion.
  * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
- * @param definitions Digest of the present check definition for each criterion identifier.
+ * @param checks Present check for each criterion identifier. Without one, no report is current.
  * @param imports Outputs whose bytes are stored under their owner and digest.
  * @returns The same frozen result as evaluate.
  */
 export function evaluateImports(
   input: unknown,
-  definitions: ReadonlyMap<string, string>,
+  checks: ReadonlyMap<string, StartedCheck>,
   imports: readonly ImportedOutput[],
 ): ReturnType<typeof evaluate> {
   const request = decodeUnverified(input);
@@ -467,7 +486,7 @@ export function evaluateImports(
   // One shared list would let a report of one criterion support another with the same bytes.
   /** Select this criterion's own reports. */
   function importedReports(plan: Plan) {
-    return currentReports(plan, request.candidate, definitions.get(plan.id), imports);
+    return currentReports(plan, request.candidate, checks.get(plan.id), imports);
   }
 
   return judge(request, importedReports);
