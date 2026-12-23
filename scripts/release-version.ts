@@ -241,10 +241,15 @@ const releaseTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
 /** A complete object name, for SHA-1 and SHA-256 repositories. */
 const fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
-/** Keep Git from downloading missing objects and from honoring local object replacements. */
+/**
+ * Keep Git from downloading missing objects and from honoring local object replacements and grafts.
+ * Without a graft file in the environment Git would read `.git/info/grafts`. The path here lies
+ * below a file, so it cannot exist and Git finds no grafts.
+ */
 const strictGit = {
   GIT_NO_LAZY_FETCH: "1",
   GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_GRAFT_FILE: "/dev/null/none",
 };
 
 /** Unset what a Git hook inherits, because these variables outrank the directory of a call. */
@@ -252,9 +257,9 @@ const givenRepository = {
   GIT_DIR: undefined,
   GIT_COMMON_DIR: undefined,
   GIT_WORK_TREE: undefined,
+  GIT_INDEX_FILE: undefined,
   GIT_OBJECT_DIRECTORY: undefined,
   GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-  GIT_GRAFT_FILE: undefined,
   GIT_SHALLOW_FILE: undefined,
 };
 

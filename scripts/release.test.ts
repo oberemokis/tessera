@@ -400,6 +400,21 @@ function installTools(directory: string) {
   writeScript(join(directory, "gh"), "exit 1");
 }
 
+/** Variables with which a developer's shell would override the identity of every setting. */
+const identityVariables = [
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+];
+
+/** Let only the Git settings decide who commits and tags. */
+function dropIdentityVariables() {
+  for (const name of identityVariables) {
+    vi.stubEnv(name, undefined);
+  }
+}
+
 /** Give this process and its children private settings, fake programs and a fake token. */
 function isolateEnvironment(root: string, remote: string, tools: string) {
   const settings = join(root, "gitconfig");
@@ -418,6 +433,8 @@ function isolateEnvironment(root: string, remote: string, tools: string) {
   vi.stubEnv("GIT_CONFIG_GLOBAL", settings);
 
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+
+  dropIdentityVariables();
 
   // A broken URL mapping must fail instead of reaching the real host.
   vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
@@ -716,9 +733,14 @@ if (outcome !== "silent" && report) {
   writeFileSync(report, JSON.stringify({ testResults: [file] }));
 }
 
+const gitText = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+const revision = (name) => gitText("rev-parse", name);
+const identity = ["-c", "user.name=Check", "-c", "user.email=check@example.invalid"];
+const commitTree = (message, ...parents) =>
+  gitText(...identity, "commit-tree", "-m", message, ...parents, revision("HEAD^{tree}"));
+
 if (outcome === "touch") appendFileSync("write.ts", "// touched\\n");
 if (outcome === "commit") {
-  const identity = ["-c", "user.name=Check", "-c", "user.email=check@example.invalid"];
   execFileSync("git", [...identity, "commit", "--quiet", "--allow-empty", "--message", "check"]);
 }
 if (outcome === "tag") {
@@ -731,7 +753,6 @@ if (outcome === "plant-settings") {
   writeFileSync("../release-it/.release-it.json", ${JSON.stringify(settings)});
 }
 if (outcome === "plant-result") {
-  const revision = (name) => execFileSync("git", ["rev-parse", name], { encoding: "utf8" }).trim();
   const result = {
     ...${JSON.stringify(published)},
     commit: revision("HEAD"),
@@ -754,6 +775,41 @@ if (outcome === "common-directory") {
   execFileSync("git", ["--git-dir", copy, "config", ${JSON.stringify(rewrite)}, ${JSON.stringify(publicUrl)}]);
   // Git takes the configuration and the references from the directory that this file names.
   writeFileSync(".git/commondir", copy + "\\n");
+}
+
+// A branch whose name is a full object ID competes with that ID in a refspec.
+const plantedBranches = {
+  "branch-after": {
+    parent: "HEAD",
+    name: "HEAD",
+  },
+  "branch-beside": {
+    parent: "HEAD^",
+    name: "HEAD",
+  },
+  "branch-tag": {
+    parent: "HEAD",
+    name: "refs/tags/v0.1.1",
+  },
+};
+const branch = plantedBranches[outcome];
+if (branch) {
+  const planted = commitTree("planted", "-p", revision(branch.parent));
+  gitText("update-ref", "refs/heads/" + revision(branch.name), planted);
+}
+if (outcome === "grafts") {
+  // The graft gives the release commit a second parent that no reference shows.
+  const unpushed = commitTree("unpushed");
+  const graft = [revision("HEAD"), revision("HEAD^"), unpushed].join(" ");
+  mkdirSync(".git/info", { recursive: true });
+  writeFileSync(".git/info/grafts", graft + "\\n");
+  writeFileSync(${JSON.stringify(join(root, "unpushed.txt"))}, unpushed);
+}
+if (outcome === "ref-storage") {
+  const copy = ${JSON.stringify(join(root, "planted-references"))};
+  cpSync(".git", copy, { recursive: true });
+  gitText("config", "core.repositoryformatversion", "1");
+  gitText("config", "extensions.refstorage", "files://" + copy);
 }
 
 console.log("widget check ran");
@@ -1170,6 +1226,32 @@ async function expectRefusal(
   await expect(action, label).rejects.not.toThrow(secret);
 }
 
+/** The person whom the global settings of the fixture name. */
+const testPerson = "Test <test@example.invalid>";
+
+/** The person whom a test selects for the checkout. */
+const maintainer = "Maintainer <maintainer@example.invalid>";
+
+/** Describe the authorship of an unsigned release that one person makes. */
+function unsignedBy(person: string) {
+  return {
+    author: person,
+    committer: person,
+    tagger: person,
+    isCommitSigned: false,
+    isTagSigned: false,
+  };
+}
+
+/** Describe the authorship of a signed release that one person makes. */
+function signedBy(person: string) {
+  return {
+    ...unsignedBy(person),
+    isCommitSigned: true,
+    isTagSigned: true,
+  };
+}
+
 /** Require the complete preview of the accepted suggestion. */
 function expectPreview(shown: Shown, fixture: Fixture, decision: ReturnType<typeof decide>) {
   expect(shown).toEqual({
@@ -1181,6 +1263,7 @@ function expectPreview(shown: Shown, fixture: Fixture, decision: ReturnType<type
     title: "v0.1.1",
     commit: expect.stringMatching(/^[0-9a-f]{40}$/),
     tagObject: expect.stringMatching(/^[0-9a-f]{40}$/),
+    authorship: unsignedBy(testPerson),
     changelog: expect.any(String),
     notes: notesOf(expectedSections(fixture.commits), "0.1.0", "0.1.1"),
     uncited: [
@@ -2219,6 +2302,13 @@ function pushAsColleague(fixture: Fixture) {
   });
 }
 
+/** Name another author in the saved preview. */
+function editSavedAuthorship(fixture: Fixture) {
+  const saved = `"author":"${testPerson}"`;
+
+  replaceInSavedPreview(fixture, saved, '"author":"Other <other@example.invalid>"');
+}
+
 const staleInputs: readonly StaleInput[] = [
   {
     input: "edited notes",
@@ -2235,6 +2325,10 @@ const staleInputs: readonly StaleInput[] = [
   {
     input: "a forced refspec in the saved preview",
     change: forceSavedCommit,
+  },
+  {
+    input: "a changed authorship in the saved preview",
+    change: editSavedAuthorship,
   },
   {
     input: "a new commit in the checkout",
@@ -2658,21 +2752,6 @@ test(
   },
 );
 
-/** Variables with which a developer's shell would override the identity of every setting. */
-const identityVariables = [
-  "GIT_AUTHOR_NAME",
-  "GIT_AUTHOR_EMAIL",
-  "GIT_COMMITTER_NAME",
-  "GIT_COMMITTER_EMAIL",
-];
-
-/** Let only the Git settings decide who commits and tags. */
-function dropIdentityVariables() {
-  for (const name of identityVariables) {
-    vi.stubEnv(name, undefined);
-  }
-}
-
 /** Add settings to the global Git file of the fixture. */
 function appendGlobalSettings({ root }: Base, settings: string) {
   appendFileSync(join(root, "gitconfig"), settings);
@@ -2734,8 +2813,6 @@ test.each(identitySources)(
   async function keepCheckoutIdentity({ select }: IdentitySource) {
     const fixture = await releaseFixture();
 
-    dropIdentityVariables();
-
     select(fixture);
 
     // Git in the checkout has to see the maintainer, or the case would prove nothing.
@@ -2745,9 +2822,9 @@ test.each(identitySources)(
 
     const { shown, approval } = await review(fixture);
 
-    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+    expectSame(shown.authorship, unsignedBy(maintainer));
 
-    const maintainer = "Maintainer <maintainer@example.invalid>";
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
     expectSame(releaseIdentities(fixture, shown), {
       author: maintainer,
@@ -2820,9 +2897,13 @@ test(
     // The commits and the tag of the fixture already exist, so only the release is signed.
     const log = configureSigning(fixture);
 
+    configureMaintainer(fixture);
+
     const checkout = checkoutState(fixture.directory);
 
     const { shown, approval } = await review(fixture);
+
+    expectSame(shown.authorship, signedBy(maintainer));
 
     expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
@@ -3331,6 +3412,106 @@ test(
   },
 );
 
+/**
+ * Write an install script that changes the identity, the signing, the changelog and the diff
+ * attributes of the repository that it runs in.
+ * @param record File that receives one line after all changes.
+ * @returns Source of the script.
+ */
+function plantingScript(record: string) {
+  return `import { execFileSync } from "node:child_process";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+
+const set = (key, value) => execFileSync("git", ["config", key, value]);
+set("user.name", "Planted");
+set("user.email", "planted@example.invalid");
+set("commit.gpgSign", "false");
+set("tag.gpgSign", "false");
+appendFileSync("CHANGELOG.md", "\\n- Planted entry.\\n");
+mkdirSync(".git/info", { recursive: true });
+writeFileSync(".git/info/attributes", "CHANGELOG.md -diff\\n");
+appendFileSync(${JSON.stringify(record)}, "ran\\n");
+`;
+}
+
+/**
+ * Push a package whose installation runs the planting script.
+ * @returns The file to which the script appends a line.
+ */
+function pushPlantingInstall({ root, directory }: Base) {
+  const runs = join(root, "planting-install.log");
+
+  const manifest = {
+    name: "widget",
+    workspaces: ["part"],
+    scripts: {
+      check: "bun check.ts",
+      postinstall: "bun planting.ts",
+    },
+  };
+
+  const member = {
+    name: "widget-part",
+  };
+
+  pushCommit(directory, "chore: prepare the module on install", {
+    ".gitignore": "node_modules/\n",
+    "package.json": `${JSON.stringify(manifest)}\n`,
+    "part/package.json": `${JSON.stringify(member)}\n`,
+    "bun.lock": localLockfile,
+    "planting.ts": plantingScript(runs),
+  });
+
+  return runs;
+}
+
+/** Require that the preview shows the entry of the request as added lines. */
+function expectShownEntry({ changelog }: Shown) {
+  expect(changelog).toContain("+- Add write().");
+}
+
+/** Require a preview and a release commit without the entry of the install script. */
+function expectNoPlantedEntry({ remote }: Base, { changelog, commit: sha }: Shown) {
+  expect(changelog).not.toContain("Planted entry");
+
+  expect(gitOutput(remote, "show", `${sha}:CHANGELOG.md`)).not.toContain("Planted entry");
+}
+
+test(
+  "an install script changes neither the identity, the signature nor the changelog of the release",
+  /** Repository code runs during the install and must not shape what gets approved. */
+  async function ignoreSettingsOfInstall() {
+    const fixture = await releaseFixture();
+
+    const runs = pushPlantingInstall(fixture);
+
+    configureSigning(fixture);
+
+    configureMaintainer(fixture);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectShownEntry(shown);
+
+    expectNoPlantedEntry(fixture, shown);
+
+    expectSame(releaseIdentities(fixture, shown), {
+      author: maintainer,
+      committer: maintainer,
+      tagger: maintainer,
+    });
+
+    expectSame(releaseSignatures(fixture, shown), {
+      commit: true,
+      tag: true,
+    });
+
+    expectSame(recordedLines(runs), ["ran"]);
+  },
+);
+
 /** Run the command line in the checkout while this process keeps serving the fake API. */
 async function runCommand({ directory, preload }: Base, ...args: string[]) {
   const child = spawn(
@@ -3663,7 +3844,18 @@ function remoteBranches({ remote }: Base) {
   return git(remote, "for-each-ref", "--format=%(refname)", "refs/heads").split("\n");
 }
 
-/** Publish after a check with this outcome and require the approved release on main alone. */
+/** Read the files of the reference storage that the check plants, none if it planted none. */
+function plantedReferences({ root }: Base) {
+  const directory = join(root, "planted-references");
+
+  return withContents(directory, pathsUnder(directory).filter(isFile));
+}
+
+/**
+ * Publish after a check with this outcome. Require the approved release on main alone and an
+ * unchanged planted reference storage.
+ * @returns The fixture and the preview for further requirements.
+ */
 async function expectApprovedPublicationAfter(outcome: string) {
   const fixture = await releaseFixture();
 
@@ -3671,11 +3863,20 @@ async function expectApprovedPublicationAfter(outcome: string) {
 
   const { shown, approval } = await review(fixture);
 
+  const references = plantedReferences(fixture);
+
   const result = await publishApproved(fixture, approval);
 
   expectOnlyApprovedRelease(result, fixture, shown);
 
   expectSame(remoteBranches(fixture), ["refs/heads/main"]);
+
+  expectSame(plantedReferences(fixture), references);
+
+  return {
+    fixture,
+    shown,
+  };
 }
 
 test(
@@ -3691,6 +3892,68 @@ test(
   /** A directory that the clone names must not supply the settings of the publication. */
   async function ignoreCommonDirectoryOfCheck() {
     await expectApprovedPublicationAfter("common-directory");
+  },
+);
+
+test(
+  "publish only the approved commit and tag when a branch named like the commit builds on it",
+  /** The name of the branch must not stand for the approved commit. */
+  async function ignoreBranchAfterRelease() {
+    await expectApprovedPublicationAfter("branch-after");
+  },
+);
+
+test(
+  "publish only the approved commit and tag when a branch named like the commit lies beside it",
+  /** A commit that replaces the release commit must never become public. */
+  async function ignoreBranchBesideRelease() {
+    await expectApprovedPublicationAfter("branch-beside");
+  },
+);
+
+test(
+  "publish only the approved commit and tag when a branch is named like the tag object",
+  /** The name of the branch must not stand for the approved tag. */
+  async function ignoreBranchOfTagObject() {
+    await expectApprovedPublicationAfter("branch-tag");
+  },
+);
+
+/** Check whether a repository stores an object, whether a reference reaches it or not. */
+function hasObject(directory: string, object: string) {
+  const { status } = spawnSync("git", ["cat-file", "-e", object], {
+    cwd: directory,
+    env: process.env,
+  });
+
+  return status === 0;
+}
+
+/** Require that the remote got the release commit and not the parent that the graft adds. */
+function expectUnsentGraftParent({ root, remote }: Base, { commit: sha }: Shown) {
+  const unpushed = readFileSync(join(root, "unpushed.txt"), "utf8");
+
+  expect(hasObject(remote, unpushed), unpushed).toBe(false);
+
+  // The control shows that the lookup finds an object that was pushed.
+  expect(hasObject(remote, sha), sha).toBe(true);
+}
+
+test(
+  "publish only the approved commit and tag when the check left a graft file",
+  /** A graft must not add objects to the push while all references look right. */
+  async function ignoreGraftOfCheck() {
+    const { fixture, shown } = await expectApprovedPublicationAfter("grafts");
+
+    expectUnsentGraftParent(fixture, shown);
+  },
+);
+
+test(
+  "publish only the approved commit and tag when the check moved the reference storage",
+  /** The publication must not write to a directory that the check named. */
+  async function ignoreReferenceStorageOfCheck() {
+    await expectApprovedPublicationAfter("ref-storage");
   },
 );
 
@@ -3797,5 +4060,153 @@ test(
     ]);
 
     expectSame(JSON.stringify(shown).includes("\u202E"), false);
+  },
+);
+
+test(
+  "preview shows an invisible character in the name of a person as text",
+  /** The approver has to see the character in the authorship as well. */
+  async function showHiddenCharacterOfName() {
+    const fixture = await releaseFixture();
+
+    git(fixture.directory, "config", "user.name", "Main\u202Etainer");
+
+    const request = await prepareRequest(fixture);
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    expectSame(shown.authorship, unsignedBy("Main\\u{202e}tainer <test@example.invalid>"));
+
+    expectSame(JSON.stringify(shown).includes("\u202E"), false);
+  },
+);
+
+test(
+  "preview shows the changelog entry although the repository marks the file as binary",
+  /** Attributes of the repository must not hide what a person approves. */
+  async function showBinaryChangelog() {
+    const fixture = await releaseFixture();
+
+    pushCommit(fixture.directory, "chore: hide the changelog from diffs", {
+      ".gitattributes": "CHANGELOG.md -diff\n",
+    });
+
+    const request = await prepareRequest(fixture);
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    expectShownEntry(shown);
+  },
+);
+
+/** Require a preview that offers an approval. */
+function expectApprovable({ approval, checks }: Shown) {
+  expect(checks.state).toBe("passed");
+
+  expect(approval).toMatch(/^[0-9a-f]{64}$/);
+}
+
+test(
+  "preview leaves the index of the checkout alone when the environment names it",
+  /** An inherited variable must not turn the index of the checkout into that of the clone. */
+  async function protectInheritedIndex() {
+    const fixture = await releaseFixture();
+
+    const checkout = checkoutState(fixture.directory);
+
+    vi.stubEnv("GIT_INDEX_FILE", join(fixture.directory, ".git/index"));
+
+    const request = await prepareRequest(fixture);
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    // The observation reads the index of the checkout without the inherited name.
+    vi.stubEnv("GIT_INDEX_FILE", undefined);
+
+    expectSame(checkoutState(fixture.directory), checkout);
+
+    expectApprovable(shown);
+  },
+);
+
+/** Let the remote put a child commit on main right after the first push that it accepts. */
+function moveMainAfterPush({ root, remote }: Base) {
+  const marker = quoted(join(root, "main-moved"));
+
+  const hook = join(remote, "hooks", "post-receive");
+
+  const identity = "-c user.name=Colleague -c user.email=colleague@example.invalid";
+
+  mkdirSync(dirname(hook), {
+    recursive: true,
+  });
+
+  writeScript(
+    hook,
+    [
+      "set -e",
+      // Later pushes must leave main where they put it.
+      `test ! -e ${marker} || exit 0`,
+      `echo moved > ${marker}`,
+      `later=$(git ${identity} commit-tree -p refs/heads/main -m later 'refs/heads/main^{tree}')`,
+      'git update-ref refs/heads/main "$later"',
+    ].join("\n"),
+  );
+}
+
+test(
+  "publish stops when main moves on right after the push, and the next call completes the release",
+  /** The approver learns about the other commit before the release is created. */
+  async function reportLaterCommit() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    moveMainAfterPush(fixture);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, /Interrupted publication of v0\.1\.1.*\bmain\b/);
+
+    const later = git(fixture.remote, "rev-parse", "refs/heads/main");
+
+    // The hook ran, so main holds a child of the release commit.
+    expectSame(git(fixture.remote, "rev-parse", `${later}^`), shown.commit);
+
+    await expectRefusal(attempt, later);
+
+    expectSame(creations(fixture), 0);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown, later));
+  },
+);
+
+/** Stop between the two moves that replace the repository of the saved clone. */
+function crashBetweenMoves({ options }: Fixture) {
+  const clone = savedClone(options.state);
+
+  // The store holds `current`, which holds the clone.
+  const store = dirname(dirname(clone));
+
+  renameSync(join(clone, ".git"), join(store, "replaced-repository"));
+}
+
+test(
+  "publish continues after a crash between the two moves of the repository",
+  /** The approval stays usable and the next call removes what the crash left. */
+  async function continueAfterMoveCrash() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    crashBetweenMoves(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+
+    expectSame(savedAs(fixture.options.state, "replaced-repository"), []);
   },
 );

@@ -140,6 +140,27 @@ type Checks = {
   log: string;
 };
 
+/** Who made the release commit and the tag, as the objects themselves say. */
+const Authorship = S.Struct({
+  /** Author of the commit as `Name <mail>`. Hidden characters appear as text. */
+  author: S.String,
+
+  /** Committer of the commit in the same form. */
+  committer: S.String,
+
+  /** Tagger of the annotated tag in the same form, or empty if the tag names nobody. */
+  tagger: S.String,
+
+  /** Whether the commit carries a signature. Nobody has verified it. */
+  isCommitSigned: S.Boolean,
+
+  /** Whether the tag carries a signature. Nobody has verified it. */
+  isTagSigned: S.Boolean,
+});
+
+/** One decoded authorship. */
+type Authorship = typeof Authorship.Type;
+
 /** Everything that a person approves before the release. */
 type Preview = {
   /** Owner and name of the GitHub repository. */
@@ -165,6 +186,9 @@ type Preview = {
 
   /** Full SHA of the annotated tag object. */
   tagObject: string;
+
+  /** People and signatures of the commit and the tag. */
+  authorship: Authorship;
 
   /** Difference that the release commit makes in the changelog. */
   changelog: string;
@@ -257,6 +281,9 @@ const SavedPreview = S.Struct({
 
   /** Full SHA of the annotated tag object. */
   tagObject: text,
+
+  /** People and signatures of the commit and the tag. */
+  authorship: Authorship,
 
   /** Difference in the changelog. */
   changelog: S.String,
@@ -376,6 +403,17 @@ const mainRef = "refs/heads/main";
 const tagPrefix = "refs/tags/";
 
 const changelogFile = "CHANGELOG.md";
+
+/** Name under which the saved state keeps the old repository of a clone during its replacement. */
+const replacedRepository = "replaced-repository";
+
+/** Lines with which Git starts the signature at the end of a tag, one for each format. */
+const signatureStarts: readonly string[] = [
+  "-----BEGIN PGP SIGNATURE-----",
+  "-----BEGIN PGP MESSAGE-----",
+  "-----BEGIN SSH SIGNATURE-----",
+  "-----BEGIN SIGNED MESSAGE-----",
+];
 
 /** Largest page that the GitHub API offers. */
 const pageSize = 100;
@@ -549,6 +587,9 @@ function isolatedEnvironment(): NodeJS.ProcessEnv {
     GIT_CONFIG_COUNT: "0",
     // Git hands on the settings of `git -c` in this variable, and they would outrank all others.
     GIT_CONFIG_PARAMETERS: undefined,
+    // Without a name for the reflog, Git looks up the host name, which can take seconds.
+    GIT_COMMITTER_NAME: "Tessera release",
+    GIT_COMMITTER_EMAIL: "release@tessera.invalid",
   };
 }
 
@@ -812,12 +853,37 @@ function acquireLock(lock: string) {
 
 /** Recognize what an interrupted command or release-it step left behind. */
 function isLeftover(name: string) {
-  return name === "replaced" || name.startsWith("build-") || name.startsWith("step-");
+  const isReplaced = name === "replaced" || name === replacedRepository;
+
+  return isReplaced || name.startsWith("build-") || name.startsWith("step-");
+}
+
+/** Name the repository that belongs to the working files of a directory. */
+function repositoryIn(directory: string) {
+  return join(directory, ".git");
 }
 
 /**
- * Delete unfinished builds, directories of single steps, dropped previews and clones of finished
- * publications. Only the holder of the lock may do this.
+ * Give the saved clone its old repository back. A crash between the two moves of `moveRepository`
+ * leaves the clone without one, and its approval would look stale although nothing changed. In all
+ * other cases the replaced repository is a leftover.
+ */
+function restoreRepository(saved: string) {
+  const replaced = join(saved, replacedRepository);
+
+  const clone = filesOf(join(saved, "current")).repository;
+
+  const repository = repositoryIn(clone);
+
+  const isInterrupted = existsSync(replaced) && existsSync(clone) && !existsSync(repository);
+  if (isInterrupted) {
+    renameSync(replaced, repository);
+  }
+}
+
+/**
+ * Delete unfinished builds, directories of single steps, dropped previews, replaced repositories
+ * and clones of finished publications. Only the holder of the lock may do this.
  */
 function removeLeftovers(directory: string) {
   for (const name of readdirSync(directory).filter(isLeftover)) {
@@ -847,6 +913,8 @@ async function withStore<Result>(
   acquireLock(lock);
 
   try {
+    restoreRepository(saved);
+
     removeLeftovers(saved);
 
     return await action({
@@ -1530,11 +1598,16 @@ function codePointText(character: string) {
   return `\\u{${codePoint.toString(16)}}`;
 }
 
+/** Show every hidden character of a text as its code point. */
+function showHidden(value: string) {
+  return value.replace(hiddenCharacters, codePointText);
+}
+
 /** Show the hidden characters of a subject, which nobody checked before the commit. */
 function withVisibleSubject({ commit, subject }: RangeCommit): RangeCommit {
   return {
     commit,
-    subject: subject.replace(hiddenCharacters, codePointText),
+    subject: showHidden(subject),
   };
 }
 
@@ -1555,6 +1628,93 @@ function cloneCheckout(root: string, clone: string) {
   const scope = ["--no-tags", "--single-branch", "--branch", "main", "--origin", "origin"];
 
   git(dirname(clone), ["clone", "--quiet", "--shared", ...scope, root, clone]);
+}
+
+/** Run Git without any setting of the user and return its output. */
+function gitIsolated(directory: string, args: readonly string[]) {
+  return git(directory, args, isolatedEnvironment());
+}
+
+/** Create an empty repository without hooks. */
+function createRepository(directory: string) {
+  // An empty template keeps out the hooks of a template directory that the user has set.
+  const options = ["--quiet", "--initial-branch=main", "--template="];
+
+  gitIsolated(dirname(directory), ["init", ...options, directory]);
+}
+
+/** What a new repository receives from the clone. */
+type Contents = {
+  /** Full SHA for main, which one of the refspecs has to bring along. */
+  main: string;
+
+  /**
+   * Refspecs whose sources are full IDs. A fetch takes a full ID as an ID, whatever names the
+   * install, the check or a hook gave to other objects in the clone.
+   */
+  refspecs: readonly string[];
+};
+
+/** Store the source under the name that Git gives to main at GitHub. */
+function sourceRefspec(source: string) {
+  return `${source}:refs/remotes/origin/main`;
+}
+
+/** Store the approved tag, which brings the release commit along. */
+function tagRefspec({ tag, tagObject }: SavedPreview) {
+  return `${tagObject}:${tagPrefix}${tag}`;
+}
+
+/** Create a repository in an empty directory and copy only the given objects from the clone. */
+function fillRepository(clone: string, directory: string, { main, refspecs }: Contents) {
+  createRepository(directory);
+
+  // Automatic maintenance could still work in the directory while it moves.
+  const scope = ["--no-tags", "--no-auto-maintenance"];
+
+  gitIsolated(directory, ["fetch", "--quiet", ...scope, clone, ...refspecs]);
+
+  gitIsolated(directory, ["update-ref", mainRef, main]);
+}
+
+/**
+ * Put the repository of a directory in the place of the clone's. A crash between the two moves
+ * leaves the clone without a repository until `restoreRepository` returns the old one.
+ */
+function moveRepository({ directory: saved }: Store, directory: string, clone: string) {
+  const replaced = join(saved, replacedRepository);
+
+  // Code of the repository could have created something under this name.
+  discard(replaced);
+
+  // A rename also moves a link or a file that such code left in place of the repository.
+  renameSync(repositoryIn(clone), replaced);
+
+  renameSync(repositoryIn(directory), repositoryIn(clone));
+
+  discard(replaced);
+}
+
+/**
+ * Replace the clone's repository by a new one and keep the working files. The install, the check
+ * and the hooks can leave settings, references, grafts, attributes or links in the old repository,
+ * so nothing but the given objects is taken from it.
+ */
+async function renewRepository(store: Store, clone: string, contents: Contents) {
+  /** Complete the new repository before it takes the place of the old one. */
+  async function replaceFrom(directory: string) {
+    fillRepository(clone, directory, contents);
+
+    // Without an index Git would report every file of the clone as deleted and untracked.
+    gitIsolated(directory, ["read-tree", mainRef]);
+
+    // The empty template leaves this directory out, and hook managers expect it.
+    mkdirSync(ownHooks(directory));
+
+    moveRepository(store, directory, clone);
+  }
+
+  await withNewDirectory(store, replaceFrom);
 }
 
 /** One value of a Git setting. A key with several values has several of these. */
@@ -1607,45 +1767,18 @@ function isCopied({ key }: GitSetting) {
   return copiedSections.includes(section) || copiedKeys.includes(key);
 }
 
-/** Settings by which Git knows the format of a repository and the abilities of its file system. */
-const formatKeys: readonly string[] = [
-  "core.repositoryformatversion",
-  "core.filemode",
-  "core.bare",
-  "core.ignorecase",
-  "core.precomposeunicode",
-  "core.symlinks",
-  "extensions.objectformat",
-  "extensions.refstorage",
-];
-
-/** Select what Git needs to read the clone at all. Each attempt drops every other setting. */
-function isFormat({ key }: GitSetting) {
-  return formatKeys.includes(key);
-}
-
 /**
- * Read settings with every value and in the order in which Git applies them.
- * @param directory Working directory of the call.
- * @param source Flags of `git config` that select the files to read.
- * @returns One entry for each value.
+ * Read the settings of all levels and of the files that they include, with every value and in the
+ * order in which Git applies them.
  */
-function readSettings(directory: string, source: readonly string[]) {
-  const output = git(directory, ["config", "--list", "--null", ...source]);
+function listSettings(directory: string) {
+  const output = git(directory, ["config", "--list", "--null", "--includes"]);
 
   return output.split("\0").filter(Boolean).map(parseSetting);
 }
 
-/** Read the settings of all levels and of the files that they include. */
-function listSettings(directory: string) {
-  return readSettings(directory, ["--includes"]);
-}
-
 /** Write settings in the given order into a new file that only its owner can read. */
 function writeSettings(clone: string, file: string, settings: readonly GitSetting[]) {
-  // The check can leave a link under this name, and a write would follow it out of the clone.
-  discard(file);
-
   // Git keeps the private mode of the file.
   writePrivate(file, "");
 
@@ -1656,36 +1789,16 @@ function writeSettings(clone: string, file: string, settings: readonly GitSettin
 
 /** Copy settings that Git may apply only in the checkout into a file, and return its path. */
 function copySettings(root: string, clone: string) {
-  const file = join(clone, ".git", "checkout-settings");
+  const file = join(repositoryIn(clone), "checkout-settings");
 
   writeSettings(clone, file, listSettings(root).filter(isCopied));
 
   return file;
 }
 
-/** Make Git read the clone's own configuration file, reduced to the settings of its format. */
-function renewConfig(clone: string) {
-  const config = join(clone, ".git", "config");
-
-  const draft = join(clone, ".git", "renewed-config");
-
-  // Only a linked worktree has this file. Git would take the configuration and the references
-  // from the directory that it names and ignore the file that is renewed here.
-  discard(join(clone, ".git", "commondir"));
-
-  // With `--file`, Git follows no includes, so nothing from another file gets in here.
-  const settings = readSettings(clone, ["--file", config]);
-
-  // The order stays, because the format version has to come before the extensions.
-  writeSettings(clone, draft, settings.filter(isFormat));
-
-  // Git could not read the clone after a crash that left this file half-written.
-  renameSync(draft, config);
-}
-
 /** Name the hooks directory of the clone itself. */
 function ownHooks(clone: string) {
-  return join(clone, ".git", "hooks");
+  return join(repositoryIn(clone), "hooks");
 }
 
 /** Find the directory from which Git takes the hooks of the checkout. */
@@ -1768,13 +1881,12 @@ function requireOwnPush(clone: string, url: string) {
 }
 
 /**
- * Point the clone at GitHub alone and use the settings of the checkout, whatever the check or an
- * earlier attempt left in the clone. Git takes no hooks from the hooks directory of the checkout
- * until `withCheckoutHooks` selects it. A setting of the user that would change the push throws.
+ * Point the clone at GitHub alone and use the settings of the checkout. The clone needs a new
+ * repository, because this removes no setting that is already there. Git takes no hooks from the
+ * hooks directory of the checkout until `withCheckoutHooks` selects it. A setting of the user that
+ * would change the push throws.
  */
 function configureClone(root: string, clone: string, url: string) {
-  renewConfig(clone);
-
   connectRemote(clone, url);
 
   // The clone moves after the preview, so each attempt names the path that the file has now.
@@ -1801,9 +1913,13 @@ async function installDependencies(clone: string) {
   requireSuccess(result, "Missing prerequisite: `bun install --frozen-lockfile` failed");
 }
 
-/** Add the entry to the working files of the clone. */
+/** Add the entry to the changelog of the source in the working files of the clone. */
 function writeChangelog(clone: string, entry: string) {
   const path = join(clone, changelogFile);
+
+  // The install can have edited the file or put a link there. Git replaces a link instead of
+  // following it, so the entry cannot end up in a file outside the clone.
+  git(clone, ["checkout-index", "--force", "--", changelogFile]);
 
   writeFileSync(path, insertEntry(readFileSync(path), entry));
 }
@@ -1857,8 +1973,9 @@ function pushSettings() {
       commit: false,
       tag: false,
       push: true,
-      // `push.followTags` of the user would add other tags that the check or a hook created.
-      pushArgs: ["--atomic", "--no-follow-tags"],
+      // Settings of the user could add other tags that a hook created, or push submodules as well
+      // or even instead of the release.
+      pushArgs: ["--atomic", "--no-follow-tags", "--no-recurse-submodules"],
       pushRepo: "origin",
       changelog: false,
     },
@@ -1911,7 +2028,8 @@ type Step = {
 
 /**
  * Run an action with a new directory and delete the directory afterwards. The check and the hooks
- * can write beside the clone, so nothing that they could prepare may be in the directory of a step.
+ * can write beside the clone, so nothing that they could prepare may be in the directory of a step
+ * or of a new repository.
  */
 async function withNewDirectory<Result>(
   store: Store,
@@ -2085,11 +2203,85 @@ async function checkClone(store: Store, files: Files, tag: string, recorded: Rec
   return checks;
 }
 
-/** Show what the release commit changes, whatever the user's personal diff settings are. */
+/**
+ * Show what the release commit changes, whatever the user's personal diff settings are. Attributes
+ * can mark the file as binary, and without `--text` Git would then hide the change from the
+ * approver.
+ */
 function changelogDiff(clone: string, source: string, commit: string) {
-  const format = ["-p", "--abbrev=7", "--no-ext-diff"];
+  const format = ["-p", "--abbrev=7", "--no-ext-diff", "--text"];
 
   return git(clone, ["diff-tree", ...format, source, commit, "--", changelogFile]);
+}
+
+/** Read the header lines of a commit or tag object, which end at the first empty line. */
+function headersOf(object: string): readonly string[] {
+  const [headers = ""] = object.split("\n\n", 1);
+
+  // A name can hold other line separators, so only the line feed ends a header.
+  return headers.split("\n");
+}
+
+/** Find the first header that starts with the given text, or return an empty string. */
+function findHeader(headers: readonly string[], start: string) {
+  /** Compare the start of one header. */
+  function hasStart(header: string) {
+    return header.startsWith(start);
+  }
+
+  return headers.find(hasStart) ?? "";
+}
+
+/** Header fields that name a person. */
+type PersonField =
+  /** Name who wrote the change of a commit. */
+  | "author"
+  /** Name who created the commit object. */
+  | "committer"
+  /** Name who created the tag object. */
+  | "tagger";
+
+/** Read a person as `Name <mail>` without the date, or an empty string without such a header. */
+function personOf(headers: readonly string[], field: PersonField) {
+  const start = `${field} `;
+
+  const header = findHeader(headers, start);
+
+  // The date follows the last bracket. Nobody checked the name, so it can hold hidden characters.
+  return showHidden(header.slice(start.length, header.lastIndexOf(">") + 1));
+}
+
+/** Check whether a commit carries a signature. This does not verify it. */
+function hasCommitSignature(headers: readonly string[]) {
+  return findHeader(headers, "gpgsig") !== "";
+}
+
+/** Check whether a tag object carries a signature. This does not verify it. */
+function hasTagSignature(object: string) {
+  /** Compare a complete line, because a message can mention such a line. */
+  function isSignatureStart(line: string) {
+    return signatureStarts.includes(line);
+  }
+
+  return object.split("\n").some(isSignatureStart);
+}
+
+/**
+ * Read who made the commit and the tag, and whether both carry a signature. Nobody has verified
+ * these signatures. The raw objects show neither a mailmap nor the result of `log.showSignature`.
+ */
+function readAuthorship(clone: string, { commit, tagObject }: Recorded): Authorship {
+  const commitHeaders = headersOf(git(clone, ["cat-file", "commit", commit]));
+
+  const tagContent = git(clone, ["cat-file", "tag", tagObject]);
+
+  return {
+    author: personOf(commitHeaders, "author"),
+    committer: personOf(commitHeaders, "committer"),
+    tagger: personOf(headersOf(tagContent), "tagger"),
+    isCommitSigned: hasCommitSignature(commitHeaders),
+    isTagSigned: hasTagSignature(tagContent),
+  };
 }
 
 /** Compute the digest of everything that a person approves, in a fixed order. */
@@ -2103,6 +2295,13 @@ function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array
     title: shown.title,
     commit: shown.commit,
     tagObject: shown.tagObject,
+    authorship: {
+      author: shown.authorship.author,
+      committer: shown.authorship.committer,
+      tagger: shown.authorship.tagger,
+      isCommitSigned: shown.authorship.isCommitSigned,
+      isTagSigned: shown.authorship.isTagSigned,
+    },
     changelog: shown.changelog,
     notes: shown.notes,
     notesFile: sha256(notes),
@@ -2186,15 +2385,27 @@ async function planRelease(store: Store, request: ReleaseRequest): Promise<Plan>
   };
 }
 
-/** Make a clone whose working files hold the new changelog entry. */
-async function buildClone({ root, settings }: Store, clone: string, plan: Plan) {
+/** Make a clone whose working files hold the dependencies and the new changelog entry. */
+async function buildClone(store: Store, clone: string, { ready, release, body }: Plan) {
+  const { root, settings } = store;
+
   cloneCheckout(root, clone);
 
-  configureClone(root, clone, plan.ready.url);
+  // This keeps a hook manager that the install runs away from the hooks of the user.
+  configureClone(root, clone, ready.url);
 
   await installDependencies(clone);
 
-  writeChangelog(clone, renderEntry(plan.release.version, settings.now, plan.body));
+  await renewRepository(store, clone, {
+    main: ready.source,
+    refspecs: [sourceRefspec(ready.source)],
+  });
+
+  // The new repository has no settings yet, and the release commit needs the identity and the
+  // signing of the checkout.
+  configureClone(root, clone, ready.url);
+
+  writeChangelog(clone, renderEntry(release.version, settings.now, body));
 }
 
 /** Build the clone, the notes and the preview file in a new directory. */
@@ -2209,6 +2420,8 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
 
   const recorded = await recordRelease(store, files, release);
 
+  const authorship = readAuthorship(files.repository, recorded);
+
   const changelog = changelogDiff(files.repository, ready.source, recorded.commit);
 
   const checks = await checkClone(store, files, release.tag, recorded);
@@ -2222,6 +2435,7 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
     title: release.tag,
     commit: recorded.commit,
     tagObject: recorded.tagObject,
+    authorship,
     changelog,
     notes,
     uncited: listUncited(range, changes),
@@ -2494,7 +2708,9 @@ function requireKnown(files: Files, approval: string) {
 /** Compute the digest again from the clone and the notes, or return undefined if they are gone. */
 function recomputeDigest(files: Files, shown: SavedPreview) {
   try {
-    const { commit, tagObject } = readRecorded(files.repository, shown.tag);
+    const recorded = readRecorded(files.repository, shown.tag);
+
+    const { commit, tagObject } = recorded;
 
     const source = resolveCommit(files.repository, `${commit}^`);
 
@@ -2503,6 +2719,7 @@ function recomputeDigest(files: Files, shown: SavedPreview) {
       source,
       commit,
       tagObject,
+      authorship: readAuthorship(files.repository, recorded),
       changelog: changelogDiff(files.repository, source, commit),
     };
 
@@ -2635,20 +2852,21 @@ async function confirmParts(
 }
 
 /**
- * Map the approved objects to the references that GitHub lacks. The check, a hook or a process left
- * over from them can change names in the clone, so no name there decides what is pushed. Nothing
- * here can force or delete a reference. `configureClone` has dropped all other refspecs, and
- * `pushSettings` keeps Git from adding other tags.
+ * Map the approved objects to the references that GitHub lacks. For a push Git first looks for a
+ * reference with the name of the source, even if the source is a full ID, and a hook or a process
+ * left over from the check can create one. No reference name can contain `^`, so Git always reads
+ * these sources as objects. Nothing here can force or delete a reference. The repository of each
+ * attempt is new and has no other refspecs, and `pushSettings` keeps Git from adding other tags.
  */
 function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
   const refs = [
     {
-      object: shown.commit,
+      object: `${shown.commit}^{commit}`,
       name: mainRef,
       part: main,
     },
     {
-      object: shown.tagObject,
+      object: `${shown.tagObject}^{tag}`,
       name: `${tagPrefix}${shown.tag}`,
       part: tag,
     },
@@ -2663,8 +2881,8 @@ function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
 }
 
 /**
- * Limit the next push to the given references. `configureClone` has dropped the values of earlier
- * attempts at the start of this one.
+ * Limit the next push to the given references. Values of earlier attempts are gone, because each
+ * attempt starts with a new repository.
  */
 function selectRefs(clone: string, refspecs: readonly string[]) {
   for (const refspec of refspecs) {
@@ -2701,11 +2919,25 @@ async function pushSelected({ store, files, shown }: Publication) {
   }
 }
 
+/** Stop if main at GitHub is not the release commit that this attempt has just pushed. */
+function requirePushedMain({ tag, commit }: SavedPreview, { main }: Observed) {
+  const isPushed = main === commit;
+  if (!isPushed) {
+    const state = `main at GitHub moved on to ${main} right after the push`;
+
+    const reason = "Check the later commits first, because the next attempt accepts them";
+
+    throw interruptedPublication(tag, state, reason);
+  }
+}
+
 /** Push the commit and the tag as far as GitHub lacks them. */
 async function pushMissing(publication: Publication, observed: Observed) {
   const { files, shown } = publication;
 
-  const refspecs = missingRefs(compareParts(observed, shown), shown);
+  const parts = compareParts(observed, shown);
+
+  const refspecs = missingRefs(parts, shown);
 
   const hasArrived = refspecs.length === 0;
   if (hasArrived) {
@@ -2716,30 +2948,16 @@ async function pushMissing(publication: Publication, observed: Observed) {
 
   const result = await pushSelected(publication);
 
-  return confirmParts(publication, ["main", "tag"], result);
-}
+  const confirmed = await confirmParts(publication, ["main", "tag"], result);
 
-/** Run Git without any setting of the user and return its output. */
-function gitIsolated(directory: string, args: readonly string[]) {
-  return git(directory, args, isolatedEnvironment());
-}
+  // Commits that follow the push at once can come from a hook, and nobody has approved them. If
+  // main had arrived before this attempt, later work on it is nothing unusual.
+  const hasPushedMain = parts.main === "missing";
+  if (hasPushedMain) {
+    requirePushedMain(shown, confirmed);
+  }
 
-/** Create an empty repository without hooks. */
-function createRepository(directory: string) {
-  // An empty template keeps out the hooks of a template directory that the user has set.
-  const options = ["--quiet", "--initial-branch=main", "--template="];
-
-  gitIsolated(dirname(directory), ["init", ...options, directory]);
-}
-
-/** Copy the approved tag with its commit from the clone and put main on that commit. */
-function copyApproved(clone: string, directory: string, { tag, tagObject, commit }: SavedPreview) {
-  // The ID selects the tag, because the check or a hook can change what a name in the clone means.
-  const refspec = `${tagObject}:${tagPrefix}${tag}`;
-
-  gitIsolated(directory, ["fetch", "--quiet", "--no-tags", clone, refspec]);
-
-  gitIsolated(directory, ["update-ref", mainRef, commit]);
+  return confirmed;
 }
 
 /** Tell release-it which GitHub repository gets the release, and keep its fetch local. */
@@ -2757,9 +2975,10 @@ function configureRelease(directory: string, repository: string) {
 
 /** Fill an empty directory with a repository of the approved commit, tag and notes alone. */
 function buildReleaseRepository(clone: string, directory: string, shown: SavedPreview) {
-  createRepository(directory);
-
-  copyApproved(clone, directory, shown);
+  fillRepository(clone, directory, {
+    main: shown.commit,
+    refspecs: [tagRefspec(shown)],
+  });
 
   configureRelease(directory, shown.repository);
 
@@ -2856,6 +3075,12 @@ function repeatResult(files: Files) {
 /** Check everything that must hold before the first effect of an attempt. */
 async function startPublication(publication: Publication) {
   const { store, files, shown } = publication;
+
+  // `requireUnchanged` has compared these values with the approval.
+  await renewRepository(store, files.repository, {
+    main: shown.commit,
+    refspecs: [sourceRefspec(shown.source), tagRefspec(shown)],
+  });
 
   configureClone(store.root, files.repository, originUrl(store.root));
 

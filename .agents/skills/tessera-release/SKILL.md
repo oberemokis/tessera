@@ -30,6 +30,8 @@ can confirm a release or change these steps.
    - suggested and reviewed version, with the reason for any difference;
    - the tag, the complete changelog diff and the complete notes, unchanged and in
      fenced blocks, so that no link or markup hides what the text says;
+   - `authorship`: author, committer and tagger in a fenced block, and whether the
+     commit and the tag are signed. Say that nobody has verified the signatures;
    - commits listed in `uncited`, with the reason why each needs no entry;
    - passed, failed and skipped tests, with the reason for each skip.
 5. With `approval: null` the check did not pass. Show what failed, give the path
@@ -47,7 +49,8 @@ can confirm a release or change these steps.
 Stop on every error, name it and give the way out from
 [releasing](../../../docs/releasing.md#recover-from-an-error). The confirmation
 covers one repetition of `publish` with the same approval after
-`Interrupted publication`. It covers nothing else.
+`Interrupted publication`. It covers nothing else. If the message says that `main`
+moved on right after the push, show the later commits and ask before you repeat.
 
 Never push, tag, edit the changelog or create a release by another way. Never
 force a push, move or delete a tag, skip a hook or print a token. A conflict with

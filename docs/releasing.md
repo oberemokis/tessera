@@ -56,8 +56,10 @@ published.
 
 ## Confirm
 
-`approval` is a digest of the commit, the tag, the version, the changelog, the notes and
-the check results. Confirming the preview means running:
+`approval` is a digest of the commit, the tag, their authors, the version, the changelog,
+the notes and the check results. `authorship` names the author, the committer and the
+tagger, and says whether the commit and the tag carry a signature. Nobody has verified
+that signature. Confirming the preview means running:
 
 ```sh
 bun scripts/release.ts publish <approval>
@@ -73,9 +75,12 @@ require permission for `bun scripts/release.ts publish` in OpenCode. The rule mu
 every shell tool that the agent has, including MCP tools such as `lean-ctx_ctx_shell`. A
 rule for the built-in shell alone does not stop them.
 
-The clone takes your identity, signing settings and SSH command from the checkout. Each
-attempt writes the clone's own Git settings anew, so what the check leaves there has no
-effect. The hooks of the checkout run for the commit, the tag and the push, so the
+The clone takes your identity, signing settings and SSH command from the checkout. After
+the install, and again before each attempt to publish, the clone gets a new `.git` with
+only the expected commits and tag. Settings, refs and other files that the install, the
+check or an earlier attempt left in the old one have no effect.
+
+The hooks of the checkout run for the commit, the tag and the push, so the
 `pre-push` hook runs as for any other push. The script pushes objects, so the hook reads
 their IDs where it would otherwise read the names of local refs. The install and the
 check use the clone's own hooks directory, so a hook manager that they start cannot
@@ -192,7 +197,7 @@ other message below means that this command changed nothing on GitHub.
 | `Stale preview` | `main`, your checkout or the preview changed. Prepare and confirm a new one. |
 | `release-it failed` | The clone does not hold the expected commit or tag. Read the reason in the message, fix it and preview again. |
 | `Unknown approval` | No preview has this approval. Prepare a new one. |
-| `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. |
+| `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. If the message says that `main` moved on right after the push, review the later commits first: the next attempt accepts them. |
 | `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
 | `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. To give up, see [below](#give-up-a-conflicting-release). |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
