@@ -44,6 +44,49 @@ const releaseTime = new Date("2026-12-22T23:30:00Z");
 
 const unknownApproval = "0".repeat(64);
 
+/** A version tag that nobody approved. */
+const foreignTag = "v9.9.9";
+
+/** A tagger date far ahead, so that `git describe` prefers the foreign tag to the approved one. */
+const foreignTagDate = "2099-01-01T00:00:00Z";
+
+/** Git arguments that create the foreign tag on HEAD with an identity of their own. */
+const foreignTagArguments = [
+  "-c",
+  "user.name=Foreign",
+  "-c",
+  "user.email=foreign@example.invalid",
+  "tag",
+  "--annotate",
+  "--message",
+  "Foreign release",
+  foreignTag,
+];
+
+/** The fixture repository in a spelling that GitHub treats as equal. */
+const mixedCaseUrl = "https://github.com/Acme/Widget.git";
+
+/**
+ * A lockfile whose only package is a workspace member, so that the clone installs without a
+ * network. Bun deletes a lockfile without packages, which a frozen install then refuses.
+ */
+const localLockfile = `{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "widget",
+    },
+    "part": {
+      "name": "widget-part",
+    },
+  },
+  "packages": {
+    "widget-part": ["widget-part@workspace:part"],
+  }
+}
+`;
+
 /** A change text that a shell or a release template would rewrite. */
 const literalText = "Keep `$HOME`, ${version}, \"double\" and 'single' quotes.";
 
@@ -505,11 +548,14 @@ function replyTo(github: GitHub, call: Call): Reply {
     };
   }
 
-  if (call.path === releasesPath) {
+  // GitHub ignores the letter case of owner and repository.
+  const path = call.path.toLowerCase();
+
+  if (path === releasesPath) {
     return replyAboutReleases(github, call);
   }
 
-  return replyAboutAccess(github, call.path);
+  return replyAboutAccess(github, path);
 }
 
 /** Read the parts of a request that the fake API uses. */
@@ -643,6 +689,11 @@ if (outcome === "commit") {
   const identity = ["-c", "user.name=Check", "-c", "user.email=check@example.invalid"];
   execFileSync("git", [...identity, "commit", "--quiet", "--allow-empty", "--message", "check"]);
 }
+if (outcome === "tag") {
+  const env = { ...process.env, GIT_COMMITTER_DATE: ${JSON.stringify(foreignTagDate)} };
+  execFileSync("git", ${JSON.stringify(foreignTagArguments)}, { env });
+}
+if (outcome === "hooks") execFileSync(process.execPath, ["hook-manager.ts", "check"]);
 
 console.log("widget check ran");
 if (outcome === "exit") process.exitCode = 1;
@@ -885,6 +936,16 @@ function clonesUnder(state: string) {
   return pathsUnder(state).filter(isGitDirectory).map(dirname);
 }
 
+/** Pair each file with its name below a directory and with its content. */
+function withContents(directory: string, paths: readonly string[]) {
+  /** Pair one file with its content. */
+  function withContent(path: string) {
+    return [relative(directory, path), readFileSync(path, "utf8")];
+  }
+
+  return paths.map(withContent);
+}
+
 /** Read the working files of a checkout without its Git directory. */
 function workingFiles(directory: string) {
   /** Leave out what Git owns. */
@@ -892,12 +953,14 @@ function workingFiles(directory: string) {
     return relative(directory, path).split(sep)[0] !== ".git" && isFile(path);
   }
 
-  /** Pair a file with its content. */
-  function withContent(path: string) {
-    return [relative(directory, path), readFileSync(path, "utf8")];
-  }
+  return withContents(directory, pathsUnder(directory).filter(isWorkingFile));
+}
 
-  return pathsUnder(directory).filter(isWorkingFile).map(withContent);
+/** Read the names and contents of the files in the hooks directory of a checkout. */
+function hookFiles(directory: string) {
+  const hooks = join(directory, ".git/hooks");
+
+  return withContents(hooks, pathsUnder(hooks).filter(isFile));
 }
 
 /** Capture everything in the user's checkout that a release has to leave alone. */
@@ -1642,6 +1705,27 @@ function brokenChanges(valid: ReleaseRequest, { directory, source }: Fixture): R
       }),
       words: "Invalid changes",
     },
+    {
+      // A Hangul filler counts as a letter and shows as blank space.
+      request: withChange(valid, {
+        text: "Add\u3164write().",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      // A supplementary variation selector shows nothing and can carry hidden data.
+      request: withChange(valid, {
+        text: "Add write().\u{E0101}",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      // After a plain letter the emoji selector changes nothing that a reader can see.
+      request: withChange(valid, {
+        text: "Add write\uFE0F().",
+      }),
+      words: "Invalid changes",
+    },
   ];
 }
 
@@ -1677,7 +1761,8 @@ test(
 
     const valid = await prepareRequest(fixture);
 
-    const line = "Show “naïve café” names — ≥ 1 ✓ 🎉.";
+    // The heart is an emoji only together with its variation selector.
+    const line = "Show “naïve café” names — ≥ 1 ✓ 🎉 \u2764\uFE0F.";
 
     const request = withChange(valid, {
       text: line,
@@ -2949,6 +3034,227 @@ test(
     expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
     expectSame(distinctRecords(hook.log), []);
+  },
+);
+
+/** Let every push of the account carry the annotated tags of the pushed commits. */
+function followTags(fixture: Base) {
+  appendGlobalSettings(fixture, "[push]\n\tfollowTags = true\n");
+}
+
+/** List the names of all tags at the remote. */
+function remoteTags({ remote }: Base) {
+  return git(remote, "for-each-ref", "--format=%(refname)", "refs/tags").split("\n");
+}
+
+/** Publish and require the approved release, with nothing of the foreign tag next to it. */
+async function expectOnlyApprovedRelease(fixture: Fixture, { shown, approval }: Review) {
+  expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+  expectSame(remoteRelease(fixture), publishedAs(shown));
+
+  expectSame(creations(fixture), 1);
+
+  expectSame(remoteTags(fixture), ["refs/tags/v0.1.0", "refs/tags/v0.1.1"]);
+}
+
+test(
+  "publish only the approved tag when the check created another one",
+  /** A tag that the check left in the clone takes no part in the publication. */
+  async function ignoreTagOfCheck() {
+    const fixture = await releaseFixture();
+
+    selectOutcome(fixture, "tag");
+
+    followTags(fixture);
+
+    const reviewed = await review(fixture);
+
+    await expectOnlyApprovedRelease(fixture, reviewed);
+  },
+);
+
+/** Quote a word without single quotes for the shell. */
+function quoted(word: string) {
+  return `'${word}'`;
+}
+
+/** Write the Git arguments that create the foreign tag as words for the shell. */
+function foreignTagWords() {
+  return foreignTagArguments.map(quoted).join(" ");
+}
+
+/**
+ * Add a pre-push hook that creates the foreign tag and rewrites the notes beside the clone.
+ * @returns The file to which the hook appends a line after both changes.
+ */
+function installMeddlingPushHook({ root, directory }: Base) {
+  const log = join(root, "meddling-hook.log");
+
+  mkdirSync(join(directory, ".git/hooks"), {
+    recursive: true,
+  });
+
+  writeScript(
+    join(directory, ".git/hooks/pre-push"),
+    [
+      // A failed change must refuse the push, or the test would pass without it.
+      "set -e",
+      `GIT_COMMITTER_DATE=${quoted(foreignTagDate)} git ${foreignTagWords()}`,
+      "echo 'Other notes.' > ../notes.md",
+      `echo ran >> ${quoted(log)}`,
+    ].join("\n"),
+  );
+
+  return log;
+}
+
+test(
+  "publish the approved tag and notes after a pre-push hook changed the clone",
+  /** What the hook changes during the push does not reach the GitHub Release. */
+  async function ignoreChangesOfPushHook() {
+    const fixture = await releaseFixture();
+
+    const reviewed = await review(fixture);
+
+    const log = installMeddlingPushHook(fixture);
+
+    await expectOnlyApprovedRelease(fixture, reviewed);
+
+    expectSame(recordedLines(log), ["ran"]);
+  },
+);
+
+/** Spell origin with capital letters and map that spelling to the local remote as well. */
+function useMixedCaseOrigin(fixture: Base) {
+  git(fixture.directory, "remote", "set-url", "origin", mixedCaseUrl);
+
+  appendGlobalSettings(fixture, `[url "${fixture.remote}"]\n\tinsteadOf = ${mixedCaseUrl}\n`);
+}
+
+/** Require a published release whose address has the spelling of GitHub. */
+function expectCanonicalPublication(result: Awaited<ReturnType<typeof publish>>, shown: Shown) {
+  expect(result).toMatchObject({
+    state: "published",
+    tag: "v0.1.1",
+    commit: shown.commit,
+    url: expect.stringMatching(/^https:\/\/github\.com\/acme\/widget\//),
+  });
+}
+
+test(
+  "publish from an origin whose letter case differs from GitHub's",
+  /** The canonical address in the answer of GitHub is the address of the same repository. */
+  async function acceptCanonicalAddress() {
+    const fixture = await releaseFixture();
+
+    useMixedCaseOrigin(fixture);
+
+    // The address of a base release would already stop the preparation.
+    fixture.github.releases.length = 0;
+
+    const { shown, approval } = await review(fixture);
+
+    const result = await publishApproved(fixture, approval);
+
+    expectCanonicalPublication(result, shown);
+
+    expectSame(await publishApproved(fixture, approval), result);
+  },
+);
+
+/**
+ * Write a hook manager that installs a `pre-commit` hook where Git looks for hooks.
+ * @param record File that receives the moment of each run.
+ * @param marker File that the installed hook creates if it ever runs.
+ * @returns Source of the script.
+ */
+function hookManagerScript(record: string, marker: string) {
+  const hook = `#!/bin/sh\necho ran >> ${quoted(marker)}\n`;
+
+  return `import { execFileSync } from "node:child_process";
+import { appendFileSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const query = ["rev-parse", "--git-path", "hooks"];
+const hooks = execFileSync("git", query, { encoding: "utf8" }).trim();
+const path = join(hooks, "pre-commit");
+
+mkdirSync(hooks, { recursive: true });
+writeFileSync(path, ${JSON.stringify(hook)});
+chmodSync(path, 0o755);
+appendFileSync(${JSON.stringify(record)}, process.argv[2] + "\\n");
+`;
+}
+
+/** Push a package whose installation and check both run the hook manager. */
+function pushHookManager({ root, directory }: Base) {
+  const runs = join(root, "hook-manager.log");
+
+  const marker = join(root, "managed-hook.log");
+
+  const manifest = {
+    name: "widget",
+    workspaces: ["part"],
+    scripts: {
+      check: "bun check.ts",
+      postinstall: "bun hook-manager.ts install",
+    },
+  };
+
+  const member = {
+    name: "widget-part",
+  };
+
+  pushCommit(directory, "chore: manage hooks", {
+    ".gitignore": "node_modules/\n",
+    "package.json": `${JSON.stringify(manifest)}\n`,
+    "part/package.json": `${JSON.stringify(member)}\n`,
+    "bun.lock": localLockfile,
+    "hook-manager.ts": hookManagerScript(runs, marker),
+    "outcome.txt": "hooks\n",
+  });
+
+  return {
+    runs,
+    marker,
+  };
+}
+
+/** Add the recording pre-push hook of the checkout and let it accept every push. */
+function installPassingPushHook(fixture: Fixture) {
+  const { log, block } = installPushHook(fixture);
+
+  rmSync(block);
+
+  return log;
+}
+
+test(
+  "a hook manager that runs during the preview leaves the hooks of the checkout alone",
+  /** Repository code neither changes the user's hooks nor adds one that the release runs. */
+  async function protectCheckoutHooks() {
+    const fixture = await releaseFixture();
+
+    const manager = pushHookManager(fixture);
+
+    const pushLog = installPassingPushHook(fixture);
+
+    const hooks = hookFiles(fixture.directory);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(hookFiles(fixture.directory), hooks);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(hookFiles(fixture.directory), hooks);
+
+    expectSame(recordedLines(pushLog), ["ran"]);
+
+    expectSame(recordedLines(manager.runs), ["install", "check"]);
+
+    expectSame(existsSync(manager.marker), false);
   },
 );
 

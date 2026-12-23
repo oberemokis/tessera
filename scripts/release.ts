@@ -396,8 +396,13 @@ const secretForm = /gh[opsur]_\w{20,}|github_pat_\w{20,}|-----BEGIN [A-Z0-9 ]*PR
 /** Every character that some reader treats as the end of a line. */
 const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
 
-/** Control and format characters, which show nothing or change how the text around them reads. */
-const hiddenCharacter = /[\p{Cc}\p{Cf}]/u;
+/**
+ * Characters that show nothing or change how the text around them reads: control and format
+ * characters and all others that no font shows. The emoji selector stays allowed directly after an
+ * emoji, where it has a visible effect.
+ */
+const hiddenCharacter =
+  /[\p{Cc}\p{Cf}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
 
 /** One section of the changelog entry. */
 type Section = {
@@ -526,6 +531,18 @@ function childEnvironment(): NodeJS.ProcessEnv {
   };
 }
 
+/** Describe an environment in which Git reads the settings of the repository alone. */
+function isolatedEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...childEnvironment(),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "0",
+    // Git hands on the settings of `git -c` in this variable, and they would outrank all others.
+    GIT_CONFIG_PARAMETERS: undefined,
+  };
+}
+
 /** Describe a short call that needs no token. */
 function probeIn(cwd: string): Place {
   return {
@@ -613,6 +630,9 @@ type Files = {
   /** Clone that holds the release commit and the tag. */
   repository: string;
 
+  /** Repository that exists only while release-it creates the GitHub Release. */
+  release: string;
+
   /** Exact bytes of the release notes. */
   notes: string;
 
@@ -638,8 +658,8 @@ type Files = {
 /** Name the files of a saved preview. */
 function filesOf(directory: string): Files {
   return {
-    // release-it reads the notes as `../notes.md`, so these two stay side by side.
     repository: join(directory, "repository"),
+    release: join(directory, "release"),
     notes: join(directory, "notes.md"),
     preview: join(directory, "preview.json"),
     log: join(directory, "check.log"),
@@ -1151,7 +1171,10 @@ function isPublic(release: GitHubRelease) {
 
 /** Return the address of a release and stop if it leads away from the repository. */
 function addressOf(release: GitHubRelease, repository: string) {
-  const isExpected = release.html_url.startsWith(`https://github.com/${repository}/`);
+  const expected = `https://github.com/${repository}/`;
+
+  // GitHub ignores letter case in both names and answers with its own spelling.
+  const isExpected = release.html_url.toLowerCase().startsWith(expected.toLowerCase());
   if (!isExpected) {
     throw Error(`GitHub request failed: ${release.tag_name} has an unexpected address`);
   }
@@ -1570,10 +1593,42 @@ function copySettings(root: string, clone: string) {
   return file;
 }
 
-/** Point the clone at GitHub, keep its tag local and use the settings and hooks of the checkout. */
-function configureClone(root: string, clone: string, url: string) {
-  const hooks = git(root, ["rev-parse", "--git-path", "hooks"]).trim();
+/** Name the hooks directory of the clone itself. */
+function ownHooks(clone: string) {
+  return join(clone, ".git", "hooks");
+}
 
+/** Find the directory from which Git takes the hooks of the checkout. */
+function checkoutHooks(root: string) {
+  return resolve(root, git(root, ["rev-parse", "--git-path", "hooks"]).trim());
+}
+
+/** Choose the directory from which Git takes the hooks of the clone. */
+function selectHooks(clone: string, directory: string) {
+  // A hook manager may have added values of its own, and Git refuses to replace several by one.
+  git(clone, ["config", "--replace-all", "core.hooksPath", directory]);
+}
+
+/** Run an action with the hooks of the checkout and switch back to those of the clone. */
+async function withCheckoutHooks<Result>(
+  root: string,
+  clone: string,
+  action: () => Promise<Result>,
+) {
+  selectHooks(clone, checkoutHooks(root));
+
+  try {
+    return await action();
+  } finally {
+    selectHooks(clone, ownHooks(clone));
+  }
+}
+
+/**
+ * Point the clone at GitHub, keep its tag local and use the settings of the checkout. Git takes no
+ * hooks from the hooks directory of the checkout until `withCheckoutHooks` selects it.
+ */
+function configureClone(root: string, clone: string, url: string) {
   const copied = copySettings(root, clone);
 
   const settings = {
@@ -1584,12 +1639,15 @@ function configureClone(root: string, clone: string, url: string) {
     "remote.origin.tagOpt": "--no-tags",
     "remote.origin.prune": "false",
     "remote.origin.pruneTags": "false",
-    "core.hooksPath": resolve(root, hooks),
   };
 
   for (const [key, value] of Object.entries(settings)) {
     git(clone, ["config", key, value]);
   }
+
+  // The install and the check run code of the repository. A hook manager among it asks Git for the
+  // hooks directory and must not get one that belongs to the user.
+  selectHooks(clone, ownHooks(clone));
 }
 
 /** Install the locked dependencies of a repository that has a lockfile. */
@@ -1618,7 +1676,7 @@ const tagTemplate = "v${version}";
 
 const messageTemplate = "Release ${version}";
 
-/** Git settings of every step. The clone is private, so release-it has nothing to guard. */
+/** Git settings of every step. Its repository is private, so release-it has nothing to guard. */
 const commonGit = {
   requireCleanWorkingDir: false,
   requireUpstream: false,
@@ -1662,7 +1720,8 @@ function pushSettings() {
       commit: false,
       tag: false,
       push: true,
-      pushArgs: ["--atomic"],
+      // `push.followTags` of the user would add other tags that the check or a hook created.
+      pushArgs: ["--atomic", "--no-follow-tags"],
       pushRepo: "origin",
       changelog: false,
     },
@@ -1672,7 +1731,10 @@ function pushSettings() {
   };
 }
 
-/** Create the GitHub Release from the saved notes. */
+/** Name of the notes in the repository of the step that creates the GitHub Release. */
+const notesFile = "notes.md";
+
+/** Create the GitHub Release from the tag and the notes in the working directory. */
 function releaseSettings() {
   return {
     ...unusedPublishers,
@@ -1682,10 +1744,10 @@ function releaseSettings() {
       commit: false,
       tag: false,
       push: false,
-      // This step sets the remote of main to `.`, under which release-it would find no address.
+      // The remote of main is `.` in this repository, where release-it would find no address.
       pushRepo: "origin",
       // release-it runs this in a shell, so it stays constant and the notes stay in their file.
-      changelog: "cat ../notes.md",
+      changelog: `cat ${notesFile}`,
     },
     github: {
       release: true,
@@ -1695,59 +1757,11 @@ function releaseSettings() {
   };
 }
 
-/** Settings for the step with the token: its Git commands run no hook and contact no remote. */
-const isolatedGit: readonly GitSetting[] = [
-  {
-    key: "core.hooksPath",
-    value: "/dev/null",
-  },
-  {
-    // The path above covers hook files only. The configuration can name hooks for this event too.
-    key: "hook.reference-transaction.enabled",
-    value: "false",
-  },
-  {
-    // Background maintenance has a hook of its own.
-    key: "maintenance.auto",
-    value: "false",
-  },
-  {
-    // The fetch then reads only the clone.
-    key: "branch.main.remote",
-    value: ".",
-  },
-  {
-    // The clone borrows objects from the checkout, and a fetch runs this program to list the
-    // references there. `true` lists none and takes the place of a program that the user named.
-    key: "core.alternateRefsCommand",
-    value: "true",
-  },
-];
-
-/**
- * Describe Git settings as environment variables that outrank every configuration file and every
- * setting that the script inherits from `git -c`.
- * @param settings Settings in the order in which Git applies them.
- * @returns The number of settings, a numbered pair of variables for each one and one to unset.
- */
-function settingVariables(settings: readonly GitSetting[]): NodeJS.ProcessEnv {
-  const variables: NodeJS.ProcessEnv = {
-    // Git hands on the settings of `git -c` in this variable and applies them after numbered ones.
-    GIT_CONFIG_PARAMETERS: undefined,
-    GIT_CONFIG_COUNT: String(settings.length),
-  };
-
-  for (const [index, { key, value }] of settings.entries()) {
-    variables[`GIT_CONFIG_KEY_${index}`] = key;
-
-    variables[`GIT_CONFIG_VALUE_${index}`] = value;
-  }
-
-  return variables;
-}
-
 /** One start of release-it. */
 type Step = {
+  /** Working directory, which is the top directory of the repository to work on. */
+  directory: string;
+
   /** Complete settings, which replace those of the repository. */
   settings: object;
 
@@ -1772,16 +1786,16 @@ function writeStepSettings(directory: string, settings: object) {
   writePrivate(join(directory, "package.json"), JSON.stringify(content));
 }
 
-/** Run release-it in the clone with no other settings than those of the step. */
+/** Run release-it with no other settings than those of the step. */
 function runReleaseIt({ settings }: Store, files: Files, step: Step) {
   writeStepSettings(files.settings, step.settings);
 
   // With `--config`, release-it would merge the `release-it` key of the clone's package.json into
-  // the settings, and hooks or plugins named there would run with the token.
+  // the settings, and hooks or plugins named there would take part in the release.
   const command = [...settings.tool, ...step.args, "--ci", "--configDir", files.settings];
 
   return run(command, {
-    cwd: files.repository,
+    cwd: step.directory,
     env: step.env,
   });
 }
@@ -1824,11 +1838,17 @@ function requireExpectedRelease(clone: string, source: string, { commit, tagObje
 
 /** Let release-it create the release commit and the tag in the clone. */
 async function recordRelease(store: Store, files: Files, { candidate, version, tag }: Release) {
-  const result = await runReleaseIt(store, files, {
-    settings: recordSettings(),
-    args: [version],
-    env: childEnvironment(),
-  });
+  /** Commit and tag, which run hooks of the user, so this process gets no token. */
+  function record() {
+    return runReleaseIt(store, files, {
+      directory: files.repository,
+      settings: recordSettings(),
+      args: [version],
+      env: childEnvironment(),
+    });
+  }
+
+  const result = await withCheckoutHooks(store.root, files.repository, record);
 
   requireSuccess(result, "release-it failed");
 
@@ -2359,6 +2379,27 @@ function requireSameStart({ store, shown }: Publication, { main }: Observed) {
 }
 
 /**
+ * Report a publication of which a part may be public already.
+ * @param tag Tag of the release.
+ * @param state What is known about GitHub, without a final period.
+ * @param reason Message of the failure.
+ * @param cause Original error, if there is one.
+ * @returns The error, which advises to publish the same approval again.
+ */
+function interruptedPublication(tag: string, state: string, reason: string, cause?: unknown) {
+  const advice = "Publish the same approval again";
+
+  return Error(`Interrupted publication of ${tag}: ${state}. ${advice}. ${reason}`, {
+    cause,
+  });
+}
+
+/** Report a failure after a step that may already have taken effect. */
+function unknownOutcome(tag: string, error: unknown) {
+  return interruptedPublication(tag, "the state of GitHub is unknown", messageOf(error), error);
+}
+
+/**
  * Read GitHub again after a step. The step may already have taken effect, so a failed reading must
  * not look like a refusal that changed nothing.
  */
@@ -2366,13 +2407,7 @@ async function observeAfterStep(publication: Publication) {
   try {
     return await observeRemote(publication);
   } catch (error) {
-    throw Error(
-      `Interrupted publication of ${publication.shown.tag}: the state of GitHub is unknown. ` +
-        `Publish the same approval again. ${messageOf(error)}`,
-      {
-        cause: error,
-      },
-    );
+    throw unknownOutcome(publication.shown.tag, error);
   }
 }
 
@@ -2394,19 +2429,18 @@ async function confirmParts(
   // fail at all.
   const missing = describeParts(parts, names, "missing");
   if (missing) {
-    throw Error(
-      `Interrupted publication of ${shown.tag}: GitHub lacks ${missing}. ` +
-        `Publish the same approval again. release-it: ${reasonOf(result)}`,
-    );
+    const reason = `release-it: ${reasonOf(result)}`;
+
+    throw interruptedPublication(shown.tag, `GitHub lacks ${missing}`, reason);
   }
 
   return observed;
 }
 
 /**
- * Map the approved objects to the references that GitHub lacks. A process left over from the check
- * could still move a name in the clone, so no name there decides what is pushed. Nothing here can
- * force or delete a reference.
+ * Map the approved objects to the references that GitHub lacks. The check, a hook or a process left
+ * over from them can change names in the clone, so no name there decides what is pushed. Nothing
+ * here can force or delete a reference, and `pushSettings` keeps Git from adding other tags.
  */
 function missingRefs({ main, tag }: Parts, shown: SavedPreview) {
   const refs = [
@@ -2442,9 +2476,29 @@ function selectRefs(clone: string, refspecs: readonly string[]) {
   }
 }
 
+/** Push the selected references with the hooks of the checkout. */
+async function pushSelected({ store, files, shown }: Publication) {
+  /** Start the push, which runs hooks of the user, so this process gets no token. */
+  function push() {
+    return runReleaseIt(store, files, {
+      directory: files.repository,
+      settings: pushSettings(),
+      args: [],
+      env: childEnvironment(),
+    });
+  }
+
+  try {
+    return await withCheckoutHooks(store.root, files.repository, push);
+  } catch (error) {
+    // Switching the hooks back can fail after the push arrived, so this is no plain refusal.
+    throw unknownOutcome(shown.tag, error);
+  }
+}
+
 /** Push the commit and the tag as far as GitHub lacks them. */
 async function pushMissing(publication: Publication, observed: Observed) {
-  const { store, files, shown } = publication;
+  const { files, shown } = publication;
 
   const refspecs = missingRefs(compareParts(observed, shown), shown);
 
@@ -2455,35 +2509,101 @@ async function pushMissing(publication: Publication, observed: Observed) {
 
   selectRefs(files.repository, refspecs);
 
-  // The push runs the user's hook, so this process gets no token.
-  const result = await runReleaseIt(store, files, {
-    settings: pushSettings(),
-    args: [],
-    env: childEnvironment(),
-  });
+  const result = await pushSelected(publication);
 
   return confirmParts(publication, ["main", "tag"], result);
 }
 
-/** Create the GitHub Release unless it exists. */
+/** Run Git without any setting of the user and return its output. */
+function gitIsolated(directory: string, args: readonly string[]) {
+  return git(directory, args, isolatedEnvironment());
+}
+
+/** Create an empty repository without hooks. */
+function createRepository(directory: string) {
+  // An empty template keeps out the hooks of a template directory that the user has set.
+  const options = ["--quiet", "--initial-branch=main", "--template="];
+
+  gitIsolated(dirname(directory), ["init", ...options, directory]);
+}
+
+/** Copy the approved tag with its commit from the clone and put main on that commit. */
+function copyApproved(clone: string, directory: string, { tag, tagObject, commit }: SavedPreview) {
+  // The ID selects the tag, because the check or a hook can change what a name in the clone means.
+  const refspec = `${tagObject}:${tagPrefix}${tag}`;
+
+  gitIsolated(directory, ["fetch", "--quiet", "--no-tags", clone, refspec]);
+
+  gitIsolated(directory, ["update-ref", mainRef, commit]);
+}
+
+/** Tell release-it which GitHub repository gets the release, and keep its fetch local. */
+function configureRelease(directory: string, repository: string) {
+  const settings = {
+    // release-it fetches first. From this remote it reads only the repository itself.
+    "branch.main.remote": ".",
+    "remote.origin.url": `https://github.com/${repository}.git`,
+  };
+
+  for (const [key, value] of Object.entries(settings)) {
+    gitIsolated(directory, ["config", key, value]);
+  }
+}
+
+/** Build a repository that holds the approved commit, tag and notes and nothing else. */
+function buildReleaseRepository(files: Files, shown: SavedPreview) {
+  // A killed attempt leaves its repository behind.
+  discard(files.release);
+
+  createRepository(files.release);
+
+  copyApproved(files.repository, files.release, shown);
+
+  configureRelease(files.release, shown.repository);
+
+  writePrivate(join(files.release, notesFile), shown.notes);
+}
+
+/** Run the only step with the token in a repository of its own, which is gone afterwards. */
+async function runReleaseStep({ store, files, shown, access }: Publication) {
+  try {
+    buildReleaseRepository(files, shown);
+
+    return await runReleaseIt(store, files, {
+      directory: files.release,
+      settings: releaseSettings(),
+      args: [],
+      env: {
+        // Git would hand the token to every hook and program that the user's settings name.
+        ...isolatedEnvironment(),
+        GITHUB_TOKEN: access.token,
+      },
+    });
+  } finally {
+    discard(files.release);
+  }
+}
+
+/** Create the GitHub Release and report every failure around that step as an interruption. */
+async function createRelease(publication: Publication) {
+  try {
+    return await runReleaseStep(publication);
+  } catch (error) {
+    // The commit and the tag are public already, so this is no plain refusal.
+    throw unknownOutcome(publication.shown.tag, error);
+  }
+}
+
+/** Create the GitHub Release from the approved preview unless it exists. */
 async function releaseMissing(publication: Publication, observed: Observed) {
-  const { store, files, shown, access } = publication;
+  const { shown, access } = publication;
 
   const isMissing = compareRelease(observed, shown) === "missing";
   if (!isMissing) {
     return observed;
   }
 
-  const { status, stdout, stderr } = await runReleaseIt(store, files, {
-    settings: releaseSettings(),
-    args: [],
-    env: {
-      ...childEnvironment(),
-      // release-it fetches first, and Git would hand the token to the user's hooks and programs.
-      ...settingVariables(isolatedGit),
-      GITHUB_TOKEN: access.token,
-    },
-  });
+  const { status, stdout, stderr } = await createRelease(publication);
 
   return confirmParts(publication, ["release"], {
     status,
@@ -2509,20 +2629,28 @@ function describePublished(shown: SavedPreview, [release]: readonly GitHubReleas
   };
 }
 
+/** Delete the repositories that a finished publication no longer needs. */
+function discardRepositories({ repository, release }: Files) {
+  discard(repository);
+
+  // An attempt that was killed after GitHub had created the release leaves this one behind.
+  discard(release);
+}
+
 /** Save the result before the clone goes, so that a crash in between loses nothing. */
 function finishPublication({ files, shown }: Publication, { releases }: Observed) {
   const result = describePublished(shown, releases);
 
   writeAtomically(files.result, JSON.stringify(result));
 
-  discard(files.repository);
+  discardRepositories(files);
 
   return result;
 }
 
 /** Return the saved result of a finished publication without contacting GitHub. */
 function repeatResult(files: Files) {
-  discard(files.repository);
+  discardRepositories(files);
 
   return decodeResult(readFileSync(files.result, "utf8"));
 }

@@ -68,21 +68,29 @@ script then reads all three back and compares them with the preview. Afterwards 
 
 The script cannot tell who confirmed. Only the skill makes the agent wait for your
 answer, and an agent with a shell could publish by other means as well. If that matters,
-require permission for `bun scripts/release.ts publish` in OpenCode.
+require permission for `bun scripts/release.ts publish` in OpenCode. The rule must cover
+every shell tool that the agent has, including MCP tools such as `lean-ctx_ctx_shell`. A
+rule for the built-in shell alone does not stop them.
 
-The clone takes your identity, signing settings, SSH command and hooks from the checkout,
-so the `pre-push` hook runs as for any other push. The script pushes objects, so the hook
-reads their IDs where it would otherwise read the names of local refs. The step that
-creates the GitHub Release runs no hooks, because it holds the token. A `release-it` key
-in the repository's `package.json` has no effect on `scripts/release.ts`. The clone does
-not copy credential helpers or URL rewrites. If only a conditional include or the
-checkout's own configuration sets them, the push cannot sign in: move them to your global
-configuration.
+The clone takes your identity, signing settings and SSH command from the checkout. The
+hooks of the checkout run for the commit, the tag and the push, so the `pre-push` hook
+runs as for any other push. The script pushes objects, so the hook reads their IDs where
+it would otherwise read the names of local refs. The install and the check use the
+clone's own hooks directory, so a hook manager that they start cannot write into yours.
 
-Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push.
-The script compares only the address in `remote.origin.url` with the preview, so a
-rewrite must not lead to another repository. A push URL that only the checkout sets is
-not used.
+The GitHub Release is created in a temporary repository that holds only the approved
+commit, tag and notes. This step holds the token, so it reads none of your Git settings
+and runs no hooks. A `release-it` key in the repository's `package.json` has no effect on
+`scripts/release.ts`.
+
+The clone does not copy credential helpers or URL rewrites. If only a conditional include
+or the checkout's own configuration sets them, the push cannot sign in: move them to your
+global configuration.
+
+Git applies your own URL rewrites (`url.*.insteadOf` and `pushInsteadOf`) to the push,
+but not to the step that creates the GitHub Release. The script compares only the address
+in `remote.origin.url` with the preview, so a rewrite must not lead to another
+repository. A push URL that only the checkout sets is not used.
 
 To drop a preview, run `bun scripts/release.ts cancel`. A new preview replaces an
 unconfirmed one.
@@ -178,6 +186,12 @@ other message below means that this command changed nothing on GitHub.
 | `Unknown approval` | No preview has this approval. Prepare a new one. |
 | `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. |
 | `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
-| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. |
+| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. To give up, see [below](#give-up-a-conflicting-release). |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
 | `Another release command is running` | Wait for it. The lock of a process that has ended is taken over. |
+
+### Give up a conflicting release
+
+First settle the tag and the release on GitHub by hand. Then delete the directory that
+holds the `check.log` named in `checks.log` of the preview. Until then neither `cancel`
+nor a new preview gets past the conflict.
