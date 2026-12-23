@@ -450,6 +450,9 @@ function isolateEnvironment(root: string, remote: string, tools: string) {
 
   vi.stubEnv("NO_PROXY", undefined);
 
+  // A developer's setting would stop every command that needs a token.
+  vi.stubEnv("BUN_CONFIG_VERBOSE_FETCH", undefined);
+
   vi.stubEnv("GITHUB_TOKEN", token);
 
   vi.stubEnv("GH_TOKEN", token);
@@ -1556,6 +1559,12 @@ function loseApi({ options }: Fixture) {
   options.api = "http://127.0.0.1:1";
 }
 
+/** Set the variable that makes Bun print requests in a form on which Bun itself does not act. */
+function printRequests() {
+  // Neither the letter case of the name nor the value may decide whether the token is safe.
+  vi.stubEnv("bun_config_verbose_fetch", "hidden-value");
+}
+
 const preparationRefusals: readonly Refusal[] = [
   {
     problem: "another branch",
@@ -1657,6 +1666,12 @@ const preparationRefusals: readonly Refusal[] = [
     problem: "an unreachable API",
     words: "GitHub request failed",
     arrange: loseApi,
+  },
+  {
+    problem: "a variable with which Bun prints its requests",
+    words: "Unsafe environment",
+    arrange: printRequests,
+    secret: "hidden-value",
   },
 ];
 
@@ -3672,6 +3687,76 @@ test(
 );
 
 test(
+  "no command prints the token when Bun is told to print its requests",
+  /** Bun prints every request with its headers, so no command may look for a token then. */
+  async function refuseVerboseFetch() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const requested = fixture.github.calls.length;
+
+    vi.stubEnv("BUN_CONFIG_VERBOSE_FETCH", "curl");
+
+    expectFailedCommand(await runCommand(fixture, "prepare"), "Unsafe environment");
+
+    expectSame(fixture.github.calls.length, requested);
+
+    const before = observe(fixture);
+
+    await expectRefusal(publishApproved(fixture, approval), "Unsafe environment");
+
+    expectSame(observe(fixture), before);
+
+    expectSame(creations(fixture), 0);
+
+    // Only a variable with text is refused, so the same approval works with an empty one.
+    vi.stubEnv("BUN_CONFIG_VERBOSE_FETCH", "");
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+  },
+);
+
+/** Lines of a hook that prints the token, as a traced `gh auth token` would, and then fails. */
+const tokenPrintingHook: readonly string[] = [`echo '${token}' >&2`, "exit 1"];
+
+test(
+  "an error does not quote a token that a pre-commit hook prints",
+  /** The error quotes the output of the failed commit, where the token has to be hidden. */
+  async function hideTokenOfCommitHook() {
+    const fixture = await releaseFixture();
+
+    writeCheckoutHook(fixture, "pre-commit", tokenPrintingHook);
+
+    const request = await prepareRequest(fixture);
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, /release-it failed.*\[hidden\]/);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
+test(
+  "an error does not quote a token that a pre-push hook prints",
+  /** The error quotes the output of the failed push, where the token has to be hidden. */
+  async function hideTokenOfPushHook() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    writePushHook(fixture, tokenPrintingHook);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, /Interrupted publication of v0\.1\.1.*\[hidden\]/);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
+test(
   "release-it settings that the check plants beside the clone take no part in the publication",
   /** Code of the released repository may not configure the steps that publish it. */
   async function ignoreSettingsOfCheck() {
@@ -4108,13 +4193,43 @@ test(
   },
 );
 
-test(
-  "preview shows an invisible character in the subject of an uncited commit as text",
-  /** The approver has to see the character, and it must not reorder what surrounds it. */
-  async function showHiddenCharacter() {
+/** A character in a commit subject that a reader cannot see. */
+type InvisibleCharacter = {
+  /** Name of the character, as a part of the test title. */
+  name: string;
+
+  /** The character itself. */
+  character: string;
+
+  /** The text that the preview shows in its place. */
+  shownAs: string;
+};
+
+const invisibleCharacters: readonly InvisibleCharacter[] = [
+  {
+    name: "a right-to-left override",
+    character: "\u202E",
+    shownAs: "\\u{202e}",
+  },
+  {
+    name: "a line separator",
+    character: "\u2028",
+    shownAs: "\\u{2028}",
+  },
+  {
+    name: "a paragraph separator",
+    character: "\u2029",
+    shownAs: "\\u{2029}",
+  },
+];
+
+test.each(invisibleCharacters)(
+  "preview shows $name in the subject of an uncited commit as text",
+  /** The approver has to see the character, and it must not reorder or split the subject. */
+  async function showHiddenCharacter({ character, shownAs }: InvisibleCharacter) {
     const fixture = await releaseFixture();
 
-    const hidden = pushCommit(fixture.directory, "docs: reorder \u202Ethe text", {
+    const hidden = pushCommit(fixture.directory, `docs: reorder ${character}the text`, {
       "order.md": "Order.\n",
     });
 
@@ -4129,11 +4244,11 @@ test(
       },
       {
         commit: hidden,
-        subject: "docs: reorder \\u{202e}the text",
+        subject: `docs: reorder ${shownAs}the text`,
       },
     ]);
 
-    expectSame(JSON.stringify(shown).includes("\u202E"), false);
+    expectSame(JSON.stringify(shown).includes(character), false);
   },
 );
 

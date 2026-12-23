@@ -196,6 +196,7 @@ other message below means that this command changed nothing on GitHub.
 | `Release tags differ` | Compare `git tag` with `git ls-remote --tags origin`. Fetch missing tags. Never move a published one. |
 | `Unsupported remote` | Set `origin` to the GitHub URL without a user name and password. |
 | `Missing credentials` | Run `gh auth login` with an account that can push. |
+| `Unsafe environment` | Unset the variable that the message names. It makes Bun print the token. |
 | `Missing prerequisite` | Start Docker, install the named program or remove the Git setting that the message names. |
 | `Incomplete history` | Run `git fetch --unshallow --tags`. |
 | `No release tag` | Run `git fetch --tags`. If the remote has none either, ask the owner. |

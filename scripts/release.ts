@@ -480,11 +480,11 @@ const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
 
 /**
  * Characters that show nothing or change how the text around them reads: control and format
- * characters and all others that no font shows. The emoji selector stays allowed directly after an
- * emoji, where it has a visible effect.
+ * characters, the line separator, the paragraph separator and all others that no font shows. The
+ * emoji selector stays allowed directly after an emoji, where it has a visible effect.
  */
 const hiddenCharacter =
-  /[\p{Cc}\p{Cf}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
 
 /** The same characters for a replacement. With the flag `g`, `test` would remember a position. */
 const hiddenCharacters = new RegExp(hiddenCharacter, `${hiddenCharacter.flags}g`);
@@ -699,6 +699,18 @@ async function runLogged(command: readonly string[], place: Place, log: string) 
   } finally {
     closeSync(output);
   }
+}
+
+/**
+ * Hide a token in the output of a process. A hook or an install script can find the token by itself
+ * and print it. This has to come before `reasonOf`, because a shortened token no longer matches.
+ */
+function withoutToken({ status, stdout, stderr }: Finished, token: string): Finished {
+  return {
+    status,
+    stdout: hide(stdout, token),
+    stderr: hide(stderr, token),
+  };
 }
 
 /** Explain on one line why a process failed. */
@@ -1163,6 +1175,23 @@ async function requirePrerequisites(root: string, source: string) {
   await requireOpenCode(root);
 }
 
+/** Recognize the variable that makes Bun print every request of `fetch` with all headers. */
+function isVerboseFetch([name, value]: [string, string | undefined]) {
+  // Any text counts, so that safety does not depend on which values Bun acts on.
+  return name.toUpperCase() === "BUN_CONFIG_VERBOSE_FETCH" && Boolean(value);
+}
+
+/** Stop if Bun may print the requests to GitHub. The message leaves out the value. */
+function requireQuietFetch() {
+  if (Object.entries(process.env).some(isVerboseFetch)) {
+    const reason = "because it makes Bun print the token";
+
+    throw Error(
+      `Unsafe environment: unset BUN_CONFIG_VERBOSE_FETCH in every letter case, ${reason}`,
+    );
+  }
+}
+
 /** Turn a missing variable into an empty string, like a blank one. */
 function trimmed(value: string | undefined) {
   return value?.trim() ?? "";
@@ -1299,6 +1328,9 @@ async function findReference(access: Access, name: string) {
 
 /** Find a token and stop unless it may push to the repository. */
 async function openAccess({ root, settings }: Store, repository: string): Promise<Access> {
+  // Every request and the release step take their token from here, so this check covers them all.
+  requireQuietFetch();
+
   const access = {
     api: settings.api,
     repository,
@@ -2004,7 +2036,7 @@ function configureClone(root: string, clone: string, url: string) {
 }
 
 /** Install the locked dependencies of a repository that has a lockfile. */
-async function installDependencies(clone: string) {
+async function installDependencies(clone: string, { token }: Access) {
   if (!existsSync(join(clone, "bun.lock"))) {
     return;
   }
@@ -2014,7 +2046,9 @@ async function installDependencies(clone: string) {
     env: childEnvironment(),
   });
 
-  requireSuccess(result, "Missing prerequisite: `bun install --frozen-lockfile` failed");
+  const problem = "Missing prerequisite: `bun install --frozen-lockfile` failed";
+
+  requireSuccess(withoutToken(result, token), problem);
 }
 
 /** Add the entry to the changelog of the source in the working files of the clone. */
@@ -2221,24 +2255,24 @@ function requireExpectedRelease(clone: string, source: string, { commit, tagObje
 }
 
 /** Let release-it create the release commit and the tag in the clone. */
-async function recordRelease(store: Store, files: Files, { candidate, version, tag }: Release) {
+async function recordRelease(store: Store, files: Files, { ready, release }: Plan) {
   /** Commit and tag, which run hooks of the user, so this process gets no token. */
   function record() {
     return runReleaseIt(store, {
       directory: files.repository,
       settings: recordSettings(),
-      args: [version],
+      args: [release.version],
       env: childEnvironment(),
     });
   }
 
   const result = await withCheckoutHooks(store.root, files.repository, record);
 
-  requireSuccess(result, "release-it failed");
+  requireSuccess(withoutToken(result, ready.access.token), "release-it failed");
 
-  const recorded = readRecorded(files.repository, tag);
+  const recorded = readRecorded(files.repository, release.tag);
 
-  requireExpectedRelease(files.repository, candidate, recorded);
+  requireExpectedRelease(files.repository, release.candidate, recorded);
 
   return recorded;
 }
@@ -2557,7 +2591,7 @@ async function buildClone(store: Store, clone: string, { ready, release, body }:
   // This keeps a hook manager that the install runs away from the hooks of the user.
   configureClone(root, clone, ready.url);
 
-  await installDependencies(clone);
+  await installDependencies(clone, ready.access);
 
   await renewRepository(store, clone, {
     main: ready.source,
@@ -2581,7 +2615,7 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
 
   await buildClone(store, files.repository, plan);
 
-  const recorded = await recordRelease(store, files, release);
+  const recorded = await recordRelease(store, files, plan);
 
   const objects = readObjects(files.repository, recorded);
 
@@ -3117,7 +3151,7 @@ function requirePushedMain({ tag, commit }: SavedPreview, { main }: Observed) {
 
 /** Push the commit and the tag as far as GitHub lacks them. */
 async function pushMissing(publication: Publication, observed: Observed) {
-  const { files, shown } = publication;
+  const { files, shown, access } = publication;
 
   const parts = compareParts(observed, shown);
 
@@ -3130,7 +3164,7 @@ async function pushMissing(publication: Publication, observed: Observed) {
 
   selectRefs(files.repository, refspecs);
 
-  const result = await pushSelected(publication);
+  const result = withoutToken(await pushSelected(publication), access.token);
 
   const confirmed = await confirmParts(publication, ["main", "tag"], result);
 
@@ -3209,14 +3243,10 @@ async function releaseMissing(publication: Publication, observed: Observed) {
     return observed;
   }
 
-  const { status, stdout, stderr } = await createRelease(publication);
+  const result = withoutToken(await createRelease(publication), access.token);
 
   // Somebody can move the branch or delete the tag while release-it runs.
-  return confirmParts(publication, allParts, {
-    status,
-    stdout: hide(stdout, access.token),
-    stderr: hide(stderr, access.token),
-  });
+  return confirmParts(publication, allParts, result);
 }
 
 /** Describe the published release with the address that GitHub gave it. */
