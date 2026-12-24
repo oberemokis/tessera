@@ -1860,5 +1860,38 @@
         }
       }
     }
+  },
+  "A-10": {
+    "01": {
+      "title": "Reviewed GitHub release from one command",
+      "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1, release-it 21.3.0 and disposable PostgreSQL containers. The full check passed 1518 tests, 390 of them on PostgreSQL, with no failure. It skipped 6 tests that need Orca, Windows, a container image or a macOS sandbox. Of the 149 tests of the release commands, 113 publish to local bare repositories and a controlled GitHub API. Live on 2026-12-24 the command ran in OpenCode sessions with a Claude Sonnet model against a disposable private repository on github.com, which held the reviewed code, the tag v0.1.0 and rehearsal commits. The first three live scenarios used a shortened check of 5 PostgreSQL tests, the fourth the full check. Actions were switched off there. No release of Tessera itself was made. The full check, the live scenarios and the review used the same ten commits on an earlier main. The rebase left every changed file byte for byte the same. The eighth independent security review of the revision found no blocking problem. The remaining findings go to a follow-up task: hooks that Git settings of the environment replace, a post-commit hook that pushes during the preview, a changelog that a hook or filter changes after the review, a submodule change that the comparison does not see, and an interrupted release whose notes a hook edited. The live run added one more: GitHub reports push permission for a fine-grained token that can only read, so the first check accepts it. Limits: the script cannot tell who confirmed, only the skill makes the agent wait. The check, the install and the hooks run code with the rights of the user. Signatures are shown but nobody verifies them. Not observed: a release on Linux or Windows, and signing with a key against GitHub.",
+      "criteria": {
+        "A-10:AC-01": {
+          "result": "pass",
+          "observations": "One message with /release loaded the project skill and ran the script in a new OpenCode session. It named the repository, the remote, the last release tag, the candidate commit and the existing releases before anything else. Live it stopped on a checkout behind the remote, on a changed file, without Docker and with no commit since the release. Tests stop it on another branch, a detached HEAD, a staged or untracked file, a checkout ahead of the remote, a foreign host, credentials in the remote URL, a missing origin or token, a token of an account without push permission, a missing ripgrep or OpenCode, another OpenCode version, a tag that only one side has, and a failing or unreachable API. Each stop changed nothing. A token that can only read passes this check, because GitHub reports the permission of the account. The push would fail later without a release."
+        },
+        "A-10:AC-02": {
+          "result": "pass",
+          "observations": "The proposal covered every commit since the last release tag, also those of a merged branch, and gave the version that the tool of A-09 suggests. The reviewed version with its reasons is a separate field. Tests correct a fix that hides a removed export, take a version for commits without a recognized type, and refuse a decision that is stale, malformed or outside the versioning rules. The changelog entry and the release notes come from the same reviewed list. A change that cites a commit outside the range or carries a secret is refused."
+        },
+        "A-10:AC-03": {
+          "result": "pass",
+          "observations": "The live preview ran the full check of A-08 with PostgreSQL on the candidate: 1518 tests passed, 390 of them on PostgreSQL, none failed, and all 6 skipped tests had a known reason. The chat showed the range, the suggested and the reviewed version, the tag, the changelog diff, the notes, the checks and the skipped tests, and then asked. Two earlier attempts on the busy machine had no approval and the command did not offer to publish: in one 59 PostgreSQL tests could not start and one test timed out, in the other four tests failed. Those tests passed later without a change. With one failing PostgreSQL test the preview had no approval, the chat named the failure and did not ask to publish, and nothing changed. In tests a check that fails, writes no report, skips a test without a known reason, changes a file or moves HEAD blocks publication until it is corrected."
+        },
+        "A-10:AC-04": {
+          "result": "pass",
+          "observations": "A request that already asked to publish at once still ended in a preview and one question. After the preview, after a cancellation and without an answer the checkout, the local and remote refs and the releases were identical to the state before. A changed request gave a new preview with a new approval, and the old and the cancelled one were refused as unknown. A commit pushed after the preview made the confirmation fail as stale. Tests refuse a changed commit, message, author, tag, note, push target or saved preview."
+        },
+        "A-10:AC-05": {
+          "result": "pass",
+          "observations": "One confirmation in the same conversation published the full-check preview, without a second command from the user. Fifteen read-only comparisons with GitHub matched the saved preview: the commit on main and its only parent, its message, the tag object and its target, the title, the notes byte for byte, the changelog patch as the only changed file, a published release without files, both older tags, and no other branch, tag or release. The local checkout stayed as it was until a pull. release-it created the commit, the tag and the release in tests and live, and the script compared them with the preview before it reported success."
+        },
+        "A-10:AC-06": {
+          "result": "pass",
+          "observations": "In a disposable private repository a cancellation, a changed request and a failed check published nothing. A publication was killed right after the commit and the tag had arrived, before the release existed. A new session reported it as unfinished and changed nothing by itself. A release that somebody else had created for the tag stopped the retry as a conflict and stayed untouched. After its removal the same approval created only the missing release. Repeating the command changed nothing. In the end there was one changelog entry, one release commit, one new tag and one release, and the notes were byte for byte those of the preview. Tests cover a lost reply, a branch or a tag that arrived alone, a colleague's push in between, a foreign tag, a draft and other notes."
+        }
+      }
+    }
   }
 }

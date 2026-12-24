@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "20fe4e7145efe70ffbc2c9cffbabbc4868794fa5783015385f84d58393877ebb",
+  "contract_sha256": "0e4a78b7865f1eacfb7c29eceb4121a470b7843c7e0e185f5ae21e648331d702",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1522,6 +1522,25 @@
         "E-13:AC-10"
       ],
       "source_depends_on": ["E-09"]
+    },
+    {
+      "id": "A-12",
+      "title": "Close the review findings on hooks, changelog checks and tokens of the release command",
+      "area": "A",
+      "scope": "proposal",
+      "depends_on": ["A-10"],
+      "number": 102,
+      "url": "https://github.com/oberemokis/tessera/issues/102",
+      "parent_id": null,
+      "acceptance_ids": [
+        "A-12:AC-01",
+        "A-12:AC-02",
+        "A-12:AC-03",
+        "A-12:AC-04",
+        "A-12:AC-05",
+        "A-12:AC-06"
+      ],
+      "source_depends_on": ["A-10"]
     }
   ]
 }

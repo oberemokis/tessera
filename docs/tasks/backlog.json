@@ -4870,8 +4870,8 @@
         ".agents/evals/README.md",
         "CHANGELOG.md",
         "docs/releasing.md",
-        "package.json",
-        "bun.lock",
+        "scripts/release-version.ts",
+        "docs/README.md",
         "docs/reports.json#/A-10"
       ],
       "acceptance": [
@@ -4936,7 +4936,52 @@
       ],
       "review_focus": "Compare the preview and the published objects in a disposable remote, including the approved version, changelog and notes. Observe no publication before confirmation and safe recovery after a tag push succeeds but release creation fails.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-10:AC-01",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Start /release once in a new OpenCode session. Then prepare from a checkout that is behind, dirty, unchanged since the release or without Docker, and in tests with every other missing condition.",
+          "artifact": "docs/reports.json#/A-10/01"
+        },
+        {
+          "acceptance_id": "A-10:AC-02",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Compare the proposal, the reviewed version and the entry with the commits of the range. Correct a misleading suggestion and cite a commit outside the range in tests.",
+          "artifact": "docs/reports.json#/A-10/01"
+        },
+        {
+          "acceptance_id": "A-10:AC-03",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Run the preview with the full check and PostgreSQL, read what the chat shows, then break one PostgreSQL test and start again.",
+          "artifact": "docs/reports.json#/A-10/01"
+        },
+        {
+          "acceptance_id": "A-10:AC-04",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Ask for publication before a preview exists, change the request, cancel, push a later commit and compare checkout, refs and releases after each step.",
+          "artifact": "docs/reports.json#/A-10/01"
+        },
+        {
+          "acceptance_id": "A-10:AC-05",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Confirm once in the same session and compare the commit, the tag, the changelog and the notes on GitHub with the saved preview.",
+          "artifact": "docs/reports.json#/A-10/01"
+        },
+        {
+          "acceptance_id": "A-10:AC-06",
+          "revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
+          "result": "pass",
+          "check": "Kill the publication right after the tag arrived, resume in a new session, put a foreign release in the way, remove it, finish and repeat the command.",
+          "artifact": "docs/reports.json#/A-10/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-10/01",
+      "verified_revision": "1842a870edb80a741c9e77f4fd2cb252385d5c3d",
       "scope": "proposal",
       "area": "A"
     },
@@ -9716,6 +9761,94 @@
       "evidence": [],
       "scope": "proposal",
       "area": "E"
+    },
+    {
+      "id": "A-12",
+      "title": "Close the review findings on hooks, changelog checks and tokens of the release command",
+      "depends_on": ["A-10"],
+      "role": "implementer",
+      "problem": "The security reviews of A-10 found no way to publish unreviewed content without a prepared local environment, but left five gaps, and the acceptance run found a sixth. Git settings from the environment can replace the hooks that the release clone selected. A post-commit hook that runs git push publishes the release commit while the preview is still being built. A hook or a clean filter can change the changelog after its text was reviewed, and a submodule change can hide from the comparison of the release commit. A hook that edits the notes during a failed release leaves no documented way out. GitHub reports push permission for a fine-grained token that can only read, so the check of the credentials accepts it.",
+      "goal": "Check the effective hooks, the committed changelog bytes and the token before anything leaves the machine, and give an interrupted release one documented next step in every state.",
+      "rationale": "The preview is a promise about exact content. These cases need an unusual local setup, but break that promise without a message.",
+      "outputs": [
+        "scripts/release.ts",
+        "scripts/release.test.ts",
+        "docs/releasing.md",
+        ".agents/skills/tessera-release/SKILL.md",
+        "docs/reports.json#/A-12"
+      ],
+      "acceptance": [
+        "Set core.hooksPath through GIT_CONFIG_COUNT and through GIT_CONFIG_PARAMETERS, then prepare and publish. Compare the effective value with the selected directory before every step that runs hooks, and stop with a named reason when they differ. The same release without these variables succeeds.",
+        "Let a post-commit hook of the checkout run git push while the preview is built, with and without a named remote. Nothing reaches the remote before the confirmation, and the preview names the failed hook or succeeds without the push. After the confirmation the same hook does not stop the release.",
+        "Let a commit hook and a clean filter each change CHANGELOG.md, and let a hook change a submodule, while the release commit is created. Refuse the candidate before the preview and again before the push. The committed bytes must equal the previous changelog with the reviewed entry added.",
+        "Let a hook edit the saved notes while the release step fails. Report the difference and name one command that leads out of this state. After it no saved preview, tag or release remains that the developer did not approve.",
+        "Repeat an interrupted publication after main moved beyond the release commit. Finish only the approved missing steps, or stop. State in the result that main has later commits and which commit the release contains.",
+        "Prepare a release with a fine-grained token that may only read the repository. Stop before the preview with a named reason, or show in the preview that the write permission is unproven. If creating the release fails for this reason after the push, name the cause, and let the same approval finish with a sufficient token."
+      ],
+      "acceptance_ids": [
+        "A-12:AC-01",
+        "A-12:AC-02",
+        "A-12:AC-03",
+        "A-12:AC-04",
+        "A-12:AC-05",
+        "A-12:AC-06"
+      ],
+      "external_inputs": [
+        "Git and local bare repositories, a controlled GitHub API and one fine-grained read-only token of the owner for the live observation."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The release clone selects its hooks by writing core.hooksPath to its own configuration. Git prefers values from the environment over that file.",
+          "source_ref": "scripts/release.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The check of the release commit compares its files and parents, not the text that a hook or filter wrote into the changelog. The preview shows the resulting difference.",
+          "source_ref": "scripts/release.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The release clone holds the remote address of the checkout while its hooks run for the commit, so a hook that pushes reaches GitHub before the preview is shown.",
+          "source_ref": "scripts/release.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "On 2026-12-24 GitHub answered `permissions.push: true` to a fine-grained token with read-only access to a repository of its owner. The field describes the account, not the token.",
+          "source_ref": "scripts/release.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The documentation lists the refusals of the release command and the next step for each.",
+          "source_ref": "docs/releasing.md"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Bind approval to the reviewed source and exact release content.",
+          "source_ref": "docs/tasks/backlog.json"
+        }
+      ],
+      "assumptions": [
+        "The developer trusts the hooks and filters on the machine not to be hostile. A-12 detects unintended changes and does not isolate hooks."
+      ],
+      "unknowns": [],
+      "constraints": [
+        "Run the developer's hooks as before. Add no second user command for a release without failures.",
+        "Keep force pushes, tag replacement and npm publishing disabled. Create no real Tessera release."
+      ],
+      "non_goals": [
+        "Sandboxing hooks, checks or package installation, other environment variables such as NODE_TLS_REJECT_UNAUTHORIZED, and signing policy."
+      ],
+      "context_refs": [
+        "docs/releasing.md",
+        ".agents/skills/tessera-release/SKILL.md",
+        "scripts/release.ts"
+      ],
+      "review_focus": "Try to publish a changelog, push a commit or run a hook that the preview did not show. Check that every stopped state names a next step that works.",
+      "verification_refs": [],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "A"
     }
   ]
 }

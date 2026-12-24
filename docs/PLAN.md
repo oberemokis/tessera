@@ -52,6 +52,7 @@ within this group. Each issue also lists its other prerequisites.
 - [A-09](https://github.com/oberemokis/tessera/issues/60) Propose the next SemVer version with release-it and agent review (proposal)
 - [A-10](https://github.com/oberemokis/tessera/issues/61) Prepare and publish a reviewed GitHub release from one /release command (proposal)
 - [A-11](https://github.com/oberemokis/tessera/issues/90) Assess compatibility and migrate Tessera to Bun as its only JavaScript runtime (proposal)
+- [A-12](https://github.com/oberemokis/tessera/issues/102) Close the review findings on hooks, changelog checks and tokens of the release command (proposal)
 
 ## B. [State, security and workspaces](https://github.com/oberemokis/tessera/milestone/2)
 
