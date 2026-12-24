@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   closeSync,
+  constants,
   existsSync,
   linkSync,
   mkdirSync,
@@ -24,8 +25,10 @@ import manifest from "../package.json" with { type: "json" };
 import {
   decide,
   Decision,
+  environmentTokens,
   findWithGit,
   git,
+  hide,
   installedTool,
   isReleaseTag,
   listCommits,
@@ -37,6 +40,7 @@ import {
   resolveCommit,
   sourceEnvironment,
   text,
+  tokenForm,
   versionOf,
 } from "./release-version.ts";
 import { accountTests, isComplete, type TestAccount, TestReport } from "./test-report.ts";
@@ -473,18 +477,19 @@ const githubUrl =
   /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/u;
 
 /** GitHub tokens and the first line of private keys. */
-const secretForm = /gh[opsur]_\w{20,}|github_pat_\w{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
+const secretForm = new RegExp(`${tokenForm.source}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`, "u");
 
 /** Every character that some reader treats as the end of a line. */
 const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
 
 /**
  * Characters that show nothing or change how the text around them reads: control and format
- * characters, the line separator, the paragraph separator and all others that no font shows. The
- * emoji selector stays allowed directly after an emoji, where it has a visible effect.
+ * characters, the line separator, the paragraph separator and all others that no font shows. A
+ * surrogate without its partner counts as well, because a file holds U+FFFD in its place. The emoji
+ * selector stays allowed directly after an emoji, where it has a visible effect.
  */
 const hiddenCharacter =
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
+  /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]|(?!\uFE0F)\p{Default_Ignorable_Code_Point}|(?<!\p{Extended_Pictographic})\uFE0F/u;
 
 /** The same characters for a replacement. With the flag `g`, `test` would remember a position. */
 const hiddenCharacters = new RegExp(hiddenCharacter, `${hiddenCharacter.flags}g`);
@@ -570,14 +575,23 @@ function writeAtomically(path: string, content: string) {
   renameSync(draft, path);
 }
 
+/** Flags that replace the content of an existing file. Windows has no flag that refuses a link. */
+const overwriteFlags = constants.O_WRONLY | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+
 /**
- * Remove a token from text that may be shown or saved.
- * @param value Output or message of another program.
- * @param token Token to hide, not empty.
- * @returns The text with every copy of the token replaced.
+ * Replace the content of an existing file without following a symbolic link in its place.
+ * @param path File to replace. A missing file throws, and so does a link except on Windows.
+ * @param content Complete new content.
+ * @returns Nothing.
  */
-function hide(value: string, token: string) {
-  return value.replaceAll(token, "[hidden]");
+function overwriteFile(path: string, content: Uint8Array) {
+  const file = openSync(path, overwriteFlags);
+
+  try {
+    writeFileSync(file, content);
+  } finally {
+    closeSync(file);
+  }
 }
 
 /**
@@ -703,7 +717,8 @@ async function runLogged(command: readonly string[], place: Place, log: string) 
 
 /**
  * Hide a token in the output of a process. A hook or an install script can find the token by itself
- * and print it. This has to come before `reasonOf`, because a shortened token no longer matches.
+ * and print it. `oneLine` does not recognize a token of an unknown form that only `gh auth token`
+ * gives. This has to come before it, because a shortened token no longer matches.
  */
 function withoutToken({ status, stdout, stderr }: Finished, token: string): Finished {
   return {
@@ -1159,14 +1174,35 @@ async function requireOpenCode(root: string) {
   }
 }
 
-/** Stop unless everything is there that the full check and the changelog need. */
-async function requirePrerequisites(root: string, source: string) {
-  const changelog = findWithGit(root, ["cat-file", "-e", `${source}:${changelogFile}`]);
+/** Modes that Git gives to a regular file, the second one if it is executable. */
+const regularModes: readonly string[] = ["100644", "100755"];
 
-  const hasChangelog = changelog !== undefined;
+/** Read the Git mode of the changelog in a commit, or an empty string without the file. */
+function changelogMode(root: string, source: string) {
+  const [mode = ""] = git(root, ["ls-tree", source, "--", changelogFile]).split(" ");
+
+  return mode;
+}
+
+/** Stop unless the commit holds the changelog as a regular file. */
+function requireRegularChangelog(root: string, source: string) {
+  const mode = changelogMode(root, source);
+
+  const hasChangelog = mode !== "";
   if (!hasChangelog) {
     throw Error(`Missing prerequisite: ${changelogFile} is not committed`);
   }
+
+  // Git restores a committed link as a link, and the entry must not land where that leads.
+  const isRegular = regularModes.includes(mode);
+  if (!isRegular) {
+    throw Error(`Missing prerequisite: ${changelogFile} has to be a regular file`);
+  }
+}
+
+/** Stop unless everything is there that the full check and the changelog need. */
+async function requirePrerequisites(root: string, source: string) {
+  requireRegularChangelog(root, source);
 
   await requireProgram(root, ["docker", "info"]);
 
@@ -1190,16 +1226,6 @@ function requireQuietFetch() {
       `Unsafe environment: unset BUN_CONFIG_VERBOSE_FETCH in every letter case, ${reason}`,
     );
   }
-}
-
-/** Turn a missing variable into an empty string, like a blank one. */
-function trimmed(value: string | undefined) {
-  return value?.trim() ?? "";
-}
-
-/** Read the tokens that the environment offers, the preferred one first. */
-function environmentTokens() {
-  return [process.env.GITHUB_TOKEN, process.env.GH_TOKEN].map(trimmed).filter(Boolean);
 }
 
 /** Ask the GitHub command line for its saved token. */
@@ -2056,10 +2082,11 @@ function writeChangelog(clone: string, entry: string) {
   const path = join(clone, changelogFile);
 
   // The install can have edited the file or put a link there. Git replaces a link instead of
-  // following it, so the entry cannot end up in a file outside the clone.
+  // following it.
   git(clone, ["checkout-index", "--force", "--", changelogFile]);
 
-  writeFileSync(path, insertEntry(readFileSync(path), entry));
+  // A process that the install left behind can put a link there again, so the write refuses one.
+  overwriteFile(path, insertEntry(readFileSync(path), entry));
 }
 
 // release-it fills in the version itself, so these strings are not template literals.
@@ -2854,6 +2881,9 @@ type Publication = {
   /** The approved preview. */
   shown: SavedPreview;
 
+  /** Address of origin that was compared with the preview. The clone gets no other one. */
+  url: string;
+
   /** Access with a token that may push. */
   access: Access;
 };
@@ -2971,7 +3001,10 @@ async function openPublication(
   files: Files,
   shown: SavedPreview,
 ): Promise<Publication> {
-  const isSameRepository = repositoryOf(originUrl(store.root)) === shown.repository;
+  // Origin can change during the publication, so every later step uses this one reading.
+  const url = originUrl(store.root);
+
+  const isSameRepository = repositoryOf(url) === shown.repository;
   if (!isSameRepository) {
     throw stalePreview("origin points to another repository");
   }
@@ -2980,6 +3013,7 @@ async function openPublication(
     store,
     files,
     shown,
+    url,
     access: await openAccess(store, shown.repository),
   };
 }
@@ -3302,7 +3336,7 @@ function repeatResult(files: Files) {
 
 /** Check everything that must hold before the first effect of an attempt. */
 async function startPublication(publication: Publication) {
-  const { store, files, shown } = publication;
+  const { store, files, shown, url } = publication;
 
   // `requireUnchanged` has compared these values with the approval.
   await renewRepository(store, files.repository, {
@@ -3310,7 +3344,7 @@ async function startPublication(publication: Publication) {
     refspecs: [sourceRefspec(shown.source), tagRefspec(shown)],
   });
 
-  configureClone(store.root, files.repository, originUrl(store.root));
+  configureClone(store.root, files.repository, url);
 
   const observed = await observeRemote(publication);
 

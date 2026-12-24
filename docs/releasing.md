@@ -13,6 +13,7 @@ calls two scripts. `scripts/release-version.ts` suggests and checks the version.
 
 - `main` is checked out, clean and equal to `main` on GitHub. `origin` is a GitHub URL
   without a user name and password, and the release tags are the same on both sides.
+- `CHANGELOG.md` is committed as a regular file, not as a symbolic link.
 - Docker is running, `rg` is installed and `opencode --version` prints 2.5.1. The full
   check needs them.
 - A token that can push: `GITHUB_TOKEN`, then `GH_TOKEN`, then the login of `gh`.
@@ -188,7 +189,9 @@ The version must be exactly one increment above the base and must not be tagged 
 
 After `Interrupted publication` or `Conflicting publication`, a part of the release can
 already be public. `GitHub request failed` during `publish` leaves this open too. Any
-other message below means that this command changed nothing on GitHub.
+other message below means that this command changed nothing on GitHub. A message that
+quotes the output of a failed command shows `[hidden]` in the place of each GitHub token
+that the script recognizes.
 
 | Message | What to do |
 | --- | --- |

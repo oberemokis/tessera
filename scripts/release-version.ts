@@ -241,6 +241,15 @@ const releaseTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
 /** A complete object name, for SHA-1 and SHA-256 repositories. */
 const fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
+/** Forms of the tokens that GitHub issues. */
+export const tokenForm = /gh[opsur]_\w{20,}|github_pat_\w{20,}/u;
+
+/** The same forms for a replacement. With the flag `g`, `test` would remember a position. */
+const tokenForms = new RegExp(tokenForm, `${tokenForm.flags}g`);
+
+/** Text that a reader sees in the place of a token. */
+const tokenMark = "[hidden]";
+
 /**
  * Keep Git from downloading missing objects and from honoring local object replacements and grafts.
  * Without a graft file in the environment Git would read `.git/info/grafts`. The path here lies
@@ -269,24 +278,54 @@ const givenRepository = {
 };
 
 /**
- * Fold text into one short line that can follow a reason.
- * @param value Output of another program, possibly with line breaks and control characters.
- * @returns At most 500 characters, with every run of blanks and control characters as one space.
- */
-export function oneLine(value: string) {
-  return value
-    .replace(/[\s\p{Cc}]+/gu, " ")
-    .trim()
-    .slice(0, 500);
-}
-
-/**
  * Read the reason out of a caught value.
  * @param error Anything that a `throw` can carry.
  * @returns The message of an error, or the value itself as text.
  */
 export function messageOf(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Turn a missing variable into an empty string, like a blank one. */
+function trimmed(value: string | undefined) {
+  return value?.trim() ?? "";
+}
+
+/** Read the tokens that the environment offers, the preferred one first. */
+export function environmentTokens() {
+  return [process.env.GITHUB_TOKEN, process.env.GH_TOKEN].map(trimmed).filter(Boolean);
+}
+
+/**
+ * Remove a token from text that may be shown or saved.
+ * @param value Output or message of another program.
+ * @param token Token to hide, not empty.
+ * @returns The text with every copy of the token replaced.
+ */
+export function hide(value: string, token: string) {
+  return value.replaceAll(token, tokenMark);
+}
+
+/**
+ * Remove the tokens of the environment and everything that has the form of a GitHub token. A hook
+ * or a helper of the user can print a token that no variable holds.
+ * @param value Complete output of another program. A shortened token would no longer match.
+ * @returns The text with every recognized token replaced.
+ */
+function hideTokens(value: string) {
+  return environmentTokens().reduce(hide, value).replace(tokenForms, tokenMark);
+}
+
+/**
+ * Fold text into one short line without tokens that can follow a reason.
+ * @param value Output of another program, possibly with line breaks and control characters.
+ * @returns At most 500 characters, with every run of blanks and control characters as one space.
+ */
+export function oneLine(value: string) {
+  return hideTokens(value)
+    .replace(/[\s\p{Cc}]+/gu, " ")
+    .trim()
+    .slice(0, 500);
 }
 
 /** Explain on one line why a process did not succeed. */

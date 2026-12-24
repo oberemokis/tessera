@@ -12,6 +12,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -184,6 +185,9 @@ type GitHub = {
 
   /** Runs after a release is stored and before the reply, for a change that happens meanwhile. */
   meanwhile?: () => void;
+
+  /** Runs before the answer about the permissions of the token, for a change made meanwhile. */
+  consulted?: () => void;
 };
 
 /** Settings that every call of the module under test receives. */
@@ -547,6 +551,8 @@ function replyAboutReleases(github: GitHub, { method, page, body }: Call): Reply
 /** Answer the questions about the account and its permissions. */
 function replyAboutAccess(github: GitHub, path: string): Reply {
   if (path === "/repos/acme/widget") {
+    github.consulted?.();
+
     return {
       status: 200,
       content: {
@@ -1714,6 +1720,67 @@ test(
   },
 );
 
+/** Text of a file outside the clone, which no release command may change. */
+const outsideText = "Notes that are no part of the repository.\n";
+
+/** Replace the changelog of the checkout by a link to another file, and push the link. */
+function pushChangelogLink({ directory }: Fixture, target: string) {
+  const changelog = join(directory, "CHANGELOG.md");
+
+  rmSync(changelog);
+
+  symlinkSync(target, changelog);
+
+  pushCommit(directory, "docs: link the changelog", {});
+}
+
+/** Replace the link by a regular file with the text of the base release, and push the file. */
+function pushChangelogFile({ directory, released }: Fixture) {
+  // A write would go through the link, so the link has to disappear first.
+  rmSync(join(directory, "CHANGELOG.md"));
+
+  pushCommit(directory, "docs: restore the changelog", {
+    "CHANGELOG.md": `${introduction}${history(released)}`,
+  });
+}
+
+test(
+  "no command writes through a changelog that is a symbolic link",
+  /** The entry of a release must not reach a file outside the clone through a committed link. */
+  async function refuseLinkedChangelog() {
+    const fixture = await releaseFixture();
+
+    const { directory, options, root } = fixture;
+
+    const request = await prepareRequest(fixture);
+
+    const outside = join(root, "outside.md");
+
+    writeFileSync(outside, outsideText);
+
+    pushChangelogLink(fixture, outside);
+
+    const before = observe(fixture);
+
+    await expectRefusal(prepare(directory, options), /Missing prerequisite: CHANGELOG\.md/);
+
+    // The request is older than the link, so the moved source is a reason to refuse it as well.
+    const attempt = preview(directory, request, options);
+
+    await expectRefusal(attempt, /Missing prerequisite|Stale proposal/);
+
+    expectSame(readFileSync(outside, "utf8"), outsideText);
+
+    expectSame(observe(fixture), before);
+
+    pushChangelogFile(fixture);
+
+    const restored = await prepare(directory, options);
+
+    expectSame(restored.state, "ready");
+  },
+);
+
 /** A request that `preview` has to refuse. */
 type RefusedRequest = {
   /** What the agent wrote. */
@@ -1937,6 +2004,13 @@ function brokenChanges(valid: ReleaseRequest, { directory, source }: Fixture): R
       // After a plain letter the emoji selector changes nothing that a reader can see.
       request: withChange(valid, {
         text: "Add write\uFE0F().",
+      }),
+      words: "Invalid changes",
+    },
+    {
+      // Half of a surrogate pair turns into U+FFFD in a file, so the notes would differ.
+      request: withChange(valid, {
+        text: "Add \uD800write().",
       }),
       words: "Invalid changes",
     },
@@ -3217,6 +3291,106 @@ test(
   },
 );
 
+/** A token that a program of the user prints to standard error. */
+type PrintedToken = {
+  /** Which token it is, as part of the test title. */
+  kind: string;
+
+  /** The printed text. */
+  secret: string;
+};
+
+const printedTokens: readonly PrintedToken[] = [
+  {
+    kind: "the token in use",
+    secret: token,
+  },
+  {
+    // No variable holds this one, so only its form gives it away.
+    kind: "a token that no variable holds",
+    secret: `ghp_${"A1".repeat(18)}`,
+  },
+];
+
+/** Write the lines of a shell script that prints a secret as an error and fails. */
+function leakingLines(secret: string) {
+  return `echo '${secret}' >&2\nexit 1`;
+}
+
+/** Install a hook for the whole account that prints a secret and fails after a checkout. */
+function installLeakingCheckoutHook(fixture: Base, secret: string) {
+  const hooks = globalHooksDirectory(fixture);
+
+  mkdirSync(hooks);
+
+  writeScript(join(hooks, "post-checkout"), leakingLines(secret));
+
+  appendGlobalSettings(fixture, `[core]\n\thooksPath = ${hooks}\n`);
+}
+
+/** Name a program in the account's settings that prints a secret and fails to read origin. */
+function installLeakingUploadPack(fixture: Base, secret: string) {
+  const program = join(fixture.root, "leaking-upload-pack");
+
+  writeScript(program, leakingLines(secret));
+
+  appendGlobalSettings(fixture, `[remote "origin"]\n\tuploadpack = ${program}\n`);
+}
+
+test.each(printedTokens)(
+  "a failed git clone hides $kind that a hook prints",
+  /** The error quotes the output of the clone, which holds what the hook printed. */
+  async function hideTokenOfClone({ secret }: PrintedToken) {
+    const fixture = await releaseFixture();
+
+    const request = await prepareRequest(fixture);
+
+    installLeakingCheckoutHook(fixture, secret);
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, /git clone failed.*\[hidden\]/, undefined, secret);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
+test.each(printedTokens)(
+  "a failed git ls-remote hides $kind that a helper prints",
+  /** The error quotes the output of the listing, which holds what the helper printed. */
+  async function hideTokenOfListing({ secret }: PrintedToken) {
+    const fixture = await releaseFixture();
+
+    installLeakingUploadPack(fixture, secret);
+
+    const attempt = prepare(fixture.directory, fixture.options);
+
+    await expectRefusal(attempt, /git ls-remote failed.*\[hidden\]/, undefined, secret);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
+test.each(printedTokens)(
+  "a failed git fetch hides $kind that a helper prints",
+  /** Later work on main makes the publication fetch it, and the error quotes that fetch. */
+  async function hideTokenOfFetch({ secret }: PrintedToken) {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    pushAsColleague(fixture);
+
+    installLeakingUploadPack(fixture, secret);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, /git fetch failed.*\[hidden\]/, undefined, secret);
+
+    expectNoToken([], fixture.options.state);
+  },
+);
+
 /** Write a program outside the repository that records which GitHub tokens it sees. */
 function installPackageHook({ root }: Base) {
   const program = packageHookProgram(root);
@@ -3364,6 +3538,40 @@ test(
     expectOnlyApprovedRelease(result, fixture, shown);
 
     expectSame(recordedLines(log), ["ran"]);
+  },
+);
+
+/** An address of another repository, which no setting maps to a local one. */
+const otherUrl = "https://github.com/acme/other.git";
+
+/** Point origin at another repository once, when a call next asks what the token may do. */
+function moveOriginWhenConsulted({ directory, github }: Fixture) {
+  /** Change the address and do not run again. */
+  function moveOrigin() {
+    delete github.consulted;
+
+    git(directory, "remote", "set-url", "origin", otherUrl);
+  }
+
+  github.consulted = moveOrigin;
+}
+
+test(
+  "publish pushes to the address that it compared with the approval",
+  /** A change of origin during the publication must not lead the push elsewhere. */
+  async function keepComparedOrigin() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    moveOriginWhenConsulted(fixture);
+
+    const result = await publishApproved(fixture, approval);
+
+    expectOnlyApprovedRelease(result, fixture, shown);
+
+    // Without the change of origin the case would prove nothing.
+    expectSame(git(fixture.directory, "config", "remote.origin.url"), otherUrl);
   },
 );
 
