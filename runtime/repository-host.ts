@@ -1389,14 +1389,17 @@ function recordLookup(
   return Result.succeed(record.success);
 }
 
-/** Supply the work of one run. A run that only verifies its target has work without requests. */
-type Work<A> = {
+/** State what one run needs from its connection. It is settled before the token is read. */
+type Requirements = {
   /** Name the only acceptable provider. Omit it when nothing reads its wire format. */
   readonly provider?: string;
 
   /** List the host name suffixes that a download may be redirected to. */
   readonly downloadHosts: readonly string[];
+};
 
+/** Supply the work of one run. A run that only verifies its target has work without requests. */
+type Work<A> = Requirements & {
   /** Read from the verified target. */
   readonly read: (verified: VerifiedRead) => Effect.Effect<A, ReadRefusal>;
 };
@@ -1413,7 +1416,7 @@ const verificationOnly: Work<void> = {
 
 /** Refuse work that would misread the wire format of the bound provider. */
 function requireReadableProvider(
-  { provider }: Work<unknown>,
+  { provider }: Requirements,
   { name }: RepositoryProvider,
   instance: RepositoryInstance,
 ): Result.Result<void, RepositoryFailure> {
@@ -1479,11 +1482,35 @@ const verifyThenRead = Effect.fn(function* <A>(
   };
 });
 
-/** Verify a permitted target with its bound adapter, then run the work that relies on it. */
-const readTarget = Effect.fn(function* <A>(
+/** Verify the target, then hand the same credential to the work. */
+const verifyThenUse = Effect.fn(function* <A>(
+  connection: Connection,
+  operation: Operation,
+  work: (credential: SavedCredential) => Effect.Effect<A>,
+) {
+  const { api, requireAccess } = connect(connection);
+
+  const binding = yield* withDeadline(
+    operation.target.instance,
+    verificationDeadline,
+    recordIdentities(api, connection.provider, operation),
+  );
+
+  yield* Effect.fromResult(requireAccess());
+
+  // The work has no deadline here. An interruption in the middle of a push would lose its answer.
+  return yield* work({
+    binding,
+    token: connection.token,
+  });
+});
+
+/** Check a permitted target and its bound adapter, then run with the token of its installation. */
+const runWithTarget = Effect.fn(function* <A, E>(
   host: RepositoryHost,
   operation: Operation,
-  work: Work<A>,
+  requirements: Requirements,
+  run: (connection: Connection) => Effect.Effect<A, E>,
 ) {
   const { caller, target, binding } = operation;
 
@@ -1496,14 +1523,14 @@ const readTarget = Effect.fn(function* <A>(
 
   const { implementation: provider } = registration;
 
-  yield* Effect.fromResult(requireReadableProvider(work, provider, instance));
+  yield* Effect.fromResult(requireReadableProvider(requirements, provider, instance));
 
   yield* Effect.fromResult(requireMeasurableBudget(caller));
 
   yield* Effect.fromResult(requireTransport(instance, host.environment, provider));
 
   /** Send every request of the run through one connection. */
-  function readWithToken(token: Redacted.Redacted<string>) {
+  function runWithToken(token: Redacted.Redacted<string>) {
     const connection: Connection = {
       caller,
       target,
@@ -1512,13 +1539,13 @@ const readTarget = Effect.fn(function* <A>(
       provider,
       token,
       callLimit: caller.budget?.limits.calls ?? Infinity,
-      downloadHosts: work.downloadHosts,
+      downloadHosts: requirements.downloadHosts,
     };
 
-    return verifyThenRead(connection, operation, work);
+    return run(connection);
   }
 
-  const outcome = yield* Effect.result(withToken(host, operation, readWithToken));
+  const outcome = yield* Effect.result(withToken(host, operation, runWithToken));
 
   // The grant can end during the last step. The record, the result of the work and the category of
   // a failure all disclose something about the target.
@@ -1526,6 +1553,16 @@ const readTarget = Effect.fn(function* <A>(
 
   return yield* Effect.fromResult(outcome);
 });
+
+/** Verify a permitted target with its bound adapter, then run the work that reads from it. */
+function readTarget<A>(host: RepositoryHost, operation: Operation, work: Work<A>) {
+  /** Verify and read through the connection of the run. */
+  function read(connection: Connection) {
+    return verifyThenRead(connection, operation, work);
+  }
+
+  return runWithTarget(host, operation, work, read);
+}
 
 /** Collect the link reader of each installation, since only its adapter knows the form of its pages. */
 function changeReaders({ entries }: RepositoryHost["registry"]) {
@@ -1800,6 +1837,43 @@ export function readWithSaved<A>(
       const operation = yield* openRecord(host, saved, caller);
 
       return yield* readTarget(host, operation, work);
+    },
+  );
+}
+
+/** Receive a verified target together with the credential of its installation. */
+export type SavedCredential = {
+  /** Receive the verified identities. */
+  readonly binding: RepositoryBinding;
+
+  /** Receive the token that the verification used. It is valid only during the work. */
+  readonly token: Redacted.Redacted<string>;
+};
+
+/**
+ * Verify a saved target as `confirmRepository` does, then hand the same credential to the work.
+ * Access is checked before the credential is read, when it is released and after the work. The
+ * work receives no API, and its result is withheld if the access ended.
+ * Only the verification has a deadline. The work limits its own time, because an interruption from
+ * here could lose the answer to a write.
+ */
+export function useSavedCredential<A>(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller,
+  work: (credential: SavedCredential) => Effect.Effect<A>,
+): Effect.Effect<A, RepositoryRefusal> {
+  return Effect.gen(
+    /** Settle the record first, then verify its target and run the work. */
+    function* useRecordedTarget() {
+      const operation = yield* openRecord(host, saved, caller);
+
+      /** Verify through the connection of the run, then hand over its token. */
+      function handOver(connection: Connection) {
+        return verifyThenUse(connection, operation, work);
+      }
+
+      return yield* runWithTarget(host, operation, verificationOnly, handOver);
     },
   );
 }

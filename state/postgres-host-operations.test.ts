@@ -19,6 +19,7 @@ import { decideApproval } from "./postgres-approvals.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import {
   auditHostDenial,
+  confirmDispatched,
   markDispatched,
   reserveOperation,
   settleOperation,
@@ -463,6 +464,33 @@ postgresSuite(
       };
 
       return database().runPromise(markDispatched(ticket, command, checks, idempotencyMs));
+    }
+
+    /** Check a marked request again, as its sender does directly before the write. */
+    function confirm(
+      ticket: Ticket,
+      command: HostAuthority,
+      write = writeFor(command.scope),
+      read: HostChecks["read"] = Effect.void,
+    ) {
+      const checks = {
+        read,
+        write,
+      };
+
+      return database().runPromise(confirmDispatched(ticket, command, checks));
+    }
+
+    /** Reserve and mark one request key. */
+    async function marked(key: string) {
+      const held = await reserved(key);
+
+      const sent = sendingTicket(await mark(held.ticket, held.command));
+
+      return {
+        command: held.command,
+        ticket: sent,
+      };
     }
 
     /** Store an outcome. */
@@ -1281,6 +1309,219 @@ postgresSuite(
     );
 
     test(
+      "confirmDispatched accepts a marked request with present authority and changes nothing",
+      /** This is the control of every refusal of the confirmation. */
+      async function confirmMarkedRequest() {
+        const { command, ticket } = await marked("first");
+
+        const stored = await operations();
+
+        expectValue(await confirm(ticket, command), true);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+      },
+    );
+
+    test.each(endedApprovals)(
+      "$name after the mark refuses the confirmation and commits the revocation",
+      /** The request stays marked, and the revoked approval stays revoked. */
+      async function refuseConfirmationWithoutAuthority({ reason, end }) {
+        const held = await marked("ended");
+
+        const stored = await operations();
+
+        const { command, write } = await end(held.command);
+
+        expectValue(await confirm(held.ticket, command, write), false);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await approvalStatus("ended"), [
+          {
+            status: "revoked",
+          },
+        ]);
+
+        expectEntry(await auditTrail("ended"), {
+          event: "retry",
+          result: "denied",
+          reason,
+          operation_id: held.command.grant,
+        });
+      },
+    );
+
+    test(
+      "a confirmation without read access is refused, audited and keeps the approval",
+      /** The same ticket is confirmed once the read check passes. */
+      async function refuseConfirmationWithoutRead() {
+        const { command, ticket } = await marked("first");
+
+        const stored = await operations();
+
+        const unreadable = Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+
+        const refused = await confirm(ticket, command, writeFor(command.scope), unreadable);
+
+        expectValue(refused, false);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "unresolved",
+            event: "write",
+            result: "denied",
+            reason: "forbidden",
+          },
+        ]);
+
+        expectValue(await confirm(ticket, command), true);
+      },
+    );
+
+    test(
+      "a confirmation of another write is refused, audited and keeps the approval",
+      /** The command of the stored write is then confirmed. */
+      async function refuseConfirmationOfOtherWrite() {
+        const { command, ticket } = await marked("first");
+
+        const stored = await operations();
+
+        const changed = {
+          ...command,
+          intent: intentFor("first", {
+            locator: "refs/heads/other",
+          }),
+        };
+
+        expectValue(await confirm(ticket, changed), false);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "ACTOR-owner",
+            event: "write",
+            result: "denied",
+            reason: "approval",
+          },
+        ]);
+
+        expectValue(await confirm(ticket, command), true);
+      },
+    );
+
+    /** Hold a ticket that no longer names a marked request. */
+    type OutdatedTicket = {
+      /** Name the case in the title. */
+      readonly name: string;
+
+      /** Bring a fresh operation to the point where the ticket is outdated. */
+      readonly outdate: () => Promise<{
+        /** Supply the command. */
+        readonly command: HostAuthority;
+
+        /** Supply the outdated ticket. */
+        readonly ticket: Ticket;
+      }>;
+    };
+
+    /** Keep the ticket from before the mark. */
+    async function keepUnmarked() {
+      const held = await reserved("first");
+
+      await mark(held.ticket, held.command);
+
+      return held;
+    }
+
+    /** Keep the ticket that a second mark replaces. */
+    async function keepReplaced() {
+      const held = await reserved("first");
+
+      const sent = sendingTicket(await mark(held.ticket, held.command, minute));
+
+      await mark(sent, held.command, minute);
+
+      return {
+        command: held.command,
+        ticket: sent,
+      };
+    }
+
+    /** Keep the ticket of a request whose outcome is stored. */
+    async function keepSettled() {
+      const held = await marked("first");
+
+      const settled = await settle(held.ticket, receipt);
+
+      return {
+        command: held.command,
+        ticket: settled,
+      };
+    }
+
+    test.each<OutdatedTicket>([
+      {
+        name: "from before the mark",
+        outdate: keepUnmarked,
+      },
+      {
+        name: "that a second mark replaced",
+        outdate: keepReplaced,
+      },
+      {
+        name: "after a settlement",
+        outdate: keepSettled,
+      },
+    ])(
+      "a confirmation of a ticket $name is refused without an audit entry",
+      /** A stale ticket or another state is no decision about the authority. */
+      async function refuseOutdatedConfirmation({ outdate }) {
+        const { command, ticket } = await outdate();
+
+        const stored = await operations();
+
+        const trail = await auditTrail("first");
+
+        expectValue(await confirm(ticket, command), false);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await auditTrail("first"), trail);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+      },
+    );
+
+    test(
       "settleOperation rejects an effect ID outside its form and keeps the request open",
       /** The same ticket then accepts a valid receipt. */
       async function refuseInvalidReceipt() {
@@ -1472,6 +1713,18 @@ postgresSuite(
       return markDispatched(ticket, command, checks, null);
     }
 
+    /** Prepare the confirmation of a marked operation. */
+    async function prepareConfirmation() {
+      const { command, ticket } = await marked("first");
+
+      const checks = {
+        read: Effect.void,
+        write: writeFor(command.scope),
+      };
+
+      return confirmDispatched(ticket, command, checks);
+    }
+
     /** Prepare the settlement of a dispatched operation. */
     async function prepareSettlement() {
       const { command, ticket } = await reserved("first");
@@ -1494,6 +1747,10 @@ postgresSuite(
       {
         name: "markDispatched",
         prepare: prepareMark,
+      },
+      {
+        name: "confirmDispatched",
+        prepare: prepareConfirmation,
       },
       {
         name: "settleOperation",

@@ -1,6 +1,6 @@
 import { inspect } from "node:util";
 import { expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber, Result, SchemaIssue } from "effect";
+import { Deferred, Effect, Fiber, Redacted, Result, SchemaIssue } from "effect";
 import { TestClock } from "effect/testing";
 import {
   createDirectory,
@@ -22,9 +22,11 @@ import {
   repositoryContract,
   repositoryMeasures,
   repositoryUsage,
+  useSavedCredential,
   type RepositoryHost,
   type RepositoryLookup,
   type RepositoryProvider,
+  type SavedCredential,
 } from "./repository-host.ts";
 import {
   controlledRepository,
@@ -2446,6 +2448,400 @@ it.live(
           authorization: `Bearer ${rotated}`,
           privateToken: null,
         });
+      },
+    ),
+  ),
+);
+
+/** Require at least one request, and exactly these credential headers on each. */
+function expectOnlyCredential(observed: readonly ReceivedRequest[], expected: CredentialHeaders) {
+  expect(observed.length).toBeGreaterThan(0);
+
+  for (const request of observed) {
+    expect(credentialHeaders(request)).toEqual(expected);
+  }
+}
+
+/** Return what the work received, with the credential in clear text for a comparison. */
+function revealCredential({ binding, token }: SavedCredential) {
+  return Effect.succeed({
+    binding,
+    token: Redacted.value(token),
+  });
+}
+
+/** Provide a work that counts its runs and acts before it returns its result. */
+function countedWork(during: () => void = keepGrant) {
+  let runs = 0;
+
+  /** Count the run, act and supply the result. */
+  function run() {
+    runs += 1;
+
+    during();
+
+    return "work result";
+  }
+
+  /** Ignore the credential. */
+  function work() {
+    return Effect.sync(run);
+  }
+
+  return {
+    work,
+
+    /** Read the number of runs so far. */
+    runs: () => runs,
+  };
+}
+
+/** Describe how one site is asked for its repository and receives the credential. */
+type CredentialSite = {
+  /** Name the wire format of the site. */
+  readonly form: string;
+
+  /** Select the installation and the alias. */
+  readonly site: typeof firstSite;
+
+  /** Select the server of the site. */
+  readonly select: (servers: Servers) => Servers["first"];
+
+  /** Name the route of the repository answer. */
+  readonly route: string;
+
+  /** Build the headers that carry a token. */
+  readonly headers: (token: string) => CredentialHeaders;
+};
+
+const credentialSites: CredentialSite[] = [
+  {
+    form: "GitHub",
+    site: firstSite,
+    /** Select the first server. */
+    select: (servers) => servers.first,
+    route: routes.github.repository(samplePath),
+    /** Send a bearer token. */
+    headers: (token) => ({
+      authorization: `Bearer ${token}`,
+      privateToken: null,
+    }),
+  },
+  {
+    form: "GitLab",
+    site: secondSite,
+    /** Select the second server. */
+    select: (servers) => servers.second,
+    route: routes.gitlab.repository(samplePath),
+    /** Send a private token. */
+    headers: (token) => ({
+      authorization: null,
+      privateToken: token,
+    }),
+  },
+];
+
+it.live.each(credentialSites)(
+  "hand the work the verified binding and the token of the verification on $form",
+  /** A rotation during the verification must not give the work another token. */
+  function handOverVerificationToken({ site, select, route, headers }) {
+    return onServers(
+      Effect.fn(
+        /** Rotate the token while the host answers, then compare what was sent and received. */
+        function* rotateDuringVerification(servers) {
+          const host = servers.host();
+
+          const server = select(servers);
+
+          const reference: RepositoryReference = {
+            kind: "alias",
+            alias: site.alias,
+          };
+
+          const saved = yield* accepted(lookupRepository(host, lookupOf(reference, site.alias)));
+
+          const used = "synthetic-used-marker-51be";
+
+          servers.rotate(site.instance, used);
+
+          /** Replace the token in the vault, then answer for the repository. */
+          function rotateThenAnswer() {
+            servers.rotate(site.instance, "synthetic-later-marker-90ad");
+
+            return success({
+              id: Number(server.repositoryId),
+              full_name: samplePath.join("/"),
+              path_with_namespace: samplePath.join("/"),
+            });
+          }
+
+          server.answerWith(route, rotateThenAnswer);
+
+          const sent = server.requests().length;
+
+          const received = yield* accepted(
+            useSavedCredential(host, saved, callerFor(site.alias), revealCredential),
+          );
+
+          expectEqual(received, {
+            binding: saved,
+            token: used,
+          });
+
+          expectOnlyCredential(server.requests().slice(sent), headers(used));
+        },
+      ),
+    )();
+  },
+);
+
+/** Hold what one verification of a saved binding trusts. */
+type Verification = {
+  /** Supply the trusted side. */
+  readonly host: RepositoryHost;
+
+  /** Supply the saved record. */
+  readonly saved: object;
+};
+
+/** Describe one difference between the saved record and what is true now. */
+type CredentialFault = {
+  /** Name the difference. */
+  readonly name: string;
+
+  /** Introduce the difference into an accepted verification. */
+  readonly spoil: (verification: Verification, servers: Servers) => Verification;
+
+  /** Receive the fields of the refusal. */
+  readonly expected: object;
+};
+
+const credentialFaults: CredentialFault[] = [
+  {
+    name: "a record of another project",
+    /** Move the record to another project. */
+    spoil: ({ host, saved }) => ({
+      host,
+      saved: {
+        ...saved,
+        projectId: "PROJECT-b",
+      },
+    }),
+    expected: {},
+  },
+  {
+    name: "another repository ID in the configuration",
+    /** Configure another repository behind the alias. */
+    spoil: ({ host, saved }) => ({
+      saved,
+      host: remapped(host, {
+        repositoryId: "999",
+      }),
+    }),
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Changed",
+    },
+  },
+  {
+    name: "another account in the configuration",
+    /** Configure another account for the alias. */
+    spoil: ({ host, saved }) => ({
+      saved,
+      host: remapped(host, {
+        principalId: "99",
+      }),
+    }),
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "Changed",
+    },
+  },
+  {
+    name: "another account at the host",
+    /** Let the credential belong to another account. */
+    spoil(verification, servers) {
+      servers.first.answer(
+        routes.github.principal,
+        success(
+          {
+            id: 99,
+          },
+          releaseHeader,
+        ),
+      );
+
+      return verification;
+    },
+    expected: {
+      _tag: "RepositoryDenied",
+      reason: "principal",
+    },
+  },
+  {
+    name: "a proxy for HTTPS in the environment",
+    /** Weaken the transport. */
+    spoil: ({ host, saved }) => ({
+      saved,
+      host: {
+        ...host,
+        environment: {
+          HTTPS_PROXY: "http://proxy.example.test:8080",
+        },
+      },
+    }),
+    expected: unsafeTransport,
+  },
+];
+
+it.live.each(credentialFaults)(
+  "keep the credential from the work for $name",
+  /** The unchanged world runs the work, and the one difference refuses it as confirmation does. */
+  function refuseCredential({ spoil, expected }) {
+    return onServers(
+      Effect.fn(
+        /** Compare the refusal with the one of a confirmation of the same record. */
+        function* spoilVerification(servers) {
+          const host = servers.host();
+
+          const saved = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+          const caller = callerFor(firstSite.alias);
+
+          const control = countedWork();
+
+          yield* accepted(useSavedCredential(host, saved, caller, control.work));
+
+          const spoiled = spoil(
+            {
+              host,
+              saved,
+            },
+            servers,
+          );
+
+          const confirmed = yield* Effect.result(
+            confirmRepository(spoiled.host, spoiled.saved, caller),
+          );
+
+          const refusal = countedWork();
+
+          const used = yield* Effect.result(
+            useSavedCredential(spoiled.host, spoiled.saved, caller, refusal.work),
+          );
+
+          expectRefusal(used, expected);
+
+          expectEqual(used, confirmed);
+
+          expectEqual([control.runs(), refusal.runs()], [1, 0]);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "read no secret for a credential when access is denied at the start",
+  onServers(
+    Effect.fn(
+      /** The granted caller runs the work, and the denied one stops before the secret. */
+      function* denyBeforeSecret(servers) {
+        const host = servers.host();
+
+        const saved = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        const grant = revocableGrant();
+
+        const caller = {
+          ...callerFor(firstSite.alias),
+          facts: grant.facts,
+        };
+
+        const granted = countedWork();
+
+        yield* accepted(useSavedCredential(host, saved, caller, granted.work));
+
+        grant.revoke();
+
+        const before = servers.secretReads();
+
+        const denied = countedWork();
+
+        yield* refused(useSavedCredential(host, saved, caller, denied.work), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual(servers.secretReads(), before);
+
+        expectEqual([granted.runs(), denied.runs()], [1, 0]);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "withhold the result of the work when access ends during it",
+  onServers(
+    Effect.fn(
+      /** A lasting grant returns the result, and a grant that ends during the work does not. */
+      function* revokeDuringWork(servers) {
+        const host = servers.host();
+
+        const saved = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        const grant = revocableGrant();
+
+        const caller = {
+          ...callerFor(firstSite.alias),
+          facts: grant.facts,
+        };
+
+        const lasting = countedWork();
+
+        const result = yield* accepted(useSavedCredential(host, saved, caller, lasting.work));
+
+        expectEqual(result, "work result");
+
+        const revoking = countedWork(grant.revoke);
+
+        yield* refused(useSavedCredential(host, saved, caller, revoking.work), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual(revoking.runs(), 1);
+      },
+    ),
+  ),
+);
+
+/** Return the inspected form of what the work received, beside the token in clear text. */
+function inspectCredential(credential: SavedCredential) {
+  return Effect.succeed({
+    shown: inspect(credential, {
+      depth: Infinity,
+    }),
+    token: Redacted.value(credential.token),
+  });
+}
+
+it.live(
+  "keep the token out of the inspected form of what the work receives",
+  onServers(
+    Effect.fn(
+      /** The work holds the real token, and inspecting its input does not show it. */
+      function* inspectWorkInput(servers) {
+        const host = servers.host();
+
+        const saved = yield* accepted(lookupRepository(host, lookupOf(firstAlias)));
+
+        const { shown, token } = yield* accepted(
+          useSavedCredential(host, saved, callerFor(firstSite.alias), inspectCredential),
+        );
+
+        expectEqual(token, syntheticToken(firstSite.instance));
+
+        expectWithout(shown, [token]);
       },
     ),
   ),

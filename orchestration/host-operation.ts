@@ -1,5 +1,5 @@
 import { Clock, Effect, Result } from "effect";
-import type { SqlClient } from "effect/sql";
+import { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
 import {
@@ -35,6 +35,14 @@ import type { RepositoryRefusal } from "../runtime/repository-host.ts";
  * A sender that wakes up later must not send, because somebody else may have sent by then.
  */
 export const sendWithinMs = 10_000;
+
+/**
+ * Limit the milliseconds between the start of a mark and a request that its adapter prepares.
+ * The approval was checked for that mark, so a request must not leave long after it. The limit
+ * covers the start of the write. An adapter that still asks the host during its write, as a Git
+ * push does, adds its own deadline.
+ */
+export const prepareWithinMs = 30_000;
 
 /** Ask for one remote write. */
 export type HostCommand = HostAuthority & {
@@ -94,10 +102,15 @@ export type HostAdapter = {
     /** The host treats every request as a new one. */
     | null;
 
-  /** Send one request. The host itself enforces the expected revision of the intent. */
+  /**
+   * Send one request. The host itself enforces the expected revision of the intent.
+   * An adapter that asks the host anything first runs `mayStillSend` directly before its write.
+   * For `false` it sends nothing and answers "refused".
+   */
   readonly dispatch: (
     attempt: HostAttempt,
     payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
   ) => Effect.Effect<HostReply, HostUnknown>;
 
   /** Look for the effect of every attempt up to this one. It causes no effect of its own. */
@@ -144,6 +157,13 @@ export type HostStore = {
     | "unsafe",
     HostDenied
   >;
+
+  /** Check read access and the approval again for a marked request, and leave it as it is. */
+  readonly confirmDispatched: (
+    ticket: Ticket,
+    command: HostAuthority,
+    checks: HostChecks,
+  ) => StoreStep<boolean>;
 
   /** Store the outcome of a request. */
   readonly settleOperation: (
@@ -287,11 +307,18 @@ const refuse = Effect.fn(function* (
   });
 });
 
+/** Select the read check alone, because a preview has neither an adapter nor a stored operation. */
+type ReadServices = Pick<
+  HostServices,
+  /** Check whether the authenticated caller may read a saved repository now. */
+  "read"
+>;
+
 /** Check one repository now. Access of another caller or to another repository is denied. */
 const checkRead = Effect.fn(function* (
   intent: HostIntent,
   saved: RepositoryBinding,
-  { read }: HostServices,
+  { read }: ReadServices,
 ) {
   const authority = yield* read(saved);
 
@@ -305,12 +332,20 @@ const checkRead = Effect.fn(function* (
   return authority;
 });
 
-/** Check read access to each repository in order. The first denial ends the check. */
-function checkReads(
+/**
+ * Check that the caller of a write may read each repository now. It runs without a network and
+ * audits nothing. The first denial ends the check. An answer for another actor, project or
+ * repository is a denial as well.
+ * @param intent Write whose actor and project the answers must name.
+ * @param repositories Saved repositories in the order of the checks.
+ * @param services Read check of the authenticated caller.
+ * @returns The confirmed access to each repository in the same order.
+ */
+export function checkReads(
   intent: HostIntent,
   repositories: readonly RepositoryBinding[],
-  services: HostServices,
-) {
+  services: ReadServices,
+): Effect.Effect<readonly ReadAuthority[], AccessDenied> {
   /** Check one repository for the caller of the write. */
   function check(saved: RepositoryBinding) {
     return checkRead(intent, saved, services);
@@ -454,9 +489,9 @@ function elapsedMs(start: Moment, end: Moment) {
   return Math.max(wallMs, monotonicMs);
 }
 
-/** Subtract the send limit from the lifetime of an ID, because a request can leave that late. */
+/** Subtract the preparation limit from the lifetime of an ID, as a request can leave that late. */
 function repeatableMs({ idempotencyMs }: HostAdapter) {
-  return idempotencyMs === null ? null : idempotencyMs - sendWithinMs;
+  return idempotencyMs === null ? null : idempotencyMs - prepareWithinMs;
 }
 
 /** Detect an operation with a request that may still have an effect. */
@@ -529,13 +564,54 @@ function attemptOf(intent: HostIntent, { operationId, fence }: Ticket): HostAtte
   };
 }
 
+/** Check the authority of a marked request again, and then the time since its mark started. */
+const confirmInTime = Effect.fn(function* (
+  started: Moment,
+  marked: Ticket,
+  command: HostCommand,
+  checks: HostChecks,
+  { store }: HostServices,
+) {
+  const confirmed = yield* store.confirmDispatched(marked, command, checks);
+
+  // Read the clocks after the store, because the wait for the database counts as well.
+  const now = yield* readMoment();
+
+  return confirmed && elapsedMs(started, now) < prepareWithinMs;
+});
+
+/** Hold a request back after a failed check, because nothing then proves its authority. */
+function holdBack() {
+  return Effect.succeed(false);
+}
+
+/** Build the last check before a write. It never fails and asks its adapter for no database. */
+const buildLastCheck = Effect.fn(function* (
+  started: Moment,
+  marked: Ticket,
+  command: HostCommand,
+  checks: HostChecks,
+  services: HostServices,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const check = confirmInTime(started, marked, command, checks, services);
+
+  return check.pipe(Effect.catch(holdBack), Effect.provideService(SqlClient.SqlClient, sql));
+});
+
 /** Send one marked request and check its reply. A sender that is too late sends nothing. */
 const sendInTime = Effect.fn(function* (
   started: Moment,
   marked: Ticket,
-  { intent, payload }: HostCommand,
-  { adapter }: HostServices,
+  command: HostCommand,
+  checks: HostChecks,
+  services: HostServices,
 ) {
+  const { intent, payload } = command;
+
+  const mayStillSend = yield* buildLastCheck(started, marked, command, checks, services);
+
   const now = yield* readMoment();
 
   // An unsent request has no effect, which is exactly what a refusal of the host says.
@@ -543,8 +619,8 @@ const sendInTime = Effect.fn(function* (
     return "refused" as const;
   }
 
-  return yield* adapter
-    .dispatch(attemptOf(intent, marked), payload)
+  return yield* services.adapter
+    .dispatch(attemptOf(intent, marked), payload, mayStillSend)
     .pipe(Effect.map(checkReply), Effect.catchTag("HostUnknown", missingAnswer));
 });
 
@@ -574,7 +650,7 @@ const sendOnce = Effect.fn(function* (
   }
 
   // The mark is committed first, so a stopped process never leaves an unrecorded request behind.
-  const reply = yield* sendInTime(started, marked, command, services);
+  const reply = yield* sendInTime(started, marked, command, checks, services);
 
   const proof = provenByReply(intent, ticket, reply);
 
@@ -702,7 +778,8 @@ const perform = Effect.fn(function* (
  * the stored receipt.
  *
  * Both repositories are confirmed right before the request. A sender that needs `sendWithinMs` or
- * longer from the start of its mark sends nothing.
+ * longer from the start of its mark sends nothing. An adapter that asks the host anything first
+ * checks the authority again before its write, which must leave within `prepareWithinMs`.
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
@@ -732,8 +809,8 @@ export function runHostOperation(
  * request, and also before an observation.
  *
  * Each request needs the same current authority as the first one, for the original destination.
- * Read access, the bytes, the adapter, the send limit and the shape of the intent are checked as in
- * `runHostOperation`, so read access is also checked in the transaction that commits each mark.
+ * Read access, the bytes, the adapter, both time limits and the shape of the intent are checked as
+ * in `runHostOperation`, so read access is also checked in the transaction that commits each mark.
  */
 export function reconcileHostOperation(
   command: HostCommand,

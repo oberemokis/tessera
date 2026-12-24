@@ -20,6 +20,7 @@ import {
   type RequestGate,
 } from "./orchestration/host-operation-fixture.ts";
 import {
+  prepareWithinMs,
   reconcileHostOperation,
   runHostOperation,
   sendWithinMs,
@@ -467,7 +468,11 @@ function refusingAlias(alias: string, refusal: RepositoryDenied): HostServices["
 /** Change what the adapter reports in its reply. The change may add undeclared fields. */
 function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
   /** Send through the real adapter and alter the evidence. */
-  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
+  function dispatch(
+    attempt: HostAttempt,
+    payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
+  ) {
     /** Keep a refusal and alter any effect. */
     function alter(reply: HostReply) {
       if (reply === "refused") {
@@ -480,7 +485,7 @@ function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
       };
     }
 
-    return Effect.map(adapter.dispatch(attempt, payload), alter);
+    return Effect.map(adapter.dispatch(attempt, payload, mayStillSend), alter);
   }
 
   return {
@@ -492,8 +497,40 @@ function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
 /** Run a step after the reply arrived and before the caller receives it. */
 function actingAfterReply(adapter: HostAdapter, after: Effect.Effect<void>): HostAdapter {
   /** Send through the real adapter, then run the step. */
-  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
-    return Effect.tap(adapter.dispatch(attempt, payload), after);
+  function dispatch(
+    attempt: HostAttempt,
+    payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
+  ) {
+    return Effect.tap(adapter.dispatch(attempt, payload, mayStillSend), after);
+  }
+
+  return {
+    ...adapter,
+    dispatch,
+  };
+}
+
+/** Run a step, then ask whether the request may still leave, as a preparing adapter does. */
+function askingBefore(adapter: HostAdapter, before: Effect.Effect<void>): HostAdapter {
+  /** Prepare, ask, and send only with permission. */
+  function dispatch(
+    attempt: HostAttempt,
+    payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
+  ) {
+    /** Refuse without the real adapter, or send through it. */
+    function sendOrRefuse(allowed: boolean): ReturnType<HostAdapter["dispatch"]> {
+      if (!allowed) {
+        return Effect.succeed("refused");
+      }
+
+      return adapter.dispatch(attempt, payload, mayStillSend);
+    }
+
+    const asked = Effect.andThen(before, mayStillSend);
+
+    return Effect.flatMap(asked, sendOrRefuse);
   }
 
   return {
@@ -592,13 +629,17 @@ function observingOtherAccount(adapter: HostAdapter): HostAdapter {
 /** Note each request and each observation in a log, before the adapter acts. */
 function recordingCalls(adapter: HostAdapter, log: string[]): HostAdapter {
   /** Note the request, then send it. */
-  function dispatch(attempt: HostAttempt, payload: Uint8Array) {
+  function dispatch(
+    attempt: HostAttempt,
+    payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
+  ) {
     /** Add the request to the log. */
     function note() {
       log.push("request");
     }
 
-    return Effect.andThen(Effect.sync(note), adapter.dispatch(attempt, payload));
+    return Effect.andThen(Effect.sync(note), adapter.dispatch(attempt, payload, mayStillSend));
   }
 
   /** Note the observation, then run it. */
@@ -1131,6 +1172,16 @@ function clientFor({ database }: DatabaseFixture) {
     );
   }
 
+  /** Build the step that revokes the approval of one command. */
+  async function revocationOf({ scope }: HostCommand): Promise<Effect.Effect<void>> {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    const update = sql`update tessera_approvals set status='revoked'
+      where approval_id=${scope.approvalId}`;
+
+    return Effect.asVoid(Effect.orDie(update));
+  }
+
   /** Read every column of every stored operation. */
   async function storedRows() {
     const sql = await database().runPromise(SqlClient.SqlClient);
@@ -1208,6 +1259,7 @@ function clientFor({ database }: DatabaseFixture) {
     run,
     reconcile,
     runOn,
+    revocationOf,
     operations,
     records,
     storedRows,
@@ -2367,6 +2419,195 @@ type Ending = {
   readonly stored: (scene: Scene, command: HostCommand) => ReturnType<typeof rowOf>;
 };
 
+/** An adapter that prepares asks again, so a late or unauthorized request never leaves. */
+function verifyPreparingSenders({ approve, run, runOn, operations, revocationOf }: Client) {
+  /** Spend time on the clocks of the sender while its adapter prepares. */
+  type Preparation = Ending & {
+    /** Name the case. */
+    readonly name: string;
+
+    /** Move the wall clock by these milliseconds. */
+    readonly wallMs: number;
+
+    /** Move the monotonic clock by these milliseconds. */
+    readonly monotonicMs: number;
+
+    /** List the attempts that leave. */
+    readonly sent: readonly number[];
+  };
+
+  it.each<Preparation>([
+    {
+      name: "ends one millisecond within the limit",
+      wallMs: prepareWithinMs - 1,
+      monotonicMs: prepareWithinMs - 1,
+      answer: observedBy,
+      stored: observedRow,
+      sent: [1],
+    },
+    {
+      name: "ends at the limit",
+      wallMs: prepareWithinMs,
+      monotonicMs: prepareWithinMs,
+      answer: answeredAbsent,
+      stored: absentRow,
+      sent: [],
+    },
+    {
+      name: "reaches the limit on the wall clock only",
+      wallMs: prepareWithinMs,
+      monotonicMs: 0,
+      answer: answeredAbsent,
+      stored: absentRow,
+      sent: [],
+    },
+    {
+      name: "reaches the limit on the monotonic clock only",
+      wallMs: 0,
+      monotonicMs: prepareWithinMs,
+      answer: answeredAbsent,
+      stored: absentRow,
+      sent: [],
+    },
+  ])(
+    "an adapter whose preparation $name sends only in time",
+    /** The clocks move after the sender started the request and before the adapter asks. */
+    async function limitPreparation({ wallMs, monotonicMs, answer, stored, sent }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const frozen = await Effect.runPromise(Effect.gen(buildFrozenClock));
+
+      /** Let the preparation take its time. */
+      function prepare() {
+        frozen.move(wallMs, monotonicMs);
+      }
+
+      const preparing = servicesFor(scene, command, {
+        adapter: askingBefore(scene.host.comments, Effect.sync(prepare)),
+      });
+
+      const observed = await runOn(frozen, command, preparing);
+
+      expectValue(scene.host.requests(), requestsOf(command, sent));
+
+      expectValue(observed, answer(scene, command));
+
+      expectValue(scene.host.effects().length, sent.length);
+
+      expectValue(await operations(), [stored(scene, command)]);
+    },
+  );
+
+  /** End one authority while the adapter prepares. */
+  type EndedAuthority = {
+    /** Name the case. */
+    readonly name: string;
+
+    /** Build the step that ends the authority. */
+    readonly end: (scene: Scene, command: HostCommand) => Promise<Effect.Effect<void>>;
+
+    /** Describe the answer of the call. */
+    readonly answer: Answer;
+  };
+
+  /** Build the step that takes the writing role from the actor. */
+  async function losingRole({ world }: Scene) {
+    /** Leave the actor a role that only reads. */
+    function takeRole() {
+      world.role = "reviewer";
+    }
+
+    return Effect.sync(takeRole);
+  }
+
+  /** Build the step that removes one repository from what the actor may read. */
+  function losingRead(alias: string): EndedAuthority["end"] {
+    /** Build the removal for one scene. */
+    async function end({ world }: Scene) {
+      /** Remove the alias. */
+      function remove() {
+        world.readable.delete(alias);
+      }
+
+      return Effect.sync(remove);
+    }
+
+    return end;
+  }
+
+  /** Build the step that revokes the approval. */
+  function losingApproval(_scene: Scene, command: HostCommand) {
+    return revocationOf(command);
+  }
+
+  it.each<EndedAuthority>([
+    {
+      name: "the writing role",
+      end: losingRole,
+      answer: absent,
+    },
+    {
+      name: "read access to the source",
+      end: losingRead("gadgets"),
+      answer: refusedAs("forbidden"),
+    },
+    {
+      name: "read access to the destination",
+      end: losingRead("widgets"),
+      answer: refusedAs("forbidden"),
+    },
+    {
+      name: "the approval",
+      end: losingApproval,
+      answer: absent,
+    },
+  ])(
+    "an adapter that loses $name while it prepares sends nothing",
+    /** The row proves absence, and the outcome still needs read access. */
+    async function stopUnauthorizedRequest({ end, answer }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const preparing = servicesFor(scene, command, {
+        adapter: askingBefore(scene.host.comments, await end(scene, command)),
+      });
+
+      const observed = await run(command, preparing);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(observed, answer);
+
+      expectValue(await operations(), [rowOf(command, "absent")]);
+    },
+  );
+
+  it(
+    "an adapter that prepares with unchanged authority sends once",
+    /** This is the control of both tables above. */
+    async function sendPreparedRequest() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const preparing = servicesFor(scene, command, {
+        adapter: askingBefore(scene.host.comments, Effect.void),
+      });
+
+      const observed = await run(command, preparing);
+
+      expectValue(observed, observedBy(scene, command));
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
 /** A sender that stops between its mark and its request never adds a second effect. */
 function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elapse }: Client) {
   it(
@@ -2966,25 +3207,25 @@ function verifyRecovery({ approve, run, reconcile, operations, elapse }: Client)
 
   it.each<AgedRequest>([
     {
-      name: "45 seconds",
-      ageMs: 45_000,
+      name: "10 seconds",
+      ageMs: 10_000,
       answer: observedBy,
       stored: observedRow,
       attempts: [1, 2],
       effects: 1,
     },
     {
-      name: "55 seconds",
-      ageMs: 55_000,
+      name: "one preparation limit before the end of the lifetime",
+      ageMs: minute - prepareWithinMs,
       answer: answeredUncertain,
       stored: dispatchedRow,
       attempts: [1],
       effects: 0,
     },
   ])(
-    "the send limit shortens the lifetime for a request lost $name ago",
-    /** A repeat needs the whole send limit to remain inside the lifetime. */
-    async function shortenLifetime({ ageMs, answer, stored, attempts, effects }) {
+    "the preparation limit shortens the lifetime for a request lost $name ago",
+    /** A prepared repeat can leave late, so that whole time must remain in the lifetime. */
+    async function reserveThePreparation({ ageMs, answer, stored, attempts, effects }) {
       const scene = sceneWith({
         idempotencyMs: minute,
       });
@@ -2993,7 +3234,7 @@ function verifyRecovery({ approve, run, reconcile, operations, elapse }: Client)
 
       const services = servicesFor(scene, command);
 
-      scene.host.loseNextRequest();
+      await loseTheRequest(scene);
 
       expectValue(await run(command, services), uncertain);
 
@@ -3631,7 +3872,9 @@ it(
 
     /** Send one attempt through the comment adapter. */
     function send(attempt: number) {
-      return Effect.runPromise(host.comments.dispatch(numbered(attempt), payload));
+      const call = host.comments.dispatch(numbered(attempt), payload, Effect.succeed(true));
+
+      return Effect.runPromise(call);
     }
 
     expectValue(await observe(3), "absent");
@@ -3677,6 +3920,8 @@ postgresSuite(
     verifyRecovery(client);
 
     verifyPausedSenders(client);
+
+    verifyPreparingSenders(client);
 
     verifyReadIdentity(client);
 

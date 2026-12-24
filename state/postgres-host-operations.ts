@@ -450,11 +450,44 @@ function describesSameWrite(requested: HostIntent, stored: HostIntent) {
   return hostInputDigest(requested) === hostInputDigest(stored);
 }
 
+/** Require that a command describes the stored write. Another write is audited and gives false. */
+const matchesStored = Effect.fn(function* (requested: HostIntent, stored: StoredOperation) {
+  const storedIntent = yield* intentFrom(stored.intent);
+
+  if (describesSameWrite(requested, storedIntent)) {
+    return true;
+  }
+
+  // Name the stored write, because the ticket belongs to it and not to the one in the command.
+  yield* insertDenial(writeDenial(storedIntent, "approval"));
+
+  return false;
+});
+
+/** Check read access and then the grant of a locked operation. The first refusal is audited. */
+const authorityRefusal = Effect.fn(function* (
+  { ticket, inputDigest }: StoredOperation,
+  command: HostAuthority,
+  { read, write }: HostChecks,
+) {
+  // Read access comes first, because a failed grant check can revoke the approval.
+  if (!(yield* holdsRead(command.intent, read))) {
+    return "forbidden" as const;
+  }
+
+  // The stored digest and grant decide, so the approval of another write cannot send this one.
+  if (!(yield* holdsGrant(command, inputDigest, ticket.operationId, write))) {
+    return "approval" as const;
+  }
+
+  return undefined;
+});
+
 /** Check the version, the write, the risk of a second effect, read access and then the grant. */
 const markLocked = Effect.fn(function* (
   held: Ticket,
   command: HostAuthority,
-  { read, write }: HostChecks,
+  checks: HostChecks,
   idempotencyMs:
     /** The host recognizes a repeated operation ID for this many milliseconds. */
     | number
@@ -467,16 +500,11 @@ const markLocked = Effect.fn(function* (
     return refusal("stale");
   }
 
-  const { ticket, inputDigest } = current;
-
-  const storedIntent = yield* intentFrom(current.intent);
-
-  if (!describesSameWrite(command.intent, storedIntent)) {
-    // Name the stored write, because the ticket belongs to it and not to the one in the command.
-    yield* insertDenial(writeDenial(storedIntent, "approval"));
-
+  if (!(yield* matchesStored(command.intent, current))) {
     return refusal("approval");
   }
+
+  const { ticket } = current;
 
   // Read the age under the lock, because the wait for the lock counts as well.
   const elapsedMs = yield* dispatchAge(ticket);
@@ -485,14 +513,10 @@ const markLocked = Effect.fn(function* (
     return "unsafe" as const;
   }
 
-  // Read access comes first, because a failed grant check can revoke the approval.
-  if (!(yield* holdsRead(command.intent, read))) {
-    return refusal("forbidden");
-  }
+  const denied = yield* authorityRefusal(current, command, checks);
 
-  // The stored digest and grant decide, so the approval of another write cannot send this one.
-  if (!(yield* holdsGrant(command, inputDigest, ticket.operationId, write))) {
-    return refusal("approval");
+  if (denied !== undefined) {
+    return refusal(denied);
   }
 
   return yield* advance({
@@ -533,6 +557,50 @@ export function markDispatched(
   HostDenied
 > {
   return commitDecision(markLocked(ticket, command, checks, idempotencyMs));
+}
+
+/** Check the version, the open request, the write, read access and then the grant. */
+const confirmLocked = Effect.fn(function* (
+  held: Ticket,
+  command: HostAuthority,
+  checks: HostChecks,
+) {
+  const current = yield* lockCurrent(held);
+
+  // Another participant moved the operation on, which says nothing about the authority.
+  if (current?.ticket.state !== "dispatched") {
+    return false;
+  }
+
+  if (!(yield* matchesStored(command.intent, current))) {
+    return false;
+  }
+
+  const denied = yield* authorityRefusal(current, command, checks);
+
+  return denied === undefined;
+});
+
+/**
+ * Check again whether a marked request may still be sent. The operation stays as it is.
+ * The command must describe the stored write. Read access, the terms, the grant, the policy and the
+ * expiry are checked in one transaction, and every refusal is audited as for the mark. A failed
+ * check of the grant can revoke the approval.
+ *
+ * A ticket that is no longer current, or one without an open request, gives false without an audit
+ * entry.
+ * @param ticket Version of the operation that the mark returned.
+ * @param command Stored write with its approval and grant.
+ * @param checks Current authority of the caller. Both run inside the transaction without a network.
+ * @returns Whether the request may leave.
+ */
+export function confirmDispatched(
+  ticket: Ticket,
+  command: HostAuthority,
+  checks: HostChecks,
+): StoreStep<boolean> {
+  // A refusal is a value here, because a failure would undo its audit entry and the revocation.
+  return commitStep(confirmLocked(ticket, command, checks));
 }
 
 /** Add an outcome to the version of a sent request. */
@@ -608,6 +676,7 @@ export function auditHostDenial(
 export const hostOperationStore = {
   reserveOperation,
   markDispatched,
+  confirmDispatched,
   settleOperation,
   auditHostDenial,
 };

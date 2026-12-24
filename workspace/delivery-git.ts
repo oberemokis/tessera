@@ -5,7 +5,15 @@ import { git, gitCommand } from "./git-root.ts";
 import type { DeliveryPlan } from "./delivery-plan.ts";
 import { integrated, blocked, type Outcome } from "./delivery-log.ts";
 
-const options = ["--no-replace-objects", "--no-lazy-fetch", "-c", "core.hooksPath=/dev/null"];
+const options = [
+  "--no-replace-objects",
+  "--no-lazy-fetch",
+  "-c",
+  "core.hooksPath=/dev/null",
+  // Git trusts the parents that a commit-graph file claims, so a forged file could fake ancestry.
+  "-c",
+  "core.commitGraph=false",
+];
 
 /**
  * Qualify a local branch for exact ref comparisons.
@@ -80,6 +88,11 @@ async function parentMatches(root: string, plan: DeliveryPlan) {
   return !rest.some(isAdditionalParentHeader);
 }
 
+/** Match .env components, dotted variants or the root .tessera/local subtree in any case. */
+function isPrivatePath(name: string) {
+  return /(?:^|\/)\.env(?:\.|\/|$)|^\.tessera\/local(?:\/|$)/iu.test(name);
+}
+
 /** Detect changes to environment paths or private project state between base and candidate. */
 async function includesPrivatePaths(root: string, plan: DeliveryPlan) {
   const names = await git(
@@ -95,12 +108,7 @@ async function includesPrivatePaths(root: string, plan: DeliveryPlan) {
     "--",
   );
 
-  /** Match .env components, dotted variants, or the root .tessera/local subtree regardless of case. */
-  function isPrivateDeliveryPath(name: string) {
-    return /(?:^|\/)\.env(?:\.|\/|$)|^\.tessera\/local(?:\/|$)/iu.test(name);
-  }
-
-  return names.split("\0").some(isPrivateDeliveryPath);
+  return names.split("\0").some(isPrivatePath);
 }
 
 /** Verify the revision contains the expected directory tree or omits the path. */
@@ -354,4 +362,127 @@ export async function advance(
 
     return reason ? blocked(reason) : null;
   }
+}
+
+/** Ask Git a question that exit code 1 denies. Return the output, or null for a denial. */
+async function askGit(root: string, ...args: string[]) {
+  try {
+    return await git(root, ...options, ...args);
+  } catch (error) {
+    if (hasNodeCode(error, 1)) {
+      return null;
+    }
+
+    // Any other code leaves the question open, so it must not pass as a denial.
+    throw error;
+  }
+}
+
+/**
+ * Check whether a repository holds a commit.
+ * @param root Directory in which Git runs.
+ * @param revision Complete object ID.
+ * @returns False for an absent object and for an object of another type.
+ */
+export async function isCommit(root: string, revision: string): Promise<boolean> {
+  const commit = await askGit(root, "rev-parse", "--verify", "--quiet", `${revision}^{commit}`);
+
+  // For a tag object, Git answers with the commit behind it.
+  return commit === `${revision}\n`;
+}
+
+/**
+ * Check whether one commit contains another one in its history. A commit contains itself.
+ * @param root Directory in which Git runs.
+ * @param ancestor Object ID of the older commit.
+ * @param revision Object ID of the newer commit.
+ * @returns Whether the history contains the older commit. An unreadable commit rejects.
+ */
+export async function isAncestor(
+  root: string,
+  ancestor: string,
+  revision: string,
+): Promise<boolean> {
+  const answer = await askGit(root, "merge-base", "--is-ancestor", ancestor, revision);
+
+  return answer !== null;
+}
+
+/** Run Git with the given standard input. A failed command and an unread input both reject. */
+async function gitWithInput(root: string, input: Iterable<string>, ...args: string[]) {
+  const task = gitCommand(root, ...options, ...args);
+
+  const { stdin } = task.child;
+
+  if (!stdin) {
+    await task;
+
+    throw Error("Git has no standard input");
+  }
+
+  const [{ stdout }] = await Promise.all([task, pipeline(input, stdin)]);
+
+  return stdout;
+}
+
+/**
+ * Check whether at least one tip contains a commit. Tips that the repository lacks are ignored.
+ * @param root Directory in which Git runs.
+ * @param revision Object ID of a commit that the repository holds.
+ * @param tips Object IDs of the tips to search. Without tips the answer is false.
+ * @returns Whether a tip contains the commit.
+ */
+export async function isReachable(
+  root: string,
+  revision: string,
+  tips: readonly string[],
+): Promise<boolean> {
+  /** Ask for the commit without everything that a tip contains. */
+  function* request() {
+    yield `${revision}\n`;
+
+    for (const tip of tips) {
+      yield `^${tip}\n`;
+    }
+  }
+
+  // A host can have more branches than the arguments of a process can hold.
+  const uncovered = await gitWithInput(
+    root,
+    request(),
+    "rev-list",
+    "--ignore-missing",
+    "--max-count=1",
+    "--stdin",
+  );
+
+  return uncovered === "";
+}
+
+/**
+ * Detect a private path in any commit after the base, even if a later commit removes it again.
+ * @param root Directory in which Git runs.
+ * @param base Object ID of the commit before the range.
+ * @param revision Object ID of the last commit of the range.
+ * @returns Whether publishing the range would publish a private path.
+ */
+export async function hasPrivatePaths(
+  root: string,
+  base: string,
+  revision: string,
+): Promise<boolean> {
+  // Compare a merge with each parent, because it can add a file that no parent has.
+  const names = await git(
+    root,
+    ...options,
+    "log",
+    "--format=",
+    "--name-only",
+    "--no-renames",
+    "-m",
+    "-z",
+    `${base}..${revision}`,
+  );
+
+  return names.split("\0").some(isPrivatePath);
 }

@@ -111,6 +111,15 @@ to enable each route.
   and expected previous ref value. Require absence on create or a checked
   fast-forward from the expected tip. Enforce the condition at the remote.
   Never infer push authority from local integration or review access.
+  The [branch publication](../workspace/README.md#publishing-a-branch) does
+  this for one accepted commit. A caller lists the installations with a
+  recorded decision, and any other host answers `disabled`. The decision for
+  an installation states that its account cannot bypass branch protections or
+  rulesets, and that agents run as another user or in a container with its own
+  process namespace, where they cannot read the token of a running Git process
+  and cannot write to the object store of the project. It also states that the installation serves the smart HTTP protocol of Git.
+  Without it Git can fall back to WebDAV, which ignores the expected value.
+  No product workflow calls it yet, so no route is enabled.
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,
   inspect the original target and receipts. If a matching result cannot be
