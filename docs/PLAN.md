@@ -103,6 +103,7 @@ within this group. Each issue also lists its other prerequisites.
 - [E-10](https://github.com/oberemokis/tessera/issues/70) Reconcile OpenCode background work and Orca workers before advancing a stage (proposal)
 - [E-11](https://github.com/oberemokis/tessera/issues/71) Import native outputs as private, verifiable stage evidence (proposal)
 - [E-12](https://github.com/oberemokis/tessera/issues/98) Close the review findings on imported outputs before a production host uses them (proposal)
+- [E-13](https://github.com/oberemokis/tessera/issues/101) Harden restricted stages before a production route uses them (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 

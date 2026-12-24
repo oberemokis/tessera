@@ -5739,6 +5739,19 @@
         "memory/packet.ts",
         "memory/packet.test.ts",
         "local-orca.test.ts",
+        "README.md",
+        "api/orca-fixture.ts",
+        "api/restricted-starter.ts",
+        "runtime/opencode-restricted-session.ts",
+        "runtime/opencode-restricted.test.ts",
+        "runtime/opencode-restrictions.ts",
+        "runtime/opencode-restrictions.test.ts",
+        "runtime/opencode-settings.ts",
+        "runtime/opencode-settings.test.ts",
+        "runtime/operations.ts",
+        "runtime/regular-file.ts",
+        "runtime/restricted-fixture.ts",
+        "scripts/test-report.ts",
         "docs/reports.json#/E-09"
       ],
       "acceptance": [
@@ -5862,7 +5875,80 @@
         "docs/specs/configuration.json#/verification/15",
         "docs/specs/configuration.json#/verification/4"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-09:AC-01",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Review a file on a dedicated service beside conflicting personal, ancestor and worktree settings, add a server to the second worktree during the run and compare every settings file afterwards.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-02",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Refuse a shared, a replaced and a changed service before the project opens and count its requests. Then add a plugin, another agent model and a saved grant before the prompt and count the prompts.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-03",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Let the model write through the write tool, the shell, a child agent and a plugin tool on a restricted and on an unrestricted service, and read a protected, a linked and a neighboring file.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-04",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Read a controlled source with and without an approval, repeat the approval, change its selector, account and revision, and stop between the check and the commit.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-05",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Serve another, an unapproved and a missing skill body under an approved ID, and build the role packet with bodies that the host already loads.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-06",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Put another account behind the alias of a read-only source after an accepted read, then restore the first account. Change and remove the name of the server.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-07",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Compact a session, correct the task and start another attempt. Overflow the budget, supply conflicting texts and add a foreign prompt to the session.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-08",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Change the settings and the access rule while a read is waiting, then restore them. Cancel a refused stage through the approved and through another process.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-09",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Start one profile from a plain terminal and from an Orca terminal. Add a plugin, a server, a hook setting and a reference one at a time, share the service and count model calls with personal warming.",
+          "artifact": "docs/reports.json#/E-09/01"
+        },
+        {
+          "acceptance_id": "E-09:AC-10",
+          "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+          "result": "pass",
+          "check": "Give the OpenCode adapter and a controlled adapter equivalent evidence for allowed, denied and unproven routes, compare the decisions, then change only the compiled settings.",
+          "artifact": "docs/reports.json#/E-09/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-09/01",
+      "verified_revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
       "scope": "proposal",
       "area": "E"
     },
@@ -9475,6 +9561,161 @@
       "evidence": [],
       "scope": "proposal",
       "area": "G"
+    },
+    {
+      "id": "E-13",
+      "title": "Harden restricted stages before a production route uses them",
+      "depends_on": ["E-09"],
+      "role": "implementer",
+      "problem": "Five security reviews of E-09 left gaps that no production route reaches yet. An adapter can judge a weaker restriction than the stage names, approved root instructions can reach the model zero times, a caller can write a read approval that fits several operations, and the service inherits unrelated credentials. The service need not authenticate its clients, a digest of changed settings blocks nothing when every startup control is optional, and some calls, instruction parts and file names pass without a judgement.",
+      "goal": "Make a restricted stage fail closed when its adapter, instructions, approval, environment or service differ from what the stage and its approval name, and when a call or an instruction part has an unknown form.",
+      "rationale": "Restricted routes exist only in tests today. Closing these gaps before the first production route avoids a change of stored approvals later.",
+      "outputs": [
+        "runtime/negotiation.ts",
+        "runtime/restrictions.ts",
+        "runtime/restrictions.test.ts",
+        "runtime/opencode.ts",
+        "runtime/opencode-settings.ts",
+        "runtime/opencode-settings.test.ts",
+        "runtime/opencode-restrictions.ts",
+        "runtime/opencode-restrictions.test.ts",
+        "runtime/opencode-restricted.test.ts",
+        "runtime/runtime.test.ts",
+        "runtime/research.ts",
+        "runtime/research.test.ts",
+        "memory/packet.ts",
+        "memory/packet.test.ts",
+        "runtime/README.md",
+        "docs/reports.json#/E-13"
+      ],
+      "acceptance": [
+        "Offer a runtime whose adapter was built for another restriction than the stage names, for example with one more optional control. Refuse it during negotiation and name the difference without a path or a digest. An adapter with the same restriction is admitted, and its result names the gate that was judged.",
+        "Approve root instructions that the dedicated service does not load. Either the packet supplies them exactly once, or the submission is refused with a stated blocker. The manifest never lists an instruction that did not reach the model.",
+        "Build a read approval through one standard constructor that binds the operation, the input and the expiry. An approval for one operation or input permits no other one. A caller must state explicitly that a read needs no approval.",
+        "Start a dedicated service through one function that applies the environment, a working directory outside the checkout and the data directory, and returns the record that the route names. A record of another data directory is refused, and so is an address that is not a loopback IP literal, because localhost can name two services. Its cache and state directories are its own too. Give this function an environment that holds synthetic credentials of other tools. Neither the service nor an approved MCP server receives them. Variables that the service needs still arrive on macOS, Linux and Windows, and a variable that a server needs is named in the route and its digest.",
+        "Answer from a dedicated service without a password, and from one that accepts a request without credentials. Refuse both before the project opens. Each service gets a fresh password, and the same service with it is admitted.",
+        "Let another client permit a call of an approved tool that changes a file and then fails, and a read of an environment file while the session runs. The session does not complete, and no further read is answered. Failed reads, calls of tools that were not offered and recognized refusals still count as harmless.",
+        "Refuse a session whose model has another variant than the route approves. Report an instruction part of an unknown form as unprovable, also a known message with an unknown field, and list each known harmless part. A route with skills whose session offers no skill tool reports them as missing. Make all four startup controls optional and change one byte of the compiled settings: the stage is refused. The caller receives the gaps of every gate.",
+        "Cancel with a target that does not belong to the session. Compare the directory and the metadata of the session before any request that opens a project. Refuse a read of production.env, .env-prod and their variants in any letter case. An ordinary name such as environment.ts is still read. A checkout directory below the root of its repository either resolves a relative path as OpenCode does or is refused.",
+        "Let a second client answer a waiting read with once, first while the access rule of Tessera refuses the read and then while it permits it. The session does not complete in either case, because the adapter accepts only calls that it answered itself, also after a restart. The same read answered by Tessera completes, and it still completes when the access ends after the answer.",
+        "Add a prompt of another client to a running session, and separately change a nested AGENTS.md between the check and the read. Cancel still sends one interruption, decided from the saved session and its activity. A cancel for a session of another operation sends none. A settings file that sets only providers or only compaction is named as a conflict with its place."
+      ],
+      "acceptance_ids": [
+        "E-13:AC-01",
+        "E-13:AC-02",
+        "E-13:AC-03",
+        "E-13:AC-04",
+        "E-13:AC-05",
+        "E-13:AC-06",
+        "E-13:AC-07",
+        "E-13:AC-08",
+        "E-13:AC-09",
+        "E-13:AC-10"
+      ],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and OpenCode 2.5.1 with synthetic settings and a local model endpoint."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The negotiation judges the restriction of the stage against the observations of the offer and never compares it with the restriction of the adapter's route.",
+          "source_ref": "runtime/negotiation.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A pin is left out of the packet when the plan lists it as native instruction. A dedicated OpenCode 2.5.1 service does not load the AGENTS.md of the checkout root.",
+          "source_ref": "memory/packet.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A read approval is a function of the caller. Binding it to the operation and the input is left to that caller, and the default requires no approval.",
+          "source_ref": "runtime/research.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The environment of a dedicated service drops the variables of OpenCode except two passwords and passes every other variable on.",
+          "source_ref": "runtime/opencode-settings.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The compiled environment moves only the data directory of the service. Its cache and state directories stay those of the user, and the address may name localhost.",
+          "source_ref": "runtime/opencode-settings.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "No gate checks whether the dedicated service authenticates its clients. Every completed call with an error counts as harmless, and completed calls are judged only when the session ends.",
+          "source_ref": "runtime/opencode-restricted-session.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Only two forms of instruction parts are judged. A changed digest of the settings is reported under the four startup controls alone. Names such as production.env and .env-prod are not protected.",
+          "source_ref": "runtime/opencode-restrictions.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Approved skills count as matched when the session offers no skill tool, and an instruction message with additional fields is accepted. Relative paths are resolved against the directory of the session, which was only observed at the root of a repository.",
+          "source_ref": "runtime/opencode-restrictions.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The adapter compares the provider and the ID of the session model and does not decode a variant. Which form OpenCode 2.5.1 reports is not observed.",
+          "source_ref": "runtime/opencode-restricted-session.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The process ID proves neither the environment nor the data directory of the service. Both come from the caller that built the route.",
+          "source_ref": "runtime/opencode-settings.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A finished session is accepted when the route permits every completed read. The adapter keeps no record of the requests that it answered and does not ask the access rule for read again.",
+          "source_ref": "runtime/opencode-restricted-session.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Cancel needs a valid history of the session. The diagnosis of conflicts maps neither providers nor compaction to a control.",
+          "source_ref": "runtime/opencode-settings.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Reject routes that cannot enforce mandatory controls across all available tools. Keep secret values out of snapshots, logs and agent context.",
+          "source_ref": "docs/specs/security.json"
+        }
+      ],
+      "assumptions": [
+        "The route, the restriction and the approval still come from trusted code of Tessera. E-13 catches a mistake of that code, not an attack by it."
+      ],
+      "unknowns": [
+        {
+          "question": "Which variables does OpenCode 2.5.1 need on Windows and behind a corporate proxy?",
+          "blocks": "The allow-list of the environment.",
+          "resolution": "Start the service with an empty environment in the Windows job, add what it needs one by one and record each reason."
+        },
+        {
+          "question": "Which other instruction parts does OpenCode 2.5.1 add to a session, for example from an MCP server?",
+          "blocks": "The list of known harmless parts.",
+          "resolution": "Record the parts of sessions with and without an approved MCP server on the synthetic service, and add only the observed forms."
+        }
+      ],
+      "constraints": [
+        "Without a restriction every result stays as it is. Keep the rules and gates of E-09.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "Connecting a production route, restricting a shared service, another runtime or a change of the approval store."
+      ],
+      "context_refs": [
+        "docs/reports.json#/E-09/01",
+        "runtime/README.md",
+        "runtime/opencode-restricted-session.ts",
+        "runtime/negotiation.ts",
+        "memory/packet.ts"
+      ],
+      "review_focus": "Look for a difference between the approved stage and the running service that no gate reports, and for a credential that reaches a process without being named.",
+      "verification_refs": ["docs/specs/security.json#/verification/5"],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "E"
     }
   ]
 }

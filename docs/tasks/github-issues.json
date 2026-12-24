@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "9f868ae3671be4adf42836af6dfaa520e9f33a9a7fd69e85bde2a02f03a4e812",
+  "contract_sha256": "20fe4e7145efe70ffbc2c9cffbabbc4868794fa5783015385f84d58393877ebb",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1499,6 +1499,29 @@
         "G-22:AC-10"
       ],
       "source_depends_on": ["G-06"]
+    },
+    {
+      "id": "E-13",
+      "title": "Harden restricted stages before a production route uses them",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-09"],
+      "number": 101,
+      "url": "https://github.com/oberemokis/tessera/issues/101",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-13:AC-01",
+        "E-13:AC-02",
+        "E-13:AC-03",
+        "E-13:AC-04",
+        "E-13:AC-05",
+        "E-13:AC-06",
+        "E-13:AC-07",
+        "E-13:AC-08",
+        "E-13:AC-09",
+        "E-13:AC-10"
+      ],
+      "source_depends_on": ["E-09"]
     }
   ]
 }

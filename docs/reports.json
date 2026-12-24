@@ -1811,5 +1811,54 @@
         }
       }
     }
+  },
+  "E-09": {
+    "01": {
+      "title": "Native settings within stage restrictions",
+      "revision": "f82991042b2e6b1187fd099a4057240ead6f503c",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1, the installed Orca application 1.4.310 and disposable PostgreSQL containers. The full check passed 2562 tests, 622 of them on PostgreSQL, with no failure. It skipped 8 tests that need a prepared environment. The five tests with the Orca application passed separately on the same code; only runtime/README.md changed after them. Live are the OpenCode services, their sessions, plugins and MCP servers, and the Orca terminal. The homes, settings and checkouts are synthetic, and the model behind OpenCode is a controlled endpoint. Lost access, changed settings and interruptions are injected. The settings of the machine were tested with paths in temporary directories, because a test must not write to the real places. The restricted routes were not run on Windows or Linux. No production route passes a restricted route yet, and a stage needs a service that Tessera starts for it; a shared service is refused. The fifth independent security review found no blocking problem and gave a warning. Its findings are documented limits here, and a follow-up task has to close them before a production route uses a restricted stage: another client can answer a waiting read once, and the session then completes although the access rule refused the read; localhost can name two services; the diagnosis does not list a settings file that sets only providers or compaction; and a cancellation needs a session history that the adapter can verify.",
+      "criteria": {
+        "E-09:AC-01": {
+          "result": "pass",
+          "observations": "On a service that Tessera started with its own settings, the assigned agent and model reviewed a file of the leased checkout and completed with the read tool as the only one offered. Synthetic personal, ancestor and worktree settings with other agents, plugins and servers were reported as isolated and were not loaded: no plugin and no server started. A server added in the second worktree during the run was diagnosed there, while the decision and the run of the first worktree stayed the same. Every settings file kept its bytes."
+        },
+        "E-09:AC-02": {
+          "result": "pass",
+          "observations": "A shared service was refused after one request for its process information. No session was created, no operation was saved, and neither a plugin, a server nor the model was called; opening the project afterwards showed that both would have started. After a session existed, a listed plugin, another model of the agent or a saved native grant stopped the prompt: zero prompts and zero model requests. So did a grant that appeared while the caller's own check ran, and settings that the running service had loaded before the file got its approved bytes back. The same call sent one prompt when the cause was gone. A replaced or changed service got no request that opens the project, for a lookup, submission, observation or reconciliation either. The same held for a service that was replaced while the submission waited for its claim, or while a session was being created. Settings of an organization that another client had saved in the running service stopped the next lookup before the project opened, and their server got no request."
+        },
+        "E-09:AC-03": {
+          "result": "pass",
+          "observations": "In the restricted session the model tried the same write with the write tool, the shell, a child agent and a tool of a plugin. No file appeared, no child session ran, and a following read of an approved file worked. On an unrestricted service all these calls wrote their file. A read of an environment file, of a link that leads outside the checkout and of a file beside unapproved instructions was rejected without its content reaching the model, after an approved read in the same session."
+        },
+        "E-09:AC-04": {
+          "result": "pass",
+          "observations": "A read of a controlled source waited until one approval of Tessera named its operation or snapshot and its exact input. The approval worked once. A second use, another selector, another account and another revision were denied without a request to the source. The access policy was judged before the approval and won, and a saved native grant stopped the submission although an approval existed. After a failure or an interruption between the check and the commit, neither the approval nor the grant was used, and after a reconnect the same approval led to exactly one read."
+        },
+        "E-09:AC-05": {
+          "result": "pass",
+          "observations": "The adapter compared the body that the service had loaded under a skill ID with the approved digest and refused another body, an unapproved skill and an approved skill that was missing, naming the control and its source without a body. A skill with the same ID in a conflicting directory was isolated on the dedicated service and blocked on a shared one. The role packet holds the approved body once: a body that the host already loads is listed by its digest, and one with another text blocks the packet."
+        },
+        "E-09:AC-06": {
+          "result": "pass",
+          "observations": "With another account behind the alias of a read-only source, observation, a further grant and a new submission all failed with a changed account. The model was not called, the source got no request, and the earlier result was withheld. With the original account back, the same result and provenance were returned without another read. Only the one approved read tool was offered to the model, so no tool that controls a pipeline was available. A changed or unnamed server blocked the stage at the gate."
+        },
+        "E-09:AC-07": {
+          "result": "pass",
+          "observations": "After a correction and a real compaction of the old session, the next attempt got a new session with the corrected payload and without the original one. The packet was rebuilt from the latest correction with the same native instructions. Their size counted against the budget, and overflow and conflicting texts were refused before any source was read. A prompt that another client added to the exclusive session left the outcome unknown."
+        },
+        "E-09:AC-08": {
+          "result": "pass",
+          "observations": "When the settings changed while a read was waiting, observation was denied, the request stayed unanswered and no content reached the model. With the settings restored, the same session completed with one prompt and two model calls. When the access rule changed between two reads, the first was answered and the second rejected. A stage that the gate refuses could still be cancelled, but only through the approved process and while the saved history of the session was valid. Saved native grants were refused at every gate that judges the session."
+        },
+        "E-09:AC-09": {
+          "result": "pass",
+          "observations": "The same profile was started from a plain terminal and from a terminal of Orca 1.4.310 with the same results. A plugin, a server, a hook setting or an external reference, added one at a time, was refused before the project opened, and the blocker named the control and its source. A shared service was refused with the settings around the checkout as the named source. With warming in the personal settings the approved stage made one model call and none during three intervals after it. Every host settings file kept its bytes."
+        },
+        "E-09:AC-10": {
+          "result": "pass",
+          "observations": "Allowed, denied and unproven routes of the real service and equivalent evidence of a controlled runtime led to identical decisions with the same shared rule. A refused stage created no session. When only the compiled settings changed, the OpenCode adapter supplied other evidence and the decision changed with it. The shared rule holds no name of a host, and it was run over every control and verdict."
+        }
+      }
+    }
   }
 }
