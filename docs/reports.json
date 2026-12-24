@@ -1893,5 +1893,34 @@
         }
       }
     }
+  },
+  "G-08": {
+    "01": {
+      "title": "Runs that start from an issue of a repository host",
+      "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0 and disposable PostgreSQL containers. The full check passed 2943 tests, 719 of them on PostgreSQL, with no failure. It skipped 8 tests that need a prepared environment. Live is one synthetic issue of a disposable private repository on api.github.com with API version 2022-11-28, read on 2026-12-24 through the adapter: the capture, the refusals, an edit between two pages, a conflicting comment and the withdrawal. The start, the decisions, the races and the terminal client ran against local HTTP servers with synthetic accounts and issues. The GitLab reader never met a real installation. An independent security review of the complete change passed with one low finding: a step that stops because the host of the issue is silent does not save that the approval was withdrawn meanwhile. Known limits: an edit between the last comparison and the commit of an approval passes, one step can still go out right after the access ended, and the text of an issue does not reach the prompt of the agent by itself, because the host adapter owns the prompt. The text is stored as it was written for the life of the run, also a secret that somebody pasted into it. A GitLab project that shows its issues to members only is not recognized. A web link is not accepted as the reference of an issue.",
+      "criteria": {
+        "G-08:AC-01": {
+          "result": "pass",
+          "observations": "A live issue of a disposable private GitHub repository and issue 7 of a controlled GitLab server were captured with the same local number. Each record names its installation, the repository ID, the kind, the ID of the issue and its link, so the equal numbers stay apart. It holds the title, the description, the labels, the state and every comment as statements, each with the digest of its record, its line and its link. Several pages of comments were joined, and a repeated, missing or additional comment refused the capture. The live issue endpoint answered for a pull request with the same number range, and that answer was refused. An account without access, an unknown alias and a withdrawn permission were refused, live and controlled, and so was a grant for another alias on the controlled servers. System notes of GitLab are left out. A confidential issue, a confidential task and an issue with an internal note were refused with the same answer as a missing number, so nobody learns that they exist. The GitLab reader was checked only against the controlled server, and its route stays disabled."
+        },
+        "G-08:AC-02": {
+          "result": "pass",
+          "observations": "Over HTTP and the terminal client a start named the issue and carried the request ID of the client. One transaction stored the run, the captured issue with its version, the actor, the request and the launched profile. The lookup by issue listed the runs in the order of their creation, and the lookup by run returned the source with the brief. Both asked the host for the present access of the caller first, and the list left out every run whose status the caller may not read. The plan of the run named the installation, the repository, the number and the version of the issue without its text. A start with a new request ID from the same issue gave a second run. Starts without an issue kept their digest and stored no source. A refused capture, for a pull request, an unknown alias, an account without access, an unreachable host and a server without issue support, stored neither a run nor a command."
+        },
+        "G-08:AC-03": {
+          "result": "pass",
+          "observations": "Two clients raced with the same request. One run, one source and one receipt remained, and both got that receipt. The answer to a start was lost and the server restarted. The repetition returned the first receipt, also after the issue had been edited in between, and the stored source did not change. The same request ID with another issue was refused. Another user could not get the receipt, and neither could the same user without access to the repository."
+        },
+        "G-08:AC-04": {
+          "result": "pass",
+          "observations": "An edit between two pages restarted the capture once, live as well, and an issue that kept changing was refused. After an edited title or a contradicting comment, live and controlled, the comparison reported the stored issue as changed. The approval was refused with the reason source, stored no command and left the citations as they were. An open question, two conflicting statements and a comment without a review by the host blocked an approval in the same way until the host supplied a review of that version. The approval saved the version that it accepted, and a source that was replaced afterwards stopped the run. Resume, reject, pause and cancel stay possible, because they accept no content. While the host did not answer, approve and resume were refused as unavailable. Instructions and links in the title, the description and a comment stayed quoted text, and nothing followed them."
+        },
+        "G-08:AC-05": {
+          "result": "pass",
+          "observations": "Access ended after the capture. The source, the list of runs, the approval and the resume were refused without a text of the issue, and before the agent got a workspace, a session or work the step was blocked. The approval, the resume and the handoff were refused as well after the issue became confidential and after its alias left the configuration. The plan showed the issue as withheld to a caller without access. The audit recorded each refused handoff once. A running session could still be observed and stopped. The host gave no request other than GET over the whole flow, so nothing was published and the issue was not changed. The stored association remained, and the source was readable again after the access came back. The audit names the actor, the run and the decision, without the title, a text or the link."
+        }
+      }
+    }
   }
 }

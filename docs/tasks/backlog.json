@@ -7404,7 +7404,45 @@
         "docs/specs/mcp.json#/verification/2",
         "docs/specs/tools.json#/verification/1"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-08:AC-01",
+          "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+          "result": "pass",
+          "check": "Capture issue 7 on both hosts, read several pages, then ask for a pull request, another repository, an unknown alias and an account without access.",
+          "artifact": "docs/reports.json#/G-08/01"
+        },
+        {
+          "acceptance_id": "G-08:AC-02",
+          "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+          "result": "pass",
+          "check": "Start over HTTP and the terminal client, look up the runs of the issue and the source of the run, start again with a new request and without an issue.",
+          "artifact": "docs/reports.json#/G-08/01"
+        },
+        {
+          "acceptance_id": "G-08:AC-03",
+          "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+          "result": "pass",
+          "check": "Race two clients, lose an answer, restart and repeat with an unchanged and an edited issue, then reuse the request with another issue and as another user.",
+          "artifact": "docs/reports.json#/G-08/01"
+        },
+        {
+          "acceptance_id": "G-08:AC-04",
+          "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+          "result": "pass",
+          "check": "Edit between pages and after the capture, add a contradicting comment, leave a question, a conflict and a comment open, and stop the host.",
+          "artifact": "docs/reports.json#/G-08/01"
+        },
+        {
+          "acceptance_id": "G-08:AC-05",
+          "revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
+          "result": "pass",
+          "check": "Withdraw access after the capture, read, decide and advance the run, count the requests by method and read the audit.",
+          "artifact": "docs/reports.json#/G-08/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-08/01",
+      "verified_revision": "b41acab08ef33fcacb24cdeb81093a0cf583b8f3",
       "scope": "proposal",
       "area": "G"
     },
