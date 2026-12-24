@@ -9646,6 +9646,95 @@
       "area": "G"
     },
     {
+      "id": "G-23",
+      "title": "Close the review findings on runs from issues before a production host registers them",
+      "depends_on": ["G-08"],
+      "role": "implementer",
+      "problem": "The final security review of G-08 passed, but left gaps that matter once a production host registers issues. A silent issue host keeps the withdrawal of an approval from being saved. An approval records the version of the issue and not the stored record. Captured text stays for the life of the run, also a secret that somebody pasted, and the terminal prints it unescaped.",
+      "goal": "Save every withdrawal, bind an approval to the exact stored record, and let an authorized person remove or safely read captured issue text.",
+      "rationale": "No production host registers issues yet. These gaps are cheaper to close before real issue text and real approvers meet.",
+      "outputs": [
+        "guided.ts",
+        "local-api.ts",
+        "local-issues.test.ts",
+        "local-cli.test.ts",
+        "local-views.ts",
+        "api/cli.ts",
+        "api/README.md",
+        "state/migrations.ts",
+        "state/postgres-commands.ts",
+        "state/postgres-issues.ts",
+        "state/postgres-issues.test.ts",
+        "state/postgres.test.ts",
+        "docs/reports.json#/G-23"
+      ],
+      "acceptance": [
+        "Approve a run from an issue, withdraw the authority of the approver while the issue host is silent and run one step. Restore the authority and the host. Refuse the next step until a new approval, exactly like a run without an issue.",
+        "Replace the stored record of an approved run by another one that keeps the version label. Refuse the source, the resume and the next handoff, and keep a run whose record did not change working.",
+        "End the access to the issue between the transaction of a start and the release of its receipt. Withhold the receipt, keep the run and return the receipt after the access is back.",
+        "Put escape sequences, C1 controls and marks that change the reading direction into the title, the description and a comment. Print them in the terminal client in a visible escaped form, and keep the original text in the machine-readable answer.",
+        "Remove the captured text of a run on an authorized request with a recorded reason. Keep the association, the digests and the audit, refuse the source afterwards and block an approval that would rely on it. Refuse the same request to a caller without the grant."
+      ],
+      "acceptance_ids": ["G-23:AC-01", "G-23:AC-02", "G-23:AC-03", "G-23:AC-04", "G-23:AC-05"],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and the controlled issue servers of G-08 with synthetic accounts, issues and a synthetic secret."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "A handoff asks the issue host before it rechecks the approval. When the host does not answer, the step stops before the withdrawal is saved.",
+          "source_ref": "guided.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "An approval stores the content version of the issue. The digest of the stored record is not part of the approval.",
+          "source_ref": "state/postgres-commands.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Keep a durable, access-controlled history of authorization decisions, approval requests and their outcomes, including denials and revocations. Recovery must not depend on diagnostic logs.",
+          "source_ref": "docs/specs/security.json#/requirements/audit"
+        }
+      ],
+      "assumptions": [
+        "The owner decides how long captured text is kept. The removal on request does not depend on that period."
+      ],
+      "unknowns": [
+        {
+          "question": "How long may captured issue text stay after a run has ended?",
+          "blocks": "Removing text automatically.",
+          "resolution": "Ask the owner. Until then remove text only on an authorized request."
+        }
+      ],
+      "constraints": [
+        "Keep the answers, the audit events and the order of the checks of G-08 for every other case. Backups can still hold removed text: say so in the recovery guide.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A live GitLab route, web links as references, detecting secrets in issue text and changes to the issue at its host."
+      ],
+      "context_refs": [
+        "docs/reports.json#/G-08/01",
+        "guided.ts",
+        "local-api.ts",
+        "state/postgres-issues.ts",
+        "state/recovery.md"
+      ],
+      "review_focus": "Try to continue a run on a withdrawn approval or on a record that nobody approved. Check that removed text cannot be read through any interface and that a refusal does not tell a foreign caller about the run.",
+      "verification_refs": [
+        "docs/specs/security.json#/verification/1",
+        "docs/specs/mcp.json#/verification/2"
+      ],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
       "id": "E-13",
       "title": "Harden restricted stages before a production route uses them",
       "depends_on": ["E-09"],

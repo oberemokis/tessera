@@ -162,6 +162,7 @@ those checks on a live installation once access is available.
 - [G-20](https://github.com/oberemokis/tessera/issues/95) Verify the shared Git hosting operations on a live GitLab installation (proposal)
 - [G-21](https://github.com/oberemokis/tessera/issues/99) Close the review findings on host writes before a real host adapter uses them (proposal)
 - [G-22](https://github.com/oberemokis/tessera/issues/100) Prove what a required check tested and bound untrusted text in change inspections (proposal)
+- [G-23](https://github.com/oberemokis/tessera/issues/103) Close the review findings on runs from issues before a production host registers them (proposal)
 
 ## H. [Research and evaluation](https://github.com/oberemokis/tessera/milestone/8)
 
