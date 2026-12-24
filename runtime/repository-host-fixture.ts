@@ -126,7 +126,26 @@ export type ReceivedRequest = {
     | string
     /** The request named no version in a header. */
     | null;
+
+  /** Receive the media type of the body, or null when the request named none. */
+  readonly contentType:
+    /** The request named this type. */
+    | string
+    /** The request named no type. */
+    | null;
+
+  /** Receive the complete body as text. It is empty for a request without a body. */
+  readonly body: string;
 };
+
+/** Name the methods that change something at a host. */
+export type WriteMethod =
+  /** Create a resource. */
+  | "POST"
+  /** Change some fields of a resource. */
+  | "PATCH"
+  /** Replace a resource. */
+  | "PUT";
 
 /** Read one header, treating a repeated header as its joined values. */
 function headerValue({ headers }: IncomingMessage, name: string) {
@@ -148,14 +167,16 @@ function requestedVersion(request: IncomingMessage) {
   return null;
 }
 
-/** Record a request before it is answered. */
-function receivedRequest(request: IncomingMessage): ReceivedRequest {
+/** Record a request with its complete body before it is answered. */
+function receivedRequest(request: IncomingMessage, body: string): ReceivedRequest {
   return {
     method: request.method ?? "",
     path: request.url ?? "",
     authorization: headerValue(request, "authorization"),
     privateToken: headerValue(request, "private-token"),
     version: requestedVersion(request),
+    contentType: headerValue(request, "content-type"),
+    body,
   };
 }
 
@@ -383,11 +404,20 @@ function send(response: ServerResponse, { status, headers, body }: Answer) {
 function requestRecorder(identities: Identities) {
   const requests: ReceivedRequest[] = [];
 
-  const replies = new Map<string, () => Answer>();
+  const replies = new Map<string, (request: ReceivedRequest) => Answer>();
 
-  /** Compute the answer when a request arrives, so that a test can change state in between. */
+  /** Compute the answer when a read arrives, so that a test can change state in between. */
   function answerWith(route: string, reply: () => Answer) {
-    replies.set(apiPath + route, reply);
+    replies.set(`GET ${apiPath}${route}`, reply);
+  }
+
+  /** Compute the answer to a write from the request. A write without an answer is not found. */
+  function answerWrite(
+    method: WriteMethod,
+    route: string,
+    reply: (request: ReceivedRequest) => Answer,
+  ) {
+    replies.set(`${method} ${apiPath}${route}`, reply);
   }
 
   /** Fix the answer to every later request for a route below the API root. */
@@ -404,20 +434,35 @@ function requestRecorder(identities: Identities) {
     answer(route, reply);
   }
 
-  /** Log every request, including one for a route without an answer. */
+  /** Log every complete request, including one for a route without an answer. */
   function receive(request: IncomingMessage, response: ServerResponse) {
-    const received = receivedRequest(request);
+    const chunks: Buffer[] = [];
 
-    requests.push(received);
+    /** Keep one part of the body. */
+    function keepChunk(chunk: Buffer) {
+      chunks.push(chunk);
+    }
 
-    const reply = replies.get(received.path) ?? missingRoute;
+    /** Log the request and answer it once its body is complete. */
+    function answerRequest() {
+      const received = receivedRequest(request, Buffer.concat(chunks).toString("utf8"));
 
-    send(response, reply());
+      requests.push(received);
+
+      const reply = replies.get(`${received.method} ${received.path}`) ?? missingRoute;
+
+      send(response, reply(received));
+    }
+
+    request.on("data", keepChunk);
+
+    request.on("end", answerRequest);
   }
 
   return {
     answer,
     answerWith,
+    answerWrite,
     receive,
 
     /** Copy the log, so that a later request does not change an earlier result. */

@@ -23,10 +23,17 @@ import {
   repositoryMeasures,
   repositoryUsage,
   useSavedCredential,
+  writeWithSaved,
+  type RepositoryCaller,
   type RepositoryHost,
   type RepositoryLookup,
   type RepositoryProvider,
+  type RepositoryRefusal,
+  type RepositoryWork,
   type SavedCredential,
+  type VerifiedWrite,
+  type WriteAnswer,
+  type WriteRequest,
 } from "./repository-host.ts";
 import {
   controlledRepository,
@@ -2694,10 +2701,63 @@ const credentialFaults: CredentialFault[] = [
   },
 ];
 
-it.live.each(credentialFaults)(
-  "keep the credential from the work for $name",
+/** Name one function that runs work against a saved target. */
+type SavedUse = {
+  /** Name the function in test titles. */
+  readonly operation: string;
+
+  /** Run the work through the function. */
+  readonly use: (
+    host: RepositoryHost,
+    saved: unknown,
+    caller: ReturnType<typeof callerFor>,
+    work: () => Effect.Effect<string>,
+  ) => Effect.Effect<string, RepositoryRefusal>;
+};
+
+/** Run the work through the function that writes. */
+function useForWrite(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: ReturnType<typeof callerFor>,
+  work: () => Effect.Effect<string>,
+) {
+  return writeWithSaved(host, saved, caller, githubWork(work));
+}
+
+const savedUses: SavedUse[] = [
+  {
+    operation: "useSavedCredential",
+    use: useSavedCredential,
+  },
+  {
+    operation: "writeWithSaved",
+    use: useForWrite,
+  },
+];
+
+/** Pair every difference with every function that must refuse it. */
+function credentialCases() {
+  return savedUses.flatMap(
+    /** Repeat all differences for one function. */
+    function casesOf(savedUse) {
+      return credentialFaults.map(
+        /** Join one difference with the function. */
+        function caseOf(fault) {
+          return {
+            ...fault,
+            ...savedUse,
+          };
+        },
+      );
+    },
+  );
+}
+
+it.live.each(credentialCases())(
+  "keep the work of $operation from running for $name",
   /** The unchanged world runs the work, and the one difference refuses it as confirmation does. */
-  function refuseCredential({ spoil, expected }) {
+  function refuseCredential({ spoil, expected, use }) {
     return onServers(
       Effect.fn(
         /** Compare the refusal with the one of a confirmation of the same record. */
@@ -2710,7 +2770,7 @@ it.live.each(credentialFaults)(
 
           const control = countedWork();
 
-          yield* accepted(useSavedCredential(host, saved, caller, control.work));
+          yield* accepted(use(host, saved, caller, control.work));
 
           const spoiled = spoil(
             {
@@ -2726,9 +2786,7 @@ it.live.each(credentialFaults)(
 
           const refusal = countedWork();
 
-          const used = yield* Effect.result(
-            useSavedCredential(spoiled.host, spoiled.saved, caller, refusal.work),
-          );
+          const used = yield* Effect.result(use(spoiled.host, spoiled.saved, caller, refusal.work));
 
           expectRefusal(used, expected);
 
@@ -2840,6 +2898,842 @@ it.live(
         );
 
         expectEqual(token, syntheticToken(firstSite.instance));
+
+        expectWithout(shown, [token]);
+      },
+    ),
+  ),
+);
+
+/** Wrap the work of a write in the GitHub wire format. */
+function githubWork<A>(run: RepositoryWork<A>["run"]): RepositoryWork<A> {
+  return {
+    provider: "github",
+    run,
+  };
+}
+
+const sampleWrite: WriteRequest = {
+  method: "POST",
+  segments: ["repos", "acme", "widgets", "pulls"],
+  body: {
+    title: "Add a widget",
+  },
+};
+
+const sampleWriteRoute = "/repos/acme/widgets/pulls";
+
+const acceptedWrite: WriteAnswer = {
+  outcome: "accepted",
+  body: {
+    number: 7,
+  },
+};
+
+/** Report a created pull request. */
+function createdPull(): Answer {
+  return {
+    status: 201,
+    headers: {},
+    body: {
+      number: 7,
+    },
+  };
+}
+
+/** Verify the repository of one site and return the record to save. */
+function savedTarget(host: RepositoryHost, site: typeof firstSite = firstSite) {
+  const reference: RepositoryReference = {
+    kind: "alias",
+    alias: site.alias,
+  };
+
+  return accepted(lookupRepository(host, lookupOf(reference, site.alias)));
+}
+
+/** Detect a request that can change something. */
+function isWrite({ method }: ReceivedRequest) {
+  return method !== "GET";
+}
+
+/** Read the writes that one server received. */
+function writesAt(server: Servers["first"]) {
+  return server.requests().filter(isWrite);
+}
+
+/** Run one write of a saved GitHub target and return its answer. */
+function writeOnce(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller = callerFor(firstSite.alias),
+) {
+  /** Send the sample write. */
+  function send({ api }: VerifiedWrite) {
+    return api.write(sampleWrite);
+  }
+
+  return writeWithSaved(host, saved, caller, githubWork(send));
+}
+
+/** Describe one write in one wire format. */
+type WriteForm = {
+  /** Name the write in test titles. */
+  readonly name: string;
+
+  /** Select the installation. */
+  readonly site: typeof firstSite;
+
+  /** Name the provider of the work. */
+  readonly provider: string;
+
+  /** Select the server of the installation. */
+  readonly select: (servers: Servers) => Servers["first"];
+
+  /** Supply the write. */
+  readonly request: WriteRequest;
+
+  /** Name the encoded route below the API root. */
+  readonly route: string;
+
+  /** Receive the authorization header. */
+  readonly authorization: string | null;
+
+  /** Receive the private token header. */
+  readonly privateToken: string | null;
+
+  /** Receive the version header. */
+  readonly version: string | null;
+};
+
+const githubWriteForm = {
+  site: firstSite,
+  provider: "github",
+  /** Select the first server. */
+  select: (servers: Servers) => servers.first,
+  authorization: `Bearer ${syntheticToken(firstSite.instance)}`,
+  privateToken: null,
+  version: "2022-11-28",
+};
+
+const writeForms: WriteForm[] = [
+  {
+    ...githubWriteForm,
+    name: "a POST to GitHub",
+    request: {
+      method: "POST",
+      segments: ["repos", "acme", "widgets", "branches", "feature/x"],
+      body: {
+        title: "Add a widget",
+        draft: true,
+      },
+    },
+    route: "/repos/acme/widgets/branches/feature%2Fx",
+  },
+  {
+    ...githubWriteForm,
+    name: "a PATCH to GitHub",
+    request: {
+      method: "PATCH",
+      segments: ["repos", "acme", "widgets", "branches", "feature/x"],
+      body: {
+        body: "Line one\nLine two",
+      },
+    },
+    route: "/repos/acme/widgets/branches/feature%2Fx",
+  },
+  {
+    name: "a PUT to GitLab",
+    site: secondSite,
+    provider: "gitlab",
+    /** Select the second server. */
+    select: (servers) => servers.second,
+    request: {
+      method: "PUT",
+      segments: ["projects", "acme/widgets", "merge_requests", "7"],
+      body: {
+        title: "Add a widget",
+        target_project_id: 201,
+      },
+    },
+    route: "/projects/acme%2Fwidgets/merge_requests/7",
+    authorization: null,
+    privateToken: syntheticToken(secondSite.instance),
+    version: null,
+  },
+];
+
+it.live.each(writeForms)(
+  "send exactly one request with the token of its installation for $name",
+  /** The host receives the encoded path, the JSON body and the headers of a read. */
+  function sendExactWrite(form) {
+    return onServers(
+      Effect.fn(
+        /** Write once, then compare the whole request that arrived. */
+        function* writeExactly(servers) {
+          const host = servers.host();
+
+          const saved = yield* savedTarget(host, form.site);
+
+          const server = form.select(servers);
+
+          server.answerWrite(form.request.method, form.route, createdPull);
+
+          /** Send the write of the form. */
+          function send({ api }: VerifiedWrite) {
+            return api.write(form.request);
+          }
+
+          const answer = yield* accepted(
+            writeWithSaved(host, saved, callerFor(form.site.alias), {
+              provider: form.provider,
+              run: send,
+            }),
+          );
+
+          expectEqual(answer, acceptedWrite);
+
+          expectEqual(writesAt(server).map(withParsedBody), [
+            {
+              method: form.request.method,
+              path: `/custom/api${form.route}`,
+              authorization: form.authorization,
+              privateToken: form.privateToken,
+              version: form.version,
+              contentType: "application/json",
+              body: form.request.body,
+            },
+          ]);
+
+          expectEqual(servers.unapproved.requests(), []);
+        },
+      ),
+    )();
+  },
+);
+
+/** Read the JSON of a received body, so that its spacing does not matter. */
+function withParsedBody(request: ReceivedRequest) {
+  const body: unknown = JSON.parse(request.body);
+
+  return {
+    ...request,
+    body,
+  };
+}
+
+/** Describe one answer of the host to a write and what it proves. */
+type WriteReply = {
+  /** Name the answer in test titles. */
+  readonly name: string;
+
+  /** Build the answer. */
+  readonly reply: (servers: Servers) => Answer;
+
+  /** Receive what the work learns. */
+  readonly expected: WriteAnswer;
+};
+
+/** Describe an answer that reports success with a pull request. */
+function acceptedReply(status: number): WriteReply {
+  return {
+    name: `status ${status} with JSON`,
+    /** Answer with the pull request. */
+    reply: () => ({
+      status,
+      headers: {},
+      body: {
+        number: 7,
+      },
+    }),
+    expected: acceptedWrite,
+  };
+}
+
+/** Describe an answer that proves that nothing changed. */
+function rejectedReply(status: number): WriteReply {
+  return {
+    name: `status ${status}`,
+    /** Refuse the request. */
+    reply: () => statusOnly(status),
+    expected: {
+      outcome: "rejected",
+      status,
+    },
+  };
+}
+
+/** Describe an answer that proves neither result. */
+function unknownReply(name: string, reply: WriteReply["reply"]): WriteReply {
+  return {
+    name,
+    reply,
+    expected: {
+      outcome: "unknown",
+    },
+  };
+}
+
+/** Describe a bare status that proves neither result. */
+function unknownStatus(status: number): WriteReply {
+  /** Answer with the status alone. */
+  function reply() {
+    return statusOnly(status);
+  }
+
+  return unknownReply(`status ${status}`, reply);
+}
+
+/** Describe a redirect to the server that nobody approved. */
+function redirectedReply(status: number): WriteReply {
+  /** Point at the unapproved server. */
+  function reply(servers: Servers) {
+    return redirect(servers.unapproved.apiRoot + sampleWriteRoute, status);
+  }
+
+  return unknownReply(`a redirect with status ${status}`, reply);
+}
+
+/** Describe a successful status whose body cannot be used. */
+function unusableBodyReply(name: string, body: unknown): WriteReply {
+  /** Report success with the body. */
+  function reply() {
+    return success(body);
+  }
+
+  return unknownReply(name, reply);
+}
+
+const writeReplies: WriteReply[] = [
+  acceptedReply(200),
+  acceptedReply(201),
+  rejectedReply(400),
+  rejectedReply(401),
+  rejectedReply(403),
+  rejectedReply(404),
+  rejectedReply(409),
+  rejectedReply(422),
+  rejectedReply(429),
+  unknownStatus(202),
+  unknownStatus(204),
+  redirectedReply(301),
+  redirectedReply(307),
+  unknownStatus(408),
+  unknownStatus(500),
+  unknownStatus(502),
+  unknownStatus(503),
+  unusableBodyReply("status 200 without JSON", "no JSON"),
+  unusableBodyReply("status 200 with an empty body", ""),
+  unusableBodyReply("status 200 with a body over 5 MiB", {
+    padding: "x".repeat(5 * 1024 * 1024),
+  }),
+];
+
+it.live.each(writeReplies)(
+  "report what $name proves after one request",
+  /** Every answer of a sent request is a value, and nothing is sent again. */
+  function classifyWriteReply({ reply, expected }) {
+    return onServers(
+      Effect.fn(
+        /** Answer the write, then compare the answer and the requests. */
+        function* answerOneWrite(servers) {
+          const host = servers.host();
+
+          const saved = yield* savedTarget(host);
+
+          /** Build the answer for these servers. */
+          function answerCase() {
+            return reply(servers);
+          }
+
+          servers.first.answerWrite("POST", sampleWriteRoute, answerCase);
+
+          const answer = yield* accepted(writeOnce(host, saved));
+
+          expectEqual(answer, expected);
+
+          expectEqual(writesAt(servers.first).length, 1);
+
+          expectEqual(servers.unapproved.requests(), []);
+        },
+      ),
+    )();
+  },
+);
+
+/** Deliver a request to its host, then lose the connection. */
+async function deliverThenBreak(delivery: Promise<Response>): Promise<Response> {
+  await delivery;
+
+  throw Error("synthetic broken connection");
+}
+
+/** Lose the connection of every write after the host received it. */
+function breakingWrites(host: RepositoryHost): RepositoryHost {
+  const fetch = new Proxy(host.fetch, {
+    /** Pass reads through and break writes. */
+    apply(target, self, parameters: [URL, RequestInit]) {
+      const delivery: Promise<Response> = Reflect.apply(target, self, parameters);
+
+      return parameters[1].method === "GET" ? delivery : deliverThenBreak(delivery);
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+it.live(
+  "report an unknown write when the connection breaks after delivery",
+  onServers(
+    Effect.fn(
+      /** The sound connection is accepted, and the broken one proves nothing. */
+      function* breakConnection(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        expectEqual(yield* accepted(writeOnce(host, saved)), acceptedWrite);
+
+        const answer = yield* accepted(writeOnce(breakingWrites(host), saved));
+
+        expectEqual(answer, {
+          outcome: "unknown",
+        });
+
+        expectEqual(writesAt(servers.first).length, 2);
+      },
+    ),
+  ),
+);
+
+/** Deliver a request, report the delivery and never pass on the answer. */
+async function deliverThenStall(
+  delivery: Promise<Response>,
+  delivered: Deferred.Deferred<void>,
+): Promise<Response> {
+  await delivery;
+
+  Effect.runSync(Deferred.succeed(delivered, undefined));
+
+  return new Promise<Response>(
+    /** Neither resolve nor reject. */
+    function keepPending() {},
+  );
+}
+
+/** Withhold the answer to every write after the host received it. */
+function stallingWrites(host: RepositoryHost, delivered: Deferred.Deferred<void>): RepositoryHost {
+  const fetch = new Proxy(host.fetch, {
+    /** Pass reads through and stall writes. */
+    apply(target, self, parameters: [URL, RequestInit]) {
+      const delivery: Promise<Response> = Reflect.apply(target, self, parameters);
+
+      return parameters[1].method === "GET" ? delivery : deliverThenStall(delivery, delivered);
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+it.effect(
+  "report an unknown write when the answer takes longer than 30 seconds",
+  onServers(
+    Effect.fn(
+      /** The prompt host is accepted, and the silent one is awaited until the deadline. */
+      function* expireSilentWrite(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        expectEqual(yield* accepted(writeOnce(host, saved)), acceptedWrite);
+
+        const delivered = yield* Deferred.make<void>();
+
+        const writing = yield* accepted(writeOnce(stallingWrites(host, delivered), saved)).pipe(
+          Effect.forkChild,
+        );
+
+        yield* Deferred.await(delivered);
+
+        yield* TestClock.adjust("29 seconds");
+
+        expectEqual(writing.pollUnsafe(), undefined);
+
+        yield* TestClock.adjust("1 second");
+
+        expectEqual(yield* Fiber.join(writing), {
+          outcome: "unknown",
+        });
+
+        expectEqual(writesAt(servers.first).length, 2);
+      },
+    ),
+  ),
+);
+
+/** Act, then try the write and keep its outcome as a value. */
+function attemptingAfter(act: () => void, request: WriteRequest = sampleWrite) {
+  /** Read once, act and try to write. */
+  return function run({ api }: VerifiedWrite) {
+    return api
+      .get(["repos", "acme", "widgets"])
+      .pipe(Effect.andThen(Effect.sync(act)), Effect.andThen(Effect.result(api.write(request))));
+  };
+}
+
+/** Identify a caller of the first repository whose grant can end. */
+function revocableCaller() {
+  const grant = revocableGrant();
+
+  return {
+    caller: {
+      ...callerFor(firstSite.alias),
+      facts: grant.facts,
+    },
+    revoke: grant.revoke,
+  };
+}
+
+it.live(
+  "send no write when access ends before it",
+  onServers(
+    Effect.fn(
+      /** The granted work writes, and the revoked one is denied although it handles the failure. */
+      function* revokeBeforeWrite(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        const { caller, revoke } = revocableCaller();
+
+        const control = githubWork(attemptingAfter(keepGrant));
+
+        yield* accepted(writeWithSaved(host, saved, caller, control));
+
+        const revoking = githubWork(attemptingAfter(revoke));
+
+        yield* refused(writeWithSaved(host, saved, caller, revoking), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual(writesAt(servers.first).length, 1);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "hand the answer to the work but withhold the result when access ends during the write",
+  onServers(
+    Effect.fn(
+      /** The work keeps the accepted answer, and the caller receives only the denial. */
+      function* revokeDuringWrite(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        const { caller, revoke } = revocableCaller();
+
+        const kept: WriteAnswer[] = [];
+
+        /** Keep the answer in a value of the test. */
+        function keep(answer: WriteAnswer) {
+          /** Append the answer. */
+          function append() {
+            kept.push(answer);
+          }
+
+          return Effect.sync(append);
+        }
+
+        /** Write and keep the answer. */
+        function send({ api }: VerifiedWrite) {
+          return api.write(sampleWrite).pipe(Effect.tap(keep));
+        }
+
+        yield* accepted(writeWithSaved(host, saved, caller, githubWork(send)));
+
+        /** Withdraw the grant, then report success. */
+        function revokeThenAccept() {
+          revoke();
+
+          return createdPull();
+        }
+
+        servers.first.answerWrite("POST", sampleWriteRoute, revokeThenAccept);
+
+        yield* refused(writeWithSaved(host, saved, caller, githubWork(send)), {
+          _tag: "AccessDenied",
+        });
+
+        expectEqual(kept, [acceptedWrite, acceptedWrite]);
+
+        expectEqual(writesAt(servers.first).length, 2);
+      },
+    ),
+  ),
+);
+
+/** Describe one fault that stops a write before it is sent. */
+type UnsentFault = {
+  /** Name the fault. */
+  readonly name: string;
+
+  /** Change the environment of the sending process between the read and the write. */
+  readonly spoil: (environment: Record<string, string>) => void;
+
+  /** Supply the write. */
+  readonly request: WriteRequest;
+
+  /** Receive the fields of the failure that the work sees. */
+  readonly expected: object;
+};
+
+/** Leave the environment as it is. */
+function keepEnvironment() {}
+
+const unsentFaults: UnsentFault[] = [
+  {
+    name: "a proxy that appears between a read and the write",
+    /** Set a proxy. */
+    spoil(environment) {
+      environment["HTTPS_PROXY"] = "http://proxy.example.test:8080";
+    },
+    request: sampleWrite,
+    expected: unsafeTransport,
+  },
+  {
+    name: "a segment that leaves its level",
+    spoil: keepEnvironment,
+    request: {
+      ...sampleWrite,
+      segments: ["repos", "acme", "widgets", "..", "pulls"],
+    },
+    expected: {
+      _tag: "RepositoryFailure",
+      reason: "InvalidReport",
+    },
+  },
+];
+
+it.live.each(unsentFaults)(
+  "send nothing and hand the work a failure for $name",
+  /** The same run without the fault writes, and the fault stops the write. */
+  function refuseUnsentWrite({ spoil, request, expected }) {
+    return onServers(
+      Effect.fn(
+        /** Write once without the fault, then try with it. */
+        function* spoilWrite(servers) {
+          const environment: Record<string, string> = {};
+
+          const host = {
+            ...servers.host(),
+            environment,
+          };
+
+          const saved = yield* savedTarget(host);
+
+          const caller = callerFor(firstSite.alias);
+
+          servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+          const control = githubWork(attemptingAfter(keepGrant));
+
+          const sound = yield* accepted(writeWithSaved(host, saved, caller, control));
+
+          expectEqual(expectAccepted(sound), acceptedWrite);
+
+          /** Introduce the fault. */
+          function act() {
+            spoil(environment);
+          }
+
+          const faulty = githubWork(attemptingAfter(act, request));
+
+          const observed = yield* accepted(writeWithSaved(host, saved, caller, faulty));
+
+          expectRefusal(observed, expected);
+
+          expectEqual(writesAt(servers.first).length, 1);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "send no write after the reads used up the call limit",
+  onServers(
+    Effect.fn(
+      /** A limit with one call for the write succeeds, and one call less stops the write. */
+      function* exhaustBeforeWrite(servers) {
+        const { host, sent } = counted(servers.host());
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        const work = githubWork(attemptingAfter(keepGrant));
+
+        const before = sent();
+
+        yield* accepted(writeWithSaved(host, saved, callerFor(firstSite.alias), work));
+
+        const calls = sent() - before;
+
+        /** Limit the calls of one run. */
+        function limited(limit: number) {
+          return {
+            ...callerFor(firstSite.alias),
+            budget: budgetOf({
+              calls: limit,
+            }),
+          };
+        }
+
+        const enough = yield* accepted(writeWithSaved(host, saved, limited(calls), work));
+
+        expectEqual(expectAccepted(enough), acceptedWrite);
+
+        const short = yield* accepted(writeWithSaved(host, saved, limited(calls - 1), work));
+
+        expectRefusal(short, {
+          _tag: "RepositoryFailure",
+          reason: "Exhausted",
+        });
+
+        expectEqual(writesAt(servers.first).length, 2);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "refuse a second write of a run but keep reading",
+  onServers(
+    Effect.fn(
+      /** The first write arrives, the second is exhausted and a later read works. */
+      function* writeTwice(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        /** Write twice, then read. */
+        function run({ api }: VerifiedWrite) {
+          return Effect.gen(
+            /** Keep the outcome of each step. */
+            function* writeAndRead() {
+              const first = yield* api.write(sampleWrite);
+
+              const second = yield* Effect.result(api.write(sampleWrite));
+
+              const { body } = yield* api.get(["repos", "acme", "widgets"]);
+
+              return {
+                first,
+                second,
+                body,
+              };
+            },
+          );
+        }
+
+        const { first, second, body } = yield* accepted(
+          writeWithSaved(host, saved, callerFor(firstSite.alias), githubWork(run)),
+        );
+
+        expectEqual(first, acceptedWrite);
+
+        expectRefusal(second, {
+          _tag: "RepositoryFailure",
+          reason: "Exhausted",
+        });
+
+        expectFields(body, {
+          id: 101,
+        });
+
+        expectEqual(writesAt(servers.first).length, 1);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "refuse work for another provider without running it",
+  onServers(
+    Effect.fn(
+      /** The bound provider runs the work, and another one is misconfigured. */
+      function* bindOtherProvider(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        const caller = callerFor(firstSite.alias);
+
+        const control = countedWork();
+
+        yield* accepted(writeWithSaved(host, saved, caller, githubWork(control.work)));
+
+        const other = countedWork();
+
+        yield* refused(
+          writeWithSaved(host, saved, caller, {
+            provider: "gitlab",
+            run: other.work,
+          }),
+          misconfigured,
+        );
+
+        expectEqual([control.runs(), other.runs()], [1, 0]);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "keep the token out of the inspected form of what a writing work receives",
+  onServers(
+    Effect.fn(
+      /** The write carries the real token, and inspecting the input does not show it. */
+      function* inspectWriteInput(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        const token = syntheticToken(firstSite.instance);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        /** Inspect the input, then write with it. */
+        function run(verified: VerifiedWrite) {
+          const shown = inspect(verified, {
+            depth: Infinity,
+          });
+
+          return Effect.as(verified.api.write(sampleWrite), shown);
+        }
+
+        const shown = yield* accepted(
+          writeWithSaved(host, saved, callerFor(firstSite.alias), githubWork(run)),
+        );
+
+        expectEqual(writesAt(servers.first)[0]?.authorization, `Bearer ${token}`);
 
         expectWithout(shown, [token]);
       },

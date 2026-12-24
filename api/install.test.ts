@@ -6,6 +6,7 @@ import {
   beforeClientCommands,
   beforeHostOperations,
   beforeImports,
+  beforeReviewRequests,
   beforeRunSources,
 } from "../state/migrations.ts";
 import { readArtifact, setReader, storeArtifact } from "../state/postgres-artifacts.ts";
@@ -145,6 +146,12 @@ type PreviousSchema = {
   readonly schema: typeof beforeImports;
 };
 
+/** Name a table without which the installation is not ready. */
+type RequiredTable = {
+  /** Name the table to drop, also in the case title. */
+  readonly table: string;
+};
+
 /** Store a run, an artifact and a grant under an earlier schema. */
 function* seedArtifacts(schema: PreviousSchema["schema"]) {
   yield* schema;
@@ -268,8 +275,8 @@ function installation({ database, connection }: DatabaseFixture) {
     refused(invoke(target, "check"));
   }
 
-  /** A schema without the table of run sources is not ready. */
-  async function sourceInventory() {
+  /** A schema without one of the later tables is not ready. */
+  async function laterInventory({ table }: RequiredTable) {
     const db = database();
 
     const target = connection();
@@ -279,7 +286,7 @@ function installation({ database, connection }: DatabaseFixture) {
     ready(invoke(target, "init"));
 
     const found = await db.runPromise(
-      sql`select to_regclass('public.tessera_run_sources') is not null as present`,
+      sql`select to_regclass(${`public.${table}`}::text) is not null as present`,
     );
 
     expectRows(found, [
@@ -288,7 +295,7 @@ function installation({ database, connection }: DatabaseFixture) {
       },
     ]);
 
-    await db.runPromise(sql`drop table tessera_run_sources`);
+    await db.runPromise(sql`drop table ${sql(table)}`);
 
     refused(invoke(target, "check"));
   }
@@ -303,7 +310,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 8);
+    retained(await db.runPromise(Effect.gen(storedState)), 9);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -346,7 +353,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 8);
+    retained(upgraded, 9);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -418,7 +425,14 @@ function installation({ database, connection }: DatabaseFixture) {
 
   test("counts the table of host operations in the inventory", hostInventory, 30_000);
 
-  test("counts the table of run sources in the inventory", sourceInventory, 30_000);
+  test.each<RequiredTable>([
+    {
+      table: "tessera_run_sources",
+    },
+    {
+      table: "tessera_review_requests",
+    },
+  ])("counts the table $table in the inventory", laterInventory, 30_000);
 
   test.each<PreviousSchema>([
     {
@@ -436,6 +450,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 7,
       schema: beforeRunSources,
+    },
+    {
+      version: 8,
+      schema: beforeReviewRequests,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

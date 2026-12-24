@@ -1,7 +1,13 @@
 import { Effect, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
-import { beforeClientCommands, beforeRunSources, migrate, initialMigration } from "./migrations.ts";
+import {
+  beforeClientCommands,
+  beforeReviewRequests,
+  beforeRunSources,
+  migrate,
+  initialMigration,
+} from "./migrations.ts";
 import { startExecution } from "./postgres.ts";
 import { allowTestStart, denyTestStart } from "./start-fixture.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
@@ -64,6 +70,7 @@ postgresSuite(
           [6, "imports"],
           [7, "host_operations"],
           [8, "run_sources"],
+          [9, "review_requests"],
         ]);
 
         expectOriginalRunVersion(
@@ -119,6 +126,7 @@ postgresSuite(
           [6, "imports"],
           [7, "host_operations"],
           [8, "run_sources"],
+          [9, "review_requests"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -316,7 +324,7 @@ postgresSuite(
 
     test(
       "add the run sources to a version 7 database and keep its rows",
-      /** The one later migration keeps the stored start and creates an empty table. */
+      /** The later migrations keep the stored start and create an empty table. */
       async function addRunSources() {
         await database().runPromise(beforeRunSources);
 
@@ -324,7 +332,10 @@ postgresSuite(
 
         const before = await snapshot();
 
-        expectLaterMigrations(await database().runPromise(migrate), [[8, "run_sources"]]);
+        expectLaterMigrations(await database().runPromise(migrate), [
+          [8, "run_sources"],
+          [9, "review_requests"],
+        ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
 
@@ -343,6 +354,40 @@ postgresSuite(
 
     /** A start stored before the upgrade gets no source. */
     function expectNoRunSources(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "add the review receipts to a version 8 database and keep its rows",
+      /** The one later migration keeps the stored start and creates an empty table. */
+      async function addReviewRequests() {
+        await database().runPromise(beforeReviewRequests);
+
+        Result.getOrThrow(await submit(start));
+
+        const before = await snapshot();
+
+        expectLaterMigrations(await database().runPromise(migrate), [[9, "review_requests"]]);
+
+        expectUnchangedStartRecords(await snapshot(), before);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        expectNoReviewRequests(
+          await database().runPromise(
+            sql`select count(*)::int receipts from tessera_review_requests`,
+          ),
+          [
+            {
+              receipts: 0,
+            },
+          ],
+        );
+      },
+    );
+
+    /** A start stored before the upgrade gets no review receipt. */
+    function expectNoReviewRequests(observed: readonly SqlConnection.Row[], expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -524,7 +569,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 8);
+        expectEveryMigration(await database().runPromise(migrate), 9);
 
         const command = {
           ...start,
@@ -567,7 +612,7 @@ postgresSuite(
       },
     );
 
-    /** A fresh database applies all eight migrations. */
+    /** A fresh database applies all nine migrations. */
     function expectEveryMigration(observed: unknown, expected: number) {
       expect(observed).toHaveLength(expected);
     }

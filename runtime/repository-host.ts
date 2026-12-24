@@ -67,7 +67,7 @@ export class RepositoryFailure extends Data.TaggedError("RepositoryFailure")<{
     | "Unavailable"
     /** The answer does not have the documented form, or its reader failed. */
     | "InvalidReport"
-    /** The verification and its work reached their common call limit. */
+    /** The verification and its work reached their common call limit, or the run already wrote. */
     | "Exhausted"
     /** The host now reports an identity other than the saved one. */
     | "Changed"
@@ -602,21 +602,47 @@ type Connection = Access & {
   readonly downloadHosts: readonly string[];
 };
 
+/** Describe what one request to the API does with its resource. */
+type Action = {
+  /** Select the HTTP method. */
+  readonly method:
+    /** Read the resource. */
+    | "GET"
+    /** Create or change the resource. */
+    | WriteRequest["method"];
+
+  /** Supply the JSON text of a write. Omit it for a read. */
+  readonly body?: string;
+};
+
+/** Name the format of a body. A request without a body names none. */
+function contentHeaders({ body }: Action): Record<string, string> {
+  if (body === undefined) {
+    return {};
+  }
+
+  return {
+    "content-type": "application/json",
+  };
+}
+
 /** Build the only request that carries the credential. No other function reads the token. */
 function authorizedRequest(
   { target, provider, token }: Connection,
+  action: Action,
   signal: AbortSignal,
 ): RequestInit {
   const { header, prefix } = provider.credential;
 
   return {
-    method: "GET",
+    ...action,
 
     // A followed redirect could deliver the credential to a host that nobody approved.
     redirect: "manual",
     signal,
     headers: {
       ...provider.headers(target.instance.apiVersion),
+      ...contentHeaders(action),
       [header]: prefix + Redacted.value(token),
     },
   };
@@ -1024,22 +1050,110 @@ const exchange = Effect.fn(function* <A>(
   return answer.success;
 });
 
-/** Offer the reads of one run together with the memory of a refused access. */
+/** List the statuses of a success that can show the written resource. */
+const writtenStatuses = new Set([200, 201]);
+
+/** Detect a refusal of the request itself. A 408 only says that the host stopped waiting. */
+function isRejection(status: number) {
+  return status >= 400 && status < 500 && status !== 408;
+}
+
+/** Classify the status of an answer to a write by what it can prove. */
+function writeOutcome(status: number): WriteAnswer["outcome"] {
+  if (writtenStatuses.has(status)) {
+    return "accepted";
+  }
+
+  return isRejection(status) ? "rejected" : "unknown";
+}
+
+/** Report that nothing proves whether a sent write took effect. */
+function unknownAnswer(): WriteAnswer {
+  return {
+    outcome: "unknown",
+  };
+}
+
+/** Read the resource behind a reported success. Without it the answer proves nothing. */
+async function receiveWritten(response: Response): Promise<WriteAnswer> {
+  const body = await readBody(response);
+
+  if (body === undefined) {
+    await discardBody(response);
+
+    return unknownAnswer();
+  }
+
+  return {
+    outcome: "accepted",
+    body,
+  };
+}
+
+/** Turn the answer to a write into what it proves, and release its connection. */
+async function receiveWriteAnswer(response: Response): Promise<WriteAnswer> {
+  const { status } = response;
+
+  const outcome = writeOutcome(status);
+
+  if (outcome === "accepted") {
+    return receiveWritten(response);
+  }
+
+  await discardBody(response);
+
+  if (outcome === "unknown") {
+    return unknownAnswer();
+  }
+
+  return {
+    outcome,
+    status,
+  };
+}
+
+/**
+ * Send one write and wait for its answer. It never fails, because the host may have acted on a
+ * request whose answer is lost.
+ */
+function sendWrite(connection: Connection, address: URL, action: Action) {
+  const { fetch, target } = connection;
+
+  /** Keep the answer under the signal of its request, so that a slow body can be cancelled too. */
+  async function sendAndReceive(signal: AbortSignal) {
+    const response = await fetch(address, authorizedRequest(connection, action, signal));
+
+    return receiveWriteAnswer(response);
+  }
+
+  const sending = Effect.tryPromise(sendAndReceive);
+
+  return withDeadline(target.instance, requestDeadline, sending).pipe(
+    Effect.orElseSucceed(unknownAnswer),
+  );
+}
+
+/** Offer the requests of one run together with the memory of a refused access. */
 type Session = {
   /** Read from the installation and its storage. */
   readonly api: EvidenceApi;
 
-  /** Fail if access was refused around any request, even if the reader handled that failure. */
+  /** Send the one write of the run. It stays apart from the reads, so no reader receives it. */
+  readonly write: WritingApi["write"];
+
+  /** Fail if access was refused around any request, even if the work handled that failure. */
   readonly requireAccess: () => Result.Result<void, AccessDenied>;
 };
 
-/** Open the reads of one run, which share a single call limit. */
+/** Open the requests of one run, which share a single call limit. Only one of them may write. */
 function connect(connection: Connection): Session {
   const { target, provider, environment, callLimit } = connection;
 
   const { instance } = target;
 
   let sent = 0;
+
+  let written = false;
 
   let access: Result.Result<void, AccessDenied> = Result.succeed(undefined);
 
@@ -1071,8 +1185,8 @@ function connect(connection: Connection): Session {
     return Result.succeed(undefined);
   }
 
-  /** Send one request, provided that the caller may still see the outcome. */
-  const send = Effect.fn(function* <A>(request: Exchange<A>) {
+  /** Permit and count the next request. A failure means that it must not be sent. */
+  const admitRequest = Effect.fn(function* () {
     yield* Effect.fromResult(requireAccess());
 
     // The work can wait between two requests, and the process can change in the meantime.
@@ -1082,6 +1196,11 @@ function connect(connection: Connection): Session {
     yield* confirmAccess();
 
     yield* Effect.fromResult(claimCall());
+  });
+
+  /** Send one request, provided that the caller may still see the outcome. */
+  const send = Effect.fn(function* <A>(request: Exchange<A>) {
+    yield* admitRequest();
 
     const outcome = yield* Effect.result(
       withDeadline(instance, requestDeadline, exchange(connection, request)),
@@ -1093,9 +1212,15 @@ function connect(connection: Connection): Session {
     return yield* Effect.fromResult(outcome);
   });
 
-  /** Build the options of a request to the API, the only ones that carry the credential. */
+  /** Build the options of a read from the API, which carry the credential. */
   function authorized(signal: AbortSignal) {
-    return authorizedRequest(connection, signal);
+    return authorizedRequest(
+      connection,
+      {
+        method: "GET",
+      },
+      signal,
+    );
   }
 
   /** Read one resource below the API root. */
@@ -1136,11 +1261,49 @@ function connect(connection: Connection): Session {
     });
   });
 
+  /** Refuse another write once this run has sent one. */
+  function requireUnwritten(): Result.Result<void, RepositoryFailure> {
+    if (written) {
+      return Result.fail(repositoryFailure(instance, "Exhausted"));
+    }
+
+    return Result.succeed(undefined);
+  }
+
+  /** Use up the one write of this run, or refuse it if another one was sent in the meantime. */
+  function claimWrite() {
+    const unwritten = requireUnwritten();
+
+    written = true;
+
+    return unwritten;
+  }
+
+  /** Send the one write of this run. No check follows it, since a refusal could hide an effect. */
+  const write = Effect.fn(function* ({ method, segments, body }: WriteRequest) {
+    const address = yield* Effect.fromResult(resourceAddress(instance, segments));
+
+    yield* Effect.fromResult(requireUnwritten());
+
+    const action: Action = {
+      method,
+      body: JSON.stringify(body),
+    };
+
+    yield* admitRequest();
+
+    // Two writes that start at once can both pass the first check before either is sent.
+    yield* Effect.fromResult(claimWrite());
+
+    return yield* sendWrite(connection, address, action);
+  });
+
   return {
     api: {
       get,
       download,
     },
+    write,
     requireAccess,
   };
 }
@@ -1503,6 +1666,42 @@ const verifyThenUse = Effect.fn(function* <A>(
     binding,
     token: connection.token,
   });
+});
+
+/** Verify the target, then run the work that may write to it once. */
+const verifyThenWrite = Effect.fn(function* <A>(
+  connection: Connection,
+  operation: Operation,
+  work: RepositoryWork<A>,
+) {
+  const { instance, mapping } = operation.target;
+
+  const { api, write, requireAccess } = connect(connection);
+
+  const binding = yield* withDeadline(
+    instance,
+    verificationDeadline,
+    recordIdentities(api, connection.provider, operation),
+  );
+
+  yield* Effect.fromResult(requireAccess());
+
+  const writing = work.run({
+    api: {
+      get: api.get,
+      write,
+    },
+    binding,
+    path: mapping.path,
+  });
+
+  // The work has no deadline here. An interruption during the write would lose its answer.
+  const outcome = yield* Effect.result(writing);
+
+  // The work can handle a refused access and still return a value, which nobody may receive.
+  yield* Effect.fromResult(requireAccess());
+
+  return yield* Effect.fromResult(outcome);
 });
 
 /** Check a permitted target and its bound adapter, then run with the token of its installation. */
@@ -1874,6 +2073,121 @@ export function useSavedCredential<A>(
       }
 
       return yield* runWithTarget(host, operation, verificationOnly, handOver);
+    },
+  );
+}
+
+/** Describe one write below the API root. */
+export type WriteRequest = {
+  /** Select the HTTP method. */
+  readonly method:
+    /** Create a resource. */
+    | "POST"
+    /** Change some fields of a resource. */
+    | "PATCH"
+    /** Replace the named fields of a resource, as GitLab spells a change. */
+    | "PUT";
+
+  /** List the path segments below the API root. Each is encoded alone. */
+  readonly segments: readonly string[];
+
+  /** Supply the fields of the body, which is sent as JSON. */
+  readonly body: Readonly<
+    Record<
+      string,
+      /** The field holds text. */
+      | string
+      /** The field holds a number. */
+      | number
+      /** The field holds a choice. */
+      | boolean
+    >
+  >;
+};
+
+/** Receive what is known about one request after it was handed to the network. */
+export type WriteAnswer =
+  /** The host reports success. */
+  | {
+      /** Report that the write took effect. */
+      readonly outcome: "accepted";
+
+      /** Receive the parsed body, which the adapter must decode before use. */
+      readonly body: unknown;
+    }
+  /** The host refused the request, so nothing changed. */
+  | {
+      /** Report that the write had no effect. */
+      readonly outcome: "rejected";
+
+      /** Receive the HTTP status of the refusal. */
+      readonly status: number;
+    }
+  /** No answer proves either result. */
+  | {
+      /** Report that the write may have taken effect. */
+      readonly outcome: "unknown";
+    };
+
+/** Read from one installation and write to it once. */
+export type WritingApi = RepositoryApi & {
+  /**
+   * Send the one write of a run. A failure means that nothing was sent. Every request that was
+   * sent gives an answer, because a check after it could hide an effect.
+   */
+  readonly write: (request: WriteRequest) => Effect.Effect<WriteAnswer, ReadRefusal>;
+};
+
+/** Receive a target whose identities the host has just verified, together with its API. */
+export type VerifiedWrite = {
+  /** Read and write below the API root. All requests share the call limit. */
+  readonly api: WritingApi;
+
+  /** Receive the verified identities. */
+  readonly binding: RepositoryBinding;
+
+  /** List the configured path segments of the repository. */
+  readonly path: readonly string[];
+};
+
+/** Supply the work that writes to a verified target. */
+export type RepositoryWork<A> = {
+  /** Name the provider whose wire format the work uses. Another provider is `Misconfigured`. */
+  readonly provider: string;
+
+  /** Read the present state, then write at most once. */
+  readonly run: (verified: VerifiedWrite) => Effect.Effect<A, ReadRefusal>;
+};
+
+/**
+ * Verify a saved target as `confirmRepository` does, then run work that may write to it once.
+ * Access is checked around every read, before the write and after the work. The work keeps the
+ * answer to its write in a value of its own, because its result is withheld if the access ended.
+ * Only the verification and each request have a deadline. An interruption of the work from here
+ * could lose the answer to a write.
+ */
+export function writeWithSaved<A>(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller,
+  work: RepositoryWork<A>,
+): Effect.Effect<A, RepositoryRefusal> {
+  const requirements: Requirements = {
+    provider: work.provider,
+    downloadHosts: [],
+  };
+
+  return Effect.gen(
+    /** Settle the record first, then verify its target and run the work. */
+    function* writeToRecordedTarget() {
+      const operation = yield* openRecord(host, saved, caller);
+
+      /** Verify and write through the connection of the run. */
+      function verifyAndWrite(connection: Connection) {
+        return verifyThenWrite(connection, operation, work);
+      }
+
+      return yield* runWithTarget(host, operation, requirements, verifyAndWrite);
     },
   );
 }

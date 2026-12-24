@@ -304,3 +304,94 @@ prove that nothing was sent.
 `approval` does not say that nothing was sent: a request before it may have acted.
 A revoked approval needs a new request ID, which can then repeat the effect, so
 somebody has to check the target first.
+
+## Review requests
+
+A push never opens a review. [publishReviewRequest](review-request.ts) opens one
+GitHub pull request or GitLab merge request, or changes one text of an existing
+one. Each write is a separate [host operation](#host-writes) with its own
+approval. `reviewPlan` returns what that approval covers without asking the
+host. Call `previewReviewRequest` before asking for the approval. The preview
+runs every check except the approval, writes nothing and reports the review and
+the present commits of both branches. It also needs read access to the source
+and the destination, and fails with `AccessDenied` without it.
+
+An opening names the source repository, branch and commit, the target branch and
+commit, the title, the body and the draft state. [The policy](../policies/review-request.ts)
+refuses it if a branch is not at its approved commit or if an open review
+already proposes the same branches.
+
+A change names one review by its number, the approved version, and one new title
+or one new body. It is allowed only if the account of the operation opened the
+review, the review is open, its target branch is the approved one and its
+version is unchanged. The version covers the title, the body, the draft state,
+whether the review is open, and both branches. A push does not change it.
+
+`routes` lists the installations with a recorded decision. A new write to any
+other one is refused as `disabled`, and an opening whose source the provider
+cannot name as `source`. Both refusals send nothing and store no operation and no
+receipt. Only the audit trail receives an entry. The approval stays usable, so the
+same request and approval work after the route is enabled. An earlier write keeps
+its outcome if its route is disabled later.
+
+A new body ends with a marker that names the operation. After a lost answer, the
+marker and the approved content attribute a review to its operation. A new title
+has no marker, so its lost answer stays open.
+
+Neither host accepts a condition with these writes, so a gap remains between the
+last check and the write. The approved bytes name what can happen in it as
+`notices`:
+
+- `moving-head`: the source branch can move before an opening arrives. The review
+  then shows the newer commit.
+- `duplicate-race`: another client can open a review of the same branches at the
+  same time.
+- `unconditional-edit`: a change overwrites an edit of the same field. The other
+  fields stay as they are.
+
+The receipt says what is known about the write:
+
+- `published` names the operation that opened or changed the review. The host
+  showed the approved content.
+- `refused` means that this operation opened or changed nothing. It gives the
+  reason only if this call saw one. A repeat of the same request sends nothing,
+  except after a refusal as `disabled` once the route is enabled.
+- `uncertain` means that no answer proves the result. The call looks for the
+  effect once and never sends the write again. A repeat of the same request looks
+  again and sends nothing. If the effect stays hidden, compare `observed` with
+  the approval and decide outside this operation.
+
+A denied call fails with `HostDenied` and returns no receipt. The caller may not
+write or see the outcome, the request ID belongs to another write, or another
+participant changed the operation first. This proves nothing about the review,
+because a request may already have acted.
+
+`observed` is what the host shows after the outcome, or `null` if that read
+failed. `stale` names each branch of an opening that is no longer at its approved
+commit. `others` lists further open reviews of the same branches.
+
+Each receipt is recorded in [`tessera_review_requests`](../state/README.md#review-requests)
+without the title and the body. The caller supplies `record`, which stores it,
+next to `store`, which holds the host operations. A request that is refused for
+its form, for a disabled route or for a source that the provider cannot name adds
+no row. Neither does a call that fails.
+
+Known limits:
+
+- Two openings of the same branches at the same time can both succeed on GitHub
+  if their approvals name different operations. The later call lists the other
+  review in `others`.
+- A person can edit a review between the last check and a change. The change can
+  overwrite that edit, and the receipt does not show it.
+- The draft state of an existing review cannot be changed, because the REST API of
+  GitHub ignores it without an error. Such a request is refused as
+  `draft-change`.
+- GitHub names a source only by its owner and branch. An opening from another
+  repository of the same owner is refused there as `source`.
+- The marker is recognized only with its own line ends. A rewrite to CRLF hides
+  it, and a lost answer then stays `uncertain`.
+- A review whose author was deleted attributes nothing. If one exists for the
+  same branches, also a closed one, a lost answer stays `uncertain`.
+- GitHub closes a review if its source branch is deleted. That is a decision of
+  the host and no result of an operation.
+- The commits, the title and the body are not searched for credentials.

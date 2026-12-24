@@ -120,6 +120,11 @@ to enable each route.
   and cannot write to the object store of the project. It also states that the installation serves the smart HTTP protocol of Git.
   Without it Git can fall back to WebDAV, which ignores the expected value.
   No product workflow calls it yet, so no route is enabled.
+- A [review request](../orchestration/README.md#review-requests) is a write of
+  its own with its own approval, never a consequence of a push. A caller lists
+  the installations with a recorded decision, and any other host answers
+  `disabled`. No product workflow calls it yet. GitLab stays off until
+  [G-20](https://github.com/oberemokis/tessera/issues/95).
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,
   inspect the original target and receipts. If a matching result cannot be

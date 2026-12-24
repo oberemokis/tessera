@@ -669,7 +669,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 008, guided, harness,
+the [journal](../state/migrations.ts) through 009, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -734,9 +734,9 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   001–004, 001–005, 001–006 and 001–007 prefixes and the full 001–008 sequence.
-   A failed transaction rolls back; a committed upgrade is forward-only. Never
-   downgrade a migrated store in place.
+   001–004, 001–005, 001–006, 001–007 and 001–008 prefixes and the full 001–009
+   sequence. A failed transaction rolls back; a committed upgrade is
+   forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and
    cluster identifier before resuming. Retry a failed frozen install in a
    fresh release directory. If no volume was ever created, finish the missing

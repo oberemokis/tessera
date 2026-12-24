@@ -1,0 +1,2232 @@
+import { Effect, Exit, Result, Scope } from "effect";
+import { SqlClient } from "effect/sql";
+import { beforeEach, expect, onTestFinished, test } from "vitest";
+import { Blocked } from "./core/guided.ts";
+import { HostDenied } from "./core/host-operation.ts";
+import type { RepositoryBinding } from "./core/repository.ts";
+import type { ReviewReason, ReviewReceipt } from "./core/review-request.ts";
+import { jsonDigest } from "./digest.ts";
+import {
+  previewReviewRequest,
+  publishReviewRequest,
+  reviewPlan,
+  type OpenRequest,
+  type ReviewRequest,
+  type ReviewServices,
+  type UpdateRequest,
+} from "./orchestration/review-request.ts";
+import type { HostFailure } from "./orchestration/host-operation.ts";
+import {
+  approveWrite,
+  ownerServices,
+  projectId,
+  savedBinding,
+  type OwnerAuthority,
+  type OwnerFacts,
+} from "./owner-fixture.ts";
+import {
+  markerOf,
+  reviewVersion,
+  splitMarker,
+  type ReviewChange,
+  type ReviewOpening,
+} from "./policies/review-request.ts";
+import {
+  repositoryServers,
+  routes as hostRoutes,
+  samplePath,
+  success,
+  syntheticToken,
+  firstSite,
+} from "./runtime/repository-host-fixture.ts";
+import {
+  reviewFork,
+  reviewHost,
+  reviewSibling,
+  reviewTarget,
+  shownReview,
+  type HostForm,
+  type WriteMode,
+} from "./runtime/review-request-fixture.ts";
+import { migrate } from "./state/migrations.ts";
+import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
+import { hostOperationStore } from "./state/postgres-host-operations.ts";
+import { readReviewReceipts, recordReview } from "./state/postgres-review-requests.ts";
+
+const head = "a".repeat(40);
+
+const base = "b".repeat(40);
+
+const moved = "e".repeat(40);
+
+const title = "Add the journal";
+
+const body = "First line\nSecond line";
+
+/** Start the controlled servers. They close when the test ends. */
+function openServers() {
+  const scope = Effect.runSync(Scope.make());
+
+  /** Close the servers. */
+  function close() {
+    return Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+
+  onTestFinished(close);
+
+  return Effect.runPromise(Scope.provide(repositoryServers(), scope));
+}
+
+/** Build a host with a fork branch ahead of the target and save the bindings of both. */
+async function openWorld(form: HostForm = "github") {
+  const servers = await openServers();
+
+  const { forge, host, provider, routes } = reviewHost(servers, form);
+
+  forge.setBranch(reviewFork, "feature", head);
+
+  forge.setBranch(reviewTarget, "main", base);
+
+  const facts: OwnerFacts = {
+    role: "implementer",
+    readable: new Set([reviewTarget.alias, reviewFork.alias, reviewSibling.alias]),
+  };
+
+  const destination = await savedBinding(host, facts, {
+    alias: reviewTarget.alias,
+  });
+
+  const source = await savedBinding(host, facts, {
+    alias: reviewFork.alias,
+  });
+
+  return {
+    servers,
+    forge,
+    host,
+    provider,
+    routes,
+    facts,
+    destination,
+    source,
+  };
+}
+
+/** Receive the host and the bindings of one test. */
+type World = Awaited<ReturnType<typeof openWorld>>;
+
+/** Ask to open the review of the fork, with parts of the opening or the command replaced. */
+function openRequest(
+  { source, destination }: World,
+  changes: Partial<ReviewOpening> = {},
+  command: Partial<OpenRequest> = {},
+): OpenRequest {
+  return {
+    projectId,
+    actorId: "ACTOR-owner",
+    requestId: "REQUEST-open",
+    runId: "RUN-a",
+    source,
+    destination,
+    kind: "open",
+    opening: {
+      title,
+      body,
+      source: {
+        ref: "feature",
+        revision: head,
+      },
+      target: {
+        ref: "main",
+        revision: base,
+      },
+      draft: true,
+      head: "ref",
+      ...changes,
+    },
+    ...command,
+  };
+}
+
+/** Read one stored review of the host. */
+function reviewOf({ forge }: World, number: number) {
+  /** Compare the number. */
+  function isWanted(review: ReturnType<typeof forge.reviews>[number]) {
+    return review.number === number;
+  }
+
+  const found = forge.reviews().find(isWanted);
+
+  if (!found) {
+    throw Error("The host has no such review");
+  }
+
+  return found;
+}
+
+/** Open the review that a change is approved for. It is the first one, with number 21. */
+function seedReview({ forge }: World) {
+  return forge.open({
+    title,
+    body,
+  });
+}
+
+/** Ask to change review 21 as the host shows it now. */
+async function updateRequest(world: World, change: ReviewChange): Promise<UpdateRequest> {
+  const destination = await savedBinding(world.host, world.facts, {
+    alias: reviewTarget.alias,
+    change: 21,
+  });
+
+  const shown = shownReview(world.servers.first.origin, reviewOf(world, 21));
+
+  return {
+    projectId,
+    actorId: "ACTOR-owner",
+    requestId: "REQUEST-update",
+    runId: "RUN-a",
+    source: world.source,
+    destination,
+    kind: "update",
+    targetRef: "main",
+    version: reviewVersion(shown),
+    change,
+  };
+}
+
+/** Supply the real store and the present facts, with some services replaced. */
+function servicesFor(
+  world: World,
+  authority: OwnerAuthority,
+  changes: Partial<ReviewServices> = {},
+): ReviewServices {
+  return {
+    ...ownerServices(world.facts, authority),
+    host: world.host,
+    routes: world.routes,
+    record: recordReview,
+    ...changes,
+  };
+}
+
+/** Receive the end of one call as a comparable value. */
+type Answer =
+  /** The call returns a receipt. */
+  | ReviewReceipt
+  /** The call is denied. */
+  | {
+      /** Name the reason of the denial. */
+      readonly denied: HostDenied["reason"];
+    }
+  /** The call fails for another expected reason. */
+  | {
+      /** Supply the failure as the caller receives it. */
+      readonly failed: Exclude<HostFailure, HostDenied>;
+    };
+
+/** Turn the result of a call into an answer. */
+function answerOf(result: Result.Result<ReviewReceipt, HostFailure>): Answer {
+  if (Result.isSuccess(result)) {
+    return result.success;
+  }
+
+  if (result.failure instanceof HostDenied) {
+    return {
+      denied: result.failure.reason,
+    };
+  }
+
+  return {
+    failed: result.failure,
+  };
+}
+
+/** Require an exact value. */
+function expectEqual(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require the listed fields of a value. */
+function expectFields(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Require a value to be absent from a text. */
+function expectWithout(text: string, secrets: readonly string[]) {
+  for (const secret of secrets) {
+    expect(text).not.toContain(secret);
+  }
+}
+
+/** Require more entries than before. */
+function expectMore(observed: number, before: number) {
+  expect(observed).toBeGreaterThan(before);
+}
+
+/** Match a SHA-256 digest whose value the host state decides. */
+function expectDigest(): unknown {
+  return expect.stringMatching(/^[0-9a-f]{64}$/u);
+}
+
+/** Write the body as the host must hold it after an operation wrote it. */
+function markedBody(text: string, operationId: string) {
+  return `${text}\n\n<!-- tessera-operation:${markerOf(operationId)} -->`;
+}
+
+/** Identify both repositories as every receipt does. */
+function repositoriesOf({ source, destination }: World) {
+  return {
+    source: {
+      apiRoot: source.apiRoot,
+      repositoryId: "102",
+    },
+    destination: {
+      apiRoot: destination.apiRoot,
+      repositoryId: "101",
+    },
+  };
+}
+
+/** Describe review 21 as a receipt observes it. */
+function observedReview({ servers }: World, changes: object = {}) {
+  return {
+    id: "9021",
+    number: 21,
+    url: `${servers.first.origin}/${samplePath.join("/")}/reviews/21`,
+    state: "open",
+    draft: true,
+    sourceRef: "feature",
+    targetRef: "main",
+    head,
+    version: expectDigest(),
+    ...changes,
+  };
+}
+
+/** Name both wire formats. */
+const forms: readonly {
+  /** Select the wire format. */
+  readonly form: HostForm;
+}[] = [
+  {
+    form: "github",
+  },
+  {
+    form: "gitlab",
+  },
+];
+
+/** Describe how one cause stops a write before it is sent. */
+type Cause = {
+  /** Remove the cause. */
+  readonly remove: () => void;
+};
+
+/** Describe one cause against an approved write. */
+type RefusalCase = {
+  /** Name the cause in the title. */
+  readonly cause: string;
+
+  /** Name the reported reason. */
+  readonly reason: ReviewReason;
+
+  /** Select the write that is approved. */
+  readonly kind: "open" | "update";
+
+  /** Introduce the cause after the approval. */
+  readonly arrange: (world: World) => Cause;
+};
+
+/** Move or delete one branch and restore it later. */
+function replaceBranch(
+  { forge }: World,
+  site: typeof reviewFork,
+  ref: string,
+  commit: string | null,
+): Cause {
+  const original = site === reviewFork ? head : base;
+
+  forge.setBranch(site, ref, commit);
+
+  /** Put the branch back. */
+  function remove() {
+    forge.setBranch(site, ref, original);
+  }
+
+  return {
+    remove,
+  };
+}
+
+/** Push another commit to the source. */
+function moveSource(world: World) {
+  return replaceBranch(world, reviewFork, "feature", moved);
+}
+
+/** Delete the source branch. */
+function deleteSource(world: World) {
+  return replaceBranch(world, reviewFork, "feature", null);
+}
+
+/** Push another commit to the target. */
+function moveTarget(world: World) {
+  return replaceBranch(world, reviewTarget, "main", moved);
+}
+
+/** Open reviews of the same pair and close them later. */
+function openSamePair({ forge }: World, count: number): Cause {
+  const numbers = Array.from(
+    {
+      length: count,
+    },
+    /** Open one review. */
+    function openOne() {
+      return forge.open();
+    },
+  );
+
+  /** Close the opened reviews. */
+  function remove() {
+    for (const number of numbers) {
+      forge.change(number, {
+        state: "closed",
+      });
+    }
+  }
+
+  return {
+    remove,
+  };
+}
+
+/** Open one review of the same pair. */
+function openOneDuplicate(world: World) {
+  return openSamePair(world, 1);
+}
+
+/** Open two reviews of the same pair. */
+function openTwoDuplicates(world: World) {
+  return openSamePair(world, 2);
+}
+
+/** Change review 21 and restore it later. */
+function alterReview(world: World, changes: Parameters<World["forge"]["change"]>[1]): Cause {
+  const original = reviewOf(world, 21);
+
+  world.forge.change(21, changes);
+
+  /** Put the stored review back. */
+  function remove() {
+    world.forge.change(21, original);
+  }
+
+  return {
+    remove,
+  };
+}
+
+/** Close the selected review. */
+function closeReview(world: World) {
+  return alterReview(world, {
+    state: "closed",
+  });
+}
+
+/** Merge the selected review. */
+function mergeReview(world: World) {
+  return alterReview(world, {
+    state: "merged",
+  });
+}
+
+/** Point the selected review at another branch. */
+function retargetReview(world: World) {
+  world.forge.setBranch(reviewTarget, "release", base);
+
+  return alterReview(world, {
+    targetRef: "release",
+  });
+}
+
+/** Edit the title as a person would. */
+function editTitle(world: World) {
+  return alterReview(world, {
+    title: "Edited by a person",
+  });
+}
+
+/** Give the selected review another author. */
+function changeAuthor(world: World) {
+  return alterReview(world, {
+    authorId: "99",
+  });
+}
+
+const refusalCases: readonly RefusalCase[] = [
+  {
+    cause: "a moved source",
+    reason: "head-moved",
+    kind: "open",
+    arrange: moveSource,
+  },
+  {
+    cause: "a deleted source",
+    reason: "head-moved",
+    kind: "open",
+    arrange: deleteSource,
+  },
+  {
+    cause: "a moved target",
+    reason: "target-moved",
+    kind: "open",
+    arrange: moveTarget,
+  },
+  {
+    cause: "one open review of the pair",
+    reason: "exists",
+    kind: "open",
+    arrange: openOneDuplicate,
+  },
+  {
+    cause: "two open reviews of the pair",
+    reason: "ambiguous",
+    kind: "open",
+    arrange: openTwoDuplicates,
+  },
+  {
+    cause: "a closed review",
+    reason: "closed",
+    kind: "update",
+    arrange: closeReview,
+  },
+  {
+    cause: "a merged review",
+    reason: "closed",
+    kind: "update",
+    arrange: mergeReview,
+  },
+  {
+    cause: "another target",
+    reason: "retargeted",
+    kind: "update",
+    arrange: retargetReview,
+  },
+  {
+    cause: "a title that a person edited",
+    reason: "changed",
+    kind: "update",
+    arrange: editTitle,
+  },
+  {
+    cause: "another author",
+    reason: "foreign",
+    kind: "update",
+    arrange: changeAuthor,
+  },
+];
+
+/** Ask for the write that a refusal case approves. */
+async function commandFor(world: World, kind: RefusalCase["kind"]): Promise<ReviewRequest> {
+  if (kind === "open") {
+    return openRequest(world);
+  }
+
+  seedReview(world);
+
+  return updateRequest(world, {
+    field: "body",
+    value: "Other line",
+  });
+}
+
+/** Register the tests of reviews against a real journal. */
+function testReviewRequests({ database, reconnect }: DatabaseFixture) {
+  /** Create the tables of the test. */
+  async function prepare() {
+    await database().runPromise(migrate);
+  }
+
+  beforeEach(prepare);
+
+  /** Ask for an approval of the planned write and consume it. */
+  function approve(request: ReviewRequest) {
+    const { intent } = Result.getOrThrow(reviewPlan(request));
+
+    return approveWrite(database, intent);
+  }
+
+  /** Publish under a consumed approval and receive the end of the call as a value. */
+  function publish(
+    world: World,
+    request: ReviewRequest,
+    authority: OwnerAuthority,
+    changes: Partial<ReviewServices> = {},
+  ) {
+    const call = publishReviewRequest(request, authority, servicesFor(world, authority, changes));
+
+    return database().runPromise(Effect.map(Effect.result(call), answerOf));
+  }
+
+  /** Preview a write and receive the preview or the failure as a value. */
+  function preview(
+    world: World,
+    request: ReviewRequest,
+    authority: OwnerAuthority,
+    changes: Partial<ReviewServices> = {},
+  ) {
+    const call = previewReviewRequest(request, servicesFor(world, authority, changes));
+
+    return database().runPromise(Effect.result(call));
+  }
+
+  /** Read every row of one query. */
+  async function rowsOf(
+    table:
+      /** Read the operations. */
+      | "tessera_host_operations"
+      /** Read the audit. */
+      | "tessera_audit"
+      /** Read the approvals. */
+      | "tessera_approvals"
+      /** Read the receipts. */
+      | "tessera_review_requests",
+  ) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(sql`select * from ${sql(table)}`);
+  }
+
+  /** Turn the row counters of PostgreSQL into text that JSON accepts. */
+  function jsonValue(_key: string, value: unknown) {
+    return typeof value === "bigint" ? String(value) : value;
+  }
+
+  /** Read every row of the four tables that a review can write. */
+  async function storedText() {
+    const rows = [
+      await rowsOf("tessera_host_operations"),
+      await rowsOf("tessera_audit"),
+      await rowsOf("tessera_approvals"),
+      await rowsOf("tessera_review_requests"),
+    ];
+
+    return JSON.stringify(rows, jsonValue);
+  }
+
+  /** Read the receipts of the run without their origin. */
+  async function storedReceipts() {
+    const stored = await database().runPromise(readReviewReceipts(projectId, "RUN-a"));
+
+    /** Keep what the call learned. */
+    function receiptOf({ receipt }: (typeof stored)[number]) {
+      return receipt;
+    }
+
+    return stored.map(receiptOf);
+  }
+
+  /** Name each provider with both draft states. */
+  const openCases: readonly {
+    /** Select the wire format. */
+    readonly form: HostForm;
+
+    /** Say whether the review starts as a draft. */
+    readonly draft: boolean;
+  }[] = [
+    {
+      form: "github",
+      draft: true,
+    },
+    {
+      form: "github",
+      draft: false,
+    },
+    {
+      form: "gitlab",
+      draft: true,
+    },
+    {
+      form: "gitlab",
+      draft: false,
+    },
+  ];
+
+  test.each(openCases)(
+    "opens a review on $form with draft $draft",
+    /** Compare the receipt and the review with written ones. */
+    async function openReview({ form, draft }) {
+      const world = await openWorld(form);
+
+      const request = openRequest(world, {
+        draft,
+      });
+
+      const authority = await approve(request);
+
+      expectEqual(await publish(world, request, authority), {
+        kind: "open",
+        result: "published",
+        reason: null,
+        operationId: authority.grant,
+        ...repositoriesOf(world),
+        approved: {
+          source: head,
+          target: base,
+        },
+        effect: {
+          effectId: "9021/21",
+          revision: `${head}:${base}`,
+        },
+        observed: {
+          review: observedReview(world, {
+            draft,
+          }),
+          tips: {
+            source: head,
+            target: base,
+          },
+          stale: [],
+          others: [],
+        },
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectFields(reviewOf(world, 21), {
+        title,
+        sourceRepositoryId: "102",
+        sourceRef: "feature",
+        targetRef: "main",
+        head,
+        draft,
+      });
+
+      expectEqual(splitMarker(reviewOf(world, 21).body), {
+        body,
+        marker: markerOf(authority.grant),
+      });
+    },
+  );
+
+  /** Describe one change of one text on one provider. */
+  const changeCases: readonly {
+    /** Select the wire format. */
+    readonly form: HostForm;
+
+    /** Select the changed field. */
+    readonly field: "title" | "body";
+
+    /** Supply the new text. */
+    readonly value: string;
+
+    /** Name the field of the write on the wire. */
+    readonly wire: string;
+
+    /** Write the field as the wire carries it, for an operation. */
+    readonly sent: (operationId: string) => string;
+  }[] = [
+    {
+      form: "github",
+      field: "title",
+      value: "Keep the journal",
+      wire: "title",
+      /** A draft of GitHub keeps its title. */
+      sent: () => "Keep the journal",
+    },
+    {
+      form: "gitlab",
+      field: "title",
+      value: "Keep the journal",
+      wire: "title",
+      /** A draft of GitLab spells the state in its title. */
+      sent: () => "Draft: Keep the journal",
+    },
+    {
+      form: "github",
+      field: "body",
+      value: "Other line",
+      wire: "body",
+      /** A body carries its marker. */
+      sent: (operationId) => markedBody("Other line", operationId),
+    },
+    {
+      form: "gitlab",
+      field: "body",
+      value: "Other line",
+      wire: "description",
+      /** A body carries its marker. */
+      sent: (operationId) => markedBody("Other line", operationId),
+    },
+  ];
+
+  test.each(changeCases)(
+    "changes only the $field on $form",
+    /** A person marks the review as a draft and keeps the other text. */
+    async function changeText({ form, field, value, wire, sent }) {
+      const world = await openWorld(form);
+
+      seedReview(world);
+
+      world.forge.change(21, {
+        draft: true,
+      });
+
+      const request = await updateRequest(world, {
+        field,
+        value,
+      });
+
+      const authority = await approve(request);
+
+      const text = {
+        title,
+        body,
+        [field]: field === "body" ? sent(authority.grant) : value,
+      };
+
+      const version = jsonDigest([
+        "9021",
+        21,
+        text.title,
+        text.body,
+        true,
+        "open",
+        "102",
+        "feature",
+        "101",
+        "main",
+      ]);
+
+      expectEqual(await publish(world, request, authority), {
+        kind: "update",
+        result: "published",
+        reason: null,
+        operationId: authority.grant,
+        ...repositoriesOf(world),
+        approved: null,
+        effect: {
+          effectId: "9021/21",
+          revision: version,
+        },
+        observed: {
+          review: observedReview(world, {
+            version,
+          }),
+          tips: {
+            source: head,
+            target: base,
+          },
+          stale: [],
+          others: [],
+        },
+      });
+
+      /** Read the body of a write. */
+      function parsed({ body: written }: ReturnType<World["forge"]["writes"]>[number]) {
+        const decoded: unknown = JSON.parse(written);
+
+        return decoded;
+      }
+
+      expectEqual(world.forge.writes().map(parsed), [
+        {
+          [wire]: sent(authority.grant),
+        },
+      ]);
+
+      expectFields(reviewOf(world, 21), {
+        ...text,
+        draft: true,
+      });
+    },
+  );
+
+  test.each(refusalCases)(
+    "sends nothing for $cause",
+    /** Repeat the command after the cause is gone. */
+    async function refuseBeforeWrite({ reason, kind, arrange }) {
+      const world = await openWorld();
+
+      const request = await commandFor(world, kind);
+
+      const authority = await approve(request);
+
+      const cause = arrange(world);
+
+      const before = world.forge.reviews();
+
+      expectFields(await publish(world, request, authority), {
+        kind,
+        result: "refused",
+        reason,
+        operationId: null,
+        effect: null,
+      });
+
+      expectEqual(world.forge.writes(), []);
+
+      expectEqual(world.forge.reviews(), before);
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "absent",
+        },
+      ]);
+
+      cause.remove();
+
+      expectFields(await publish(world, request, authority), {
+        result: "refused",
+        reason: null,
+        operationId: null,
+        effect: null,
+      });
+
+      expectEqual(world.forge.writes(), []);
+    },
+  );
+
+  test(
+    "uses nothing up when the route has no recorded decision",
+    /** The same command and approval then publish through the enabled route. */
+    async function keepApprovalWithoutRoute() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const before = world.servers.first.requests().length;
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes: new Map(),
+        }),
+        {
+          result: "refused",
+          reason: "disabled",
+          operationId: null,
+          approved: null,
+          effect: null,
+          observed: null,
+        },
+      );
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectEqual(await rowsOf("tessera_review_requests"), []);
+
+      expectEqual(world.forge.writes(), []);
+
+      expectEqual(world.servers.first.requests().length, before);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Name the outcomes that an earlier write can leave. */
+  const earlierWrites: readonly {
+    /** Name the earlier write in the title. */
+    readonly earlier: string;
+
+    /** Select the answer of the host to the first write. */
+    readonly mode: WriteMode;
+
+    /** Name the result of both calls. */
+    readonly result: ReviewReceipt["result"];
+  }[] = [
+    {
+      earlier: "a dropped opening",
+      mode: "drop",
+      result: "uncertain",
+    },
+    {
+      earlier: "an answered opening",
+      mode: "answer",
+      result: "published",
+    },
+  ];
+
+  test.each(earlierWrites)(
+    "keeps the outcome of $earlier when the route is disabled later",
+    /** The stored operation answers before the route is judged. */
+    async function keepEarlierOutcome({ mode, result }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const outcome = {
+        result,
+        operationId: result === "published" ? authority.grant : null,
+      };
+
+      world.forge.control(mode);
+
+      expectFields(await publish(world, request, authority), outcome);
+
+      world.forge.control("answer");
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes: new Map(),
+        }),
+        outcome,
+      );
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Leave a closed review of the same pair. */
+  function leaveClosedReview({ forge }: World) {
+    forge.open({
+      state: "closed",
+    });
+  }
+
+  /** Leave an open review with the same title from the sibling repository. */
+  function leaveSiblingReview({ forge }: World) {
+    forge.setBranch(reviewSibling, "feature", head);
+
+    forge.open({
+      title,
+      sourceRepositoryId: reviewSibling.repositoryId,
+    });
+  }
+
+  /** Leave an open review with the same title to another target. */
+  function leaveOtherTarget({ forge }: World) {
+    forge.setBranch(reviewTarget, "release", base);
+
+    forge.open({
+      title,
+      targetRef: "release",
+    });
+  }
+
+  test.each([
+    {
+      other: "a closed review of the pair",
+      arrange: leaveClosedReview,
+    },
+    {
+      other: "a review from a sibling repository",
+      arrange: leaveSiblingReview,
+    },
+    {
+      other: "a review to another target",
+      arrange: leaveOtherTarget,
+    },
+  ])(
+    "opens beside $other",
+    /** The other review is not a duplicate. */
+    async function openBeside({ arrange }) {
+      const world = await openWorld();
+
+      arrange(world);
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        observed: {
+          review: {
+            number: 22,
+          },
+          others: [],
+        },
+      });
+    },
+  );
+
+  /** Say what each provider does with a source in a sibling repository. */
+  const siblingCases: readonly {
+    /** Select the wire format. */
+    readonly form: HostForm;
+
+    /** List the expected fields of the receipt. */
+    readonly expected: object;
+
+    /** Count the expected writes. */
+    readonly writes: number;
+
+    /** Count the expected rows of operations, and as many rows of receipts. */
+    readonly rows: number;
+  }[] = [
+    {
+      form: "github",
+      expected: {
+        result: "refused",
+        reason: "source",
+      },
+      writes: 0,
+      rows: 0,
+    },
+    {
+      form: "gitlab",
+      expected: {
+        result: "published",
+        reason: null,
+      },
+      writes: 1,
+      rows: 1,
+    },
+  ];
+
+  test.each(siblingCases)(
+    "handles a source in a sibling repository on $form",
+    /** Only GitLab can name a repository of the same owner as a source. */
+    async function openFromSibling({ form, expected, writes, rows }) {
+      const world = await openWorld(form);
+
+      world.forge.setBranch(reviewSibling, "feature", head);
+
+      const sibling: RepositoryBinding = await savedBinding(world.host, world.facts, {
+        alias: reviewSibling.alias,
+      });
+
+      const request = openRequest(
+        world,
+        {},
+        {
+          source: sibling,
+        },
+      );
+
+      const authority = await approve(request);
+
+      expectFields(await publish(world, request, authority), expected);
+
+      expectEqual(world.forge.writes().length, writes);
+
+      expectEqual((await rowsOf("tessera_host_operations")).length, rows);
+
+      expectEqual((await rowsOf("tessera_review_requests")).length, rows);
+    },
+  );
+
+  test(
+    "reports a rejected write as refused",
+    /** The host answers with a validation error. */
+    async function refuseRejected() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.forge.control("reject");
+
+      expectFields(await publish(world, request, authority), {
+        result: "refused",
+        reason: "rejected",
+        operationId: null,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(world.forge.reviews(), []);
+    },
+  );
+
+  /** Name the answers that hide a carried out write. */
+  const hiddenAnswers: readonly {
+    /** Select the answer of the host. */
+    readonly mode: WriteMode;
+  }[] = [
+    {
+      mode: "lose",
+    },
+    {
+      mode: "garble",
+    },
+  ];
+
+  test.each(hiddenAnswers)(
+    "finds the opened review after $mode and never writes again",
+    /** Repeat the command before and after a restart. */
+    async function findAfterAnswer({ mode }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.forge.control(mode);
+
+      const published = {
+        result: "published",
+        operationId: authority.grant,
+      };
+
+      expectFields(await publish(world, request, authority), published);
+
+      expectFields(await publish(world, request, authority), published);
+
+      await reconnect();
+
+      expectFields(await publish(world, request, authority), published);
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(world.forge.reviews().length, 1);
+    },
+  );
+
+  test(
+    "keeps a dropped write uncertain and never sends it again",
+    /** The host answers again, and nothing is repeated. */
+    async function keepDropped() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const uncertain = {
+        result: "uncertain",
+        operationId: null,
+      };
+
+      world.forge.control("drop");
+
+      expectFields(await publish(world, request, authority), uncertain);
+
+      world.forge.control("answer");
+
+      expectFields(await publish(world, request, authority), uncertain);
+
+      expectFields(await publish(world, request, authority), uncertain);
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(world.forge.reviews(), []);
+    },
+  );
+
+  /** Say what a lost answer to each changed text leaves. */
+  const lostChanges: readonly {
+    /** Select the changed field. */
+    readonly field: "title" | "body";
+
+    /** Name the expected result. */
+    readonly result: string;
+  }[] = [
+    {
+      field: "body",
+      result: "published",
+    },
+    {
+      field: "title",
+      result: "uncertain",
+    },
+  ];
+
+  test.each(lostChanges)(
+    "reports a lost answer to a changed $field as $result",
+    /** Only a body carries the marker that attributes the change. */
+    async function loseChange({ field, result }) {
+      const world = await openWorld();
+
+      seedReview(world);
+
+      const request = await updateRequest(world, {
+        field,
+        value: "Keep the journal",
+      });
+
+      const authority = await approve(request);
+
+      world.forge.control("lose");
+
+      expectFields(await publish(world, request, authority), {
+        result,
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(splitMarker(reviewOf(world, 21)[field]).body, "Keep the journal");
+    },
+  );
+
+  test(
+    "keeps a lost opening uncertain and on record when the look for it has no credential",
+    /** The credential disappears while the host carries out the write, and returns later. */
+    async function keepRecordWithoutCredential() {
+      const world = await openWorld();
+
+      const credentials = new Map(world.host.credentials);
+
+      const credential = credentials.get(firstSite.instance);
+
+      if (!credential) {
+        throw Error("The host has no credential for the installation");
+      }
+
+      const services: Partial<ReviewServices> = {
+        host: {
+          ...world.host,
+          credentials,
+        },
+      };
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Remove the credential of the installation. */
+      function removeCredential() {
+        credentials.delete(firstSite.instance);
+      }
+
+      world.forge.control("lose");
+
+      world.forge.onWrite(removeCredential);
+
+      const lost = await publish(world, request, authority, services);
+
+      expectEqual(lost, {
+        kind: "open",
+        result: "uncertain",
+        reason: null,
+        operationId: null,
+        ...repositoriesOf(world),
+        approved: {
+          source: head,
+          target: base,
+        },
+        effect: null,
+        observed: null,
+      });
+
+      expectEqual(await storedReceipts(), [lost]);
+
+      credentials.set(firstSite.instance, credential);
+
+      const found = await publish(world, request, authority, services);
+
+      expectFields(found, {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(world.forge.reviews().length, 1);
+
+      expectEqual(await storedReceipts(), [lost, found]);
+    },
+  );
+
+  test(
+    "fails the call but not the write when the journal is blocked once",
+    /** The repeated command stores the receipt without a second write. */
+    async function failUnrecorded() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const failure = new Blocked({
+        reason: "Denied",
+      });
+
+      let failed = false;
+
+      /** Store a receipt as the real journal does, except on the first attempt. */
+      function record(...stored: Parameters<typeof recordReview>) {
+        if (failed) {
+          return recordReview(...stored);
+        }
+
+        failed = true;
+
+        return Effect.fail(failure);
+      }
+
+      const services = {
+        record,
+      };
+
+      expectEqual(await publish(world, request, authority, services), {
+        failed: failure,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(world.forge.reviews().length, 1);
+
+      expectEqual(await storedReceipts(), []);
+
+      const repeated = await publish(world, request, authority, services);
+
+      expectFields(repeated, {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+
+      expectEqual(await storedReceipts(), [repeated]);
+    },
+  );
+
+  test(
+    "hands the journal the returned receipt and the key of the request alone",
+    /** The key holds no repository, title or body. */
+    async function recordKeyAlone() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const handed: {
+        /** Keep the key as it arrived. */
+        readonly key: Parameters<typeof recordReview>[0];
+
+        /** Keep the receipt as it arrived. */
+        readonly receipt: ReviewReceipt;
+      }[] = [];
+
+      /** Keep the arguments, then store them in the real journal. */
+      function record(...[key, receipt]: Parameters<typeof recordReview>) {
+        handed.push({
+          key,
+          receipt,
+        });
+
+        return recordReview(key, receipt);
+      }
+
+      const returned = await publish(world, request, authority, {
+        record,
+      });
+
+      expectFields(returned, {
+        result: "published",
+      });
+
+      expectEqual(handed, [
+        {
+          key: {
+            projectId,
+            actorId: "ACTOR-owner",
+            requestId: "REQUEST-open",
+            runId: "RUN-a",
+          },
+          receipt: returned,
+        },
+      ]);
+    },
+  );
+
+  /** Store the review without its marker. */
+  function removeMarker({ forge }: World) {
+    forge.distort({
+      body,
+    });
+  }
+
+  /** Store the review with another text. */
+  function editText({ forge }: World) {
+    forge.distort({
+      title: "Edited by a person",
+    });
+  }
+
+  /** Let a second review carry a copy of the marker. */
+  function copyMarker({ forge }: World, operationId: string) {
+    /** Open the copy before the approved write is carried out. */
+    function openCopy() {
+      forge.open({
+        title,
+        body: markedBody(body, operationId),
+        draft: true,
+      });
+    }
+
+    forge.onWrite(openCopy);
+  }
+
+  /** Name what disturbs the result of a lost opening. */
+  const disturbances: readonly {
+    /** Name the disturbance in the title. */
+    readonly disturbance: string;
+
+    /** Introduce the disturbance before the write. */
+    readonly arrange: (world: World, operationId: string) => void;
+  }[] = [
+    {
+      disturbance: "a removed marker",
+      arrange: removeMarker,
+    },
+    {
+      disturbance: "an edited title",
+      arrange: editText,
+    },
+    {
+      disturbance: "a copy of the marker",
+      arrange: copyMarker,
+    },
+  ];
+
+  test.each(disturbances)(
+    "keeps a lost opening with $disturbance uncertain",
+    /** The unchanged lost answer is the control. */
+    async function keepDisturbed({ arrange }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.forge.control("lose");
+
+      arrange(world, authority.grant);
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+        operationId: null,
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  test(
+    "does not take the review of a person as the result of a dropped write",
+    /** The review of the person has the same text without a marker. */
+    async function ignorePersonReview() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Open the same review without a marker. */
+      function openByPerson() {
+        world.forge.open({
+          title,
+          body,
+          draft: true,
+        });
+      }
+
+      world.forge.control("drop");
+
+      world.forge.onWrite(openByPerson);
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+        operationId: null,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Describe one way in which a host opens something else. */
+  type Distortion = {
+    /** Select the wire format. */
+    readonly form: HostForm;
+
+    /** Name the difference in the title. */
+    readonly distortion: string;
+
+    /** Replace fields of the opened review. */
+    readonly changes: Parameters<World["forge"]["distort"]>[0];
+  };
+
+  /** Combine a provider with every distortion. */
+  function distortionsOf({ form }: (typeof forms)[number]): readonly Distortion[] {
+    return [
+      {
+        form,
+        distortion: "a ready review",
+        changes: {
+          draft: false,
+        },
+      },
+      {
+        form,
+        distortion: "another title",
+        changes: {
+          title: "Another title",
+        },
+      },
+      {
+        form,
+        distortion: "another target",
+        changes: {
+          targetRef: "release",
+        },
+      },
+    ];
+  }
+
+  test.each(forms.flatMap(distortionsOf))(
+    "never publishes $distortion on $form",
+    /** The host opens something else than approved. */
+    async function refuseDistorted({ form, changes }) {
+      const world = await openWorld(form);
+
+      world.forge.setBranch(reviewTarget, "release", base);
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.forge.distort(changes);
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+        operationId: null,
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  test.each([
+    {
+      side: "source",
+      site: reviewFork,
+      ref: "feature",
+      tips: {
+        source: moved,
+        target: base,
+      },
+      shownHead: moved,
+    },
+    {
+      side: "target",
+      site: reviewTarget,
+      ref: "main",
+      tips: {
+        source: head,
+        target: moved,
+      },
+      shownHead: head,
+    },
+  ])(
+    "reports a $side that moved after the checks as stale",
+    /** The branch moves while the write is on its way. */
+    async function reportStale({ side, site, ref, tips, shownHead }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Push to the branch. */
+      function push() {
+        world.forge.setBranch(site, ref, moved);
+      }
+
+      world.forge.onWrite(push);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        approved: {
+          source: head,
+          target: base,
+        },
+        observed: {
+          review: {
+            head: shownHead,
+          },
+          tips,
+          stale: [side],
+        },
+      });
+    },
+  );
+
+  test(
+    "lists other open reviews and reports a later closed review",
+    /** Another client opens the same pair while the write is on its way. */
+    async function reportOthers() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Open a review of the same pair. */
+      function openRival() {
+        world.forge.open();
+      }
+
+      world.forge.onWrite(openRival);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        observed: {
+          review: {
+            number: 22,
+          },
+          others: [21],
+        },
+      });
+
+      world.forge.change(22, {
+        state: "closed",
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        observed: {
+          review: {
+            number: 22,
+            state: "closed",
+          },
+        },
+      });
+    },
+  );
+
+  test(
+    "denies a role that may only read and records the denial",
+    /** The role changes after the approval. */
+    async function denyReader() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const audited = (await rowsOf("tessera_audit")).length;
+
+      world.facts.role = "reviewer";
+
+      expectEqual(await publish(world, request, authority), {
+        denied: "approval",
+      });
+
+      expectEqual(world.forge.writes(), []);
+
+      expectMore((await rowsOf("tessera_audit")).length, audited);
+    },
+  );
+
+  test.each([
+    {
+      side: "source",
+      alias: reviewFork.alias,
+    },
+    {
+      side: "target",
+      alias: reviewTarget.alias,
+    },
+  ])(
+    "denies a write after the read grant of the $side ends",
+    /** The grant ends after the approval. */
+    async function denyUnreadable({ alias }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.facts.readable.delete(alias);
+
+      expectEqual(await publish(world, request, authority), {
+        denied: "forbidden",
+      });
+
+      expectEqual(world.forge.writes(), []);
+    },
+  );
+
+  /** Revoke the approval right before the store checks the marked request again. */
+  function revokingStore({ scope }: OwnerAuthority): ReviewServices["store"] {
+    /** Revoke, then confirm in the real store. */
+    function confirmDispatched(
+      ...marked: Parameters<ReviewServices["store"]["confirmDispatched"]>
+    ) {
+      /** Run both steps one after the other. */
+      function* revokeThenConfirm() {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`update tessera_approvals set status='revoked'
+          where approval_id=${scope.approvalId}`;
+
+        return yield* hostOperationStore.confirmDispatched(...marked);
+      }
+
+      return Effect.gen(revokeThenConfirm);
+    }
+
+    return {
+      ...hostOperationStore,
+      confirmDispatched,
+    };
+  }
+
+  test(
+    "sends nothing when the approval is revoked and accepts a new one",
+    /** A new command with a new approval publishes. */
+    async function refuseRevoked() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      expectFields(
+        await publish(world, request, authority, {
+          store: revokingStore(authority),
+        }),
+        {
+          result: "refused",
+          reason: "forbidden",
+        },
+      );
+
+      expectEqual(world.forge.writes(), []);
+
+      const again = openRequest(
+        world,
+        {},
+        {
+          requestId: "REQUEST-again",
+        },
+      );
+
+      const renewed = await approve(again);
+
+      expectFields(await publish(world, again, renewed), {
+        result: "published",
+        operationId: renewed.grant,
+      });
+    },
+  );
+
+  test(
+    "writes once for concurrent calls and denies another content",
+    /** The same request ID with another title is a conflict. */
+    async function writeOnce() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      await Promise.all([publish(world, request, authority), publish(world, request, authority)]);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+      });
+
+      const other = openRequest(world, {
+        title: "Another title",
+      });
+
+      expectEqual(await publish(world, other, authority), {
+        denied: "conflict",
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  test(
+    "stores one receipt for each returning call",
+    /** A denied call and a refused plan add none. */
+    async function storeReceipts() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const first = await publish(world, request, authority);
+
+      const repeated = await publish(world, request, authority);
+
+      expectFields(
+        await publish(
+          world,
+          openRequest(world, {
+            title: "Draft: Add the journal",
+          }),
+          authority,
+        ),
+        {
+          result: "refused",
+          reason: "draft-prefix",
+        },
+      );
+
+      world.facts.readable.delete(reviewFork.alias);
+
+      expectEqual(await publish(world, request, authority), {
+        denied: "forbidden",
+      });
+
+      expectEqual(await storedReceipts(), [first, repeated]);
+    },
+  );
+
+  /** Carry out and answer the write. */
+  function keepAnswer() {}
+
+  /** Lose the answer to the write. */
+  function dropWrite({ forge }: World) {
+    forge.control("drop");
+  }
+
+  /** Move the source before the write. */
+  function moveBeforeWrite(world: World) {
+    moveSource(world);
+  }
+
+  test.each([
+    {
+      outcome: "a published opening",
+      arrange: keepAnswer,
+      result: "published",
+    },
+    {
+      outcome: "a lost answer",
+      arrange: dropWrite,
+      result: "uncertain",
+    },
+    {
+      outcome: "a refusal",
+      arrange: moveBeforeWrite,
+      result: "refused",
+    },
+  ])(
+    "stores no token and no text after $outcome",
+    /** Read every stored row as text. */
+    async function keepTextSecret({ arrange, result }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      arrange(world);
+
+      const receipt = await publish(world, request, authority);
+
+      expectFields(receipt, {
+        result,
+      });
+
+      const secrets = [syntheticToken(firstSite.instance), title, "First line", "Second line"];
+
+      expectWithout(JSON.stringify(receipt), secrets);
+
+      expectWithout(await storedText(), secrets);
+    },
+  );
+
+  /** Describe one preview and what it shows. */
+  const previewCases: readonly {
+    /** Name the situation in the title. */
+    readonly situation: string;
+
+    /** Select the previewed write. */
+    readonly kind: "open" | "update";
+
+    /** Introduce the situation. */
+    readonly arrange: (world: World) => void;
+
+    /** List the expected fields of the preview. */
+    readonly expected: object;
+  }[] = [
+    {
+      situation: "an opening without a cause",
+      kind: "open",
+      arrange: keepAnswer,
+      expected: {
+        refusal: null,
+        tips: {
+          source: head,
+          target: base,
+        },
+        review: null,
+        notices: ["moving-head", "duplicate-race"],
+      },
+    },
+    {
+      situation: "a change without a cause",
+      kind: "update",
+      arrange: keepAnswer,
+      expected: {
+        refusal: null,
+        tips: {
+          source: head,
+          target: base,
+        },
+        review: {
+          number: 21,
+        },
+        notices: ["unconditional-edit"],
+      },
+    },
+    {
+      situation: "a moved source",
+      kind: "open",
+      arrange: moveBeforeWrite,
+      expected: {
+        refusal: "head-moved",
+      },
+    },
+    {
+      situation: "a moved target",
+      kind: "open",
+      arrange: moveTarget,
+      expected: {
+        refusal: "target-moved",
+      },
+    },
+    {
+      situation: "an open review of the pair",
+      kind: "open",
+      arrange: openOneDuplicate,
+      expected: {
+        refusal: "exists",
+        review: {
+          number: 21,
+        },
+      },
+    },
+    {
+      situation: "a title that a person edited",
+      kind: "update",
+      arrange: editTitle,
+      expected: {
+        refusal: "changed",
+      },
+    },
+  ];
+
+  test.each(previewCases)(
+    "previews $situation without a record and a write",
+    /** Read the host and change nothing. */
+    async function previewSituation({ kind, arrange, expected }) {
+      const world = await openWorld();
+
+      const request = await commandFor(world, kind);
+
+      const authority = await approve(request);
+
+      arrange(world);
+
+      expectFields(await preview(world, request, authority), {
+        success: expected,
+      });
+
+      expectEqual(world.forge.writes(), []);
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectEqual(await rowsOf("tessera_review_requests"), []);
+    },
+  );
+
+  test(
+    "previews a disabled route without a request to the host",
+    /** The enabled route is the control. */
+    async function previewDisabled() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const before = world.servers.first.requests().length;
+
+      expectFields(
+        await preview(world, request, authority, {
+          routes: new Map(),
+        }),
+        {
+          success: {
+            refusal: "disabled",
+            tips: null,
+          },
+        },
+      );
+
+      expectEqual(world.servers.first.requests().length, before);
+
+      expectFields(await preview(world, request, authority), {
+        success: {
+          refusal: null,
+        },
+      });
+    },
+  );
+
+  test.each([
+    {
+      side: "source",
+      alias: reviewFork.alias,
+    },
+    {
+      side: "target",
+      alias: reviewTarget.alias,
+    },
+  ])(
+    "fails a preview without the read grant of the $side",
+    /** No request reaches the host. */
+    async function failUnreadable({ alias }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const before = world.servers.first.requests().length;
+
+      world.facts.readable.delete(alias);
+
+      expectFields(await preview(world, request, authority), {
+        failure: {
+          _tag: "AccessDenied",
+        },
+      });
+
+      expectEqual(world.servers.first.requests().length, before);
+    },
+  );
+
+  test.each([
+    {
+      side: "source",
+      alias: reviewFork.alias,
+    },
+    {
+      side: "target",
+      alias: reviewTarget.alias,
+    },
+  ])(
+    "fails a preview whose read grant of the $side ends while it runs",
+    /** The grant ends after the first read of a branch. */
+    async function failEndedPreview({ alias }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** End the grant once a branch was read. */
+      function endGrant() {
+        return Effect.sync(
+          /** Remove the alias. */
+          function remove() {
+            world.facts.readable.delete(alias);
+          },
+        );
+      }
+
+      /** Read a branch and end the grant behind it. */
+      function tip(...asked: Parameters<World["provider"]["tip"]>) {
+        return Effect.tap(world.provider.tip(...asked), endGrant);
+      }
+
+      const routes = new Map([
+        [
+          request.destination.binding.adapter,
+          {
+            ...world.provider,
+            tip,
+          },
+        ],
+      ]);
+
+      expectFields(
+        await preview(world, request, authority, {
+          routes,
+        }),
+        {
+          failure: {
+            _tag: "AccessDenied",
+          },
+        },
+      );
+    },
+  );
+
+  /** Keep the read grant of the source. */
+  function keepGrant() {}
+
+  /** End the read grant of the source. */
+  function endSourceGrant({ facts }: World) {
+    facts.readable.delete(reviewFork.alias);
+  }
+
+  test.each([
+    {
+      grant: "ends",
+      during: endSourceGrant,
+      failure: "AccessDenied",
+    },
+    {
+      grant: "stays",
+      during: keepGrant,
+      failure: "RepositoryDenied",
+    },
+  ])(
+    "fails a preview of another target repository with $failure when the source grant $grant",
+    /** The host answers the lookup of the target repository with another ID. */
+    async function failOtherTarget({ during, failure }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Run the step of the case, then answer with another repository at the configured path. */
+      function answerOtherRepository() {
+        during(world);
+
+        return success({
+          id: 999,
+          full_name: reviewTarget.path.join("/"),
+        });
+      }
+
+      world.servers.first.answerWith(
+        hostRoutes.github.repository(reviewTarget.path),
+        answerOtherRepository,
+      );
+
+      expectFields(await preview(world, request, authority), {
+        failure: {
+          _tag: failure,
+        },
+      });
+    },
+  );
+}
+
+postgresSuite("review requests", testReviewRequests);

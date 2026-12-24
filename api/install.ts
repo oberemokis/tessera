@@ -19,6 +19,7 @@ const journal = [
   "imports",
   "host_operations",
   "run_sources",
+  "review_requests",
 ];
 
 const tables = [
@@ -37,6 +38,7 @@ const tables = [
   "tessera_imports",
   "tessera_host_operations",
   "tessera_run_sources",
+  "tessera_review_requests",
   "tessera_guided",
   "tessera_guided_steps",
   "tessera_harness",

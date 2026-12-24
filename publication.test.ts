@@ -5,25 +5,29 @@ import { join } from "node:path";
 import { Effect, Exit, Result, Scope } from "effect";
 import { SqlClient } from "effect/sql";
 import { beforeEach, expect, onTestFinished, test } from "vitest";
-import { HostDenied, type HostIntent } from "./core/host-operation.ts";
+import { HostDenied } from "./core/host-operation.ts";
 import type {
   Directory,
   RepositoryBinding,
   RepositoryInstance,
   RepositoryMapping,
 } from "./core/repository.ts";
+import {
+  approvalFacts,
+  approveWrite,
+  owner,
+  type OwnerAuthority,
+  type OwnerFacts,
+  ownerServices,
+  projectId,
+  savedBinding,
+} from "./owner-fixture.ts";
 import { AccessDenied } from "./policies/access.ts";
 import type { PublicationReason, RefUpdate } from "./policies/branch-publication.ts";
-import { decodeApproval, type Approval } from "./policies/approval.ts";
-import { hostInputDigest } from "./policies/host-write.ts";
 import { createRegistry } from "./runtime/adapters.ts";
 import { github } from "./runtime/github.ts";
 import { gitlab } from "./runtime/gitlab.ts";
-import {
-  lookupRepository,
-  type RepositoryCaller,
-  type RepositoryHost,
-} from "./runtime/repository-host.ts";
+import type { RepositoryCaller, RepositoryHost } from "./runtime/repository-host.ts";
 import {
   firstSite,
   repositoryServers,
@@ -33,7 +37,6 @@ import {
   success,
 } from "./runtime/repository-host-fixture.ts";
 import { migrate } from "./state/migrations.ts";
-import { decideApproval } from "./state/postgres-approvals.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
 import { start } from "./workflows/engineering-fixture.ts";
@@ -43,7 +46,7 @@ import {
   publicationProject,
   type ServerRequest,
 } from "./workspace/publication-fixture.ts";
-import type { HostCommand, HostFailure, HostServices } from "./orchestration/host-operation.ts";
+import type { HostFailure } from "./orchestration/host-operation.ts";
 import {
   previewPublication,
   publicationPlan,
@@ -52,15 +55,6 @@ import {
   type PublicationRequest,
   type PublicationServices,
 } from "./orchestration/publication.ts";
-
-/** Identify the project of the accepted change. */
-const projectId = "PROJECT-journal";
-
-/** Identify the actor who owns every push. */
-const owner = "ACTOR-owner";
-
-/** Identify the stage that publishes. */
-const stage = "STAGE-publish";
 
 /** Name the Git remote of the project that points at the fork. */
 const remote = "fork";
@@ -82,19 +76,6 @@ type Form =
   | "github"
   /** The host answers like GitLab. */
   | "gitlab";
-
-/** Hold the trusted facts that a test changes between and during calls. */
-type Facts = {
-  /** Name the owner's role for writes. */
-  role:
-    /** The role may write. */
-    | "implementer"
-    /** The role may only read. */
-    | "reviewer";
-
-  /** List the aliases that the owner may read. */
-  readonly readable: Set<string>;
-};
 
 /** Create a temporary directory that is removed when the test ends. */
 function ownedDirectory() {
@@ -236,157 +217,6 @@ function hostOn(servers: ApiServers, git: GitServer, form: Form): RepositoryHost
   };
 }
 
-/** Resolve the owner's read grant for one alias, or deny it once the test removes it. */
-function readFacts({ readable }: Facts, alias: string): Effect.Effect<unknown, AccessDenied> {
-  if (!readable.has(alias)) {
-    return Effect.fail(
-      new AccessDenied({
-        reason: "grant",
-      }),
-    );
-  }
-
-  const context = {
-    actorId: owner,
-    projectId,
-    stageId: stage,
-    environment: "preview",
-  };
-
-  return Effect.succeed({
-    ...context,
-    action: "repository.read",
-    resource: {
-      projectId,
-      target: alias,
-    },
-    lineage: [
-      {
-        ...context,
-        target: alias,
-        role: "reviewer",
-      },
-    ],
-    tools: ["repository.read"],
-  });
-}
-
-/** Identify the owner as the reader of one alias. The facts are read again at each check. */
-function callerOf(facts: Facts, alias: string): RepositoryCaller {
-  /** Read the facts of this moment. */
-  function resolve() {
-    return readFacts(facts, alias);
-  }
-
-  return {
-    actorId: owner,
-    projectId,
-    facts: Effect.suspend(resolve),
-  };
-}
-
-/** Build the read check of the owner from the facts and the present directory. */
-function readAccess(facts: Facts): HostServices["read"] {
-  /** Report the repository behind the alias, or deny the read. */
-  function read({ alias, apiRoot, repositoryId }: RepositoryBinding) {
-    return Effect.as(callerOf(facts, alias).facts, {
-      actorId: owner,
-      projectId,
-      repository: {
-        apiRoot,
-        repositoryId,
-      },
-    });
-  }
-
-  return read;
-}
-
-/** Resolve approval facts that match the terms. */
-function approvalFacts(
-  scope: Approval["scope"],
-  callerRole:
-    /** The actor of the approval asks. */
-    | "operator"
-    /** The assigned approver answers. */
-    | "approver",
-  role: Facts["role"] = "implementer",
-) {
-  const context = {
-    actorId: scope.actorId,
-    projectId: scope.projectId,
-    stageId: scope.stageId,
-    environment: scope.environment,
-  };
-
-  return {
-    caller: {
-      actorId: callerRole === "operator" ? scope.actorId : scope.approverId,
-      projectId: scope.projectId,
-      role: callerRole,
-    },
-    live: scope,
-    access: {
-      ...context,
-      action: scope.action,
-      resource: {
-        projectId: scope.projectId,
-        target: scope.target,
-      },
-      lineage: [
-        {
-          ...context,
-          target: scope.target,
-          role,
-        },
-      ],
-      tools: [scope.action],
-    },
-  };
-}
-
-/** Decode the terms that cover one planned push. */
-function scopeFor(intent: HostIntent): Approval["scope"] {
-  const { scope } = Effect.runSync(
-    decodeApproval({
-      event: "request",
-      scope: {
-        projectId: intent.projectId,
-        requestId: intent.requestId,
-        approvalId: intent.requestId.replace("REQUEST", "APPROVAL"),
-        actorId: intent.actorId,
-        approverId: "ACTOR-lead",
-        action: "repository.write",
-        stageId: stage,
-        environment: "preview",
-        target: intent.destination.alias,
-        candidate: intent.candidate,
-        policy: "policy-1",
-        inputDigest: hostInputDigest(intent),
-        expiresAt: Date.UTC(2099, 0, 1),
-      },
-    }),
-  );
-
-  return scope;
-}
-
-/** Verify one alias at its host and receive the record that a caller saves. */
-function savedBinding(host: RepositoryHost, facts: Facts, alias: string) {
-  return Effect.runPromise(
-    lookupRepository(host, {
-      ...callerOf(facts, alias),
-      stage,
-      reference: {
-        kind: "alias",
-        alias,
-      },
-      required: [],
-      optional: [],
-    }),
-  );
-}
-
 /**
  * Prepare a project with an accepted commit, an upstream repository and its fork. The branch
  * `main` of the fork is at the base of the change, and the Git remote pushes to the fork.
@@ -408,7 +238,7 @@ async function openWorld(form: Form = "github") {
 
   const host = hostOn(servers, git, form);
 
-  const facts: Facts = {
+  const facts: OwnerFacts = {
     role: "implementer",
     readable: new Set([firstSite.alias, upstream.alias]),
   };
@@ -421,8 +251,12 @@ async function openWorld(form: Form = "github") {
     address,
     host,
     facts,
-    source: await savedBinding(host, facts, upstream.alias),
-    destination: await savedBinding(host, facts, firstSite.alias),
+    source: await savedBinding(host, facts, {
+      alias: upstream.alias,
+    }),
+    destination: await savedBinding(host, facts, {
+      alias: firstSite.alias,
+    }),
   };
 }
 
@@ -453,37 +287,15 @@ function requestFor(
   };
 }
 
-/** Identify a consumed approval. */
-type Authority = Pick<
-  HostCommand,
-  /** Supply the terms. */
-  | "scope"
-  /** Supply the operation ID that the approval created. */
-  | "grant"
->;
-
 /** Supply the real store and the facts of the world, with some services replaced. */
 function servicesFor(
   { host, facts }: World,
-  { scope }: Authority,
+  authority: OwnerAuthority,
   changes: Partial<PublicationServices> = {},
 ): PublicationServices {
-  /** Read the owner's present role. */
-  function resolveWrite() {
-    return approvalFacts(scope, "operator", facts.role);
-  }
-
-  /** Identify the owner as the reader of a saved repository. */
-  function caller({ alias }: RepositoryBinding) {
-    return callerOf(facts, alias);
-  }
-
   return {
-    store: hostOperationStore,
-    write: Effect.sync(resolveWrite),
-    read: readAccess(facts),
+    ...ownerServices(facts, authority),
     host,
-    caller,
     routes: new Set([firstSite.instance]),
     ...changes,
   };
@@ -968,7 +780,7 @@ function hasOpenedPush({ requests }: GitServer) {
 /** Watch the push grant of the owner and replace its facts once the push was opened. */
 function writeAfterProbe(
   { git }: World,
-  { scope }: Authority,
+  { scope }: OwnerAuthority,
   later: PublicationServices["write"],
 ) {
   let askedAfterProbe = 0;
@@ -1001,7 +813,7 @@ type EndedGrant = {
   readonly cause: string;
 
   /** Supply the answer of the write check after the probe. */
-  readonly later: (authority: Authority) => PublicationServices["write"];
+  readonly later: (authority: OwnerAuthority) => PublicationServices["write"];
 };
 
 const endedGrants: readonly EndedGrant[] = [
@@ -1284,51 +1096,17 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   beforeEach(prepare);
 
   /** Ask for an approval of a planned push and consume it. */
-  async function approve(world: World, request: PublicationRequest): Promise<Authority> {
-    const plan = Result.getOrThrow(publicationPlan(world.host.directory, request));
+  function approve(world: World, request: PublicationRequest) {
+    const { intent } = Result.getOrThrow(publicationPlan(world.host.directory, request));
 
-    const scope = scopeFor(plan.intent);
-
-    /** Decide one event of the approval in its own transaction. */
-    function decide(
-      event:
-        /** Ask for the approval. */
-        | "request"
-        /** Accept the request. */
-        | "approve",
-    ) {
-      const callerRole = event === "approve" ? "approver" : "operator";
-
-      return database().runPromise(
-        decideApproval(
-          {
-            event,
-            scope,
-          },
-          Effect.succeed(approvalFacts(scope, callerRole)),
-        ),
-      );
-    }
-
-    await decide("request");
-
-    const { operationId } = await decide("approve");
-
-    if (operationId === undefined) {
-      throw Error("The approval was not consumed");
-    }
-
-    return {
-      scope,
-      grant: operationId,
-    };
+    return approveWrite(database, intent);
   }
 
   /** Publish under a consumed approval and receive the end of the call as a value. */
   function publish(
     world: World,
     request: PublicationRequest,
-    authority: Authority,
+    authority: OwnerAuthority,
     changes: Partial<PublicationServices> = {},
   ) {
     const call = publishRevision(request, authority, servicesFor(world, authority, changes));
@@ -1873,7 +1651,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   }
 
   /** Preview a publication and receive the preview or the refusal as a value. */
-  function preview(world: World, request: PublicationRequest, authority: Authority) {
+  function preview(world: World, request: PublicationRequest, authority: OwnerAuthority) {
     const call = previewPublication(request, servicesFor(world, authority));
 
     return database().runPromise(Effect.result(call));
@@ -1943,7 +1721,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   );
 
   /** Revoke the approval right before the store checks the marked request again. */
-  function revokingStore({ scope }: Authority): PublicationServices["store"] {
+  function revokingStore({ scope }: OwnerAuthority): PublicationServices["store"] {
     /** Revoke, then confirm in the real store. */
     function confirmDispatched(
       ...marked: Parameters<PublicationServices["store"]["confirmDispatched"]>
@@ -1995,8 +1773,8 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   );
 
   /** Deny the read of one alias between the probe of the push and the push. */
-  function readEndingAfterProbe({ git, facts }: World, alias: string) {
-    const read = readAccess(facts);
+  function readEndingAfterProbe({ git, facts }: World, authority: OwnerAuthority, alias: string) {
+    const { read } = ownerServices(facts, authority);
 
     /** Detect the time between the probe and the push. */
     function isBeforePush() {
@@ -2056,7 +1834,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(
         await publish(world, request, authority, {
-          read: readEndingAfterProbe(world, alias),
+          read: readEndingAfterProbe(world, authority, alias),
         }),
         {
           denied: "forbidden",
@@ -2332,7 +2110,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
       const authority = await approve(world, request);
 
       const services = servicesFor(world, authority, {
-        read: readEndingAfterProbe(world, upstream.alias),
+        read: readEndingAfterProbe(world, authority, upstream.alias),
       });
 
       const call = previewPublication(request, services);
@@ -2646,9 +2424,11 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const authority = await approve(world, request);
 
+      const services = ownerServices(facts, authority);
+
       /** Identify the owner, and deny the facts once a push arrived. */
-      function caller({ alias }: RepositoryBinding): RepositoryCaller {
-        const present = callerOf(facts, alias);
+      function caller(saved: RepositoryBinding): RepositoryCaller {
+        const present = services.caller(saved);
 
         /** Read the facts of this moment. */
         function resolve(): RepositoryCaller["facts"] {

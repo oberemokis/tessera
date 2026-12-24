@@ -81,8 +81,12 @@ function isPlainSegment(segment: string) {
   );
 }
 
-/** Accept the full name of one branch. Any other text could address a tag or several refs. */
-function namesBranch({ ref }: RefUpdate) {
+/**
+ * Accept the full name of one branch. Any other text could address a tag or several refs.
+ * @param ref Name to check, with refs/heads/ in front.
+ * @returns Whether the name is one plain branch below refs/heads/.
+ */
+export function namesBranch(ref: string): boolean {
   return (
     ref.length <= longestRef &&
     ref.startsWith(branchPrefix) &&
@@ -134,7 +138,7 @@ export function updateRefusal(update: RefUpdate):
   | PublicationReason
   /** The form of the update is acceptable. */
   | undefined {
-  if (!namesBranch(update)) {
+  if (!namesBranch(update.ref)) {
     return "ref";
   }
 
