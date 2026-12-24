@@ -186,16 +186,159 @@ After uncertainty, call `locate` and `reconcile` with the original target.
 A lost creation response or a crash between the fence and submission can
 leave a permanent blocker. Neither permits automatic resubmission.
 
-Observation reads ascending pages (up to 256 messages), collapses identical
-adjacent duplicates and checks prompt correlation, active state and session
-outcome. Ambiguity blocks progress. Completion references identify remote
-idle events, not acceptance evidence. `requestCancellation` acknowledges an
-interrupt. A cancelled session does not prove external tool termination;
-`confirmCancellation` is unsupported.
+Observation reads ascending pages (up to 256 messages per session), collapses
+identical adjacent duplicates and checks prompt correlation, active state and
+session outcome. It also accounts for the
+[background work](#native-background-work) of the session, so a finished
+session alone does not complete a stage. Ambiguity blocks progress. Completion
+references identify remote idle events, not acceptance evidence.
+
+`requestCancellation` saves the cancellation, then asks OpenCode to stop the
+session and all work below it. An accepted request does not prove that a
+process ended. Observe again to learn that. `confirmCancellation` is
+unsupported.
 
 The PostgreSQL suite starts an isolated authenticated OpenCode CLI service
 with a local model fixture. It discards the prompt acknowledgement and
 reconnects through a new client and database runtime.
+
+## Native background work
+
+An agent can start child sessions and background commands that outlive its
+answer. A stage therefore ends only when all of this work is accounted for.
+
+A unit of work is the turn that Tessera prompted, one round of a child session,
+one background command or one dispatch of an Orca worker. Each enrolled unit is
+a row in `tessera_work` with its identities at the host, so a restarted Tessera
+finds the same work again. `openCodeStore.migrate` creates the table. An older
+installation fails `check` until its owner runs the
+[upgrade](../api/README.md#upgrade-interrupted-setup-and-removal).
+
+The [shared decision](work.ts) knows neither OpenCode nor Orca. It keeps four
+facts about a unit apart, and none of them proves another: the outcome of the
+task, the verdict of its check, the end of its process and the release of its
+terminal.
+
+| Stage | Meaning |
+| --- | --- |
+| `running` | A unit still runs, or a needed outcome or a release is pending. |
+| `unknown` | Something is not proven, or the host reports work that nobody enrolled. |
+| `completed` | Every unit ended, and every needed outcome and check is good. |
+| `failed` | Every unit ended. A needed task failed, or a needed check did not pass. |
+| `cancelled` | Every unit ended after a cancellation. |
+
+A settled task whose process can still write holds the stage open. While a stage
+is `running` or `unknown`, keep its
+[lease](../workspace/README.md#candidate-checkpoints) and start no replacement.
+
+An attempt has room for 32 units besides its turn. Children and commands share
+this limit. Work beyond it stays unenrolled and blocks the stage.
+
+### Resolve an unknown stage
+
+First observe again. A stage is briefly `unknown` while the result of background
+work is on its way to the parent session. If the state stays, find the reason:
+read the saved record with `read` of the [work store](work-store.ts) and pass it
+to `decideWork`. If this record looks complete, look at the sessions in OpenCode:
+reports about unenrolled work are not saved, and neither is the fact that a
+session works again after its saved end. The stage also stays `unknown` until the
+parent session confirms its own end.
+
+| Reason | What to do |
+| --- | --- |
+| `missing`, `outcome-unknown` | Find the work at its host under the saved identities, then observe again. |
+| `exit-unproven` | Make sure that the work has ended. The host must report the end. If a session works again after its saved end, wait until it rests, then observe again. |
+| `release-unknown` | Check in Orca what became of the terminal, then observe again. |
+| `unassociated` | Look for work at the host that the record does not name. |
+| `contradiction` | Compare both reports with the host. No later report resolves it. |
+
+Tessera has no command that declares work finished. If the host can no longer
+prove the end, the stage stays blocked.
+
+### Work in OpenCode
+
+These rules hold for OpenCode 2.5.1:
+
+- An idle parent session proves nothing. The adapter asks OpenCode for all
+  sessions below the prompted one. It reads the history and the commands of each,
+  the running jobs, and after an interrupt the inbox.
+- A background command of the prompted session or of a child that it started
+  counts as a check. Exit code 0 passes. Any other code, a signal or a timeout
+  fails the stage. A command that OpenCode killed on request counts as cancelled.
+- An interrupt ends the call of a foreground command, but not always its process.
+  The adapter follows such a command and every background command until OpenCode
+  reports the end.
+- A session below the prompted one that has no recorded start blocks the stage
+  while it works or lacks a result of its own work. Its commands hold the stage
+  until they end, but their exit codes do not count. OpenCode also gives each
+  answer of such a session to the session above it. The stage then stays blocked,
+  because no recorded start explains that result.
+- A session that OpenCode does not place below the prompted one is never read.
+  Neither it nor its jobs get a stop request. While such a job is listed, a
+  cancellation does not return `requested`.
+- If a result of background work wakes a session, and it then continues a session
+  whose earlier call had failed, the attempt stays `UnknownOutcome`. A person has
+  to resolve it.
+- A child that starts a child of its own blocks the stage for good. So does a
+  prompt to a child that its parent did not send. Do not write to a child
+  session yourself.
+- OpenCode forgets its commands when it restarts. The end of such a command is
+  proven only if Tessera saved it earlier or the session already received a
+  completed result. Otherwise the stage stays blocked. Do not restart the
+  service while a command runs.
+- An interrupted or cancelled session does not prove that its processes ended. A
+  process that a command detached stays invisible, even after the end of the
+  stage.
+- A saved operation is bound to the address of the service. Give the service a
+  fixed port. After a start on another port the work stays blocked until the
+  service answers at its old address.
+
+`requestCancellation` sends nothing and returns `UnknownOutcome` if the attempt
+has already ended. Otherwise it saves the cancellation, cancels the jobs of
+commands and interrupts the active sessions, in at most five passes 250 ms apart.
+It does so even when the work cannot be read completely. Only if a saved record
+already proves the end does it keep that result: it sends the requests, saves no
+cancellation and returns `UnknownOutcome`. A request whose answer was lost is not
+sent again in the same call, but the other requests still go out. The work behind
+it can therefore go on until you request the cancellation again. If the call has
+not seen everything at rest by the last pass, it also returns `UnknownOutcome`.
+
+`UnknownOutcome` does not say whether the cancellation was saved. Observe first.
+If the stage has not ended, request the cancellation again. A repeat is safe. The
+stage becomes `cancelled` once every end is proven. A late success or
+failure stays in the record and does not undo the cancellation.
+
+Three rules apply only to [restricted stages](#restricted-opencode-stages):
+
+- Once a cancellation is saved, observing the stage answers no permission request.
+- A stage that offers the tool `subagent` is refused, even if the route approves
+  it, because nothing proves the limits of a child. The refusal names the
+  control `children`. If the restriction lists `children` as optional, the
+  refusal becomes a reported gap.
+- If the settings no longer pass and the parent session rests, cancellation is
+  refused, even while background work runs. Stop that work in OpenCode.
+
+### Work in Orca
+
+[orca-work.ts](orca-work.ts) observes, stops and releases one worker through the
+command line of Orca 1.4.310. Only tests use it; no product route does.
+
+- Save the run, task, dispatch, workspace and terminal of the worker at its
+  start. Every answer of Orca must match them. Never take them from chat text.
+- `worker_done` settles the task, not the process. Only `exited` proves the end
+  of the process. `lost`, `stop_unknown` and `release_unknown` stay unknown.
+- Orca gives no verdict of a check. If the stage needs one, record your own.
+  Without it the stage fails.
+- `stopWorker` and `releaseWorker` look first and then send at most one command.
+  A stop needs an unsettled task. A release needs a settled task, a terminal that
+  Orca calls `reclaimable` and the `liveness` `live`, `unverifiable` or `exited`.
+- A settled worker whose terminal is `active` or `retained` gets neither
+  command. Close the terminal in Orca, then observe again.
+- Another client attaches with the saved identities and `observeWorker`. This
+  starts no second worker.
+
+Limits: none of this was run on Windows. The Orca states `liveness: "live"`,
+`stop_unknown` and `release_unknown` were tested only with recorded answers.
 
 ## Restricted OpenCode stages
 
@@ -292,11 +435,11 @@ A completed session counts only if the settings still pass and the route permits
 every completed call. Another client could have permitted another call, and then
 the outcome stays unknown. Failed and cancelled sessions need no such proof.
 
-Cancellation needs the approved process and a session history that the adapter
-can verify, so a refused stage can still be stopped. After a prompt of another
-client or an unapproved instruction the outcome stays unknown, and no
-interruption is sent. Cancellation opens no project for a stage that is refused
-and no longer runs.
+Cancellation needs the approved process, but no passing settings, so a refused
+stage can still be stopped. After a prompt of another client or an unapproved
+instruction the adapter cannot verify the session history. The state then stays
+unknown, but the interruption is still sent. Cancellation opens no project for a
+stage that is refused and no longer runs.
 
 Limits:
 

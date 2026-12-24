@@ -537,6 +537,18 @@ function unapprovedRules({ tools }: RestrictedRoute, offered: readonly string[])
   return offered.flatMap(judgeTool);
 }
 
+/** Refuse each offered tool that starts a child, whether the route approves it or not. */
+function childRules({ tools }: RestrictedRoute, children: readonly string[]) {
+  /** Judge one offered tool that starts a child. */
+  function judgeChildTool(name: string): Rule {
+    // A child has its own agent and permissions, and nothing proves that they are not wider.
+    // OpenCode bounds neither its time nor its cost nor its depth, so approval is not enough.
+    return tools.includes(name) ? "Unprovable" : "Unapproved";
+  }
+
+  return children.map(judgeChildTool);
+}
+
 /** Require each approved tool among the offered ones. */
 function absentToolRules({ tools }: RestrictedRoute, offered: readonly string[]) {
   /** Judge one approved tool. */
@@ -602,7 +614,7 @@ function offeredProblems(route: RestrictedRoute, observed: Observed): ControlEvi
   return [
     ...explain("tools", "context", unapprovedRules(route, offered)),
     ...explain("tools", "context", absentToolRules(route, offered)),
-    ...explain("children", "context", unapprovedRules(route, children)),
+    ...explain("children", "context", childRules(route, children)),
     ...explain("shell", "context", unapprovedRules(route, commands)),
     ...explain("skills", "context", skills),
   ];

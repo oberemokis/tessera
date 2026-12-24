@@ -293,6 +293,73 @@ function expectMinimalWorkflowAcceptance(observed: string, expected: string) {
 }
 
 it(
+  "keep the review outstanding when the work of the implementer reviewed the change",
+  /** A review reported under the development stage's operation or producer does not count. */
+  function keepReviewOutstanding() {
+    const checked = provide(implemented(), testing(original));
+
+    const codeRequest = engineeringRoute(checked);
+
+    expectStage(codeRequest, {
+      stage: "review",
+      role: "code",
+    });
+
+    const approved = appendStage(checked, codeRequest, review("code"));
+
+    /** Require the recorded handoff that a refused case copies from. */
+    function requiredHandoff(value: (typeof approved.history)[number] | undefined) {
+      if (!value) {
+        throw Error("Missing handoff");
+      }
+
+      return value;
+    }
+
+    const developmentHandoff = requiredHandoff(checked.history[1]);
+
+    const reviewHandoff = requiredHandoff(approved.history.at(-1));
+
+    /** Replay the correct review after replacing fields of its output. */
+    function replayReview(change: Partial<typeof reviewHandoff.output>) {
+      return engineeringRoute({
+        ...approved,
+        history: [
+          ...checked.history,
+          {
+            artifact: reviewHandoff.artifact,
+            output: {
+              ...reviewHandoff.output,
+              ...change,
+            },
+          },
+        ],
+      });
+    }
+
+    /** Report the review under the operation of the development stage. */
+    function reviewUnderDevelopmentOperation() {
+      return replayReview({
+        operationId: developmentHandoff.output.operationId,
+      });
+    }
+
+    expectRouteError(Result.try(reviewUnderDevelopmentOperation), "Repeated operation");
+
+    /** Report the review as the producer of the development stage. */
+    function reviewAsDevelopmentProducer() {
+      return replayReview({
+        producer: developmentHandoff.output.producer,
+      });
+    }
+
+    expectRouteError(Result.try(reviewAsDevelopmentProducer), "Stale stage output");
+
+    expectMinimalWorkflowAcceptance(engineeringRoute(approved).status, "accepted");
+  },
+);
+
+it(
   "reject malformed artifacts, ambiguous checks and invalid routes before use",
   /** Validation rejects malformed artifacts, duplicate criteria, and invalid workflow plans. */
   function rejectInvalidEngineeringInputs() {

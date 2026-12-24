@@ -65,6 +65,7 @@
       "correction": "A failed check can start a bounded correction attempt while the task remains running. Record the attempt outcome before retrying; mark the stage failed only when its recovery routes end. Record failed, skipped and inconclusive checks separately. Exhaustion follows workflow policy; it cannot produce success.",
       "completion": "Require evidence for every mandatory criterion on the declared result. For code, check the same candidate revision. For studies, bind the report to the protocol, inputs, variants and observations it covers. A verified report can finish without integration. A development task can succeed before integration only if its contract ends at a verified candidate. A delivery task must prove integration.",
       "cancellation": "If cancellation wins the version check, stop new work, propagate to owned children and request termination of owned operations. Stay cancelling with reason cancellation-unconfirmed while termination is uncertain. Record late effects without advancing to success. Preserve applied effects and the workspace for reconciliation. A prior terminal result wins over a late cancel.",
+      "nativeWork": "End a stage attempt only when every enrolled unit of native work is accounted for. The outcome of a task, the verdict of its check, the end of its process and the release of its terminal are separate facts. Work that still runs keeps the attempt open, even after its task has settled. An unproven end, an unknown outcome or work that nobody enrolled makes the state unknown: keep the lease and start nothing again. A recorded cancellation is final for the attempt, but the attempt counts as cancelled only after every end is proven. Keep a late success or failure in the record.",
       "terminal": "Succeeded, failed and cancelled executions retain their history. Start a new linked execution for a rerun."
     },
     "transaction": "Check expected version, deduplicate observations and persist the accepted transition, event, evidence references, pending operations and outbox record together. Order events by sequence within a run. Use a separate projection version for aggregates spanning runs; run cursors are not globally comparable. Reject stale writes. Deliver notifications after commit.",
@@ -118,7 +119,8 @@
     "Crash after dispatch but before saving the session ID: reconcile or block, never duplicate work blindly.",
     "Duplicate or out-of-order observations do not regress state.",
     "Prior acceptance cannot cover a changed candidate. A cancelled session must be confirmed before cleanup.",
-    "Completed statuses remain locally queryable after worktree cleanup without modifying tracked specifications."
+    "Completed statuses remain locally queryable after worktree cleanup without modifying tracked specifications.",
+    "Cancel an attempt while its native work runs and lose the reply to a stop request. Keep the cancellation, and report the attempt as cancelled only after every end is proven, even if a unit succeeds late."
   ],
   "openQuestions": [
     "Are local files read projections only or must an export support migration to a fresh database and machine? A projection alone cannot recover Git objects, DBOS history or external sessions.",

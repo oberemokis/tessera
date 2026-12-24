@@ -680,8 +680,16 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     return send(whileAllowed, reply);
   }
 
-  /** Judge the running stage again, then answer each waiting request. */
-  const resume = Effect.fn(function* (target: Target, located: Located, whileAllowed: GuardedRead) {
+  /**
+   * Judge the running stage again, then answer each waiting request. The last argument fails once
+   * a cancellation is saved, so that no reply lets a cancelled stage go on.
+   */
+  const resume = Effect.fn(function* (
+    target: Target,
+    located: Located,
+    whileAllowed: GuardedRead,
+    requireUncancelled: Effect.Effect<void, RuntimeFailure>,
+  ) {
     yield* judgeSession("resume", located, whileAllowed);
 
     const sessionID = located.session;
@@ -705,6 +713,9 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     }
 
     for (const request of requests) {
+      // Another client can cancel at any time, so nothing else may wait between this and the reply.
+      yield* requireUncancelled;
+
       yield* answer(target, sessionID, request, whileAllowed);
     }
   });

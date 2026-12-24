@@ -38,6 +38,7 @@ import {
   Target,
 } from "./runtime.ts";
 import { awaitingSessionOutcome } from "./service-fixture.ts";
+import { workStore } from "./work-store.ts";
 
 /** Describe how one adapter call ended. */
 type Ending = {
@@ -807,6 +808,83 @@ function isInterruption(line: string) {
 /** Tell whether any of the requests opens the project. */
 function opensProject(requests: readonly string[]) {
   return requests.some(isOpening);
+}
+
+/** The request asks the service to stop a session or a job. */
+function isStopping({ method, url }: Request) {
+  return method === "POST" && /\/(interrupt|cancel)$/u.test(new URL(url).pathname);
+}
+
+/** Let every stop request fail before it leaves, and remember each one. */
+function withheldStopOptions(service: RestrictedService) {
+  const options = restrictedOptions(service);
+
+  const send = options.fetch ?? fetch;
+
+  const withheld: string[] = [];
+
+  /** Keep a stop request on this machine and send every other request on. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    if (isStopping(request)) {
+      withheld.push(request.url);
+
+      throw Error("The stop request never left");
+    }
+
+    return send(request);
+  }
+
+  return {
+    options: {
+      ...options,
+      fetch: transport,
+    },
+    withheld,
+  };
+}
+
+/** The request lists the waiting requests of a session. */
+function listsWaiting({ method, url }: Request) {
+  return method === "GET" && /^\/api\/session\/[^/]+\/permission$/u.test(new URL(url).pathname);
+}
+
+/** Run an action after the list of waiting requests arrives and before the adapter sees it. */
+function waitingListOptions(service: RestrictedService, action: () => Promise<void>): Options {
+  const options = restrictedOptions(service);
+
+  const send = options.fetch ?? fetch;
+
+  /** Send every request, and finish the action before this one reply is handed on. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    const listed = listsWaiting(request);
+
+    const reply = await send(request);
+
+    if (listed) {
+      await action();
+    }
+
+    return reply;
+  }
+
+  return {
+    ...options,
+    fetch: transport,
+  };
+}
+
+/** The request answers a waiting permission request. */
+function isPermissionReply(line: string) {
+  return /\/permission\/[^/]+\/reply$/u.test(line);
+}
+
+/** List the answers to permission requests that were sent. */
+function permissionReplies({ requests }: RestrictedService) {
+  return requests().filter(isPermissionReply);
 }
 
 /** Create the table that a test guard writes to. */
@@ -2337,6 +2415,110 @@ postgresSuite(
     );
 
     test(
+      "answer no waiting read after a cancellation that no request carried",
+      /**
+       * A saved cancellation holds although OpenCode never heard of it. The control is "reject a
+       * read once the access rule no longer permits it", whose first observation answers the read.
+       */
+      async function keepCancelledReadWaiting() {
+        await scenario(
+          /** Cancel without any stop request, observe, then cancel for real. */
+          async function cancelUnheard(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const unheard = withheldStopOptions(service);
+
+            const refused = await database().runPromise(
+              ending(workCalls(unheard.options, session).cancel),
+            );
+
+            expectValue(refused.reason, "UnknownOutcome");
+
+            expectChange(unheard.withheld, []);
+
+            const { observe, cancel } = workCalls(options, session);
+
+            expectValue(await database().runPromise(stateName(observe)), "running");
+
+            expectValue((await pendingRequests(service, session)).length, 1);
+
+            expectValue(service.modelInputs().length, 1);
+
+            expectText(allInputs(service), "First checkout.", false);
+
+            expectValue(await database().runPromise(cancel), "requested");
+
+            const result = await database().runPromise(settled(observe));
+
+            expectValue(result.state, "cancelled");
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Save a cancellation of the shared attempt, as another client does. */
+    async function saveCancellation() {
+      const sql = await database().runPromise(loadSql);
+
+      await database().runPromise(workStore(sql).cancel(target));
+    }
+
+    /** Leave the attempt as it is. */
+    async function saveNothing() {}
+
+    test.each([
+      {
+        outcome: "send no reply when a cancellation is saved during the observation",
+        meanwhile: saveCancellation,
+        state: "UnknownOutcome",
+        waiting: 1,
+        replies: 0,
+      },
+      {
+        outcome: "answer the read when nothing is saved during the observation",
+        meanwhile: saveNothing,
+        state: "running",
+        waiting: 0,
+        replies: 1,
+      },
+    ])(
+      "$outcome",
+      /** A cancellation of another client stops the next reply. */
+      async function judgeSavedMeanwhile({ meanwhile, state, waiting, replies }) {
+        await scenario(
+          /** Observe a waiting read while the list of requests is on its way. */
+          async function observeMeanwhile(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const later = waitingListOptions(service, meanwhile);
+
+            const { observe } = workCalls(later, session);
+
+            expectValue(await database().runPromise(stateName(observe)), state);
+
+            expectValue((await pendingRequests(service, session)).length, waiting);
+
+            expectValue(permissionReplies(service).length, replies);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
       "cancel only through the approved process",
       /** Stopping needs no proof of the settings, but another process gets no request. */
       async function cancelThroughApprovedProcess() {
@@ -2777,6 +2959,66 @@ postgresSuite(
             await foreignPrompt(service, session, "Foreign work");
 
             expectUnknown(await database().runPromise(stateName(observe)));
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop a stage that a foreign prompt made unreadable",
+      /** Work that nobody can read must still be stoppable. */
+      async function stopUnreadableStage() {
+        await scenario(
+          /** Finish the stage, hold a turn from outside and cancel it. */
+          async function cancelForeignTurn(service) {
+            const options = restrictedOptions(service);
+
+            const session = await submitted(options, service.route);
+
+            const { observe, cancel } = workCalls(options, session);
+
+            const result = await database().runPromise(settled(observe));
+
+            expectValue(result.state, "completed");
+
+            service.hold();
+
+            await service.client.session.prompt({
+              sessionID: session,
+              text: "Foreign work",
+            });
+
+            /** The turn from outside waits for its reply. */
+            async function isHeld() {
+              return service.modelInputs().length === 2;
+            }
+
+            await waitUntil(isHeld);
+
+            try {
+              // The work is unreadable, not merely unfinished.
+              expectUnknown(await database().runPromise(stateName(observe)));
+
+              const earlier = service.requests().length;
+
+              // The stage had already completed, so the answer confirms no cancellation.
+              const refusal = await database().runPromise(ending(cancel));
+
+              expectValue(refusal.reason, "UnknownOutcome");
+
+              expectValue(service.requests().slice(earlier).some(isInterruption), true);
+
+              // The session comes to rest although the model has not replied.
+              await service.client.experimental.session.wait({
+                sessionID: session,
+              });
+
+              // The foreign prompt stays in the history, so even the stopped work stays unreadable.
+              expectValue(await database().runPromise(stateName(observe)), "UnknownOutcome");
+            } finally {
+              service.release();
+            }
           },
         );
       },

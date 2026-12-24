@@ -6,7 +6,27 @@ import { RuntimeFailure, type SubmissionGuard, type Target } from "./runtime.ts"
 
 export type { SubmissionGuard } from "./runtime.ts";
 
-/** One dedicated session per operation. An unresolved reservation is never reclaimed. */
+/** Create the table for the native work of stage attempts. Repeating it keeps the rows. */
+function* createWorkTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // No reference to tessera_opencode, because a worker of Orca has no OpenCode session.
+  yield* sql`create table if not exists tessera_work(
+ key text primary key, position bigint generated always as identity,
+ project_id text not null,run_id text not null,execution_id text not null,
+ attempt_id text not null,operation_id text not null,kind text not null,needs text not null,
+ native jsonb not null, report jsonb, conflict jsonb, cancelled boolean not null default false,
+ check(conflict is null or report is not null),
+ foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+
+  yield* sql`create index if not exists tessera_work_execution
+ on tessera_work(project_id,run_id,execution_id,position)`;
+}
+
+/**
+ * Create or extend the tables of OpenCode.
+ * One dedicated session per operation. An unresolved reservation is never reclaimed.
+ */
 export const migrateOperations = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
@@ -18,6 +38,8 @@ export const migrateOperations = Effect.gen(function* () {
 
   // A lost permission reply must never authorize a second research call.
   yield* sql`alter table tessera_opencode add column if not exists read_grant text`;
+
+  yield* createWorkTable();
 });
 
 export const uncertain = new RuntimeFailure({
@@ -25,23 +47,44 @@ export const uncertain = new RuntimeFailure({
 });
 
 /** A failed lookup, mutation or commit cannot prove which network actions are safe. */
-function unknownOperationOutcome() {
+export function unknownOperationOutcome() {
   return uncertain;
 }
 
-/** Report a missing or outdated ledger without exposing the database error. */
+/**
+ * Refuse to run inside a transaction of the caller, because the caller could still roll it back.
+ * @param sql Client whose open transaction is looked up.
+ * @returns An effect that fails with an unknown outcome if a transaction is open.
+ */
+export function ensureCommitted(sql: SqlClient.SqlClient) {
+  return Effect.gen(
+    /** Look for a transaction without starting one. */
+    function* refuseOpenTransaction() {
+      const transaction = yield* Effect.serviceOption(sql.transactionService);
+
+      if (Option.isSome(transaction)) {
+        return yield* uncertain;
+      }
+    },
+  );
+}
+
+/** Report a missing or outdated table without exposing the database error. */
 function unavailableStore() {
   return new RuntimeFailure({
     reason: "Unavailable",
   });
 }
 
-/** Confirm that the installed ledger has the read grant column without reading any row. */
-const checkReadGrant = Effect.gen(function* () {
+/** Confirm that both installed tables have the expected columns without reading any row. */
+const checkColumns = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // This column was added outside the numbered journal migrations, so their history cannot prove it.
+  // Both were added outside the numbered journal migrations, so their history cannot prove them.
   yield* sql`select read_grant from public.tessera_opencode limit 0`;
+
+  yield* sql`select key,position,project_id,run_id,execution_id,attempt_id,operation_id,kind,needs,
+ native,report,conflict,cancelled from public.tessera_work limit 0`;
 }).pipe(Effect.mapError(unavailableStore));
 
 /** Receive the ledger columns that identify one operation and its external session. */
@@ -88,22 +131,14 @@ function readOperations({ projectId, runId, executionId }: ExecutionKey) {
 /** Expose the OpenCode ledger to installation and recovery without its binding format. */
 export const openCodeStore: OperationStore = {
   adapter: legacyAdapter,
-  tables: ["tessera_opencode"],
+  tables: ["tessera_opencode", "tessera_work"],
   migrate: migrateOperations,
-  check: checkReadGrant,
+  check: checkColumns,
   read: readOperations,
 };
 
 /** The creation and submission fences must commit before their network calls. */
 export function operations(sql: SqlClient.SqlClient) {
-  /** Fail with an unknown outcome if a database transaction already exists. */
-  const ensureCommitted = Effect.gen(function* () {
-    const transaction = yield* Effect.serviceOption(sql.transactionService);
-    if (Option.isSome(transaction)) {
-      return yield* uncertain;
-    }
-  });
-
   /** Bind lookup, reservation, session attachment, submission, and read grants to one operation's configuration. */
   function bind(
     target: Target,
@@ -246,7 +281,7 @@ export function operations(sql: SqlClient.SqlClient) {
 
     /** Reject existing transactions and report denial only after the claim transaction commits. */
     return Effect.gen(function* () {
-      yield* ensureCommitted;
+      yield* ensureCommitted(sql);
 
       // Enclose the transaction itself so a guard cannot unlock a writer before commit.
       const accepted = yield* Effect.scoped(sql.withTransaction(claim)).pipe(
@@ -281,7 +316,7 @@ export function operations(sql: SqlClient.SqlClient) {
    * @returns An effect rejecting an existing transaction, a failed statement or a row count other than one.
    */
   function once(statement: Effect.Effect<readonly unknown[], unknown>) {
-    return Effect.andThen(ensureCommitted, updateOne(statement));
+    return Effect.andThen(ensureCommitted(sql), updateOne(statement));
   }
 
   return bind;

@@ -14,13 +14,25 @@ import {
   RuntimeFailure,
   Sessions,
   Target,
+  type ObservationResult,
   type Offer,
 } from "./runtime.ts";
 import { createAccessPolicy } from "./access-policy.ts";
-import { correlation, history } from "./history.ts";
+import { correlation } from "./history.ts";
+import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
 import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
 import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
+import { stopWork } from "./opencode-stop.ts";
+import {
+  hasSavedEnd,
+  observeWork,
+  requireUncancelled,
+  turnUnit,
+  workLimit,
+} from "./opencode-work.ts";
 import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
+import { ownWorkHistory } from "./work-history.ts";
+import { workStore } from "./work-store.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
 export type Options = {
@@ -732,39 +744,11 @@ export function unknownObservation() {
   } as const;
 }
 
-/** The last acknowledged exchange was interrupted. */
-function cancelledObservation() {
-  return {
-    state: "cancelled",
-  } as const;
-}
-
 /** No usable result was produced for the requested operation. */
 export function failedObservation() {
   return {
     state: "failed",
   } as const;
-}
-
-/** Keep the session and last acknowledged message together as the completion reference. */
-function completedObservation(reference: string) {
-  return {
-    state: "completed",
-    reference,
-  } as const;
-}
-
-/** Translate an inactive, confirmed session's outcome into a runtime observation. */
-function settledObservation(session: string, result: NonNullable<ReturnType<typeof history>>) {
-  if (result.outcome === "interrupted") {
-    return cancelledObservation();
-  }
-
-  if (result.outcome === "failed") {
-    return failedObservation();
-  }
-
-  return completedObservation(`${session}:${result.ids.at(-1)}`);
 }
 
 /**
@@ -799,10 +783,19 @@ function adapter(
 
   requireLocalService(options.baseUrl, route);
 
-  const { client, checkService, authorize, guard, withholdFailure, create, locate, readHistory } =
+  const { client, checkService, guard, confirm, withholdFailure, create, locate, readHistory } =
     assigned;
 
   const { sessionActivity, sendPrompt } = bindSessionTransport(assigned);
+
+  const store = workStore(sql);
+
+  const { workReader, workStopper } = bindBackgroundWork({
+    ...assigned,
+    directory: options.directory,
+    remote,
+    sessionActivity,
+  });
 
   const stage =
     route &&
@@ -828,10 +821,10 @@ function adapter(
   }
 
   /**
-   * Read the submitted session, its history and the current activity; reject invalid records.
+   * Find the submitted session of this work; reject any other record.
    * The admission judges the service of a restricted stage before anything opens the project.
    */
-  const readWork = Effect.fn(function* ({ target, session }: Work, admit?: Admission) {
+  const locateWork = Effect.fn(function* ({ target, session }: Work, admit?: Admission) {
     const saved = yield* locate(target, "observe", admit);
 
     if (!saved?.submitted) {
@@ -842,71 +835,100 @@ function adapter(
       return yield* uncertain;
     }
 
-    const whileAllowed = guard(target, "observe");
+    return saved;
+  });
 
-    const messages = yield* readHistory(session, whileAllowed);
+  /** Receive a submitted session that was found and checked. */
+  type LocatedWork = Effect.Success<ReturnType<typeof locateWork>>;
 
-    const result = history(target, stage ? stage.ownMessages(messages) : messages);
-    if (!result) {
+  /** Read the history of the located session; reject an invalid one. */
+  const readWork = Effect.fn(function* ({ target, session }: Work, saved: LocatedWork) {
+    const messages = yield* readHistory(session, guard(target, "observe"));
+
+    const ownMessages = stage ? stage.ownMessages(messages) : messages;
+
+    const history = ownWorkHistory(target, ownMessages);
+    if (!history) {
       return yield* uncertain;
     }
-
-    const active = yield* sessionActivity(whileAllowed);
 
     return {
       saved,
       messages,
-      result,
-      active,
+      ownMessages,
+      history,
     };
   });
 
-  /** Report work status from session history, activity, and outcome. */
-  function workStatus({ saved, result, active }: Effect.Success<ReturnType<typeof readWork>>) {
-    const { session } = saved;
+  /** Read the located session with its background work, save what is known and decide from it. */
+  const observeAttempt = Effect.fn(function* (work: Work, saved: LocatedWork) {
+    const { target, session } = work;
 
-    if (isRunningWithoutOutcome(active[session], result.outcome)) {
-      return runningObservation();
-    }
+    const current = yield* readWork(work, saved);
 
-    /** An activity entry exists, history lacks an outcome, or session and history outcomes differ. */
-    const hasActivityOrUnconfirmedOutcome = () =>
-      isListedAsActive(active, session) || !result.outcome || saved.outcome !== result.outcome;
+    const observing = observeWork(workReader(target), store, {
+      target,
+      session,
+      history: current.history,
+      messages: current.ownMessages,
+      outcome: current.saved.outcome,
+    });
 
-    if (hasActivityOrUnconfirmedOutcome()) {
-      return unknownObservation();
-    }
+    const observed = yield* withholdFailure(observing, target, "observe");
 
-    return settledObservation(session, result);
-  }
+    // Access can end during the writes, which follow the last guarded read.
+    yield* confirm(target, "observe");
+
+    return {
+      ...current,
+      ...observed,
+    };
+  });
+
+  /** Receive one observation together with the session and the history behind it. */
+  type Attempt = Effect.Success<ReturnType<typeof observeAttempt>>;
 
   /**
-   * Report work status. A restricted stage proves its startup controls first. It continues a
-   * running session and accepts a completed one only with fresh proof of every control.
+   * Let a restricted stage go on or accept its result only with fresh proof of every control. A
+   * cancelled stage never goes on, so its waiting requests stay unanswered.
    */
-  const observe = Effect.fn(function* (work: Work) {
-    const current = yield* readWork(work, stage?.admit);
-
-    const status = workStatus(current);
-
+  const proveControls = Effect.fn(function* (
+    target: Target,
+    { saved, messages, cancelled }: Attempt,
+    { state }: ObservationResult,
+  ) {
     if (!stage) {
-      return status;
+      return;
     }
-
-    const { target } = work;
-
-    const { saved, messages } = current;
 
     const whileAllowed = guard(target, "observe");
 
-    if (status.state === "running") {
-      yield* stage.resume(target, saved, whileAllowed);
+    /** Tell whether the stage still works and nobody has cancelled it. */
+    function mayResume() {
+      return state === "running" && !cancelled;
+    }
+
+    if (mayResume()) {
+      const checking = withholdFailure(requireUncancelled(store, target), target, "observe");
+
+      yield* stage.resume(target, saved, whileAllowed, checking);
     }
 
     // Any other end gives no result, so it needs no proof.
-    if (status.state === "completed") {
+    if (state === "completed") {
       yield* stage.confirmResult(saved, messages, whileAllowed);
     }
+  });
+
+  /** Report the state of the work. A restricted stage proves its startup controls first. */
+  const observe = Effect.fn(function* (work: Work) {
+    const saved = yield* locateWork(work, stage?.admit);
+
+    const attempt = yield* observeAttempt(work, saved);
+
+    const status = attemptState(attempt);
+
+    yield* proveControls(work.target, attempt, status);
 
     return status;
   });
@@ -951,6 +973,29 @@ function adapter(
     yield* stage.admitSubmission(current, whileAllowed);
   });
 
+  /**
+   * Account for the turn of a session on behalf of one operation, whose access the caller has just
+   * checked. Repeating it changes nothing. A refusal means that nothing may be sent to the session.
+   */
+  const enrollTurn = Effect.fn(function* (
+    { target, session }: Work,
+    operation:
+      /** The turn is about to begin. */
+      | "dispatch"
+      /** The turn needs a row that can carry the cancellation. */
+      | "requestCancellation",
+  ) {
+    const enrolling = store.enroll(target, turnUnit(session), workLimit);
+
+    const answer = yield* withholdFailure(enrolling, target, operation);
+
+    yield* confirm(target, operation);
+
+    if (answer === "refused") {
+      return yield* uncertain;
+    }
+  });
+
   const dispatch = Dispatch.of({
     /** Claim an empty, unsubmitted session, send the prompt, and verify its receipt. */
     submit: Effect.fn(function* ({ target, session, payload, hard, enabled }) {
@@ -983,6 +1028,14 @@ function adapter(
         return yield* uncertain;
       }
 
+      // A claimed session may work even if every later reply is lost, so its turn is saved first.
+      const work = {
+        target,
+        session,
+      };
+
+      yield* enrollTurn(work, "dispatch");
+
       yield* withholdFailure(claimSession(target, saved), target, "dispatch");
 
       // A lost transport reply must not let a second submission claim the same session.
@@ -1012,39 +1065,92 @@ function adapter(
     }
   });
 
-  /** Request interruption only for running sessions; report uncertainty if OpenCode does not confirm. */
+  /** What is known about the end of an attempt when somebody asks to cancel it. */
+  type KnownEnd =
+    /** This read proves the end. */
+    | "finished now"
+    /** A saved record proves the end, but nobody can read the work now. */
+    | "finished earlier"
+    /** Nothing proves the end. */
+    | "unfinished";
+
+  /** Read from a complete observation whether the attempt has ended. */
+  function observedEnd({ decision }: Attempt): KnownEnd {
+    return decision.decision === "advance" ? "finished now" : "unfinished";
+  }
+
+  /** Let the saved record decide about work that nobody can read now. A denial stays one. */
+  const recallEnd = Effect.fn(function* (target: Target, failure: RuntimeFailure) {
+    if (failure.reason === "Denied") {
+      return yield* failure;
+    }
+
+    const isEnded = yield* withholdFailure(hasSavedEnd(store, target), target, "observe");
+
+    const end: KnownEnd = isEnded ? "finished earlier" : "unfinished";
+
+    return end;
+  });
+
+  /** Observe the located work and tell what is known about its end. */
+  function knownEnd(work: Work, saved: LocatedWork) {
+    /** Look into the saved record, because the observation failed. */
+    function recall(failure: RuntimeFailure) {
+      return recallEnd(work.target, failure);
+    }
+
+    return observeAttempt(work, saved).pipe(Effect.map(observedEnd), Effect.catch(recall));
+  }
+
+  /** Save the cancellation. An attempt of an older version may not have a turn to carry it yet. */
+  const saveCancellation = Effect.fn(function* (work: Work) {
+    yield* enrollTurn(work, "requestCancellation");
+
+    yield* withholdFailure(store.cancel(work.target), work.target, "requestCancellation");
+  });
+
+  /**
+   * Stop unfinished work and all of its background work. Work that this read proves finished gets
+   * no request. If the work cannot be read completely, the requests are sent all the same, because
+   * work that nobody can read could otherwise never be stopped. The cancellation is then saved only
+   * without a saved end, so that a lost read never turns a finished attempt into a cancelled one.
+   */
   const cancel = Effect.fn(function* (work: Work) {
+    const { target, session } = work;
+
     /** Judge the service for this work. It answers no waiting request. */
     function admitService(info: unknown) {
       return admitCancellation(work, info);
     }
 
-    const current = yield* readWork(work, admitService);
+    const saved = yield* locateWork(work, admitService);
 
-    if (workStatus(current).state !== "running") {
+    const end = yield* knownEnd(work, saved);
+
+    if (end === "finished now") {
       return yield* uncertain;
     }
 
-    const receipt = yield* remote(
-      /** Recheck cancellation permission before asking OpenCode to interrupt the session. */
-      function interruptSession(signal) {
-        authorize(work.target, "requestCancellation");
+    yield* confirm(target, "requestCancellation");
 
-        return client.session.interrupt(
-          {
-            sessionID: work.session,
-          },
-          {
-            signal,
-          },
-        );
-      },
-    );
-    if (receipt?.interrupted !== true) {
+    // Saved before any stop request, because the reply to one can be lost.
+    if (end === "unfinished") {
+      yield* saveCancellation(work);
+    }
+
+    const stopping = stopWork(workStopper(target, workReader(target)), session);
+
+    const answer = yield* withholdFailure(stopping, target, "requestCancellation");
+
+    // Access can end during the last pause or reply, and then the answer is no longer public.
+    yield* confirm(target, "requestCancellation");
+
+    // No cancellation is saved for this attempt, so none may be confirmed.
+    if (end === "finished earlier") {
       return yield* uncertain;
     }
 
-    return "requested" as const;
+    return answer;
   });
 
   /**

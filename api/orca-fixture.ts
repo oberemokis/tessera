@@ -121,8 +121,14 @@ function executable() {
   return binary;
 }
 
+/** Return the time limit of one Orca command in milliseconds. */
+function commandLimit([, name]: readonly string[]) {
+  // Orca waits up to 30 seconds for the agent of a new worker before it answers.
+  return name === "worker-start" ? 40000 : 8000;
+}
+
 /** Launch Orca on loopback with an isolated profile and return command and shutdown controls. */
-function launch(directory: string) {
+function launch(directory: string, searchPath: typeof process.env.PATH) {
   const binary = executable();
 
   const profile = join(directory, "profile");
@@ -130,7 +136,7 @@ function launch(directory: string) {
   const env = {
     HOME: directory,
     SHELL: "/bin/sh",
-    PATH: process.env.PATH,
+    PATH: searchPath,
     ORCA_USER_DATA_PATH: profile,
   };
 
@@ -156,12 +162,12 @@ function launch(directory: string) {
 
   /** Run an Orca command and report execution or validation failures by command name. */
   function command<A>(schema: S.ConstraintDecoder<A>, ...args: string[]) {
-    /** Run Orca with cancellation and an 8-second timeout, then validate its JSON output. */
+    /** Run Orca with cancellation and the limit of the command, then validate its JSON output. */
     async function runOrcaCommand(signal: AbortSignal) {
       const { stdout } = await execute(binary, [...args, "--json"], {
         env,
         cwd: directory,
-        timeout: 8000,
+        timeout: commandLimit(args),
         signal,
       });
 
@@ -183,16 +189,18 @@ function launch(directory: string) {
 
   return {
     binary,
+    home: directory,
     profile,
     command,
     shutdown,
   };
 }
 
-/** Receive the Orca executable path, profile directory, command runner, and shutdown action. */
-type Runtime = ReturnType<typeof launch>;
+/** Receive the Orca executable path, its directories, command runner, and shutdown action. */
+export type Runtime = ReturnType<typeof launch>;
 
-const temporary = Effect.acquireRelease(
+/** Hold a new temporary directory for the lifetime of the scope. */
+export const temporary = Effect.acquireRelease(
   Effect.promise(fixture),
   /** Remove the temporary fixture directory when its scope ends. */
   function removeFixtureDirectory(place) {
@@ -200,15 +208,20 @@ const temporary = Effect.acquireRelease(
   },
 );
 
-/** Register only a disposable repository with an isolated, loopback-only Orca runtime. */
-export const orca = Effect.fn(function* (repository: string) {
+/**
+ * Register only a disposable repository with an isolated, loopback-only Orca runtime.
+ * @param repository Root of the repository to register.
+ * @param searchPath Search path of Orca and its terminals. Omit it to use that of the test.
+ * @returns The running Orca, which stops with the scope.
+ */
+export const orca = Effect.fn(function* (repository: string, searchPath = process.env.PATH) {
   const { directory } = yield* temporary;
 
   const runtime = yield* Effect.acquireRelease(
     Effect.sync(
       /** Start an isolated Orca runtime in the temporary directory. */
       function launchIsolatedOrca() {
-        return launch(directory);
+        return launch(directory, searchPath);
       },
     ),
 
@@ -235,7 +248,7 @@ export const orca = Effect.fn(function* (repository: string) {
  * @param value Literal argument, including any embedded single quotes.
  * @returns One shell word that preserves the argument's original text.
  */
-function quote(value: string) {
+export function quote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
@@ -244,8 +257,13 @@ function scriptArguments(script: string, path: string) {
   return [...launchArguments, join(import.meta.dirname, script), path];
 }
 
-/** Write the shell command that runs a script of this directory with its socket path. */
-function scriptCommand(script: string, path: string) {
+/**
+ * Write the shell command that runs a script of this directory with its socket path.
+ * @param script File name of a script beside this module.
+ * @param path Path of the socket on which the test listens.
+ * @returns One line for a POSIX shell, with every word quoted.
+ */
+export function scriptCommand(script: string, path: string) {
   const words = [process.execPath, ...scriptArguments(script, path)];
 
   return words.map(quote).join(" ");
@@ -305,8 +323,12 @@ async function listen(path: string) {
   };
 }
 
-/** Read a terminal's replies line by line within one 90-second window. */
-function replyLines(socket: Socket) {
+/**
+ * Read a terminal's replies line by line within one 90-second window.
+ * @param socket Connection of the script in the terminal.
+ * @returns The lines, which also end when the script disconnects or the window closes.
+ */
+export function replyLines(socket: Socket) {
   return createInterface({
     input: socket,
     signal: AbortSignal.timeout(90000),
@@ -388,7 +410,7 @@ const listenForScript = Effect.fn(function* () {
  * @param script File name of a script beside this module that takes the socket path.
  * @returns The connected script's socket.
  */
-const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script: string) {
+export const openTerminal = Effect.fn(function* (runtime: Runtime, root: string, script: string) {
   const { path, connected } = yield* listenForScript();
 
   yield* Effect.acquireRelease(

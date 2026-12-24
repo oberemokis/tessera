@@ -91,6 +91,20 @@ dirty, external, blocked or uncertain trees. Never force Git removal.
 Quiesce direct filesystem writers throughout inspection and removal.
 Reconcile an uncertain removal against Git before retrying.
 
+`release` trusts that the writer has ended. Use
+[releaseAccounted](allocation.ts) to require proof that all
+[native work](../runtime/README.md#native-background-work) of the execution is
+accounted for. It runs the given `account` once under the lease lock. A
+submission needs the same lock, so no prompt can start in between.
+
+An account names its execution and holds the decision on each of its attempts
+that submitted work. The lease is released only if every decision is `advance`.
+Otherwise the call fails with `WriterOutstanding`, which holds the first other
+decision. An account without attempts fails in the same way, with a `wait` for no
+unit. An account of another execution fails with `LeaseConflict`. The lease stays
+in all these cases, and also if `account` fails or is interrupted. Resolve the
+cause and call it again. Only tests call these two functions today.
+
 ## Verified local delivery
 
 [deliveryPlan](delivery-plan.ts) replays the [engineering route](../workflows/engineering.ts)

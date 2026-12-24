@@ -28,8 +28,8 @@ and put `opencode` 2.5.1 and `rg` on `PATH`:
 TESSERA_TEST_POSTGRES=1 bun run check
 ```
 
-CI fails when a test is skipped without an accepted reason. Six platform tests
-stay skipped there: four need an Orca executable (`TESSERA_TEST_ORCA`), one needs
+CI fails when a test is skipped without an accepted reason. Nine platform tests
+stay skipped there: seven need an Orca executable (`TESSERA_TEST_ORCA`), one needs
 a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`) and one needs macOS
 (`TESSERA_TEST_SANDBOX=1`). Each run summary lists them with the test counts.
 

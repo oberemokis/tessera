@@ -1,4 +1,4 @@
-import { Effect, Result, Schema as S } from "effect";
+import { Data, Effect, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import type { SavedOperation } from "../core/binding.ts";
@@ -14,13 +14,15 @@ import {
 import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from "../guided.ts";
 import { targetFor } from "../orchestration/guided.ts";
 import type { Layer } from "../orchestration/settings.ts";
-import { createRegistry, type OperationStore } from "../runtime/adapters.ts";
+import { createRegistry, type ExecutionKey, type OperationStore } from "../runtime/adapters.ts";
 import { controlledRuntime } from "../runtime/controlled-fixture.ts";
 import { openCode, type Options } from "../runtime/opencode.ts";
 import { migrateOperations, openCodeStore } from "../runtime/operations.ts";
-import { Reconciliation, RuntimeFailure, Sessions } from "../runtime/runtime.ts";
+import { Reconciliation, RuntimeFailure, Sessions, Target } from "../runtime/runtime.ts";
 import { expectServiceCount } from "../runtime/service-assertions.ts";
 import { fixture } from "../runtime/service-fixture.ts";
+import { type NewWork, type SavedWork, workStore } from "../runtime/work-store.ts";
+import type { WorkObservation } from "../runtime/work.ts";
 import { guidedWorkerExit } from "../workflow-fixture.ts";
 
 import { provision } from "../workspace/roots.ts";
@@ -451,6 +453,231 @@ function associations(legacy: LegacySaved, bound: Saved): Association[] {
   ];
 }
 
+/** Say that the reader of the enrolled work failed. */
+class WorkUnreadable extends Data.TaggedError("WorkUnreadable") {}
+
+/** Read the native work of an execution for one inspection. */
+type WorkReader = (
+  key: ExecutionKey,
+) => Effect.Effect<readonly SavedWork[], RuntimeFailure | WorkUnreadable, SqlClient.SqlClient>;
+
+/** Read the enrolled work from the real store on the database that inspection runs on. */
+function readEnrolledWork(key: ExecutionKey) {
+  return Effect.gen(
+    /** Bind the store to the client of the running program and read one execution. */
+    function* readFromStore() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* workStore(sql).read(key);
+    },
+  );
+}
+
+/** Stand in for a work store that cannot say what it holds. */
+function failingWorkReader() {
+  return Effect.fail(new WorkUnreadable());
+}
+
+/** Describe the attempt of the bound run as work is enrolled under one operation. */
+function boundTarget({ projectId, runId, executionId }: Ticket, operationId: string) {
+  return S.decodeUnknownSync(Target)({
+    projectId,
+    runId,
+    executionId,
+    stageId: "STAGE-implement",
+    attemptId: "ATTEMPT-a",
+    operationId,
+    workspace: "left",
+    snapshot: "tree",
+  });
+}
+
+const boundUnits: readonly NewWork[] = [
+  {
+    key: "turn-1",
+    kind: "turn",
+    needs: "outcome",
+    native: {
+      session: "ses_parent",
+    },
+  },
+  {
+    key: "msg_2/call_1",
+    kind: "child",
+    needs: "outcome",
+    native: {
+      session: "ses_child",
+    },
+  },
+  {
+    key: "msg_2/call_2",
+    kind: "command",
+    needs: "check",
+    native: {
+      shell: "sh_a",
+    },
+  },
+];
+
+const turnSettled: WorkObservation = {
+  key: "turn-1",
+  outcome: "succeeded",
+  process: "exited",
+};
+
+const childRunning: WorkObservation = {
+  key: "msg_2/call_1",
+  outcome: "pending",
+  process: "running",
+};
+
+const childEnded: WorkObservation = {
+  key: "msg_2/call_1",
+  outcome: "succeeded",
+  process: "exited",
+};
+
+const commandSucceeded: WorkObservation = {
+  key: "msg_2/call_2",
+  outcome: "succeeded",
+  check: "passed",
+  process: "exited",
+};
+
+/** Enroll the native work of the bound attempt and save the first report about each unit. */
+function enrollBoundWork(ticket: Ticket) {
+  return Effect.gen(
+    /** Enroll in a fixed order, then report the turn, the child and the command. */
+    function* enrollAndReport() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const store = workStore(sql);
+
+      const target = boundTarget(ticket, "OP-bound");
+
+      for (const unit of boundUnits) {
+        yield* store.enroll(target, unit, 8);
+      }
+
+      for (const report of [turnSettled, childRunning, commandSucceeded]) {
+        yield* store.record(target, report);
+      }
+    },
+  );
+}
+
+/** Save the end of the child in the restored copy, so that every unit is settled. */
+function endChild(ticket: Ticket) {
+  return Effect.gen(
+    /** Join the final report with the saved one. */
+    function* recordEnd() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* workStore(sql).record(boundTarget(ticket, "OP-bound"), childEnded);
+    },
+  );
+}
+
+/** Describe one more child of the bound attempt under the supplied key. */
+function strayChild(key: string): NewWork {
+  return {
+    key,
+    kind: "child",
+    needs: "nothing",
+    native: {
+      session: "ses_stray",
+    },
+  };
+}
+
+/** Enroll units that name one claimed operation and, twice, one that no store holds. */
+function enrollStrayWork(ticket: Ticket) {
+  return Effect.gen(
+    /** Add the units to the restored copy. */
+    function* enrollUnderOtherOperations() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const store = workStore(sql);
+
+      yield* store.enroll(boundTarget(ticket, "OP-claimed"), strayChild("msg_3/call_1"), 8);
+
+      yield* store.enroll(boundTarget(ticket, "OP-lost"), strayChild("msg_3/call_2"), 8);
+
+      yield* store.enroll(boundTarget(ticket, "OP-lost"), strayChild("msg_3/call_3"), 8);
+    },
+  );
+}
+
+/** Write out one enrolled unit of the bound attempt. */
+function boundUnit(key: string, kind: string, needs: string) {
+  return {
+    operationId: "OP-bound",
+    attemptId: "ATTEMPT-a",
+    key,
+    kind,
+    needs,
+  };
+}
+
+/** Write out the saved work of the bound run with the report about its child. */
+function restoredWork(childReport: WorkObservation) {
+  return [
+    {
+      attemptId: "ATTEMPT-a",
+      record: {
+        units: [
+          boundUnit("turn-1", "turn", "outcome"),
+          boundUnit("msg_2/call_1", "child", "outcome"),
+          boundUnit("msg_2/call_2", "command", "check"),
+        ],
+        observations: [turnSettled, childReport, commandSucceeded],
+        cancelled: false,
+      },
+      native: new Map<string, object>([
+        [
+          "turn-1",
+          {
+            session: "ses_parent",
+          },
+        ],
+        [
+          "msg_2/call_1",
+          {
+            session: "ses_child",
+          },
+        ],
+        [
+          "msg_2/call_2",
+          {
+            shell: "sh_a",
+          },
+        ],
+      ]),
+    },
+  ];
+}
+
+/** Read every column of the saved work in the order of enrollment. */
+const workRows = Effect.gen(
+  /** Select the rows without decoding them. */
+  function* selectWorkRows() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select * from tessera_work order by position`;
+  },
+);
+
+/** Give the report about the turn a field that no report declares. */
+const damageReport = Effect.gen(
+  /** Change one saved row of the restored copy. */
+  function* addUnknownField() {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`update tessera_work set report=jsonb_set(report,'{unexpected}','true')
+      where key='turn-1'`;
+  },
+);
+
 postgresSuite(
   "guided recovery",
   /** Recovery inspects restored guided runs while keeping dispatch on hold. */
@@ -612,6 +839,7 @@ postgresSuite(
         before,
         after,
         session: attached.progress.session,
+        grant: attached.progress.grant,
         done,
       };
     }
@@ -621,16 +849,17 @@ postgresSuite(
       expect(observed).toEqual(expected);
     }
 
-    /** Inspect a recovery point with these session probes and operation readers. */
+    /** Inspect a recovery point with these session probes, operation readers and work reader. */
     const inspectWith = (
       point: RecoveryPoint,
       observe: ReturnType<typeof observer>,
       readers: ReadonlyMap<string, OperationStore["read"]>,
-    ) => database().runPromise(inspectRestore(point, observe, readers));
+      readWork: WorkReader,
+    ) => database().runPromise(inspectRestore(point, observe, readers, readWork));
 
     /** Inspect a recovery point using the service's remote session observer. */
     const inspect = (service: Options, point: RecoveryPoint) =>
-      inspectWith(point, observer(service), readersOf(openCodeReader));
+      inspectWith(point, observer(service), readersOf(openCodeReader), readEnrolledWork);
 
     /** Step until the run has a session and has not yet submitted its prompt. */
     async function attachedSession(host: GuidedHost, ticket: Ticket): Promise<string> {
@@ -721,7 +950,12 @@ postgresSuite(
 
               const probe = countingObserver();
 
-              const found = await inspectWith(row.point, probe.locate, row.readers);
+              const found = await inspectWith(
+                row.point,
+                probe.locate,
+                row.readers,
+                readEnrolledWork,
+              );
 
               expectAssociation(
                 {
@@ -784,10 +1018,165 @@ postgresSuite(
 
               const probe = countingObserver();
 
-              await expectInspectionFailure(inspectWith(point, probe.locate, readers), failure);
+              const inspection = inspectWith(point, probe.locate, readers, readEnrolledWork);
+
+              await expectInspectionFailure(inspection, failure);
 
               expectServiceCount(probe.count(), 0);
             }
+
+            expectServiceCount(calls(), 0);
+
+            expectNoNewEffects(controlled);
+          },
+        );
+      },
+      90000,
+    );
+
+    /** Keep one backup in which the attempt of the bound run has enrolled and reported work. */
+    async function savedWork(options: Options, signal: AbortSignal) {
+      const records = await savedRecords(options, signal);
+
+      await database().runPromise(enrollBoundWork(records.bound.point.ticket));
+
+      return {
+        ...records,
+        intact: backup(),
+      };
+    }
+
+    /** Inspect the bound run while the controlled store holds its operation. */
+    function inspectBound(
+      point: RecoveryPoint,
+      session: string,
+      readWork: WorkReader,
+      claims: OperationStore["read"] = storeHolding(),
+    ) {
+      const boundRecord = {
+        operationId: "OP-bound",
+        session,
+        submitted: false,
+      };
+
+      return inspectWith(
+        point,
+        countingObserver().locate,
+        readersOf(["opencode", claims], ["controlled", storeHolding(boundRecord)]),
+        readWork,
+      );
+    }
+
+    /** A restored copy reports these facts about its work and allows no dispatch. */
+    function expectWorkReport(
+      observed: Awaited<ReturnType<typeof inspect>>,
+      work: unknown,
+      unmatchedOperations: readonly string[],
+    ) {
+      expect(observed.dispatch).toBe(false);
+      expect(observed.work).toEqual(work);
+      expect(observed.unmatchedOperations).toEqual(unmatchedOperations);
+    }
+
+    /** Inspection leaves every row of saved work as it was. */
+    function expectUnchangedRows(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "report the enrolled work of a restored run without permitting dispatch or changing it",
+      /** Report saved work, also once settled, and list operations that the owner does not hold. */
+      async function reportRestoredWork({ signal }) {
+        await fixture(
+          /** Inspect one restored copy and add settled and unmatched work to it step by step. */
+          async function inspectSavedWork({ options, calls }) {
+            const { legacy, bound, controlled, intact } = await savedWork(options, signal);
+
+            await restore(intact);
+
+            const unenrolled = await inspectWith(
+              legacy.point,
+              countingObserver().locate,
+              readersOf(openCodeReader),
+              readEnrolledWork,
+            );
+
+            expectWorkReport(unenrolled, [], []);
+
+            await database().runPromise(retargetWorkflow(bound.point.ticket));
+
+            const rows = await database().runPromise(workRows);
+
+            const found = await inspectBound(bound.point, bound.session, readEnrolledWork);
+
+            expectWorkReport(found, restoredWork(childRunning), []);
+
+            expectUnchangedRows(await database().runPromise(workRows), rows);
+
+            await database().runPromise(endChild(bound.point.ticket));
+
+            const settled = await inspectBound(bound.point, bound.session, readEnrolledWork);
+
+            expectWorkReport(settled, restoredWork(childEnded), []);
+
+            await database().runPromise(enrollStrayWork(bound.point.ticket));
+
+            const unmatched = await inspectBound(
+              bound.point,
+              bound.session,
+              readEnrolledWork,
+              storeHolding(foreignClaim("OP-claimed")),
+            );
+
+            expectUnmatched(unmatched.unmatchedOperations, ["OP-claimed", "OP-lost"]);
+
+            expectServiceCount(calls(), 0);
+
+            expectNoNewEffects(controlled);
+          },
+        );
+      },
+      90000,
+    );
+
+    /** Operations without a matching record are listed once each, after the present ones. */
+    function expectUnmatched(observed: readonly string[], expected: readonly string[]) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "refuse inspection when the enrolled work cannot be read",
+      /** Neither a failed reader nor a damaged row may look like an execution without work. */
+      async function refuseUnreadableWork({ signal }) {
+        await fixture(
+          /** Inspect one restored copy intact, with a failing reader and with a damaged row. */
+          async function inspectUnreadableWork({ options, calls }) {
+            const { bound, controlled, intact } = await savedWork(options, signal);
+
+            await restore(intact);
+
+            await database().runPromise(retargetWorkflow(bound.point.ticket));
+
+            const found = await inspectBound(bound.point, bound.session, readEnrolledWork);
+
+            expectWorkReport(found, restoredWork(childRunning), []);
+
+            await expectInspectionFailure(
+              inspectBound(bound.point, bound.session, failingWorkReader),
+              {
+                _tag: "WorkUnreadable",
+              },
+            );
+
+            await database().runPromise(damageReport);
+
+            await expectInspectionFailure(
+              inspectBound(bound.point, bound.session, readEnrolledWork),
+              {
+                _tag: "RuntimeFailure",
+                reason: "UnknownOutcome",
+              },
+            );
 
             expectServiceCount(calls(), 0);
 
@@ -942,6 +1331,7 @@ postgresSuite(
         ticket,
         dispatch: false,
         evidence: "available",
+        work: [],
         unmatchedOperations: [],
         sessions: [
           {
@@ -967,12 +1357,49 @@ postgresSuite(
       };
     }
 
+    /** The turn of the first attempt, as its host reported it before the copy was made. */
+    function settledTurn(grant: string, session: string) {
+      const attemptId = `ATTEMPT-${grant}-1`;
+
+      return {
+        attemptId,
+        native: new Map([
+          [
+            session,
+            {
+              session,
+            },
+          ],
+        ]),
+        record: {
+          cancelled: false,
+          observations: [
+            {
+              key: session,
+              outcome: "succeeded",
+              process: "exited",
+            },
+          ],
+          units: [
+            {
+              attemptId,
+              key: session,
+              kind: "turn",
+              needs: "outcome",
+              operationId: `OP-${grant}-1`,
+            },
+          ],
+        },
+      };
+    }
+
     /** A submitted session reconciles as complete without another dispatch. */
-    function submittedSession(ticket: Ticket, session: string) {
+    function submittedSession(ticket: Ticket, grant: string, session: string) {
       return {
         ticket,
         dispatch: false,
         evidence: "available",
+        work: [settledTurn(grant, session)],
         unmatchedOperations: [],
         sessions: [
           {
@@ -1038,10 +1465,8 @@ postgresSuite(
         await fixture(
           /** Compare service call counts before and after inspecting both restored checkpoints. */
           async function inspectBothSubmissionCheckpoints({ options, calls }) {
-            const { before, after, attached, submitted, host, point, session } = await checkpoints(
-              options,
-              signal,
-            );
+            const { before, after, attached, submitted, host, point, session, grant } =
+              await checkpoints(options, signal);
 
             expectServiceCount(calls(), 1);
 
@@ -1076,7 +1501,7 @@ postgresSuite(
 
             const completed = await inspect(options, point);
 
-            expectRestoredSession(completed, submittedSession(submitted.ticket, session));
+            expectRestoredSession(completed, submittedSession(submitted.ticket, grant, session));
 
             const restricted = await inspect(withoutSessionAccess(options), point);
 

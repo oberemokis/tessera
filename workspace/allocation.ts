@@ -7,6 +7,7 @@ import { ExecutionId, TaskId } from "../core/vocabulary.ts";
 import { git, verifyCheckout, type identify } from "./git-root.ts";
 import { isSingleLinkFile, provision, verifyCheckoutDirectory } from "./roots.ts";
 import { hasNodeCode, missingAsNull } from "../node-error.ts";
+import { releasesLease, type WorkDecision } from "../runtime/work.ts";
 
 /** Callers supply the project details that repository identification returns. */
 export type Project = Awaited<ReturnType<typeof identify>>;
@@ -117,6 +118,18 @@ class SetupUnavailable extends Data.TaggedError("SetupUnavailable") {}
 
 /** Other guarded errors produce a general allocation failure. */
 class AllocationFailed extends Data.TaggedError("AllocationFailed") {}
+
+/** Native work of the attempt may still write to the checkout, so its lease stays. */
+export class WriterOutstanding extends Data.TaggedError("WriterOutstanding")<{
+  /** Receive the units that still run, or the reason and the next safe step. */
+  readonly decision: Exclude<
+    WorkDecision,
+    {
+      /** Everything is accounted for, so nothing is outstanding. */
+      readonly decision: "advance";
+    }
+  >;
+}> {}
 
 /** Preserve lease conflicts, dirty bases, base mismatches, and setup failures; generalize other errors. */
 function failure(error: unknown) {
@@ -639,6 +652,30 @@ const withLeaseFile = Effect.fn(function* <A>(
   );
 });
 
+/** Lock the checkout path until the scope ends and return its lease file path. */
+function holdLeaseLock(roots: Roots, path: string) {
+  return Effect.acquireRelease(
+    guarded(
+      /** Take the lock or report the competing holder as a conflict. */
+      function acquireLeaseLock() {
+        return lockLease(roots, path);
+      },
+    ),
+
+    /** Unlock at scope exit and treat removal failures as fatal. */
+    function finalizeLeaseLock(locked) {
+      return Effect.orDie(
+        guarded(
+          /** Remove the lock directory for the checkout's lease. */
+          function removeLeaseLockDirectory() {
+            return rmdir(leaseLockPath(locked));
+          },
+        ),
+      );
+    },
+  );
+}
+
 /** Reject the lease unless both its receipt and writer reservation match. */
 async function requireWriter(file: string, lease: Lease) {
   if ((await record(file)) !== receipt(lease)) {
@@ -680,23 +717,128 @@ export function renew(project: Project, lease: Lease) {
   );
 }
 
+/** Record managed releases before removing the lease file and writer reservation. */
+async function releaseWriterReservation(file: string, lease: Lease) {
+  if (lease.request.ownership === "managed") {
+    await publish(releasedReceiptPath(file), receipt(lease));
+  }
+
+  await unlink(file);
+
+  await unlink(reservation(file, lease.identity));
+}
+
 /** Release only after confirmed writer termination. Retain all working files. */
 export function release(project: Project, lease: Lease) {
   return update(
     project,
     lease,
-    /** Record managed releases before removing the lease file and writer reservation. */
-    async function releaseWriterReservation(file) {
-      if (lease.request.ownership === "managed") {
-        await publish(releasedReceiptPath(file), receipt(lease));
-      }
-
-      await unlink(file);
-
-      await unlink(reservation(file, lease.identity));
+    /** Release the writer that the update has just confirmed. */
+    function releaseConfirmedWriter(file) {
+      return releaseWriterReservation(file, lease);
     },
   );
 }
+
+/** The native work of one execution as its host accounts for it. */
+export type AccountedWork = {
+  /** Identify the execution whose work was observed. */
+  readonly executionId: typeof ExecutionId.Type;
+
+  /** The decision on every attempt of this execution that submitted work. */
+  readonly attempts: readonly WorkDecision[];
+};
+
+/** A decision that keeps the lease with its writer. */
+type HoldingDecision = WriterOutstanding["decision"];
+
+/** The decision on an account without attempts. Nothing in it proves that the writer ended. */
+const nothingAccounted: HoldingDecision = {
+  decision: "wait",
+  keys: [],
+};
+
+/** Tell whether a decision keeps the lease with its writer. */
+function holdsLease(decision: WorkDecision): decision is HoldingDecision {
+  return !releasesLease(decision);
+}
+
+/** Find the first decision that keeps the lease, or nothing if every attempt advances. */
+function findHoldingDecision({ attempts }: AccountedWork) {
+  return attempts.length === 0 ? nothingAccounted : attempts.find(holdsLease);
+}
+
+/**
+ * Check the writer, ask for the account and release the lease, all under one lock.
+ * The account names its execution and holds the decision on each attempt that submitted work.
+ */
+const releaseUnderLock = Effect.fn(function* <Failure, Services>(
+  project: Project,
+  lease: Lease,
+  account: Effect.Effect<AccountedWork, Failure, Services>,
+) {
+  const roots = yield* leaseRoots(project, lease);
+
+  const file = yield* holdLeaseLock(roots, lease.path);
+
+  yield* guarded(
+    /** Refuse another generation before anybody observes the work. */
+    function verifyReleasingWriter() {
+      return requireWriter(file, lease);
+    },
+  );
+
+  const accounted = yield* account;
+
+  // The work of another execution proves nothing about this writer, not even if it is complete.
+  if (accounted.executionId !== lease.request.executionId) {
+    return yield* new LeaseConflict();
+  }
+
+  const decision = findHoldingDecision(accounted);
+
+  if (decision !== undefined) {
+    return yield* new WriterOutstanding({
+      decision,
+    });
+  }
+
+  // The lock has excluded every other change since the check, so the writer is still the same.
+  yield* guarded(
+    /** Release the writer whose work is accounted for. */
+    function releaseAccountedWriter() {
+      return releaseWriterReservation(file, lease);
+    },
+  );
+});
+
+/**
+ * Release a lease only after every attempt of its execution is accounted for.
+ * The account runs under the lock that a submission needs, so no prompt starts after its answer.
+ * @param project Registered project of the checkout.
+ * @param lease Lease of the present writer. Another generation is refused before the account runs.
+ * @param account Observe the native work of the execution. The answer names this execution and
+ * holds the decision on each attempt that submitted work. It runs at most once.
+ * @returns Nothing once the lease is released. The lease stays if the account fails, is
+ * interrupted, names another execution, holds no attempt or leaves work outstanding. All working
+ * files stay in every case.
+ */
+export const releaseAccounted = Effect.fn(function* <Failure, Services>(
+  project: Project,
+  lease: Lease,
+  account: Effect.Effect<AccountedWork, Failure, Services>,
+): Effect.fn.Return<
+  void,
+  /** The account of the work failed. */
+  | Failure
+  /** An attempt is not accounted for, or the account holds none. */
+  | WriterOutstanding
+  /** The lease cannot be checked or changed, or the account names another execution. */
+  | Effect.Error<ReturnType<typeof release>>,
+  Services
+> {
+  return yield* Effect.scoped(releaseUnderLock(project, lease, account));
+});
 
 /** Reconcile a committed terminal step. A later generation owns its own reservation. */
 export function retireExternal(project: Project, lease: Lease) {
@@ -741,26 +883,7 @@ export const holdForSubmission = Effect.fn(function* (
 ) {
   const roots = yield* leaseRoots(project, lease);
 
-  const file = yield* Effect.acquireRelease(
-    guarded(
-      /** Lock the checkout path for submission and return the lease file path. */
-      function acquireSubmissionLock() {
-        return lockLease(roots, lease.path);
-      },
-    ),
-
-    /** Release the submission lock at scope exit and treat removal failures as fatal. */
-    function finalizeSubmissionLock(locked) {
-      return Effect.orDie(
-        guarded(
-          /** Remove the lock directory for the checkout's lease. */
-          function removeSubmissionLockDirectory() {
-            return rmdir(leaseLockPath(locked));
-          },
-        ),
-      );
-    },
-  );
+  const file = yield* holdLeaseLock(roots, lease.path);
 
   yield* guarded(
     /** Verify writer and checkout identity; recheck external base policy only on attempt one. */

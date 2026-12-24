@@ -173,7 +173,7 @@ type Submission = Work & {
 };
 
 /** Receive an operation state, with a reference only for completed work. */
-type ObservationResult =
+export type ObservationResult =
   /** Receive no completion reference for unknown, running, cancelled, or failed work. */
   | {
       /** The status distinguishes unknown, running, cancelled, and failed operations. */

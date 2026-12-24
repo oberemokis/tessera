@@ -13,18 +13,34 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Cause, Data, Deferred, Effect, Exit, Fiber, Schema as S } from "effect";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { AttemptId, ExecutionId, OperationId } from "../core/vocabulary.ts";
+import {
+  decideWork,
+  type BlockReason,
+  type NextAction,
+  type WorkDecision,
+  type WorkObservation,
+  type WorkRecord,
+  type WorkUnit,
+} from "../runtime/work.ts";
 import { registerProject, provision } from "./roots.ts";
 import {
   allocate,
+  holdForSubmission,
   inspectExternal,
   leaseLockPath,
   leaseReceiptPath,
   release,
+  releaseAccounted,
   renew,
   retireExternal,
+  withActiveCheckout,
+  withReleasedCheckout,
+  type AccountedWork,
   type Lease,
+  type WriterOutstanding,
 } from "./allocation.ts";
 
 let root: string;
@@ -799,3 +815,809 @@ function expectOriginalBasePreserved(observed: string, expected: string) {
 function expectHeadDiffersFromBase(observed: string, expected: string) {
   expect(observed).not.toBe(expected);
 }
+
+/** Enroll one unit of the same attempt under the supplied key. */
+function unit(key: string, kind: WorkUnit["kind"], needs: WorkUnit["needs"] = "outcome"): WorkUnit {
+  return {
+    operationId: S.decodeUnknownSync(OperationId)("OP-1"),
+    attemptId: S.decodeUnknownSync(AttemptId)("ATTEMPT-1"),
+    key,
+    kind,
+    needs,
+  };
+}
+
+/** Report a unit which has, unless stated otherwise, succeeded and exited. */
+function seen(key: string, overrides: Partial<WorkObservation> = {}): WorkObservation {
+  return {
+    key,
+    outcome: "succeeded",
+    process: "exited",
+    ...overrides,
+  };
+}
+
+/** Gather the units and reports of an attempt that nobody cancelled. */
+function workRecord(
+  units: readonly WorkUnit[],
+  observations: readonly WorkObservation[],
+): WorkRecord {
+  return {
+    units,
+    observations,
+    cancelled: false,
+  };
+}
+
+/** Record the intent to cancel the same attempt. */
+function cancelling(work: WorkRecord): WorkRecord {
+  return {
+    ...work,
+    cancelled: true,
+  };
+}
+
+/** Add a later report to the same record. */
+function withReport(work: WorkRecord, report: WorkObservation): WorkRecord {
+  return {
+    ...work,
+    observations: [...work.observations, report],
+  };
+}
+
+/** Account for one execution with the real decision on each of its recorded attempts. */
+function accountOf(
+  executionId: AccountedWork["executionId"],
+  ...records: readonly WorkRecord[]
+): AccountedWork {
+  return {
+    executionId,
+    attempts: records.map(decideWork),
+  };
+}
+
+/** Account for the execution of the lease each time a release asks. */
+function accountFor(lease: Lease, work: WorkRecord) {
+  return Effect.sync(
+    /** Decide what the recorded facts allow. */
+    function decideFromRecord() {
+      return accountOf(lease.request.executionId, work);
+    },
+  );
+}
+
+/** Decide like `accountFor` and count how often a release asks. */
+function countedAccount(lease: Lease, work: WorkRecord) {
+  const runs = {
+    count: 0,
+  };
+
+  const account = Effect.sync(
+    /** Count this request and decide what the recorded facts allow. */
+    function countAndDecide() {
+      runs.count += 1;
+
+      return accountOf(lease.request.executionId, work);
+    },
+  );
+
+  return {
+    account,
+    runs,
+  };
+}
+
+const turnUnit = unit("turn", "turn");
+
+const completedWork = workRecord([turnUnit], [seen("turn")]);
+
+/** Allocate a managed checkout for the first execution. */
+async function managedCheckout() {
+  const { project, paths, request } = await fixture();
+
+  const input = {
+    ...request,
+    setup: [],
+  };
+
+  const lease = await Effect.runPromise(allocate(project, input, {}));
+
+  return {
+    project,
+    paths,
+    request,
+    lease,
+  };
+}
+
+/** What a test needs from a managed checkout. */
+type ManagedCheckout = Awaited<ReturnType<typeof managedCheckout>>;
+
+/** Allocate an external checkout of the same project for an execution of its own. */
+async function externalCheckout({ project, request }: ManagedCheckout) {
+  const path = join(sandbox, "external");
+
+  git(root, "worktree", "add", "-q", "--detach", path, "HEAD");
+
+  const input = {
+    ...request,
+    executionId: "EXEC-external",
+    ownership: "external",
+    path,
+    dirty: "preserve",
+    setup: [],
+  };
+
+  const lease = await Effect.runPromise(allocate(project, input, {}));
+
+  return {
+    input,
+    lease,
+  };
+}
+
+/** Put a synthetic file into a checkout and return its path. */
+function leaveNote(checkout: string) {
+  const note = join(checkout, "note");
+
+  writeFileSync(note, "synthetic work");
+
+  return note;
+}
+
+/** Stand for a checkout operation that only proves that it ran. */
+async function reachCheckout() {
+  return "reached";
+}
+
+/** Describe a failure that names its own category. */
+type TaggedFailure = {
+  /** Name the category. */
+  readonly _tag: string;
+};
+
+/** Name the refusal of an operation, or say that it was admitted. */
+function outcomeOf<Value, Failure extends TaggedFailure, Services>(
+  operation: Effect.Effect<Value, Failure, Services>,
+) {
+  /** Report an operation that was let through. */
+  function admitted() {
+    return "admitted";
+  }
+
+  /** Report the tag of the refusal. */
+  function refusalTag(failure: Failure) {
+    return failure._tag;
+  }
+
+  return Effect.match(operation, {
+    onSuccess: admitted,
+    onFailure: refusalTag,
+  });
+}
+
+/** A checkout operation ran under the access that the lease allows. */
+function expectReached(observed: string) {
+  expect(observed).toBe("reached");
+}
+
+/** No lock directory remains beside the lease receipt of the checkout. */
+function expectLockRemoved({ paths, lease }: ManagedCheckout) {
+  expect(existsSync(leaseLockPath(leaseReceiptPath(paths.state, lease.path)))).toBe(false);
+}
+
+/** The record used by a release test ends in an advance with the named result. */
+function expectAdvance(observed: WorkDecision, result: string) {
+  expect(observed).toHaveProperty("decision", "advance");
+  expect(observed).toHaveProperty("result", result);
+}
+
+/** A release asked for the account exactly this often. */
+function expectAccountRuns(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** One record with nothing outstanding and the result that it advances with. */
+type SettledCase = {
+  /** Name the result of the attempt for the test title. */
+  readonly result: string;
+
+  /** The facts from which the account decides. */
+  readonly work: WorkRecord;
+};
+
+const settledWork: readonly SettledCase[] = [
+  {
+    result: "completed",
+    work: completedWork,
+  },
+  {
+    result: "failed",
+    work: workRecord(
+      [turnUnit],
+      [
+        seen("turn", {
+          outcome: "failed",
+        }),
+      ],
+    ),
+  },
+  {
+    result: "cancelled",
+    work: cancelling(completedWork),
+  },
+];
+
+it.each(settledWork)(
+  "releases a managed checkout once after a $result advance and keeps its files",
+  releaseSettledCheckout,
+  slow.timeout,
+);
+
+/** Release the lease, read the released checkout and refuse to release the same lease again. */
+async function releaseSettledCheckout({ result, work }: SettledCase) {
+  expectAdvance(decideWork(work), result);
+
+  const { project, lease } = await managedCheckout();
+
+  const note = leaveNote(lease.path);
+
+  const { account, runs } = countedAccount(lease, work);
+
+  await Effect.runPromise(releaseAccounted(project, lease, account));
+
+  expectPreservedNote(readFileSync(note, "utf8"), "synthetic work");
+
+  expectReached(await Effect.runPromise(withReleasedCheckout(project, lease, reachCheckout)));
+
+  const again = await Effect.runPromise(Effect.flip(releaseAccounted(project, lease, account)));
+
+  expectAllocationFailure(again._tag, "LeaseConflict");
+
+  expectAccountRuns(runs.count, 1);
+}
+
+it(
+  "releases an external checkout once so that another execution can take its path",
+  slow,
+  /** Hold the path until the accounted release, then give it to another execution. */
+  async function releaseExternalCheckout() {
+    const managed = await managedCheckout();
+
+    const { project } = managed;
+
+    const { input, lease } = await externalCheckout(managed);
+
+    const note = leaveNote(lease.path);
+
+    const competitor = allocate(
+      project,
+      {
+        ...input,
+        executionId: "EXEC-two",
+      },
+      {},
+    );
+
+    expectAllocationFailure(
+      (await Effect.runPromise(Effect.flip(competitor)))._tag,
+      "LeaseConflict",
+    );
+
+    const { account, runs } = countedAccount(lease, completedWork);
+
+    await Effect.runPromise(releaseAccounted(project, lease, account));
+
+    const again = await Effect.runPromise(Effect.flip(releaseAccounted(project, lease, account)));
+
+    expectAllocationFailure(again._tag, "LeaseConflict");
+
+    expectAccountRuns(runs.count, 1);
+
+    const next = await Effect.runPromise(competitor);
+
+    expectTakenPath(next.path, lease.path);
+
+    expectPreservedNote(readFileSync(note, "utf8"), "synthetic work");
+  },
+);
+
+/** Another execution holds the path that was released. */
+function expectTakenPath(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Write out the refusal of a release while the named units are unfinished. */
+function waiting(...keys: readonly string[]): WriterOutstanding["decision"] {
+  return {
+    decision: "wait",
+    keys,
+  };
+}
+
+/** Write out the refusal of a release while one unit is uncertain. */
+function blocked(
+  key: string,
+  reason: BlockReason,
+  next: NextAction,
+): WriterOutstanding["decision"] {
+  return {
+    decision: "block",
+    key,
+    reason,
+    next,
+  };
+}
+
+/** One record that still holds the checkout, and the same record once nothing holds it. */
+type UnaccountedCase = {
+  /** Name what is unaccounted for, as the end of the test title. */
+  readonly situation: string;
+
+  /** The record while a writer may remain. */
+  readonly open: WorkRecord;
+
+  /** The same record with the missing end added. */
+  readonly settled: WorkRecord;
+
+  /** The decision that the refusal carries. */
+  readonly decision: WriterOutstanding["decision"];
+};
+
+const runningChild = workRecord(
+  [turnUnit, unit("child", "child")],
+  [
+    seen("turn"),
+    seen("child", {
+      outcome: "pending",
+      process: "running",
+    }),
+  ],
+);
+
+const failedCheckRunning = workRecord(
+  [unit("worker", "worker", "check")],
+  [
+    seen("worker", {
+      check: "failed",
+      process: "running",
+    }),
+  ],
+);
+
+const unprovenStop = workRecord(
+  [unit("worker", "worker")],
+  [
+    seen("worker", {
+      process: "unverifiable",
+    }),
+  ],
+);
+
+const unknownRelease = workRecord(
+  [unit("worker", "worker")],
+  [
+    seen("worker", {
+      release: "unknown",
+    }),
+  ],
+);
+
+const unreported = workRecord([turnUnit], []);
+
+const cancelledWithCommand = cancelling(
+  workRecord(
+    [turnUnit, unit("child", "child"), unit("command", "command")],
+    [
+      seen("turn", {
+        outcome: "cancelled",
+      }),
+      seen("child"),
+      seen("command", {
+        outcome: "pending",
+        process: "running",
+      }),
+    ],
+  ),
+);
+
+const unaccountedWork: readonly UnaccountedCase[] = [
+  {
+    situation: "a child runs after its parent ended",
+    open: runningChild,
+    settled: withReport(runningChild, seen("child")),
+    decision: waiting("child"),
+  },
+  {
+    situation: "a worker process runs after its task succeeded with a failed check",
+    open: failedCheckRunning,
+    settled: withReport(
+      failedCheckRunning,
+      seen("worker", {
+        check: "failed",
+      }),
+    ),
+    decision: waiting("worker"),
+  },
+  {
+    situation: "the stop of a worker is unproven",
+    open: unprovenStop,
+    settled: withReport(unprovenStop, seen("worker")),
+    decision: blocked("worker", "exit-unproven", "confirm-exit"),
+  },
+  {
+    situation: "the release of an ended worker is unknown",
+    open: unknownRelease,
+    settled: withReport(
+      unknownRelease,
+      seen("worker", {
+        release: "released",
+      }),
+    ),
+    decision: blocked("worker", "release-unknown", "confirm-release"),
+  },
+  {
+    situation: "a unit has no report",
+    open: unreported,
+    settled: withReport(unreported, seen("turn")),
+    decision: blocked("turn", "missing", "reattach"),
+  },
+  {
+    situation: "a command of a cancelled attempt runs after its child succeeded late",
+    open: cancelledWithCommand,
+    settled: withReport(
+      cancelledWithCommand,
+      seen("command", {
+        outcome: "cancelled",
+      }),
+    ),
+    decision: waiting("command"),
+  },
+  {
+    situation: "no unit is enrolled",
+    open: workRecord([], []),
+    settled: completedWork,
+    decision: waiting(),
+  },
+];
+
+/** A release is refused with the unchanged decision of the account. */
+function expectOutstanding(observed: TaggedFailure, decision: WriterOutstanding["decision"]) {
+  expect(observed).toHaveProperty("_tag", "WriterOutstanding");
+  expect(observed).toHaveProperty("decision", decision);
+}
+
+it.each(unaccountedWork)(
+  "keeps both kinds of lease while $situation",
+  keepUnaccountedCheckouts,
+  slow.timeout,
+);
+
+/**
+ * Refuse to release a managed and an external checkout, then release both once the end is added.
+ * The managed one shows the access that a lease allows; only the external one can be taken over.
+ */
+async function keepUnaccountedCheckouts({ open, settled, decision }: UnaccountedCase) {
+  const managed = await managedCheckout();
+
+  const { project, lease } = managed;
+
+  const external = await externalCheckout(managed);
+
+  const note = leaveNote(lease.path);
+
+  const externalNote = leaveNote(external.lease.path);
+
+  const competitor = allocate(
+    project,
+    {
+      ...external.input,
+      executionId: "EXEC-two",
+    },
+    {},
+  );
+
+  const refused = await Effect.runPromise(
+    Effect.flip(releaseAccounted(project, lease, accountFor(lease, open))),
+  );
+
+  const externalRefused = await Effect.runPromise(
+    Effect.flip(releaseAccounted(project, external.lease, accountFor(external.lease, open))),
+  );
+
+  expectOutstanding(refused, decision);
+
+  expectOutstanding(externalRefused, decision);
+
+  expectReached(await Effect.runPromise(withActiveCheckout(project, lease, reachCheckout)));
+
+  expectAllocationFailure((await Effect.runPromise(Effect.flip(competitor)))._tag, "LeaseConflict");
+
+  const early = withReleasedCheckout(project, lease, reachCheckout);
+
+  expectAllocationFailure((await Effect.runPromise(Effect.flip(early)))._tag, "LeaseConflict");
+
+  expectPreservedNote(readFileSync(note, "utf8"), "synthetic work");
+
+  expectPreservedNote(readFileSync(externalNote, "utf8"), "synthetic work");
+
+  await Effect.runPromise(releaseAccounted(project, lease, accountFor(lease, settled)));
+
+  await Effect.runPromise(
+    releaseAccounted(project, external.lease, accountFor(external.lease, settled)),
+  );
+
+  expectReached(await Effect.runPromise(early));
+
+  const next = await Effect.runPromise(competitor);
+
+  expectTakenPath(next.path, external.lease.path);
+}
+
+/** Every attempt to change the lease while the account ran was refused. */
+function expectRefusals(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
+it(
+  "holds the lease lock while the account runs and removes it afterwards",
+  slow,
+  /** Try to change the lease from inside the account, then again after the release returned. */
+  async function lockLeaseDuringAccount() {
+    const checkout = await managedCheckout();
+
+    const { project, lease } = checkout;
+
+    const refusals: string[] = [];
+
+    const account = Effect.gen(
+      /** Note what happens to each competing change, then leave a unit unaccounted for. */
+      function* competeForLease() {
+        refusals.push(yield* outcomeOf(renew(project, lease)));
+
+        refusals.push(yield* outcomeOf(release(project, lease)));
+
+        refusals.push(yield* outcomeOf(Effect.scoped(holdForSubmission(project, lease, 1))));
+
+        return accountOf(lease.request.executionId, unreported);
+      },
+    );
+
+    const refused = await Effect.runPromise(Effect.flip(releaseAccounted(project, lease, account)));
+
+    expectRefusals(refusals, ["LeaseConflict", "LeaseConflict", "LeaseConflict"]);
+
+    expectAllocationFailure(refused._tag, "WriterOutstanding");
+
+    expectLockRemoved(checkout);
+
+    await Effect.runPromise(Effect.scoped(holdForSubmission(project, lease, 1)));
+
+    const next = await Effect.runPromise(renew(project, lease));
+
+    await Effect.runPromise(release(project, next));
+  },
+);
+
+/** Say that the host of the native work could not be observed. */
+class HostUnreachable extends Data.TaggedError("HostUnreachable") {}
+
+/** The release fails with the very failure of the account. */
+function expectAccountFailure(observed: unknown, expected: HostUnreachable) {
+  expect(observed).toBe(expected);
+}
+
+/** The lease is unlocked and active, and a settled account still releases it. */
+async function expectLeaseKept(checkout: ManagedCheckout) {
+  const { project, lease } = checkout;
+
+  expectLockRemoved(checkout);
+
+  expectReached(await Effect.runPromise(withActiveCheckout(project, lease, reachCheckout)));
+
+  await Effect.runPromise(releaseAccounted(project, lease, accountFor(lease, completedWork)));
+
+  expectReached(await Effect.runPromise(withReleasedCheckout(project, lease, reachCheckout)));
+}
+
+it(
+  "keeps the lease and passes on the failure of the account unchanged",
+  slow,
+  /** Fail the account with a failure of its own and go on using the lease. */
+  async function keepLeaseAfterFailedAccount() {
+    const checkout = await managedCheckout();
+
+    const failure = new HostUnreachable();
+
+    const refused = await Effect.runPromise(
+      Effect.flip(releaseAccounted(checkout.project, checkout.lease, Effect.fail(failure))),
+    );
+
+    expectAccountFailure(refused, failure);
+
+    await expectLeaseKept(checkout);
+  },
+);
+
+/** The release ended because it was interrupted, not with a result or a failure. */
+function expectInterrupted(observed: Exit.Exit<unknown, unknown>) {
+  expect(Exit.isFailure(observed) && Cause.hasInterruptsOnly(observed.cause)).toBe(true);
+}
+
+/** Start a release whose account never answers and interrupt it once the account has started. */
+function interruptDuringAccount({ project, lease }: ManagedCheckout) {
+  return Effect.gen(
+    /** Wait for the account to start, interrupt the release and return how it ended. */
+    function* interruptWaitingRelease() {
+      const started = yield* Deferred.make<void>();
+
+      const account = Effect.andThen(Deferred.succeed(started, undefined), Effect.never);
+
+      const fiber = yield* Effect.forkChild(releaseAccounted(project, lease, account));
+
+      // A release that never asks for the account ends by itself, so this wait cannot hang.
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.await(fiber));
+
+      yield* Fiber.interrupt(fiber);
+
+      return yield* Fiber.await(fiber);
+    },
+  );
+}
+
+it(
+  "keeps the lease when interrupted while the account runs",
+  slow,
+  /** Interrupt a release that waits for its account and go on using the lease. */
+  async function keepLeaseAfterInterruption() {
+    const checkout = await managedCheckout();
+
+    expectInterrupted(await Effect.runPromise(interruptDuringAccount(checkout)));
+
+    await expectLeaseKept(checkout);
+  },
+);
+
+it(
+  "refuses a lease of an earlier generation before it asks for the account",
+  slow,
+  /** Present the lease from before a renewal, then release with the present one. */
+  async function refuseEarlierGeneration() {
+    const { project, lease } = await managedCheckout();
+
+    const next = await Effect.runPromise(renew(project, lease));
+
+    const { account, runs } = countedAccount(lease, completedWork);
+
+    const stale = releaseAccounted(project, lease, account);
+
+    expectAllocationFailure((await Effect.runPromise(Effect.flip(stale)))._tag, "LeaseConflict");
+
+    expectAccountRuns(runs.count, 0);
+
+    await Effect.runPromise(releaseAccounted(project, next, account));
+
+    expectAccountRuns(runs.count, 1);
+  },
+);
+
+const otherExecution = S.decodeUnknownSync(ExecutionId)("EXEC-other");
+
+/** One record that the account of another execution decides from. */
+type ForeignCase = {
+  /** Name the state of the foreign work, as the end of the test title. */
+  readonly situation: string;
+
+  /** The facts from which the other execution decides. */
+  readonly work: WorkRecord;
+};
+
+const foreignWork: readonly ForeignCase[] = [
+  {
+    situation: "is complete",
+    work: completedWork,
+  },
+  {
+    situation: "still runs",
+    work: runningChild,
+  },
+];
+
+it.each(foreignWork)(
+  "refuses the account of another execution whose work $situation",
+  refuseForeignAccount,
+  slow.timeout,
+);
+
+/** Present an account of another execution and go on using the lease. */
+async function refuseForeignAccount({ work }: ForeignCase) {
+  const checkout = await managedCheckout();
+
+  const account = Effect.succeed(accountOf(otherExecution, work));
+
+  const refused = await Effect.runPromise(
+    Effect.flip(releaseAccounted(checkout.project, checkout.lease, account)),
+  );
+
+  expectAllocationFailure(refused._tag, "LeaseConflict");
+
+  await expectLeaseKept(checkout);
+}
+
+/** The attempts of one execution which do not release its lease. */
+type AttemptsCase = {
+  /** Name the attempts, as the end of the test title. */
+  readonly situation: string;
+
+  /** The record of each attempt, in the order of the account. */
+  readonly records: readonly WorkRecord[];
+
+  /** The decision that the refusal carries. */
+  readonly decision: WriterOutstanding["decision"];
+};
+
+const unreleasedAttempts: readonly AttemptsCase[] = [
+  {
+    situation: "there is no attempt",
+    records: [],
+    decision: waiting(),
+  },
+  {
+    situation: "the second attempt still runs",
+    records: [completedWork, runningChild],
+    decision: waiting("child"),
+  },
+  {
+    situation: "the first attempt still runs",
+    records: [runningChild, completedWork],
+    decision: waiting("child"),
+  },
+  {
+    situation: "a running attempt comes before a blocked one",
+    records: [runningChild, unprovenStop],
+    decision: waiting("child"),
+  },
+  {
+    situation: "a blocked attempt comes before a running one",
+    records: [unprovenStop, runningChild],
+    decision: blocked("worker", "exit-unproven", "confirm-exit"),
+  },
+];
+
+it.each(unreleasedAttempts)(
+  "keeps the lease when $situation",
+  keepLeaseOfUnfinishedAttempts,
+  slow.timeout,
+);
+
+/** Refuse the release with the first decision that holds the lease, then go on using it. */
+async function keepLeaseOfUnfinishedAttempts({ records, decision }: AttemptsCase) {
+  const checkout = await managedCheckout();
+
+  const account = Effect.succeed(accountOf(checkout.lease.request.executionId, ...records));
+
+  const refused = await Effect.runPromise(
+    Effect.flip(releaseAccounted(checkout.project, checkout.lease, account)),
+  );
+
+  expectOutstanding(refused, decision);
+
+  await expectLeaseKept(checkout);
+}
+
+it(
+  "releases the lease when every attempt advances",
+  slow,
+  /** Account for two completed attempts of the same execution. */
+  async function releaseAfterEveryAttempt() {
+    const { project, lease } = await managedCheckout();
+
+    const account = Effect.succeed(
+      accountOf(lease.request.executionId, completedWork, completedWork),
+    );
+
+    await Effect.runPromise(releaseAccounted(project, lease, account));
+
+    expectReached(await Effect.runPromise(withReleasedCheckout(project, lease, reachCheckout)));
+  },
+);

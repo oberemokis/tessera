@@ -124,6 +124,20 @@ the binding to the [OpenCode adapter](../runtime/opencode.ts).
   reader is missing or any supplied store cannot be read. Operations found in
   other stores always appear in `unmatchedOperations`. If the owner's store
   holds the same operation, its session stays `unknown` and is not observed.
+- Supply the reader of the enrolled work, so that `work` names the native work
+  that may still write. Its reports are older than the copy: they are what the
+  host last said and prove no present state. `unmatchedOperations` also lists
+  each operation that only this work names. The report never permits a dispatch,
+  even if every unit is accounted for.
+- If enrolled work stays uncertain after a restart, keep its lease and start no
+  replacement. Find the work at its host under the identities in `work`. Run
+  the OpenCode service at its original address, because saved operations are
+  bound to it. OpenCode forgets its commands when it restarts. If neither
+  Tessera nor the session holds the end of a command, the stage stays blocked,
+  even if you know that the process is gone. An Orca worker has ended only when
+  Orca reports `exited`; its owner can close the terminal in Orca. The reasons
+  and next steps are in
+  [native background work](../runtime/README.md#resolve-an-unknown-stage).
 - Compare every external operation with the independent inventory, including
   operations newer than the dump. Investigate `unmatchedOperations`, unknown
   outcomes, missing records and delivery gaps with their owners. No recorded

@@ -19,6 +19,18 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "work of an Orca worker keep a failed worker_done waiting while the process lives",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "work of an Orca worker release a clean success once",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "work of an Orca worker attach from a terminal without a second worker",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
     "checks a denied mount write before listing the real container workspace",
     "TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image",
   ],

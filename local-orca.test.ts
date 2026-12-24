@@ -1,4 +1,5 @@
 import { fixtureGit } from "./workspace/git-fixture.ts";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -16,6 +17,7 @@ import {
   orcaTerminal,
   terminalService,
 } from "./api/orca-fixture.ts";
+import { type ControlledWorker, supervisedOrca } from "./api/orca-worker-fixture.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
 import {
@@ -48,6 +50,20 @@ import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
 import { savedOperations } from "./runtime/access-fixture.ts";
 import { negotiate } from "./runtime/negotiation.ts";
 import { openCode as openCodeAdapter } from "./runtime/opencode.ts";
+import {
+  observeWorker,
+  orcaCommand,
+  OrcaWorker,
+  releaseWorker,
+  workerUnit,
+} from "./runtime/orca-work.ts";
+import { type SavedWork, workStore } from "./runtime/work-store.ts";
+import {
+  decideWork,
+  releasesLease,
+  type WorkDecision,
+  type WorkObservation,
+} from "./runtime/work.ts";
 import { Dispatch, Observation, RuntimeFailure, Sessions, Target } from "./runtime/runtime.ts";
 import { migrate } from "./state/migrations.ts";
 import {
@@ -2513,6 +2529,433 @@ postgresSuite(
       /** Start each service from an Orca terminal. */
       async function startFromOrca() {
         await database().runPromise(Effect.scoped(refuseHostChangesFromOrca));
+      },
+      180000,
+    );
+  },
+);
+
+/** The stage attempt that accounts for the worker of one live test. */
+const workerTarget = S.decodeUnknownSync(Target)({
+  projectId: owner.projectId,
+  runId: start.runId,
+  executionId: start.executionId,
+  stageId: "STAGE-build",
+  attemptId: "ATTEMPT-a",
+  operationId: "OP-orca-work",
+  workspace: "left",
+  snapshot: "tree",
+});
+
+/** Prepare the record of the work and start an isolated Orca for a disposable repository. */
+function superviseWork() {
+  /** Release Orca before the repository, in the reverse order of their start. */
+  function* openSupervision() {
+    yield* migrate;
+
+    yield* migrateOperations;
+
+    yield* startExecution(initial.command, allowTestStart);
+
+    const { parent, root } = yield* disposableRepository;
+
+    const supervisor = yield* supervisedOrca(root);
+
+    return {
+      parent,
+      root,
+      supervisor,
+      command: orcaCommand(supervisor.installation),
+    };
+  }
+
+  return Effect.gen(openSupervision);
+}
+
+/** Receive the disposable repository, its Orca and the command line of that Orca. */
+type Supervision = Effect.Success<ReturnType<typeof superviseWork>>;
+
+/** Build a store that has no memory of any earlier step. */
+function buildStore() {
+  /** Bind a new store to the database client. */
+  function* bindStore() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return workStore(sql);
+  }
+
+  return Effect.gen(bindStore);
+}
+
+/** Account for one worker whose check the stage needs. */
+function enrollWorker(worker: ControlledWorker) {
+  /** Take the only place of the attempt. */
+  function* enrollUnit() {
+    const store = yield* buildStore();
+
+    const unit = workerUnit(worker.identities, "check");
+
+    expectStoreAnswer(yield* store.enroll(workerTarget, unit, 1), "enrolled");
+  }
+
+  return Effect.gen(enrollUnit);
+}
+
+/** Save one observation about the enrolled worker and return it. */
+function recordFacts(observation: WorkObservation) {
+  /** Require that the attempt accounts for the report. */
+  function* saveObservation() {
+    const store = yield* buildStore();
+
+    expectStoreAnswer(yield* store.record(workerTarget, observation), "recorded");
+
+    return observation;
+  }
+
+  return Effect.gen(saveObservation);
+}
+
+/** Ask Orca about the worker and save what it says. */
+function observeAndRecord({ command }: Supervision, worker: ControlledWorker) {
+  return observeWorker(command, worker.identities).pipe(Effect.flatMap(recordFacts));
+}
+
+/** Request one release of the worker under a new name and save what is known afterwards. */
+function releaseAndRecord({ command }: Supervision, worker: ControlledWorker) {
+  /** Name the request only when it is sent. */
+  function* requestRelease() {
+    const observation = yield* releaseWorker(command, worker.identities, randomUUID());
+
+    return yield* recordFacts(observation);
+  }
+
+  return Effect.gen(requestRelease);
+}
+
+/** Wait for the end of the process of the agent, for fifteen seconds at most. */
+function awaitEnd(worker: ControlledWorker) {
+  return worker.ended.pipe(Effect.timeout(15000));
+}
+
+/** Return the saved work of the only attempt, or throw if nothing was saved. */
+function onlyAttempt(saved: readonly SavedWork[]) {
+  const [entry] = saved;
+
+  if (!entry) {
+    throw Error("Expected the saved work of the attempt");
+  }
+
+  return entry;
+}
+
+/** Read the saved work through a store that has written nothing. */
+function readAttempt() {
+  /** Select the execution of the attempt. */
+  function* readExecution() {
+    const store = yield* buildStore();
+
+    return onlyAttempt(yield* store.read(workerTarget));
+  }
+
+  return Effect.gen(readExecution);
+}
+
+/** Decide about the attempt from its saved record alone. */
+function judgeAttempt() {
+  /** Read the record and leave the judgment to Tessera. */
+  function* decideSaved() {
+    const { record } = yield* readAttempt();
+
+    return decideWork(record);
+  }
+
+  return Effect.gen(decideSaved);
+}
+
+/** Restore the identities of the only worker from its saved row. */
+function savedIdentities({ native }: SavedWork) {
+  const [identities] = native.values();
+
+  return S.decodeUnknownSync(OrcaWorker)(identities);
+}
+
+/** Read what Git and the file system still hold of the checkout. */
+function checkoutState({ parent, root }: Supervision) {
+  return {
+    status: fixtureGit(parent, root, "status", "--porcelain"),
+    contents: readFileSync(join(root, "fixture.txt"), "utf8"),
+  };
+}
+
+/** The store gave this answer to a write. */
+function expectStoreAnswer(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** The attempt is still open, whether it waits or blocks. */
+function expectOpenAttempt(observed: WorkDecision) {
+  expect(["wait", "block"]).toContain(observed.decision);
+}
+
+/** The unproven exit of the worker blocks the attempt and keeps its lease. */
+function expectHeldWriter(observed: WorkDecision, { identities }: ControlledWorker) {
+  expect({
+    decision: observed,
+    releasesLease: releasesLease(observed),
+  }).toStrictEqual({
+    decision: {
+      decision: "block",
+      key: identities.dispatchId,
+      reason: "exit-unproven",
+      next: "confirm-exit",
+    },
+    releasesLease: false,
+  });
+}
+
+/** The decision ends the attempt with exactly this result and check. */
+function expectWorkDecision(observed: WorkDecision, expected: WorkDecision) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The observation holds exactly these facts. */
+function expectWorkFacts(observed: WorkObservation, expected: WorkObservation) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The test's own view of the process agrees, whatever Orca says. */
+function expectProcessRunning(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** The release closed the one terminal and left every other one open. */
+function expectClosedTerminal(
+  observed: readonly string[],
+  before: readonly string[],
+  closed: string,
+) {
+  /** Tell whether a terminal is another one than the closed one. */
+  function isOther(handle: string) {
+    return handle !== closed;
+  }
+
+  expect(before).toContain(closed);
+
+  expect(observed.toSorted()).toStrictEqual(before.filter(isOther).toSorted());
+}
+
+/** The terminals of the coordinator and of the other worker are still open. */
+function expectOpenTerminals(
+  observed: readonly string[],
+  coordinator: readonly string[],
+  other: string,
+) {
+  expect(coordinator).not.toHaveLength(0);
+
+  expect(observed).toEqual(expect.arrayContaining([...coordinator, other]));
+}
+
+/** The checkout is clean and keeps its committed file. */
+function expectKeptCheckout(observed: ReturnType<typeof checkoutState>) {
+  expect(observed).toStrictEqual({
+    status: "",
+    contents: "approved",
+  });
+}
+
+/** The saved row names the run, task, dispatch, workspace and terminal of the worker. */
+function expectSavedIdentities(observed: OrcaWorker, expected: OrcaWorker) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Orca started the agent once and knows one dispatch. */
+function expectSingleLaunch(launches: number, workers: readonly string[], dispatchId: string) {
+  expect({
+    launches,
+    workers,
+  }).toStrictEqual({
+    launches: 1,
+    workers: [dispatchId],
+  });
+}
+
+/** Report a failure from a living worker, then release it. */
+function holdFailedWorker() {
+  /** The outcome of the task arrives before the end of the process. */
+  function* judgeFailure() {
+    const supervision = yield* superviseWork();
+
+    const worker = yield* supervision.supervisor.startWorker("Fail the task.");
+
+    yield* enrollWorker(worker);
+
+    yield* observeAndRecord(supervision, worker);
+
+    expectOpenAttempt(yield* judgeAttempt());
+
+    yield* worker.report("failed");
+
+    const held = yield* observeAndRecord(supervision, worker);
+
+    expectWorkFacts(held, {
+      key: worker.identities.dispatchId,
+      outcome: "failed",
+      process: "unverifiable",
+      release: "held",
+    });
+
+    expectProcessRunning(worker.isRunning(), true);
+
+    expectHeldWriter(yield* judgeAttempt(), worker);
+
+    const released = yield* releaseAndRecord(supervision, worker);
+
+    yield* awaitEnd(worker);
+
+    expectProcessRunning(worker.isRunning(), false);
+
+    expectWorkFacts(released, {
+      key: worker.identities.dispatchId,
+      outcome: "failed",
+      process: "exited",
+      release: "released",
+    });
+
+    // Orca gives no verdict, and the test recorded none.
+    expectWorkDecision(yield* judgeAttempt(), {
+      decision: "advance",
+      result: "failed",
+      check: "inconclusive",
+    });
+  }
+
+  return Effect.gen(judgeFailure);
+}
+
+/** Release a successful and checked worker twice, beside a second worker that goes on. */
+function releaseCleanSuccess() {
+  /** The second worker stays out of the record, so it decides nothing about the attempt. */
+  function* judgeSuccess() {
+    const supervision = yield* superviseWork();
+
+    const { supervisor } = supervision;
+
+    const coordinator = yield* supervisor.terminals();
+
+    const worker = yield* supervisor.startWorker("Finish the task.");
+
+    yield* enrollWorker(worker);
+
+    const bystander = yield* supervisor.startWorker("Keep working.");
+
+    yield* worker.report("succeeded");
+
+    const held = yield* observeAndRecord(supervision, worker);
+
+    // The verdict is Tessera's own, added to the last facts of Orca.
+    yield* recordFacts({
+      ...held,
+      check: "passed",
+    });
+
+    expectHeldWriter(yield* judgeAttempt(), worker);
+
+    const before = yield* supervisor.terminals();
+
+    const released = yield* releaseAndRecord(supervision, worker);
+
+    yield* awaitEnd(worker);
+
+    expectProcessRunning(worker.isRunning(), false);
+
+    expectWorkFacts(released, {
+      key: worker.identities.dispatchId,
+      outcome: "succeeded",
+      process: "exited",
+      release: "released",
+    });
+
+    const completed: WorkDecision = {
+      decision: "advance",
+      result: "completed",
+      check: "passed",
+    };
+
+    expectWorkDecision(yield* judgeAttempt(), completed);
+
+    const repeated = yield* releaseAndRecord(supervision, worker);
+
+    expectWorkFacts(repeated, released);
+
+    expectWorkDecision(yield* judgeAttempt(), completed);
+
+    const after = yield* supervisor.terminals();
+
+    expectClosedTerminal(after, before, worker.identities.terminal);
+
+    expectOpenTerminals(after, coordinator, bystander.identities.terminal);
+
+    expectProcessRunning(bystander.isRunning(), true);
+
+    expectKeptCheckout(checkoutState(supervision));
+  }
+
+  return Effect.gen(judgeSuccess);
+}
+
+/** Observe one worker from a further terminal with the identities of its saved row. */
+function attachWithoutSecondWorker() {
+  /** The store of the enrollment is out of use before the row is read. */
+  function* attachSaved() {
+    const { supervisor, command } = yield* superviseWork();
+
+    const worker = yield* supervisor.startWorker("Wait for a client.");
+
+    yield* enrollWorker(worker);
+
+    const restored = savedIdentities(yield* readAttempt());
+
+    expectSavedIdentities(restored, worker.identities);
+
+    const attached = yield* supervisor.attach(restored);
+
+    expectWorkFacts(attached, yield* observeWorker(command, worker.identities));
+
+    const workers = yield* supervisor.workers();
+
+    expectSingleLaunch(supervisor.launches(), workers, worker.identities.dispatchId);
+  }
+
+  return Effect.gen(attachSaved);
+}
+
+postgresSuite(
+  "work of an Orca worker",
+  /** AC-02: the saved record decides about a live worker, not the end of its task. */
+  function observeLiveWorker({ database }) {
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "keep a failed worker_done waiting while the process lives",
+      /** A failed task does not end the writer. */
+      async function keepFailedWorker() {
+        await database().runPromise(Effect.scoped(holdFailedWorker()));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "release a clean success once",
+      /** A repeated release changes nothing and touches no other resource. */
+      async function releaseOnce() {
+        await database().runPromise(Effect.scoped(releaseCleanSuccess()));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "attach from a terminal without a second worker",
+      /** A further client needs only the saved identities. */
+      async function attachFromTerminal() {
+        await database().runPromise(Effect.scoped(attachWithoutSecondWorker()));
       },
       180000,
     );

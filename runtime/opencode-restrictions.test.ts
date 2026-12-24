@@ -402,6 +402,9 @@ type RuleCase = {
 
   /** Supply the exact refusal. */
   readonly expected: ReturnType<typeof refusal>;
+
+  /** Supply the route of a case that the plain approved route cannot express. */
+  readonly route?: RestrictedRoute;
 };
 
 /** Report a compiled document that is loaded exactly as it was approved. */
@@ -635,7 +638,16 @@ function identityCases(): RuleCase[] {
 
 /** Break the rules about session rules and offered tools. */
 function toolCases(): RuleCase[] {
+  const delegating = approvedRoute(["read", "skill", "subagent"]);
+
   return [
+    {
+      // No source proves that a child is bound as tightly as its stage, so approval is not enough.
+      problem: "an approved subagent tool",
+      route: delegating,
+      observed: compatible(delegating),
+      expected: refusal(finding("children", "Unprovable", "context")),
+    },
     {
       problem: "an offered subagent tool",
       observed: offering("read", "skill", "subagent"),
@@ -758,8 +770,8 @@ function ruleCases() {
 it.each(ruleCases())(
   "refuse $problem",
   /** The compatible observation passes beside each refusal. */
-  function refuseBrokenRule({ observed, expected }) {
-    expectDecision(judge(observed), expected);
+  function refuseBrokenRule({ observed, expected, route }) {
+    expectDecision(judge(observed, route), expected);
 
     expectDecision(judge(compatible()), admission());
   },
@@ -779,8 +791,6 @@ type HarmlessCase = {
 
 /** Cover what differs from the plain observation and still matches the route. */
 function harmlessCases(): HarmlessCase[] {
-  const delegating = approvedRoute(["read", "skill", "subagent"]);
-
   const commanding = approvedRoute(["read", "skill", "shell", "execute"]);
 
   const reading = approvedRoute(["read"]);
@@ -790,11 +800,6 @@ function harmlessCases(): HarmlessCase[] {
       difference: "a disabled unnamed server",
       route: approvedRoute(),
       observed: withServer("extra", "disabled"),
-    },
-    {
-      difference: "an approved subagent tool",
-      route: delegating,
-      observed: compatible(delegating),
     },
     {
       difference: "approved command tools",

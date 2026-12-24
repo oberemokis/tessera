@@ -8,6 +8,7 @@ const operations = [
   ["read service", /^GET \/api\/info$/u],
   ["read location", /^GET \/api\/location$/u],
   ["create session", /^POST \/api\/session$/u],
+  ["list children", /^GET \/api\/session$/u],
   ["list activity", /^GET \/api\/session\/active$/u],
   ["read session", /^GET \/api\/session\/[^/]+$/u],
   ["read history", /^GET \/api\/session\/[^/]+\/message$/u],
@@ -21,6 +22,10 @@ const operations = [
   ["read agent", /^GET \/api\/agent\/[^/]+$/u],
   ["list sources", /^GET \/api\/mcp$/u],
   ["read catalog", /^GET \/api\/mcp\/resource$/u],
+  ["interrupt session", /^POST \/api\/session\/[^/]+\/interrupt$/u],
+  ["read command", /^GET \/api\/shell\/[^/]+$/u],
+  ["list jobs", /^GET \/api\/experimental\/job$/u],
+  ["cancel job", /^POST \/api\/experimental\/job\/[^/]+\/cancel$/u],
 ] as const;
 
 /** One protected request the adapters can make. */

@@ -403,6 +403,23 @@ type ReadOperations = (
   key: ExecutionKey,
 ) => Effect.Effect<readonly SavedOperation[], ReadFailure, SqlClient.SqlClient>;
 
+/** Receive the native work of one attempt, known here only by the operations that it names. */
+type EnrolledWork = {
+  /** Receive what is saved about the units. */
+  readonly record: {
+    /** List the enrolled units. */
+    readonly units: readonly {
+      /** Identify the operation that started the unit. */
+      readonly operationId: string;
+    }[];
+  };
+};
+
+/** Read the native work that an execution enrolled. A failed read never means that none exists. */
+type ReadWork<Work extends EnrolledWork> = (
+  key: ExecutionKey,
+) => Effect.Effect<readonly Work[], ReadFailure, SqlClient.SqlClient>;
+
 /** Supply one reader for each installed store, keyed by the adapter that owns it. */
 type Readers = ReadonlyMap<string, ReadOperations>;
 
@@ -453,14 +470,14 @@ const readStores = Effect.fn(function* (key: ExecutionKey, owner: string, reader
   };
 });
 
-/** List each operation that a store other than the owner's claims, in the order read. */
-function claimedOperations(foreign: readonly SavedOperation[]): ReadonlySet<string> {
-  /** Compare claims by operation, whatever session they name. */
+/** List each saved operation once, in the order read and whatever session it names. */
+function savedOperationIds(saved: readonly SavedOperation[]): ReadonlySet<string> {
+  /** Compare records by operation only. */
   function operationKey({ operationId }: SavedOperation) {
     return operationId;
   }
 
-  return new Set(foreign.map(operationKey));
+  return new Set(saved.map(operationKey));
 }
 
 /** Keep flags for sessions that only the owner identifies, and list every other operation once. */
@@ -505,6 +522,41 @@ function pairSessions(
   };
 }
 
+/** List the operation of each enrolled unit, in the order of the attempts and of their units. */
+function enrolledOperations(work: readonly EnrolledWork[]) {
+  /** Name the operation that started one unit. */
+  function operationOf({ operationId }: EnrolledWork["record"]["units"][number]) {
+    return operationId;
+  }
+
+  /** List the operations of one attempt. */
+  function operationsOf({ record }: EnrolledWork) {
+    return record.units.map(operationOf);
+  }
+
+  return work.flatMap(operationsOf);
+}
+
+/** Put each operation that only the enrolled work names behind the present entries, once. */
+function appendUnheldOperations(
+  unmatched: readonly string[],
+  owned: readonly SavedOperation[],
+  work: readonly EnrolledWork[],
+) {
+  // The owner holds an operation even if its session is missing or another store claims it.
+  const held = savedOperationIds(owned);
+
+  const listed = new Set(unmatched);
+
+  for (const operationId of enrolledOperations(work)) {
+    if (!held.has(operationId)) {
+      listed.add(operationId);
+    }
+  }
+
+  return [...listed];
+}
+
 /** Match the restored sessions with the operations that every supplied store holds for the run. */
 const readLedger = Effect.fn(function* (
   { ticket, definition }: Run,
@@ -515,11 +567,18 @@ const readLedger = Effect.fn(function* (
 
   const { owned, foreign } = yield* readStores(ticket, owner, readers);
 
-  return pairSessions(owned, claimedOperations(foreign), sessions);
+  return {
+    owned,
+    ...pairSessions(owned, savedOperationIds(foreign), sessions),
+  };
 });
 
-/** Reject inconsistent held copies before returning run, evidence, session, and submission details. */
-const readCopy = Effect.fn(function* (expected: RecoveryPoint, readers: Readers) {
+/** Reject inconsistent held copies before returning what they hold about the run and its work. */
+const readCopy = Effect.fn(function* <Work extends EnrolledWork>(
+  expected: RecoveryPoint,
+  readers: Readers,
+  readWork: ReadWork<Work>,
+) {
   yield* requireDatabase("held");
 
   yield* checkSchema;
@@ -539,13 +598,17 @@ const readCopy = Effect.fn(function* (expected: RecoveryPoint, readers: Readers)
 
   const evidence = yield* checkEvidence(record, reports);
 
-  const ledger = yield* readLedger(run, sessions, readers);
+  const { owned, submissions, unmatchedOperations } = yield* readLedger(run, sessions, readers);
+
+  const work = yield* readWork(run.ticket);
 
   return {
     run,
     evidence,
     sessions,
-    ...ledger,
+    submissions,
+    work,
+    unmatchedOperations: appendUnheldOperations(unmatchedOperations, owned, work),
   };
 });
 
@@ -571,7 +634,7 @@ type Observe = (
   submitted: boolean,
 ) => Effect.Effect<State, unknown, SqlClient.SqlClient>;
 
-/** Receive the validated run, evidence availability, sessions, submission flags, and unmatched operation IDs. */
+/** Receive everything that one transaction read from the validated copy. */
 type Copy = Effect.Success<ReturnType<typeof readCopy>>;
 
 /** An absent submission flag or a failed observation says nothing about remote completion. */
@@ -604,28 +667,31 @@ const reconcile = Effect.fn(function* (copy: Copy, observe: Observe) {
 /**
  * Inspect an isolated copy. The host must authorize the run and supply read-only, binding-checked probes.
  * Supply a reader for every installed operation store: a store left out cannot reveal a conflicting claim.
+ * The enrolled work holds what its host said before the copy was made. It proves no present state.
  */
-export const inspectRestore = Effect.fn(function* (
+export const inspectRestore = Effect.fn(function* <Work extends EnrolledWork>(
   input: RecoveryPoint,
   observe: Observe,
   readers: Readers,
+  readWork: ReadWork<Work>,
 ) {
   const expected = yield* S.decodeUnknownEffect(point, strict)(input);
 
   const sql = yield* recoveryClient;
 
-  const copy = yield* sql.withTransaction(readCopy(expected, readers));
+  const copy = yield* sql.withTransaction(readCopy(expected, readers, readWork));
 
   // Release journal locks before contacting the live service. No observation authorizes a retry.
   const sessions = yield* reconcile(copy, observe);
 
-  const { evidence, unmatchedOperations } = copy;
+  const { evidence, work, unmatchedOperations } = copy;
 
   return {
     ticket: copy.run.ticket,
     dispatch: false as const,
     evidence,
     sessions,
+    work,
     unmatchedOperations,
   };
 });

@@ -1,0 +1,2861 @@
+import assert from "node:assert/strict";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { OpenCode } from "@opencode/client";
+import { Effect, Schema as S } from "effect";
+import { SqlClient } from "effect/sql";
+import { expect, test } from "vitest";
+import { migrate } from "../state/migrations.ts";
+import { postgresSuite } from "../state/postgres-fixture.ts";
+import { startExecution } from "../state/postgres.ts";
+import { allowTestStart } from "../state/start-fixture.ts";
+import {
+  actAfterReply,
+  type Boundary,
+  controlledAccess,
+  expectCrossing,
+  nameOutcome,
+  type Operation,
+  replaceReply,
+  savedOperations,
+} from "./access-fixture.ts";
+import { configureModel, type ProviderSettings, withLoopbackService } from "./loopback-fixture.ts";
+import { openCode, type Options } from "./opencode.ts";
+import { migrateOperations } from "./operations.ts";
+import { Cancellation, Dispatch, Observation, Sessions, Target } from "./runtime.ts";
+import {
+  awaitingSessionOutcome,
+  complete,
+  type ModelCall,
+  serviceOptions,
+  stdioService,
+  textReply,
+  toolReply,
+} from "./service-fixture.ts";
+
+const target = S.decodeUnknownSync(Target)({
+  projectId: "PROJECT-a",
+  runId: "RUN-one",
+  executionId: "EXEC-one",
+  stageId: "STAGE-build",
+  attemptId: "ATTEMPT-a",
+  operationId: "OP-one",
+  workspace: "left",
+  snapshot: "tree",
+});
+
+// A command also ends when its workspace goes away, so a failed test leaves no process behind.
+const untilReleased = "while [ -f opencode.jsonc ] && [ ! -f go ]; do sleep 0.1; done";
+
+// This command ignores the request to end, so its process outlives an interrupt for a while.
+const stubbornCommand = `trap "" TERM; echo $$ > pid; ${untilReleased}`;
+
+// OpenCode puts this line into every model request of a child session.
+const childMarker = "You are a subagent spawned by another session.";
+
+// Only the history of the session of another client holds this prompt.
+const strayPrompt = "Run the command of the stray session.";
+
+const Messages = S.Array(
+  S.Struct({
+    /** Identify the message. */
+    id: S.String,
+
+    /** Tell a rest, called idle, from other messages. */
+    type: S.String,
+
+    /** Say how the turn before a rest ended. */
+    outcome: S.optional(S.String),
+  }),
+);
+
+const ListAnswer = S.Union([
+  S.Array(S.Unknown),
+  S.Struct({
+    /** The entries of a wrapped answer. */
+    data: S.Array(S.Unknown),
+  }),
+]);
+
+/** A model reply that stays open until the test sends it. */
+type HeldReply = {
+  /** Take over the open response. */
+  readonly keep: (response: ServerResponse) => void;
+
+  /** Tell whether the model request for this reply arrived. */
+  readonly arrived: () => boolean;
+
+  /** Finish the open response with text. */
+  readonly send: () => void;
+
+  /** Finish the open response with a tool call under an ID that no other call of the service has. */
+  readonly call: (tool: ModelCall, id: string) => void;
+};
+
+/** One reply of the model to one request of a session. */
+type Step =
+  /** Call a tool. */
+  | ModelCall
+  /** Keep the request open. */
+  | HeldReply;
+
+/** The replies of the model. A session with no step left gets a text reply. */
+type Script = {
+  /** Replies to the prompted session, in order. */
+  readonly parent: readonly Step[];
+
+  /** Replies to the child session, in order. */
+  readonly child?: readonly Step[];
+
+  /** Replies to the session that another client created below the prompted one, in order. */
+  readonly stray?: readonly Step[];
+};
+
+/** The services of the adapter that the tests call. */
+type Adapter =
+  /** Create the session. */
+  | Sessions
+  /** Send the prompt. */
+  | Dispatch
+  /** Read the state of the work. */
+  | Observation
+  /** Request a stop. */
+  | Cancellation;
+
+/** What one test can use of its own service. */
+type Scene = {
+  /** Run one call of the adapter on the database of the test. */
+  readonly run: <A, E>(effect: Effect.Effect<A, E, Adapter>) => Promise<A>;
+
+  /** Run one call of an adapter with other options on the same database. */
+  readonly runWith: <A, E>(options: Options, effect: Effect.Effect<A, E, Adapter>) => Promise<A>;
+
+  /** Kill the service, start it again on the same data and give its new address. */
+  readonly restart: () => Promise<string>;
+
+  /** Read the requests of the adapter. */
+  readonly access: ReturnType<typeof controlledAccess>;
+
+  /** Read the service apart from the adapter. */
+  readonly view: ReturnType<typeof serviceView>;
+
+  /** Name the workspace of the commands. */
+  readonly directory: string;
+
+  /** Count the model requests. */
+  readonly calls: () => number;
+};
+
+/** What one poll saw of a command that is being stopped. */
+type StopRecord = {
+  /** The state that the adapter reported. */
+  readonly state: string;
+
+  /** Whether the process lived right after that report. */
+  readonly alive: boolean;
+};
+
+/** The replies of one observation after which access can end. */
+const observationBoundaries: readonly Boundary[] = [
+  {
+    on: "read command",
+  },
+  {
+    on: "list jobs",
+  },
+  {
+    on: "list activity",
+    after: "list jobs",
+  },
+  {
+    on: "list children",
+  },
+];
+
+/** The replies of one stop after which access can end. */
+const stopBoundaries: readonly Boundary[] = [
+  {
+    on: "cancel job",
+  },
+  {
+    on: "interrupt session",
+  },
+  // This reply would complete a quiet pass, so a lost grant must not end as a confirmed request.
+  {
+    on: "list activity",
+    after: "interrupt session",
+  },
+];
+
+/** A reply about a command, of which only the data is changed. */
+const DataAnswer = S.Struct({
+  /** Hold the fields of the command. */
+  data: S.Record(S.String, S.Unknown),
+});
+
+/** Answer each read of a command with its real data, changed by the given fields. */
+function changeCommand(fields: Readonly<Record<string, unknown>>) {
+  /** Send every request, then change only the reply about a command. */
+  const transport: typeof fetch = async (...args) => {
+    const response = await fetch(...args);
+
+    if (!new URL(response.url).pathname.startsWith("/api/shell/")) {
+      return response;
+    }
+
+    const { data } = S.decodeUnknownSync(DataAnswer)(await response.json());
+
+    return Response.json({
+      data: {
+        ...data,
+        ...fields,
+      },
+    });
+  };
+
+  return transport;
+}
+
+/** Answer each job list with one image job of the listed session. */
+const listImageJob: typeof fetch = async (...args) => {
+  const response = await fetch(...args);
+
+  const { pathname, searchParams } = new URL(response.url);
+
+  if (pathname !== "/api/experimental/job") {
+    return response;
+  }
+
+  return Response.json({
+    data: [
+      {
+        id: "job-image",
+        sessionID: searchParams.get("sessionID"),
+        kind: "image",
+        status: "running",
+      },
+    ],
+  });
+};
+
+/** A changed reply from which nothing about the work follows. */
+type UnprovingReply = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Name the request whose reply is changed. */
+  readonly operation: Operation;
+
+  /** Send the requests and change that reply. */
+  readonly send: typeof fetch;
+};
+
+/** The replies about a command or about the jobs that prove nothing. */
+const unprovingReplies: readonly UnprovingReply[] = [
+  {
+    title: "fail an observation when the command reply names another shell",
+    operation: "read command",
+    send: changeCommand({
+      id: "sh_other",
+      status: "exited",
+      exit: 0,
+    }),
+  },
+  {
+    title: "fail an observation when the command reply has an unknown status",
+    operation: "read command",
+    send: changeCommand({
+      status: "paused",
+    }),
+  },
+  {
+    title: "fail an observation when the command reply has no status",
+    operation: "read command",
+    send: changeCommand({
+      status: undefined,
+    }),
+  },
+  {
+    title: "fail an observation when a listed job has no ID",
+    operation: "list jobs",
+    send: replaceReply(fetch, "list jobs", [
+      {
+        sessionID: "ses_other",
+        shellID: "sh_other",
+      },
+    ]),
+  },
+  {
+    title: "fail an observation when a listed job has no session",
+    operation: "list jobs",
+    send: replaceReply(fetch, "list jobs", [
+      {
+        id: "job-other",
+        shellID: "sh_other",
+      },
+    ]),
+  },
+  {
+    title: "fail an observation when the job list is an object",
+    operation: "list jobs",
+    send: replaceReply(fetch, "list jobs", {}),
+  },
+];
+
+/** The query of one requested page of a list of children. */
+type ChildQuery = {
+  /** Identify the session whose children are listed. */
+  readonly parentID: string;
+
+  /** Hold the page size, if the request names one. */
+  readonly limit: string | null;
+
+  /** Mark the list of archived children. The other list leaves it out. */
+  readonly archived: string | null;
+
+  /** Identify a later page. The first page has none. */
+  readonly cursor: string | null;
+};
+
+/** Read the query of a list of children. */
+function childQuery(search: URLSearchParams): ChildQuery {
+  return {
+    parentID: search.get("parentID") ?? "",
+    limit: search.get("limit"),
+    archived: search.get("archived"),
+    cursor: search.get("cursor"),
+  };
+}
+
+/** Tell whether a request lists the children of a session. */
+function listsChildren(method: string, pathname: string) {
+  return method === "GET" && pathname === "/api/session";
+}
+
+/** Answer every list of children from the given pages and send all other requests on. */
+function answerChildLists(pageOf: (query: ChildQuery) => unknown) {
+  /** Keep a list of children away from the service. */
+  const transport: typeof fetch = async (...args) => {
+    const request = new Request(...args);
+
+    const { pathname, searchParams } = new URL(request.url);
+
+    if (!listsChildren(request.method, pathname)) {
+      return fetch(...args);
+    }
+
+    return Response.json(pageOf(childQuery(searchParams)));
+  };
+
+  return transport;
+}
+
+/** Write one page of a list of children. */
+function childPage(data: unknown, next: unknown = null) {
+  return {
+    data,
+    cursor: {
+      next,
+    },
+  };
+}
+
+/** Write the entry of one listed session. */
+function childEntry(id: string, parentID: string, directory: string) {
+  return {
+    id,
+    parentID,
+    location: {
+      directory,
+    },
+  };
+}
+
+/** List an entry that has no ID. */
+function entryWithoutId({ parentID }: ChildQuery, directory: string) {
+  return childPage([
+    {
+      parentID,
+      location: {
+        directory,
+      },
+    },
+  ]);
+}
+
+/** List a session that names another parent than the requested one. */
+function entryOfOtherParent(_query: ChildQuery, directory: string) {
+  return childPage([childEntry("ses_strange", "ses_other", directory)]);
+}
+
+/** List a child that lives in another directory. */
+function entryOfOtherDirectory({ parentID }: ChildQuery, directory: string) {
+  return childPage([childEntry("ses_child", parentID, `${directory}-other`)]);
+}
+
+/** Continue with a number in place of a cursor. */
+function numberCursor() {
+  return childPage([], 7);
+}
+
+/** Give an object in place of the entries. */
+function objectData() {
+  return childPage({});
+}
+
+/** List one child twice on the same page. */
+function repeatedEntry({ parentID }: ChildQuery, directory: string) {
+  const entry = childEntry("ses_child", parentID, directory);
+
+  return childPage([entry, entry]);
+}
+
+/** List one valid child, whichever list of its parent is requested. */
+function validChild({ parentID }: ChildQuery, directory: string) {
+  return childPage([childEntry("ses_child", parentID, directory)]);
+}
+
+/** List a strange entry only among the archived children. */
+function strangeArchivedEntry(query: ChildQuery, directory: string) {
+  return query.archived === null ? childPage([]) : entryOfOtherParent(query, directory);
+}
+
+/** List one child, then a strange entry on the second page. */
+function strangeSecondPage(query: ChildQuery, directory: string) {
+  if (query.cursor === "page-2") {
+    return entryOfOtherParent(query, directory);
+  }
+
+  return childPage([childEntry("ses_child", query.parentID, directory)], "page-2");
+}
+
+/** List one valid child, then a strange entry below it. */
+function strangeGrandchild(query: ChildQuery, directory: string) {
+  if (query.parentID === "ses_child") {
+    return entryOfOtherParent(query, directory);
+  }
+
+  return query.archived === null ? validChild(query, directory) : childPage([]);
+}
+
+/** Write a page of sessions that no earlier page held, with a cursor to one more page. */
+function newSessionsPage(
+  { parentID, cursor }: ChildQuery,
+  directory: string,
+  size: number,
+): unknown {
+  const page = Number(cursor ?? "0");
+
+  /** Name a session after its page and its place on it. */
+  function newEntry(_: unknown, place: number) {
+    return childEntry(`ses_${page}_${place}`, parentID, directory);
+  }
+
+  return childPage(
+    Array.from(
+      {
+        length: size,
+      },
+      newEntry,
+    ),
+    String(page + 1),
+  );
+}
+
+/** Bring a full page of new sessions every time. */
+function hundredNewSessions(query: ChildQuery, directory: string) {
+  return newSessionsPage(query, directory, 100);
+}
+
+/** Bring one new session every time. */
+function oneNewSession(query: ChildQuery, directory: string) {
+  return newSessionsPage(query, directory, 1);
+}
+
+/** Tell whether a query asks for the first list of the prompted session from its start. */
+function startsPromptedList({ parentID, archived, cursor }: ChildQuery, child: string) {
+  return parentID !== child && archived === null && cursor === null;
+}
+
+/** Spread one valid child over two pages and list nothing else. */
+function pagedChild(query: ChildQuery, directory: string, child: string) {
+  if (!startsPromptedList(query, child)) {
+    return childPage([]);
+  }
+
+  return childPage([childEntry(child, query.parentID, directory)], "page-2");
+}
+
+/** Lists of children from which nothing about the sessions below follows. */
+type UnprovingChildren = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Answer each requested page. */
+  readonly page: (query: ChildQuery, directory: string) => unknown;
+
+  /** Count the pages that are requested before the observation fails. */
+  readonly requests: number;
+};
+
+/** The pages that prove nothing, each with the number of requests up to the failure. */
+const unprovingChildren: readonly UnprovingChildren[] = [
+  {
+    title: "fail an observation when a listed child has no ID",
+    page: entryWithoutId,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when a listed child names another parent",
+    page: entryOfOtherParent,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when a listed child is in another directory",
+    page: entryOfOtherDirectory,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when the cursor of a child list is a number",
+    page: numberCursor,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when a child list is an object",
+    page: objectData,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when one page lists a child twice",
+    page: repeatedEntry,
+    requests: 1,
+  },
+  {
+    title: "fail an observation when a child is archived and not archived",
+    page: validChild,
+    requests: 2,
+  },
+  {
+    title: "fail an observation when an archived child names another parent",
+    page: strangeArchivedEntry,
+    requests: 2,
+  },
+  {
+    title: "fail an observation when a child on a second page names another parent",
+    page: strangeSecondPage,
+    requests: 2,
+  },
+  {
+    title: "fail an observation when a child of a child names another parent",
+    page: strangeGrandchild,
+    requests: 3,
+  },
+  {
+    title: "fail an observation when more than 256 sessions are listed below the parent",
+    page: hundredNewSessions,
+    requests: 3,
+  },
+  {
+    title: "fail an observation before a 65th page of one session",
+    page: oneNewSession,
+    requests: 64,
+  },
+];
+
+/** A read that fails and leaves the rest of the work readable. */
+type IncompleteRead = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Send the requests and change the reply that fails the read. */
+  readonly send: typeof fetch;
+
+  /** Name the confirmation of the cancellation or the reason of its failure. */
+  readonly answer: string;
+
+  /** Name what cannot be read. */
+  readonly unread: string;
+
+  /** Tell whether a turn without background work makes the changed request too. */
+  readonly plainTurn: boolean;
+};
+
+/** The failed reads that must not hold back a cancellation. */
+const incompleteReads: readonly IncompleteRead[] = [
+  {
+    title: "stop the work although the status of its command cannot be read",
+    send: changeCommand({
+      status: "paused",
+    }),
+    answer: "requested",
+    unread: "the status of a command",
+    plainTurn: false,
+  },
+  // Without the sessions below no pass is quiet, so the call cannot confirm the stop.
+  {
+    title: "cancel the command although the lists of children cannot be read",
+    send: replaceReply(fetch, "list children", {}),
+    answer: "UnknownOutcome",
+    unread: "the lists of children",
+    plainTurn: true,
+  },
+];
+
+/** Tell whether the failing read is also made for a turn without background work. */
+function fitsPlainTurn({ plainTurn }: IncompleteRead) {
+  return plainTurn;
+}
+
+/** Send each request for the saved origin to the address at which the service now runs. */
+function forwardTo(address: string) {
+  /** Keep the path, the query and the settings of the request. */
+  const transport: typeof fetch = async (input, init) => {
+    // The client passes a URL and its settings apart, so no setting is lost here.
+    assert(!(input instanceof Request), "Expected a URL");
+
+    const { pathname, search } = new URL(input);
+
+    return fetch(new URL(`${pathname}${search}`, address), init);
+  };
+
+  return transport;
+}
+
+/** A service that one test can end and start again on the same data. */
+type RestartableService = {
+  /** Start the first process and remember how it was started. */
+  readonly start: typeof stdioService.start;
+
+  /** Kill the first process, start a second one and give its address. */
+  readonly restart: () => Promise<string>;
+
+  /** Kill the second process, if there is one, and wait until it is gone. */
+  readonly end: () => Promise<void>;
+};
+
+/** Read the address that a started service announces, and keep draining its output. */
+function announcedAddress({ stdout, stderr }: ChildProcessWithoutNullStreams) {
+  let log = "";
+
+  /** Keep the output, because one write can hold only a part of the address. */
+  function append(chunk: Buffer) {
+    log += chunk;
+  }
+
+  // The listeners stay, so that a full pipe never stops the service.
+  stdout.on("data", append);
+
+  stderr.on("data", append);
+
+  /** Find the address, or nothing before it is announced. */
+  function readAddress() {
+    return log.match(/http:\/\/127\.0\.0\.1:\d+/u)?.[0] ?? "";
+  }
+
+  return eventually(readAddress, Boolean);
+}
+
+/** Kill a process and wait for the close that was watched since its start. */
+async function killProcess(child: ChildProcessWithoutNullStreams, closed: Promise<unknown>) {
+  child.kill("SIGKILL");
+
+  await closed;
+}
+
+/** Own the restart of one service. The driver of the fixture still owns its first start. */
+function restartableService(): RestartableService {
+  let launch:
+    /** The first process runs. */
+    | {
+        /** The first process. */
+        readonly child: ChildProcessWithoutNullStreams;
+        /** The directory and the environment of its start. */
+        readonly settings: Parameters<typeof stdioService.start>;
+      }
+    /** Nothing was started yet. */
+    | undefined;
+
+  let second:
+    /** The service was started again. */
+    | {
+        /** The second process. */
+        readonly child: ChildProcessWithoutNullStreams;
+        /** Settles when the process and its streams are closed. */
+        readonly closed: Promise<unknown>;
+      }
+    /** No restart happened. */
+    | undefined;
+
+  /** Start the first process as the fixture would. */
+  function start(...settings: Parameters<typeof stdioService.start>) {
+    const child = stdioService.start(...settings);
+
+    launch = {
+      child,
+      settings,
+    };
+
+    return child;
+  }
+
+  /** Replace the first process by a second one on the same data. */
+  async function restart() {
+    assert(launch, "The service was never started");
+
+    await killProcess(launch.child, once(launch.child, "close"));
+
+    const child = stdioService.start(...launch.settings);
+
+    second = {
+      child,
+      closed: once(child, "close"),
+    };
+
+    return announcedAddress(child);
+  }
+
+  /** Leave no second process behind. */
+  async function end() {
+    if (second) {
+      await killProcess(second.child, second.closed);
+    }
+  }
+
+  return {
+    start,
+    restart,
+    end,
+  };
+}
+
+/** Create a reply that the test sends at a time of its choosing. */
+function heldReply(): HeldReply {
+  let held:
+    /** The model request waits for its reply. */
+    | ServerResponse
+    /** No request arrived yet. */
+    | undefined;
+
+  /** Take over the open response. */
+  function keep(response: ServerResponse) {
+    held = response;
+  }
+
+  /** Tell whether the request arrived. */
+  function arrived() {
+    return held !== undefined;
+  }
+
+  /** Finish the open response with text. */
+  function send() {
+    assert(held, "No model request waits for a reply");
+
+    complete(held, textReply());
+  }
+
+  /** Finish the open response with a tool call. */
+  function call(tool: ModelCall, id: string) {
+    assert(held, "No model request waits for a reply");
+
+    complete(held, toolReplyWithId(tool, id));
+  }
+
+  return {
+    keep,
+    arrived,
+    send,
+    call,
+  };
+}
+
+/** Ask for a shell command that runs in the background. */
+function backgroundCommand(command: string): ModelCall {
+  return {
+    name: "shell",
+    arguments: JSON.stringify({
+      command,
+      background: true,
+    }),
+  };
+}
+
+/** Ask for a shell command for whose end the call waits. */
+function foregroundCommand(command: string): ModelCall {
+  return {
+    name: "shell",
+    arguments: JSON.stringify({
+      command,
+    }),
+  };
+}
+
+/** Ask for a child session that runs in the background. */
+function backgroundChild(): ModelCall {
+  return {
+    name: "subagent",
+    arguments: JSON.stringify({
+      agent: "general",
+      description: "first",
+      prompt: "work",
+      background: true,
+    }),
+  };
+}
+
+/** Copy the tool reply of the fixture under another call ID. */
+function toolReplyWithId(tool: ModelCall, id: string) {
+  const reply = toolReply(tool);
+
+  /** Replace the ID of one call. */
+  function rename(call: (typeof reply.delta.tool_calls)[number]) {
+    return {
+      ...call,
+      id,
+    };
+  }
+
+  return {
+    ...reply,
+    delta: {
+      ...reply.delta,
+      tool_calls: reply.delta.tool_calls.map(rename),
+    },
+  };
+}
+
+/** Read the whole body of a model request. */
+async function requestBody(request: IncomingMessage) {
+  let body = "";
+
+  for await (const chunk of request) {
+    body += chunk;
+  }
+
+  return body;
+}
+
+/** Answer the prompted session and its child from their own lists of steps. */
+function scriptedModel({ parent, child = [], stray = [] }: Script) {
+  const parentSteps = [...parent];
+
+  const childSteps = [...child];
+
+  const straySteps = [...stray];
+
+  let toolCalls = 0;
+
+  /** Find the steps of the session that sent a request. */
+  function stepsOf(body: string) {
+    // The session of another client has a parent too, so its prompt decides first.
+    if (body.includes(strayPrompt)) {
+      return straySteps;
+    }
+
+    return body.includes(childMarker) ? childSteps : parentSteps;
+  }
+
+  /** Call a tool under an ID that is new in this service. */
+  function callTool(response: ServerResponse, tool: ModelCall) {
+    toolCalls += 1;
+
+    complete(response, toolReplyWithId(tool, `call_${toolCalls}`));
+  }
+
+  /** Give the next reply to the session that sent the request. */
+  return async function respond(request: IncomingMessage, response: ServerResponse) {
+    const body = await requestBody(request);
+
+    const step = stepsOf(body).shift();
+
+    if (!step) {
+      complete(response, textReply());
+
+      return;
+    }
+
+    if ("keep" in step) {
+      step.keep(response);
+
+      return;
+    }
+
+    callTool(response, step);
+  };
+}
+
+/** Configure the fixture model and let the agent use every tool. */
+function allowEveryTool(home: string, directory: string, model: ProviderSettings) {
+  return configureModel(home, directory, {
+    ...model,
+    permissions: [
+      {
+        action: "*",
+        resource: "*",
+        effect: "allow",
+      },
+    ],
+  });
+}
+
+/** Read the service through a client of the test, apart from the adapter under test. */
+function serviceView(baseUrl: string, headers: Record<string, string>) {
+  const client = OpenCode.make({
+    baseUrl,
+    headers,
+  });
+
+  /** List the messages of a session, newest first. */
+  async function messages(session: string) {
+    const page = await client.message.list({
+      sessionID: session,
+      order: "desc",
+    });
+
+    return S.decodeUnknownSync(Messages)(page.data);
+  }
+
+  /** Read the IDs of all active sessions. */
+  async function activeSessions() {
+    return Object.keys(await client.session.active());
+  }
+
+  /** List the running jobs of a session and of the sessions below it. */
+  async function runningJobs(session: string) {
+    const answer: unknown = await client.experimental.job.list({
+      sessionID: session,
+      status: "running",
+      descendants: true,
+    });
+
+    return listed(answer);
+  }
+
+  /** List what waits in the inbox of a session. */
+  async function inbox(session: string) {
+    const answer: unknown = await client.session.inbox.list({
+      sessionID: session,
+    });
+
+    return listed(answer);
+  }
+
+  /** Tell whether a session rests now, and how often it has rested. */
+  async function rest(session: string) {
+    const all = await messages(session);
+
+    const active = await activeSessions();
+
+    const [newest] = all;
+
+    return {
+      resting: newest?.type === "idle" && !active.includes(session),
+      rests: all.filter(isRest).length,
+      newest,
+    };
+  }
+
+  return {
+    client,
+    messages,
+    activeSessions,
+    runningJobs,
+    inbox,
+    rest,
+  };
+}
+
+/** Take the entries of a list answer, wrapped or not. */
+function listed(answer: unknown) {
+  const decoded = S.decodeUnknownSync(ListAnswer)(answer);
+
+  return "data" in decoded ? decoded.data : decoded;
+}
+
+/** Tell whether a message records a rest. */
+function isRest({
+  type,
+}: {
+  /** Name the kind of the message. */
+  readonly type: string;
+}) {
+  return type === "idle";
+}
+
+/** Create the only session of the target. */
+function creation() {
+  return Sessions.use(
+    /** Ask the adapter for the session. */
+    function createSession(sessions) {
+      return sessions.create(target);
+    },
+  );
+}
+
+/** Send the one prompt of the target. */
+function submission(session: string) {
+  return Dispatch.use(
+    /** Submit the probe prompt. */
+    function submitPrompt(dispatch) {
+      return dispatch.submit({
+        target,
+        session,
+        payload: "probe",
+        enabled: ["loadSession"],
+        hard: {},
+      });
+    },
+  );
+}
+
+/** Read the state of the work once. */
+function observation(session: string) {
+  return Observation.use(
+    /** Ask the adapter for the state. */
+    function observeSession(observer) {
+      return observer.observe({
+        target,
+        session,
+      });
+    },
+  );
+}
+
+/** Request a stop of the work. */
+function cancellation(session: string) {
+  return Cancellation.use(
+    /** Ask the adapter to stop. */
+    function cancelSession(canceller) {
+      return canceller.cancel({
+        target,
+        session,
+      });
+    },
+  );
+}
+
+/** Create the session and submit its prompt. */
+async function startWork({ run }: Scene) {
+  const session = await run(creation());
+
+  await run(submission(session));
+
+  return session;
+}
+
+/** Read until the value passes the check. Fail with the last value after 150 reads. */
+async function eventually<A>(read: () => A | Promise<A>, passes: (value: A) => boolean) {
+  let value = await read();
+
+  for (let attempt = 1; attempt < 150; attempt++) {
+    if (passes(value)) {
+      return value;
+    }
+
+    await delay(100);
+
+    value = await read();
+  }
+
+  expectPassed(passes(value), value);
+
+  return value;
+}
+
+/** Fail an exhausted wait with the last thing it saw. */
+function expectPassed(passed: boolean, last: unknown) {
+  expect(passed, `Last seen: ${JSON.stringify(last)}`).toBe(true);
+}
+
+/** Compare what the adapter or the service reported. */
+function expectReported(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Wait until the client of the test sees the session rest for the given time. */
+function rested({ view }: Scene, session: string, rests = 1) {
+  /** Read the current rest of the session. */
+  function readRest() {
+    return view.rest(session);
+  }
+
+  /** Require a current rest that is late enough. */
+  function atRest(rest: Awaited<ReturnType<typeof readRest>>) {
+    return rest.resting && rest.rests >= rests;
+  }
+
+  return eventually(readRest, atRest);
+}
+
+/** Tell whether a state no longer changes. */
+function isFinal(observed: {
+  /** Name the reported state. */
+  readonly state: string;
+}) {
+  return !awaitingSessionOutcome(observed);
+}
+
+/** Poll the adapter until it reports a final state. */
+function finalState({ run }: Scene, session: string) {
+  /** Read the state once. */
+  function readState() {
+    return run(observation(session));
+  }
+
+  return eventually(readState, isFinal);
+}
+
+/** Wait until the model request of a held reply arrives. */
+function requested(reply: HeldReply) {
+  return eventually(reply.arrived, Boolean);
+}
+
+/** Let every waiting command of the workspace end. */
+function releaseCommands({ directory }: Scene) {
+  writeFileSync(join(directory, "go"), "");
+}
+
+/** Read the process ID that a command wrote, or 0 before it wrote one. */
+function writtenPid({ directory }: Scene) {
+  const file = join(directory, "pid");
+
+  return existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;
+}
+
+/** Tell whether a process still exists. */
+function isAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Tell whether the last record carries a final state. */
+function endsFinal(records: readonly StopRecord[]) {
+  return records.slice(-1).some(isFinal);
+}
+
+/** Record the state and the process at each poll until the state is final. */
+function stopRecords({ run }: Scene, session: string, pid: number) {
+  const records: StopRecord[] = [];
+
+  /** Read the state first, then whether the process still lives. */
+  async function readRecords() {
+    const { state } = await run(observation(session));
+
+    records.push({
+      state,
+      alive: isAlive(pid),
+    });
+
+    return records;
+  }
+
+  return eventually(readRecords, endsFinal);
+}
+
+/** Lose the reply of a request that the service already accepted. */
+function loseReply(): Promise<never> {
+  return Promise.reject(Error("The reply was lost"));
+}
+
+/** Tell whether a request stops work. */
+function isStopRequest(operation: string) {
+  return operation === "cancel job" || operation === "interrupt session";
+}
+
+/** Require that a request was sent at all. */
+function expectSent(count: number) {
+  expect(count).toBeGreaterThanOrEqual(1);
+}
+
+/** Request a stop and give its confirmation or the reason of its failure. */
+function stopAnswer(session: string) {
+  return cancellation(session).pipe(
+    Effect.match({
+      /** Name the failure by its stable reason. */
+      onFailure: ({ reason }) => reason,
+
+      /** Keep the confirmation. */
+      onSuccess: (confirmation) => confirmation,
+    }),
+  );
+}
+
+/** Wait until the command of the workspace has written its process ID. */
+function startedPid(scene: Scene) {
+  /** Read the process ID of the command. */
+  function readPid() {
+    return writtenPid(scene);
+  }
+
+  return eventually(readPid, Boolean);
+}
+
+/** Wait for the end of the work and require that it completed with the newest message. */
+async function completedState(scene: Scene, session: string) {
+  const final = await finalState(scene, session);
+
+  const [newest] = await scene.view.messages(session);
+
+  expectReported(final, {
+    state: "completed",
+    reference: `${session}:${newest?.id}`,
+  });
+
+  return final;
+}
+
+/** Delete all enrolled work, because an attempt of an older version has none. */
+function forgottenWork() {
+  return Effect.gen(
+    /** Empty the work table. */
+    function* deleteWorkRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`delete from tessera_work`;
+    },
+  );
+}
+
+/** Require the turn of the session among the saved work. */
+function expectSavedTurn(rows: readonly unknown[], session: string) {
+  expect(rows).toContainEqual({
+    key: session,
+    kind: "turn",
+  });
+}
+
+/** Refuse one action and answer every other one as the given options do. */
+function refusingOnly(options: Options, refused: string): Options {
+  /** Judge one action under this policy. */
+  function allow(...[subject, action]: Parameters<Options["allow"]>) {
+    return action !== refused && options.allow(subject, action);
+  }
+
+  return {
+    ...options,
+    allow,
+  };
+}
+
+/** Let another client create a session without a prompt, below another one if it names one. */
+async function createStray(
+  { access, directory, view }: Scene,
+  placement: {
+    /** Identify the session directly above the new one. */
+    readonly parentID?: string;
+  },
+) {
+  const { id } = await view.client.session.create({
+    ...placement,
+    title: "Stray",
+    model: access.options.model,
+    location: {
+      directory,
+    },
+  });
+
+  return id;
+}
+
+/** Prompt a session as another client can. */
+async function promptAsStranger({ view }: Scene, session: string) {
+  await view.client.session.prompt({
+    sessionID: session,
+    text: strayPrompt,
+  });
+}
+
+/** Tell whether any session works. */
+function isAtWork(sessions: readonly string[]) {
+  return sessions.length > 0;
+}
+
+/** Let another client create a session below the attempt and prompt it once. */
+async function startStray(scene: Scene, parentID: string) {
+  const id = await createStray(scene, {
+    parentID,
+  });
+
+  await promptAsStranger(scene, id);
+
+  return id;
+}
+
+/** The running jobs, of which only the own identity is read. */
+const ListedJobs = S.Array(
+  S.Struct({
+    /** Identify the job. */
+    id: S.String,
+  }),
+);
+
+/** Cancel the only running job below a session, as another client can. */
+async function cancelOnlyJob({ view }: Scene, session: string) {
+  const jobs = S.decodeUnknownSync(ListedJobs)(await view.runningJobs(session));
+
+  const [job] = jobs;
+
+  assert(job, "No job runs");
+
+  expectReported(jobs.length, 1);
+
+  await view.client.experimental.job.cancel({
+    id: job.id,
+  });
+}
+
+/** Read the saved reports about the commands. */
+function savedCommandReports() {
+  return Effect.gen(
+    /** Query the work table for commands alone. */
+    function* readReportRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* sql`select report->>'outcome' as outcome,report->>'process' as process
+        from tessera_work where kind='command'`;
+    },
+  );
+}
+
+/** Leave a prompted session as it is, because it waits for its own command. */
+function keepWaiting() {
+  return Promise.resolve();
+}
+
+/** A session that waits for a command which an interrupt does not end at once. */
+type ForegroundWait = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Let a session call the command and wait for it. */
+  readonly script: Script;
+
+  /** Wait until the other sessions are ready for the cancellation. */
+  readonly settle: (scene: Scene, session: string) => Promise<unknown>;
+};
+
+/** The sessions of one attempt that can wait for a command. */
+const foregroundWaits: readonly ForegroundWait[] = [
+  {
+    title: "report an interrupted command of the parent as cancelled only after its process ends",
+    script: {
+      parent: [foregroundCommand(stubbornCommand)],
+    },
+    settle: keepWaiting,
+  },
+  {
+    title: "report an interrupted command of a child as cancelled only after its process ends",
+    script: {
+      parent: [backgroundChild()],
+      child: [foregroundCommand(stubbornCommand)],
+    },
+    settle: rested,
+  },
+];
+
+/** Read the key and the kind of all enrolled work. */
+function savedWork() {
+  return Effect.gen(
+    /** Query the work table. */
+    function* readWorkRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* sql`select key,kind from tessera_work order by key`;
+    },
+  );
+}
+
+/** Enroll the turn of this session for another stage attempt. */
+function enrollmentByOtherAttempt(session: string) {
+  return Effect.gen(
+    /** Insert the row that a second enrollment collides with. */
+    function* insertOtherAttempt() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const native = JSON.stringify({
+        session,
+      });
+
+      yield* sql`insert into tessera_work(
+        key,project_id,run_id,execution_id,attempt_id,operation_id,kind,needs,native)
+        values(${session},${target.projectId},${target.runId},${target.executionId},
+        'ATTEMPT-other',${target.operationId},'turn','outcome',${native}::jsonb)`;
+    },
+  );
+}
+
+/** Ask for a further round of an existing child session in the background. */
+function furtherRound(child: string): ModelCall {
+  return {
+    name: "subagent",
+    arguments: JSON.stringify({
+      agent: "general",
+      description: "second",
+      prompt: "more work",
+      background: true,
+      sessionID: child,
+    }),
+  };
+}
+
+/** The replies that a case with two rounds sends at times of its choosing. */
+type RoundReplies = {
+  /** Answer the parent after it has started the child and the command. */
+  readonly started: HeldReply;
+
+  /** Answer the parent after the result of the first round has woken it. */
+  readonly woken: HeldReply;
+
+  /** Answer the first round of the child. */
+  readonly firstRound: HeldReply;
+
+  /** Answer the second round of the child. */
+  readonly secondRound: HeldReply;
+};
+
+/** Create the held replies of one case. */
+function roundReplies(): RoundReplies {
+  return {
+    started: heldReply(),
+    woken: heldReply(),
+    firstRound: heldReply(),
+    secondRound: heldReply(),
+  };
+}
+
+/** The running jobs, of which only the native identities are read. */
+const NativeJobs = S.Array(
+  S.Struct({
+    /** Identify the child session. The job of a command has none. */
+    childSessionID: S.optional(S.String),
+
+    /** Identify the shell. The job of a child has none. */
+    shellID: S.optional(S.String),
+  }),
+);
+
+/** Receive one checked job. */
+type NativeJob = (typeof NativeJobs.Type)[number];
+
+/** List the child session of a job, if it has one. */
+function childSessionOf({ childSessionID }: NativeJob) {
+  return childSessionID ?? [];
+}
+
+/** List the shell of a job, if it has one. */
+function shellOf({ shellID }: NativeJob) {
+  return shellID ?? [];
+}
+
+/** Read the child session and the shell behind the running jobs. */
+async function runningNatives({ view }: Scene, session: string) {
+  const jobs = S.decodeUnknownSync(NativeJobs)(await view.runningJobs(session));
+
+  const [child] = jobs.flatMap(childSessionOf);
+
+  const [shell] = jobs.flatMap(shellOf);
+
+  assert(child, "No job of a child session runs");
+
+  assert(shell, "No job of a command runs");
+
+  return {
+    child,
+    shell,
+  };
+}
+
+/** The native identities of the work that the parent started. */
+type Natives = Awaited<ReturnType<typeof runningNatives>>;
+
+/** Let the parent rest while the first round of its child and its command still run. */
+async function restBesideFirstRound(
+  scene: Scene,
+  session: string,
+  { started, firstRound }: RoundReplies,
+) {
+  await requested(firstRound);
+
+  await requested(started);
+
+  started.send();
+
+  await rested(scene, session);
+
+  expectReported(await scene.run(observation(session)), {
+    state: "running",
+  });
+
+  return runningNatives(scene, session);
+}
+
+/** Answer the first round, let the woken parent start a second one and let it rest again. */
+async function restBesideSecondRound(
+  scene: Scene,
+  session: string,
+  { firstRound, woken, secondRound }: RoundReplies,
+  { child }: Natives,
+) {
+  firstRound.send();
+
+  await requested(woken);
+
+  woken.call(furtherRound(child), "call_further_round");
+
+  await requested(secondRound);
+
+  await rested(scene, session, 2);
+
+  // The idle report of the first round lies in the past while the second round goes on.
+  expectReported((await scene.view.rest(child)).rests, 1);
+
+  expectReported(await scene.run(observation(session)), {
+    state: "running",
+  });
+}
+
+/** Answer the second round and let the parent rest while only its command still runs. */
+async function restBesideCommand(
+  scene: Scene,
+  session: string,
+  { secondRound }: RoundReplies,
+  { child }: Natives,
+) {
+  secondRound.send();
+
+  await rested(scene, session, 3);
+
+  expectReported((await scene.view.rest(child)).rests, 2);
+
+  expectReported(await scene.run(observation(session)), {
+    state: "running",
+  });
+}
+
+/** End the command, follow the work to its end and wait until the parent has the result. */
+async function endCommandLast(scene: Scene, session: string) {
+  releaseCommands(scene);
+
+  // Polling starts at once, so that an end reported before the last delivery shows up.
+  const final = await finalState(scene, session);
+
+  await rested(scene, session, 4);
+
+  return final;
+}
+
+/** Require the expected end, which a further observation repeats without a model request. */
+async function expectLastingEnd(scene: Scene, session: string, state: string, final: unknown) {
+  const [newest] = await scene.view.messages(session);
+
+  const expected =
+    state === "completed"
+      ? {
+          state,
+          reference: `${session}:${newest?.id}`,
+        }
+      : {
+          state,
+        };
+
+  const calls = scene.calls();
+
+  expectReported(final, expected);
+
+  expectReported(await scene.run(observation(session)), expected);
+
+  expectReported(scene.calls(), calls);
+}
+
+/** Read what each unit of work is and which attempt and operation account for it. */
+function savedAssociations() {
+  return Effect.gen(
+    /** Query the work table in the order of enrollment. */
+    function* readAssociationRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* sql`select project_id,run_id,execution_id,attempt_id,operation_id,kind,native
+        from tessera_work order by position`;
+    },
+  );
+}
+
+/** Write the row of one unit that belongs to the attempt and the operation of the target. */
+function associated(kind: string, native: Readonly<Record<string, string>>) {
+  return {
+    project_id: target.projectId,
+    run_id: target.runId,
+    execution_id: target.executionId,
+    attempt_id: target.attemptId,
+    operation_id: target.operationId,
+    kind,
+    native,
+  };
+}
+
+/** Write the four units of a turn, two rounds of one child and one command. */
+function roundsAndCommand(session: string, { child, shell }: Natives) {
+  const round = associated("child", {
+    session: child,
+    parent: session,
+  });
+
+  // The command was enrolled between the rounds, because the second one started later.
+  return [
+    associated("turn", {
+      session,
+    }),
+    round,
+    associated("command", {
+      shell,
+      session,
+    }),
+    round,
+  ];
+}
+
+postgresSuite(
+  "OpenCode background work",
+  /** Every case has its own database and its own service. */
+  function followBackgroundWork({ database }) {
+    /** Prepare the database, then play one case against a scripted service. */
+    async function withScene(
+      script: Script,
+      play: (scene: Scene) => Promise<void>,
+      send: typeof fetch = fetch,
+    ) {
+      await database().runPromise(migrate);
+
+      await database().runPromise(
+        startExecution(
+          {
+            projectId: target.projectId,
+            actorId: "ACTOR-owner",
+            runId: target.runId,
+            executionId: target.executionId,
+            taskId: "TASK-a",
+            requestId: "REQUEST-one",
+            expectedVersion: 0,
+            schemaVersion: 1,
+            _tag: "StartExecution",
+          },
+          allowTestStart,
+        ),
+      );
+
+      await database().runPromise(migrateOperations);
+
+      const service = restartableService();
+
+      await withLoopbackService(
+        {
+          homePath: realpathSync,
+          setup: allowEveryTool,
+          respond: scriptedModel(script),
+          start: service.start,
+          stop: stdioService.stop,
+        },
+        /** Connect the adapter and the client of the test to this service. */
+        async function openScene({ baseUrl, directory, headers, calls }) {
+          const access = controlledAccess(serviceOptions(baseUrl, directory, headers, send));
+
+          const layer = openCode(access.options);
+
+          /** Run one call of the adapter on the database of the test. */
+          function run<A, E>(effect: Effect.Effect<A, E, Adapter>) {
+            return database().runPromise(effect.pipe(Effect.provide(layer)));
+          }
+
+          /** Run one call of an adapter with other options on that database. */
+          function runWith<A, E>(options: Options, effect: Effect.Effect<A, E, Adapter>) {
+            return database().runPromise(effect.pipe(Effect.provide(openCode(options))));
+          }
+
+          try {
+            await play({
+              run,
+              runWith,
+              restart: service.restart,
+              access,
+              view: serviceView(baseUrl, headers),
+              directory,
+              calls,
+            });
+          } finally {
+            await service.end();
+          }
+        },
+      );
+    }
+
+    for (const { title, exit, state } of [
+      {
+        title: "keep a resting parent running until its command succeeds",
+        exit: 0,
+        state: "completed",
+      },
+      {
+        title: "keep a resting parent running until its command fails",
+        exit: 4,
+        state: "failed",
+      },
+    ]) {
+      test(
+        title,
+        /** The exit code of the command decides the end of the work, not the first rest. */
+        async function followCommand() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit ${exit}`)],
+            },
+            /** Observe at the first rest, then let the command end. */
+            async function playCommand(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "running",
+              });
+
+              releaseCommands(scene);
+
+              const final = await finalState(scene, session);
+
+              const [newest] = await scene.view.messages(session);
+
+              const reference = `${session}:${newest?.id}`;
+
+              expectReported(
+                final,
+                state === "completed"
+                  ? {
+                      state,
+                      reference,
+                    }
+                  : {
+                      state,
+                    },
+              );
+
+              expectReported(scene.access.count("send prompt"), 1);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "keep a resting parent running until its child session answers",
+      /** A child that outlives the turn of its parent is still work of the attempt. */
+      async function followChild() {
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+          },
+          /** Observe while the child waits for the model, then answer it. */
+          async function playChild(scene) {
+            const session = await startWork(scene);
+
+            await requested(childReply);
+
+            await rested(scene, session);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            childReply.send();
+
+            const final = await finalState(scene, session);
+
+            const [newest] = await scene.view.messages(session);
+
+            expectReported(final, {
+              state: "completed",
+              reference: `${session}:${newest?.id}`,
+            });
+          },
+        );
+      },
+      60000,
+    );
+
+    for (const { title, exit, state } of [
+      {
+        title: "follow a child through two rounds and a command that fails last",
+        exit: 4,
+        state: "failed",
+      },
+      {
+        title: "follow a child through two rounds and a command that succeeds last",
+        exit: 0,
+        state: "completed",
+      },
+    ]) {
+      test(
+        title,
+        /** Neither an idle report nor a reply of the parent ends the attempt early. */
+        async function followTwoRounds() {
+          const replies = roundReplies();
+
+          await withScene(
+            {
+              parent: [
+                backgroundChild(),
+                backgroundCommand(`${untilReleased}; exit ${exit}`),
+                replies.started,
+                replies.woken,
+              ],
+              child: [replies.firstRound, replies.secondRound],
+            },
+            /** Observe at each rest of the parent, then end the command. */
+            async function playTwoRounds(scene) {
+              const session = await startWork(scene);
+
+              const natives = await restBesideFirstRound(scene, session, replies);
+
+              await restBesideSecondRound(scene, session, replies, natives);
+
+              await restBesideCommand(scene, session, replies, natives);
+
+              const final = await endCommandLast(scene, session);
+
+              await expectLastingEnd(scene, session, state, final);
+
+              expectReported(scene.access.count("send prompt"), 1);
+
+              expectReported(
+                await database().runPromise(savedAssociations()),
+                roundsAndCommand(session, natives),
+              );
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "report a cancelled command as cancelled only after its process ends",
+      /** An accepted job cancellation does not prove the end of a process that ignores it. */
+      async function stopStubbornCommand() {
+        await withScene(
+          {
+            parent: [backgroundCommand(stubbornCommand)],
+          },
+          /** Cancel at rest and watch the state together with the process. */
+          async function playStubbornCommand(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            const pid = await startedPid(scene);
+
+            expectReported(await scene.run(cancellation(session)), "requested");
+
+            const records = await stopRecords(scene, session, pid);
+
+            // Only the last record may be final, and by then the process is gone.
+            expectReported(records.filter(isFinal), [
+              {
+                state: "cancelled",
+                alive: false,
+              },
+            ]);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop the command, the child and the parent when the work is cancelled",
+      /** Jobs are cancelled before any session is interrupted. */
+      async function stopAllWork() {
+        const parentReply = heldReply();
+
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`), backgroundChild(), parentReply],
+            child: [childReply],
+          },
+          /** Cancel while both sessions wait for the model and the command runs. */
+          async function playAllWork(scene) {
+            const session = await startWork(scene);
+
+            await requested(parentReply);
+
+            await requested(childReply);
+
+            expectReported((await scene.view.activeSessions()).length, 2);
+
+            expectReported((await scene.view.runningJobs(session)).length, 2);
+
+            expectReported(await scene.run(cancellation(session)), "requested");
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+
+            expectReported(await scene.view.activeSessions(), []);
+
+            expectReported(await scene.view.runningJobs(session), []);
+
+            const trace = scene.access.trace();
+
+            expectReported(trace.find(isStopRequest), "cancel job");
+
+            expectReported(trace.includes("interrupt session"), true);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "leave a waiting result undelivered when the work is cancelled",
+      /** A result in the inbox must not start a further turn after the cancellation. */
+      async function stopBeforeDelivery() {
+        const parentReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`), parentReply],
+          },
+          /** End the command while the parent waits for the model, then cancel. */
+          async function playWaitingResult(scene) {
+            const session = await startWork(scene);
+
+            await requested(parentReply);
+
+            releaseCommands(scene);
+
+            /** Read the inbox of the parent. */
+            function readInbox() {
+              return scene.view.inbox(session);
+            }
+
+            /** Require the result of the command. */
+            function holdsResult(entries: readonly unknown[]) {
+              return entries.length === 1;
+            }
+
+            await eventually(readInbox, holdsResult);
+
+            expectReported(await scene.run(cancellation(session)), "requested");
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+
+            // A late continuation would ask the model within this time.
+            await delay(2000);
+
+            expectReported(scene.calls(), 2);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop the woken parent although the reply to the job cancellation is lost",
+      /** A lost answer does not hold back the other stop requests. */
+      async function loseJobCancellation() {
+        const restingReply = heldReply();
+
+        const wokenReply = heldReply();
+
+        /** Lose the reply only after the result of the command has woken the parent. */
+        async function loseReplyAfterWaking() {
+          await requested(wokenReply);
+
+          return loseReply();
+        }
+
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`), restingReply, wokenReply],
+          },
+          /** Bring the parent to rest, then cancel. */
+          async function playLostReply(scene) {
+            const session = await startWork(scene);
+
+            await requested(restingReply);
+
+            restingReply.send();
+
+            await rested(scene, session);
+
+            expectReported(await scene.run(cancellation(session)), "requested");
+
+            expectReported(scene.access.count("cancel job"), 1);
+
+            expectSent(scene.access.count("interrupt session"));
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+          },
+          actAfterReply(fetch, "cancel job", loseReplyAfterWaking),
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report cancelled work after every stop request has lost its reply",
+      /** The cancellation is saved first, so it holds although nothing confirms the stop. */
+      async function loseEveryStopReply() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Cancel at rest, while OpenCode carries out each request. */
+          async function playLostReplies(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            expectReported(await scene.run(nameOutcome(cancellation(session))), "UnknownOutcome");
+
+            expectReported(scene.access.count("cancel job"), 1);
+
+            expectSent(scene.access.count("interrupt session"));
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+          },
+          actAfterReply(
+            actAfterReply(fetch, "cancel job", loseReply),
+            "interrupt session",
+            loseReply,
+          ),
+        );
+      },
+      60000,
+    );
+
+    for (const { title, send, answer } of incompleteReads) {
+      test(
+        title,
+        /** A cancellation does not depend on a complete read of the work. */
+        async function cancelDespiteIncompleteRead() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Cancel through the failing read, then follow the work without it. */
+            async function playIncompleteRead(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              const failing = scene.access.connect(send);
+
+              expectReported(
+                await scene.runWith(failing, nameOutcome(observation(session))),
+                "UnknownOutcome",
+              );
+
+              expectReported(await scene.runWith(failing, stopAnswer(session)), answer);
+
+              expectReported(scene.access.count("cancel job"), 1);
+
+              expectReported(await finalState(scene, session), {
+                state: "cancelled",
+              });
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const { unread, send } of incompleteReads.filter(fitsPlainTurn)) {
+      test(
+        `keep a completed turn although a cancellation cannot read ${unread}`,
+        /**
+         * A proven end outlives a lost read. The control is the case of the same read with a
+         * running command, which saves the cancellation.
+         */
+        async function keepProvenEnd() {
+          await withScene(
+            {
+              parent: [],
+            },
+            /** Complete a plain turn, cancel through the failing read and observe again. */
+            async function playProvenEnd(scene) {
+              const session = await startWork(scene);
+
+              const final = await completedState(scene, session);
+
+              const failing = scene.access.connect(send);
+
+              expectReported(await scene.runWith(failing, stopAnswer(session)), "UnknownOutcome");
+
+              expectSent(scene.access.count("interrupt session"));
+
+              expectReported(await scene.run(observation(session)), final);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const { title, isSaved, answer } of [
+      {
+        title: "confirm no cancellation of a completed turn although later work was stopped",
+        isSaved: true,
+        answer: "UnknownOutcome",
+      },
+      {
+        title: "confirm a cancellation of a turn without a saved end when later work was stopped",
+        isSaved: false,
+        answer: "requested",
+      },
+    ]) {
+      test(
+        title,
+        /** Nothing is cancelled for an ended attempt, so an accepted request confirms nothing. */
+        async function stopLaterWork() {
+          await withScene(
+            {
+              parent: [],
+              stray: [foregroundCommand(untilReleased)],
+            },
+            /** Let another client prompt the resting session, then cancel without its history. */
+            async function playLaterWork(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              if (isSaved) {
+                await completedState(scene, session);
+              }
+
+              await promptAsStranger(scene, session);
+
+              await eventually(scene.view.activeSessions, isAtWork);
+
+              const failing = scene.access.connect(replaceReply(fetch, "read history", {}));
+
+              expectReported(await scene.runWith(failing, stopAnswer(session)), answer);
+
+              expectSent(scene.access.count("interrupt session"));
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "keep a completed turn when access ends during its cancellation",
+      /** A refusal saves nothing and sends nothing, also after the end was proven. */
+      async function refuseProvenEnd() {
+        await withScene(
+          {
+            parent: [],
+          },
+          /** Complete a plain turn and lose access while the cancellation reads. */
+          async function playRefusedEnd(scene) {
+            const session = await startWork(scene);
+
+            const final = await completedState(scene, session);
+
+            const boundary: Boundary = {
+              on: "list children",
+            };
+
+            const crossing = await scene.run(scene.access.cross(boundary, cancellation(session)));
+
+            expectCrossing(boundary, crossing);
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+
+            expectReported(await scene.run(observation(session)), final);
+          },
+        );
+      },
+      60000,
+    );
+
+    for (const { title, send } of [
+      {
+        title: "cancel a stage without a saved turn although a read fails",
+        send: changeCommand({
+          status: "paused",
+        }),
+      },
+      {
+        title: "cancel a stage without a saved turn through complete reads",
+        send: fetch,
+      },
+    ]) {
+      test(
+        title,
+        /** An attempt that an older version sent has no saved turn and must still be stoppable. */
+        async function cancelWithoutTurn() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Forget the saved work at rest, then cancel. */
+            async function playForgottenWork(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              await database().runPromise(forgottenWork());
+
+              expectReported(await database().runPromise(savedWork()), []);
+
+              const connected = scene.access.connect(send);
+
+              expectReported(await scene.runWith(connected, stopAnswer(session)), "requested");
+
+              expectSavedTurn(await database().runPromise(savedWork()), session);
+
+              expectReported(await finalState(scene, session), {
+                state: "cancelled",
+              });
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const refused of ["observe", "requestCancellation"]) {
+      test(
+        `save and send nothing when the policy refuses only ${refused}`,
+        /**
+         * Reading and stopping are separate rights, and a cancellation needs both. The control is
+         * "report a cancelled command as cancelled only after its process ends".
+         */
+        async function refuseOneRight() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Cancel without one right, then let the command succeed with full rights. */
+            async function playOneRight(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              const limited = refusingOnly(scene.access.connect(fetch), refused);
+
+              expectReported(
+                await scene.runWith(limited, nameOutcome(cancellation(session))),
+                "Denied",
+              );
+
+              expectReported(scene.access.count("cancel job"), 0);
+
+              expectReported(scene.access.count("interrupt session"), 0);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "running",
+              });
+
+              releaseCommands(scene);
+
+              // A saved cancellation would turn this success into cancelled work.
+              await completedState(scene, session);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "follow the command of a session of another client and keep the attempt blocked",
+      /**
+       * A cancelled job leaves the list at once, but its process does not end with it. OpenCode
+       * also gives the parent the result of the other session, which no call of it explains.
+       */
+      async function followStrayCommand() {
+        await withScene(
+          {
+            parent: [],
+            stray: [backgroundCommand(stubbornCommand)],
+          },
+          /** Cancel the job of the other session and watch its command until the process ends. */
+          async function playStrayCommand(scene) {
+            try {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              const stray = await startStray(scene, session);
+
+              const pid = await startedPid(scene);
+
+              await rested(scene, stray);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "unknown",
+              });
+
+              /** Observe once, then read the saved reports and whether the process still lives. */
+              async function readCommand() {
+                const { state } = await scene.run(observation(session));
+
+                const reports = await database().runPromise(savedCommandReports());
+
+                return {
+                  state,
+                  reports,
+                  alive: isAlive(pid),
+                };
+              }
+
+              await cancelOnlyJob(scene, session);
+
+              expectReported(await readCommand(), {
+                state: "unknown",
+                reports: [
+                  {
+                    outcome: "pending",
+                    process: "running",
+                  },
+                ],
+                alive: true,
+              });
+
+              /** Tell whether the saved report proves the end of the command. */
+              function hasEnded({ reports }: Awaited<ReturnType<typeof readCommand>>) {
+                return reports[0]?.process === "exited";
+              }
+
+              expectReported(await eventually(readCommand, hasEnded), {
+                state: "unknown",
+                reports: [
+                  {
+                    outcome: "cancelled",
+                    process: "exited",
+                  },
+                ],
+                alive: false,
+              });
+            } finally {
+              // A failed test must not leave the command behind.
+              releaseCommands(scene);
+            }
+          },
+        );
+      },
+      60000,
+    );
+
+    for (const { title, script, settle } of foregroundWaits) {
+      test(
+        title,
+        /** A call that an interrupt ends does not prove the end of its process. */
+        async function stopForegroundCommand() {
+          await withScene(
+            script,
+            /** Cancel while the command runs and watch the state together with the process. */
+            async function playForegroundCommand(scene) {
+              try {
+                const session = await startWork(scene);
+
+                const pid = await startedPid(scene);
+
+                await settle(scene, session);
+
+                // The process can outlive all passes, so the answer may be a confirmed request or
+                // an unknown outcome. The saved cancellation holds either way.
+                await scene.run(nameOutcome(cancellation(session)));
+
+                const records = await stopRecords(scene, session, pid);
+
+                expectReported(records.filter(isFinal), [
+                  {
+                    state: "cancelled",
+                    alive: false,
+                  },
+                ]);
+              } finally {
+                // A failed test must not leave the command behind.
+                releaseCommands(scene);
+              }
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "refuse to cancel a completed turn without background work",
+      /** Finished work gets no stop request. */
+      async function refuseFinishedWork() {
+        await withScene(
+          {
+            parent: [],
+          },
+          /** Complete a plain turn, then try to cancel it. */
+          async function playPlainTurn(scene) {
+            const session = await startWork(scene);
+
+            const final = await finalState(scene, session);
+
+            const [newest] = await scene.view.messages(session);
+
+            expectReported(final, {
+              state: "completed",
+              reference: `${session}:${newest?.id}`,
+            });
+
+            expectReported(await scene.run(nameOutcome(cancellation(session))), "UnknownOutcome");
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "enroll the turn before the prompt reply can be lost",
+      /** A claimed session always has its turn in the work table. */
+      async function enrollBeforePrompt() {
+        await withScene(
+          {
+            parent: [],
+          },
+          /** Submit with a lost reply and read what was saved. */
+          async function playLostPrompt(scene) {
+            const session = await scene.run(creation());
+
+            expectReported(await scene.run(nameOutcome(submission(session))), "UnknownOutcome");
+
+            expectReported(await database().runPromise(savedWork()), [
+              {
+                key: session,
+                kind: "turn",
+              },
+            ]);
+
+            expectReported(await database().runPromise(savedOperations), [
+              {
+                operation_id: "OP-one",
+                session_id: session,
+                submitted: true,
+                read_grant: null,
+              },
+            ]);
+          },
+          actAfterReply(fetch, "send prompt", loseReply),
+        );
+      },
+      60000,
+    );
+
+    test(
+      "send no prompt when another attempt has enrolled the session",
+      /** A refused enrollment leaves the session unclaimed. */
+      async function refuseEnrollment() {
+        await withScene(
+          {
+            parent: [],
+          },
+          /** Enroll the session elsewhere, then try to submit. */
+          async function playTakenSession(scene) {
+            const session = await scene.run(creation());
+
+            await database().runPromise(enrollmentByOtherAttempt(session));
+
+            expectReported(await scene.run(nameOutcome(submission(session))), "UnknownOutcome");
+
+            expectReported(scene.access.count("send prompt"), 0);
+
+            expectReported(await database().runPromise(savedOperations), [
+              {
+                operation_id: "OP-one",
+                session_id: session,
+                submitted: false,
+                read_grant: null,
+              },
+            ]);
+          },
+        );
+      },
+      60000,
+    );
+
+    for (const boundary of observationBoundaries) {
+      test(
+        `deny an observation when access ends with the reply to ${boundary.on}`,
+        /** Nothing is released or requested once access has ended in the middle of a read. */
+        async function loseAccessWhileObserving() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Cross the boundary at rest, then observe again with access. */
+            async function playLostAccess(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              const crossing = await scene.run(scene.access.cross(boundary, observation(session)));
+
+              expectCrossing(boundary, crossing);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "running",
+              });
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const boundary of stopBoundaries) {
+      test(
+        `keep a saved cancellation when access ends with the reply to ${boundary.on}`,
+        /** The intent is saved before the first request, so it outlives the refused call. */
+        async function loseAccessWhileCancelling() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Lose access during the cancellation, then follow the work with access. */
+            async function playLostStopAccess(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              const crossing = await scene.run(scene.access.cross(boundary, cancellation(session)));
+
+              expectCrossing(boundary, crossing);
+
+              expectReported(await finalState(scene, session), {
+                state: "cancelled",
+              });
+
+              expectReported(scene.access.count("cancel job"), 1);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "save and send nothing when access ends before the stop",
+      /** A refusal during the read before a cancellation leaves the work as it was. */
+      async function loseAccessBeforeStop() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Lose access while the cancellation reads, then let the command succeed. */
+          async function playEarlyLostAccess(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            const boundary: Boundary = {
+              on: "list children",
+            };
+
+            const crossing = await scene.run(scene.access.cross(boundary, cancellation(session)));
+
+            expectCrossing(boundary, crossing);
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            releaseCommands(scene);
+
+            // A saved cancellation would turn this success into cancelled work.
+            const final = await finalState(scene, session);
+
+            const [newest] = await scene.view.messages(session);
+
+            expectReported(final, {
+              state: "completed",
+              reference: `${session}:${newest?.id}`,
+            });
+          },
+        );
+      },
+      60000,
+    );
+
+    // The control is "keep a resting parent running until its command succeeds": the same scene
+    // with unchanged replies reports a state.
+    for (const { title, operation, send } of unprovingReplies) {
+      test(
+        title,
+        /** A reply that cannot be read as proof leaves the outcome unknown. */
+        async function refuseUnprovingReply() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Observe a resting parent through the changed reply. */
+            async function playUnprovingReply(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              expectReported(await scene.run(nameOutcome(observation(session))), "UnknownOutcome");
+
+              expectReported(scene.access.count(operation), 1);
+            },
+            send,
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const { title, page, requests } of unprovingChildren) {
+      test(
+        title,
+        /** A list that cannot prove which sessions are below leaves the outcome unknown. */
+        async function refuseUnprovingChildren() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Observe a resting parent through the changed lists. */
+            async function playUnprovingChildren(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              /** Answer a page for the directory of this service. */
+              function answer(query: ChildQuery) {
+                return page(query, scene.directory);
+              }
+
+              const changed = scene.access.connect(answerChildLists(answer));
+
+              expectReported(
+                await scene.runWith(changed, nameOutcome(observation(session))),
+                "UnknownOutcome",
+              );
+
+              expectReported(scene.access.count("list children"), requests);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "follow every page of the children lists and the lists below each child",
+      /** This is the control for the lists that prove nothing. */
+      async function followChildLists() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Observe a resting parent with one listed child. */
+          async function playChildLists(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            // The history of a listed session is read, so the session has to exist.
+            const child = await createStray(scene, {});
+
+            const queries: ChildQuery[] = [];
+
+            /** Remember each query and answer its page. */
+            function answer(query: ChildQuery) {
+              queries.push(query);
+
+              return pagedChild(query, scene.directory, child);
+            }
+
+            const changed = scene.access.connect(answerChildLists(answer));
+
+            expectReported(await scene.runWith(changed, observation(session)), {
+              state: "running",
+            });
+
+            const first = {
+              parentID: session,
+              limit: "100",
+              archived: null,
+              cursor: null,
+            };
+
+            const firstOfChild = {
+              ...first,
+              parentID: child,
+            };
+
+            expectReported(queries, [
+              first,
+              {
+                ...first,
+                cursor: "page-2",
+              },
+              {
+                ...first,
+                archived: "true",
+              },
+              firstOfChild,
+              {
+                ...firstOfChild,
+                archived: "true",
+              },
+            ]);
+
+            expectReported(scene.access.count("list children"), 5);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report unknown while a resting session lists a job without a shell or a child session",
+      /** A running job that no call explains is unenrolled work, so it blocks the attempt. */
+      async function blockOnImageJob() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** End the command, then observe with the extra job and without it. */
+          async function playImageJob(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            releaseCommands(scene);
+
+            await rested(scene, session, 2);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "unknown",
+            });
+
+            const [newest] = await scene.view.messages(session);
+
+            const unchanged = scene.access.connect(fetch);
+
+            // The same work is complete once the list no longer holds that job.
+            expectReported(await scene.runWith(unchanged, observation(session)), {
+              state: "completed",
+              reference: `${session}:${newest?.id}`,
+            });
+          },
+          listImageJob,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report unknown after a restart of the service has lost a running command",
+      /** A forgotten command proves no end, and no prompt or stop request replaces the proof. */
+      async function loseCommandByRestart() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Restart at rest, then observe and cancel through a new adapter. */
+          async function playRestart(scene) {
+            try {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "running",
+              });
+
+              const address = await scene.restart();
+
+              await expectRefusedOrigin(scene, session, address);
+
+              await expectLostWork(scene, session, scene.access.connect(forwardTo(address)));
+            } finally {
+              // The command can outlive the service that started it.
+              releaseCommands(scene);
+            }
+          },
+        );
+      },
+      60000,
+    );
+  },
+);
+
+/** Require that a saved operation does not move to another origin by itself. */
+async function expectRefusedOrigin(scene: Scene, session: string, address: string) {
+  const moved = {
+    ...scene.access.connect(fetch),
+    baseUrl: address,
+  };
+
+  expect(await scene.runWith(moved, nameOutcome(observation(session)))).toBe("UnknownOutcome");
+}
+
+/** Require that lost work stays unknown, also after a cancellation, and gets no new request. */
+async function expectLostWork(scene: Scene, session: string, reconnected: Options) {
+  const calls = scene.calls();
+
+  /** Read the state through the new adapter. */
+  function observeAgain() {
+    return scene.runWith(reconnected, observation(session));
+  }
+
+  const lost = {
+    state: "unknown",
+  };
+
+  expect(await observeAgain()).toEqual(lost);
+
+  expect(await observeAgain()).toEqual(lost);
+
+  expect(scene.calls()).toBe(calls);
+
+  // The service lists the lost command as running for good, so its answers prove no end.
+  expect(await scene.runWith(reconnected, nameOutcome(cancellation(session)))).toBe(
+    "UnknownOutcome",
+  );
+
+  expect(await observeAgain()).toEqual(lost);
+
+  expect(scene.access.count("send prompt")).toBe(1);
+}

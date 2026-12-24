@@ -49,15 +49,26 @@ export function correlation(target: Target) {
   };
 }
 
+/** Tell whether the metadata of a prompt names exactly this dispatch and nothing else. */
+export function namesDispatch(target: Target, metadata: unknown) {
+  return isDeepStrictEqual(metadata, correlation(target));
+}
+
+/** A message that the pages of a history can repeat. */
+type Identified = {
+  /** Identify the message within its session. */
+  readonly id: string;
+};
+
 /** Accept a repeated identifier only if it still denotes the immediately preceding message. */
 function matchesPageBoundary(
-  item: Message,
+  item: Identified,
   previous:
     /** Last accepted identifier in the ordered stream. */
     | string
     /** No message has been accepted yet. */
     | undefined,
-  seen: ReadonlyMap<string, Message>,
+  seen: ReadonlyMap<string, Identified>,
 ) {
   return previous === item.id && isDeepStrictEqual(item, seen.get(item.id));
 }
@@ -65,12 +76,16 @@ function matchesPageBoundary(
 /**
  * Collapse identical adjacent history messages without reordering them.
  * @param messages Remote messages in observation order.
+ * @param accepts Recognizes the messages that the reader understands.
  * @returns Validated messages, or undefined for invalid data or a conflicting repeat.
  */
-function ordered(messages: readonly unknown[]) {
-  const seen = new Map<string, typeof message.Type>();
+export function collapseRepeats<Accepted extends Identified>(
+  messages: readonly unknown[],
+  accepts: (item: unknown) => item is Accepted,
+) {
+  const seen = new Map<string, Accepted>();
 
-  const sequence = [];
+  const sequence: Accepted[] = [];
 
   let previous:
     /** A string records the most recently accepted message identifier. */
@@ -79,7 +94,7 @@ function ordered(messages: readonly unknown[]) {
     | undefined;
 
   for (const item of messages) {
-    if (!valid(item)) {
+    if (!accepts(item)) {
       return undefined;
     }
 
@@ -117,7 +132,7 @@ function matchingPrompt(target: Target, sequence: Message[]) {
     return undefined;
   }
 
-  if (!isDeepStrictEqual(first.metadata, correlation(target))) {
+  if (!namesDispatch(target, first.metadata)) {
     return undefined;
   }
 
@@ -137,10 +152,10 @@ function hasOtherAuthors(body: Message[]) {
   return body.some(isNonAssistantMessage);
 }
 
-/** Preserve every validated identifier, including the prompt and optional idle event. */
-function collectHistoryIds(sequence: Message[]) {
+/** Preserve every validated identifier, including the prompt and any idle event. */
+export function collectHistoryIds(sequence: readonly Identified[]) {
   /** Return one identifier in observation order. */
-  function messageId(item: Message) {
+  function messageId(item: Identified) {
     return item.id;
   }
 
@@ -185,7 +200,7 @@ function assistantReplies(rest: Message[], last?: Message) {
 
 /** Validate a single-prompt stream. An idle observation still needs independent session status. */
 export function history(target: Target, messages: readonly unknown[]) {
-  const sequence = ordered(messages);
+  const sequence = collapseRepeats<Message>(messages, valid);
   if (!sequence) {
     return undefined;
   }
