@@ -1,6 +1,6 @@
 # Decisions and open questions
 
-Updated: 2026-12-22.
+Updated: 2026-12-24.
 
 ## Product direction
 
@@ -80,7 +80,7 @@ These are design decisions, not a list of implemented features.
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
 | How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
-| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. The measured [GitHub Actions controls](#github-actions-controls) stay disabled. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
@@ -99,6 +99,108 @@ The model endpoint is a local fixture that holds its HTTP response open.
 | Reconnect and observe | Session lookup and active status showed the same running session. History returned user, assistant and idle on separate pages. | Set order only on the first request. No restart or gap-free event delivery guarantee. |
 | Interrupt | The server acknowledged interruption, the fixture connection closed, running status cleared and the final idle outcome was interrupted. | This does not confirm termination of external tools or remote model work. Missing signals leave the outcome unknown. |
 | History-only adapter | A local capability check accepted loading and rejected a route requiring confirmed cancellation. | Reject before dispatch and recheck on resume. This is a policy fixture, not a second live backend. |
+
+## GitHub Actions controls
+
+**Not adopted on 2026-12-24: dispatch, re-run and cancellation of GitHub Actions stay
+disabled.** No measured endpoint has a field for the expected commit or the approved
+attempt. After a lost answer to a dispatch, a search cannot safely tell which run
+belongs to the request.
+
+### Environment and bounds
+
+- The probes ran on 2026-12-24 on github.com with REST API version `2022-11-28`. The
+  response header `x-github-api-version-selected` confirmed the version.
+- They used one disposable private repository of an account of type User, repository ID
+  `1509542945`. It will be deleted, so this section names no run IDs.
+- The workflow files are from commit `d16847a`: `inert.yml` (workflow ID `466375730`,
+  blob `613dbd2`), `sender.yml` (`466375764`, `3190a80`) and `reader.yml` (`466375807`,
+  `b7ccfd0`).
+- `inert.yml` takes two trusted inputs. `operation` is a synthetic ID that the file shows
+  in `run-name`. `mode` is `pass`, `fail-once` or `slow`.
+- A job of `sender.yml` sent the probes with its own `GITHUB_TOKEN`, which had only
+  `actions: write` for this repository. The verdicts hold for this token. A token with
+  only `actions: read` got `403` for a dispatch, and no run appeared.
+- The owner's account prepared files and branches, started the runs for the re-run and
+  cancellation probes and read the results.
+- Actions was limited to local workflows, and the default workflow token was read only.
+  There were no secrets, deployments or paid minutes. Every job had a time limit. The
+  probes used 43 of at most 58 job runs.
+
+### Capability table
+
+A is the approved commit `d16847a`. B is the commit `dc29050`, to which the branch moved
+after the last check.
+
+| Route | What the request can fix | Observed | Verdict |
+| --- | --- | --- | --- |
+| Dispatch for a branch that may move | The branch name and the inputs | GitHub accepted the dispatch with `200` after the move. The run used the commit and the workflow file of B. With `return_run_details: true` the answer names the run ID. Without this field it is `204` with an empty body. | Supported for an authorized moving branch, if the caller asks for the run details and then compares the commit of the run. |
+| Dispatch for an exact commit | Nothing, because `ref` is the only field for a revision | The SHA of A as `ref` got `422 No ref found`, and nothing started. | Unsupported for an exact commit. |
+| Finding the run after a lost answer | An operation ID as an input, which the workflow file has to show in the title | The answers to dispatches X and Y were discarded. A search by title found one run for each, and none for Z, which was never sent. GitHub accepted X a second time. The search then returned two runs with the same commit, actor and inputs. | Unsupported as deduplication. Unsupported as proof that a request had no effect. |
+| Re-run of all jobs | The run ID | The answer was `201 {}`. Every job ran again on commit A, also those that had passed, although the branch had moved. | Supported for the original commit of the run. Unsupported for an approved attempt. |
+| Re-run of the failed jobs | The run ID | The answer was `201 {}`. Both failed jobs and the job that depends on one of them ran again, on commit A and with its workflow file. The same request one second later got `403 This workflow is already running`. | Supported for the original commit and workflow file of the run. Unsupported for an approved attempt. |
+| Re-run of one job | The job ID, which belongs to one attempt | The answer was `201 {}`. The job and its dependent job ran again. The other failed job did not, and the run stayed `failure`. In another run a job ID of attempt 1 got `403` after attempt 2 had ended, and nothing ran. | Supported for a job of the current attempt, together with its dependent job. Inconclusive as a guard for the approved attempt. |
+| Cancellation | The run ID | The answer was `202 {}`. The run stayed `in_progress` for about 30 more seconds. A step with `if: always()` ran to its end before the run became `completed` with `cancelled`. After that the same request got `409`. A cancellation decided for attempt 1 cancelled attempt 2. | Supported as a request. Only the final state, read afterwards, proves the result. Unsupported for one attempt. |
+| Forced cancellation | The run ID | The answer was `202 {}`. One second later the run was `completed` with `cancelled`. The jobs API still showed the sleeping step as `in_progress`, and the log was missing (`404`), also three minutes later. | Inconclusive for the end of the remote process. |
+| Refusal before a send (policy) | The role, repository, tool profile, current grant and candidate | A local script used a transport that only counts. [`authorize`](../policies/access.ts) refused a reader role, another repository and a tool profile with an additional shell. [`currentDenial`](../policies/approval.ts) refused a grant reduced or withdrawn after the approval and a changed candidate, and `guard` refused a stored approval that was revoked. Each refusal sent nothing. The permitted controls sent exactly once. | Supported for the decisions of these functions in a script. Inconclusive for a product route, because none exists. |
+
+### Unresolved races and limits
+
+- A branch can move between the last check and the dispatch. The comparison afterwards
+  detects a run on the wrong commit, but that run has already started.
+- The operation ID is a label of the workflow file, not an idempotency key. The file of B
+  had another `run-name`, and its run no longer showed the ID. A run with the ID is only
+  a candidate, and an empty search proves nothing. The operation stays uncertain and is
+  not sent again.
+- A re-run of all jobs or of the failed jobs does not name the approved attempt, so
+  another attempt can come first. GitHub refused a second re-run of the failed jobs
+  while the run was active. The other routes were not probed for this, and it narrows
+  the race without closing it. The answer names neither the new attempt nor its jobs.
+- After a partial re-run GitHub lists the other jobs under new job IDs and with the new
+  `run_attempt`, but with their old times and logs. The `run_attempt` of a job does not
+  prove that the job ran in that attempt.
+- After the re-run of the failed jobs `actor` still named the account that started the
+  run. The sender of the re-run appeared in `triggering_actor`.
+- Cleanup steps still act after an accepted cancellation. After a forced one the state of
+  the run does not show that the process on the runner stopped, and its log is lost.
+- The action `execution.start` does not tell dispatch, re-run and cancellation apart.
+- [Host operations](../orchestration/host-operation.ts) store a write before it is sent
+  and repeat an uncertain one only if a second effect is impossible. They have no adapter
+  for Actions.
+- The rule that an exact commit cannot go through an endpoint that only takes a ref
+  exists only in the script. It sent nothing for an exact commit and once for an
+  authorized branch.
+- No product route for Actions exists, so there is no audit record of a refusal. There is
+  also no role `researcher`. The role `reviewer` stood for it.
+- Not measured: tags, GitHub Enterprise Server, organization policies, fine-grained
+  tokens, GitHub Apps, environments with required reviewers, concurrency groups,
+  self-hosted runners, reusable workflows, runs older than 30 days, and the delay until a
+  new run appears in the search under load.
+
+### Evidence required for adoption
+
+Each route needs its own [adoption decision](specs/git-hosting.json). These observations
+would change a verdict:
+
+1. Dispatch, re-run and cancellation each have a separate action in the access scope. A
+   grant for one of them is refused for the others, and nothing is sent.
+2. An adapter for host operations asks for the run details and checks the commit before
+   the result counts. In a repeated probe with a moved branch, the run on B does not count
+   as a result for A.
+3. A rule covers every uncertain dispatch. After a lost answer and a restart the
+   operation stays uncertain and no second run appears. Neither a matching title nor an
+   empty search settles it.
+4. The adapter reads the attempt directly before and after a re-run or a cancellation. If
+   another attempt starts in between, the operation reports it and does not count it as
+   the approved one.
+5. For an exact commit or one attempt, GitHub itself enforces the condition. A request
+   with an outdated commit or attempt is refused and has no effect. The checks in items 2
+   and 4 only detect a mismatch, so they do not replace this.
+6. For a forced cancellation, a signal from the process that does not depend on the state
+   of the run shows that the process stopped.
+7. The denied requests of the script go through the product route. Each one sends nothing
+   and leaves an audit record.
+8. The same probes give the same results with the token type of the installation.
 
 ## Bun as the only runtime
 
