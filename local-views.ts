@@ -1,5 +1,6 @@
 import type { Plan } from "./api/operations.ts";
 import type { Run } from "./core/guided.ts";
+import { type IssueBrief, issueTarget, type SavedIssue } from "./memory/repository-issue.ts";
 import { managedSlot } from "./workspace/allocation.ts";
 
 /** Project only the settings safe to expose during preview and plan review. */
@@ -57,8 +58,50 @@ function workspace({ external, command }: Run["definition"]) {
   return managedWorkspace(command.executionId);
 }
 
-/** Reattachment must show the exact settings and input the approver was asked to accept. */
-export function plan({ ticket, definition, progress }: Run): typeof Plan.Type {
+/** The part of a plan that names its issue. */
+type IssueField = Pick<
+  typeof Plan.Type,
+  /** A run that started without an issue has no such field. */
+  "issue"
+>;
+
+/** What a plan shows about its issue: the issue itself, or that it is withheld. */
+export type ShownIssue = NonNullable<IssueField["issue"]>;
+
+/**
+ * Name the captured issue and its version, but never quote it.
+ * @param source Stored issue of the run.
+ * @param brief Analysis of that issue, or nothing if no review applies to it.
+ */
+export function planIssue(
+  { binding, issue, contentVersion }: SavedIssue,
+  brief?: IssueBrief,
+): ShownIssue {
+  return {
+    ...issueTarget(binding, issue.number),
+    version: contentVersion,
+    // Without a brief no trusted review settles the statements.
+    ready: brief?.ready ?? false,
+  };
+}
+
+/** Leave the field out for a run without an issue. */
+function issueField(issue?: ShownIssue): IssueField {
+  if (!issue) {
+    return {};
+  }
+
+  return {
+    issue,
+  };
+}
+
+/**
+ * Reattachment must show the exact settings and input the approver was asked to accept.
+ * @param run Committed run whose definition is shown.
+ * @param issue Issue of the run as the reader may see it, or nothing if its start named none.
+ */
+export function plan({ ticket, definition, progress }: Run, issue?: ShownIssue): typeof Plan.Type {
   const { snapshot, command, plan, base, approverId, expiresAt, inputEvidence } = definition;
 
   return {
@@ -73,5 +116,6 @@ export function plan({ ticket, definition, progress }: Run): typeof Plan.Type {
     workspace: workspace(definition),
     inputEvidence: inputEvidence ? evidence(command.actorId, inputEvidence) : null,
     pendingDecision: progress._tag === "waiting" ? "accept-plan" : null,
+    ...issueField(issue),
   };
 }

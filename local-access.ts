@@ -1,5 +1,5 @@
 import { Effect, Schema as S } from "effect";
-import type { Artifact, Selection } from "./api/operations.ts";
+import type { Artifact, IssueSelection, Selection } from "./api/operations.ts";
 import { Control, Decision, Start } from "./api/operations.ts";
 import { Blocked, type Key, type Run } from "./core/guided.ts";
 import type { RunKey, Snapshot } from "./events/progress.ts";
@@ -44,12 +44,14 @@ type Resource =
     }
   /** Reads requiring a second grant from the guided host. */
   | {
-      /** Choose the frozen plan or the current execution status. */
+      /** Choose the frozen plan, the current execution status or the captured issue. */
       operation:
         /** Review the approved inputs. */
         | "plan"
         /** Read the latest published state. */
-        | "status";
+        | "status"
+        /** Read the issue that the execution started from. */
+        | "runSource";
       /** A single execution in this project. */
       input: Key;
     }
@@ -66,6 +68,13 @@ type Resource =
       operation: "configuration";
       /** The task and optional requested profile. */
       input: typeof Selection.Type;
+    }
+  /** Find the runs of one issue. Each listed run also needs the grant to read its status. */
+  | {
+      /** List runs across the whole project. */
+      operation: "issueRuns";
+      /** The project and the reference of the issue. */
+      input: typeof IssueSelection.Type;
     };
 
 /** A single read whose grant and audit precede the release of its result. */
@@ -125,7 +134,9 @@ function targetsExecution(query: Query): query is Extract<
     input: Key;
   }
 > {
-  return query.operation === "plan" || query.operation === "status";
+  return (
+    query.operation === "plan" || query.operation === "status" || query.operation === "runSource"
+  );
 }
 
 /** A policy change can invalidate the saved profile while the client waits for a lock. */
@@ -147,10 +158,23 @@ export function createSessionAccess(session: ClientSession) {
     }
 
     if (targetsExecution(query)) {
-      return session.guided.allow(query.input, "read") === true;
+      return canReadExecution(query.input);
     }
 
     return true;
+  }
+
+  /** Ask the guided host alone about one execution. The session grant is a separate check. */
+  function canReadExecution(key: Key) {
+    return session.guided.allow(key, "read") === true;
+  }
+
+  /** Permit the mention of one execution to a caller who may read its status. */
+  function canSeeRun(key: Key) {
+    return canRead({
+      operation: "status",
+      input: key,
+    });
   }
 
   /** A run-wide position must not reveal that a hidden execution advanced. */
@@ -170,12 +194,9 @@ export function createSessionAccess(session: ClientSession) {
 
     /** Recheck every execution in this exact snapshot before revealing its position. */
     function visible({ executionId }: Snapshot["executions"][number]) {
-      return canRead({
-        operation: "status",
-        input: {
-          ...run,
-          executionId,
-        },
+      return canSeeRun({
+        ...run,
+        executionId,
       });
     }
 
@@ -253,6 +274,8 @@ export function createSessionAccess(session: ClientSession) {
     session,
     allowed,
     canRead,
+    canReadExecution,
+    canSeeRun,
     canFollow,
     canSubmit,
     bindAuthority,

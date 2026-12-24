@@ -17,6 +17,8 @@ import {
   setup,
   start,
 } from "./local-api-fixture.ts";
+import { issueServers } from "./memory/repository-issue-fixture.ts";
+import { issueSource } from "./memory/repository-issue.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 
@@ -169,6 +171,56 @@ const verifyRequestLimit = Effect.gen(function* () {
 
   yield* invoke(server, [...begin.slice(0, -1), profile], 2, "invalid");
 });
+
+/** Verify that start accepts an issue and that both issue reads answer with its run. */
+const verifyIssueCommands = Effect.gen(
+  /** Start from the sample issue, then read both views through the CLI. */
+  function* readIssueViews() {
+    const session = yield* setup;
+
+    const servers = yield* issueServers();
+
+    const lookup = servers.lookup(servers.github.alias);
+
+    /** Read issues of the fixture host as the permitted caller. */
+    function issues() {
+      return issueSource(servers.host(), lookup);
+    }
+
+    Object.assign(session.guided, {
+      issues,
+    });
+
+    const { server } = yield* listen(session);
+
+    yield* invoke(server, [...begin, "--issue", lookup.reference]);
+
+    const listed = yield* invoke(server, ["issue-runs", ...project, "--issue", lookup.reference]);
+
+    const shown = yield* invoke(server, ["source", ...execution]);
+
+    /** The list names the one run, and the source shows the current issue. */
+    function expectIssueViews(runs: unknown, source: unknown) {
+      expect(runs).toMatchObject({
+        runs: [
+          {
+            runId: start.runId,
+            executionId: start.executionId,
+          },
+        ],
+      });
+
+      expect(source).toMatchObject({
+        current: true,
+        issue: {
+          number: 7,
+        },
+      });
+    }
+
+    expectIssueViews(listed, shown);
+  },
+);
 
 /** Verify malformed arguments and endpoints fail validation while stale credentials fail authentication. */
 const verifySession = Effect.gen(function* () {
@@ -826,6 +878,16 @@ postgresSuite(
         return check(verifyEvidence);
       },
       15000,
+    );
+
+    test(
+      "start from an issue, list its runs and show the source",
+
+      /** The CLI carries the issue reference on start and reads both issue views. */
+      function startAndReadIssue() {
+        return check(verifyIssueCommands);
+      },
+      20000,
     );
   },
 );

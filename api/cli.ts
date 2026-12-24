@@ -3,7 +3,16 @@ import { Effect, Option } from "effect";
 import { CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
 import { input, reply, report, watch } from "./cli-client.ts";
 import { client, encodedArtifact, transport } from "./client.ts";
-import { Artifact, Control, Decision, RunTarget, Selection, Start, Target } from "./operations.ts";
+import {
+  Artifact,
+  Control,
+  Decision,
+  IssueSelection,
+  RunTarget,
+  Selection,
+  Start,
+  Target,
+} from "./operations.ts";
 
 /** Project scope common to all project-bound commands. */
 const project = {
@@ -103,6 +112,28 @@ const config = Command.make(
   ),
 );
 
+/** Name one issue by the alias of its repository and its number. */
+const issueFlag = Flag.String("issue").pipe(
+  Flag.withDescription("Issue as <alias>#<number>, not a web link."),
+);
+
+/** Leave the key out, because an absent issue must not change the digest of the request. */
+function noIssue() {
+  return {};
+}
+
+/** Start from the issue that the caller named. */
+function requestedIssue(issue: string) {
+  return {
+    issue,
+  };
+}
+
+/** Return the named issue, or an empty object when the flag is absent. */
+function named(issue: Option.Option<string>) {
+  return Option.isSome(issue) ? requestedIssue(issue.value) : noIssue();
+}
+
 /** Start an execution using a caller-supplied request ID. */
 const start = Command.make(
   "start",
@@ -113,16 +144,19 @@ const start = Command.make(
     ...execution,
     /** Supply the actor and retry identity. */
     ...identity,
+    /** Start from this issue when provided. */
+    issue: Flag.optional(issueFlag),
   },
   Effect.fn(
     /** Submit a validated start request at expected version zero and display the receipt. */
-    function* startExecution({ profile, ...args }) {
+    function* startExecution({ profile, issue, ...args }) {
       const payload = yield* input(Start, {
         _tag: "StartExecution",
         schemaVersion: 1,
         expectedVersion: 0,
         ...args,
         ...selected(profile),
+        ...named(issue),
       });
 
       const api = yield* client;
@@ -171,6 +205,56 @@ function inspect(
     ),
   );
 }
+
+/** Show the captured issue of an execution. */
+const source = Command.make(
+  "source",
+  execution,
+  Effect.fn(
+    /** Validate the execution target and display its issue with the analysis. */
+    function* showSource(args) {
+      const params = yield* input(Target, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.runSource({
+          params,
+        }),
+      );
+    },
+  ),
+);
+
+/** List the runs that started from one issue. */
+const issueRuns = Command.make(
+  "issue-runs",
+  {
+    /** Search the selected project only. */
+    ...project,
+    /** Name the issue to look up. */
+    issue: issueFlag,
+  },
+  Effect.fn(
+    /** Validate the reference and display the runs that the caller may read. */
+    function* listIssueRuns(args) {
+      const { projectId, issue } = yield* input(IssueSelection, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.issueRuns({
+          params: {
+            projectId,
+          },
+          query: {
+            issue,
+          },
+        }),
+      );
+    },
+  ),
+);
 
 /** Stream progress after an optional acknowledged event ID. */
 const follow = Command.make(
@@ -300,6 +384,8 @@ const cli = Command.make("tessera").pipe(
       Command.withDescription("Show the phase, ticket and evidence reference."),
     ),
     inspect("plan").pipe(Command.withDescription("Inspect the frozen plan before deciding.")),
+    source.pipe(Command.withDescription("Show the captured issue of an execution.")),
+    issueRuns.pipe(Command.withDescription("List the runs that started from an issue.")),
     follow.pipe(Command.withDescription("Stream run progress as JSON Lines.")),
     decide.pipe(Command.withDescription("Approve or reject the exact plan ticket.")),
     control("pause").pipe(Command.withDescription("Pause a ready execution.")),

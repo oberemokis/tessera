@@ -129,7 +129,7 @@ function* loseImportsMigration() {
 function* loseHostOperationsMigration() {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`delete from tessera_migrations where migration_id=7`;
+  yield* sql`delete from tessera_migrations where migration_id>=7`;
 }
 
 /** Create a service-specific observer for locating sessions and reconciling submitted prompts. */
@@ -824,6 +824,7 @@ postgresSuite(
           [5, "client_commands"],
           [6, "imports"],
           [7, "host_operations"],
+          [8, "run_sources"],
         ]);
 
         expectOriginalArtifactBytes(

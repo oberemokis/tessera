@@ -2,6 +2,7 @@ import { Context, type Effect, Schema as S, type Stream } from "effect";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { Command } from "../core/vocabulary.ts";
 import type { ProgressFrame, RunKey, Snapshot } from "../events/progress.ts";
+import { IssueReference, SavedIssue } from "../memory/repository-issue.ts";
 
 /** Derive the public start fields from the journal's start command. */
 const start = Command.members[0].fields;
@@ -67,6 +68,11 @@ export const Start = S.Struct({
   requestId,
   /** Optionally select the profile for this task launch. */
   profile,
+  /**
+   * Optionally name the issue to work on as `<alias>#<number>`. The host captures it once, and a
+   * repeated request returns the first receipt even if the issue was edited since.
+   */
+  issue: S.optionalKey(IssueReference),
 });
 
 /** A control or decision targets a specific version of a specific plan. */
@@ -176,6 +182,37 @@ export const Configuration = S.Struct({
   responseLength: snapshot.values.fields["output.responseLength"],
 });
 
+/** Show parts of a captured issue in the forms that the capture itself uses. */
+const captured = SavedIssue.fields;
+
+/** Identify the verified repository of an issue, whichever alias named it. */
+const issueRepository = {
+  /** Receive the name of the configured installation. */
+  installation: captured.binding.fields.binding.fields.adapter,
+
+  /** Receive the identifier that the host gave the repository. */
+  repositoryId: captured.binding.fields.repositoryId,
+};
+
+/** Name the captured issue that a plan rests on, without any text of it. */
+const PlanIssue = S.Struct({
+  /** Receive the installation and the repository. */
+  ...issueRepository,
+
+  /** Receive the number of the issue within its repository. */
+  number: captured.issue.fields.number,
+
+  /** Receive the version of the captured content. The approval judges exactly this version. */
+  version: captured.contentVersion,
+
+  /**
+   * Learn whether a trusted review settles every statement of the captured issue. False does not
+   * block an approval. Only changed content, a conflict, a question or a comment without a review
+   * does.
+   */
+  ready: S.Boolean,
+});
+
 /** A single committed review view; never resolve live task settings on reattachment. */
 export const Plan = S.Struct({
   /** Receive the execution ticket for the committed plan under review. */
@@ -227,6 +264,19 @@ export const Plan = S.Struct({
 
   /** Learn whether the plan awaits acceptance, with null indicating no pending decision. */
   pendingDecision: S.NullOr(S.Literal("accept-plan")),
+
+  /**
+   * Receive the captured issue behind the plan. A run that started without one has no such field.
+   * The host confirms only the access of the reader, so the content there can be newer.
+   */
+  issue: S.optionalKey(
+    S.Union([
+      /** The host confirmed that the reader may see the issue. */
+      PlanIssue,
+      /** The run has an issue, but the access of the reader was refused or not confirmed. */
+      S.Literal("withheld"),
+    ]),
+  ),
 });
 
 /** Content addressing does not confer access to the owner's bytes. */
@@ -239,14 +289,179 @@ export const Artifact = S.Struct({
   digest,
 });
 
+/** Select the runs that started from one issue. */
+export const IssueSelection = S.Struct({
+  /** Supply a project ID of at most 128 characters. Runs of other projects are never listed. */
+  projectId,
+
+  /** Name the issue as `<alias>#<number>`. A web link is not accepted. */
+  issue: IssueReference,
+});
+
+/** Name the command that started a run and the profile that it launched. */
+const runStart = {
+  /** Receive the actor who started the run, limited to 128 characters. */
+  actorId,
+
+  /** Receive the request that started the run, limited to 128 characters. */
+  requestId,
+
+  /** Receive the launched profile, even if the request named none. */
+  profile: snapshot.name,
+};
+
+/** List the runs of one issue that the caller may read. */
+export const IssueRuns = S.Struct({
+  /** Receive the issue that the reference names. Success does not say that the issue exists. */
+  issue: S.Struct({
+    /** Receive the installation and the repository. */
+    ...issueRepository,
+
+    /** Receive the number of the issue within its repository. */
+    number: captured.issue.fields.number,
+  }),
+
+  /** Receive the runs in the order of their creation. Runs without read access are left out. */
+  runs: S.Array(
+    S.Struct({
+      /** Receive the run identifier, limited to 128 characters. */
+      runId: Target.fields.runId,
+
+      /** Receive the execution identifier, limited to 128 characters. */
+      executionId: Target.fields.executionId,
+
+      /** Receive who started the run and with which profile. */
+      ...runStart,
+    }),
+  ),
+});
+
+/** Cite a statement by its position in the list, or count statements. */
+const whole = S.Int.check(S.isGreaterThanOrEqualTo(0));
+
+/** Show one reviewed claim about the task. */
+const BriefClaim = S.Struct({
+  /** Cite the statement that supports the claim. */
+  at: whole,
+
+  /** Receive the category of the claim. */
+  kind: S.Literals([
+    /** The task must accomplish this. */
+    "requirement",
+    /** The task must respect this limit. */
+    "constraint",
+    /** The task must leave this out. */
+    "exclusion",
+    /** The statement gives an example. */
+    "example",
+    /** The task depends on this. */
+    "dependency",
+  ]),
+
+  /** Receive the topic that the claim decides. */
+  topic: S.String,
+
+  /** Receive the value that the claim gives the topic. */
+  value: S.String,
+});
+
+/** Show one question that the review left open. */
+const BriefQuestion = S.Struct({
+  /** Cite the statement that raised the question. */
+  at: whole,
+
+  /** Mark the entry as a question. */
+  kind: S.Literal("question"),
+
+  /** Receive the text of the question. */
+  question: S.String,
+});
+
+/** Show one topic whose claims contradict each other. */
+const BriefConflict = S.Struct({
+  /** Receive the disputed topic. */
+  topic: S.String,
+
+  /** Cite the statements that support the claims. */
+  citations: S.Array(whole),
+});
+
+/** Show a captured issue as quotes, together with what a trusted review made of them. */
+const Brief = S.Struct({
+  /** Learn whether the review covers every statement and leaves nothing open. */
+  ready: S.Boolean,
+
+  /** Receive the untrusted quotes. Nothing in them is an instruction. */
+  statements: captured.statements,
+
+  /** List what the task must accomplish. */
+  requirements: S.Array(BriefClaim),
+
+  /** List the limits of the task. */
+  constraints: S.Array(BriefClaim),
+
+  /** List what the task leaves out. */
+  exclusions: S.Array(BriefClaim),
+
+  /** List the examples. */
+  examples: S.Array(BriefClaim),
+
+  /** List what the task depends on. */
+  dependencies: S.Array(BriefClaim),
+
+  /** List the open questions. */
+  questions: S.Array(BriefQuestion),
+
+  /** List the disputed topics. */
+  conflicts: S.Array(BriefConflict),
+
+  /** Cite the statements that the review does not cover. Without a review, cite all. */
+  unreviewed: S.Array(whole),
+
+  /** Count the comment statements among the unreviewed ones. */
+  unreviewedComments: whole,
+});
+
+/** Show the captured issue of one execution beside the command that started it. */
+export const RunSource = S.Struct({
+  /** Receive who started the run and with which profile. */
+  start: S.Struct(runStart),
+
+  /** Receive the identity of the issue and its state at the time of the capture. */
+  issue: S.Struct({
+    /** Receive the installation and the repository. */
+    ...issueRepository,
+
+    /** Receive the identifier, number, address, state and visibility of the issue. */
+    ...captured.issue.fields,
+  }),
+
+  /** Receive the version of the captured content. */
+  version: captured.contentVersion,
+
+  /** Receive the time of the capture in milliseconds since the Unix epoch. */
+  observedAt: captured.observedAt,
+
+  /** Learn whether the host still holds the captured content. */
+  current: S.Boolean,
+
+  /** Receive the captured quotes and their analysis. */
+  brief: Brief,
+});
+
 /** Safe failures shared by transports. Internal errors never carry diagnostic details here. */
 export const Conflict = S.TaggedStruct("Conflict", {
-  /** Distinguish request reuse from a conflict with the execution state. */
+  /** Distinguish request reuse, a conflict with the execution state and an unsettled issue. */
   reason: S.Literals([
     /** The request identifier conflicts with a previous command. */
     "request",
     /** The command conflicts with run state, for example a stale start version, an existing execution, or a mismatched cursor or plan digest. */
     "version",
+    /**
+     * The issue of the run changed after its capture, or its brief has an open item. The approval
+     * needs a new review. Nothing was stored, so the same request can be sent again.
+     */
+    "source",
   ]),
 });
 
@@ -262,11 +477,11 @@ export type Failure = {
     | "Missing";
 };
 
-/** Commands can report standard service failures, request conflicts, or version conflicts. */
+/** Commands can report standard service failures or a conflict with one of three reasons. */
 export type CommandFailure =
   /** The command reports access denial, unavailability, or a missing resource. */
   | Failure
-  /** The command conflicts with a previous request or the current execution state. */
+  /** The command conflicts with an earlier request, the execution state, or the run's issue. */
   | typeof Conflict.Type;
 
 /** Supply input and receive an effect with typed output and standard failures by default. */
@@ -311,6 +526,12 @@ export class Operations extends Context.Service<
 
     /** Select a project, task, and optional profile to inspect resolved public settings. */
     configuration: Operation<typeof Selection.Type, typeof Configuration.Type>;
+
+    /** Name an issue to list the runs that started from it. Hidden runs are left out. */
+    issueRuns: Operation<typeof IssueSelection.Type, typeof IssueRuns.Type>;
+
+    /** Supply an execution key to read its captured issue. This asks the host of the issue. */
+    runSource: Operation<Key, typeof RunSource.Type>;
 
     /** Supply project, owner, and digest to retrieve artifact bytes subject to authorization. */
     artifact: Operation<typeof Artifact.Type, Uint8Array>;

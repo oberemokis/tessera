@@ -34,7 +34,7 @@ const handlers = HttpApiBuilder.group(
   /** Build the HTTP operations group for commands, queries, and event streams. */
   function prepareOperationsGroup(group) {
     return Effect.gen(
-      /** Bind all nine HTTP endpoints to the same application operations service. */
+      /** Bind every HTTP endpoint to the same application operations service. */
       function* bindOperationEndpoints() {
         const operations = yield* Operations;
 
@@ -116,6 +116,25 @@ const handlers = HttpApiBuilder.group(
                   ...query,
                 })
                 .pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "issueRuns",
+            /** Combine the project with the issue reference to list the runs of the issue. */
+            function listIssueRuns({ params, query }) {
+              return operations
+                .issueRuns({
+                  ...params,
+                  ...query,
+                })
+                .pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "runSource",
+            /** Retrieve the captured issue of an execution and translate failures into HTTP errors. */
+            function fetchRunSource({ params }) {
+              return operations.runSource(params).pipe(Effect.mapError(response));
             },
           )
           .handle(

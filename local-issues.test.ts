@@ -1,0 +1,4172 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Effect, Result, Schema as S, type Scope } from "effect";
+import { SqlClient } from "effect/sql";
+import { expect, test } from "vitest";
+import { Decision, Start } from "./api/operations.ts";
+import { legacyAdapter } from "./core/binding.ts";
+import type { Key, Ticket } from "./core/guided.ts";
+import { jsonDigest } from "./digest.ts";
+import { repository } from "./guided-fixture.ts";
+import { readGuided, stepGuided } from "./guided.ts";
+import { routes, samplePath, success } from "./runtime/repository-host-fixture.ts";
+import {
+  answer,
+  approverSession,
+  control,
+  initial,
+  listen,
+  operatorSession,
+  owner,
+  sessionGrant,
+  setup,
+  start,
+} from "./local-api-fixture.ts";
+import type { ClientSession } from "./local-api.ts";
+import {
+  fillerComments,
+  issueRoutes,
+  issueServers,
+  plainComment,
+  type IssueServers,
+} from "./memory/repository-issue-fixture.ts";
+import {
+  captureIssue,
+  issueSource,
+  type IssueTarget,
+  type SavedIssue,
+} from "./memory/repository-issue.ts";
+import type { BriefReview, Reading } from "./memory/task-brief.ts";
+import { AccessDenied } from "./policies/access.ts";
+import { decodeAuthority } from "./policies/approval.ts";
+import { createRegistry } from "./runtime/adapters.ts";
+import { controlledRuntime } from "./runtime/controlled-fixture.ts";
+import { postgresSuite } from "./state/postgres-fixture.ts";
+import { loadRunSource, recordRunSource } from "./state/postgres-issues.ts";
+
+/** Select the server of one wire format. */
+type HostName =
+  /** Use the GitHub server. */
+  | "github"
+  /** Use the GitLab server. */
+  | "gitlab";
+
+const hostNames: HostName[] = ["github", "gitlab"];
+
+/** Name the digest that the fixture start had before a start could name an issue. */
+const plainStartDigest = "2b3715e30a301c00f57a89460a38a13d2bb57c1038a002a0af346bd6120d2c1d";
+
+/** Read a saved issue as a reviewer does, or leave it without a review. */
+type Reviewer = (saved: SavedIssue) => BriefReview | undefined;
+
+/** Read the first statement as the requirement and every other one as background. */
+function readingOf(_statement: unknown, at: number): Reading {
+  if (at > 0) {
+    return {
+      at,
+      kind: "context",
+    };
+  }
+
+  return {
+    at,
+    kind: "requirement",
+    topic: "goal",
+    value: "kept",
+  };
+}
+
+/** Cover every statement of the exact version, so that nothing stays unclear. */
+function trustedReview(saved: SavedIssue): BriefReview {
+  return {
+    version: saved.contentVersion,
+    entries: saved.statements.map(readingOf),
+  };
+}
+
+/** Give the session an issue source for one host, with access that a test can withdraw. */
+function connectIssues(servers: IssueServers, host: HostName, session: ClientSession) {
+  const lookup = servers.lookup(servers[host].alias);
+
+  let allowed = true;
+
+  let reviewer: Reviewer = trustedReview;
+
+  /** Replace the review of every later decision. */
+  function reviewWith(next: Reviewer) {
+    reviewer = next;
+  }
+
+  /** Read the present access of the caller. */
+  function currentFacts() {
+    return allowed
+      ? lookup.facts
+      : Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+  }
+
+  const caller = {
+    ...lookup,
+    facts: Effect.suspend(currentFacts),
+  };
+
+  /** Read issues of the fixture host as the permitted caller. */
+  function issues() {
+    return issueSource(servers.host(), caller, reviewer);
+  }
+
+  /** Connect the source to the guided host of the session. */
+  function connect() {
+    Object.assign(session.guided, {
+      issues,
+    });
+  }
+
+  /** Leave the guided host without any issue source. */
+  function disconnect() {
+    Object.assign(session.guided, {
+      issues: undefined,
+    });
+  }
+
+  /** Change whether the account may read the repository. */
+  function permit(value: boolean) {
+    allowed = value;
+  }
+
+  connect();
+
+  return {
+    connect,
+    disconnect,
+    permit,
+    reviewWith,
+    reference: lookup.reference,
+  };
+}
+
+/** Open the servers and an operator session that can start runs from issues of one host. */
+const openIssueSession = Effect.fn(
+  /** Install the journals, then connect the issue source. */
+  function* (host: HostName) {
+    const session = yield* setup;
+
+    const servers = yield* issueServers();
+
+    const issues = connectIssues(servers, host, session);
+
+    return {
+      servers,
+      session,
+      issues,
+    };
+  },
+);
+
+/** Open another listener after the first one, as a restarted service does. */
+const reopen = Effect.fn(
+  /** Acquire a new session and listener over the same database. */
+  function* (servers: IssueServers, host: HostName) {
+    const session = yield* operatorSession();
+
+    connectIssues(servers, host, session);
+
+    return yield* listen(session);
+  },
+);
+
+/** Open the listeners of the operator and the approver over the same issue servers. */
+const openDecisions = Effect.fn(
+  /** Connect both sessions to the issue source. */
+  function* connectBoth(host: HostName) {
+    const world = yield* openIssueSession(host);
+
+    const approving = yield* approverSession();
+
+    const approval = connectIssues(world.servers, host, approving);
+
+    const api = yield* listen(world.session);
+
+    const lead = yield* listen(approving);
+
+    /** Change the repository access of both accounts. */
+    function permit(value: boolean) {
+      world.issues.permit(value);
+
+      approval.permit(value);
+    }
+
+    return {
+      ...world,
+      api,
+      lead,
+      approving,
+      approval,
+      permit,
+    };
+  },
+);
+
+/** Name the listeners and controls of one decision scenario. */
+type Decisions = Effect.Success<ReturnType<typeof openDecisions>>;
+
+/** Start one run from the sample issue and return the ticket of its plan. */
+const startFromSample = Effect.fn(
+  /** Send the given start with the reference of the issue. */
+  function* sendStart({ api, issues }: Decisions, command: typeof start) {
+    const { ticket } = yield* api.start({
+      payload: {
+        ...command,
+        issue: issues.reference,
+      },
+    });
+
+    return ticket;
+  },
+);
+
+/** Build an approval under its own request key, so that two runs can be answered. */
+function secondApproval(ticket: Ticket) {
+  return S.decodeUnknownSync(Decision)({
+    ...answer(ticket, "approve"),
+    requestId: "REQUEST-answer-second",
+  });
+}
+
+/** The refusal that asks for a fresh and clear source. */
+const sourceConflict = {
+  _tag: "Failure",
+  failure: {
+    _tag: "Conflict",
+    reason: "source",
+  },
+};
+
+/** Require the refusal about the source of a run. */
+function expectSourceConflict(observed: Result.Result<unknown, unknown>) {
+  expect(observed).toMatchObject(sourceConflict);
+}
+
+/** Run a decision that must be refused because of its source. */
+function blockedBySource<A, E, R>(request: Effect.Effect<A, E, R>) {
+  return Effect.map(Effect.result(request), expectSourceConflict);
+}
+
+/** Cover everything but the comments, as a review from before they were read. */
+function skipComments(saved: SavedIssue): BriefReview {
+  /** Keep the entries of the title, the description and the fields. */
+  function citesNoComment({ at }: Reading) {
+    return saved.statements[at]?.part !== "comment";
+  }
+
+  const { version, entries } = trustedReview(saved);
+
+  return {
+    version,
+    entries: entries.filter(citesNoComment),
+  };
+}
+
+/** Replace the reading of the second statement in the trusted review. */
+function readingSecondAs(saved: SavedIssue, reading: Reading): BriefReview {
+  const { version, entries } = trustedReview(saved);
+
+  /** Keep every other reading. */
+  function replaced(entry: Reading) {
+    return entry.at === reading.at ? reading : entry;
+  }
+
+  return {
+    version,
+    entries: entries.map(replaced),
+  };
+}
+
+/** Claim two values for one topic in the first two statements. */
+function disagreeing(saved: SavedIssue): BriefReview {
+  return readingSecondAs(saved, {
+    at: 1,
+    kind: "requirement",
+    topic: "goal",
+    value: "dropped",
+  });
+}
+
+/** Leave one question about the second statement open. */
+function questioning(saved: SavedIssue): BriefReview {
+  return readingSecondAs(saved, {
+    at: 1,
+    kind: "question",
+    question: "Which value applies?",
+  });
+}
+
+/** Repeat one table row for each host. */
+function acrossHosts<Row>(rows: readonly Row[]) {
+  return hostNames.flatMap(
+    /** Pair one host with every row. */
+    function rowsOn(host) {
+      return rows.map(
+        /** Name the host of one row. */
+        function onHost(row) {
+          return {
+            ...row,
+            host,
+          };
+        },
+      );
+    },
+  );
+}
+
+const unclearReviews: {
+  /** Name what keeps the brief from being ready. */
+  readonly doubt: string;
+
+  /** Read the issue with that doubt. */
+  readonly reviewer: Reviewer;
+}[] = [
+  {
+    doubt: "a comment has no review",
+    reviewer: skipComments,
+  },
+  {
+    doubt: "two statements conflict",
+    reviewer: disagreeing,
+  },
+  {
+    doubt: "a question is open",
+    reviewer: questioning,
+  },
+];
+
+/** Edit the title of the sample issue after the start. */
+function editTitle(servers: IssueServers, host: HostName) {
+  servers[host].update({
+    title: "Another title",
+  });
+}
+
+/** Add a comment that contradicts the description. */
+function addContradiction(servers: IssueServers, host: HostName) {
+  servers[host].update({
+    comments: [
+      plainComment(7101, "The profile stores the color.\nA missing profile loses it."),
+      plainComment(7103, "Nothing has to survive a restart."),
+    ],
+  });
+}
+
+const issueChanges = [
+  {
+    change: "an edited title",
+    apply: editTitle,
+  },
+  {
+    change: "a contradicting comment",
+    apply: addContradiction,
+  },
+];
+
+/** Build a third start with its own request and execution. */
+const thirdStart = S.decodeUnknownSync(Start)({
+  ...start,
+  requestId: "REQUEST-third",
+  runId: "RUN-third",
+  executionId: "EXEC-third",
+});
+
+/** Build a rejection under its own request key. */
+function thirdRejection(ticket: Ticket) {
+  return S.decodeUnknownSync(Decision)({
+    ...answer(ticket, "reject"),
+    requestId: "REQUEST-answer-third",
+  });
+}
+
+/** Build an approval under the given request key. */
+function approvalUnder(ticket: Ticket, requestId: string) {
+  return S.decodeUnknownSync(Decision)({
+    ...answer(ticket, "approve"),
+    requestId,
+  });
+}
+
+/** Build a start without an issue under its own request and execution. */
+const plainStart = S.decodeUnknownSync(Start)({
+  ...start,
+  requestId: "REQUEST-plain",
+  runId: "RUN-plain",
+  executionId: "EXEC-plain",
+});
+
+/** Count the stored issue sources, whatever commands the journal holds. */
+function* storedSources() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select count(*)::int sources from tessera_run_sources`;
+}
+
+/** Require that every recorded request only reads. */
+function expectOnlyReads(
+  requests: readonly {
+    /** Supply the HTTP method. */
+    readonly method: string;
+  }[],
+) {
+  /** The request could change something on the host. */
+  function writes({
+    method,
+  }: {
+    /** Supply the HTTP method. */
+    readonly method: string;
+  }) {
+    return method !== "GET";
+  }
+
+  expect(requests.filter(writes)).toEqual([]);
+}
+
+/** Put the captured title and comments back on the server. */
+function restoreIssue(servers: IssueServers, host: HostName, original: OriginalIssue) {
+  servers[host].update(original);
+}
+
+/** Hold the title and the comments of the issue as they were captured. */
+type OriginalIssue = {
+  /** Supply the captured title. */
+  readonly title: string;
+
+  /** Supply the captured comments. */
+  readonly comments: ReturnType<typeof plainComment>[];
+};
+
+/** Name the captured content of the sample issues, which a change can be undone to. */
+const originals: Record<HostName, OriginalIssue> = {
+  github: {
+    title: "Keep the widget color after a restart",
+    comments: [
+      plainComment(7101, "The profile stores the color.\nA missing profile loses it."),
+      plainComment(7102, "Please add a test for the missing profile."),
+    ],
+  },
+  gitlab: {
+    title: "Show the gadget name in the report",
+    comments: [
+      plainComment(8101, "The name can contain spaces.\nIt is never empty."),
+      plainComment(8102, "The printed report needs the same change."),
+    ],
+  },
+};
+
+/** List every text of the captured issue that a withheld answer must not contain. */
+function protectedTexts(shown: {
+  /** Name the captured issue. */
+  readonly issue: {
+    /** Supply its web address. */
+    readonly url: string;
+  };
+
+  /** Hold the captured quotes. */
+  readonly brief: {
+    /** List the quotes. */
+    readonly statements: readonly {
+      /** Supply the quoted line. */
+      readonly quote: string;
+    }[];
+  };
+}) {
+  /** Take the text of one statement. */
+  function quoted({
+    quote,
+  }: {
+    /** Supply the quoted line. */
+    readonly quote: string;
+  }) {
+    return quote;
+  }
+
+  /** An empty quote occurs in every text and proves nothing. */
+  function isText(text: string) {
+    return text.trim().length > 0;
+  }
+
+  return [shown.issue.url, ...shown.brief.statements.map(quoted)].filter(isText);
+}
+
+/** Require that no protected text occurs in the written answers. */
+function expectWithout(observed: unknown, texts: readonly string[]) {
+  const written = JSON.stringify(observed);
+
+  /** The answer contains this text. */
+  function occurs(text: string) {
+    return written.includes(JSON.stringify(text).slice(1, -1));
+  }
+
+  expect(texts.filter(occurs)).toEqual([]);
+}
+
+/** Run a request that must be denied without any text of the issue. */
+function withheld<A, E, R>(request: Effect.Effect<A, E, R>, texts: readonly string[]) {
+  /** Check the tag and the content of the answer. */
+  function compare(result: Result.Result<A, E>) {
+    expectRefused(result, "Forbidden");
+
+    expectWithout(result, texts);
+  }
+
+  return Effect.map(Effect.result(request), compare);
+}
+
+/** Give the guided project a commit and start runs from it, so that a step can allocate. */
+function committedSession(session: ClientSession): ClientSession {
+  const { root } = session.guided.project;
+
+  writeFileSync(join(root, "opencode.jsonc"), "{}\n");
+
+  const base = repository(root, "approved\n");
+
+  /** Resolve the fixture settings at the committed revision. */
+  function prepare(selection: Parameters<ClientSession["prepare"]>[0]) {
+    return Effect.map(session.prepare(selection), atRevision);
+  }
+
+  /** Replace the placeholder revision of the settings. */
+  function atRevision(settings: unknown) {
+    return Object.assign({}, settings, {
+      base,
+    });
+  }
+
+  return {
+    ...session,
+    prepare,
+  };
+}
+
+/** Copy the session so that its guided host can hide one execution from readers. */
+function hidingSession(session: ClientSession, executionId: Key["executionId"]) {
+  const { guided } = session;
+
+  let hidden = false;
+
+  /** Tell a read of the execution while it is hidden. */
+  function hidesRead(...[key, action]: Parameters<ClientSession["guided"]["allow"]>) {
+    return hidden && action === "read" && key.executionId === executionId;
+  }
+
+  /** Refuse a hidden read, and otherwise return the answer of the guided host. */
+  const allow: ClientSession["guided"]["allow"] = (key, action) => {
+    return !hidesRead(key, action) && guided.allow(key, action);
+  };
+
+  /** Hide the execution from readers, or show it again. */
+  function setHidden(value: boolean) {
+    hidden = value;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        allow,
+      },
+    },
+    setHidden,
+  };
+}
+
+/** Start and approve two runs that the guided host can step. */
+const approveTwoRuns = Effect.fn(
+  /** Use a committed project for both starts. */
+  function* approveBoth(host: HostName) {
+    const world = yield* openDecisions(host);
+
+    const api = yield* listen(committedSession(world.session));
+
+    const committed = {
+      ...world,
+      api,
+    };
+
+    const first = yield* startFromSample(committed, start);
+
+    const second = yield* startFromSample(committed, secondStart);
+
+    const approved = yield* world.lead.decide({
+      payload: answer(first, "approve"),
+    });
+
+    const other = yield* world.lead.decide({
+      payload: secondApproval(second),
+    });
+
+    return {
+      ...committed,
+      first: approved.ticket,
+      second: other.ticket,
+    };
+  },
+);
+
+/** Require a blocked step under one public reason. */
+function expectBlocked(observed: Result.Result<unknown, unknown>, reason: string) {
+  expect(observed).toMatchObject({
+    _tag: "Failure",
+    failure: {
+      _tag: "GuidedBlocked",
+      reason,
+    },
+  });
+}
+
+/** Run a step that must be blocked. */
+function blocked<A, E, R>(step: Effect.Effect<A, E, R>, reason: string) {
+  /** Compare the outcome with the expected block. */
+  function compare(result: Result.Result<A, E>) {
+    expectBlocked(result, reason);
+  }
+
+  return Effect.map(Effect.result(step), compare);
+}
+
+/** Read the committed phase of one run. */
+const phaseOf = Effect.fn(
+  /** Load the run that the ticket names. */
+  function* loadPhase(session: ClientSession, { projectId, runId, executionId }: Ticket) {
+    const { progress } = yield* readGuided(session.guided, {
+      projectId,
+      runId,
+      executionId,
+    });
+
+    return progress._tag;
+  },
+);
+
+/** Name what the audit records about one read. */
+function* issueReadAudit() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select action, result from tessera_audit
+    where action in ('read.issueRuns', 'read.runSource')`;
+}
+
+/** Require an allowed and a denied record of one read action. */
+function expectBothDecisions(records: unknown, action: string) {
+  expect(records).toEqual(
+    expect.arrayContaining([
+      {
+        action,
+        result: "allowed",
+      },
+      {
+        action,
+        result: "denied",
+      },
+    ]),
+  );
+}
+
+/** Name the execution of the fixture start. */
+const firstExecution = {
+  projectId: start.projectId,
+  runId: start.runId,
+  executionId: start.executionId,
+};
+
+/** Build a second start with its own request and execution. */
+const secondStart = S.decodeUnknownSync(Start)({
+  ...start,
+  requestId: "REQUEST-second",
+  runId: "RUN-second",
+  executionId: "EXEC-second",
+});
+
+/** Name one run as the list of an issue reports it. */
+function listed({ runId, executionId, actorId, requestId }: typeof start) {
+  return {
+    runId,
+    executionId,
+    actorId,
+    requestId,
+    profile: initial.snapshot.name,
+  };
+}
+
+/** Count the stored executions, sources and client receipts. */
+function* storedCounts() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select
+    (select count(*)::int from tessera_executions) executions,
+    (select count(*)::int from tessera_run_sources) sources,
+    (select count(*)::int from tessera_client_commands) receipts`;
+}
+
+/** Name the counts of a number of complete starts. */
+function starts(count: number) {
+  return [
+    {
+      executions: count,
+      sources: count,
+      receipts: count,
+    },
+  ];
+}
+
+/** Name the part of a recorded request that tells which object it asked for. */
+type IssueRequest = {
+  /** Supply the requested path. */
+  readonly path: string;
+};
+
+/** Count the requests for issues and comments that one server received. */
+function issueReads(servers: IssueServers, host: HostName) {
+  /** The path addresses an issue. */
+  function asksIssue({ path }: IssueRequest) {
+    return path.includes("/issues/");
+  }
+
+  return servers[host].requests().filter(asksIssue).length;
+}
+
+/** Require an exact value. */
+function expectEqual(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require the listed fields of a value. */
+function expectFields(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Require a positive count. */
+function expectSome(observed: number) {
+  expect(observed).toBeGreaterThan(0);
+}
+
+/** Require a refusal under one public tag. */
+function expectRefused(observed: Result.Result<unknown, unknown>, tag: string) {
+  expect(observed).toMatchObject({
+    _tag: "Failure",
+    failure: {
+      _tag: tag,
+    },
+  });
+}
+
+/** Run a request that must be refused under one public tag. */
+function refused<A, E, R>(request: Effect.Effect<A, E, R>, tag: string) {
+  /** Compare the outcome with the expected refusal. */
+  function compare(result: Result.Result<A, E>) {
+    expectRefused(result, tag);
+  }
+
+  return Effect.map(Effect.result(request), compare);
+}
+
+/** Describe the world that one refused start changes and repairs. */
+type World = Effect.Success<ReturnType<typeof openIssueSession>>;
+
+/** Describe one reason why a start cannot capture its issue. */
+type Problem = {
+  /** Name the reason. */
+  readonly problem: string;
+
+  /** Select the server. */
+  readonly host: HostName;
+
+  /** Expect this public refusal. */
+  readonly expected: string;
+
+  /** Optionally name another reference than the sample issue. */
+  readonly reference?: string;
+
+  /** Introduce the reason. */
+  readonly introduce: (world: World) => void;
+
+  /** Remove the reason. */
+  readonly repair: (world: World) => void;
+};
+
+/** Leave the world as it is, because only the reference is wrong. */
+function keepWorld() {}
+
+/** Answer every later read of the repository with a server error. */
+function silenceRepository(servers: IssueServers, host: HostName) {
+  servers[host].answer(routes[host].repository(samplePath), {
+    status: 503,
+    headers: {},
+    body: {},
+  });
+}
+
+/** Name the field in which each host writes the path of a repository. */
+const repositoryPathFields: Record<HostName, string> = {
+  github: "full_name",
+  gitlab: "path_with_namespace",
+};
+
+/** Answer with the repository of the server again, in the form of its host. */
+function answerRepository(servers: IssueServers, host: HostName) {
+  const repository = {
+    id: Number(servers[host].repositoryId),
+    [repositoryPathFields[host]]: samplePath.join("/"),
+  };
+
+  servers[host].answer(routes[host].repository(samplePath), success(repository));
+}
+
+/** Let the guided host of a session run its agent work on the in-memory runtime. */
+function runOnControlled(session: ClientSession, runtime: ReturnType<typeof controlledRuntime>) {
+  // A start whose settings name no adapter binds the legacy name.
+  const stand = {
+    ...runtime.executor(),
+    adapter: legacyAdapter,
+  };
+
+  Object.assign(session.guided, {
+    executors: Result.getOrThrow(createRegistry([stand])),
+  });
+}
+
+/** Start and approve one run whose sessions and prompts a test can count. */
+const approveCountedRun = Effect.fn(
+  /** Install the in-memory runtime before the start records its executor. */
+  function* approveCounted(host: HostName) {
+    const world = yield* openDecisions(host);
+
+    const runtime = controlledRuntime();
+
+    runOnControlled(world.session, runtime);
+
+    const api = yield* listen(committedSession(world.session));
+
+    const committed = {
+      ...world,
+      api,
+    };
+
+    const first = yield* startFromSample(committed, start);
+
+    const approved = yield* world.lead.decide({
+      payload: answer(first, "approve"),
+    });
+
+    return {
+      ...committed,
+      runtime,
+      ticket: approved.ticket,
+    };
+  },
+);
+
+/** Name an alias that no configuration registers. */
+const unknownReference = "widgets-unknown#7";
+
+/** Copy the session so that its grant returns only after the first question about a command. */
+function lateGrant(session: ClientSession): ClientSession {
+  let asked = false;
+
+  /** Refuse the first question, then answer as the session does. */
+  const allow: ClientSession["allow"] = (resource) => {
+    if (asked) {
+      return session.allow(resource);
+    }
+
+    asked = true;
+
+    return false;
+  };
+
+  return {
+    ...session,
+    allow,
+  };
+}
+
+/** Replace the stored issue of one run with another version of the same content. */
+const replaceStoredIssue = Effect.fn(
+  /** Delete the row, then record the same facts with another content version. */
+  function* replaceRow(key: Key) {
+    const sql = yield* SqlClient.SqlClient;
+
+    const stored = yield* loadRunSource(key);
+
+    yield* sql`delete from tessera_run_sources where execution_id = ${key.executionId}`;
+
+    yield* recordRunSource({
+      ...key,
+      actorId: stored.actorId,
+      requestId: stored.requestId,
+      profile: stored.profile,
+      source: {
+        ...stored.source,
+        contentVersion: jsonDigest("another content"),
+      },
+    });
+  },
+);
+
+/** Name the caller that the guided host opens an issue source for. */
+type SourceCaller = Parameters<NonNullable<ClientSession["guided"]["issues"]>>[0];
+
+/** Open the issue source that the session was connected to. */
+function connectedSource(guided: ClientSession["guided"], caller: SourceCaller) {
+  const source = guided.issues?.(caller);
+
+  if (!source) {
+    throw Error("Missing issue source");
+  }
+
+  return source;
+}
+
+/** Let a test replace the stored issue while the preparation of a command looks at it. */
+function replacingAfterRecheck(
+  session: ClientSession,
+  sql: SqlClient.SqlClient,
+  key: Key,
+): ClientSession {
+  const { guided } = session;
+
+  /** Open the original source and replace the row after each of its comparisons. */
+  const issues: ClientSession["guided"]["issues"] = (caller) => {
+    const source = connectedSource(guided, caller);
+
+    /** Compare through the original source, then replace the stored row. */
+    function recheck(saved: unknown) {
+      const replace = replaceStoredIssue(key).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orDie,
+      );
+
+      return source.recheck(saved).pipe(Effect.tap(replace));
+    }
+
+    return {
+      ...source,
+      recheck,
+    };
+  };
+
+  return {
+    ...session,
+    guided: {
+      ...guided,
+      issues,
+    },
+  };
+}
+
+/** Copy the session so that a test can end an access inside a chosen read question. */
+function endingAtRead(session: ClientSession, end: () => void) {
+  const { guided } = session;
+
+  let remaining = 0;
+
+  /** Count the read questions and end the access at the last one. */
+  function countRead() {
+    remaining -= 1;
+
+    if (remaining === 0) {
+      end();
+    }
+  }
+
+  /** Count the question first, then answer as the given session does. */
+  const allow: ClientSession["guided"]["allow"] = (key, action) => {
+    if (action === "read") {
+      countRead();
+    }
+
+    return guided.allow(key, action);
+  };
+
+  /** End the access inside the question with this number, counted from now on. */
+  function arm(question: number) {
+    remaining = question;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        allow,
+      },
+    },
+    arm,
+  };
+}
+
+/** Copy the session so that a test can end its read grant on executions. */
+function endableRead(session: ClientSession) {
+  const { guided } = session;
+
+  let ended = false;
+
+  /** Tell a read question that comes after the grant ended. */
+  function asksEndedRead(action: Parameters<ClientSession["guided"]["allow"]>[1]) {
+    return ended && action === "read";
+  }
+
+  /** Refuse an ended read grant, and otherwise answer as the guided host does. */
+  const allow: ClientSession["guided"]["allow"] = (key, action) => {
+    return asksEndedRead(action) ? false : guided.allow(key, action);
+  };
+
+  /** End the read grant. */
+  function end() {
+    ended = true;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        allow,
+      },
+    },
+    end,
+  };
+}
+
+/** Name every audited decision of one read action, the oldest first. */
+const auditedReads = Effect.fn(
+  /** Load the rows of the action in the order in which they were written. */
+  function* loadDecisions(action: string) {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select result, reason from tessera_audit
+      where action = ${action} order by id`;
+  },
+);
+
+/** An audited read that was allowed. */
+const allowedRead = {
+  result: "allowed",
+  reason: "allow",
+};
+
+/** One allowed read, then a second one that was refused only after its audit allowed it. */
+function refusedAfterAudit(reason: "forbidden" | "unavailable") {
+  return [
+    allowedRead,
+    allowedRead,
+    {
+      result: "denied",
+      reason,
+    },
+  ];
+}
+
+/** Copy the session so that the repository access ends inside the third question about a list. */
+function endingDuringList(session: ClientSession, end: () => void) {
+  let remaining = 0;
+
+  /** Count the questions and end the access at the last one. */
+  function countList() {
+    remaining -= 1;
+
+    if (remaining === 0) {
+      end();
+    }
+  }
+
+  /** Answer as the session does, even while the access ends. */
+  const allow: ClientSession["allow"] = (resource) => {
+    if (resource.operation === "issueRuns") {
+      countList();
+    }
+
+    return session.allow(resource);
+  };
+
+  /** End the access inside the third question that follows, which comes after the audit. */
+  function arm() {
+    remaining = 3;
+  }
+
+  return {
+    session: {
+      ...session,
+      allow,
+    },
+    arm,
+  };
+}
+
+/** Name the refusal of one task by the guided host. */
+function refusedGrant(taskId: string) {
+  return Effect.succeed({
+    ...owner,
+    target: taskId,
+    policy: "v2",
+    reason: "grant",
+  } as const);
+}
+
+/** Copy the session so that its guided host denies the grant on one task. */
+function withoutTaskGrant(session: ClientSession, taskId: string): ClientSession {
+  const { guided } = session;
+
+  /** Refuse the task, and otherwise return the answer of the guided host. */
+  const authorize: ClientSession["guided"]["authorize"] = (command) => {
+    return command.taskId === taskId ? refusedGrant(taskId) : guided.authorize(command);
+  };
+
+  return {
+    ...session,
+    guided: {
+      ...guided,
+      authorize,
+    },
+  };
+}
+
+/** Keep the caller and the approval facts, but take away the role that decides. */
+function withoutDecidingRole(session: ClientSession): ClientSession {
+  const { guided } = session;
+
+  /** Report the caller as an auditor on every lookup. */
+  const authority: ClientSession["guided"]["authority"] = Effect.fn(
+    /** Change only the role of the live answer. */
+    function* resolveAsAuditor(scope, event) {
+      const current = yield* guided.authority(scope, event);
+
+      const facts = yield* decodeAuthority(current).pipe(Effect.orDie);
+
+      return {
+        ...facts,
+        caller: {
+          ...facts.caller,
+          role: "auditor",
+        },
+      };
+    },
+  );
+
+  return {
+    ...session,
+    guided: {
+      ...guided,
+      authority,
+    },
+  };
+}
+
+/** Copy the session so that the task grant can end inside a later check of the issue. */
+function withdrawingTask(session: ClientSession, taskId: string) {
+  const { guided } = session;
+
+  let remaining = 0;
+
+  let withdrawn = false;
+
+  /** Count a check of the issue and withdraw the task grant at the last one. */
+  function countConfirm() {
+    remaining -= 1;
+
+    if (remaining === 0) {
+      withdrawn = true;
+    }
+  }
+
+  /** Open the original source and count each of its access checks. */
+  const issues: ClientSession["guided"]["issues"] = (caller) => {
+    const source = connectedSource(guided, caller);
+
+    /** Check through the original source, then count the check. */
+    function confirm(saved: unknown) {
+      return source.confirm(saved).pipe(Effect.tap(Effect.sync(countConfirm)));
+    }
+
+    return {
+      ...source,
+      confirm,
+    };
+  };
+
+  /** Tell a question about the task after its grant ended. */
+  function refusesTask(asked: string) {
+    return withdrawn && asked === taskId;
+  }
+
+  /** Refuse the withdrawn task, and otherwise return the answer of the guided host. */
+  const authorize: ClientSession["guided"]["authorize"] = (command) => {
+    if (refusesTask(command.taskId)) {
+      return refusedGrant(taskId);
+    }
+
+    return guided.authorize(command);
+  };
+
+  /** Withdraw the grant inside the second check that follows. */
+  function arm() {
+    remaining = 2;
+  }
+
+  /** Learn whether the grant has ended. */
+  function hasWithdrawn() {
+    return withdrawn;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        issues,
+        authorize,
+      },
+    },
+    arm,
+    hasWithdrawn,
+  };
+}
+
+/** Count the requests for comments that one server received. */
+function commentReads(servers: IssueServers, host: HostName) {
+  /** GitHub calls them comments, and GitLab calls them notes. */
+  function asksComments({ path }: IssueRequest) {
+    return path.includes("/comments") || path.includes("/notes");
+  }
+
+  return servers[host].requests().filter(asksComments).length;
+}
+
+/** Require that a written answer does not hold the quoted value. */
+function expectWithoutValue(observed: unknown, value: string) {
+  expect(JSON.stringify(observed)).not.toContain(JSON.stringify(value));
+}
+
+/** Read the issue of a plan, which a plan of a run without an issue does not have. */
+function issueOfPlan(plan: object) {
+  return "issue" in plan ? plan.issue : undefined;
+}
+
+/** Require a plan that says nothing about an issue. */
+function expectNoIssue(plan: object) {
+  expect(plan).not.toHaveProperty("issue");
+}
+
+/** Return no review, so that every statement stays unreviewed. */
+function noReview() {
+  return undefined;
+}
+
+/** Read the audit rows of refused handoffs. The bigint columns need the database to write JSON. */
+function* handoffRecords() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select to_jsonb(entry) as entry from tessera_audit entry
+    where action = 'execution.handoff'`;
+}
+
+/** Read the operation grant of one run. A waiting or finished run has none. */
+const grantOf = Effect.fn(
+  /** Load the progress of the run that the ticket names. */
+  function* loadGrant(session: ClientSession, { projectId, runId, executionId }: Ticket) {
+    const { progress } = yield* readGuided(session.guided, {
+      projectId,
+      runId,
+      executionId,
+    });
+
+    return "grant" in progress ? progress.grant : undefined;
+  },
+);
+
+/** Require the operation of the grant and a request ID of its own on the one record. */
+function expectHandoffIdentity(records: unknown, grant: unknown) {
+  expect(records).toMatchObject([
+    {
+      entry: {
+        operation_id: grant,
+        request_id: expect.stringMatching(/^REQUEST-[0-9a-f-]{36}$/u),
+      },
+    },
+  ]);
+}
+
+/** Name the one record that a refused handoff of the first run leaves. */
+const refusedHandoff = [
+  {
+    entry: {
+      actor_id: start.actorId,
+      action: "execution.handoff",
+      target: `${start.runId}:${start.executionId}`,
+      policy: "redacted",
+      event: "handoff",
+      result: "denied",
+      reason: "forbidden",
+    },
+  },
+];
+
+const hidings = [
+  {
+    object: "issue",
+    hidden: {
+      issueType: "issue",
+      confidential: true,
+    },
+    open: {
+      issueType: "issue",
+      confidential: false,
+    },
+  },
+  {
+    object: "task",
+    hidden: {
+      issueType: "task",
+      confidential: true,
+    },
+    open: {
+      issueType: "issue",
+      confidential: false,
+    },
+  },
+] as const;
+
+/** Connect both sessions to a source whose configuration does not name the alias any more. */
+function forgetAlias({ servers, session, approving }: Decisions, host: HostName) {
+  const present = servers.host();
+
+  const { alias } = servers[host];
+
+  const mappings = new Map(present.repositories.directory.mappings);
+
+  mappings.delete(alias);
+
+  const changed = {
+    ...present,
+    repositories: {
+      ...present.repositories,
+      directory: {
+        ...present.repositories.directory,
+        mappings,
+      },
+    },
+  };
+
+  /** Read issues through the changed configuration. */
+  function issues() {
+    return issueSource(changed, servers.lookup(alias), trustedReview);
+  }
+
+  Object.assign(session.guided, {
+    issues,
+  });
+
+  Object.assign(approving.guided, {
+    issues,
+  });
+}
+
+/** Name the newest audit row of one request. */
+const newestAudit = Effect.fn(
+  /** Load the last row that the request wrote. */
+  function* loadNewest(requestId: string) {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select result, event from tessera_audit
+      where request_id = ${requestId} order by id desc limit 1`;
+  },
+);
+
+/** Name the content version that the command of one request recorded. */
+const recordedVersion = Effect.fn(
+  /** Load the column of the stored command. */
+  function* loadVersion(requestId: string) {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select content_version from tessera_client_commands
+      where request_id = ${requestId}`;
+  },
+);
+
+/** Copy the session so that it refuses the status of one execution after some questions. */
+function refusingStatus(session: ClientSession, executionId: Key["executionId"]) {
+  let remaining = Number.POSITIVE_INFINITY;
+
+  /** Tell a question about the status of the chosen execution. */
+  function asksStatus(resource: Parameters<ClientSession["allow"]>[0]) {
+    return resource.operation === "status" && resource.input.executionId === executionId;
+  }
+
+  /** Count one question and tell whether the grant still holds. */
+  function stillGranted() {
+    remaining -= 1;
+
+    return remaining >= 0;
+  }
+
+  /** Refuse the ended grant, and otherwise answer as the session does. */
+  const allow: ClientSession["allow"] = (resource) => {
+    if (asksStatus(resource)) {
+      return stillGranted() && session.allow(resource);
+    }
+
+    return session.allow(resource);
+  };
+
+  /** Keep the grant for this number of questions, counted from now on. */
+  function endAfter(questions: number) {
+    remaining = questions;
+  }
+
+  return {
+    session: {
+      ...session,
+      allow,
+    },
+    endAfter,
+  };
+}
+
+/** Copy the session so that its source can name another issue at the second look. */
+function movingTarget(session: ClientSession) {
+  const { guided } = session;
+
+  let remaining = Number.POSITIVE_INFINITY;
+
+  /** Move the number at the chosen look. */
+  function seen(target: IssueTarget) {
+    remaining -= 1;
+
+    return remaining === 0
+      ? {
+          ...target,
+          number: target.number + 1,
+        }
+      : target;
+  }
+
+  /** Open the original source and change one of its answers. */
+  const issues: ClientSession["guided"]["issues"] = (caller) => {
+    const source = connectedSource(guided, caller);
+
+    /** Locate through the original source. */
+    function locate(reference: string) {
+      return source.locate(reference).pipe(Effect.map(seen));
+    }
+
+    return {
+      ...source,
+      locate,
+    };
+  };
+
+  /** Change the second answer that follows. */
+  function arm() {
+    remaining = 2;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        issues,
+      },
+    },
+    arm,
+  };
+}
+
+const problems: Problem[] = [
+  {
+    problem: "a pull request",
+    host: "github",
+    expected: "NotFound",
+    /** Serve a pull request under the number. */
+    introduce({ servers }) {
+      servers.github.update({
+        isPullRequest: true,
+      });
+    },
+    /** Serve the issue again. */
+    repair({ servers }) {
+      servers.github.update({
+        isPullRequest: false,
+      });
+    },
+  },
+  {
+    problem: "an unknown alias",
+    host: "github",
+    expected: "Forbidden",
+    reference: unknownReference,
+    introduce: keepWorld,
+    repair: keepWorld,
+  },
+  {
+    problem: "an account without access",
+    host: "gitlab",
+    expected: "Forbidden",
+    /** Withdraw the repository access. */
+    introduce({ issues }) {
+      issues.permit(false);
+    },
+    /** Grant the access again. */
+    repair({ issues }) {
+      issues.permit(true);
+    },
+  },
+  {
+    problem: "a confidential issue",
+    host: "gitlab",
+    expected: "ServiceUnavailable",
+    /** Hide the issue from a part of the readers. */
+    introduce({ servers }) {
+      servers.gitlab.update({
+        confidential: true,
+      });
+    },
+    /** Open the issue again. */
+    repair({ servers }) {
+      servers.gitlab.update({
+        confidential: false,
+      });
+    },
+  },
+  {
+    problem: "a confidential task",
+    host: "gitlab",
+    expected: "ServiceUnavailable",
+    /** Serve a hidden task under the number. */
+    introduce({ servers }) {
+      servers.gitlab.update({
+        issueType: "task",
+        confidential: true,
+      });
+    },
+    /** Serve the open issue again. */
+    repair({ servers }) {
+      servers.gitlab.update({
+        issueType: "issue",
+        confidential: false,
+      });
+    },
+  },
+  {
+    problem: "a task without the mark",
+    host: "gitlab",
+    expected: "NotFound",
+    /** Serve an open task under the number. */
+    introduce({ servers }) {
+      servers.gitlab.update({
+        issueType: "task",
+      });
+    },
+    /** Serve the issue again. */
+    repair({ servers }) {
+      servers.gitlab.update({
+        issueType: "issue",
+      });
+    },
+  },
+  {
+    problem: "an unavailable host",
+    host: "gitlab",
+    expected: "ServiceUnavailable",
+    /** Answer the issue with a server error. */
+    introduce({ servers }) {
+      servers.gitlab.answer(issueRoutes.gitlab.issue, {
+        status: 503,
+        headers: {},
+        body: {},
+      });
+    },
+    /** Answer with the issue again. */
+    repair({ servers }) {
+      servers.gitlab.answer(issueRoutes.gitlab.issue, success(servers.gitlab.issueBody()));
+    },
+  },
+  {
+    problem: "a host without issues",
+    host: "github",
+    expected: "ServiceUnavailable",
+    /** Remove the issue source. */
+    introduce({ issues }) {
+      issues.disconnect();
+    },
+    /** Restore the issue source. */
+    repair({ issues }) {
+      issues.connect();
+    },
+  },
+];
+
+postgresSuite(
+  "runs started from an issue",
+  /** A start stores its captured issue once, and every read of it needs current access. */
+  function verifyIssueStarts({ database }) {
+    /** Run one scenario against the database of the current test. */
+    function run<A, E>(
+      program: Effect.Effect<
+        A,
+        E,
+        /** Access to the database of the test. */
+        | SqlClient.SqlClient
+        /** Lifetime of the servers and listeners. */
+        | Scope.Scope
+      >,
+    ) {
+      return database().runPromise(Effect.scoped(program));
+    }
+
+    test.each(hostNames)(
+      "start a run from an issue of %s and show its source",
+      /** The stored source matches the captured issue and lists exactly this run. */
+      function showSource(host) {
+        return run(
+          Effect.gen(
+            /** Start, then read the source and the runs of the issue. */
+            function* startFromIssue() {
+              const { servers, session, issues } = yield* openIssueSession(host);
+
+              const api = yield* listen(session);
+
+              const saved = yield* captureIssue(
+                servers.host(),
+                servers.lookup(servers[host].alias),
+              );
+
+              const receipt = yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              expectFields(receipt.ticket, firstExecution);
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              expectFields(shown, {
+                start: {
+                  actorId: start.actorId,
+                  requestId: start.requestId,
+                  profile: initial.snapshot.name,
+                },
+                issue: {
+                  installation: servers[host].instance,
+                  repositoryId: servers[host].repositoryId,
+                  kind: "issue",
+                  id: saved.issue.id,
+                  number: saved.issue.number,
+                  url: saved.issue.url,
+                },
+                version: saved.contentVersion,
+                current: true,
+                brief: {
+                  statements: saved.statements,
+                },
+              });
+
+              const found = yield* api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              expectEqual(found.runs, [listed(start)]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "start another run from the same issue with a new request",
+      /** Both runs are listed in the order of their creation. */
+      function startTwice() {
+        return run(
+          Effect.gen(
+            /** Start two runs from one issue. */
+            function* startBoth() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.start({
+                payload: {
+                  ...secondStart,
+                  issue: issues.reference,
+                },
+              });
+
+              const found = yield* api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              expectEqual(found.runs, [listed(start), listed(secondStart)]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "list only the runs that the guided host shows to the reader",
+      /** A hidden run is left out of the list, even when its record is damaged. */
+      function listShownRuns() {
+        return run(
+          Effect.gen(
+            /** Start two runs from one issue, then hide the second one. */
+            function* hideSecondRun() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const reader = hidingSession(session, secondStart.executionId);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.start({
+                payload: {
+                  ...secondStart,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start), listed(secondStart)]);
+
+              reader.setHidden(true);
+
+              const filtered = yield* list;
+
+              expectEqual(filtered.runs, [listed(start)]);
+
+              const sql = yield* SqlClient.SqlClient;
+
+              // An empty profile does not decode, so loading this record would fail the list.
+              yield* sql`update tessera_run_sources set profile = ''
+                where execution_id = ${secondStart.executionId}`;
+
+              const spared = yield* list;
+
+              expectEqual(spared.runs, [listed(start)]);
+
+              const secondExecution = {
+                projectId: secondStart.projectId,
+                runId: secondStart.runId,
+                executionId: secondStart.executionId,
+              };
+
+              yield* refused(
+                api.runSource({
+                  params: secondExecution,
+                }),
+                "Forbidden",
+              );
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              expectFields(shown, {
+                start: {
+                  actorId: start.actorId,
+                  requestId: start.requestId,
+                  profile: initial.snapshot.name,
+                },
+              });
+
+              reader.setHidden(false);
+
+              // The same request now loads the damaged record, which proves that it is damaged.
+              yield* refused(list, "ServiceUnavailable");
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "keep starts without an issue as they were",
+      /** No host is asked, no source exists and the stored digest is unchanged. */
+      function startWithoutIssue() {
+        return run(
+          Effect.gen(
+            /** Start without naming an issue. */
+            function* startPlain() {
+              const { servers, session } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: start,
+              });
+
+              expectEqual(servers.github.requests(), []);
+
+              yield* refused(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                "NotFound",
+              );
+
+              const sql = yield* SqlClient.SqlClient;
+
+              expectEqual(yield* sql`select digest from tessera_client_commands`, [
+                {
+                  digest: plainStartDigest,
+                },
+              ]);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(problems)(
+      "refuse a start from $problem and store nothing",
+      /** The refused key stays free and starts the run once the reason is gone. */
+      function refuseStart({ host, expected, reference, introduce, repair }) {
+        return run(
+          Effect.gen(
+            /** Start while the reason holds, then again without it. */
+            function* refuseThenStart() {
+              const world = yield* openIssueSession(host);
+
+              const api = yield* listen(world.session);
+
+              introduce(world);
+
+              yield* refused(
+                api.start({
+                  payload: {
+                    ...start,
+                    issue: reference ?? world.issues.reference,
+                  },
+                }),
+                expected,
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(0));
+
+              repair(world);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: world.issues.reference,
+                },
+              });
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(1));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "never ask a host for a caller who may not submit",
+      /** The refused caller reaches no host, and the permitted one does. */
+      function guardHost() {
+        return run(
+          Effect.gen(
+            /** Start without the session grant, then with it. */
+            function* startUngranted() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              /** Withhold the session grant. */
+              function deny() {
+                return false;
+              }
+
+              const barred = yield* listen({
+                ...session,
+                allow: deny,
+              });
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              yield* refused(
+                barred.start({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(servers.github.requests(), []);
+
+              expectEqual(servers.secretReads(), 0);
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload,
+              });
+
+              expectSome(servers.github.requests().length);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "return one run and one receipt when two clients race with the same request",
+      /** Both answers are equal, and one row of each kind is stored. */
+      function raceStarts() {
+        return run(
+          Effect.gen(
+            /** Send the same start through two listeners at once. */
+            function* startConcurrently() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const first = yield* listen(session);
+
+              const second = yield* listen(session);
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              const answers = yield* Effect.all(
+                [
+                  first.start({
+                    payload,
+                  }),
+                  second.start({
+                    payload,
+                  }),
+                ],
+                {
+                  concurrency: 2,
+                },
+              );
+
+              expectEqual(answers[1], answers[0]);
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(1));
+            },
+          ),
+        );
+      },
+    );
+
+    test.each([
+      {
+        change: "the issue unchanged",
+        title: "Keep the widget color after a restart",
+      },
+      {
+        change: "the issue edited in between",
+        title: "Another title",
+      },
+    ])(
+      "return the first receipt after a lost answer and a restart with $change",
+      /** The repeated start gets the first receipt and reads no comment again. */
+      function replayStart({ title }) {
+        return run(
+          Effect.gen(
+            /** Start, restart the service and repeat. */
+            function* startAndRepeat() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              const api = yield* listen(session);
+
+              const first = yield* api.start({
+                payload,
+              });
+
+              servers.github.update({
+                title,
+              });
+
+              const read = issueReads(servers, "github");
+
+              expectSome(read);
+
+              const comments = commentReads(servers, "github");
+
+              const restarted = yield* reopen(servers, "github");
+
+              expectEqual(
+                yield* restarted.start({
+                  payload,
+                }),
+                first,
+              );
+
+              // The preparation and the release of the repeat each read the header once.
+              expectEqual(issueReads(servers, "github"), read + 2);
+
+              expectEqual(commentReads(servers, "github"), comments);
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(1));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse the same request with another issue",
+      /** The first issue still replays, and another one conflicts with the stored request. */
+      function refuseOtherIssue() {
+        return run(
+          Effect.gen(
+            /** Reuse the request key for the next number. */
+            function* reuseKey() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              const first = yield* api.start({
+                payload,
+              });
+
+              expectEqual(
+                yield* api.start({
+                  payload,
+                }),
+                first,
+              );
+
+              yield* refused(
+                api.start({
+                  payload: {
+                    ...start,
+                    issue: `${servers.github.alias}#8`,
+                  },
+                }),
+                "Conflict",
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(1));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse the stored receipt to another user and to a user without repository access",
+      /** The owner replays the receipt until the repository access ends. */
+      function guardReceipt() {
+        return run(
+          Effect.gen(
+            /** Repeat the start as another user, then after the access ended. */
+            function* repeatWithoutRight() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              const first = yield* api.start({
+                payload,
+              });
+
+              const other = yield* listen({
+                ...session,
+                actorId: "ACTOR-other",
+              });
+
+              yield* refused(
+                other.start({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(
+                yield* api.start({
+                  payload,
+                }),
+                first,
+              );
+
+              issues.permit(false);
+
+              yield* refused(
+                api.start({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              yield* refused(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                "Forbidden",
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(acrossHosts(unclearReviews))(
+      "block an approval on $host while $doubt",
+      /** The same request passes once a trusted review leaves nothing unclear. */
+      function blockUnclear({ host, reviewer }) {
+        return run(
+          Effect.gen(
+            /** Approve with the doubt, then without it. */
+            function* approveTwice() {
+              const world = yield* openDecisions(host);
+
+              const ticket = yield* startFromSample(world, start);
+
+              const payload = answer(ticket, "approve");
+
+              world.approval.reviewWith(reviewer);
+
+              yield* blockedBySource(
+                world.lead.decide({
+                  payload,
+                }),
+              );
+
+              world.approval.reviewWith(trustedReview);
+
+              const approved = yield* world.lead.decide({
+                payload,
+              });
+
+              expectFields(approved.ticket, firstExecution);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(acrossHosts(issueChanges))(
+      "block decisions on $host after $change and keep the citations",
+      /** Only an approval waits for the captured content. Resume, reject, pause and cancel do not. */
+      function blockChanged({ host, apply }) {
+        return run(
+          Effect.gen(
+            /** Decide on the changed issue, then undo the change and approve. */
+            function* decideOnChangedIssue() {
+              const world = yield* openDecisions(host);
+
+              const { api, lead, servers } = world;
+
+              const first = yield* startFromSample(world, start);
+
+              const second = yield* startFromSample(world, secondStart);
+
+              const third = yield* startFromSample(world, thirdStart);
+
+              const approved = yield* lead.decide({
+                payload: secondApproval(second),
+              });
+
+              const captured = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const approval = answer(first, "approve");
+
+              apply(servers, host);
+
+              yield* blockedBySource(
+                lead.decide({
+                  payload: approval,
+                }),
+              );
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              expectFields(shown, {
+                current: false,
+                version: captured.version,
+              });
+
+              expectEqual(shown.brief.statements, captured.brief.statements);
+
+              const paused = yield* api.control({
+                payload: control(approved.ticket, "pause"),
+              });
+
+              // The plan was approved with the captured text, so the content is not judged again.
+              const resumed = yield* api.control({
+                payload: control(paused.ticket, "resume"),
+              });
+
+              yield* lead.decide({
+                payload: thirdRejection(third),
+              });
+
+              yield* api.control({
+                payload: control(resumed.ticket, "cancel"),
+              });
+
+              restoreIssue(servers, host, originals[host]);
+
+              yield* lead.decide({
+                payload: approval,
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "withhold the source of %s after access ends",
+      /** No answer holds a text of the issue, the row stays and cancel works. */
+      function withholdSource(host) {
+        return run(
+          Effect.gen(
+            /** Read and decide before and after the access ends. */
+            function* loseAccess() {
+              const world = yield* openDecisions(host);
+
+              const { api, lead } = world;
+
+              const first = yield* startFromSample(world, start);
+
+              const second = yield* startFromSample(world, secondStart);
+
+              const approved = yield* lead.decide({
+                payload: secondApproval(second),
+              });
+
+              const paused = yield* api.control({
+                payload: control(approved.ticket, "pause"),
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const texts = [originals[host].title, ...protectedTexts(shown)];
+
+              const approval = answer(first, "approve");
+
+              const resume = control(paused.ticket, "resume");
+
+              world.permit(false);
+
+              yield* withheld(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                texts,
+              );
+
+              yield* withheld(
+                api.issueRuns({
+                  params: {
+                    projectId: start.projectId,
+                  },
+                  query: {
+                    issue: world.issues.reference,
+                  },
+                }),
+                texts,
+              );
+
+              yield* withheld(
+                lead.decide({
+                  payload: approval,
+                }),
+                texts,
+              );
+
+              yield* withheld(
+                api.control({
+                  payload: resume,
+                }),
+                texts,
+              );
+
+              expectEqual(yield* Effect.gen(storedSources), [
+                {
+                  sources: 2,
+                },
+              ]);
+
+              world.permit(true);
+
+              const decided = yield* lead.decide({
+                payload: approval,
+              });
+
+              yield* api.control({
+                payload: resume,
+              });
+
+              world.permit(false);
+
+              yield* api.control({
+                payload: control(decided.ticket, "cancel"),
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "keep decisions on %s waiting while the host does not answer",
+      /** Nothing is stored, a rejection still works and the same requests pass later. */
+      function awaitHost(host) {
+        return run(
+          Effect.gen(
+            /** Decide while the host is silent, then again after it answers. */
+            function* decideDuringOutage() {
+              const world = yield* openDecisions(host);
+
+              const { api, lead, servers } = world;
+
+              const first = yield* startFromSample(world, start);
+
+              const second = yield* startFromSample(world, secondStart);
+
+              const third = yield* startFromSample(world, thirdStart);
+
+              const approved = yield* lead.decide({
+                payload: secondApproval(second),
+              });
+
+              const paused = yield* api.control({
+                payload: control(approved.ticket, "pause"),
+              });
+
+              const approval = answer(first, "approve");
+
+              const resume = control(paused.ticket, "resume");
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              silenceRepository(servers, host);
+
+              yield* refused(
+                lead.decide({
+                  payload: approval,
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* refused(
+                api.control({
+                  payload: resume,
+                }),
+                "ServiceUnavailable",
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              yield* lead.decide({
+                payload: thirdRejection(third),
+              });
+
+              answerRepository(servers, host);
+
+              const decided = yield* lead.decide({
+                payload: approval,
+              });
+
+              expectFields(decided.ticket, firstExecution);
+
+              yield* api.control({
+                payload: resume,
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "send no work to the agent after access to the issue of %s ends",
+      /** A refused or unanswered check leaves the run ready. A passed check lets it open. */
+      function guardHandoff(host) {
+        return run(
+          Effect.gen(
+            /** Step approved runs without access, with it and with a silent host. */
+            function* stepApproved() {
+              const world = yield* approveTwoRuns(host);
+
+              const { session, servers, issues, first, second } = world;
+
+              issues.permit(false);
+
+              yield* blocked(stepGuided(session.guided, first), "Denied");
+
+              expectEqual(yield* phaseOf(session, first), "ready");
+
+              issues.permit(true);
+
+              yield* stepGuided(session.guided, first);
+
+              expectEqual(yield* phaseOf(session, first), "open");
+
+              servers[host].answer(routes[host].repository(samplePath), {
+                status: 503,
+                headers: {},
+                body: {},
+              });
+
+              yield* blocked(stepGuided(session.guided, second), "Uncertain");
+
+              expectEqual(yield* phaseOf(session, second), "ready");
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "stop an open run of %s after access to the issue ends",
+      /** No session opens and no prompt is sent without access. Observation goes on. */
+      function guardOpenRun(host) {
+        return run(
+          Effect.gen(
+            /** Withdraw the access before opening, before sending and after the prompt. */
+            function* stepWithoutAccess() {
+              const { session, issues, runtime, ticket } = yield* approveCountedRun(host);
+
+              const opening = yield* stepGuided(session.guided, ticket);
+
+              expectEqual(yield* phaseOf(session, opening), "open");
+
+              issues.permit(false);
+
+              yield* blocked(stepGuided(session.guided, opening), "Denied");
+
+              expectEqual(yield* phaseOf(session, opening), "open");
+
+              expectEqual(runtime.sessions(), 0);
+
+              issues.permit(true);
+
+              const sending = yield* stepGuided(session.guided, opening);
+
+              expectEqual(yield* phaseOf(session, sending), "send");
+
+              expectEqual(runtime.sessions(), 1);
+
+              issues.permit(false);
+
+              yield* blocked(stepGuided(session.guided, sending), "Denied");
+
+              expectEqual(yield* phaseOf(session, sending), "send");
+
+              expectEqual(runtime.prompts(), 0);
+
+              issues.permit(true);
+
+              const observing = yield* stepGuided(session.guided, sending);
+
+              expectEqual(yield* phaseOf(session, observing), "observe");
+
+              expectEqual(runtime.prompts(), 1);
+
+              issues.permit(false);
+
+              // The prompt is already sent, so reading its outcome hands no work to the agent.
+              const observed = yield* stepGuided(session.guided, observing);
+
+              expectEqual(yield* phaseOf(session, observed), "capture");
+
+              expectEqual(runtime.prompts(), 1);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "ask the host of %s only with GET over the whole flow of a run",
+      /** Capture, decisions, a step and both reads change nothing on the host. */
+      function onlyRead(host) {
+        return run(
+          Effect.gen(
+            /** Drive one run from its start to its cancellation. */
+            function* driveRun() {
+              const { api, session, servers, issues, first } = yield* approveTwoRuns(host);
+
+              const opened = yield* stepGuided(session.guided, first);
+
+              yield* api.runSource({
+                params: firstExecution,
+              });
+
+              yield* api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.control({
+                payload: control(opened, "cancel"),
+              });
+
+              expectSome(servers[host].requests().length);
+
+              expectOnlyReads(servers[host].requests());
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "record who read the issue of a run on %s without its text",
+      /** Allowed and denied reads are both in the audit. */
+      function auditReads(host) {
+        return run(
+          Effect.gen(
+            /** Read with access, then without it. */
+            function* readTwice() {
+              const { session, issues } = yield* openIssueSession(host);
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const reads = [
+                api.runSource({
+                  params: firstExecution,
+                }),
+                api.issueRuns({
+                  params: {
+                    projectId: start.projectId,
+                  },
+                  query: {
+                    issue: issues.reference,
+                  },
+                }),
+              ] as const;
+
+              const shown = yield* reads[0];
+
+              yield* reads[1];
+
+              issues.permit(false);
+
+              yield* refused(reads[0], "Forbidden");
+
+              yield* refused(reads[1], "Forbidden");
+
+              const records = yield* Effect.gen(issueReadAudit);
+
+              expectBothDecisions(records, "read.runSource");
+
+              expectBothDecisions(records, "read.issueRuns");
+
+              const sql = yield* SqlClient.SqlClient;
+
+              // The rows hold a bigint, which only the database can write as JSON.
+              const written = yield* sql`
+                select to_jsonb(entry) as entry from tessera_audit entry`;
+
+              expectSome(written.length);
+
+              expectWithout(written, [originals[host].title, ...protectedTexts(shown)]);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "withhold the source of %s after the session loses its read grant",
+      /** The host of the issue is not asked at all. */
+      function guardGrant(host) {
+        return run(
+          Effect.gen(
+            /** Read with the grant, then without it. */
+            function* loseGrant() {
+              const { servers, session, issues } = yield* openIssueSession(host);
+
+              const grant = sessionGrant();
+
+              const api = yield* listen({
+                ...session,
+                allow: grant.allow,
+              });
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const asked = servers[host].requests().length;
+
+              grant.revoke();
+
+              yield* refused(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                "Forbidden",
+              );
+
+              yield* refused(
+                api.issueRuns({
+                  params: {
+                    projectId: start.projectId,
+                  },
+                  query: {
+                    issue: issues.reference,
+                  },
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(servers[host].requests().length, asked);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse an approval whose grant returns only after the check of the issue",
+      /** A late grant does not let an approval pass without a judgement of the issue. */
+      function guardLateApproval() {
+        return run(
+          Effect.gen(
+            /** Approve with a late grant, then again with the grant. */
+            function* approveLate() {
+              const world = yield* openDecisions("github");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const late = yield* listen(lateGrant(world.approving));
+
+              const payload = answer(ticket, "approve");
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              editTitle(world.servers, "github");
+
+              yield* refused(
+                late.decide({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              const waiting = yield* world.api.status({
+                params: firstExecution,
+              });
+
+              expectFields(waiting, {
+                phase: "waiting",
+              });
+
+              yield* blockedBySource(
+                late.decide({
+                  payload,
+                }),
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse a resumption whose grant returns only after the check of the issue",
+      /** A late grant does not let a resumption pass without a check of the access. */
+      function guardLateResume() {
+        return run(
+          Effect.gen(
+            /** Resume with a late grant and no access, then with both. */
+            function* resumeLate() {
+              const world = yield* openDecisions("github");
+
+              const first = yield* startFromSample(world, start);
+
+              const approved = yield* world.lead.decide({
+                payload: answer(first, "approve"),
+              });
+
+              const paused = yield* world.api.control({
+                payload: control(approved.ticket, "pause"),
+              });
+
+              const late = yield* listen(lateGrant(world.session));
+
+              const payload = control(paused.ticket, "resume");
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              world.permit(false);
+
+              yield* refused(
+                late.control({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              const stillPaused = yield* world.api.status({
+                params: firstExecution,
+              });
+
+              expectFields(stillPaused, {
+                phase: "paused",
+              });
+
+              world.permit(true);
+
+              const resumed = yield* late.control({
+                payload,
+              });
+
+              expectFields(resumed.ticket, firstExecution);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse an approval when the stored issue is not the judged one",
+      /** The transaction compares the stored version with the judged one. */
+      function guardReplacedIssue() {
+        return run(
+          Effect.gen(
+            /** Approve while the row is replaced, then again with the replaced row. */
+            function* approveReplaced() {
+              const world = yield* openDecisions("github");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const sql = yield* SqlClient.SqlClient;
+
+              const replacing = yield* listen(
+                replacingAfterRecheck(world.approving, sql, firstExecution),
+              );
+
+              const payload = answer(ticket, "approve");
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              yield* refused(
+                replacing.decide({
+                  payload,
+                }),
+                "ServiceUnavailable",
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              yield* blockedBySource(
+                world.lead.decide({
+                  payload,
+                }),
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "name the issue and its version in the plan of %s",
+      /** The plan tells the approver which issue it rests on, without reading any text of it. */
+      function showPlanIssue(host) {
+        return run(
+          Effect.gen(
+            /** Read the plan with a review, without one and of a start without an issue. */
+            function* readPlans() {
+              const { servers, session, issues } = yield* openIssueSession(host);
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const texts = [originals[host].title, ...protectedTexts(shown)];
+
+              const asked = commentReads(servers, host);
+
+              const identity = {
+                installation: shown.issue.installation,
+                repositoryId: shown.issue.repositoryId,
+                number: shown.issue.number,
+                version: shown.version,
+              };
+
+              const reviewed = yield* api.plan({
+                params: firstExecution,
+              });
+
+              expectEqual(issueOfPlan(reviewed), {
+                ...identity,
+                ready: true,
+              });
+
+              expectWithout(reviewed, texts);
+
+              issues.reviewWith(noReview);
+
+              const unreviewed = yield* api.plan({
+                params: firstExecution,
+              });
+
+              expectEqual(issueOfPlan(unreviewed), {
+                ...identity,
+                ready: false,
+              });
+
+              expectEqual(commentReads(servers, host), asked);
+
+              yield* api.start({
+                payload: secondStart,
+              });
+
+              const plain = yield* api.plan({
+                params: {
+                  projectId: secondStart.projectId,
+                  runId: secondStart.runId,
+                  executionId: secondStart.executionId,
+                },
+              });
+
+              expectNoIssue(plain);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "withhold the source when the access ends while the read is recorded",
+      /** The access is checked again after the audit of an allowed read. */
+      function guardAuditedRead() {
+        return run(
+          Effect.gen(
+            /** Read with access, then end it inside the last read question. */
+            function* loseDuringAudit() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              /** End the repository access of the reader. */
+              function endAccess() {
+                issues.permit(false);
+              }
+
+              const reader = endingAtRead(session, endAccess);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const read = api.runSource({
+                params: firstExecution,
+              });
+
+              const shown = yield* read;
+
+              const texts = [originals.github.title, ...protectedTexts(shown)];
+
+              reader.arm(3);
+
+              yield* withheld(read, texts);
+
+              expectEqual(yield* auditedReads("read.runSource"), refusedAfterAudit("forbidden"));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "ask no host about an issue for an approver without the role",
+      /** The role is known before the host of the issue can answer anything. */
+      function guardRole() {
+        return run(
+          Effect.gen(
+            /** Approve at a silent host without the role, then with it. */
+            function* approveWithoutRole() {
+              const world = yield* openDecisions("github");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const auditor = yield* listen(withoutDecidingRole(world.approving));
+
+              const payload = answer(ticket, "approve");
+
+              silenceRepository(world.servers, "github");
+
+              const asked = world.servers.github.requests().length;
+
+              yield* refused(
+                auditor.decide({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(world.servers.github.requests().length, asked);
+
+              yield* refused(
+                world.lead.decide({
+                  payload,
+                }),
+                "ServiceUnavailable",
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "answer an unknown alias like a repository without access",
+      /** Neither answer tells which aliases are configured. */
+      function hideAliases() {
+        return run(
+          Effect.gen(
+            /** Start with an unknown alias, then without access, then with it. */
+            function* compareAnswers() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              const unknown = yield* Effect.result(
+                api.start({
+                  payload: {
+                    ...start,
+                    issue: unknownReference,
+                  },
+                }),
+              );
+
+              const known = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              issues.permit(false);
+
+              const barred = yield* Effect.result(
+                api.start({
+                  payload: known,
+                }),
+              );
+
+              expectRefused(barred, "Forbidden");
+
+              expectEqual(unknown, barred);
+
+              issues.permit(true);
+
+              yield* api.start({
+                payload: known,
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "record one refusal when access to the issue of %s ends before a step",
+      /** Only a refused handoff is in the audit, and its record holds no text of the issue. */
+      function auditHandoff(host) {
+        return run(
+          Effect.gen(
+            /** Step without access, with it and with a silent host. */
+            function* stepAndAudit() {
+              const { api, session, servers, issues, first, second } = yield* approveTwoRuns(host);
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const texts = [originals[host].title, ...protectedTexts(shown)];
+
+              const grant = yield* grantOf(session, first);
+
+              issues.permit(false);
+
+              yield* blocked(stepGuided(session.guided, first), "Denied");
+
+              const records = yield* Effect.gen(handoffRecords);
+
+              expectFields(records, refusedHandoff);
+
+              expectHandoffIdentity(records, grant);
+
+              expectWithout(records, texts);
+
+              issues.permit(true);
+
+              yield* stepGuided(session.guided, first);
+
+              expectEqual(yield* Effect.gen(handoffRecords), records);
+
+              silenceRepository(servers, host);
+
+              yield* blocked(stepGuided(session.guided, second), "Uncertain");
+
+              expectEqual(yield* Effect.gen(handoffRecords), records);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "stop a run whose stored issue was removed",
+      /** Without its source a run is neither shown nor advanced, but it can be cancelled. */
+      function guardRemovedSource() {
+        return run(
+          Effect.gen(
+            /** Remove the stored issues, then decide, read, step and cancel. */
+            function* removeSources() {
+              const world = yield* openDecisions("github");
+
+              const { session, lead } = world;
+
+              const api = yield* listen(committedSession(session));
+
+              const committed = {
+                ...world,
+                api,
+              };
+
+              const first = yield* startFromSample(committed, start);
+
+              const second = yield* startFromSample(committed, secondStart);
+
+              const third = yield* startFromSample(committed, thirdStart);
+
+              const plain = yield* api.start({
+                payload: plainStart,
+              });
+
+              const approved = yield* lead.decide({
+                payload: secondApproval(second),
+              });
+
+              const other = yield* lead.decide({
+                payload: approvalUnder(third, "REQUEST-answer-third"),
+              });
+
+              const paused = yield* api.control({
+                payload: control(other.ticket, "pause"),
+              });
+
+              const sql = yield* SqlClient.SqlClient;
+
+              yield* sql`delete from tessera_run_sources`;
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              yield* refused(
+                lead.decide({
+                  payload: answer(first, "approve"),
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* refused(
+                api.control({
+                  payload: control(paused.ticket, "resume"),
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* refused(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* blocked(stepGuided(session.guided, approved.ticket), "Uncertain");
+
+              expectEqual(yield* phaseOf(session, approved.ticket), "ready");
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              yield* api.control({
+                payload: control(paused.ticket, "cancel"),
+              });
+
+              yield* lead.decide({
+                payload: approvalUnder(plain.ticket, "REQUEST-answer-plain"),
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "withhold a repeated receipt when the task grant ends during the last check of the issue",
+      /** The task grant is the last thing that is asked before the release. */
+      function guardRepeatedReceipt() {
+        return run(
+          Effect.gen(
+            /** Repeat a start, then repeat it while the task grant ends. */
+            function* repeatDuringWithdrawal() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const world = withdrawingTask(session, start.taskId);
+
+              const api = yield* listen(world.session);
+
+              const request = api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const first = yield* request;
+
+              expectEqual(yield* request, first);
+
+              world.arm();
+
+              yield* refused(request, "Forbidden");
+
+              expectEqual(world.hasWithdrawn(), true);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hidings)(
+      "withhold a run from an issue that became a confidential $object",
+      /** No text is shown and no work goes on, but the run can be cancelled. */
+      function guardConfidential({ hidden, open }) {
+        return run(
+          Effect.gen(
+            /** Read and decide while the issue is confidential, then while it is open. */
+            function* hideIssue() {
+              const world = yield* openDecisions("gitlab");
+
+              const { api, lead, servers } = world;
+
+              const first = yield* startFromSample(world, start);
+
+              const second = yield* startFromSample(world, secondStart);
+
+              const approved = yield* lead.decide({
+                payload: secondApproval(second),
+              });
+
+              const paused = yield* api.control({
+                payload: control(approved.ticket, "pause"),
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const texts = [originals.gitlab.title, ...protectedTexts(shown)];
+
+              const approval = answer(first, "approve");
+
+              const stored = yield* Effect.gen(storedCounts);
+
+              servers.gitlab.update(hidden);
+
+              yield* withheld(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                texts,
+              );
+
+              const barred = yield* api.plan({
+                params: firstExecution,
+              });
+
+              expectEqual(issueOfPlan(barred), "withheld");
+
+              yield* withheld(
+                lead.decide({
+                  payload: approval,
+                }),
+                texts,
+              );
+
+              yield* withheld(
+                api.control({
+                  payload: control(paused.ticket, "resume"),
+                }),
+                texts,
+              );
+
+              expectEqual(yield* Effect.gen(storedCounts), stored);
+
+              yield* api.control({
+                payload: control(paused.ticket, "cancel"),
+              });
+
+              servers.gitlab.update(open);
+
+              const reopened = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              expectEqual(reopened.brief.statements, shown.brief.statements);
+
+              const decided = yield* lead.decide({
+                payload: approval,
+              });
+
+              expectFields(decided.ticket, firstExecution);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hidings)(
+      "send no work to the agent after the issue became a confidential $object",
+      /** The refused handoff is in the audit, and the open issue lets the step go on. */
+      function guardConfidentialHandoff({ hidden, open }) {
+        return run(
+          Effect.gen(
+            /** Step while the issue is confidential, then while it is open. */
+            function* stepHidden() {
+              const { session, servers, first } = yield* approveTwoRuns("gitlab");
+
+              const grant = yield* grantOf(session, first);
+
+              servers.gitlab.update(hidden);
+
+              yield* blocked(stepGuided(session.guided, first), "Denied");
+
+              expectEqual(yield* phaseOf(session, first), "ready");
+
+              const records = yield* Effect.gen(handoffRecords);
+
+              expectFields(records, refusedHandoff);
+
+              expectHandoffIdentity(records, grant);
+
+              servers.gitlab.update(open);
+
+              yield* stepGuided(session.guided, first);
+
+              expectEqual(yield* phaseOf(session, first), "open");
+
+              expectEqual(yield* Effect.gen(handoffRecords), records);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "withhold the issue of a plan from a reader without repository access on %s",
+      /** The plan names the issue only while the host confirms the access of the reader. */
+      function guardPlanIssue(host) {
+        return run(
+          Effect.gen(
+            /** Read the plan without access, with a silent host and without an issue source. */
+            function* readWithoutAccess() {
+              const { servers, session, issues } = yield* openIssueSession(host);
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const source = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const read = api.plan({
+                params: firstExecution,
+              });
+
+              const shown = yield* read;
+
+              expectFields(issueOfPlan(shown), {
+                repositoryId: source.issue.repositoryId,
+                version: source.version,
+              });
+
+              const hidden = {
+                ...shown,
+                issue: "withheld",
+              };
+
+              issues.permit(false);
+
+              const barred = yield* read;
+
+              expectEqual(barred, hidden);
+
+              expectWithoutValue(barred, source.issue.repositoryId);
+
+              expectWithoutValue(barred, source.version);
+
+              issues.permit(true);
+
+              silenceRepository(servers, host);
+
+              expectEqual(yield* read, hidden);
+
+              answerRepository(servers, host);
+
+              issues.disconnect();
+
+              expectEqual(yield* read, hidden);
+
+              issues.connect();
+
+              expectEqual(yield* read, shown);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "withhold the issue of a plan when the access ends while the read is recorded",
+      /** The access is asked after the audit of the plan. */
+      function guardAuditedPlan() {
+        return run(
+          Effect.gen(
+            /** Read with access, then end it inside the question that follows the audit. */
+            function* loseDuringPlanAudit() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              /** End the repository access of the reader. */
+              function endAccess() {
+                issues.permit(false);
+              }
+
+              const reader = endingAtRead(session, endAccess);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const read = api.plan({
+                params: firstExecution,
+              });
+
+              const shown = yield* read;
+
+              // A plan asks while it loads, after its load and after its audit.
+              reader.arm(3);
+
+              expectEqual(yield* read, {
+                ...shown,
+                issue: "withheld",
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse the whole plan when the read grant ends while the host confirms the issue",
+      /** A lost read grant releases nothing of the plan, unlike a lost access to the issue. */
+      function guardPlanGrant() {
+        return run(
+          Effect.gen(
+            /** Read with the grant, then end it inside the question that follows the host. */
+            function* loseDuringConfirmation() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              const grant = endableRead(session);
+
+              const reader = endingAtRead(grant.session, grant.end);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const read = api.plan({
+                params: firstExecution,
+              });
+
+              const shown = yield* read;
+
+              expectFields(issueOfPlan(shown), {
+                ready: true,
+              });
+
+              const asked = issueReads(servers, "github");
+
+              // A plan asks while it loads, after its load, after its audit and after the host.
+              reader.arm(4);
+
+              yield* refused(read, "Forbidden");
+
+              // The one request shows that the grant ended after the host was asked.
+              expectEqual(issueReads(servers, "github"), asked + 1);
+
+              expectEqual(yield* auditedReads("read.plan"), refusedAfterAudit("forbidden"));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "answer a restricted issue like a missing one",
+      /** No failure tells whether a number names a hidden issue. */
+      function hideRestricted() {
+        return run(
+          Effect.gen(
+            /** Start from two restricted issues and a missing one, then from the open one. */
+            function* compareRestricted() {
+              const { servers, session, issues } = yield* openIssueSession("gitlab");
+
+              const api = yield* listen(session);
+
+              const request = api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              servers.gitlab.update({
+                confidential: true,
+              });
+
+              const confidential = yield* Effect.result(request);
+
+              servers.gitlab.update({
+                confidential: false,
+                comments: [
+                  {
+                    ...plainComment(8101, "A note for members."),
+                    internal: true,
+                  },
+                ],
+              });
+
+              const internal = yield* Effect.result(request);
+
+              servers.gitlab.update({
+                comments: originals.gitlab.comments,
+              });
+
+              servers.gitlab.answer(issueRoutes.gitlab.issue, {
+                status: 404,
+                headers: {},
+                body: {},
+              });
+
+              const absent = yield* Effect.result(request);
+
+              expectRefused(absent, "ServiceUnavailable");
+
+              expectEqual(confidential, absent);
+
+              expectEqual(internal, absent);
+
+              servers.gitlab.answer(issueRoutes.gitlab.issue, success(servers.gitlab.issueBody()));
+
+              yield* request;
+
+              expectEqual(yield* Effect.gen(storedCounts), starts(1));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "ask no host about an issue for a caller without the grant on the task",
+      /** The grant on the task is known before the host of the issue can answer anything. */
+      function guardTaskGrant() {
+        return run(
+          Effect.gen(
+            /** Start without the task grant, with it and again without it. */
+            function* startWithoutTask() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              const payload = {
+                ...start,
+                issue: issues.reference,
+              };
+
+              const barred = yield* listen(withoutTaskGrant(session, start.taskId));
+
+              yield* refused(
+                barred.start({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(servers.github.requests(), []);
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload,
+              });
+
+              const asked = servers.github.requests().length;
+
+              expectSome(asked);
+
+              yield* refused(
+                barred.start({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(servers.github.requests().length, asked);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "withhold the runs of an issue when the access ends while the read is recorded",
+      /** The access is checked again after the audit of an allowed list. */
+      function guardAuditedList() {
+        return run(
+          Effect.gen(
+            /** List with access, then end it inside the question that follows the audit. */
+            function* loseDuringListAudit() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              /** End the repository access of the reader. */
+              function endAccess() {
+                issues.permit(false);
+              }
+
+              const reader = endingDuringList(session, endAccess);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start)]);
+
+              reader.arm();
+
+              yield* refused(list, "Forbidden");
+
+              expectEqual(yield* auditedReads("read.issueRuns"), refusedAfterAudit("forbidden"));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "withhold the runs of an issue when its host falls silent while the read is recorded",
+      /** A check without an answer releases no list, and the audit calls it unavailable. */
+      function guardSilentList() {
+        return run(
+          Effect.gen(
+            /** List, then silence the repository inside the question that follows the audit. */
+            function* silenceDuringListAudit() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              /** Let the host answer every later check of the repository with a server error. */
+              function silence() {
+                silenceRepository(servers, "github");
+              }
+
+              const reader = endingDuringList(session, silence);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start)]);
+
+              reader.arm();
+
+              yield* refused(list, "ServiceUnavailable");
+
+              expectEqual(yield* auditedReads("read.issueRuns"), refusedAfterAudit("unavailable"));
+
+              answerRepository(servers, "github");
+
+              const recovered = yield* list;
+
+              expectEqual(recovered.runs, [listed(start)]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse decisions and handoffs after the alias left the configuration",
+      /** An alias that is gone is an ended access, and it is audited like one. */
+      function guardRemovedAlias() {
+        return run(
+          Effect.gen(
+            /** Decide and step without the alias, then with it again. */
+            function* loseAlias() {
+              const world = yield* approveTwoRuns("github");
+
+              const { api, lead, session, first, second } = world;
+
+              const third = yield* startFromSample(world, thirdStart);
+
+              const paused = yield* api.control({
+                payload: control(second, "pause"),
+              });
+
+              const approval = approvalUnder(third, "REQUEST-answer-third");
+
+              const resume = control(paused.ticket, "resume");
+
+              const grant = yield* grantOf(session, first);
+
+              forgetAlias(world, "github");
+
+              yield* refused(
+                lead.decide({
+                  payload: approval,
+                }),
+                "Forbidden",
+              );
+
+              yield* refused(
+                api.control({
+                  payload: resume,
+                }),
+                "Forbidden",
+              );
+
+              expectFields(yield* newestAudit(approval.requestId), [
+                {
+                  result: "denied",
+                },
+              ]);
+
+              expectFields(yield* newestAudit(resume.requestId), [
+                {
+                  result: "denied",
+                },
+              ]);
+
+              yield* blocked(stepGuided(session.guided, first), "Denied");
+
+              const records = yield* Effect.gen(handoffRecords);
+
+              expectFields(records, refusedHandoff);
+
+              expectHandoffIdentity(records, grant);
+
+              world.issues.connect();
+
+              world.approval.connect();
+
+              yield* lead.decide({
+                payload: approval,
+              });
+
+              yield* api.control({
+                payload: resume,
+              });
+
+              yield* stepGuided(session.guided, first);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each([
+      {
+        grant: "is missing",
+        questions: 0,
+      },
+      {
+        grant: "ends after the list was loaded",
+        questions: 1,
+      },
+    ])(
+      "leave out a run whose status grant $grant",
+      /** The list needs the grant of the session on the status, asked again at the end. */
+      function guardStatusGrant({ questions }) {
+        return run(
+          Effect.gen(
+            /** List two runs with the grant, then without it for the second one. */
+            function* loseStatus() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const reader = refusingStatus(session, secondStart.executionId);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.start({
+                payload: {
+                  ...secondStart,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start), listed(secondStart)]);
+
+              reader.endAfter(questions);
+
+              const filtered = yield* list;
+
+              expectEqual(filtered.runs, [listed(start)]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "answer a discussion with unread comments as unavailable on gitlab",
+      /** An unread comment can be internal, so no text is shown and no approval is judged. */
+      function guardUnreadComments() {
+        return run(
+          Effect.gen(
+            /** Read the current source, then read and approve after the discussion grew. */
+            function* growDiscussion() {
+              const world = yield* openDecisions("gitlab");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const read = world.api.runSource({
+                params: firstExecution,
+              });
+
+              expectFields(yield* read, {
+                current: true,
+              });
+
+              world.servers.gitlab.update({
+                comments: [
+                  ...fillerComments(200),
+                  {
+                    ...plainComment(9500, "A note for members."),
+                    internal: true,
+                  },
+                ],
+              });
+
+              yield* refused(read, "ServiceUnavailable");
+
+              yield* refused(
+                world.lead.decide({
+                  payload: answer(ticket, "approve"),
+                }),
+                "ServiceUnavailable",
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "record the approved content version and refuse a replaced record",
+      /** Only an approval names a version, and a later record must match it. */
+      function guardApprovedVersion() {
+        return run(
+          Effect.gen(
+            /** Approve and pause, replace the records, then read, resume and step. */
+            function* replaceApproved() {
+              const world = yield* approveTwoRuns("github");
+
+              const { api, session, first, second } = world;
+
+              const pause = control(second, "pause");
+
+              const paused = yield* api.control({
+                payload: pause,
+              });
+
+              const secondExecution = {
+                ...firstExecution,
+                runId: secondStart.runId,
+                executionId: secondStart.executionId,
+              };
+
+              const shown = yield* api.runSource({
+                params: secondExecution,
+              });
+
+              expectEqual(yield* recordedVersion("REQUEST-answer-second"), [
+                {
+                  content_version: shown.version,
+                },
+              ]);
+
+              expectEqual(yield* recordedVersion(start.requestId), [
+                {
+                  content_version: null,
+                },
+              ]);
+
+              expectEqual(yield* recordedVersion(pause.requestId), [
+                {
+                  content_version: null,
+                },
+              ]);
+
+              yield* replaceStoredIssue(secondExecution);
+
+              yield* replaceStoredIssue(firstExecution);
+
+              yield* refused(
+                api.runSource({
+                  params: secondExecution,
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* refused(
+                api.control({
+                  payload: control(paused.ticket, "resume"),
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* blocked(stepGuided(session.guided, first), "Uncertain");
+
+              yield* startFromSample(world, thirdStart);
+
+              const thirdExecution = {
+                ...firstExecution,
+                runId: thirdStart.runId,
+                executionId: thirdStart.executionId,
+              };
+
+              yield* replaceStoredIssue(thirdExecution);
+
+              yield* api.runSource({
+                params: thirdExecution,
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "name the cause of a conflict in the audit",
+      /** A conflict about the issue differs from a conflict about the version. */
+      function auditConflicts() {
+        return run(
+          Effect.gen(
+            /** Approve a changed issue, then approve it restored and answer a stale plan. */
+            function* causeConflicts() {
+              const world = yield* openDecisions("github");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const payload = answer(ticket, "approve");
+
+              editTitle(world.servers, "github");
+
+              yield* blockedBySource(
+                world.lead.decide({
+                  payload,
+                }),
+              );
+
+              expectFields(yield* newestAudit(payload.requestId), [
+                {
+                  event: "source",
+                },
+              ]);
+
+              restoreIssue(world.servers, "github", originals.github);
+
+              yield* world.lead.decide({
+                payload,
+              });
+
+              const stale = approvalUnder(ticket, "REQUEST-answer-stale");
+
+              yield* refused(
+                world.lead.decide({
+                  payload: stale,
+                }),
+                "Conflict",
+              );
+
+              expectFields(yield* newestAudit(stale.requestId), [
+                {
+                  event: "conflict",
+                },
+              ]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse a list whose reference names another issue after the audit",
+      /** The released list must belong to the target that is confirmed last. */
+      function guardMovedTarget() {
+        return run(
+          Effect.gen(
+            /** List with two equal answers of the source, then with two different ones. */
+            function* moveTarget() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const reader = movingTarget(session);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start)]);
+
+              reader.arm();
+
+              yield* refused(list, "ServiceUnavailable");
+
+              expectEqual(yield* auditedReads("read.issueRuns"), refusedAfterAudit("unavailable"));
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "leave out a run that is hidden while the list is recorded",
+      /** Each run is asked about again after the list was loaded. */
+      function guardHiddenRun() {
+        return run(
+          Effect.gen(
+            /** List two runs, then hide the second one after the list was loaded. */
+            function* hideDuringList() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const hider = hidingSession(session, secondStart.executionId);
+
+              /** Hide the second run from the reader. */
+              function hideSecond() {
+                hider.setHidden(true);
+              }
+
+              // Loading asks about both runs, so the third question comes after it.
+              const reader = endingAtRead(hider.session, hideSecond);
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              yield* api.start({
+                payload: {
+                  ...secondStart,
+                  issue: issues.reference,
+                },
+              });
+
+              const list = api.issueRuns({
+                params: {
+                  projectId: start.projectId,
+                },
+                query: {
+                  issue: issues.reference,
+                },
+              });
+
+              const complete = yield* list;
+
+              expectEqual(complete.runs, [listed(start), listed(secondStart)]);
+
+              reader.arm(3);
+
+              const filtered = yield* list;
+
+              expectEqual(filtered.runs, [listed(start)]);
+            },
+          ),
+        );
+      },
+    );
+  },
+);

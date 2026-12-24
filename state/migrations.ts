@@ -154,6 +154,38 @@ function* createHostOperationTable() {
 
 const hostOperations = Effect.gen(createHostOperationTable);
 
+/**
+ * Create the table of captured issues, index the client commands by their execution and let an
+ * approval record the content version that it accepted.
+ */
+function* createRunSourceTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // The source is kept as bytes, because jsonb refuses a NUL character that an issue can contain.
+  yield* sql`create table tessera_run_sources(
+    project_id text, run_id text, execution_id text,
+    actor_id text not null, request_id text not null, profile text not null,
+    installation text not null, repository_id text not null, issue_id text not null,
+    issue_number bigint not null check(issue_number>0),
+    content_version text not null, source bytea not null, source_digest text not null,
+    created_at timestamptz not null default clock_timestamp(),
+    primary key(project_id,run_id,execution_id),
+    foreign key(project_id,run_id,execution_id) references tessera_executions)`;
+
+  yield* sql`create index tessera_run_sources_issue
+    on tessera_run_sources(project_id,installation,repository_id,issue_number)`;
+
+  // A run without a source is asked for its start, which the key of this table does not find.
+  yield* sql`create index tessera_client_commands_execution
+    on tessera_client_commands(project_id,run_id,execution_id)`;
+
+  // An approval names the content that it accepted, so that a source replaced later is noticed.
+  // Every other command and every earlier one has no version.
+  yield* sql`alter table tessera_client_commands add column content_version text`;
+}
+
+const runSources = Effect.gen(createRunSourceTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -203,11 +235,22 @@ export const beforeHostOperations = run({
   loader: Migrator.fromRecord(withImports),
 });
 
+const withHostOperations = {
+  ...withImports,
+  "007_host_operations": hostOperations,
+};
+
+/** Restore the last schema without the sources of runs for upgrade tests. */
+export const beforeRunSources = run({
+  table,
+  loader: Migrator.fromRecord(withHostOperations),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withImports,
-    "007_host_operations": hostOperations,
+    ...withHostOperations,
+    "008_run_sources": runSources,
   }),
 });

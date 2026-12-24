@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Data, Effect, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import { Ticket } from "../core/guided.ts";
+import { type Key, Ticket } from "../core/guided.ts";
 import { type Command, DomainEvent } from "../core/vocabulary.ts";
 import type { Approval } from "../policies/approval.ts";
 
@@ -107,6 +107,35 @@ export const denyCommand = Effect.fn(function* (
   return false as const;
 });
 
+/** Name the handoff of one execution together with its grant. */
+type Handoff = Key & {
+  /** Name the actor who started the run, whose access to its issue counts. */
+  readonly actorId: string;
+
+  /** Name the operation that the run was granted. */
+  readonly operationId: string;
+};
+
+/**
+ * Record that a step hands no work to the agent, because the access to the issue of the run ended.
+ * Call it outside of any transaction that the refusal rolls back. A step has no request key, so the
+ * row gets its own audit ID.
+ */
+export const denyHandoff = Effect.fn(function* (handoff: Handoff) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, runId, executionId, actorId, operationId } = handoff;
+
+  const requestId = `REQUEST-${randomUUID()}`;
+
+  const target = `${runId}:${executionId}`;
+
+  yield* sql`insert into tessera_audit(
+ project_id,request_id,actor_id,action,target,policy,event,result,reason,operation_id)
+ values(${projectId},${requestId},${actorId},'execution.handoff',${target},'redacted',
+ 'handoff','denied','forbidden',${operationId})`;
+});
+
 /** Record a command grant or the right to see a prior outcome or conflict. */
 export const auditCommandGrant = Effect.fn(function* (
   { projectId, actorId, requestId }: Identity,
@@ -116,8 +145,10 @@ export const auditCommandGrant = Effect.fn(function* (
   disclosure?:
     /** The audit records permission to disclose a previous command's outcome. */
     | "replay"
-    /** The audit records permission to disclose a conflict with a prior request. */
-    | "conflict",
+    /** The audit records permission to disclose a conflict with a prior request or the version. */
+    | "conflict"
+    /** The audit records permission to disclose a conflict about the issue of the run. */
+    | "source",
 ) {
   const sql = yield* SqlClient.SqlClient;
 
@@ -150,7 +181,11 @@ export const auditRead = Effect.fn(function* (
     /** The caller requests access to an artifact. */
     | "artifact"
     /** The caller asks how far execution has progressed. */
-    | "progress",
+    | "progress"
+    /** The caller asks which runs started from an issue. */
+    | "issueRuns"
+    /** The caller requests the captured issue of an execution. */
+    | "runSource",
   target: string,
   reason:
     /** The audit records an allowed read with its target and policy. */
@@ -296,12 +331,14 @@ export const priorCommand = Effect.fn(function* (
   return clientRecord(prior, digest, ticket);
 });
 
-/** A command outcome pairs an execution ticket with its denial status. */
+/** A command outcome pairs an execution ticket with its denial status and the accepted content. */
 type Outcome = {
   /** The ticket identifies the run and execution for the command receipt. */
   ticket: Ticket;
   /** A denial prevents the caller from receiving the stored ticket. */
   denied: boolean;
+  /** An accepted approval names the content version of the issue. Every other command has null. */
+  contentVersion: string | null;
 };
 
 /** A conflict signals incompatible request key reuse or a version mismatch. */
@@ -323,17 +360,17 @@ type Decision =
   /** Execution returns nothing and creates no client receipt. */
   | undefined;
 
-/** Store the command, digest, ticket, and denial status under the scoped request key. */
+/** Store the command, digest, ticket, denial status and accepted content under the request key. */
 const remember = Effect.fn(function* (input: Identity, digest: string, outcome: Outcome) {
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, actorId, requestId } = input;
-  const { ticket, denied } = outcome;
+  const { ticket, denied, contentVersion } = outcome;
 
   yield* sql`insert into tessera_client_commands(
- project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied)
+ project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,content_version)
  values(${projectId},${actorId},${requestId},${digest},${ticket.runId},${ticket.executionId},
- ${JSON.stringify(input)}::jsonb,${JSON.stringify(ticket)}::jsonb,${denied})`;
+ ${JSON.stringify(input)}::jsonb,${JSON.stringify(ticket)}::jsonb,${denied},${contentVersion})`;
 });
 
 /** Database work requires a SQL client and can return a value or fail. */

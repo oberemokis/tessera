@@ -189,5 +189,36 @@ or streaming of objects larger than memory is provided.
 Migration `007_host_operations` adds `tessera_host_operations`, which keeps one
 [remote write](../orchestration/README.md#host-writes) per project, actor and
 request key. A row holds the intent, its input digest, the state and the
-receipt, but never the payload. One approval covers one row. The
-[installer](../api/install.ts) accepts schemas 4 through 7 for an upgrade.
+receipt, but never the payload. One approval covers one row.
+
+## Sources of runs
+
+Migration `008_run_sources` adds `tessera_run_sources`, which keeps the captured
+issue of each execution that [started from one](../api/README.md#runs-from-an-issue).
+A row holds the actor, request key and profile of the start, the identity and
+content version of the issue, and the captured record as bytes with its SHA-256
+digest. `recordRunSource` writes it in the transaction that creates the run, so
+both commit or neither does. [loadRunSource](postgres-issues.ts) refuses a record
+that does not match its digest or its form as `Damaged`.
+
+The migration also adds the column `content_version` to `tessera_client_commands`. An
+accepted approval of a run with an issue stores the version that it judged there, in
+its own transaction. Every other command leaves the column null. `loadRunSource`
+compares the record with that version and refuses another one as `Damaged`, even if
+its digest fits. Without an accepted approval that names a version, for example when a
+host approved the run without the local API, nothing is compared.
+
+A source never changes and lives as long as its run. It quotes the issue, which can
+belong to a private repository, so protect it like the other private rows.
+
+Never delete a row of `tessera_run_sources` while its run exists. If the row of a run
+that named an issue is missing, the source counts as `Damaged` and the run is blocked:
+approval, resumption, `/plan` and `/source` return 503, and the next step for the agent
+stops with `Uncertain`. Rejecting, pausing and cancelling still work. Removing the
+captured text while keeping the run is not supported yet.
+
+A start without an issue has no row either. To tell the two apart, the loaders look for
+the command that started the execution in `tessera_client_commands`. The migration adds
+the index `tessera_client_commands_execution` for this lookup.
+
+The [installer](../api/install.ts) accepts schemas 4 through 8 for an upgrade.

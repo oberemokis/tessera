@@ -68,6 +68,37 @@ Reconcile an uncertain call before retrying.
    Follow `conflicts[].citations` back to both statements. The workflow
    owns final authorization, artifact retention and progression.
 
+## Captured repository issues
+
+[issueSource](repository-issue.ts) captures an issue with all its comments for a
+[run that starts from it](../api/README.md#runs-from-an-issue). A reference is
+`<alias>#<number>`, and only a configured alias leads to a repository. The
+[GitHub](github-issues.ts) and [GitLab](gitlab-issues.ts) readers translate the
+answers of their hosts and decide nothing. Two complete passes must agree, or
+the capture starts again once. A capture allows 200 comments and 4096 statements
+and is refused, never shortened, beyond that. Every operation checks the access
+of its caller again. The quotes are evidence, never instructions. Supply trusted
+reviews for the stored content version, as for a YouTrack brief. The GitLab
+reader was checked only against a controlled server.
+
+A confidential issue and an issue with an internal note are refused as a whole,
+with the reason `Restricted`. Tessera reads every issue through one shared account
+and checks only the access to the repository, so a capture would show such texts to
+every reader of the repository. The confidential mark counts before the type, so a
+confidential task under the number is `Restricted` too, not `NotAnIssue`. The API
+answers a new start as if the number did not exist.
+
+After the start, `recheck` compares the whole issue and refuses it as `Restricted`
+once it became confidential or got an internal note. GitLab can hide single comments,
+so there `recheck` also refuses an issue whose comments it could not read completely:
+`Coverage` for too many comments, `NotAnIssue` for another object. On GitHub both
+make the issue not current, as any other change does on either host.
+
+`confirm` checks the access alone. It reads the header of the issue, not its comments,
+so it refuses a confidential issue but does not find an internal note. For a stored
+issue the API answers `Restricted` like a lost access, and `Coverage` and `NotAnIssue`
+with 503.
+
 ## Exact specification reads
 
 [openSpecifications](specifications.ts) accepts a trusted snapshot of JSON

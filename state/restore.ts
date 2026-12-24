@@ -48,6 +48,7 @@ const migrations = [
   "client_commands",
   "imports",
   "host_operations",
+  "run_sources",
 ];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */

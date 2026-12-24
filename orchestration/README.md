@@ -68,6 +68,13 @@ authorizes another interrupt after reconciliation. An acknowledged request
 (`draining`) only needs observation. A late completion retains its reference
 without turning cancellation into success.
 
+For a run that [started from an issue](../api/README.md#runs-from-an-issue),
+[judgeIssueStep](issue-start.ts) decides whether an approval, a resumption or a
+step that gives work to the agent may proceed. The function is pure: its caller
+supplies what the host reports about access and content, and the open items of the
+brief. The local entry point asks before it allocates a workspace, opens a session
+or sends work. Rejecting, pausing, cancelling and observing are never judged here.
+
 ## Nested harnesses
 
 Use the [local harness entry point](../harness.ts) for one

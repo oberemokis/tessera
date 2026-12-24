@@ -1,6 +1,16 @@
-import { Cause, Data, Effect, Layer, Option, Schema as S, Struct } from "effect";
+import { Cause, Data, Effect, Layer, Option, type Result, Schema as S, Struct } from "effect";
 import { SqlClient } from "effect/sql";
-import type { Artifact, Control, Decision, Failure, Selection } from "./api/operations.ts";
+import type {
+  Artifact,
+  Control,
+  Decision,
+  Failure,
+  IssueRuns,
+  IssueSelection,
+  RunSource,
+  Selection,
+  Start,
+} from "./api/operations.ts";
 import { Operations, Plan } from "./api/operations.ts";
 import { Blocked, type Key, LaunchInput, type Run, type Ticket } from "./core/guided.ts";
 import { commandDigest } from "./digest.ts";
@@ -8,9 +18,14 @@ import type { RunKey, Snapshot } from "./events/progress.ts";
 import { snapshot, subscribe } from "./events/subscription.ts";
 import {
   actGuided,
+  confirmStanding,
+  deniesIssue,
+  deniesRepository,
+  findRunSource,
   type GuidedHost,
   readGuided,
   reconcileCancellation,
+  refusedStanding,
   startGuided,
 } from "./guided.ts";
 import {
@@ -25,7 +40,20 @@ import {
   type SessionAccess,
 } from "./local-access.ts";
 import { progressSource } from "./local-progress.ts";
-import { plan, publicSettings, status } from "./local-views.ts";
+import { plan, planIssue, publicSettings, type ShownIssue, status } from "./local-views.ts";
+import {
+  type IssueBrief,
+  type IssueRefusal,
+  type IssueSource,
+  issueTarget,
+  type SavedIssue,
+} from "./memory/repository-issue.ts";
+import type { Reading } from "./memory/task-brief.ts";
+import {
+  type IssueStanding,
+  type IssueVerdict,
+  judgeIssueStep,
+} from "./orchestration/issue-start.ts";
 import { type Approval, currentDenial } from "./policies/approval.ts";
 import { scopeFor } from "./state/guided-journal.ts";
 import { disclosure, loadGuided, RecordedDenial } from "./state/postgres-guided.ts";
@@ -39,6 +67,12 @@ import {
   replayOutcome,
   submitOnce,
 } from "./state/postgres-commands.ts";
+import {
+  listIssueRuns,
+  loadRunSource,
+  loadRunStart,
+  recordRunSource,
+} from "./state/postgres-issues.ts";
 import { checkStartAccess } from "./state/postgres.ts";
 
 export type { ClientSession } from "./local-access.ts";
@@ -140,6 +174,11 @@ function readTarget({ input }: Query) {
     return `${input.ownerId}:${input.digest}`;
   }
 
+  // The reference holds only a configured alias and a number, never a text of the issue.
+  if ("issue" in input) {
+    return input.issue;
+  }
+
   return `${input.runId}:${input.executionId}`;
 }
 
@@ -217,27 +256,377 @@ function loadExecution(session: ClientSession, input: Key) {
   return readGuided(session.guided, input).pipe(Effect.mapError(readFailure));
 }
 
-/** Load the committed view for a plan or status request under both grants. */
-function inspect(
-  access: SessionAccess,
-  operation:
-    /** Inspect the frozen plan without advancing it. */
-    | "plan"
-    /** Read the currently committed execution state. */
-    | "status",
-  input: Key,
-) {
-  const load = loadExecution(access.session, input);
+/** The reference is malformed, or the number belongs to another object. */
+function namesNoIssue({ _tag, reason }: ReadError) {
+  return _tag === "ReferenceRejected" || reason === "NotAnIssue";
+}
 
-  return read(
-    access,
-    {
-      operation,
-      input,
-    },
-    load,
+/**
+ * Report a refused reference without its cause, which could describe the repository or its host. A
+ * restricted issue is `unavailable` like a number that does not exist, so that no answer tells
+ * which numbers are hidden.
+ */
+function referenceFailure(error: IssueRefusal) {
+  if (deniesRepository(error)) {
+    return denied;
+  }
+
+  return namesNoIssue(error) ? missing : unavailable;
+}
+
+/**
+ * Report a refused check of a stored issue. The caller already knows the run, so a restricted issue
+ * is `denied` like a lost access. Nothing is `missing`, because the issue existed at its capture.
+ */
+function storedIssueFailure(error: IssueRefusal) {
+  return deniesIssue(error) ? denied : unavailable;
+}
+
+/** Choose the public answer to a refusal, for a reference or for a stored issue. */
+type IssueProjection = typeof referenceFailure;
+
+/** Open the issue source of the authenticated caller. A host without one serves no issue. */
+function openIssues({
+  guided,
+  projectId,
+  actorId,
+}: ClientSession): Effect.Effect<IssueSource, typeof unavailable> {
+  const issues = guided.issues?.({
+    projectId,
+    actorId,
+  });
+
+  return issues ? Effect.succeed(issues) : Effect.fail(unavailable);
+}
+
+/** Analyze a captured issue, or return nothing without an issue host or a review that fits. */
+function findBrief(session: ClientSession, source: SavedIssue) {
+  /** Apply the trusted review that the host holds. This sends no request. */
+  function analyze(issues: IssueSource) {
+    return Effect.fromResult(issues.brief(source));
+  }
+
+  return openIssues(session).pipe(
+    Effect.flatMap(analyze),
+    Effect.option,
+    Effect.map(Option.getOrUndefined),
   );
 }
+
+/** Load the captured issue of a run in the form that its plan shows, or nothing without one. */
+const loadPlannedIssue = Effect.fn(function* (session: ClientSession, input: Key) {
+  const stored = yield* findRunSource(input).pipe(Effect.mapError(serviceFailure));
+  if (!stored) {
+    return undefined;
+  }
+
+  const { source } = stored;
+
+  const brief = yield* findBrief(session, source);
+
+  return {
+    view: planIssue(source, brief),
+    source,
+  };
+});
+
+/** The issue of a plan as it may be shown, beside the record that the check of its access needs. */
+type PlannedIssue = NonNullable<Effect.Success<ReturnType<typeof loadPlannedIssue>>>;
+
+/** Load the committed run and the issue it rests on. The access to the issue is not checked yet. */
+const loadPlan = Effect.fn(function* (session: ClientSession, input: Key) {
+  const run = yield* loadExecution(session, input);
+
+  const issue = yield* loadPlannedIssue(session, input);
+
+  return {
+    run,
+    issue,
+  };
+});
+
+/** A committed run with its captured issue, which is absent if the start named none. */
+type LoadedPlan = Effect.Success<ReturnType<typeof loadPlan>>;
+
+/** Report a run that started without an issue as missing, and hide every other storage failure. */
+function sourceFailure(error: ReadError): Failure {
+  return error.reason === "Absent" ? missing : unavailable;
+}
+
+/** Tell a claim from a question and from background. */
+function isClaim(entry: Reading) {
+  return "topic" in entry;
+}
+
+/** The public form of a captured issue. */
+type SourceView = typeof RunSource.Type;
+
+/** Show the analysis beside the stored quotes that it cites. */
+function briefView({ statements }: SavedIssue, brief: IssueBrief): SourceView["brief"] {
+  const { requirements, constraints, exclusions, examples, dependencies } = brief;
+
+  return {
+    ...brief,
+    statements,
+    requirements: requirements.filter(isClaim),
+    constraints: constraints.filter(isClaim),
+    exclusions: exclusions.filter(isClaim),
+    examples: examples.filter(isClaim),
+    dependencies: dependencies.filter(isClaim),
+  };
+}
+
+/** The captured issue of an execution together with its start, as the journal holds them. */
+type StoredSource = Effect.Success<ReturnType<typeof loadRunSource>>;
+
+/** Leave out the saved binding, which only a later read of the same target needs. */
+function sourceView(
+  { source, ...start }: StoredSource,
+  current: boolean,
+  brief: IssueBrief,
+): SourceView {
+  const { binding, issue, contentVersion, observedAt } = source;
+
+  const { installation, repositoryId } = issueTarget(binding, issue.number);
+
+  return {
+    start,
+    issue: {
+      installation,
+      repositoryId,
+      ...issue,
+    },
+    version: contentVersion,
+    observedAt,
+    current,
+    brief: briefView(source, brief),
+  };
+}
+
+/** A captured issue as it is shown, beside the record that a later check of its access needs. */
+type LoadedSource = {
+  /** The public form, which omits the saved binding. */
+  readonly view: SourceView;
+
+  /** The stored record, which never leaves the server. */
+  readonly source: SavedIssue;
+};
+
+/** Load a captured issue and compare it with its host under the caller's present access. */
+const loadSource = Effect.fn(function* (access: SessionAccess, input: Key) {
+  // A hidden execution must not cause a request to the host of its issue.
+  if (!access.canReadExecution(input)) {
+    return yield* Effect.fail(denied);
+  }
+
+  const stored = yield* loadRunSource(input).pipe(Effect.mapError(sourceFailure));
+
+  const issues = yield* openIssues(access.session);
+
+  const { current } = yield* issues
+    .recheck(stored.source)
+    .pipe(Effect.mapError(storedIssueFailure));
+
+  const brief = yield* Effect.fromResult(issues.brief(stored.source)).pipe(
+    Effect.mapError(serviceFailure),
+  );
+
+  return {
+    view: sourceView(stored, current, brief),
+    source: stored.source,
+  };
+});
+
+/** Verify that the caller may still read a captured issue. Its content is not compared. */
+const verifySourceAccess = Effect.fn(function* (session: ClientSession, source: SavedIssue) {
+  const issues = yield* openIssues(session);
+
+  yield* issues.confirm(source).pipe(Effect.mapError(storedIssueFailure));
+});
+
+/** Name a refused release in the audit. A check without an answer is no denial. */
+function releaseReason({ _tag }: Failure) {
+  return _tag === "Denied" ? "forbidden" : "unavailable";
+}
+
+/**
+ * Verify the access to an issue after the audit, which may have waited past the first check. The
+ * audit already holds an allowed read, so a refusal is recorded too.
+ */
+const confirmAfterAudit = Effect.fn(function* <A>(
+  access: SessionAccess,
+  query: Query,
+  verification: Load<A>,
+) {
+  // The read grant is asked again after the answer of the issue host.
+  const result = yield* Effect.result(guardedRead(access, query, verification));
+  if (result._tag === "Failure") {
+    yield* recordRead(access, query, releaseReason(result.failure));
+  }
+
+  return yield* Effect.fromResult(result);
+});
+
+/** Release the source of a run while the caller may still read its issue. */
+const releaseSource = Effect.fn(function* (
+  access: SessionAccess,
+  query: Query,
+  { view, source }: LoadedSource,
+) {
+  yield* confirmAfterAudit(access, query, verifySourceAccess(access.session, source));
+
+  return view;
+});
+
+/** Show the issue of a plan once its access is confirmed, and withhold it in every other case. */
+function confirmPlannedIssue(session: ClientSession, { view, source }: PlannedIssue) {
+  /** Hide the cause as well. The rest of the plan does not depend on the issue host. */
+  function withhold(): ShownIssue {
+    return "withheld";
+  }
+
+  /** Name the issue. */
+  function show() {
+    return view;
+  }
+
+  return verifySourceAccess(session, source).pipe(
+    Effect.match({
+      onFailure: withhold,
+      onSuccess: show,
+    }),
+  );
+}
+
+/** Release a plan after its audit. A run without an issue asks nobody. */
+const releasePlan = Effect.fn(function* (
+  access: SessionAccess,
+  query: Query,
+  { run, issue }: LoadedPlan,
+) {
+  if (!issue) {
+    return plan(run);
+  }
+
+  const confirmation = confirmPlannedIssue(access.session, issue);
+
+  // Only a lost read grant refuses the whole plan.
+  const shown = yield* confirmAfterAudit(access, query, confirmation);
+
+  return plan(run, shown);
+});
+
+/** Name one run of an issue together with the command that started it. */
+const loadListedRun = Effect.fn(function* (key: Key) {
+  const start = yield* loadRunStart(key);
+
+  const { runId, executionId } = key;
+
+  return {
+    runId,
+    executionId,
+    ...start,
+  };
+});
+
+/** Load the runs whose status the caller may read, in the given order. */
+function loadVisibleRuns(access: SessionAccess, keys: readonly Key[]) {
+  // A damaged record of a hidden run must not fail the list and so reveal that the run exists.
+  return Effect.forEach(keys.filter(access.canSeeRun), loadListedRun);
+}
+
+/** Verify the repository of a reference and name its issue, which may not exist. */
+const locateTarget = Effect.fn(function* (session: ClientSession, reference: string) {
+  const issues = yield* openIssues(session);
+
+  return yield* issues.locate(reference).pipe(Effect.mapError(referenceFailure));
+});
+
+/** Verify the repository of a reference, then load the runs of the issue that are not hidden. */
+const loadIssueRuns = Effect.fn(function* (
+  access: SessionAccess,
+  { projectId, issue }: typeof IssueSelection.Type,
+) {
+  const target = yield* locateTarget(access.session, issue);
+
+  const keys = yield* listIssueRuns(projectId, target).pipe(Effect.mapError(serviceFailure));
+
+  const runs = yield* loadVisibleRuns(access, keys).pipe(Effect.mapError(serviceFailure));
+
+  return {
+    issue: target,
+    runs,
+  };
+});
+
+/** The public list of the runs of one issue. */
+type RunList = typeof IssueRuns.Type;
+
+/** Leave out the executions whose status the caller may not read now. */
+function visibleRuns(access: SessionAccess, projectId: Key["projectId"], list: RunList): RunList {
+  /** Ask about one listed execution. */
+  function isVisible({ runId, executionId }: RunList["runs"][number]) {
+    return access.canSeeRun({
+      projectId,
+      runId,
+      executionId,
+    });
+  }
+
+  return {
+    ...list,
+    runs: list.runs.filter(isVisible),
+  };
+}
+
+/** A read of the runs of one issue. */
+type IssueRunsQuery = Extract<
+  Query,
+  {
+    /** Select the list of runs. */
+    operation: "issueRuns";
+  }
+>;
+
+/** The issue that a list belongs to. */
+type ListedIssue = RunList["issue"];
+
+/** Tell whether two answers about a reference name the same issue. */
+function isSameIssue(listed: ListedIssue, located: ListedIssue) {
+  return (
+    listed.installation === located.installation &&
+    listed.repositoryId === located.repositoryId &&
+    listed.number === located.number
+  );
+}
+
+/** Verify the repository of a reference again, and that the reference still names the same issue. */
+const confirmTarget = Effect.fn(function* (
+  session: ClientSession,
+  reference: string,
+  listed: ListedIssue,
+) {
+  const located = yield* locateTarget(session, reference);
+
+  // The alias can lead to another repository now, whose access says nothing about the listed runs.
+  if (!isSameIssue(listed, located)) {
+    return yield* Effect.fail(unavailable);
+  }
+});
+
+/** Release a list while the caller may still read the repository of its issue. */
+const releaseIssueRuns = Effect.fn(function* (
+  access: SessionAccess,
+  query: IssueRunsQuery,
+  list: RunList,
+) {
+  const { projectId, issue } = query.input;
+
+  yield* confirmAfterAudit(access, query, confirmTarget(access.session, issue, list.issue));
+
+  // Ask about each run last, because the audit and the issue host may have waited past an answer.
+  return visibleRuns(access, projectId, list);
+});
 
 /** Fail closed on internal command errors other than a missing selection. */
 function commandFailure(error: {
@@ -259,6 +648,11 @@ type Purpose =
   /** Audit the conflict here because the journal has no plan. */
   | "journalConflict";
 
+/** Take the command of the journal. An absent key stays absent, so that no digest changes. */
+function journalCommand(input: typeof Start.Type) {
+  return Struct.omit(input, ["profile", "issue"]);
+}
+
 /** Reevaluate the live session and, for starts, the grant on the selected task. */
 const authorize = Effect.fn(function* (
   access: SessionAccess,
@@ -273,11 +667,135 @@ const authorize = Effect.fn(function* (
     return true;
   }
 
-  return yield* checkStartAccess(
-    Struct.omit(input, ["profile"]),
-    access.bindHost(input).authorize,
-    purpose,
+  return yield* checkStartAccess(journalCommand(input), access.bindHost(input).authorize, purpose);
+});
+
+/** A start that names the issue to work on. */
+type IssueStart = typeof Start.Type & {
+  /** The requested reference, which only a configured alias can satisfy. */
+  readonly issue: string;
+};
+
+/** Every other command proceeds without an issue host. */
+function namesIssue(input: Command): input is IssueStart {
+  return "issue" in input && input.issue !== undefined;
+}
+
+/** The issue of the run changed after its capture, or its brief has an open item. */
+const sourceConflict = {
+  conflict: "source",
+} as const;
+
+/** What the preparation of a command hands to its transaction and to its release. */
+type Prepared = {
+  /** The issue captured for a new run. */
+  readonly captured?: SavedIssue;
+  /** The stored issue of a command that was accepted before. */
+  readonly stored?: SavedIssue;
+  /** The stored issue that a new approval or resumption was allowed to rely on. */
+  readonly judged?: SavedIssue;
+  /** The audited conflict that ends the command before its transaction. */
+  readonly blocked?: typeof sourceConflict;
+};
+
+/** The transaction alone answers the command. */
+const nothingPrepared: Prepared = {};
+
+/**
+ * Ask the issue host on behalf of one command. A refused access is audited and gives `false`. The
+ * projection tells whether the request is about a reference or about a stored issue.
+ */
+function askIssueHost<A>(
+  access: SessionAccess,
+  input: Command,
+  request: Effect.Effect<A, IssueRefusal>,
+  project: IssueProjection,
+) {
+  /** Record the refusal like any other denied command. */
+  function onDenied() {
+    return refuse(access, input, "forbidden");
+  }
+
+  return request.pipe(Effect.mapError(project), Effect.catchTag("Denied", onDenied));
+}
+
+/** Verify that the caller may still read the issue of an accepted command. */
+const confirmSource = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  source: SavedIssue,
+) {
+  const issues = yield* openIssues(access.session);
+
+  const confirmation = issues.confirm(source).pipe(Effect.as(true));
+
+  const confirmed = yield* askIssueHost(access, input, confirmation, storedIssueFailure);
+  if (!confirmed) {
+    return false;
+  }
+
+  // Waiting for the issue host may have outlasted the grant on the command.
+  return access.canSubmit(input) || (yield* refuse(access, input, "forbidden"));
+});
+
+/** Capture the issue for a request key that nobody used yet. */
+const prepareCapture = Effect.fn(function* (access: SessionAccess, input: IssueStart) {
+  const issues = yield* openIssues(access.session);
+
+  const capture = issues.capture(input.issue);
+
+  const captured = yield* askIssueHost(access, input, capture, referenceFailure);
+
+  return (
+    captured && {
+      captured,
+    }
   );
+});
+
+/** Keep the stored issue of an accepted command, so that a later edit cannot change the answer. */
+const prepareRepeat = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  source: SavedIssue,
+) {
+  const confirmed = yield* confirmSource(access, input, source);
+
+  return (
+    confirmed && {
+      stored: source,
+    }
+  );
+});
+
+/** Learn what became of an earlier command with this request key, or nothing for an unused key. */
+const earlierOutcome = Effect.fn(function* (input: Command) {
+  const prior = yield* priorCommand(input, commandDigest(input));
+
+  return prior && replayOutcome(prior);
+});
+
+/** Capture the issue of a new start, or confirm the stored issue of a repeated one. */
+const prepareStart = Effect.fn(function* (access: SessionAccess, input: IssueStart) {
+  // Without the grant on the task, a caller could use the shared account to ask about any issue.
+  const allowed = yield* authorize(access, input);
+  if (!allowed) {
+    return false;
+  }
+
+  const outcome = yield* earlierOutcome(input);
+  if (!outcome) {
+    return yield* prepareCapture(access, input);
+  }
+
+  // The transaction answers a reused key and a revoked start without their issue.
+  if (typeof outcome === "string") {
+    return nothingPrepared;
+  }
+
+  const { source } = yield* loadRunSource(outcome.ticket);
+
+  return yield* prepareRepeat(access, input, source);
 });
 
 /** Require the same plan and execution at or beyond the cursor on the original receipt. */
@@ -503,7 +1021,7 @@ const planRelease = Effect.fn(function* (
   return reason === undefined || (yield* refuse(access, input, reason, grant.scope));
 });
 
-/** Without a stored command only a version conflict remains, and it concerns the submitted target. */
+/** Without a stored command only a conflict about the submitted target remains. */
 const unrecordedRelease = Effect.fn(function* (access: SessionAccess, input: Command) {
   if (!("action" in input)) {
     return yield* authorize(access, input);
@@ -555,8 +1073,8 @@ const mayRelease = Effect.fn(function* (
   submitted: Command,
   outcome: Settled,
 ) {
-  // A version conflict stores nothing, so another command may have taken this key since.
-  const prior = isVersionConflict(outcome)
+  // Such a conflict stores nothing, so another command may have taken this key since.
+  const prior = leavesKeyUnused(outcome)
     ? undefined
     : yield* priorCommand(submitted, commandDigest(submitted));
 
@@ -623,16 +1141,49 @@ function isRefusal(error: unknown): error is Blocked {
   return error instanceof Blocked && error.reason === "Denied";
 }
 
+/**
+ * The run holds an issue that the preparation did not judge. A grant can return, the start of the
+ * run can commit or its record can change between the preparation and the lock.
+ */
+const lacksJudgement = Effect.fn(function* (input: PlanAction, judged?: SavedIssue) {
+  if (!reliesOnIssue(input)) {
+    return false;
+  }
+
+  const stored = yield* findRunSource(input);
+
+  return stored !== undefined && stored.source.contentVersion !== judged?.contentVersion;
+});
+
+/** Fail a step on an issue that nobody judged, so that the rollback removes the step. */
+const requireJudgement = Effect.fn(function* (input: PlanAction, judged?: SavedIssue) {
+  const unjudged = yield* lacksJudgement(input, judged);
+  if (unjudged) {
+    return yield* Effect.fail(unavailable);
+  }
+});
+
 /** Undo an action whose grant ended during its audit, then record the refusal outside the savepoint. */
-const applyAction = Effect.fn(function* (access: SessionAccess, input: PlanAction) {
+const applyAction = Effect.fn(function* (
+  access: SessionAccess,
+  input: PlanAction,
+  { judged }: Prepared,
+) {
   const sql = yield* SqlClient.SqlClient;
 
   const host = access.bindHost(input);
 
-  /** Ask for the grant once the action and its audit are written. A refusal has no grant to lose. */
-  function confirm(result: Run | Blocked) {
-    return result instanceof Blocked ? Effect.void : confirmAction(access, input, result);
-  }
+  /** Check the issue and then the grant, once the action and its audit are written. */
+  const confirm = Effect.fn(function* (result: Run | Blocked) {
+    // A refusal relies on no issue and has no grant to lose.
+    if (result instanceof Blocked) {
+      return;
+    }
+
+    yield* requireJudgement(input, judged);
+
+    yield* confirmAction(access, input, result);
+  });
 
   /** Report the late loss like any other denial that is already in the audit. */
   const reject = Effect.fn(function* ({ reason, scope }: RevokedAction) {
@@ -687,13 +1238,35 @@ const launchRun = Effect.fn(function* (host: GuidedHost, launch: typeof LaunchIn
   return yield* Effect.fail(result.failure);
 });
 
+/** A start that names an issue must not create a run without it. */
+function lacksCapture(input: Command, captured?: SavedIssue) {
+  return namesIssue(input) && captured === undefined;
+}
+
+/** Store the issue beside the run that it started, within the transaction that creates the run. */
+function storeCapture(input: typeof Start.Type, profile: string, source: SavedIssue) {
+  const { projectId, runId, executionId, actorId, requestId } = input;
+
+  return recordRunSource({
+    projectId,
+    runId,
+    executionId,
+    actorId,
+    requestId,
+    profile,
+    source,
+  });
+}
+
 /** Recheck access after preparation, before exposing a settings error or entering the savepoint. */
-const execute = Effect.fn(function* (access: SessionAccess, input: Command) {
+const execute = Effect.fn(function* (access: SessionAccess, input: Command, prepared: Prepared) {
   if ("action" in input) {
-    return yield* applyAction(access, input);
+    return yield* applyAction(access, input, prepared);
   }
 
-  const command = Struct.omit(input, ["profile"]);
+  const { captured } = prepared;
+
+  const command = journalCommand(input);
 
   const selection = Struct.pick(input, ["projectId", "taskId", "profile"]);
 
@@ -706,12 +1279,22 @@ const execute = Effect.fn(function* (access: SessionAccess, input: Command) {
 
   const launch = yield* Effect.fromResult(resolved);
 
+  if (lacksCapture(input, captured)) {
+    return yield* Effect.fail(unavailable);
+  }
+
   const host = access.bindHost(input, launch.snapshot);
 
-  return yield* launchRun(host, {
+  const run = yield* launchRun(host, {
     command,
     ...launch,
   });
+
+  if (captured) {
+    yield* storeCapture(input, launch.snapshot.name, captured);
+  }
+
+  return run;
 });
 
 const versionConflict = {
@@ -719,22 +1302,37 @@ const versionConflict = {
 } as const;
 
 /** A conflict about an existing plan requires a grant for the original operation. */
+const auditConflict = Effect.fn(function* (
+  access: SessionAccess,
+  input: PlanAction,
+  cause:
+    /** The plan advanced past the submitted version. */
+    | "conflict"
+    /** The issue of the run changed, or its brief has an open item. */
+    | "source",
+) {
+  const visible = yield* visibleRun(access, input);
+  if (!visible) {
+    return false;
+  }
+
+  const { scope, run } = visible;
+
+  yield* auditCommandGrant(input, input.action, scope, run.start.operationId, cause);
+
+  return true;
+});
+
+/** Report a stale version only to a caller who may see the plan. */
 const discloseConflict = Effect.fn(function* (access: SessionAccess, input: Command) {
   // A start was already audited before the journal savepoint.
   if (!("action" in input)) {
     return versionConflict;
   }
 
-  const visible = yield* visibleRun(access, input);
-  if (!visible) {
-    return undefined;
-  }
+  const audited = yield* auditConflict(access, input, "conflict");
 
-  const { scope, run } = visible;
-
-  yield* auditCommandGrant(input, input.action, scope, run.start.operationId, "conflict");
-
-  return versionConflict;
+  return audited ? versionConflict : undefined;
 });
 
 /** A revoked approval reserves its key without returning a successful receipt. */
@@ -742,6 +1340,7 @@ function deniedReceipt(ticket: Ticket) {
   return {
     ticket,
     denied: true,
+    contentVersion: null,
   };
 }
 
@@ -773,11 +1372,22 @@ const declined = Effect.fn(function* (access: SessionAccess, input: Command, err
   return deniedReceipt(error.ticket);
 });
 
-/** Project only the cursor needed by a successful receipt. */
-function acceptedReceipt(run: Run) {
+/** Name the content that an approval accepts. Every other command accepts none. */
+function acceptedContent(input: Command, { judged }: Prepared) {
+  if (actionOf(input) !== "approve") {
+    return null;
+  }
+
+  // A run without an issue has nothing to judge.
+  return judged?.contentVersion ?? null;
+}
+
+/** Project only the cursor needed by a successful receipt, beside the content that it accepts. */
+function acceptedReceipt(run: Run, contentVersion: string | null) {
   return {
     ticket: run.ticket,
     denied: false,
+    contentVersion,
   };
 }
 
@@ -794,14 +1404,19 @@ function reusedKey() {
 }
 
 /** Convert expected failures after the transition has rolled back to its savepoint. */
-function transition(access: SessionAccess, input: Command) {
+function transition(access: SessionAccess, input: Command, prepared: Prepared) {
   /** Check the original caller again before disclosing the failed transition. */
   function onBlocked(error: Blocked) {
     return declined(access, input, error);
   }
 
-  return execute(access, input).pipe(
-    Effect.map(acceptedReceipt),
+  /** Bind the receipt of an approval to the content that was judged for it. */
+  function onAccepted(run: Run) {
+    return acceptedReceipt(run, acceptedContent(input, prepared));
+  }
+
+  return execute(access, input, prepared).pipe(
+    Effect.map(onAccepted),
     Effect.catchTag(["VersionConflict", "ExecutionConflict"], staleVersion),
     Effect.catchTag("RequestConflict", reusedKey),
     Effect.catchTag("GuidedBlocked", onBlocked),
@@ -809,7 +1424,7 @@ function transition(access: SessionAccess, input: Command) {
 }
 
 /** Bind the submitted command to the callbacks invoked under the journal lock. */
-function submitCommand(access: SessionAccess, input: Command) {
+function submitCommand(access: SessionAccess, input: Command, prepared: Prepared) {
   /** Reauthorize the stored payload even when this submission differs from it. */
   function replay(prior: Previous) {
     return canReplay(access, input, prior);
@@ -818,9 +1433,210 @@ function submitCommand(access: SessionAccess, input: Command) {
   return submitOnce(input, commandDigest(input), {
     authorize: authorize(access, input),
     replay,
-    execute: transition(access, input),
+    execute: transition(access, input, prepared),
   });
 }
+
+/** A command that lets the work on a captured issue begin or go on. */
+type IssueAction = PlanAction & {
+  /** The steps that are judged by the issue. Every other action can always stop a run. */
+  readonly action:
+    /** Accept the plan and the captured issue behind it. */
+    | "approve"
+    /** Continue a paused run. */
+    | "resume";
+};
+
+/** Rejecting, pausing and cancelling never wait for the host of an issue. */
+function reliesOnIssue(input: Command): input is IssueAction {
+  return "action" in input && (input.action === "approve" || input.action === "resume");
+}
+
+/** Describe an issue whose access was granted by what the host and the review say now. */
+function comparedStanding(
+  current: boolean,
+  { conflicts, questions, unreviewedComments }: IssueBrief,
+): IssueStanding {
+  return {
+    access: "granted",
+    content: current ? "current" : "changed",
+    open: {
+      conflicts: conflicts.length,
+      questions: questions.length,
+      unreviewedComments,
+    },
+  };
+}
+
+/** Compare the captured content with its host, then count the open items of its brief. */
+const compareSource = Effect.fn(function* (issues: IssueSource, source: SavedIssue) {
+  const check = yield* Effect.result(issues.recheck(source));
+  if (check._tag === "Failure") {
+    return refusedStanding(check.failure);
+  }
+
+  const brief = yield* Effect.fromResult(issues.brief(source)).pipe(
+    Effect.mapError(serviceFailure),
+  );
+
+  return comparedStanding(check.success.current, brief);
+});
+
+/** Only an approval accepts the content. A resumed run was approved with the captured one. */
+function inspectSource(
+  { action }: IssueAction,
+  issues: IssueSource,
+  source: SavedIssue,
+): Effect.Effect<IssueStanding, typeof unavailable> {
+  return action === "approve" ? compareSource(issues, source) : confirmStanding(issues, source);
+}
+
+/** Turn the decision about the issue into a preparation. Only `allow` reaches the transaction. */
+const applyVerdict = Effect.fn(function* (
+  access: SessionAccess,
+  input: IssueAction,
+  source: SavedIssue,
+  verdict: IssueVerdict,
+) {
+  switch (verdict) {
+    case "allow":
+      return {
+        judged: source,
+      };
+    case "denied":
+      return yield* refuse(access, input, "forbidden");
+    case "unavailable":
+      return yield* Effect.fail(unavailable);
+    case "changed":
+    case "unclear": {
+      const audited = yield* auditConflict(access, input, "source");
+
+      return (
+        audited && {
+          blocked: sourceConflict,
+        }
+      );
+    }
+  }
+});
+
+/** Judge a new approval or resumption by the stored issue of its run. */
+const judgeAction = Effect.fn(function* (
+  access: SessionAccess,
+  input: IssueAction,
+  source: SavedIssue,
+) {
+  const issues = yield* openIssues(access.session);
+
+  const standing = yield* inspectSource(input, issues, source);
+
+  return yield* applyVerdict(access, input, source, judgeIssueStep(input.action, standing));
+});
+
+/** The start of the run named no issue. A damaged record still belongs to one. */
+function startedWithoutIssue(stored: Result.Result<unknown, ReadError>) {
+  return stored._tag === "Failure" && stored.failure.reason === "Absent";
+}
+
+/** Check the issue of a run before a decision relies on it. A run without one asks nobody. */
+const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
+  const stored = yield* Effect.result(loadRunSource(input));
+  if (startedWithoutIssue(stored)) {
+    return nothingPrepared;
+  }
+
+  const outcome = yield* earlierOutcome(input);
+
+  // The transaction answers a reused key and a revoked approval without their issue.
+  if (typeof outcome === "string") {
+    return nothingPrepared;
+  }
+
+  // Only a caller who may decide on the run learns anything about its issue.
+  const visible = yield* visibleRun(access, input, outcome?.ticket);
+  if (!visible) {
+    return false;
+  }
+
+  const { source } = yield* Effect.fromResult(stored);
+
+  return outcome
+    ? yield* prepareRepeat(access, input, source)
+    : yield* judgeAction(access, input, source);
+});
+
+/** A command that needs an answer about an issue before its transaction. */
+type IssueCommand =
+  /** The start captures the issue that it names. */
+  | IssueStart
+  /** The approval or resumption relies on the stored issue of its run. */
+  | IssueAction;
+
+/** Every other command reaches its transaction without a question about an issue. */
+function dependsOnIssue(input: Command): input is IssueCommand {
+  return namesIssue(input) || reliesOnIssue(input);
+}
+
+/**
+ * Ask about the issue of a command before its transaction, because a host can answer slowly.
+ * The transaction checks every grant again under its lock. Only a refused access and a conflict
+ * about the issue end the command here, and neither stores it.
+ */
+const prepare = Effect.fn(function* (access: SessionAccess, input: Command) {
+  if (!dependsOnIssue(input)) {
+    return nothingPrepared;
+  }
+
+  // Stop here, because a grant that returns later would reach the transaction without a judgement.
+  if (!access.canSubmit(input)) {
+    return yield* refuse(access, input, "forbidden");
+  }
+
+  return namesIssue(input)
+    ? yield* prepareStart(access, input)
+    : yield* prepareAction(access, input);
+});
+
+/**
+ * Prepare and commit one command. Of two equal starts that race, the later one receives the stored
+ * receipt, and its own capture is dropped.
+ */
+const settle = Effect.fn(function* (access: SessionAccess, input: Command) {
+  const prepared: Prepared | false = yield* prepare(access, input);
+  if (!prepared) {
+    return undefined;
+  }
+
+  const { stored, blocked } = prepared;
+
+  const outcome: Settled | undefined = blocked ?? (yield* submitCommand(access, input, prepared));
+
+  return (
+    outcome && {
+      outcome,
+      stored,
+    }
+  );
+});
+
+/** A settled command with the stored issue of a repeated one. */
+type SettledCommand = NonNullable<Effect.Success<ReturnType<typeof settle>>>;
+
+/** Release a repeated command only while the caller may still read its issue. */
+const mayDisclose = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  { outcome, stored }: SettledCommand,
+) {
+  // The access may have ended while the transaction or the cleanup was waiting.
+  const confirmed = stored === undefined || (yield* confirmSource(access, input, stored));
+  if (!confirmed) {
+    return false;
+  }
+
+  // Waiting for the issue host may have outlasted every other grant, so they are asked last.
+  return yield* mayRelease(access, input, outcome);
+});
 
 /** Only cancellation receipts require reconciliation with the external runtime. */
 function cancelsExecution(input: Command) {
@@ -828,11 +1644,15 @@ function cancelsExecution(input: Command) {
 }
 
 /** Settled command, holding either a ticket or the category of its conflict. */
-type Settled = NonNullable<Effect.Success<ReturnType<typeof submitCommand>>>;
+type Settled =
+  /** The transaction answered with a ticket or a conflict. */
+  | NonNullable<Effect.Success<ReturnType<typeof submitCommand>>>
+  /** The issue of the run ended the command before its transaction. */
+  | typeof sourceConflict;
 
-/** Recognize a refusal about the submitted target, which leaves its request key unused. */
-function isVersionConflict(outcome: Settled) {
-  return "conflict" in outcome && outcome.conflict === "version";
+/** A conflict about the submitted target stores nothing, whether it is the version or the issue. */
+function leavesKeyUnused(outcome: Settled) {
+  return "conflict" in outcome && outcome.conflict !== "request";
 }
 
 /** A conflict carries no ticket, so nothing was cancelled even if the command asked for it. */
@@ -904,7 +1724,9 @@ function conflictFailure(
     /** The request key already belongs to a different command. */
     | "request"
     /** The execution has advanced since the submitted version. */
-    | "version",
+    | "version"
+    /** The issue of the run needs a new review before the approval. */
+    | "source",
 ) {
   return {
     _tag: "Conflict",
@@ -936,19 +1758,21 @@ const submit = Effect.fn(function* (access: SessionAccess, input: Command) {
     return yield* Effect.fail(denied);
   }
 
-  const outcome = yield* submitCommand(access, input).pipe(
+  const settled = yield* settle(access, input).pipe(
     Effect.catchTag("Missing", onMissing),
     Effect.mapError(commandFailure),
   );
-  if (!outcome) {
+  if (!settled) {
     return yield* Effect.fail(denied);
   }
+
+  const { outcome } = settled;
 
   // Wait for commit so a rollback cannot trigger cleanup. A replay repairs interrupted cleanup.
   const cleanup = yield* Effect.result(retireCancelled(access, input, outcome));
 
   // Decide before reporting anything, including a cleanup that failed because access ended.
-  const released = yield* mayRelease(access, input, outcome).pipe(Effect.mapError(commandFailure));
+  const released = yield* mayDisclose(access, input, settled).pipe(Effect.mapError(commandFailure));
   if (!released) {
     return yield* Effect.fail(denied);
   }
@@ -1006,12 +1830,35 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
 
   /** Present the phase at the committed ticket without exposing private state. */
   function readStatus(key: Key) {
-    return provide(inspect(access, "status", key).pipe(Effect.map(status)));
+    const load = loadExecution(session, key);
+
+    const execution = read(
+      access,
+      {
+        operation: "status",
+        input: key,
+      },
+      load,
+    );
+
+    return provide(execution.pipe(Effect.map(status)));
   }
 
   /** Return approved settings, even if the current task selection has changed. */
   function readPlan(key: Key) {
-    return provide(inspect(access, "plan", key).pipe(Effect.map(plan)));
+    const load = loadPlan(session, key);
+
+    const query: Query = {
+      operation: "plan",
+      input: key,
+    };
+
+    /** Hold the plan back until the access to its issue is known after the audit. */
+    function release(loaded: LoadedPlan) {
+      return releasePlan(access, query, loaded);
+    }
+
+    return provide(read(access, query, load).pipe(Effect.flatMap(release)));
   }
 
   /** Expose only the public portion of the resolved settings. */
@@ -1033,6 +1880,40 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
         load,
       ),
     );
+  }
+
+  /** List the runs of an issue that the caller may read. */
+  function issueRuns(input: typeof IssueSelection.Type) {
+    const load = loadIssueRuns(access, input);
+
+    const query: IssueRunsQuery = {
+      operation: "issueRuns",
+      input,
+    };
+
+    /** Hold the list back until the access to its repository is confirmed after the audit. */
+    function release(list: RunList) {
+      return releaseIssueRuns(access, query, list);
+    }
+
+    return provide(read(access, query, load).pipe(Effect.flatMap(release)));
+  }
+
+  /** Show the captured issue of an execution and whether its host still holds that content. */
+  function runSource(key: Key) {
+    const load = loadSource(access, key);
+
+    const query: Query = {
+      operation: "runSource",
+      input: key,
+    };
+
+    /** Hold the source back until its access is confirmed after the audit. */
+    function release(loaded: LoadedSource) {
+      return releaseSource(access, query, loaded);
+    }
+
+    return provide(read(access, query, load).pipe(Effect.flatMap(release)));
   }
 
   /** Map storage failures without disclosing artifact contents or ownership. */
@@ -1064,6 +1945,8 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     status: readStatus,
     plan: readPlan,
     configuration,
+    issueRuns,
+    runSource,
     artifact,
   });
 }

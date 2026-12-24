@@ -83,6 +83,16 @@ the last dispatch checks. A mismatch blocks submission and records `stale`.
 An explicit identity refusal records `forbidden` with actor `unresolved`
 under the stored request. A failed lookup leaves the outcome uncertain.
 
+Supply `issues` on the guided host to let a start name an issue. Tessera calls
+it with the project and the authenticated actor. Before a step gives work to
+the agent, it passes the actor who started the run. Return an
+[issue source](../memory/README.md#captured-repository-issues) that checks the
+access of that caller alone, because its answers are shown to them. Omit
+`issues` when no start may name an issue: such a start then returns 503. A run
+with a stored issue is blocked when the host stops offering `issues`. Its
+approval and resumption return 503, and its next step for the agent stops with
+`Uncertain`. Rejecting, pausing and cancelling still work.
+
 A terminal step records the external writer generation. After commit,
 Tessera releases that reservation and keeps the checkout and its files.
 Cancellation of submitted work waits for a terminal runtime observation.
@@ -127,6 +137,15 @@ the same schemas and bind the same authenticated session.
 
 - `POST /v1/start` takes a v1 `StartExecution` with `expectedVersion: 0`
   for a new run. The server freezes the selected plan and opens approval.
+  The optional `issue` names the issue to work on as `<alias>#<number>`, for
+  example `widgets-a#7`. A web link is refused. The host captures the issue
+  once, before the run exists, and stores it with the run. A repeated request
+  returns the first receipt, even after the issue was edited. A new request ID
+  can start another run from the same issue. The server asks for the grant on
+  the task first, so a caller without it gets 403 and no host is asked. An
+  unknown alias returns the same 403 as a repository without access. For a new
+  start, a confidential issue or task and an issue with an internal note return
+  the same 503 as a number that does not exist.
 - `POST /v1/decisions` lets the assigned approver `approve` or `reject`.
   The caller must match both the frozen plan and the current assignment,
   including on retry. Rejection ends the execution without granting work.
@@ -156,23 +175,107 @@ Under `/v1/projects/{projectId}` the following `GET` routes expose:
   or external Git checkout by ownership and opaque ID, without a path.
   `pendingDecision` is `accept-plan` while waiting, otherwise `null`.
   `inputEvidence` is an optional reference. Reading the plan does not
-  grant access to the bytes.
+  grant access to the bytes. For a run from an issue, `issue` names the
+  installation, repository ID and number, the captured `version` and `ready`.
+  It holds no text of the issue. The server asks the host of the issue to
+  confirm the caller's access on every read. If the access is refused or cannot
+  be confirmed, `issue` is `"withheld"` and the rest of the plan is still shown.
+  `ready` is `true` once a trusted review settles every captured statement.
+  `ready: false` alone does not [block an approval](#runs-from-an-issue).
 - `/tasks/{taskId}/configuration`: current public settings for the optional `profile`
   query parameter, without source paths or rejected inputs. Changes here
   apply to new starts; use `/plan` when reconnecting.
 - `/artifacts/{ownerId}/{digest}`: authorized bytes as `application/octet-stream`.
+- `/issue-runs?issue=`: the runs of the project that started from one issue,
+  each with its execution, actor, request ID and profile. Encode the number
+  sign of the reference as `%23`, as in `widgets-a%237`. A run is listed only if
+  the caller may read its `/status`. An empty list does not say whether the issue
+  exists.
+- `/runs/{runId}/executions/{executionId}/source`: the captured issue of an
+  execution with the start that named it, its version, the time of the capture
+  and the brief with its quotes. `current` tells whether the host still holds
+  the captured content. An execution without an issue returns 404.
+
+Both issue routes check the caller's access to the repository on every call, and
+again after the audit row is written. If the access ended by then, the server
+records the refusal and shows nothing. If the reference of `/issue-runs` names
+another issue by then, the answer is 503. An unknown alias returns 403, like a
+repository without access, and so does `/source` once the alias of the stored
+issue left the configuration.
+
+`/source` also returns 403 once the issue became confidential or got an internal
+note. GitLab can hide single comments. There `/source` returns 503 once the issue
+has more comments than Tessera reads or became another object, because an unread
+comment may be internal. On GitHub such an issue is shown with `current: false`.
 
 Invalid input returns 400, invalid credentials 401, denied access 403 and
 missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
-has reason `request` for key reuse with changed input or `version` for a
-stale ticket, wrong digest or invalid transition. The server checks the
-current role before reporting a stale ticket. A decision or control with
-no verifiable execution returns 403, just like a role denial. Refresh
-status before a new action. Command bodies over 64 KiB return 413 and unsupported media
-types return 415. Internal failures return 500 or 503.
+has reason `request` for key reuse with changed input, `version` for a
+stale ticket, wrong digest or invalid transition, or `source` for an approval
+that the [issue of the run](#runs-from-an-issue) blocks. The server checks the
+current role before reporting a stale ticket or a blocked approval, and before
+it asks the host of an issue. A decision or control with no verifiable execution
+returns 403, just like a role denial. Refresh status before a new action. Command
+bodies over 64 KiB return 413 and unsupported media types return 415. Internal
+failures return 500 or 503.
 
 See the [running-server tests](../local-api.test.ts) and
 [client interface requirements](../docs/specs/api.json).
+
+### Runs from an issue
+
+Tessera checks the stored issue again before work on it begins or goes on:
+
+- `approve` needs access to the repository, an unchanged issue and a brief
+  without a conflict, an open question or an unreviewed comment. A title and a
+  description without a review do not block it. The plan then shows
+  `ready: false`, so the approver can decide whether to have them reviewed.
+- `resume` needs access only. So does each step that allocates a workspace,
+  opens a session or sends work, for the actor who started the run.
+- `reject`, `pause` and `cancel` never ask the host of the issue, so a run can
+  always be stopped. A session that already runs is still observed.
+
+A check of the access reads the header of the issue, not its comments. If the
+issue became confidential, also as a task, or its alias left the configuration,
+the access counts as lost. `/source` then shows no text, and the run cannot be
+approved, resumed or handed to an agent, but it can be cancelled. An internal note
+is found only when the comments are read, so it blocks `/source` and `approve`, but
+not `resume` or a handoff. The same holds for comments that GitLab may hide and
+Tessera could not read: `/source` and `approve` return 503.
+
+An approval records the content version that it accepts. If the stored issue is
+replaced afterwards, it is no longer the approved one: `/plan`, `/source` and
+`resume` return 503, and the next step for the agent stops.
+
+A command without access returns 403, and one without an answer from the host
+returns 503. An approval or resumption also returns 503 if the stored issue is
+[missing or damaged](../state/README.md#sources-of-runs), or is not the one that
+was just checked. None of these outcomes stores the command, nor does a conflict
+with reason `source`. The same request can be sent again once the cause is gone.
+The audit row of such a conflict has the event `source`, and that of a stale
+version has `conflict`.
+
+A step stops with `Denied` or `Uncertain`. Each `Denied` handoff leaves an audit
+row with the action `execution.handoff`, the actor who started the run and the
+granted operation, but no text of the issue. A check without an answer leaves none.
+
+After a conflict with reason `source`, read `/source`:
+
+1. If `brief` lists `conflicts` or `questions`, or counts `unreviewedComments`,
+   have the brief reviewed on the trusted host and approve again.
+2. If `current` is `false`, reject the run and start a new one. The captured
+   issue never changes, so a review cannot bring the run up to date.
+
+Known limits:
+
+- The text of an issue is untrusted. It does not reach the prompt by itself,
+  because the host adapter owns the prompt.
+- An edit between the check and the commit of an approval passes.
+- One step can still go out right after access ended.
+- The GitLab reader was checked only against a controlled server. Keep its
+  route switched off: register no reader for a GitLab installation.
+
+See the [issue tests](../local-issues.test.ts) for complete exchanges.
 
 ## Run progress
 
@@ -228,6 +331,12 @@ with the same identity. If the result is still uncertain, repeat the exact
 command. `evidence` takes `--project`, `--owner` and `--digest` from the
 project and evidence reference and returns `{ ownerId, digest, base64 }`.
 
+To start [from an issue](#runs-from-an-issue), add `--issue 'widgets-a#7'` to
+`start`. Quote the value, because a shell can interpret the number sign.
+`issue-runs` takes `--project` and `--issue` and lists the runs of that issue
+that you may read. `source` takes the project, run and execution IDs and prints
+the captured issue with its brief.
+
 Successful commands print one JSON result to stdout. `watch` instead prints
 one JSON object per line with `event`, `data` and, for snapshots and progress,
 `id`. Resume with `--after PROJECT-a:RUN-guided:2` using the last applied
@@ -237,7 +346,7 @@ Interrupting `watch` leaves the execution running.
 
 Exit code 0 means success. On failure, read the JSON `error` on stderr:
 1 `unavailable` (including a dropped stream after retry), 2 `invalid`,
-3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request` or `version`.
+3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request`, `version` or `source`.
 See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
 
 ## Launch flags
@@ -308,9 +417,9 @@ returns `-32700`; the next frame can still be processed.
 - `status` reads the ticket, phase and evidence reference for `runId` and
   `executionId`.
 - Grant `start` explicitly to request approval for a new run. Supply `taskId`,
-  `runId`, `executionId`, `requestId` and optional `profile`. The host supplies
-  the actor, project and initial version. Approval and run control stay outside
-  this tool set.
+  `runId`, `executionId`, `requestId` and optional `profile` and `issue`. The host
+  supplies the actor, project and initial version. Approval, run control and both
+  issue routes stay outside this tool set.
 
 The [shared client](client.ts) authenticates every call with the host's bearer.
 The API checks current access, including on replay. A successful call returns
@@ -560,7 +669,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 007, guided, harness,
+the [journal](../state/migrations.ts) through 008, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -625,9 +734,9 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   001–004, 001–005 and 001–006 prefixes and the full 001–007 sequence. A failed
-   transaction rolls back; a committed upgrade is forward-only. Never downgrade
-   a migrated store in place.
+   001–004, 001–005, 001–006 and 001–007 prefixes and the full 001–008 sequence.
+   A failed transaction rolls back; a committed upgrade is forward-only. Never
+   downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and
    cluster identifier before resuming. Retry a failed frozen install in a
    fresh release directory. If no volume was ever created, finish the missing

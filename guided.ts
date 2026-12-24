@@ -21,6 +21,7 @@ import {
   type Run,
   type Work,
 } from "./core/guided.ts";
+import type { IssueRefusal, IssueSource, SavedIssue } from "./memory/repository-issue.ts";
 import {
   advanceRuntime,
   agentCapabilities,
@@ -31,6 +32,7 @@ import {
   targetFor,
 } from "./orchestration/guided.ts";
 import { review, testPlan } from "./orchestration/guided-review.ts";
+import { judgeIssueStep, type IssueStanding } from "./orchestration/issue-start.ts";
 import type { Policy } from "./orchestration/preflight.ts";
 import {
   bindTool,
@@ -54,6 +56,7 @@ import {
   type Registry,
 } from "./runtime/adapters.ts";
 import { RuntimeFailure } from "./runtime/runtime.ts";
+import { denyHandoff } from "./state/postgres-commands.ts";
 import {
   beginGuided,
   claimGuided,
@@ -64,6 +67,7 @@ import {
   saveGuided,
   type Authority,
 } from "./state/postgres-guided.ts";
+import { loadRunSource, type RunSourceRefused } from "./state/postgres-issues.ts";
 import {
   allocate,
   holdForSubmission,
@@ -111,6 +115,15 @@ type CheckOperations = Operations & {
  * It resolves with the validated output and rejects with the original ToolFailure.
  */
 type CheckOperation = (input: string) => Promise<unknown>;
+
+/** Identify the authenticated caller who asks for an issue. */
+type IssueCaller = {
+  /** Name the project whose policy applies. */
+  readonly projectId: string;
+
+  /** Name the actor whose access to the repository counts. */
+  readonly actorId: string;
+};
 
 /** Trusted host bindings. Re-resolve the actor and policy for every command and step. */
 export type GuidedHost = {
@@ -171,6 +184,12 @@ export type GuidedHost = {
    * the run in its checking phase, and nothing is called again.
    */
   test: (plan: ReturnType<typeof testPlan>, operation?: CheckOperation) => Promise<unknown>;
+
+  /**
+   * Supply the issue source for an authenticated caller, or omit it when no start may name an issue.
+   * The source must read with the access of that caller alone, because its answers are shown to them.
+   */
+  issues?: (caller: IssueCaller) => IssueSource;
 };
 
 /** A failed host action or journal operation cannot establish a safe point to resume. */
@@ -1169,6 +1188,139 @@ const startWork = Effect.fn(function* (
   return yield* provision(host, run, grant);
 });
 
+/** Continue without a source when the start named no issue. A damaged record stays a failure. */
+function withoutSource(error: RunSourceRefused) {
+  return error.reason === "Absent" ? Effect.succeed(undefined) : Effect.fail(error);
+}
+
+/** Load the captured issue of an execution, or nothing if its start named none. */
+export function findRunSource(key: Key) {
+  return loadRunSource(key).pipe(Effect.catchTag("RunSourceRefused", withoutSource));
+}
+
+/** The host hides the issue or one of its comments from a part of the readers. */
+function isRestricted(error: IssueRefusal) {
+  return error._tag === "IssueRefused" && error.reason === "Restricted";
+}
+
+/** The reference has the right form, but selects no single configured repository. */
+function namesNoRepository(error: IssueRefusal) {
+  return (
+    error._tag === "ReferenceRejected" &&
+    (error.reason === "Unregistered" || error.reason === "Conflict")
+  );
+}
+
+/**
+ * The account or its access does not permit the read of the repository, or the configuration does
+ * not name the repository (any more).
+ */
+export function deniesRepository(error: IssueRefusal) {
+  // Treat an unknown alias like a closed repository, so that no answer tells which aliases exist.
+  return (
+    error._tag === "AccessDenied" || error._tag === "RepositoryDenied" || namesNoRepository(error)
+  );
+}
+
+/**
+ * The caller may not read a stored issue any more. Its repository is closed to the caller, or the
+ * host hides the issue itself.
+ */
+export function deniesIssue(error: IssueRefusal) {
+  return deniesRepository(error) || isRestricted(error);
+}
+
+/** Describe an issue whose content was not compared and whose brief was not read. */
+function uncheckedStanding(access: IssueStanding["access"]): IssueStanding {
+  return {
+    access,
+    content: "unchecked",
+    open: {
+      conflicts: 0,
+      questions: 0,
+      unreviewedComments: 0,
+    },
+  };
+}
+
+/** Tell an ended access from a check without an answer. Neither says anything about the content. */
+export function refusedStanding(error: IssueRefusal) {
+  return uncheckedStanding(deniesIssue(error) ? "denied" : "unknown");
+}
+
+/** Report an access that the host confirmed. */
+function confirmedStanding() {
+  return uncheckedStanding("granted");
+}
+
+/**
+ * Verify the access to a captured issue by its header alone. An approval needs more, because the
+ * content is not compared.
+ */
+export function confirmStanding(issues: IssueSource, source: SavedIssue) {
+  return issues.confirm(source).pipe(
+    Effect.match({
+      onFailure: refusedStanding,
+      onSuccess: confirmedStanding,
+    }),
+  );
+}
+
+/** These steps give work to the agent. Every other one observes, keeps or stops what exists. */
+function handsOffWork({ progress }: Run) {
+  return progress._tag === "ready" || progress._tag === "open" || progress._tag === "send";
+}
+
+/** Ask for the actor who started the run, because the run works with the access of that actor. */
+function openRunIssues({ issues }: GuidedHost, { ticket, start }: Run) {
+  return issues?.({
+    projectId: ticket.projectId,
+    actorId: start.actorId,
+  });
+}
+
+/** Record a refused handoff on its own, so that the refusal of the step does not remove the row. */
+function recordRefusedHandoff({ ticket, start }: Run, grant: Work["grant"]) {
+  const { projectId, runId, executionId } = ticket;
+
+  return denyHandoff({
+    projectId,
+    runId,
+    executionId,
+    actorId: start.actorId,
+    operationId: grant,
+  }).pipe(Effect.mapError(reportUncertainOutcome));
+}
+
+/** Withhold the work once the actor who started the run may not read its issue any more. */
+const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
+  if (!handsOffWork(run)) {
+    return;
+  }
+
+  const stored = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
+  if (!stored) {
+    return;
+  }
+
+  const issues = openRunIssues(host, run);
+  if (!issues) {
+    return yield* uncertain;
+  }
+
+  const verdict = judgeIssueStep("handoff", yield* confirmStanding(issues, stored.source));
+  if (verdict === "denied") {
+    yield* recordRefusedHandoff(run, grant);
+
+    return yield* denied;
+  }
+
+  // A check without an answer is no refusal, so it leaves no row in the audit.
+  if (verdict !== "allow") {
+    return yield* uncertain;
+  }
+});
+
 /** Retire committed work or advance one authorized step at the current cursor. */
 const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ticket: Ticket) {
   const { progress } = run;
@@ -1186,6 +1338,9 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
   if (progress._tag === "allocating") {
     return yield* uncertain;
   }
+
+  // Ask before the step is admitted, because the issue host can answer slowly.
+  yield* admitHandoff(host, run, progress.grant);
 
   // Check before allocation: a run without its executor or tool must not gain a worktree.
   const current = yield* admitStep(host, run);

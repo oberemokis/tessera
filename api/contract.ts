@@ -16,8 +16,11 @@ import {
   Conflict,
   Control,
   Decision,
+  IssueRuns,
+  IssueSelection,
   Plan,
   Receipt,
+  RunSource,
   RunTarget,
   Selection,
   Start,
@@ -161,6 +164,28 @@ const operations = HttpApiGroup.make("operations").add(
     },
     /** Return the resolved public configuration. */
     success: Configuration,
+  }),
+  /** List the runs that started from one issue. */
+  Endpoint.get("issueRuns", `${project}/issue-runs`, {
+    /** Address one project. */
+    params: {
+      /** Select the owning project. */
+      projectId,
+    },
+    /** Name the issue in the query, because its reference contains a number sign. */
+    query: {
+      /** Require the reference of exactly one issue. */
+      issue: IssueSelection.fields.issue,
+    },
+    /** Return the verified issue and the runs that the caller may read. */
+    success: IssueRuns,
+  }),
+  /** Read the captured issue of one execution. */
+  Endpoint.get("runSource", `${execution}/source`, {
+    /** Identify the execution within its run. */
+    params: Target,
+    /** Return the captured quotes and whether they are still current. */
+    success: RunSource,
   }),
   /** Read published evidence by content identity. */
   Endpoint.get("artifact", `${project}/artifacts/:ownerId/:digest`, {
