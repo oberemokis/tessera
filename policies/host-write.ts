@@ -77,6 +77,54 @@ export function boundRepositories({
   return [source, destination];
 }
 
+/** Name the one project, saved repository and account that a recorded decision enables. */
+export type RouteTarget = {
+  /** Identify the project whose policy governs the write. */
+  readonly projectId: string;
+
+  /** Name the installation. */
+  readonly adapter: string;
+
+  /** Select the host. */
+  readonly apiRoot: string;
+
+  /** Select the repository at that host. */
+  readonly repositoryId: string;
+
+  /** Identify the account at that host that writes. */
+  readonly principalId: string;
+};
+
+/** Compare a decision with the installation, the repository and the account of a saved target. */
+function matchesDestination(route: RouteTarget, saved: RepositoryBinding) {
+  // IDs are unique at one host only, so the address of the host belongs to the comparison.
+  return (
+    route.adapter === saved.binding.adapter &&
+    route.apiRoot === saved.apiRoot &&
+    route.repositoryId === saved.repositoryId &&
+    route.principalId === saved.principalId
+  );
+}
+
+/**
+ * Say whether a decision names exactly the project, the repository and the account of a write.
+ * @param route Target that the recorded decision enables.
+ * @param projectId Project of the write.
+ * @param saved Destination of the write. It must belong to the same project.
+ * @returns Whether every part is the same. No part has a wildcard.
+ */
+export function coversTarget(
+  route: RouteTarget,
+  projectId: string,
+  saved: RepositoryBinding,
+): boolean {
+  return (
+    route.projectId === projectId &&
+    saved.projectId === projectId &&
+    matchesDestination(route, saved)
+  );
+}
+
 /** List the identity of a change in a fixed order, or null for the repository itself. */
 function changeInputs({ object }: RepositoryBinding) {
   if (!object) {

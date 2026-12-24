@@ -277,14 +277,20 @@ export type ReviewForm = {
   readonly decode: ReviewProvider["decode"];
 };
 
-/** Select the reviews of one source branch in one target repository. */
-export type ReviewSearch = {
-  /** List the segments of the reviews of the target repository. */
+/** Select one list of a host. */
+export type ListQuery = {
+  /** List the path segments of the list below the API root. */
   readonly segments: readonly string[];
 
-  /** Supply the parameters that limit the list to the branch, as the provider spells them. */
+  /**
+   * Supply the parameters that select the entries, as the provider spells them. A host can leave
+   * out closed entries without a parameter for their state.
+   */
   readonly filters: RepositoryQuery;
+};
 
+/** Select the reviews of one source branch in one target repository, in every state. */
+export type ReviewSearch = ListQuery & {
   /** Identify the source repository of every wanted review. */
   readonly repositoryId: string;
 
@@ -318,8 +324,13 @@ export function pageAddress({ webOrigin }: RepositoryInstance) {
   return S.String.check(S.makeFilter(isOwnPage));
 }
 
-/** Refuse an answer in another form without quoting it. */
-function requireDecoded<A>(
+/**
+ * Refuse an answer in another form without quoting it.
+ * @param instance Installation that the failure names.
+ * @param decoded Decoded answer, or nothing for another form.
+ * @returns The decoded answer, or the failure `InvalidReport`.
+ */
+export function requireDecoded<A>(
   instance: RepositoryInstance,
   decoded: Decoded<A>,
 ): Result.Result<A, RepositoryFailure> {
@@ -373,17 +384,16 @@ function entriesOf(body: unknown): Decoded<readonly unknown[]> {
 }
 
 /** Read every entry of a list, or fail if the list does not end within the permitted pages. */
-const readEntries = Effect.fn(function* (
+export const readEntries = Effect.fn(function* (
   api: RepositoryApi,
   instance: RepositoryInstance,
-  { segments, filters }: ReviewSearch,
+  { segments, filters }: ListQuery,
 ) {
   const entries: unknown[] = [];
 
   for (let page = 1; page <= pageLimit; page += 1) {
     const { body } = yield* api.get(segments, {
       ...filters,
-      state: "all",
       per_page: String(pageLength),
       page: String(page),
     });
@@ -397,7 +407,7 @@ const readEntries = Effect.fn(function* (
     }
   }
 
-  // A review on a later page would look like none, and a second one could then be opened.
+  // An entry on a later page would look absent, and a second one could then be written.
   return yield* repositoryFailure(instance, "InvalidReport");
 });
 

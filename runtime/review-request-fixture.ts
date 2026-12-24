@@ -768,7 +768,7 @@ function instanceOf({ directory }: RepositoryHost, name: string): RepositoryInst
  * The second installation stays as the fixture of the repository host supplies it.
  * @param servers Controlled servers of one test.
  * @param form Wire format of the first installation.
- * @returns The configured host, its reviews and the routes that a decision enables.
+ * @returns The configured host, its reviews and the wire format of its first installation.
  */
 export function reviewHost(servers: Servers, form: HostForm) {
   const isGithub = form === "github";
@@ -813,9 +813,6 @@ export function reviewHost(servers: Servers, form: HostForm) {
     host: configured,
     forge: reviewForge(servers.first, form),
     provider,
-
-    /** Enable the first installation alone. */
-    routes: new Map([[first.id, provider]]),
   };
 }
 

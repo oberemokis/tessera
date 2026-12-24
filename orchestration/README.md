@@ -327,9 +327,10 @@ review, the review is open, its target branch is the approved one and its
 version is unchanged. The version covers the title, the body, the draft state,
 whether the review is open, and both branches. A push does not change it.
 
-`routes` lists the installations with a recorded decision. A new write to any
-other one is refused as `disabled`, and an opening whose source the provider
-cannot name as `source`. Both refusals send nothing and store no operation and no
+`routes` lists the recorded decisions. Each one names one project, one
+installation, one repository and one account, and nothing in it is a wildcard. A
+new write to any other target is refused as `disabled`, and an opening whose
+source the provider cannot name as `source`. Both refusals send nothing and store no operation and no
 receipt. Only the audit trail receives an entry. The approval stays usable, so the
 same request and approval work after the route is enabled. An earlier write keeps
 its outcome if its route is disabled later.

@@ -121,9 +121,9 @@ to enable each route.
   Without it Git can fall back to WebDAV, which ignores the expected value.
   No product workflow calls it yet, so no route is enabled.
 - A [review request](../orchestration/README.md#review-requests) is a write of
-  its own with its own approval, never a consequence of a push. A caller lists
-  the installations with a recorded decision, and any other host answers
-  `disabled`. No product workflow calls it yet. GitLab stays off until
+  its own with its own approval, never a consequence of a push. A recorded
+  decision enables it for one repository and one account, and any other target
+  answers `disabled`. No product workflow calls it yet. GitLab stays off until
   [G-20](https://github.com/oberemokis/tessera/issues/95).
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,

@@ -240,6 +240,8 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
       segments: pullSegments(target.path),
       filters: {
         head: headOf(source, sourceRef),
+        // GitHub lists only open pull requests without this parameter.
+        state: "all",
       },
       repositoryId: source.repositoryId,
       ref: sourceRef,

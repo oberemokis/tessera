@@ -1,0 +1,660 @@
+import { Effect, Result, Schema as S } from "effect";
+import type { SqlClient } from "effect/sql";
+import {
+  HostUnknown,
+  type HostDenied,
+  type HostEvidence,
+  type HostIntent,
+  type HostReceipt,
+} from "../core/host-operation.ts";
+import type { RepositoryBinding } from "../core/repository.ts";
+import { OperationId } from "../core/vocabulary.ts";
+import { AccessDenied } from "../policies/access.ts";
+import { boundRepositories } from "../policies/host-write.ts";
+import {
+  confirmRepository,
+  type ReadRefusal,
+  type RepositoryCaller,
+  type RepositoryHost,
+  type RepositoryRefusal,
+  type WriteAnswer,
+  type WriteRequest,
+  type WritingApi,
+} from "../runtime/repository-host.ts";
+import {
+  checkReads,
+  reconcileHostOperation,
+  runHostOperation,
+  type HostAdapter,
+  type HostAttempt,
+  type HostCommand,
+  type HostFailure,
+  type HostOutcome,
+  type HostReply,
+  type HostServices,
+} from "./host-operation.ts";
+
+/** Hold the answer to the one write of a call, so that a failure after it cannot hide it. */
+export type WriteProgress = {
+  /** Hold what is known about the write now. The sender replaces it while the call runs. */
+  answer:
+    /** The host reports this effect. */
+    | HostEvidence
+    /** The host refused the write. */
+    | "rejected"
+    /** The write has started, and no answer proves its result. */
+    | "unknown"
+    /** The write has not started. */
+    | null;
+};
+
+/** Supply the trusted services that every write to a host shares. No field comes from a request. */
+export type DeliveryServices = Pick<
+  HostServices,
+  /** Supply the durable store of intents and outcomes. */
+  | "store"
+  /** Resolve the current facts for the approval. */
+  | "write"
+  /** Check whether the caller may read a saved repository now. */
+  | "read"
+> & {
+  /** Supply the configuration and the credentials of the repository hosts. */
+  readonly host: RepositoryHost;
+
+  /**
+   * Identify who reads one saved repository from its host, and under which limits. The source and
+   * the destination have grants of their own, so the facts are asked for each of them.
+   */
+  readonly caller: (saved: RepositoryBinding) => RepositoryCaller;
+};
+
+/** Describe one planned write to a host. `Reason` lists why this kind of write is refused. */
+export type HostWrite<Reason extends string> = {
+  /** Describe the write as a host operation. */
+  readonly intent: HostIntent;
+
+  /** Supply the exact bytes that the intent names by their digest. */
+  readonly payload: Uint8Array;
+
+  /** Supply the trusted configuration, credentials and checks. */
+  readonly services: DeliveryServices;
+
+  /** Name why no route can carry the write now. It needs no request and is asked before each use. */
+  readonly withheld: () =>
+    /** No route can carry the write for this reason. */
+    | Reason
+    /** A route can carry the write. */
+    | undefined;
+
+  /** List the effects that could belong to the operation. Any failure proves nothing. */
+  readonly observe: (operationId: string) => Effect.Effect<readonly HostEvidence[], unknown>;
+
+  /**
+   * Check the target, then send at most once. A failure names the reason. The progress receives the
+   * answer to the write, because the answer counts even if this step fails after it.
+   */
+  readonly send: (
+    attempt: HostAttempt,
+    mayStillSend: Effect.Effect<boolean>,
+    progress: WriteProgress,
+  ) => Effect.Effect<void, Reason>;
+};
+
+/** Receive the end of one delivery. */
+export type DeliveryEnd<Reason extends string> =
+  /** No route carries the write. There is no operation, and the approval stays usable. */
+  | {
+      /** Select a write that no route carries. */
+      readonly kind: "withheld";
+
+      /** Name why no route carries the write. */
+      readonly reason: Reason;
+    }
+  /** The operation has an outcome. */
+  | {
+      /** Select a write with a stored operation. */
+      readonly kind: "settled";
+
+      /** Say what is known about the write. */
+      readonly outcome: HostOutcome;
+
+      /** Say why this call saw no effect. */
+      readonly reason:
+        /** A check from before the write found this reason. */
+        | Reason
+        /** The host refused the write. */
+        | "rejected"
+        /** This call saw no reason. */
+        | null;
+    };
+
+/** Receive the end of a delivery whose operation has an outcome. */
+type SettledEnd<Reason extends string> = Extract<
+  DeliveryEnd<Reason>,
+  {
+    /** Select a write with a stored operation. */
+    readonly kind: "settled";
+  }
+>;
+
+/** Describe the part of a receipt that the stored outcome decides. */
+type SettledFacts<Reason extends string> = {
+  /** Say what is known about the write. */
+  readonly result:
+    /** The write of this operation had its effect. */
+    | "published"
+    /** The write of this operation had no effect. */
+    | "refused"
+    /** The write may have had an effect. Nothing is sent again. */
+    | "uncertain";
+
+  /** Name the reason for a refusal that this call saw. */
+  readonly reason:
+    /** A check from before the write found this reason. */
+    | Reason
+    /** The host refused the write. */
+    | "rejected"
+    /** The write is not refused, or this call saw no reason. */
+    | null;
+
+  /** Identify the operation behind a published write. */
+  readonly operationId:
+    /** This operation caused the effect. */
+    | typeof OperationId.Type
+    /** No effect is attributed to the operation. */
+    | null;
+
+  /** Supply the stored receipt of the effect. */
+  readonly effect:
+    /** The store holds this receipt. */
+    | HostReceipt
+    /** No effect is attributed to the operation. */
+    | null;
+};
+
+/** Keep what one call learns, so that a failure after it cannot hide it. */
+type Delivery<Reason extends string> = {
+  /** Hold the first reason against the write from before it started. */
+  refusal:
+    /** The write did not start for this reason. */
+    | Reason
+    /** Nothing has refused the write. */
+    | null;
+
+  /** Hold the answer to the write. */
+  readonly progress: WriteProgress;
+};
+
+/** Hold one call that may write. */
+type DeliveryCall<Reason extends string> = {
+  /** Supply the planned write. */
+  readonly write: HostWrite<Reason>;
+
+  /** Receive what the call learns. */
+  readonly delivery: Delivery<Reason>;
+};
+
+/** Require that the approval still covers the write. */
+const requireApproval = Effect.fn(function* (mayStillSend: Effect.Effect<boolean>) {
+  const allowed = yield* mayStillSend;
+
+  if (!allowed) {
+    yield* new AccessDenied({
+      reason: "grant",
+    });
+  }
+});
+
+/** Read the effect from the body of an accepted write. */
+type EffectReader = (body: unknown) =>
+  /** The body shows this effect. */
+  | HostEvidence
+  /** The body has another form. */
+  | undefined;
+
+/** Read what the answer to a write proves. An answer in another form proves nothing. */
+function learnedFrom(answer: WriteAnswer, learn: EffectReader): WriteProgress["answer"] {
+  if (answer.outcome !== "accepted") {
+    return answer.outcome;
+  }
+
+  return learn(answer.body) ?? "unknown";
+}
+
+/**
+ * Send a prepared request once if the approval still covers it, and keep what the answer proves.
+ * A failure means that nothing was sent.
+ * @param api Verified destination that receives the request.
+ * @param request Request that passed every other check.
+ * @param mayStillSend Last check of the approval. For `false` nothing is sent.
+ * @param progress Receives the answer to the write.
+ * @param learn Reads the effect from the body of an accepted write, or nothing for another form.
+ * @returns Nothing, because the answer stands in the progress.
+ */
+export function sendPrepared(
+  api: WritingApi,
+  request: WriteRequest,
+  mayStillSend: Effect.Effect<boolean>,
+  progress: WriteProgress,
+  learn: EffectReader,
+): Effect.Effect<void, ReadRefusal> {
+  /** Take the start back, because a write that fails was never sent. */
+  function takeBack(failure: ReadRefusal) {
+    progress.answer = null;
+
+    return Effect.fail(failure);
+  }
+
+  return Effect.gen(
+    /** Ask for the approval, then write and keep the answer. */
+    function* send() {
+      // The authority can end while the host answers the checks, so nothing comes between it and
+      // the write. A refused write does not ask, because a failed check can revoke the approval.
+      yield* requireApproval(mayStillSend);
+
+      // From here on, only an answer can prove that the write had no effect.
+      progress.answer = "unknown";
+
+      const answer = yield* api.write(request).pipe(Effect.catch(takeBack));
+
+      progress.answer = learnedFrom(answer, learn);
+    },
+  );
+}
+
+/** Answer for one attempt from what the call has learned. */
+function replyOf({ answer }: WriteProgress): Effect.Effect<HostReply, HostUnknown> {
+  if (answer === "unknown") {
+    return Effect.fail(new HostUnknown());
+  }
+
+  // Without an answer no write has started, so there is no effect either.
+  if (answer === null) {
+    return Effect.succeed("refused");
+  }
+
+  return Effect.succeed(answer === "rejected" ? "refused" : answer);
+}
+
+/** Report a failed observation, which proves neither an effect nor its absence. */
+function leaveUnknown() {
+  return new HostUnknown();
+}
+
+/** Describe the part of an adapter that never writes. */
+function observingPart(write: HostWrite<string>): Omit<
+  HostAdapter,
+  /** Leave out the part that can write. */
+  "dispatch"
+> {
+  const { action, destination } = write.intent;
+
+  const { apiRoot, principalId } = destination;
+
+  /** List the present effects. The list never proves that a write had none. */
+  function observe({ operationId }: HostAttempt) {
+    return write.observe(operationId).pipe(Effect.mapError(leaveUnknown));
+  }
+
+  return {
+    action,
+    apiRoot,
+    principalId,
+    idempotencyMs: null,
+    observe,
+  };
+}
+
+/** Translate a write for the host operation. */
+function writingAdapter<Reason extends string>({
+  write,
+  delivery,
+}: DeliveryCall<Reason>): HostAdapter {
+  const { progress } = delivery;
+
+  /** Keep the reason of a failure. */
+  function keepReason(reason: Reason) {
+    delivery.refusal = reason;
+
+    return Effect.void;
+  }
+
+  /** Read the progress only after the work has ended. */
+  function reply() {
+    return replyOf(progress);
+  }
+
+  /** Write at most once. The answer to the write counts even if the access ends after it. */
+  function dispatch(
+    attempt: HostAttempt,
+    _payload: Uint8Array,
+    mayStillSend: Effect.Effect<boolean>,
+  ) {
+    return write
+      .send(attempt, mayStillSend, progress)
+      .pipe(Effect.catch(keepReason), Effect.flatMap(reply));
+  }
+
+  return {
+    ...observingPart(write),
+    dispatch,
+  };
+}
+
+/** Look for the effect of an earlier write without any way to send another one. */
+function recoveringAdapter(write: HostWrite<string>): HostAdapter {
+  /** Send nothing. Such an attempt has no effect, which is what a refusal says. */
+  function dispatch() {
+    return Effect.succeed("refused" as const);
+  }
+
+  return {
+    ...observingPart(write),
+    dispatch,
+  };
+}
+
+/** Supply the trusted services of the host operation for one adapter. */
+function operationServices(services: DeliveryServices, adapter: HostAdapter): HostServices {
+  const { store, write, read, host, caller } = services;
+
+  /** Ask the host for a saved repository with the grant of that repository. */
+  function confirm(saved: RepositoryBinding) {
+    return confirmRepository(host, saved, caller(saved));
+  }
+
+  return {
+    store,
+    adapter,
+    confirm,
+    write,
+    read,
+  };
+}
+
+/**
+ * Judge the route each time before the current facts for the approval are resolved.
+ * A route that cannot carry the write denies the approval, and the delivery keeps the reason.
+ */
+function judgedWrite<Reason extends string>({
+  write,
+  delivery,
+}: DeliveryCall<Reason>): HostServices["write"] {
+  const { withheld, services } = write;
+
+  /** Keep the reason here, because the denial of an approval cannot name it. */
+  function denyApproval(reason: Reason) {
+    delivery.refusal = reason;
+
+    return Effect.fail(
+      new AccessDenied({
+        reason: "grant",
+      }),
+    );
+  }
+
+  return Effect.gen(
+    /** Require a route that can carry the write, then resolve the facts. */
+    function* resolve() {
+      const reason = withheld();
+
+      if (reason !== undefined) {
+        return yield* denyApproval(reason);
+      }
+
+      return yield* services.write;
+    },
+  );
+}
+
+/** Supply the services of the call that may write. */
+function writingServices<Reason extends string>(call: DeliveryCall<Reason>): HostServices {
+  return {
+    ...operationServices(call.write.services, writingAdapter(call)),
+    // The lookup of an earlier operation comes before the approval, so an earlier write keeps its
+    // outcome. A check before the lookup would report a write that was sent as refused.
+    write: judgedWrite(call),
+  };
+}
+
+/** List every failure that ends a call although its write may have been sent. */
+type RecoveryFailure = Exclude<
+  HostFailure,
+  /** A refusal only stops the look for the effect, so the outcome stays open. */
+  RepositoryRefusal
+>;
+
+/** Look for the effect of a write whose outcome is open. It sends nothing. */
+function recoverWrite(
+  write: HostWrite<string>,
+  command: HostCommand,
+  open: HostOutcome,
+): Effect.Effect<HostOutcome, RecoveryFailure, SqlClient.SqlClient> {
+  /** Keep the open outcome, because a write may have been sent whatever stops the look for it. */
+  function keepOpen() {
+    return Effect.succeed(open);
+  }
+
+  // The return type names no refusal, so a new one does not compile until it is listed here.
+  return reconcileHostOperation(
+    command,
+    operationServices(write.services, recoveringAdapter(write)),
+  ).pipe(
+    Effect.catchTag(
+      [
+        "ReferenceRejected",
+        "AccessDenied",
+        "BindingFailure",
+        "SecretFailure",
+        "RepositoryDenied",
+        "RepositoryFailure",
+        "HostBudgetRefused",
+      ],
+      keepOpen,
+    ),
+  );
+}
+
+/** Write once, or look for the effect of an earlier write whose outcome is open. */
+function runWrite<Reason extends string>(
+  call: DeliveryCall<Reason>,
+  command: HostCommand,
+): Effect.Effect<HostOutcome, HostFailure, SqlClient.SqlClient> {
+  return Effect.gen(
+    /** Run the operation, and recover only an open outcome. */
+    function* run() {
+      const outcome = yield* runHostOperation(command, writingServices(call));
+
+      if (outcome.result !== "uncertain") {
+        return outcome;
+      }
+
+      return yield* recoverWrite(call.write, command, outcome);
+    },
+  );
+}
+
+/** Read the reason if this call denied the approval itself, and null for any other denial. */
+function ownReason<Reason extends string>(
+  { refusal }: Delivery<Reason>,
+  { reason }: HostDenied,
+): Delivery<Reason>["refusal"] {
+  // The dispatch keeps a reason as well, but no call that got so far is denied as "approval".
+  return reason === "approval" ? refusal : null;
+}
+
+/** Turn a denial that the route caused into a withheld end, and keep any other denial. */
+function explainDenial<Reason extends string>(
+  delivery: Delivery<Reason>,
+  denied: HostDenied,
+): Effect.Effect<DeliveryEnd<Reason>, HostDenied> {
+  const reason = ownReason(delivery, denied);
+
+  if (reason === null) {
+    return Effect.fail(denied);
+  }
+
+  return Effect.succeed({
+    kind: "withheld",
+    reason,
+  });
+}
+
+/** Name the reason that this call saw for a write without an effect. */
+function seenReason<Reason extends string>({
+  refusal,
+  progress,
+}: Delivery<Reason>): SettledEnd<Reason>["reason"] {
+  return progress.answer === "rejected" ? progress.answer : refusal;
+}
+
+/** Run a write, and withhold it like a malformed request if its route cannot carry it. */
+function runRoutedWrite<Reason extends string>(
+  call: DeliveryCall<Reason>,
+  command: HostCommand,
+): Effect.Effect<DeliveryEnd<Reason>, HostFailure, SqlClient.SqlClient> {
+  const { delivery } = call;
+
+  /** Add the reason that this call saw to the outcome. */
+  function settle(outcome: HostOutcome): DeliveryEnd<Reason> {
+    return {
+      kind: "settled",
+      outcome,
+      reason: seenReason(delivery),
+    };
+  }
+
+  /** Look for the reason that this call kept. */
+  function explain(denied: HostDenied) {
+    return explainDenial(delivery, denied);
+  }
+
+  return runWrite(call, command).pipe(Effect.map(settle), Effect.catchTag("HostDenied", explain));
+}
+
+/**
+ * Deliver one approved write, or return what is known about an earlier attempt.
+ * It sends at most one write for an operation and never repeats a write without an answer.
+ *
+ * A route that cannot carry the write leaves no operation in the store, only an audit entry, and
+ * the approval stays usable. An earlier write keeps its outcome, because its operation is found
+ * before the route is judged.
+ * @param write Planned write with its route and its trusted services.
+ * @param authority Terms and grant of the approval.
+ * @returns The outcome of the operation, or the reason why no route carries the write.
+ */
+export function deliverWrite<Reason extends string>(
+  write: HostWrite<Reason>,
+  authority: Pick<
+    HostCommand,
+    /** Supply the terms of the approval. */
+    | "scope"
+    /** Supply the operation ID that the consumed approval created. */
+    | "grant"
+  >,
+): Effect.Effect<DeliveryEnd<Reason>, HostFailure, SqlClient.SqlClient> {
+  const { intent, payload } = write;
+
+  const { scope, grant } = authority;
+
+  const command: HostCommand = {
+    intent,
+    scope,
+    grant,
+    payload,
+  };
+
+  return Effect.gen(
+    /** Start each run with nothing learned, because the same effect can run more than once. */
+    function* deliver() {
+      const call: DeliveryCall<Reason> = {
+        write,
+        delivery: {
+          refusal: null,
+          progress: {
+            answer: null,
+          },
+        },
+      };
+
+      return yield* runRoutedWrite(call, command);
+    },
+  );
+}
+
+/** Validate an operation ID for a receipt. */
+const decodeOperationId = S.decodeUnknownResult(OperationId);
+
+/**
+ * Describe the part of a receipt that the stored outcome decides.
+ * @param end End of a delivery whose operation has an outcome.
+ * @returns The result with the receipt of an effect, or with the reason for a refusal.
+ */
+export function settledFacts<Reason extends string>({
+  outcome,
+  reason,
+}: SettledEnd<Reason>): SettledFacts<Reason> {
+  if (outcome.result === "observed") {
+    return {
+      result: "published",
+      reason: null,
+      // The store has validated the ID already, so another form is a defect.
+      operationId: Result.getOrThrow(decodeOperationId(outcome.operationId)),
+      effect: outcome.receipt,
+    };
+  }
+
+  if (outcome.result === "absent") {
+    return {
+      result: "refused",
+      reason,
+      operationId: null,
+      effect: null,
+    };
+  }
+
+  return {
+    result: "uncertain",
+    reason: null,
+    operationId: null,
+    effect: null,
+  };
+}
+
+/** Require that the caller may read the source and the destination now. */
+function requireReads(intent: HostIntent, services: DeliveryServices) {
+  return checkReads(intent, boundRepositories(intent), services);
+}
+
+/**
+ * Run a check between two checks of the read access, and withhold also a failure.
+ * @param intent Write whose source and destination the caller must be able to read.
+ * @param services Trusted services with the read check of the caller.
+ * @param inspect Check that asks the host. It starts only after the first check of the access.
+ * @returns The result or the failure of the check, or the denial of the access.
+ */
+export function inspectBetweenReads<A, E>(
+  intent: HostIntent,
+  services: DeliveryServices,
+  inspect: Effect.Effect<A, E>,
+): Effect.Effect<
+  A,
+  /** The check failed, and the caller may still read both repositories. */
+  | E
+  /** The caller may not read the source or the destination now. */
+  | AccessDenied
+> {
+  return Effect.gen(
+    /** Keep a failure as a value until the access is checked again. */
+    function* inspectWithAccess() {
+      yield* requireReads(intent, services);
+
+      const inspected = yield* Effect.result(inspect);
+
+      // The caller can lose access while the host answers, so a failure is withheld as well.
+      yield* requireReads(intent, services);
+
+      return yield* Effect.fromResult(inspected);
+    },
+  );
+}

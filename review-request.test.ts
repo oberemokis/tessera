@@ -12,6 +12,7 @@ import {
   reviewPlan,
   type OpenRequest,
   type ReviewRequest,
+  type ReviewRoute,
   type ReviewServices,
   type UpdateRequest,
 } from "./orchestration/review-request.ts";
@@ -38,6 +39,7 @@ import {
   success,
   syntheticToken,
   firstSite,
+  secondSite,
 } from "./runtime/repository-host-fixture.ts";
 import {
   reviewFork,
@@ -81,7 +83,7 @@ function openServers() {
 async function openWorld(form: HostForm = "github") {
   const servers = await openServers();
 
-  const { forge, host, provider, routes } = reviewHost(servers, form);
+  const { forge, host, provider } = reviewHost(servers, form);
 
   forge.setBranch(reviewFork, "feature", head);
 
@@ -105,7 +107,6 @@ async function openWorld(form: HostForm = "github") {
     forge,
     host,
     provider,
-    routes,
     facts,
     destination,
     source,
@@ -114,6 +115,22 @@ async function openWorld(form: HostForm = "github") {
 
 /** Receive the host and the bindings of one test. */
 type World = Awaited<ReturnType<typeof openWorld>>;
+
+/** Record the decision for the target repository and its account, with parts of it replaced. */
+function routeTo(
+  { destination, provider }: Pick<World, "destination" | "provider">,
+  changes: Partial<ReviewRoute> = {},
+): ReviewRoute {
+  return {
+    projectId,
+    adapter: destination.binding.adapter,
+    apiRoot: destination.apiRoot,
+    repositoryId: destination.repositoryId,
+    principalId: destination.principalId,
+    provider,
+    ...changes,
+  };
+}
 
 /** Ask to open the review of the fork, with parts of the opening or the command replaced. */
 function openRequest(
@@ -204,7 +221,7 @@ function servicesFor(
   return {
     ...ownerServices(world.facts, authority),
     host: world.host,
-    routes: world.routes,
+    routes: [routeTo(world)],
     record: recordReview,
     ...changes,
   };
@@ -901,7 +918,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectFields(
         await publish(world, request, authority, {
-          routes: new Map(),
+          routes: [],
         }),
         {
           result: "refused",
@@ -925,6 +942,87 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         result: "published",
         operationId: authority.grant,
       });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Name one part of a decision that belongs to another target. */
+  const otherDecisions: readonly {
+    /** Name the part in the title. */
+    readonly part: string;
+
+    /** Replace the part. */
+    readonly changes: Partial<ReviewRoute>;
+  }[] = [
+    {
+      part: "project",
+      changes: {
+        projectId: "PROJECT-other",
+      },
+    },
+    {
+      part: "installation",
+      changes: {
+        adapter: secondSite.instance,
+      },
+    },
+    {
+      part: "host address",
+      changes: {
+        apiRoot: "https://other.example/api",
+      },
+    },
+    {
+      part: "repository",
+      changes: {
+        repositoryId: reviewSibling.repositoryId,
+      },
+    },
+    {
+      part: "account",
+      changes: {
+        principalId: "999",
+      },
+    },
+  ];
+
+  test.each(otherDecisions)(
+    "refuses a write whose recorded decision names another $part",
+    /** The decision for the exact target is the control. */
+    async function refuseOtherDecision({ changes }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const other = routeTo(world, changes);
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes: [other],
+        }),
+        {
+          result: "refused",
+          reason: "disabled",
+          operationId: null,
+        },
+      );
+
+      expectEqual(world.forge.writes(), []);
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes: [other, routeTo(world)],
+        }),
+        {
+          result: "published",
+          operationId: authority.grant,
+        },
+      );
 
       expectEqual(world.forge.writes().length, 1);
     },
@@ -976,7 +1074,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectFields(
         await publish(world, request, authority, {
-          routes: new Map(),
+          routes: [],
         }),
         outcome,
       );
@@ -2066,7 +2164,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectFields(
         await preview(world, request, authority, {
-          routes: new Map(),
+          routes: [],
         }),
         {
           success: {
@@ -2153,19 +2251,16 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         return Effect.tap(world.provider.tip(...asked), endGrant);
       }
 
-      const routes = new Map([
-        [
-          request.destination.binding.adapter,
-          {
-            ...world.provider,
-            tip,
-          },
-        ],
-      ]);
+      const route = routeTo(world, {
+        provider: {
+          ...world.provider,
+          tip,
+        },
+      });
 
       expectFields(
         await preview(world, request, authority, {
-          routes,
+          routes: [route],
         }),
         {
           failure: {

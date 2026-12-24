@@ -2077,6 +2077,18 @@ export function useSavedCredential<A>(
   );
 }
 
+/** Supply one plain value of a body. */
+export type WriteScalar =
+  /** The value is text. */
+  | string
+  /** The value is a number. */
+  | number
+  /** The value is a choice. */
+  | boolean;
+
+/** Supply the fields of one object inside a body. It holds plain values and no further object. */
+export type WriteObject = Readonly<Record<string, WriteScalar>>;
+
 /** Describe one write below the API root. */
 export type WriteRequest = {
   /** Select the HTTP method. */
@@ -2091,16 +2103,14 @@ export type WriteRequest = {
   /** List the path segments below the API root. Each is encoded alone. */
   readonly segments: readonly string[];
 
-  /** Supply the fields of the body, which is sent as JSON. */
+  /** Supply the fields of the body, which is sent as JSON. No field holds a list. */
   readonly body: Readonly<
     Record<
       string,
-      /** The field holds text. */
-      | string
-      /** The field holds a number. */
-      | number
-      /** The field holds a choice. */
-      | boolean
+      /** The field holds one value. */
+      | WriteScalar
+      /** The field holds one object, such as the position of a comment. */
+      | WriteObject
     >
   >;
 };

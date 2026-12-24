@@ -1,20 +1,13 @@
-import { Data, Effect, Result, Schema as S } from "effect";
+import { Data, Effect, Result } from "effect";
 import type { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
-import {
-  decodeHostIntent,
-  HostUnknown,
-  type HostDenied,
-  type HostEvidence,
-  type HostIntent,
-} from "../core/host-operation.ts";
+import { decodeHostIntent, type HostEvidence, type HostIntent } from "../core/host-operation.ts";
 import type { RepositoryBinding } from "../core/repository.ts";
 import type { ObservedReview, ReviewReason, ReviewReceipt, Tips } from "../core/review-request.ts";
-import { OperationId } from "../core/vocabulary.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
 import { AccessDenied } from "../policies/access.ts";
-import { boundRepositories } from "../policies/host-write.ts";
+import { coversTarget, type RouteTarget } from "../policies/host-write.ts";
 import {
   changeRefusal,
   markBody,
@@ -32,18 +25,14 @@ import {
   type TextChange,
 } from "../policies/review-request.ts";
 import {
-  confirmRepository,
   readWithSaved,
   writeWithSaved,
   type ReadRefusal,
   type RepositoryApi,
-  type RepositoryCaller,
-  type RepositoryHost,
   type RepositoryReading,
   type RepositoryRefusal,
   type VerifiedRead,
   type VerifiedWrite,
-  type WriteAnswer,
   type WriteRequest,
 } from "../runtime/repository-host.ts";
 import {
@@ -57,17 +46,15 @@ import {
   type ReviewTerms,
 } from "../runtime/review-request.ts";
 import {
-  checkReads,
-  reconcileHostOperation,
-  runHostOperation,
-  type HostAdapter,
-  type HostAttempt,
-  type HostCommand,
-  type HostFailure,
-  type HostOutcome,
-  type HostReply,
-  type HostServices,
-} from "./host-operation.ts";
+  deliverWrite,
+  inspectBetweenReads,
+  sendPrepared,
+  settledFacts,
+  type DeliveryServices,
+  type HostWrite,
+  type WriteProgress,
+} from "./host-delivery.ts";
+import type { HostAttempt, HostCommand, HostFailure, HostOutcome } from "./host-operation.ts";
 
 /** Identify the command and the two repositories of a review. */
 type Requested = {
@@ -133,6 +120,12 @@ export type ReviewPlan = {
   readonly notices: readonly ReviewNotice[];
 };
 
+/** Describe a recorded decision that enables review requests for one repository and one account. */
+export type ReviewRoute = RouteTarget & {
+  /** Supply the wire format of the host. */
+  readonly provider: ReviewProvider;
+};
+
 /** Identify the command that a receipt belongs to, without its repositories and its text. */
 type ReceiptKey = Pick<
   Requested,
@@ -146,16 +139,11 @@ type ReceiptKey = Pick<
   | "runId"
 >;
 
-/** Supply everything that a review trusts. No field comes from a request. */
-export type ReviewServices = Pick<
-  HostServices,
-  /** Supply the durable store of intents and outcomes. */
-  | "store"
-  /** Resolve the current facts for the approval. */
-  | "write"
-  /** Check whether the caller may read a saved repository now. */
-  | "read"
-> & {
+/**
+ * Supply everything that a review trusts. No field comes from a request. The shared services supply
+ * the store, both checks, the hosts and the reader of each repository.
+ */
+export type ReviewServices = DeliveryServices & {
   /** Store the receipt of one call. It commits before it returns, and earlier receipts stay. */
   readonly record: (
     key: ReceiptKey,
@@ -169,17 +157,8 @@ export type ReviewServices = Pick<
     SqlClient.SqlClient
   >;
 
-  /** Supply the configuration and the credentials of the repository hosts. */
-  readonly host: RepositoryHost;
-
-  /**
-   * Identify who reads one saved repository from its host, and under which limits. The source and
-   * the destination have grants of their own, so the facts are asked for each of them.
-   */
-  readonly caller: (saved: RepositoryBinding) => RepositoryCaller;
-
-  /** Map each installation with a recorded decision for this route to its wire format. */
-  readonly routes: ReadonlyMap<string, ReviewProvider>;
+  /** List the recorded decisions. Without one every write is disabled. */
+  readonly routes: readonly ReviewRoute[];
 };
 
 /** Receive what a write would meet now. */
@@ -527,15 +506,20 @@ function stopAt(
 function routeOf(planned: PlannedReview) {
   const { request, services } = planned;
 
-  const provider = services.routes.get(request.destination.binding.adapter);
+  /** Accept a decision that names exactly this destination. */
+  function enablesWrite(route: ReviewRoute) {
+    return coversTarget(route, request.projectId, request.destination);
+  }
 
-  if (provider === undefined) {
+  const route = services.routes.find(enablesWrite);
+
+  if (route === undefined) {
     return undefined;
   }
 
   const routed: RoutedReview = {
     ...planned,
-    provider,
+    provider: route.provider,
   };
 
   return routed;
@@ -573,7 +557,22 @@ function hidesSource(routed: RoutedReview) {
   );
 }
 
-/** Require a recorded decision for the installation. It needs no request to the host. */
+/** Name why no route can carry the write. It needs no request to the host. */
+function withheldReason(planned: PlannedReview):
+  /** No route can carry the write for this reason. */
+  | ReviewReason
+  /** The route of the destination can carry the write. */
+  | undefined {
+  const routed = routeOf(planned);
+
+  if (routed === undefined) {
+    return "disabled";
+  }
+
+  return hidesSource(routed) ? "source" : undefined;
+}
+
+/** Require a recorded decision for the destination. It needs no request to the host. */
 const requireRoute = Effect.fn(function* (planned: PlannedReview) {
   const routed = routeOf(planned);
 
@@ -588,11 +587,9 @@ const requireRoute = Effect.fn(function* (planned: PlannedReview) {
 
 /** Require a route that can carry the write. It needs no request to the host. */
 const requireWritable = Effect.fn(function* (planned: PlannedReview) {
-  const routed = yield* requireRoute(planned);
+  yield* stopAt(withheldReason(planned));
 
-  yield* stopAt(hidesSource(routed) ? "source" : undefined);
-
-  return routed;
+  return yield* requireRoute(planned);
 });
 
 /** Read from one saved repository with the grant of that repository. */
@@ -712,36 +709,6 @@ function describeReview(
     version: reviewVersion(review),
   };
 }
-
-/** Keep what one call learns, so that a failure after it cannot hide it. */
-type Delivery = {
-  /** Hold the first reason against the write from before it started. */
-  refusal:
-    /** The write did not start for this reason. */
-    | ReviewReason
-    /** Nothing has refused the write. */
-    | null;
-
-  /** Hold the answer to the write. */
-  answer:
-    /** The host reports this effect. */
-    | HostEvidence
-    /** The host refused the write. */
-    | "rejected"
-    /** The write has started, and no answer proves its result. */
-    | "unknown"
-    /** The write has not started. */
-    | null;
-};
-
-/** Hold one call that may write. */
-type ReviewCall = {
-  /** Supply the planned write. */
-  readonly planned: PlannedReview;
-
-  /** Receive what the call learns. */
-  readonly delivery: Delivery;
-};
 
 /** Hold a write that passed every check of the host. */
 type PreparedWrite = {
@@ -871,37 +838,26 @@ function prepareWrite(
     : prepareChange(routed, terms, contact, operationId);
 }
 
-/** Read what the answer to a write proves. An answer in another form proves nothing. */
-function learnedFrom(
+/** Read the effect that the body of an accepted write shows, or nothing for another form. */
+function effectIn(
   { provider, terms }: RoutedReview,
   { target }: PreparedWrite,
   operationId: string,
-  answer: WriteAnswer,
-): Delivery["answer"] {
-  if (answer.outcome !== "accepted") {
-    return answer.outcome;
-  }
+  body: unknown,
+) {
+  const review = provider.decode(body);
 
-  const review = provider.decode(answer.body);
-
-  return review === undefined ? "unknown" : evidenceOf(terms, review, operationId, target);
+  return review === undefined ? undefined : evidenceOf(terms, review, operationId, target);
 }
 
-/** Run all checks and write once if they pass. The delivery receives the answer. */
+/** Run all checks and write once if they pass. The progress receives the answer. */
 const writeChecked = Effect.fn(function* (
   routed: RoutedReview,
-  delivery: Delivery,
   { api, path }: VerifiedWrite,
   operationId: string,
   mayStillSend: Effect.Effect<boolean>,
+  progress: WriteProgress,
 ) {
-  /** Take the start back, because a write that fails was never sent. */
-  function takeBack(failure: ReadRefusal) {
-    delivery.answer = null;
-
-    return Effect.fail(failure);
-  }
-
   const contact: Contact = {
     api,
     path,
@@ -909,25 +865,20 @@ const writeChecked = Effect.fn(function* (
 
   const prepared = yield* prepareWrite(routed, contact, operationId);
 
-  // The authority can end while the host answers the checks, so nothing comes between it and the
-  // write. A refused write does not ask, because a failed check can revoke the approval.
-  const allowed = yield* mayStillSend;
+  /** Read the review that the answer shows. */
+  function learn(body: unknown) {
+    return effectIn(routed, prepared, operationId, body);
+  }
 
-  yield* stopAt(allowed ? undefined : "forbidden");
-
-  // From here on, only an answer can prove that the write had no effect.
-  delivery.answer = "unknown";
-
-  const answer = yield* api.write(prepared.request).pipe(Effect.catch(takeBack));
-
-  delivery.answer = learnedFrom(routed, prepared, operationId, answer);
+  yield* sendPrepared(api, prepared.request, mayStillSend, progress, learn);
 });
 
 /** Verify the destination, then check and write with the same credential. */
 const contactDestination = Effect.fn(function* (
-  { planned, delivery }: ReviewCall,
+  planned: PlannedReview,
   { operationId }: HostAttempt,
   mayStillSend: Effect.Effect<boolean>,
+  progress: WriteProgress,
 ) {
   const routed = yield* requireWritable(planned);
 
@@ -937,7 +888,7 @@ const contactDestination = Effect.fn(function* (
 
   /** Keep a refusal as a value, because the work may fail only with a refused read. */
   function run(verified: VerifiedWrite) {
-    return Effect.result(writeChecked(routed, delivery, verified, operationId, mayStillSend));
+    return Effect.result(writeChecked(routed, verified, operationId, mayStillSend, progress));
   }
 
   const written = yield* writeWithSaved(host, destination, caller(destination), {
@@ -955,20 +906,6 @@ function checkReason(failure: CheckFailure): ReviewReason {
   }
 
   return failure instanceof AccessDenied ? "forbidden" : "unreachable";
-}
-
-/** Answer for one attempt from what the call has learned. */
-function replyOf({ answer }: Delivery): Effect.Effect<HostReply, HostUnknown> {
-  if (answer === "unknown") {
-    return Effect.fail(new HostUnknown());
-  }
-
-  // Without an answer no write has started, so there is no effect either.
-  if (answer === null) {
-    return Effect.succeed("refused");
-  }
-
-  return Effect.succeed(answer === "rejected" ? "refused" : answer);
 }
 
 /** Return the operation ID if a review carries its marker, and null for any other review. */
@@ -1039,227 +976,39 @@ const observeWrite = Effect.fn(function* (planned: PlannedReview, operationId: s
   return yield* listEffects(routed, operationId);
 });
 
-/** Report a failed observation, which proves neither an effect nor its absence. */
-function leaveUnknown() {
-  return new HostUnknown();
-}
+/** Describe a planned review for the shared delivery. */
+function hostWriteOf(planned: PlannedReview): HostWrite<ReviewReason> {
+  const { plan, services } = planned;
 
-/** Describe the part of an adapter that never writes. */
-function observingPart(planned: PlannedReview): Omit<
-  HostAdapter,
-  /** Leave out the part that can write. */
-  "dispatch"
-> {
-  const { action, destination } = planned.plan.intent;
-
-  const { apiRoot, principalId } = destination;
-
-  /** List the present effects. The list never proves that a write had none. */
-  function observe({ operationId }: HostAttempt) {
-    return observeWrite(planned, operationId).pipe(Effect.mapError(leaveUnknown));
+  /** Name why the route cannot carry the review now. */
+  function withheld() {
+    return withheldReason(planned);
   }
 
-  return {
-    action,
-    apiRoot,
-    principalId,
-    idempotencyMs: null,
-    observe,
-  };
-}
-
-/** Translate a review for the host operation. */
-function writingAdapter(call: ReviewCall): HostAdapter {
-  const { planned, delivery } = call;
-
-  /** Keep the reason of a failure. */
-  function keepReason(failure: CheckFailure) {
-    delivery.refusal = checkReason(failure);
-
-    return Effect.void;
+  /** List the present reviews that could belong to the operation. */
+  function observe(operationId: string) {
+    return observeWrite(planned, operationId);
   }
 
-  /** Read the delivery only after the work has ended. */
-  function reply() {
-    return replyOf(delivery);
-  }
-
-  /** Write at most once. The answer to the write counts even if the access ends after it. */
-  function dispatch(
+  /** Check the review at its destination, then write at most once. */
+  function send(
     attempt: HostAttempt,
-    _payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    progress: WriteProgress,
   ) {
-    return contactDestination(call, attempt, mayStillSend).pipe(
-      Effect.catch(keepReason),
-      Effect.flatMap(reply),
+    return contactDestination(planned, attempt, mayStillSend, progress).pipe(
+      Effect.mapError(checkReason),
     );
   }
 
   return {
-    ...observingPart(planned),
-    dispatch,
+    intent: plan.intent,
+    payload: plan.payload,
+    services,
+    withheld,
+    observe,
+    send,
   };
-}
-
-/** Look for the effect of an earlier write without any way to send another one. */
-function recoveringAdapter(planned: PlannedReview): HostAdapter {
-  /** Send nothing. Such an attempt has no effect, which is what a refusal says. */
-  function dispatch() {
-    return Effect.succeed("refused" as const);
-  }
-
-  return {
-    ...observingPart(planned),
-    dispatch,
-  };
-}
-
-/** Supply the trusted services of the host operation for one adapter. */
-function operationServices({ services }: PlannedReview, adapter: HostAdapter): HostServices {
-  const { store, write, read, host, caller } = services;
-
-  /** Ask the host for a saved repository with the grant of that repository. */
-  function confirm(saved: RepositoryBinding) {
-    return confirmRepository(host, saved, caller(saved));
-  }
-
-  return {
-    store,
-    adapter,
-    confirm,
-    write,
-    read,
-  };
-}
-
-/**
- * Judge the route each time before the current facts for the approval are resolved.
- * A route that cannot carry the write denies the approval, and the delivery keeps the reason.
- */
-function judgedWrite({ planned, delivery }: ReviewCall): HostServices["write"] {
-  const { write } = planned.services;
-
-  /** Keep the reason here, because the denial of an approval cannot name it. */
-  function denyApproval({ reason }: ReviewRefused) {
-    delivery.refusal = reason;
-
-    return Effect.fail(
-      new AccessDenied({
-        reason: "grant",
-      }),
-    );
-  }
-
-  return Effect.gen(
-    /** Require a route that can carry the write, then resolve the facts. */
-    function* resolve() {
-      yield* requireWritable(planned).pipe(Effect.catchTag("ReviewRefused", denyApproval));
-
-      return yield* write;
-    },
-  );
-}
-
-/** Supply the services of the call that may write. */
-function writingServices(call: ReviewCall): HostServices {
-  return {
-    ...operationServices(call.planned, writingAdapter(call)),
-    // The lookup of an earlier operation comes before the approval, so an earlier write keeps its
-    // outcome. A check before the lookup would report a write that was sent as refused.
-    write: judgedWrite(call),
-  };
-}
-
-/** List every failure that ends a call although its write may have been sent. */
-type RecoveryFailure = Exclude<
-  HostFailure,
-  /** A refusal only stops the look for the effect, so the outcome stays open. */
-  RepositoryRefusal
->;
-
-/** Look for the effect of a write whose outcome is open. It sends nothing. */
-function recoverWrite(
-  planned: PlannedReview,
-  command: HostCommand,
-  open: HostOutcome,
-): Effect.Effect<HostOutcome, RecoveryFailure, SqlClient.SqlClient> {
-  /** Keep the open outcome, because a write may have been sent whatever stops the look for it. */
-  function keepOpen() {
-    return Effect.succeed(open);
-  }
-
-  // The return type names no refusal, so a new one does not compile until it is listed here.
-  return reconcileHostOperation(
-    command,
-    operationServices(planned, recoveringAdapter(planned)),
-  ).pipe(
-    Effect.catchTag(
-      [
-        "ReferenceRejected",
-        "AccessDenied",
-        "BindingFailure",
-        "SecretFailure",
-        "RepositoryDenied",
-        "RepositoryFailure",
-        "HostBudgetRefused",
-      ],
-      keepOpen,
-    ),
-  );
-}
-
-/** Write once, or look for the effect of an earlier write whose outcome is open. */
-const runWrite = Effect.fn(function* (call: ReviewCall, command: HostCommand) {
-  const { planned } = call;
-
-  const outcome = yield* runHostOperation(command, writingServices(call));
-
-  if (outcome.result !== "uncertain") {
-    return outcome;
-  }
-
-  return yield* recoverWrite(planned, command, outcome);
-});
-
-/** Read the reason if this call denied the approval itself, and null for any other denial. */
-function ownReason({ refusal }: Delivery, { reason }: HostDenied) {
-  // The dispatch keeps a reason as well, but no call that got so far is denied as "approval".
-  return reason === "approval" ? refusal : null;
-}
-
-/** Turn a denial that the route caused into a refusal, and keep any other denial. */
-function explainDenial(
-  delivery: Delivery,
-  denied: HostDenied,
-): Effect.Effect<
-  never,
-  /** The denial has another cause than the route. */
-  | HostDenied
-  /** The route cannot carry the write, so nothing was sent. */
-  | ReviewRefused
-> {
-  const reason = ownReason(delivery, denied);
-
-  if (reason === null) {
-    return Effect.fail(denied);
-  }
-
-  return Effect.fail(
-    new ReviewRefused({
-      reason,
-    }),
-  );
-}
-
-/** Run a write, and refuse it like a malformed request if its route cannot carry it. */
-function runRoutedWrite(call: ReviewCall, command: HostCommand) {
-  /** Look for the reason that this call kept. */
-  function explain(denied: HostDenied) {
-    return explainDenial(call.delivery, denied);
-  }
-
-  return runWrite(call, command).pipe(Effect.catchTag("HostDenied", explain));
 }
 
 /** Hold what the host shows about a write after its outcome. */
@@ -1489,56 +1238,6 @@ function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewRec
   };
 }
 
-/** Name the reason that this call saw for a write without an effect. */
-function seenReason({ refusal, answer }: Delivery) {
-  return answer === "rejected" ? answer : refusal;
-}
-
-/** Validate an operation ID for a receipt. */
-const decodeOperationId = S.decodeUnknownResult(OperationId);
-
-/** Describe the part of a receipt that the stored outcome decides. */
-function outcomeFacts(
-  outcome: HostOutcome,
-  delivery: Delivery,
-): Pick<
-  ReviewReceipt,
-  /** Say what is known about the write. */
-  | "result"
-  /** Name the reason for a refusal that this call saw. */
-  | "reason"
-  /** Identify the operation behind a published write. */
-  | "operationId"
-  /** Supply the stored receipt of the effect. */
-  | "effect"
-> {
-  if (outcome.result === "observed") {
-    return {
-      result: "published",
-      reason: null,
-      // The store has validated the ID already, so another form is a defect.
-      operationId: Result.getOrThrow(decodeOperationId(outcome.operationId)),
-      effect: outcome.receipt,
-    };
-  }
-
-  if (outcome.result === "absent") {
-    return {
-      result: "refused",
-      reason: seenReason(delivery),
-      operationId: null,
-      effect: null,
-    };
-  }
-
-  return {
-    result: "uncertain",
-    reason: null,
-    operationId: null,
-    effect: null,
-  };
-}
-
 /**
  * Open or change one review, or return what is known about an earlier attempt.
  * It sends at most one write for an operation and never repeats a write without an answer.
@@ -1566,44 +1265,28 @@ export function publishReviewRequest(
   >,
   services: ReviewServices,
 ): Effect.Effect<ReviewReceipt, HostFailure, SqlClient.SqlClient> {
-  const { scope, grant } = authority;
-
-  /** Report a refusal that was decided without the host. */
+  /** Report a refusal of the request alone. */
   function reportRefusal({ reason }: ReviewRefused) {
     return Effect.succeed(refusedReceipt(request, reason));
   }
 
   return Effect.gen(
-    /** Plan the write, run it as a host operation, read the host again and store the receipt. */
+    /** Plan the write, deliver it, read the host again and store the receipt. */
     function* publish() {
       const planned = yield* planReview(request, services);
 
-      const { intent, payload } = planned.plan;
+      const end = yield* deliverWrite(hostWriteOf(planned), authority);
 
-      const delivery: Delivery = {
-        refusal: null,
-        answer: null,
-      };
-
-      const call: ReviewCall = {
-        planned,
-        delivery,
-      };
-
-      const command: HostCommand = {
-        intent,
-        scope,
-        grant,
-        payload,
-      };
-
-      const outcome = yield* runRoutedWrite(call, command);
+      // Without an operation there is nothing to store, so the call can be repeated as it is.
+      if (end.kind === "withheld") {
+        return refusedReceipt(request, end.reason);
+      }
 
       const receipt: ReviewReceipt = {
         ...requestedFacts(request),
-        ...outcomeFacts(outcome, delivery),
+        ...settledFacts(end),
         approved: approvedCommits(request),
-        observed: yield* observeOutcome(planned, outcome),
+        observed: yield* observeOutcome(planned, end.outcome),
       };
 
       yield* services.record(receiptKey(request), receipt);
@@ -1698,11 +1381,6 @@ function unreadPreview({ kind }: ReviewRequest, refusal: ReviewReason): ReviewPr
   };
 }
 
-/** Require that the caller may read the source and the destination now. */
-function requireReads({ plan, services }: PlannedReview) {
-  return checkReads(plan.intent, boundRepositories(plan.intent), services);
-}
-
 /**
  * Check everything that a write would check except the approval, without a record and a write.
  * A refusal of the request alone comes first. Every later answer, also a failure, needs read access
@@ -1726,14 +1404,7 @@ export function previewReviewRequest(
       const planned = yield* planReview(request, services);
 
       // Even a disabled route tells something about the project and its hosts.
-      yield* requireReads(planned);
-
-      const inspected = yield* Effect.result(inspectWrite(planned));
-
-      // The caller can lose access while the host answers, so a failure is withheld as well.
-      yield* requireReads(planned);
-
-      return yield* Effect.fromResult(inspected);
+      return yield* inspectBetweenReads(planned.plan.intent, services, inspectWrite(planned));
     },
   ).pipe(Effect.catchTag("ReviewRefused", reportUnread));
 }

@@ -232,6 +232,7 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
       filters: {
         source_branch: sourceRef,
         source_project_id: source.repositoryId,
+        state: "all",
       },
       repositoryId: source.repositoryId,
       ref: sourceRef,
