@@ -9109,6 +9109,334 @@
       "verified_revision": "ffae9bbb28efc665a1e4960351bef14a0f1c9c72",
       "scope": "proposal",
       "area": "A"
+    },
+    {
+      "id": "E-12",
+      "title": "Close the review findings on imported outputs before a production host uses them",
+      "depends_on": ["E-11"],
+      "role": "implementer",
+      "problem": "The security reviews of E-11 found no release of protected bytes, but left cases where a record says less than happened. A repeat with equal report bytes can hide a failed run, a denied import can lose its audit entry, and the first import over a damaged object succeeds although nobody can read it.",
+      "goal": "Make every verdict and audit entry about an imported output name the operation, policy and project it belongs to, and fail closed when stored bytes or the audit trail cannot be trusted.",
+      "rationale": "No production host connects a reader to the import yet. These gaps are cheaper to close before the first one does.",
+      "outputs": [
+        "state/postgres-artifacts.ts",
+        "state/postgres-artifacts.test.ts",
+        "evaluation/evidence.ts",
+        "evaluation/evidence.test.ts",
+        "local-orca.test.ts",
+        "docs/specs/tools.json",
+        "runtime/README.md",
+        "state/README.md",
+        "docs/reports.json#/E-12"
+      ],
+      "acceptance": [
+        "Let a started operation fail or skip its check, and let a repeat on the same candidate write a report with the same bytes and pass. Keep the criterion inconclusive until the first operation has a verdict of its own. Bind each observation to its operation and evaluate earlier observations without one as before.",
+        "Damage a stored object, then import the same bytes under a new operation. Refuse the import, keep no new record and leave the retention of the damaged object unchanged. An intact object still serves the second import.",
+        "Call an import inside an outer transaction and roll that transaction back after a denial. Refuse the call before the first permission question, or keep the denial entry. No denied import may disappear from the audit trail.",
+        "Deny an import under a policy other than the default one. Record the name of the policy that decided and the outcome without deriving it from another field. Hold the audit write against a blocked database and end it within a stated time as a typed failure.",
+        "Withdraw the permission while a repeated import fails for another reason. Return the same refusal as for a permission withdrawn earlier and reveal nothing about the stored record.",
+        "Evaluate imports of two projects with equal owners, operations and digests. Count only those of the evaluated project. Name the check definition and the operations that a verdict used in its result."
+      ],
+      "acceptance_ids": [
+        "E-12:AC-01",
+        "E-12:AC-02",
+        "E-12:AC-03",
+        "E-12:AC-04",
+        "E-12:AC-05",
+        "E-12:AC-06"
+      ],
+      "external_inputs": [
+        "Disposable PostgreSQL containers. The installed Orca application on macOS for one repeated live import."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "An observation names a report by owner and digest only, so equal bytes of two operations cannot be told apart.",
+          "source_ref": "evaluation/evidence.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "An import over an existing object extends its retention without comparing the stored bytes. Later reads verify them and fail closed.",
+          "source_ref": "state/postgres-artifacts.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The denial entry is written in its own transaction. Only a comment tells the caller not to open an outer one.",
+          "source_ref": "state/postgres-artifacts.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The audit entry of an import always names the policy client-v1. The write has no time limit and cannot be interrupted.",
+          "source_ref": "state/postgres-artifacts.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Correlate work across restarts and agent changes. Never silently retry an operation with unknown external effects.",
+          "source_ref": "docs/specs/progress.json#/requirements/continuity"
+        }
+      ],
+      "assumptions": [
+        "A production host will take the producer, attempt, operation and kind of an import from its own records, not from the file or the agent. E-12 checks the storage and the evaluation, not that host."
+      ],
+      "unknowns": [
+        {
+          "question": "Should an observation without an operation ID stay valid for reports of earlier versions?",
+          "blocks": "The format of new observations.",
+          "resolution": "Read the stored evaluation results of E-11 and keep them decodable. Require the operation ID only for new evaluations of imports."
+        }
+      ],
+      "constraints": [
+        "Keep the reference format, the permission questions and the uniform refusals of E-11. Change no stored import record.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "Connecting a production host, scanning imported content for secrets, a new reader, previews or exports."
+      ],
+      "context_refs": [
+        "docs/reports.json#/E-11/01",
+        "state/postgres-artifacts.ts",
+        "evaluation/evidence.ts",
+        "runtime/native-output.ts",
+        "state/README.md"
+      ],
+      "review_focus": "Try to turn a failed run into a pass and a denial into silence. Check that no refusal reveals whether a record exists.",
+      "verification_refs": ["docs/specs/tools.json#/verification/1"],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "E"
+    },
+    {
+      "id": "G-21",
+      "title": "Close the review findings on host writes before a real host adapter uses them",
+      "depends_on": ["G-09"],
+      "role": "implementer",
+      "problem": "The final security review of G-09 found no unauthorized or second effect, but left gaps that only matter once a real adapter exists. An adapter of another installation with the same address and account passes the check. A known foreign caller is audited as nobody, and accepted dispatches, settlements and stale refusals leave no entry.",
+      "goal": "Bind each host write to the approved installation and project, and make its audit trail show who was refused and how each attempt ended.",
+      "rationale": "No production code calls the host functions yet. These gaps are cheaper to close before branch publication and review requests add the first adapters.",
+      "outputs": [
+        "orchestration/host-operation.ts",
+        "orchestration/host-operation-fixture.ts",
+        "orchestration/README.md",
+        "host-operation.test.ts",
+        "policies/host-write.ts",
+        "policies/host-write.test.ts",
+        "state/postgres-host-operations.ts",
+        "state/postgres-host-operations.test.ts",
+        "state/recovery.md",
+        "state/postgres.test.ts",
+        "docs/reports.json#/G-21"
+      ],
+      "acceptance": [
+        "Run a write with an adapter that differs from the approved destination only in its installation name or in the fingerprint of its settings. Refuse it as unapproved before the lookup, with no stored row and no request. The approved installation still completes the same write.",
+        "Name a source or a destination that was saved under another project, with an alias that leads to the same repository. Refuse the write before the reservation, even if the injected confirmation accepts it.",
+        "Ask for the receipt of another actor with a valid session. Audit the verified caller and keep the refusal unchanged for that caller. Keep the entry unresolved only if no check confirmed who asked. Never write the entry into a project that the caller does not belong to.",
+        "Dispatch, settle, repeat and lose the place of an attempt. Record each accepted change and each stale refusal with the operation ID and the attempt number in the transaction that decides it, without the content, revisions or host identifiers.",
+        "Reserve a write whose digest does not belong to its intent. Refuse it inside the store, keep no row and leave the approval usable.",
+        "Restore backups at migrations 5 and 6 into an isolated database and upgrade them by the documented steps. Compare the schema and the held state with those of a new database, or name these prefixes as unsupported in the recovery guide."
+      ],
+      "acceptance_ids": [
+        "G-21:AC-01",
+        "G-21:AC-02",
+        "G-21:AC-03",
+        "G-21:AC-04",
+        "G-21:AC-05",
+        "G-21:AC-06"
+      ],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and the controlled host of G-09 with its ledger of requests and effects."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "An adapter names its action, API address and account. The approved digest also covers the installation and its settings, which nothing compares with the adapter.",
+          "source_ref": "orchestration/host-operation.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The read check compares the caller's project with the intent, but not the project under which a repository was saved.",
+          "source_ref": "policies/host-write.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Every refusal for missing access names an unresolved actor, even if the session was verified. The store trusts the digest that its caller computed.",
+          "source_ref": "state/postgres-host-operations.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Keep a durable, access-controlled history of authorization decisions, approval requests and their outcomes, including denials and revocations. Recovery must not depend on diagnostic logs.",
+          "source_ref": "docs/specs/security.json#/requirements/audit"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        }
+      ],
+      "assumptions": [
+        "A real adapter can state the installation and the settings fingerprint that it was built from."
+      ],
+      "unknowns": [
+        {
+          "question": "Can each host return an operation ID from a field that other accounts cannot set?",
+          "blocks": "Settling a write after a lost reply on a host where the ID is visible and can be copied.",
+          "resolution": "State the duty in the adapter contract. Let each adapter task prove it or document that a copied ID leaves the write uncertain."
+        }
+      ],
+      "constraints": [
+        "Keep the outcomes, the attempt numbers and the rule for a repeated request of G-09. Contested evidence still sends nothing.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A real host adapter, a public route, an override for uncertain writes and changes to the read-only research route."
+      ],
+      "context_refs": [
+        "docs/reports.json#/G-09/01",
+        "orchestration/README.md",
+        "orchestration/host-operation.ts",
+        "state/postgres-host-operations.ts",
+        "state/recovery.md"
+      ],
+      "review_focus": "Try to send through an installation that nobody approved and to make a refusal or an attempt disappear from the audit trail. Check that no refusal tells a foreign caller whether a write exists.",
+      "verification_refs": [
+        "docs/specs/security.json#/verification/1",
+        "docs/specs/progress.json#/verification/6"
+      ],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
+      "id": "G-22",
+      "title": "Prove what a required check tested and bound untrusted text in change inspections",
+      "depends_on": ["G-06"],
+      "role": "implementer",
+      "problem": "The security reviews of G-06 left limits that only matter once a stage relies on an inspection. A head behind its target can run an older workflow file, and a green run can belong to an earlier target branch or to another change with the same head. The gate reports both only through caveats that every pull request carries. Reviews and comments are read before the checks, so a flood of them can use up the time and keep the result unknown. A stored wait chooses its own end and sleeps before the first access check. A required status counts by its account alone, although every workflow with the permission can write one as the shared bot. The digest of a cited text covers a hidden credential, so a reader can test guesses of a weak one.",
+      "goal": "Prove which workflow file and which target a required run tested, and keep outsiders and altered records from delaying a judgement without a limit or learning a hidden credential.",
+      "rationale": "The later stages of GitHub integration wait on this gate. A caveat that every pull request carries is easy to ignore, so the comparison should replace it where the host permits a proof.",
+      "outputs": [
+        "runtime/change-inspection.ts",
+        "runtime/change-inspection.test.ts",
+        "runtime/change-inspection-fixture.ts",
+        "runtime/github-changes.ts",
+        "runtime/change-observation.ts",
+        "runtime/change-observation.test.ts",
+        "evaluation/change-gate.ts",
+        "evaluation/change-gate.test.ts",
+        "docs/architecture.md",
+        "runtime/repository-host.ts",
+        "runtime/repository-evidence.test.ts",
+        "docs/reports.json#/G-22"
+      ],
+      "acceptance": [
+        "Inspect a change whose head left the target before the required workflow file changed there. The record holds the identity of the file at the head and at the present target tip, and the gate reports the difference. An up-to-date head with the same file passes without the caveat for an unverified workflow.",
+        "Let either read of a workflow file fail, exceed the limit or meet a moved target. The gate keeps the caveat or gives no pass, and never treats an unread file as equal.",
+        "Fill the reviews and comments of a change with the largest permitted number of long texts. Checks, statuses, runs and jobs are read first and stay complete. Each text and all of them together have a limit, and a cut one lowers the coverage of its own section.",
+        "Continue a stored wait whose deadline or next poll lies beyond the longest wait of the trusted rules. The step ends within that limit. A caller whose access has ended is refused before the sleep and again after it, without a request to the host. The requests of all polls count against one limit of these rules.",
+        "Retarget a change after a green run of the event pull_request, and offer a green run that belongs to another change with the same head. Neither run gives a pass, and each result names its reason. A run that was created after the last change of the target passes. A rerun of an older run does not count as a newer one.",
+        "Read a review and a comment that contain a weak password. The record together with the correct password does not reproduce the digest of the citation. An edit within the hidden part still leads to another digest.",
+        "Require a commit status of an account that several workflows share, and let another workflow of the repository write it for the head. The gate never passes it without a caveat or a reason that names the unproven producer. The documentation tells which creators prove their producer.",
+        "Judge four contradictory records: a check of a run that does not say which commit it tested, a check of a declared workflow without a run, a policy without checks, and a successful check whose job failed. The first one carries the caveat for an unknown commit. The others are inconclusive.",
+        "Spend the longest permitted time on logs after the last comparison. The record states when that comparison began, and a new head or attempt after it is not presented as checked. Change the environment of the process to an unsafe transport while the access is resolved. No request leaves.",
+        "Give the path of the repository to another one after the verification, for a change and for a revision. The inspection is refused as changed and returns no evidence of the other repository. The source repository of a change is compared with the saved one at every read of the change."
+      ],
+      "acceptance_ids": [
+        "G-22:AC-01",
+        "G-22:AC-02",
+        "G-22:AC-03",
+        "G-22:AC-04",
+        "G-22:AC-05",
+        "G-22:AC-06",
+        "G-22:AC-07",
+        "G-22:AC-08",
+        "G-22:AC-09",
+        "G-22:AC-10"
+      ],
+      "external_inputs": [
+        "Controlled API and storage servers of G-06, and read-only access to public pull requests of which one is behind its target and one was moved to another target branch."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The list of files compares the head with its common ancestor with the target commit that the change names. The gate adds a caveat when that ancestor differs from the target tip or the run may have tested another commit.",
+          "source_ref": "evaluation/change-gate.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "Reviews, discussions and comments are read before the checks and permit 20 pages each, without a limit for one text.",
+          "source_ref": "runtime/change-inspection.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A step sleeps until the stored time of the next poll and checks the access only afterwards.",
+          "source_ref": "runtime/change-observation.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A run of the event pull_request counts by workflow path, event and head. Its target branch, its change and its time of creation are not compared.",
+          "source_ref": "evaluation/change-gate.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The digest of a citation covers the decoded entry of the host before credentials are replaced.",
+          "source_ref": "runtime/github-changes.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A required commit status counts by its context, its creator and its commit, and it never adds a caveat.",
+          "source_ref": "evaluation/change-gate.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The time of a record is read after the logs, which follow the last comparison of the moving parts.",
+          "source_ref": "runtime/change-inspection.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "A request checks the transport before it resolves the access, and the call limit applies to one poll.",
+          "source_ref": "runtime/repository-host.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The target repository ID of a record comes from the verified binding and not from the answer that describes the change.",
+          "source_ref": "runtime/github-changes.ts"
+        }
+      ],
+      "assumptions": [
+        "GitHub returns the blob ID of a file for a given commit through a read-only request that the present permission covers."
+      ],
+      "unknowns": [
+        {
+          "question": "Which commit supplied the workflow file for a run of the event pull_request?",
+          "blocks": "Removing the caveat for runs that test a prepared merge.",
+          "resolution": "Compare the file at the head, at the target tip and at the prepared merge if it still exists. Keep the caveat unless all known versions are equal."
+        },
+        {
+          "question": "Which read-only answers tell the change and the target branch of a run when the change comes from a fork?",
+          "blocks": "Accepting a run of the event pull_request without a caveat.",
+          "resolution": "Compare the time of creation of the run with the last event that changed the target, and read the changes that the host lists for the head. Give no pass if either answer is missing."
+        }
+      ],
+      "constraints": [
+        "Keep the status rules, the read-only requests and the common call limit of G-06.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A comparison of scripts, local actions and reusable workflows, GitLab support, and rules of the host such as branch protection."
+      ],
+      "context_refs": [
+        "docs/architecture.md",
+        "evaluation/change-gate.ts",
+        "runtime/change-inspection.ts",
+        "runtime/change-observation.ts"
+      ],
+      "review_focus": "Try to pass with an older or edited workflow file, with a run of another target or change, or with a status that another workflow wrote. Try to hold a stage open with long comments or an altered record, and to confirm a guessed credential from the record.",
+      "verification_refs": [
+        "docs/specs/tools.json#/verification/4",
+        "docs/specs/mcp.json#/verification/0"
+      ],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
     }
   ]
 }

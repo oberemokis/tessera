@@ -102,6 +102,7 @@ within this group. Each issue also lists its other prerequisites.
 - [E-09](https://github.com/oberemokis/tessera/issues/67) Enforce stage restrictions against effective OpenCode settings (proposal)
 - [E-10](https://github.com/oberemokis/tessera/issues/70) Reconcile OpenCode background work and Orca workers before advancing a stage (proposal)
 - [E-11](https://github.com/oberemokis/tessera/issues/71) Import native outputs as private, verifiable stage evidence (proposal)
+- [E-12](https://github.com/oberemokis/tessera/issues/98) Close the review findings on imported outputs before a production host uses them (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 
@@ -157,6 +158,8 @@ those checks on a live installation once access is available.
 - [G-18](https://github.com/oberemokis/tessera/issues/88) Receive authenticated GitHub and GitLab events without exposing the command API (proposal)
 - [G-19](https://github.com/oberemokis/tessera/issues/89) Start or refresh a Tessera run once per authorized host event (proposal)
 - [G-20](https://github.com/oberemokis/tessera/issues/95) Verify the shared Git hosting operations on a live GitLab installation (proposal)
+- [G-21](https://github.com/oberemokis/tessera/issues/99) Close the review findings on host writes before a real host adapter uses them (proposal)
+- [G-22](https://github.com/oberemokis/tessera/issues/100) Prove what a required check tested and bound untrusted text in change inspections (proposal)
 
 ## H. [Research and evaluation](https://github.com/oberemokis/tessera/milestone/8)
 

@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "e27983e77dd5c2062793fef0b6b15651e3879e5058000fcd045afbdaf32ddfd8",
+  "contract_sha256": "9f868ae3671be4adf42836af6dfaa520e9f33a9a7fd69e85bde2a02f03a4e812",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1438,6 +1438,67 @@
         "A-06.4:AC-06"
       ],
       "source_depends_on": []
+    },
+    {
+      "id": "E-12",
+      "title": "Close the review findings on imported outputs before a production host uses them",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-11"],
+      "number": 98,
+      "url": "https://github.com/oberemokis/tessera/issues/98",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-12:AC-01",
+        "E-12:AC-02",
+        "E-12:AC-03",
+        "E-12:AC-04",
+        "E-12:AC-05",
+        "E-12:AC-06"
+      ],
+      "source_depends_on": ["E-11"]
+    },
+    {
+      "id": "G-21",
+      "title": "Close the review findings on host writes before a real host adapter uses them",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-09"],
+      "number": 99,
+      "url": "https://github.com/oberemokis/tessera/issues/99",
+      "parent_id": null,
+      "acceptance_ids": [
+        "G-21:AC-01",
+        "G-21:AC-02",
+        "G-21:AC-03",
+        "G-21:AC-04",
+        "G-21:AC-05",
+        "G-21:AC-06"
+      ],
+      "source_depends_on": ["G-09"]
+    },
+    {
+      "id": "G-22",
+      "title": "Prove what a required check tested and bound untrusted text in change inspections",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-06"],
+      "number": 100,
+      "url": "https://github.com/oberemokis/tessera/issues/100",
+      "parent_id": null,
+      "acceptance_ids": [
+        "G-22:AC-01",
+        "G-22:AC-02",
+        "G-22:AC-03",
+        "G-22:AC-04",
+        "G-22:AC-05",
+        "G-22:AC-06",
+        "G-22:AC-07",
+        "G-22:AC-08",
+        "G-22:AC-09",
+        "G-22:AC-10"
+      ],
+      "source_depends_on": ["G-06"]
     }
   ]
 }
