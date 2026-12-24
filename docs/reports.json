@@ -1782,5 +1782,34 @@
         }
       }
     }
+  },
+  "G-13": {
+    "01": {
+      "title": "Measured guarantees of GitHub Actions controls",
+      "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+      "context": "github.com with REST API version 2022-11-28 on 2026-12-24, one disposable private repository with synthetic workflows on hosted Ubuntu runners. The requests came from the GITHUB_TOKEN of a job as a separate principal with only actions: write. The owner's account prepared the branches and read the results. The refusals before a send ran in a local script on macOS arm64 with Bun 1.5.0 against the access and approval functions of this repository. This is research: the only change is the decision in docs/decisions.md, which adopts nothing. Not measured: tags, GitHub Enterprise Server, organization policies, fine-grained tokens, GitHub Apps, environments with required reviewers, concurrency groups, self-hosted runners, reusable workflows and runs older than 30 days. The repository will be deleted, so its run IDs are not published.",
+      "criteria": {
+        "G-13:AC-01": {
+          "result": "pass",
+          "observations": "The probes used REST API version 2022-11-28, confirmed by the response header, on a disposable private repository of an account of type User. The decision names the repository and workflow IDs, the commit and blob of each workflow file and the two trusted inputs. A job with a GITHUB_TOKEN that had only actions: write sent the measured requests. The same dispatch with actions: read got 403 and started nothing. Dispatch, re-run of a whole run, of its failed jobs and of one job, cancellation and forced cancellation were sent separately, each on runs with jobs that depend on others. Every job had a time limit, nothing was paid, and the probes used 43 of at most 58 job runs."
+        },
+        "G-13:AC-02": {
+          "result": "pass",
+          "observations": "A branch moved from commit A to commit B after the last check had still shown A. The dispatch by branch name was accepted, and the run used the commit, the workflow file and the run title of B, with the inputs of the request. A control run before the move used A. The SHA of A in place of the branch got 422 and started nothing, and the endpoint has no other field for a commit. A local script with the rule for an exact commit sent nothing and sent the authorized branch once. That rule is not part of the product yet."
+        },
+        "G-13:AC-03": {
+          "result": "pass",
+          "observations": "The answers to two dispatches on the same branch were discarded. A search by the run title, which showed the operation ID, found one run for each without using a time and without a second dispatch, and none for an operation that was never sent. A deliberate repetition of the first dispatch was accepted, and the search then gave two runs with the same commit, actor and inputs. The ID therefore names a candidate and neither prevents a second run nor proves that a request had no effect. The verdict is unsupported."
+        },
+        "G-13:AC-04": {
+          "result": "pass",
+          "observations": "Failed jobs ran again as attempt 2 together with the job that depends on one of them, on the original commit although the branch had moved. The re-run of one job took its dependent job along and left the other failed job. A job ID of an earlier attempt was refused after the next attempt had ended. A cancellation gave 202 while the run went on for about 30 seconds and finished its cleanup step. A cancellation that was decided for attempt 1 cancelled attempt 2, because the request holds only the run ID. After a forced cancellation the run was completed at once, but a step still counted as running and the log was missing, so the end of the remote process is recorded as inconclusive."
+        },
+        "G-13:AC-05": {
+          "result": "pass",
+          "observations": "In a local script the access functions of Tessera refused a reader role in place of a research caller, another repository, a tool profile with an additional shell, a grant that was reduced or withdrawn after the approval, a stored approval that was revoked, and a changed candidate. Each refusal sent nothing, and the permitted controls sent once each. The decision publishes a table with nine routes and their verdicts, the open races, the conditions that GitHub does not support, what was not measured, and eight observations that an adoption needs. Every control stays disabled. No product route exists, so no audit record of a refusal was observed."
+        }
+      }
+    }
   }
 }

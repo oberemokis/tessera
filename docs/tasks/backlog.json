@@ -7764,7 +7764,45 @@
         "docs/specs/mcp.json#/verification/5",
         "docs/specs/security.json#/verification/3"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-13:AC-01",
+          "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+          "result": "pass",
+          "check": "Read the version header, the permissions and the IDs of each request, repeat a dispatch with a read-only token and count the job runs.",
+          "artifact": "docs/reports.json#/G-13/01"
+        },
+        {
+          "acceptance_id": "G-13:AC-02",
+          "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+          "result": "pass",
+          "check": "Move the branch between the last check and the dispatch and compare commit, workflow file and inputs of the run. Ask for the exact commit through the same endpoint.",
+          "artifact": "docs/reports.json#/G-13/01"
+        },
+        {
+          "acceptance_id": "G-13:AC-03",
+          "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+          "result": "pass",
+          "check": "Discard the answers to two dispatches on one branch, search by operation ID, search for an ID that was never sent and send one of them again.",
+          "artifact": "docs/reports.json#/G-13/01"
+        },
+        {
+          "acceptance_id": "G-13:AC-04",
+          "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+          "result": "pass",
+          "check": "Fail two jobs with one dependent job, re-run the failed jobs, one job and the whole run, then cancel, force the cancellation and reuse a cancellation for the next attempt.",
+          "artifact": "docs/reports.json#/G-13/01"
+        },
+        {
+          "acceptance_id": "G-13:AC-05",
+          "revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
+          "result": "pass",
+          "check": "Call the access functions with a counting transport for each refusal and its control, and read the published table against the recorded answers.",
+          "artifact": "docs/reports.json#/G-13/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-13/01",
+      "verified_revision": "07737c3c8bcab8aef7c46980112ff2eae3d0ad08",
       "scope": "proposal",
       "area": "G"
     },
