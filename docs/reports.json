@@ -1753,5 +1753,34 @@
         }
       }
     }
+  },
+  "G-06": {
+    "01": {
+      "title": "Change and CI evidence from GitHub for one candidate",
+      "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0 and disposable PostgreSQL containers. The full check passed 2154 tests, 564 of them on PostgreSQL, with no failure. It skipped 7 tests that need a prepared environment. Live are two public pull requests from forks in vitejs/vite on api.github.com with API version 2022-11-28, read on 2026-12-23 with a read-only token, and the storage of their job logs. Everything else ran against local HTTP servers with synthetic accounts, commits and secrets: moved heads and attempts, withdrawn access, rate limits, broken and hostile answers and logs were injected there. The fourth independent security review of the revision found no blocking problem and left one medium and five minor findings, which the owner accepted for a follow-up task that has to be done before production code relies on the gate. The medium one: a required commit status counts by its account alone, so an account that several workflows share does not prove which workflow wrote it, and the gate adds no caveat. The minor ones: the time of a record is read after the logs, the transport is checked before the access is resolved, some contradictory records of another provider are not refused, the repository ID is not compared again after the verification, and the call limit applies to one poll. Not observed: a run that was retried in part, the commit that a pull_request run really checked out, a merge group and GitHub Enterprise Server. GitHub's REST interface does not tell whether a discussion is resolved, so the record says that it is unknown. The redaction covers known forms of credentials, so a record needs the same protection as its log. No production workflow calls the inspection or the gate yet.",
+      "criteria": {
+        "G-06:AC-01": {
+          "result": "pass",
+          "observations": "Two open pull requests from forks were inspected live by link. The record held the IDs of the source and the target repository, the head, the target branch with its present tip, the comparison base, which is the common ancestor of the head and the target commit that the pull request names, all changed files, the review decisions with the reviewed commit, the discussions and the comments. Every item cites its ID, author, time, revision and link. Lists of 120 files and of discussions over several pages were joined in the controlled run. A repeated ID, a count that does not match, a page limit, a refused or a malformed page each lowered the coverage of its own section and named the reason. A list of 3,000 files, the most that GitHub returns, counted as truncated even with a matching count. A comment without a present line was marked as outdated."
+        },
+        "G-06:AC-02": {
+          "result": "pass",
+          "observations": "Checks, statuses, runs and jobs kept their producer, workflow, event, commit and attempt. In both live runs the job that failed in the first attempt and its successful retry stayed as separate records with their own IDs. Only the failed job got an excerpt of its log, with the line that reports the error. The log was read through one redirect to the storage without the token, limited to 200 lines and 16 KiB, and redacted. Tokens, headers, signed addresses, assigned secrets and private keys were replaced in logs, reviews, discussions and comments, and hostile text of 10 MiB was processed in linear time."
+        },
+        "G-06:AC-03": {
+          "result": "pass",
+          "observations": "A declared check passed for the exact head, app, workflow and event, live as well. The same name from another app, a green result for another commit and a green result for a prepared merge or a merge group did not count for the head and were cited as the reason. A missing required check was inconclusive, a failed one failed. An incomplete list, a skipped or a canceled result, a changed workflow file and a further run of the workflow without its check never passed. A run of the event pull_request names the head although it usually tests a merge, so such a pass carries the caveat testedCommitUnknown. A pass also says that nobody compared the workflow file with the present target, unless the files were compared with the target tip and the run tested that head. A green run of the event pull_request that belongs to an earlier target branch or to another change with the same head still counts with both caveats, which is documented and left to a later task. A check of GitHub Actions without its listed run gave no pass, also on a prepared merge. A commit status counts for the exact commit, context and account, without proof of the workflow that wrote it."
+        },
+        "G-06:AC-04": {
+          "result": "pass",
+          "observations": "When the head moved during the collection, every section was emptied and the gate had no evidence to pass. A new attempt or a changed conclusion emptied the checks, runs and jobs, and no log was read for them. An edited discussion lowered the coverage of the discussions. A head that moved while the files were read and then returned left the files incomplete, so the gate did not pass. A new tip, another named target commit or another target branch made the comparison incomplete, and after a change of the branch the gate judged nothing, not even a required status. No list was collected a third time. A review of an earlier commit was marked as stale, and reviews never contribute to the gate."
+        },
+        "G-06:AC-05": {
+          "result": "pass",
+          "observations": "Empty lists were complete, while forbidden, rate-limited and unavailable ones were recorded as such and gave no pass. Canceled, skipped and pending checks were inconclusive. A wait for one head was bound by its deadline and 60 polls and followed the wait that the host asked for. The stored record continued after a restart, and another head or target branch ended the wait without a pass. The policy and the awaited repository, change, head and branch came from the caller and never from the record. A record about another subject was refused without a request, live as well, and a step after the last poll judged nothing that was stored. Before a poll or a release the access, the project and the identities were checked again; a withdrawn right returned nothing of the record. The controlled servers and the live run counted GET requests only."
+        }
+      }
+    }
   }
 }

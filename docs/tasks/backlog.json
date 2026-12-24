@@ -7006,6 +7006,14 @@
         "evaluation/evidence.ts",
         "memory/change-source.ts",
         "memory/change-source.test.ts",
+        "docs/architecture.md",
+        "runtime/change-observation.ts",
+        "runtime/change-observation.test.ts",
+        "runtime/log-excerpt.ts",
+        "runtime/log-excerpt.test.ts",
+        "runtime/repository-host.ts",
+        "runtime/repository-evidence.test.ts",
+        "state/postgres-artifacts.test.ts",
         "docs/reports.json#/G-06"
       ],
       "acceptance": [
@@ -7066,7 +7074,45 @@
         "docs/specs/mcp.json#/verification/0",
         "docs/specs/tools.json#/verification/1"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-06:AC-01",
+          "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+          "result": "pass",
+          "check": "Inspect two live pull requests from forks and a synthetic one with several pages, then repeat, shorten, forbid and break single pages.",
+          "artifact": "docs/reports.json#/G-06/01"
+        },
+        {
+          "acceptance_id": "G-06:AC-02",
+          "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+          "result": "pass",
+          "check": "Read checks, statuses, runs and the jobs of both attempts, live and controlled. Read the log of a failed job with synthetic credentials and with hostile text.",
+          "artifact": "docs/reports.json#/G-06/01"
+        },
+        {
+          "acceptance_id": "G-06:AC-03",
+          "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+          "result": "pass",
+          "check": "Judge a complete record for its head, then change the app, the commit, the workflow, the conclusion and the coverage one at a time, and remove the required check.",
+          "artifact": "docs/reports.json#/G-06/01"
+        },
+        {
+          "acceptance_id": "G-06:AC-04",
+          "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+          "result": "pass",
+          "check": "Move the head, the target tip, an attempt, a conclusion and a discussion between the first and the second look.",
+          "artifact": "docs/reports.json#/G-06/01"
+        },
+        {
+          "acceptance_id": "G-06:AC-05",
+          "revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
+          "result": "pass",
+          "check": "Serve empty, forbidden, rate-limited, canceled, skipped and pending answers. Wait with a controlled clock, store and reload the wait, withdraw the access and count the methods of all requests.",
+          "artifact": "docs/reports.json#/G-06/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-06/01",
+      "verified_revision": "417a06880384ddcfbc75a84bf58e914b6aa346fa",
       "scope": "proposal",
       "area": "G"
     },
