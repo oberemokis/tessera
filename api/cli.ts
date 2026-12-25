@@ -1,14 +1,18 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
-import { Effect, Option } from "effect";
-import { CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
+import { Effect, Option, Schema as S } from "effect";
+import { Argument, CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
 import { input, reply, report, watch } from "./cli-client.ts";
 import { client, encodedArtifact, invalidInput, transport } from "./client.ts";
+import { readImport } from "./import-file.ts";
 import {
   Artifact,
   CiSelection,
   CiStart,
   Control,
   Decision,
+  type ImportedInput,
+  InputRefusal,
+  InputSelection,
   IssueSelection,
   RunTarget,
   Selection,
@@ -136,6 +140,23 @@ function named(issue: Option.Option<string>) {
   return Option.isSome(issue) ? requestedIssue(issue.value) : noIssue();
 }
 
+/** Leave the key out, because an absent list must not change the digest of the request. */
+function noInputs() {
+  return {};
+}
+
+/** Send the references in the order of the flags, which is the order of delivery. */
+function requestedInputs(inputs: readonly string[]) {
+  return {
+    inputs,
+  };
+}
+
+/** Return the named references, or an empty object when the flag is absent. */
+function listed(inputs: readonly string[]) {
+  return inputs.length > 0 ? requestedInputs(inputs) : noInputs();
+}
+
 /** Start an execution using a caller-supplied request ID. */
 const start = Command.make(
   "start",
@@ -148,10 +169,17 @@ const start = Command.make(
     ...identity,
     /** Start from this issue when provided. */
     issue: Flag.optional(issueFlag),
+    /** Collect the imported files for the stages, which can be none. */
+    inputs: Flag.String("input").pipe(
+      Flag.withDescription(
+        "Imported file as <reference>:required or <reference>:optional. Repeat it in order.",
+      ),
+      Flag.atLeast(0),
+    ),
   },
   Effect.fn(
     /** Submit a validated start request at expected version zero and display the receipt. */
-    function* startExecution({ profile, issue, ...args }) {
+    function* startExecution({ profile, issue, inputs, ...args }) {
       const payload = yield* input(Start, {
         _tag: "StartExecution",
         schemaVersion: 1,
@@ -159,6 +187,7 @@ const start = Command.make(
         ...args,
         ...selected(profile),
         ...named(issue),
+        ...listed(inputs),
       });
 
       const api = yield* client;
@@ -168,6 +197,59 @@ const start = Command.make(
           payload,
         }),
       );
+    },
+  ),
+);
+
+/** Print the reference in the form that a start takes after its mode was added. */
+function importedReference({ ownerId, digest, type, size }: typeof ImportedInput.Type) {
+  return {
+    reference: `${ownerId}/${digest}`,
+    type,
+    size,
+  };
+}
+
+/** Report a refused file as invalid input, because the service itself was available. */
+function importFailure<E>(error: E) {
+  return S.is(InputRefusal)(error) ? invalidInput() : error;
+}
+
+/** Store one file of the working directory, so that a start can refer to it. */
+const importFile = Command.make(
+  "import",
+  {
+    /** Select the project that receives the file. */
+    ...project,
+    /** Name the file. Its path stays on this computer. */
+    path: Argument.String("path").pipe(
+      Argument.withDescription("PNG, JPEG or PDF file below the working directory."),
+    ),
+  },
+  Effect.fn(
+    /** Send the bytes with their claimed type alone and display the reference. */
+    function* importFromDirectory({ path, projectId }) {
+      const { type, bytes } = yield* readImport(path, process.cwd());
+
+      const params = yield* input(InputSelection, {
+        projectId,
+        type,
+      });
+
+      const api = yield* client;
+
+      const request = api.importInput({
+        params: {
+          projectId: params.projectId,
+        },
+        query: {
+          type: params.type,
+        },
+        payload: bytes,
+      });
+
+      // A repetition after a lost reply is safe, because the same bytes keep their reference.
+      yield* reply(request.pipe(Effect.map(importedReference), Effect.mapError(importFailure)));
     },
   ),
 );
@@ -561,6 +643,7 @@ const cli = Command.make("tessera").pipe(
   ),
   Command.withSubcommands([
     config.pipe(Command.withDescription("Check the resolved task profile.")),
+    importFile.pipe(Command.withDescription("Store a picture or a PDF for later starts.")),
     start.pipe(Command.withDescription("Start a run and request approval.")),
     inspect("status").pipe(
       Command.withDescription("Show the phase, ticket and evidence reference."),

@@ -145,7 +145,8 @@ the same schemas and bind the same authenticated session.
   the task first, so a caller without it gets 403 and no host is asked. An
   unknown alias returns the same 403 as a repository without access. For a new
   start, a confidential issue or task and an issue with an internal note return
-  the same 503 as a number that does not exist.
+  the same 503 as a number that does not exist. The optional `inputs` names
+  imported [images and documents](#images-and-documents) for the agent.
 - `POST /v1/decisions` lets the assigned approver `approve` or `reject`.
   The caller must match both the frozen plan and the current assignment,
   including on retry. Rejection ends the execution without granting work.
@@ -182,6 +183,7 @@ Under `/v1/projects/{projectId}` the following `GET` routes expose:
   be confirmed, `issue` is `"withheld"` and the rest of the plan is still shown.
   `ready` is `true` once a trusted review settles every captured statement.
   `ready: false` alone does not [block an approval](#runs-from-an-issue).
+  Both views show the [files of the run](#what-the-plan-and-the-status-show) in `inputs`.
 - `/tasks/{taskId}/configuration`: current public settings for the optional `profile`
   query parameter, without source paths or rejected inputs. Changes here
   apply to new starts; use `/plan` when reconnecting.
@@ -211,13 +213,14 @@ comment may be internal. On GitHub such an issue is shown with `current: false`.
 Invalid input returns 400, invalid credentials 401, denied access 403 and
 missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
 has reason `request` for key reuse with changed input, `version` for a
-stale ticket, wrong digest or invalid transition, or `source` for an approval
+stale ticket, wrong digest or invalid transition, `inputs` for a start whose
+[files](#images-and-documents) are too large together, or `source` for an approval
 that the [issue of the run](#runs-from-an-issue) blocks. The server checks the
 current role before reporting a stale ticket or a blocked approval, and before
 it asks the host of an issue. A decision or control with no verifiable execution
 returns 403, just like a role denial. Refresh status before a new action. Command
-bodies over 64 KiB return 413 and unsupported media types return 415. Internal
-failures return 500 or 503.
+bodies over 64 KiB return 413, as does an imported file over 10 MiB. Unsupported
+media types return 415. Internal failures return 500 or 503.
 
 See the [running-server tests](../local-api.test.ts) and
 [client interface requirements](../docs/specs/api.json).
@@ -276,6 +279,132 @@ Known limits:
   route switched off: register no reader for a GitLab installation.
 
 See the [issue tests](../local-issues.test.ts) for complete exchanges.
+
+## Images and documents
+
+A run can give the agent PNG and JPEG images and PDF documents. Import each file first, then
+name its reference in the start. The import only stores the file. An agent receives it when an
+approved run sends its prompt.
+
+### Import a file
+
+Use the [terminal client](#terminal-client):
+
+```sh
+bun api/cli.ts import ./screenshot.png --project PROJECT-a
+```
+
+It prints the `type`, the `size` in bytes and a `reference` of the form
+`ACTOR-owner/<sha256>`: the actor who owns the file and the digest of its bytes. The reference
+holds no file name, and the client never sends the path. The same bytes from the same actor
+always have the same reference.
+
+The client reads only a regular `.png`, `.jpg`, `.jpeg` or `.pdf` file below its working
+directory. A link must lead to such a file of the same type below that directory. To import from
+another project, start the client there with the [launch flags](#launch-flags).
+
+Other clients send the bytes as `application/octet-stream` to
+`POST /v1/projects/{projectId}/inputs?type=image/png` and receive
+`{ ownerId, digest, type, size }`. The type is `image/png`, `image/jpeg` or `application/pdf`.
+
+The host must grant the import: `session.allow` receives the operation `importInput` with the
+project. Without the grant the answer is 403, which says nothing about the file.
+
+A file has these limits:
+
+- An image has at most 3,932,160 bytes, and no side is longer than 2000 pixels. Reduce a larger
+  photo or screenshot before the import. Tessera never converts a file.
+- A PDF has at most 10 MiB and is not encrypted.
+
+A file that cannot be used returns 422 with one reason, such as `{ "input": "Pixels" }`, and
+nothing is stored:
+
+- `Size`: the image has too many bytes. A PDF over 10 MiB returns 413 instead.
+- `Type`: the file is empty or does not start like a file of the stated type.
+- `Pixels`: a side of the image is longer than 2000 pixels.
+- `Encrypted`: the PDF contains the name `/Encrypt`, even if only as text.
+- `Damaged`: the file is incomplete, or its structure contradicts itself.
+
+The terminal client reports each of these only as `invalid`, as it does a path that it refuses.
+Check the limits above to find the cause. An accepted file can still be unreadable for a model,
+because the import decodes neither the picture of a JPEG nor the pages of a PDF.
+
+An import is kept for at least 30 days, and importing the file again extends that time. A run
+does not extend it. Afterwards the file can be collected, even if a run still needs it.
+
+### Start with files
+
+Add `:required` or `:optional` to each reference. The import does not print this part. A
+required file blocks the run if it cannot be sent, and an optional one is left out:
+
+```sh
+bun api/cli.ts start --project PROJECT-a --task TASK-a --profile guided \
+  --run RUN-files --execution EXEC-files --actor ACTOR-owner --request REQUEST-files \
+  --input 'ACTOR-owner/<first-sha256>:required' --input 'ACTOR-owner/<second-sha256>:optional'
+```
+
+`POST /v1/start` and `/tessera-start` of the [OpenCode plugin](#opencode-commands) take the same
+references as a list in `inputs`. The `start` tool of the MCP server has no such field, because
+only a person decides which file a model receives. The `--input` of the `ci` commands is
+something else: a `<name>=<value>` pair for a workflow.
+
+Name 1 to 8 files. Their order is the order in which the agent receives them. The same content
+cannot appear twice, even under two owners. The server reads each file with the access of the
+actor who starts the run, and it refuses the whole start in these cases:
+
+- 404 or `missing`: a file does not exist, is not readable for this actor or is not a usable
+  input. The answer does not tell which file or why. An optional file is no exception.
+- 409 or `inputs`: the files together have more than 20 MiB.
+- 409 or `request`: the request ID was used with another list or another order.
+
+### What the plan and the status show
+
+`/plan` lists the files in `inputs` with `digest`, `type` and `required`. It names no owner. To
+open a file with `evidence`, an approver needs its reference and read access to it.
+
+`/status` shows in `inputs` which files were selected for the prompt:
+
+- `sent` lists the files to send. It is empty while a required file is missing.
+- `omitted` lists the optional files that are left out, each with its reason.
+- `missing` lists the required files that block the run, each with its reason.
+
+The field is absent before the first selection and after the run failed or was cancelled. The
+selection of such a run stays in the journal only.
+
+The reasons are:
+
+- `Unavailable`: the file was collected, or the actor who started the run lost access to it.
+- `UnsupportedType`: the model or the [runtime adapter](../runtime/README.md#stage-negotiation)
+  does not take this type.
+- `Budget`: the file does not fit the estimated rest of the context window. Required files are
+  counted first.
+
+Every step before the prompt reads the files and the abilities of the model again. A changed
+selection is saved first, and only a later step with the same selection sends it. While a
+required file is missing, a step stops with `Evidence` and sends nothing. If the actor lost
+access, grant it again. If the file was collected, its owner can import it again under the same
+reference. You can also cancel the run.
+
+### Paths and chat attachments
+
+A file dropped into a terminal only types its path, and a path in a prompt or an issue is plain
+text. An attachment in an OpenCode chat belongs to that chat. Tessera imports neither of them. An
+attachment on a `/tessera-*` command is refused with a hint to import the file instead.
+
+### Known limits
+
+- The token cost is an estimate without the system prompt of OpenCode. If the provider still
+  refuses the prompt, the attempt fails.
+- Tessera checks that OpenCode stored the same files that were sent. What a provider does with an
+  image afterwards, such as scaling it, is not visible.
+- If OpenCode compacts the session, a file may no longer have been in front of the model. The
+  attempt then counts as failed.
+- Access that ends after the prompt was claimed for sending does not stop that prompt.
+- If access or the abilities of the model change before every step, each step saves a new
+  selection and nothing is sent.
+
+See the [import and start tests](../local-inputs.test.ts) and the
+[selection tests](../guided-inputs.test.ts) for complete exchanges.
 
 ## Run progress
 
@@ -346,7 +475,7 @@ Interrupting `watch` leaves the execution running.
 
 Exit code 0 means success. On failure, read the JSON `error` on stderr:
 1 `unavailable` (including a dropped stream after retry), 2 `invalid`,
-3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request`, `version` or `source`.
+3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request`, `version`, `source` or `inputs`.
 See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
 
 ## Launch flags

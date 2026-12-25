@@ -1,5 +1,5 @@
 import { continueWith, type NextStep, runWorkflow } from "./workflow.ts";
-import { jsonDigest } from "./digest.ts";
+import { jsonDigest, sha256 } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { Effect, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
@@ -21,6 +21,8 @@ import {
   type Run,
   type Work,
 } from "./core/guided.ts";
+import type { ManifestEntry } from "./core/input.ts";
+import { detectInputType } from "./memory/input-file.ts";
 import type { IssueRefusal, IssueSource, SavedIssue } from "./memory/repository-issue.ts";
 import {
   advanceRuntime,
@@ -28,6 +30,7 @@ import {
   canPrepare,
   canSubmit,
   GuidedWriter,
+  InputReader,
   permitted,
   targetFor,
 } from "./orchestration/guided.ts";
@@ -56,6 +59,7 @@ import {
   type Registry,
 } from "./runtime/adapters.ts";
 import { RuntimeFailure } from "./runtime/runtime.ts";
+import { readArtifact, requireReadable, type Reference } from "./state/postgres-artifacts.ts";
 import { denyHandoff } from "./state/postgres-commands.ts";
 import {
   beginGuided,
@@ -956,6 +960,109 @@ function store(sql: SqlClient.SqlClient) {
   });
 }
 
+/** Name the actor whose access to the inputs counts: the one who started the run, not the caller. */
+function inputPrincipal({ ticket, definition }: Run) {
+  return {
+    projectId: ticket.projectId,
+    actorId: definition.command.actorId,
+  };
+}
+
+/** Locate the stored object of a frozen input under its owner. */
+function inputReference({ ownerId, digest }: ManifestEntry): Reference {
+  return {
+    ownerId,
+    digest,
+  };
+}
+
+/** The content still has the size, the digest and the type that the launch froze. */
+function isFrozenContent(bytes: Uint8Array, { size, digest, type }: ManifestEntry) {
+  return bytes.byteLength === size && sha256(bytes) === digest && detectInputType(bytes) === type;
+}
+
+/** Treat missing, corrupt and closed content alike. */
+function withoutContent() {
+  return Effect.succeed(undefined);
+}
+
+/** Create a reader for the inputs of one run that reads with the access of its starting actor. */
+function inputReader(sql: SqlClient.SqlClient, run: Run) {
+  const principal = inputPrincipal(run);
+
+  /** Read one input again. Only a storage without an answer fails, and it names no reason. */
+  function read(entry: ManifestEntry) {
+    /** Keep the content only when it is what the approver was shown. */
+    function keepFrozen(bytes: Uint8Array) {
+      return isFrozenContent(bytes, entry) ? bytes : undefined;
+    }
+
+    return readArtifact(principal, inputReference(entry)).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.map(keepFrozen),
+      Effect.catchTag("EvidenceUnavailable", withoutContent),
+      Effect.mapError(reportUncertainOutcome),
+    );
+  }
+
+  return InputReader.of({
+    read,
+  });
+}
+
+/** Read the selection that the run saved before its prompt, if the run is at that phase. */
+function savedSelection({ progress }: Run) {
+  return progress._tag === "send" ? progress.delivery : undefined;
+}
+
+/**
+ * List the stored objects that a prompt of this run carries.
+ * @returns No objects for a run without inputs, or nothing when no saved selection permits a prompt.
+ */
+function promptArtifacts(run: Run): readonly Reference[] | undefined {
+  const { inputs } = run.definition;
+
+  if (!inputs) {
+    return [];
+  }
+
+  const delivery = savedSelection(run);
+
+  if (!delivery) {
+    return undefined;
+  }
+
+  if (delivery.missing.length > 0) {
+    return undefined;
+  }
+
+  const { sent } = delivery;
+
+  /** The prompt carries this input. */
+  function isSent({ digest }: ManifestEntry) {
+    /** The selection names the same content. */
+    function namesContent(part: (typeof sent)[number]) {
+      return part.digest === digest;
+    }
+
+    return sent.some(namesContent);
+  }
+
+  return inputs.filter(isSent).map(inputReference);
+}
+
+/** Prove inside the transaction of the claim that the actor may still read what the prompt carries. */
+const canReadInputs = Effect.fn(function* (run: Run) {
+  const artifacts = promptArtifacts(run);
+
+  if (!artifacts) {
+    return false;
+  }
+
+  // The reason of a failed proof stays here, because it could name the content.
+  return yield* Effect.isSuccess(requireReadable(inputPrincipal(run), artifacts));
+});
+
 /** Return the saved binding only when its executor is unchanged and the host explicitly permits advancement. */
 function advanceableBinding(host: GuidedHost, run: Run) {
   const recalled = Result.getOrNull(recallExecutor(host, run.definition));
@@ -972,7 +1079,10 @@ function canAdvance(host: GuidedHost, run: Run) {
   return advanceableBinding(host, run) !== undefined;
 }
 
-/** Distinguish denied advancement from checkout hold failure, returning no refusal on success. */
+/**
+ * Distinguish denied advancement or unreadable inputs from checkout hold failure, returning no
+ * refusal on success.
+ */
 const checkTarget = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
@@ -980,6 +1090,11 @@ const checkTarget = Effect.fn(function* (
   attempt: number,
 ) {
   if (!canAdvance(host, run)) {
+    return "access" as const;
+  }
+
+  // The proof locks the inputs until the claim commits, so no revocation can come in between.
+  if (!(yield* canReadInputs(run))) {
     return "access" as const;
   }
 
@@ -1014,7 +1129,8 @@ function promptRefusal(host: GuidedHost, run: Run, attempt: number, revision: bi
 }
 
 /**
- * Claim pending prompts subject to authority, checkout, policy, and authorization revision checks.
+ * Claim pending prompts subject to authority, input, checkout, policy, and authorization revision
+ * checks.
  * @param host Host whose current authority and policy decide the claim.
  * @param run Run whose pending prompt is claimed.
  * @param lease Checkout that the prompt will work in.
@@ -1143,6 +1259,7 @@ const runSession = Effect.fn(function* (
 
   return yield* advanceRuntime(run, work, terms).pipe(
     Effect.provideService(GuidedWriter, store(sql)),
+    Effect.provideService(InputReader, inputReader(sql, run)),
     Effect.provide(layer),
   );
 });

@@ -242,6 +242,26 @@ export const requireEvidence = Effect.fn(function* (run: Run, required: readonly
   }
 });
 
+/**
+ * Prove inside the caller's transaction that an actor can still read exactly these objects. Unlike
+ * requireEvidence this leaves the prior pins of a run alone. The locks last until the transaction
+ * ends, so a revocation or a collection takes effect either before the proof or after the commit.
+ * @param principal Actor whose access counts, with the project that holds the objects.
+ * @param required References to prove, in the order in which they are locked.
+ */
+export const requireReadable = Effect.fn(function* (
+  principal: Principal,
+  required: readonly Reference[],
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const reader = createArtifactReader(sql);
+
+  for (const ref of required) {
+    yield* reader.verify(principal, ref);
+  }
+});
+
 /** Tie the verified inputs to the newly inserted journal row before commit. */
 export const pinEvidence = Effect.fn(function* (
   run: Run,

@@ -1,10 +1,11 @@
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Clock, Context, Effect, Layer } from "effect";
+import { Clock, Context, Effect, Layer, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { legacyAdapter } from "../core/binding.ts";
-import { jsonDigest } from "../digest.ts";
+import { type InputType, matchesParts, type Part } from "../core/input.ts";
+import { jsonDigest, sha256 } from "../digest.ts";
 import { agentContract, type Executor, type Place, type Registration } from "./adapters.ts";
 import {
   AgentRuntime,
@@ -14,7 +15,10 @@ import {
   Reconciliation,
   RuntimeFailure,
   Sessions,
+  takesInputs,
   Target,
+  type InputPart,
+  type Media,
   type ObservationResult,
   type Offer,
 } from "./runtime.ts";
@@ -100,6 +104,8 @@ type Work = {
   target: Target;
   /** Identify the OpenCode session to observe or cancel. */
   session: string;
+  /** List the inputs that the prompt was sent with. An empty list counts as an absent key. */
+  inputs?: readonly Part[];
 };
 
 /**
@@ -680,6 +686,295 @@ export function assignment(
   };
 }
 
+/** One file of a prompt in the form that OpenCode takes. */
+type PromptFile = {
+  /** Hold the type and the content as a data URL, so that OpenCode opens no path. */
+  uri: string;
+
+  /** Name the file by its position. The name reveals nothing about its origin. */
+  name: string;
+};
+
+/** The inputs of one prompt, prepared before the claim so that nothing follows it but the request. */
+type Attachments = {
+  /** Hold the files in the order of delivery. */
+  readonly files: PromptFile[];
+
+  /** Name the parts that the receipt has to keep. */
+  readonly parts: readonly Part[];
+};
+
+/** A prompt of text alone. */
+const noAttachments: Attachments = {
+  files: [],
+  parts: [],
+};
+
+/** Name the ending of a delivered file by its type. */
+const fileEndings: Readonly<Record<InputType, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "application/pdf": "pdf",
+};
+
+/** Encode one input without changing its bytes. */
+function encodeFile({ type, bytes }: InputPart, index: number): PromptFile {
+  const content = Buffer.from(bytes).toString("base64");
+
+  return {
+    uri: `data:${type};base64,${content}`,
+    name: `input-${index + 1}.${fileEndings[type]}`,
+  };
+}
+
+/** Name one input without its bytes. */
+function describePart({ digest, type }: InputPart): Part {
+  return {
+    digest,
+    type,
+  };
+}
+
+/** Encode the inputs of a submission and name the parts that must arrive. */
+function encodeInputs(inputs: readonly InputPart[]): Attachments {
+  return {
+    files: inputs.map(encodeFile),
+    parts: inputs.map(describePart),
+  };
+}
+
+/** Tell whether an input has the bytes that its digest names. */
+function hasClaimedBytes({ digest, bytes }: InputPart) {
+  return sha256(bytes) === digest;
+}
+
+/** The files field of a prompt. */
+type FilesField = {
+  /** Hold the files in the order of delivery. The key is absent for a prompt of text alone. */
+  files?: PromptFile[];
+};
+
+/** Keep the key out of a prompt without inputs, so that its body stays as it always was. */
+function filesField({ files }: Attachments): FilesField {
+  return files.length
+    ? {
+        files,
+      }
+    : {};
+}
+
+/** Accept only the exact encoding of some bytes, because decoding alone skips foreign characters. */
+function isBase64(text: string) {
+  return Buffer.from(text, "base64").toString("base64") === text;
+}
+
+/** One file that OpenCode kept for a prompt. */
+const keptFile = S.Struct({
+  /** Hold the content. */
+  data: S.String.check(S.makeFilter(isBase64)),
+
+  /** Name the media type. */
+  mime: S.String,
+});
+
+/** Recognize a prompt whose every file is readable. */
+const isPromptWithFiles = S.is(
+  S.Struct({
+    /** Hold the files in their order. */
+    files: S.Array(keptFile),
+  }),
+);
+
+/** Recognize a receipt that repeats what the service kept of the prompt. */
+const isPromptReceipt = S.is(
+  S.Struct({
+    /** Hold the prompt, which is checked separately. */
+    payload: S.Unknown,
+  }),
+);
+
+/** Identify one kept file by the digest of its content. */
+function identifyFile({ data, mime }: typeof keptFile.Type): Part {
+  return {
+    digest: sha256(Buffer.from(data, "base64")),
+    type: mime,
+  };
+}
+
+/** Tell whether a kept prompt has exactly the expected files. A damaged one counts as different. */
+function keepsParts(expected: readonly Part[], prompt: unknown) {
+  return isPromptWithFiles(prompt) && matchesParts(expected, prompt.files.map(identifyFile));
+}
+
+/** Tell whether a receipt confirms the parts of its prompt. A prompt of text alone has none. */
+function confirmsParts(expected: readonly Part[], receipt: unknown) {
+  if (!expected.length) {
+    return true;
+  }
+
+  return isPromptReceipt(receipt) && keepsParts(expected, receipt.payload);
+}
+
+/** Recognize the entry that OpenCode leaves when a summary replaces earlier messages. */
+const isCompaction = S.is(
+  S.Struct({
+    /** Tell a summary from the messages of the session. */
+    type: S.Literal("compaction"),
+  }),
+);
+
+/** Tell a message of the session from a summary. */
+function isNoCompaction(message: unknown) {
+  return !isCompaction(message);
+}
+
+/**
+ * Leave the summaries out for an attempt with expected inputs, because the reader of the history
+ * refuses them. The judgement of the inputs looks for them in the whole history. Any other
+ * attempt keeps them.
+ */
+function readableMessages(messages: readonly unknown[], expected: readonly Part[]) {
+  return expected.length ? messages.filter(isNoCompaction) : messages;
+}
+
+/** The messages that show what became of the inputs. */
+type InputEvidence = {
+  /** Hold every message as the service listed it. */
+  readonly messages: readonly unknown[];
+
+  /** Hold the checked messages of the attempt, which begin with its prompt. */
+  readonly ownMessages: readonly unknown[];
+};
+
+/** Tell whether the model kept exactly the expected inputs until the end of the attempt. */
+function keptInputs(expected: readonly Part[], { messages, ownMessages }: InputEvidence) {
+  // A summary holds a note in place of each image, so the later answers never saw the image.
+  return !messages.some(isCompaction) && keepsParts(expected, ownMessages.at(0));
+}
+
+/**
+ * Fail a completed attempt that worked without its exact inputs. Every other state stays, because
+ * it claims no result.
+ */
+function judgeInputs(
+  status: ObservationResult,
+  expected: readonly Part[],
+  evidence: InputEvidence,
+): ObservationResult {
+  if (!expected.length) {
+    return status;
+  }
+
+  if (status.state !== "completed") {
+    return status;
+  }
+
+  return keptInputs(expected, evidence) ? status : failedObservation();
+}
+
+/**
+ * Wait this many milliseconds between two requests. A project that is loading lists no model at
+ * first, then those of OpenCode, and its own models last.
+ */
+const modelListPause = 250;
+
+/** Give up after this time, so that a project without the model cannot hold up a submission. */
+const modelListWait = "5 seconds";
+
+/** Name the media types behind each kind of input that OpenCode declares. Text needs none. */
+const mediaTypes = new Map<string, readonly InputType[]>([
+  ["image", ["image/png", "image/jpeg"]],
+  ["pdf", ["application/pdf"]],
+]);
+
+/** Describe a list of models. Its entries are checked where one of them is used. */
+const modelList = S.Struct({
+  /** Say for which project the list holds. */
+  location: S.Struct({
+    /** Name its directory. */
+    directory: S.String,
+  }),
+
+  /** Hold the models. The list is empty while the project is loading. */
+  data: S.Array(S.Unknown),
+});
+
+/** Describe one listed model with the fields that decide about inputs. */
+const listedModel = S.Struct({
+  /** Identify the model within its provider. */
+  id: S.String,
+
+  /** Identify the provider. */
+  providerID: S.String,
+
+  /** Say what the model can do. */
+  capabilities: S.Struct({
+    /** Name the kinds of input that it takes. */
+    input: S.Array(S.String),
+  }),
+
+  /** Hold its limits in tokens. */
+  limit: S.Struct({
+    /** Count the tokens of the window. */
+    context: S.Finite,
+
+    /** Count the tokens that one answer can have. */
+    output: S.Finite,
+  }),
+});
+
+/** Receive a listed model whose relevant fields are checked. */
+type ListedModel = typeof listedModel.Type;
+
+/** Refuse a reply that is no list of models. */
+const isModelList = S.is(modelList);
+
+/** Refuse a model that lacks a field that counts. */
+const isListedModel = S.is(listedModel);
+
+/** Read the models of a project, or nothing if the reply is unclear or is about another one. */
+function modelsOf(directory: string, reply: unknown) {
+  if (!isModelList(reply)) {
+    return undefined;
+  }
+
+  return reply.location.directory === directory ? reply.data : undefined;
+}
+
+/** Tell whether the project may still be loading, because it does not list the model yet. */
+function isUnlisted(model: ListedModel | undefined) {
+  return model === undefined;
+}
+
+/** Stand for a project that did not list the model in time. */
+function noModel(): Effect.Effect<undefined> {
+  return Effect.succeed(undefined);
+}
+
+/** Find the selected model, or nothing if the list lacks it or describes it unclearly. */
+function findModel(models: readonly unknown[], { id, providerID }: Options["model"]) {
+  /** The entry describes the selected model of the selected provider. */
+  function isSelected(entry: unknown): entry is ListedModel {
+    return isListedModel(entry) && entry.id === id && entry.providerID === providerID;
+  }
+
+  return models.find(isSelected);
+}
+
+/** List the media types behind one declared kind of input. An unknown kind adds none. */
+function typesOfKind(kind: string) {
+  return mediaTypes.get(kind) ?? [];
+}
+
+/** Translate the declaration of a model into the terms of the contract. */
+function describeMedia({ capabilities: declared, limit }: ListedModel): Media {
+  return {
+    types: declared.input.flatMap(typesOfKind),
+    context: limit.context,
+    output: limit.output,
+  };
+}
+
 /** Use one client for activity reads and reauthorize prompts immediately before delivery. */
 export function bindSessionTransport({ client, authorize }: ReturnType<typeof assignment>) {
   /** Reject malformed activity data rather than treating an unreadable session as idle. */
@@ -710,8 +1005,16 @@ export function bindSessionTransport({ client, authorize }: ReturnType<typeof as
     return active;
   });
 
-  /** Reauthorize at the transport boundary and require a receipt from the claimed session. */
-  const sendPrompt = Effect.fn(function* (target: Target, session: string, payload: string) {
+  /**
+   * Reauthorize at the transport boundary and require a receipt from the claimed session. The
+   * outcome is uncertain if the receipt lacks an input, because the prompt was sent all the same.
+   */
+  const sendPrompt = Effect.fn(function* (
+    target: Target,
+    session: string,
+    payload: string,
+    attachments: Attachments = noAttachments,
+  ) {
     const receipt = yield* remote(
       /** Reauthorize dispatch and send the prompt with target metadata to the session. */
       function sendSessionPrompt(signal) {
@@ -722,6 +1025,7 @@ export function bindSessionTransport({ client, authorize }: ReturnType<typeof as
             sessionID: session,
             text: payload,
             metadata: correlation(target),
+            ...filesField(attachments),
           },
           {
             signal,
@@ -736,6 +1040,10 @@ export function bindSessionTransport({ client, authorize }: ReturnType<typeof as
     }
 
     if (hasInvalidPromptReceipt()) {
+      return yield* uncertain;
+    }
+
+    if (!confirmsParts(attachments.parts, receipt)) {
       return yield* uncertain;
     }
   });
@@ -879,10 +1187,15 @@ function adapter(
   type LocatedWork = Effect.Success<ReturnType<typeof locateWork>>;
 
   /** Read the history of the located session; reject an invalid one. */
-  const readWork = Effect.fn(function* ({ target, session }: Work, saved: LocatedWork) {
+  const readWork = Effect.fn(function* (
+    { target, session, inputs = [] }: Work,
+    saved: LocatedWork,
+  ) {
     const messages = yield* readHistory(session, guard(target, "observe"));
 
-    const ownMessages = stage ? stage.ownMessages(messages) : messages;
+    const stageMessages = stage ? stage.ownMessages(messages) : messages;
+
+    const ownMessages = readableMessages(stageMessages, inputs);
 
     const history = ownWorkHistory(target, ownMessages);
     if (!history) {
@@ -1020,9 +1333,110 @@ function adapter(
     }
   });
 
+  /**
+   * List the models of the project once. The request opens the project, so a restricted stage judges
+   * the answering process directly before it.
+   */
+  const listModels = Effect.fn(function* (target: Target) {
+    const info = yield* checkService(target, "dispatch");
+
+    if (stage) {
+      yield* stage.admit(info);
+    }
+
+    const whileAllowed = guard(target, "dispatch");
+
+    const reply = yield* remote(
+      /** Send the request under the common deadline. */
+      function fetchModels(signal) {
+        /** Request the models that the project can use. */
+        function requestModels() {
+          return client.model.list(
+            {
+              location: {
+                directory: options.directory,
+              },
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        return whileAllowed(requestModels);
+      },
+    );
+
+    const models = modelsOf(options.directory, reply);
+
+    if (!models) {
+      return yield* uncertain;
+    }
+
+    return models;
+  });
+
+  /** Look for the selected model once. */
+  const readSelected = Effect.fn(function* (target: Target) {
+    const models = yield* listModels(target);
+
+    return findModel(models, options.model);
+  });
+
+  /** Ask until the project lists the selected model, or return nothing after the wait. */
+  function awaitSelected(target: Target) {
+    return readSelected(target).pipe(
+      Effect.repeat({
+        while: isUnlisted,
+        schedule: Schedule.spaced(modelListPause),
+      }),
+      Effect.timeoutOrElse({
+        duration: modelListWait,
+        orElse: noModel,
+      }),
+    );
+  }
+
+  /** Report what the selected model takes, or nothing if the project does not list it. */
+  const readMedia = Effect.fn(function* (target: Target) {
+    const selected = yield* awaitSelected(target);
+
+    // Access can end during a pause, which no guarded read covers.
+    yield* confirm(target, "dispatch");
+
+    return selected ? describeMedia(selected) : undefined;
+  });
+
+  /**
+   * Check the inputs of a submission and encode them. A refusal does not spend the operation, so
+   * the caller must do this before the claim. Text alone needs no request.
+   */
+  const prepareInputs = Effect.fn(function* (target: Target, inputs: readonly InputPart[]) {
+    if (!inputs.length) {
+      return noAttachments;
+    }
+
+    if (!inputs.every(hasClaimedBytes)) {
+      return yield* denied;
+    }
+
+    // The caller could change the bytes during a later wait, so nothing separates check and copy.
+    const attachments = encodeInputs(inputs);
+
+    const media = yield* readMedia(target);
+
+    if (!takesInputs(media, attachments.parts)) {
+      return yield* denied;
+    }
+
+    return attachments;
+  });
+
   const dispatch = Dispatch.of({
+    media: readMedia,
+
     /** Claim an empty, unsubmitted session, send the prompt, and verify its receipt. */
-    submit: Effect.fn(function* ({ target, session, payload, hard, enabled }) {
+    submit: Effect.fn(function* ({ target, session, payload, hard, enabled, inputs = [] }) {
       /** Flag an enabled capability the runtime does not advertise. */
       function isUnsupportedCapability(name: string) {
         return !capabilities.includes(name);
@@ -1047,6 +1461,9 @@ function adapter(
         return yield* uncertain;
       }
 
+      // This can wait for the models, so the session is proven empty only after it.
+      const attachments = yield* prepareInputs(target, inputs);
+
       const messages = yield* readHistory(session, guard(target, "dispatch"));
       if (messages.length) {
         return yield* uncertain;
@@ -1063,7 +1480,7 @@ function adapter(
       yield* withholdFailure(claimSession(target, saved), target, "dispatch");
 
       // A lost transport reply must not let a second submission claim the same session.
-      yield* sendPrompt(target, session, payload);
+      yield* sendPrompt(target, session, payload, attachments);
     }),
   });
 
@@ -1201,7 +1618,8 @@ function adapter(
 
   /**
    * Report the state of the work. A restricted stage proves its startup controls first. Any other
-   * stage is stopped here once its children reach a limit.
+   * stage is stopped here once its children reach a limit. Completed work whose inputs were changed,
+   * dropped or summarized away is reported as failed.
    */
   const observe = Effect.fn(function* (work: Work) {
     const saved = yield* locateWork(work, stage?.admit);
@@ -1210,7 +1628,7 @@ function adapter(
 
     const attempt = yield* enforceLimits(work, observed);
 
-    const status = attemptState(attempt);
+    const status = judgeInputs(attemptState(attempt), work.inputs ?? [], attempt);
 
     yield* proveControls(work.target, attempt, status);
 

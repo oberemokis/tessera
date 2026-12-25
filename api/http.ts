@@ -9,6 +9,7 @@ import {
   Operations,
   type CommandFailure,
   type Failure,
+  type ImportFailure,
 } from "./operations.ts";
 
 /** Map denial, missing resources, and unavailability to HTTP 403, 404, and 503 respectively. */
@@ -26,6 +27,11 @@ function response(error: Failure) {
 /** Preserve command conflicts and convert other failures to HTTP errors. */
 function commandResponse(error: CommandFailure) {
   return error._tag === "Conflict" ? error : response(error);
+}
+
+/** Preserve the problem of a refused file and convert other failures to HTTP errors. */
+function importResponse(error: ImportFailure) {
+  return "input" in error ? error : response(error);
 }
 
 const handlers = HttpApiBuilder.group(
@@ -164,6 +170,19 @@ const handlers = HttpApiBuilder.group(
             },
           )
           .handle(
+            "importInput",
+            /** Combine the project, the claimed type and the raw body to import one file. */
+            function importFile({ params, query, payload }) {
+              return operations
+                .importInput({
+                  ...params,
+                  ...query,
+                  bytes: payload,
+                })
+                .pipe(Effect.mapError(importResponse));
+            },
+          )
+          .handle(
             "artifact",
             /** Retrieve artifact bytes by project, owner, and digest, translating failures into HTTP errors. */
             function fetchEvidenceBytes({ params }) {
@@ -175,11 +194,26 @@ const handlers = HttpApiBuilder.group(
   },
 );
 
+/** Keep a command small, because the server holds its whole body in memory: 64 KiB. */
+const commandBodyLimit = ByteSize.kibibytes(64);
+
+/** Let the largest document of an import through: 10 MiB. The inspection limits pictures further. */
+const importBodyLimit = ByteSize.kibibytes(10_240);
+
+/** Choose the limit by the identifier of the endpoint, so that only the import takes a large body. */
+function bodyLimit(identifier: string) {
+  return identifier === "importInput" ? importBodyLimit : commandBodyLimit;
+}
+
 // Only serveLocal can invoke the handler. Its authentication step removes the secret header.
 const access = Layer.succeed(LocalAccess, {
-  /** Limit each authenticated local request body to 64 kibibytes. */
-  localBearer: (operation) =>
-    Effect.provideService(operation, HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(64)),
+  /** Limit the body of each authenticated local request before anything reads it. */
+  localBearer: (operation, { endpoint }) =>
+    Effect.provideService(
+      operation,
+      HttpIncomingMessage.MaxBodySize,
+      bodyLimit(endpoint.identifier),
+    ),
 });
 
 const routes = HttpApiBuilder.layer(ClientApi, {

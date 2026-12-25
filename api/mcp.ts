@@ -46,9 +46,19 @@ const configuration = S.Struct(Struct.omit(Selection.fields, ["projectId"]));
 /** Callers supply the execution target without specifying the session's project. */
 const status = S.Struct(Struct.omit(Target.fields, ["projectId"]));
 
-/** Callers supply start inputs without actor, project, command tag, or version fields. */
+/**
+ * Callers supply start arguments without actor, project, command tag, or version fields.
+ * Imported files are left out too, because only a person decides which file a model receives.
+ */
 const start = S.Struct(
-  Struct.omit(Start.fields, ["actorId", "projectId", "_tag", "schemaVersion", "expectedVersion"]),
+  Struct.omit(Start.fields, [
+    "actorId",
+    "projectId",
+    "_tag",
+    "schemaVersion",
+    "expectedVersion",
+    "inputs",
+  ]),
 );
 
 /** Return structured tool output alongside matching JSON text and an error flag. */

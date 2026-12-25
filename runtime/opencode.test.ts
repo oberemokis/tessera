@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
+import { crc32, deflateSync } from "node:zlib";
 import { Effect, Result, Schedule, Schema as S } from "effect";
 import { expect, test } from "vitest";
+import type { InputType } from "../core/input.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { migrate } from "../state/migrations.ts";
 import { startExecution } from "../state/postgres.ts";
@@ -37,9 +41,12 @@ import { configureModel, type ProviderSettings, withLoopbackService } from "./lo
 import { expectServiceCount } from "./service-assertions.ts";
 import {
   awaitingSessionOutcome,
+  complete,
   recoveryFixture,
   type Scenario,
+  serviceOptions,
   stdioService,
+  textReply,
 } from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
 
@@ -187,18 +194,23 @@ const stage = {
   hard: {},
 };
 
-/** Prepare a probe submission for the specified session and target. */
-function submit(session: string) {
+/** Prepare a probe submission for the specified session and target, with inputs if any. */
+function submit(session: string, inputs?: readonly Attachment[], operation = target) {
   /** Dispatch the probe with only session loading enabled and no hard limits. */
   return Effect.gen(function* () {
     const dispatch = yield* Dispatch;
 
     yield* dispatch.submit({
-      target,
+      target: operation,
       session,
       payload: "probe",
       enabled: ["loadSession"],
       hard: {},
+      ...(inputs
+        ? {
+            inputs,
+          }
+        : {}),
     });
   });
 }
@@ -985,6 +997,850 @@ postgresSuite(
   },
 );
 
+postgresSuite(
+  "OpenCode inputs",
+  /** OpenCode gives the model exactly the inputs of a submission, or the submission fails. */
+  function deliverOpenCodeInputs({ database, reconnect }) {
+    /** Give one test the execution and operation tables it needs. */
+    async function prepareDatabase() {
+      await database().runPromise(migrate);
+
+      await database().runPromise(start);
+
+      await database().runPromise(migrateOperations);
+    }
+
+    /** Create a session, submit once and wait for the outcome with the same expected parts. */
+    async function deliver(options: Options, operation: Target, inputs?: readonly Attachment[]) {
+      const session = await database().runPromise(sessionCalls(options, operation).create);
+
+      const work = workCalls(options, session, inputs, operation);
+
+      await database().runPromise(work.submit);
+
+      const { state } = await database().runPromise(settled(work.observe));
+
+      return state;
+    }
+
+    test(
+      "report the input types and limits that the selected model declares",
+      /** Reading the declaration of a model starts no work. */
+      async function describeModelMedia() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        await recoveryFixture(
+          /** Read three declared models and one that the service does not list. */
+          async function readDeclaredModels({ options, calls }) {
+            const traffic = recordedRequests(options.fetch ?? fetch);
+
+            const recorded = {
+              ...options,
+              fetch: traffic.transport,
+            };
+
+            for (const [id, expected] of declaredMedia) {
+              expectMedia(
+                await database().runPromise(readMedia(usingModel(recorded, id))),
+                expected,
+              );
+            }
+
+            expectNoSessionRequest(traffic.requests());
+
+            expectServiceCount(calls(), 0);
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    /** Compare the declaration without depending on the order of the types. */
+    function expectMedia(observed: DeclaredMedia, expected: DeclaredMedia) {
+      expect(
+        observed && {
+          ...observed,
+          types: [...observed.types].sort(),
+        },
+      ).toStrictEqual(expected);
+    }
+
+    /** No request created or prompted a session. */
+    function expectNoSessionRequest(
+      observed: readonly {
+        /** Join the method and the path. */
+        readonly line: string;
+      }[],
+    ) {
+      expect(observed).not.toContainEqual(
+        expect.objectContaining({
+          line: expect.stringMatching(/^POST \/api\/session/u),
+        }),
+      );
+    }
+
+    test(
+      "deliver each input byte for byte after the text and leave a plain prompt as it was",
+      /** The model receives the parts in the order of the submission. */
+      async function deliverOrderedInputs() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        const { png, jpeg, pdf } = syntheticInputs();
+
+        await recoveryFixture(
+          /** Submit two orders of the same inputs, then a prompt without any. */
+          async function submitOrderedInputs({ options }) {
+            const traffic = recordedRequests(options.fetch ?? fetch);
+
+            const recorded = {
+              ...usingModel(options, "all"),
+              fetch: traffic.transport,
+            };
+
+            for (const [name, inputs] of [
+              ["forward", [png, jpeg, pdf]],
+              ["rotated", [pdf, png, jpeg]],
+            ] as const) {
+              expectOutcome(await deliver(recorded, operationFor(name), inputs), "completed");
+
+              expectPromptContent(promptContent(model.bodies().at(-1)), modelContent(inputs));
+
+              expectFilesKey(lastPrompt(traffic.requests()), true);
+            }
+
+            expectOutcome(await deliver(recorded, operationFor("plain")), "completed");
+
+            expectPromptContent(promptContent(model.bodies().at(-1)), "probe");
+
+            expectFilesKey(lastPrompt(traffic.requests()), false);
+
+            expectServiceCount(model.bodies().length, 3);
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    /** Read the body of the latest prompt that the adapter sent to the service. */
+    function lastPrompt(
+      requests: readonly {
+        /** Join the method and the path. */
+        readonly line: string;
+        /** Keep the sent body. */
+        readonly body: string;
+      }[],
+    ) {
+      /** Match the prompt command of any session. */
+      function isPromptCommand({
+        line,
+      }: {
+        /** Join the method and the path. */
+        readonly line: string;
+      }) {
+        return /^POST \/api\/session\/[^/]+\/prompt$/u.test(line);
+      }
+
+      return requests.filter(isPromptCommand).at(-1)?.body;
+    }
+
+    /** A prompt names files only when the submission has inputs. */
+    function expectFilesKey(observed: string | undefined, expected: boolean) {
+      expect(Object.hasOwn(JSON.parse(observed ?? "null"), "files")).toBe(expected);
+    }
+
+    test(
+      "refuse an input before the claim and keep the operation for a fitting one",
+      /** A refusal sends nothing, so the same operation can still be submitted once. */
+      async function refuseBeforeClaim() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        const { png, jpeg, pdf } = syntheticInputs();
+
+        await recoveryFixture(
+          /** Refuse each unfit submission, then send fitting inputs for the same operation. */
+          async function submitAfterRefusal({ options, calls }, { promptTraffic }) {
+            const all = usingModel(options, "all");
+
+            const picture = usingModel(options, "picture");
+
+            const unlisted = {
+              ...all,
+              fetch: unlistedModels(options.fetch ?? fetch),
+            };
+
+            const altered = {
+              ...png,
+              bytes: Buffer.concat([png.bytes, Buffer.from([0])]),
+            };
+
+            const rows = [
+              {
+                name: "undeclared-type",
+                accepting: picture,
+                refusing: picture,
+                unfit: [png, pdf],
+                fitting: [png, jpeg],
+              },
+              {
+                name: "unknown-model",
+                accepting: all,
+                refusing: unlisted,
+                unfit: [png],
+                fitting: [png],
+              },
+              {
+                name: "other-bytes",
+                accepting: all,
+                refusing: all,
+                unfit: [altered],
+                fitting: [png],
+              },
+            ];
+
+            for (const [sent, { name, accepting, refusing, unfit, fitting }] of rows.entries()) {
+              const operation = operationFor(name);
+
+              const session = await database().runPromise(
+                sessionCalls(accepting, operation).create,
+              );
+
+              const refused = workCalls(refusing, session, unfit, operation);
+
+              expectOutcome(await database().runPromise(nameOutcome(refused.submit)), "Denied");
+
+              expectServiceCount(promptTraffic().attempts, sent);
+
+              expectServiceCount(calls(), sent);
+
+              const accepted = workCalls(accepting, session, fitting, operation);
+
+              expectOutcome(await database().runPromise(nameOutcome(accepted.submit)), "Released");
+
+              const { state } = await database().runPromise(settled(accepted.observe));
+
+              expectOutcome(state, "completed");
+
+              expectOutcome(
+                await database().runPromise(nameOutcome(accepted.submit)),
+                "UnknownOutcome",
+              );
+
+              expectServiceCount(promptTraffic().attempts, sent + 1);
+
+              expectServiceCount(calls(), sent + 1);
+            }
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    /** Answer the model list without any model and forward every other reply. */
+    function unlistedModels(send: typeof fetch) {
+      return replacedModels(send, [], Number.POSITIVE_INFINITY);
+    }
+
+    /** Replace the entries of the first model lists and forward every other reply. */
+    function replacedModels(send: typeof fetch, entries: readonly object[], replacements: number) {
+      let replaced = 0;
+
+      /** Change only a list of models, and only while replacements remain. */
+      async function transport(...args: Parameters<typeof fetch>) {
+        const request = new Request(...args);
+
+        const response = await send(request);
+
+        if (new URL(request.url).pathname !== "/api/model") {
+          return response;
+        }
+
+        if (replaced >= replacements) {
+          return response;
+        }
+
+        replaced += 1;
+
+        const listed: unknown = await response.json();
+
+        assert(listed instanceof Object);
+
+        return Response.json({
+          ...listed,
+          data: entries,
+        });
+      }
+
+      return transport;
+    }
+
+    test(
+      "wait for the selected model while the project lists only others",
+      /** OpenCode lists its own models before those of the project, so a short list proves nothing. */
+      async function awaitSelectedModel() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        const { png } = syntheticInputs();
+
+        const other = {
+          id: "other",
+          providerID: "opencode",
+          ...declaredModel("other", ["text"], 1000, 100),
+        };
+
+        await recoveryFixture(
+          /** Give the first list without the selected model, once for each call. */
+          async function readLoadingProject({ options, calls }) {
+            const all = usingModel(options, "all");
+
+            /** Select the same model behind a list that is incomplete once. */
+            function whileLoading() {
+              return {
+                ...all,
+                fetch: replacedModels(options.fetch ?? fetch, [other], 1),
+              };
+            }
+
+            expectMedia(await database().runPromise(readMedia(whileLoading())), {
+              types: ["application/pdf", "image/jpeg", "image/png"],
+              context: 32000,
+              output: 4000,
+            });
+
+            expectOutcome(
+              await deliver(whileLoading(), operationFor("loading"), [png]),
+              "completed",
+            );
+
+            expectServiceCount(calls(), 1);
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "accept a receipt only when it keeps the sent files",
+      /** A different receipt leaves the outcome open, because the prompt has already been sent. */
+      async function judgeReceipt() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        const { png, jpeg, pdf } = syntheticInputs();
+
+        const inputs = [png, jpeg, pdf];
+
+        await recoveryFixture(
+          /** Submit once for each change of the receipt, beginning with no change. */
+          async function changeReceipts({ options }, { promptTraffic }) {
+            const all = usingModel(options, "all");
+
+            const rows = [
+              ["unchanged-receipt", keepFiles, "Released"],
+              ["other-content", replaceContent, "UnknownOutcome"],
+              ["other-type", replaceType, "UnknownOutcome"],
+              ["other-order", reverseFiles, "UnknownOutcome"],
+              ["missing-file", dropLastFile, "UnknownOutcome"],
+              ["no-files", dropFiles, "UnknownOutcome"],
+            ] as const;
+
+            for (const [sent, [name, change, expected]] of rows.entries()) {
+              const operation = operationFor(name);
+
+              const session = await database().runPromise(sessionCalls(all, operation).create);
+
+              const changed = {
+                ...all,
+                fetch: changedReceipt(options.fetch ?? fetch, change),
+              };
+
+              const first = workCalls(changed, session, inputs, operation);
+
+              expectOutcome(await database().runPromise(nameOutcome(first.submit)), expected);
+
+              const honest = workCalls(all, session, inputs, operation);
+
+              const { state } = await database().runPromise(settled(honest.observe));
+
+              expectOutcome(state, "completed");
+
+              expectOutcome(
+                await database().runPromise(nameOutcome(honest.submit)),
+                "UnknownOutcome",
+              );
+
+              expectServiceCount(promptTraffic().attempts, sent + 1);
+            }
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "recover a lost reply and judge the saved history by the expected parts",
+      /** A new client finds the same parts, and any other list of parts fails the attempt. */
+      async function judgeHistory() {
+        await prepareDatabase();
+
+        const model = modelRecorder();
+
+        const { png, jpeg, pdf } = syntheticInputs();
+
+        const inputs = [png, jpeg, pdf];
+
+        const other = {
+          ...png,
+          digest: digestOf(Buffer.from("other")),
+        };
+
+        await recoveryFixture(
+          /** Lose the reply of the only prompt, then read its history with several expectations. */
+          async function reconcileLostReply({ options, lossy, calls }, { promptTraffic }) {
+            const all = usingModel(options, "all");
+
+            const operation = operationFor("lost");
+
+            const session = await database().runPromise(sessionCalls(all, operation).create);
+
+            const lost = workCalls(
+              {
+                ...all,
+                fetch: lossy,
+              },
+              session,
+              inputs,
+              operation,
+            );
+
+            expectOutcome(await database().runPromise(nameOutcome(lost.submit)), "UnknownOutcome");
+
+            await reconnect();
+
+            const next = workCalls(all, session, inputs, operation);
+
+            const recovered = await database().runPromise(settled(next.reconcile));
+
+            expectOutcome(recovered.state, "completed");
+
+            expectOutcome(await database().runPromise(nameOutcome(next.submit)), "UnknownOutcome");
+
+            expectCommandTraffic(promptTraffic(), {
+              attempts: 1,
+              responses: 1,
+              lost: 1,
+            });
+
+            expectServiceCount(calls(), 1);
+
+            for (const [row, expectedParts, expected] of [
+              ["same parts", inputs, "completed"],
+              ["no expected parts", undefined, "completed"],
+              ["another digest", [other, jpeg, pdf], "failed"],
+              ["another order", [jpeg, png, pdf], "failed"],
+              ["a part that the history lacks", [...inputs, other], "failed"],
+              ["a part that nobody expected", [png, jpeg], "failed"],
+            ] as const) {
+              const judged = workCalls(all, session, expectedParts, operation);
+
+              for (const call of [judged.observe, judged.reconcile]) {
+                const { state } = await database().runPromise(call);
+
+                expectJudgement(
+                  {
+                    row,
+                    state,
+                  },
+                  {
+                    row,
+                    state: expected,
+                  },
+                );
+              }
+            }
+          },
+          model.scenario,
+        );
+      },
+      60000,
+    );
+
+    /** Name the row with its state, so that a failure says which expectation broke. */
+    function expectJudgement(observed: object, expected: object) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Run a scenario against a provider that can answer with an HTTP error. */
+    async function withRefusingProvider(
+      provider: ReturnType<typeof refusingProvider>,
+      run: (options: Options) => Promise<void>,
+    ) {
+      await withLoopbackService(
+        {
+          homePath: realpathSync,
+          setup: inputSetup,
+          respond: provider.respond,
+          ...stdioService,
+        },
+        /** Attach a client with the model that takes every type. */
+        async function attachClient({ baseUrl, directory, headers }) {
+          await run(usingModel(serviceOptions(baseUrl, directory, headers, fetch), "all"));
+        },
+      );
+    }
+
+    test(
+      "fail an attempt whose image the provider rejects",
+      /** A rejected image gives one request and no success. */
+      async function failRejectedImage() {
+        await prepareDatabase();
+
+        const { png } = syntheticInputs();
+
+        const provider = refusingProvider();
+
+        await withRefusingProvider(
+          provider,
+          /** Accept one delivery first, then reject with each status. */
+          async function rejectImage(options) {
+            for (const [name, refusal, expected] of [
+              ["accepted-image", undefined, "completed"],
+              [
+                "bad-request",
+                {
+                  status: 400,
+                  refuses: everyRequest,
+                },
+                "failed",
+              ],
+              [
+                "unsupported-media",
+                {
+                  status: 415,
+                  refuses: everyRequest,
+                },
+                "failed",
+              ],
+            ] as const) {
+              provider.answerWith(refusal);
+
+              expectOutcome(await deliver(options, operationFor(name), [png]), expected);
+
+              expectReceived(provider.received(png), ["the image"]);
+            }
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "never complete an attempt that the service compacted without the image",
+      /** A summary replaces the image by a note, so even a later normal answer is no success. */
+      async function refuseSilentRetry() {
+        await prepareDatabase();
+
+        const { png } = syntheticInputs();
+
+        const provider = refusingProvider();
+
+        await withRefusingProvider(
+          provider,
+          /** Report a full window on every request, then only on the first one. */
+          async function overflowWindow(options) {
+            for (const [name, refuses] of [
+              ["always-full", everyRequest],
+              ["summary-accepted", firstRequest],
+            ] as const) {
+              provider.answerWith({
+                status: 400,
+                code: "context_length_exceeded",
+                refuses,
+              });
+
+              const operation = operationFor(name);
+
+              expectOutcome(await deliver(options, operation, [png]), "failed");
+
+              const session = await database().runPromise(sessionCalls(options, operation).locate);
+
+              assert(session);
+
+              const { reconcile } = workCalls(options, session, [png], operation);
+
+              const { state } = await database().runPromise(reconcile);
+
+              expectOutcome(state, "failed");
+
+              expectOmissionAfterFirst(provider.received(png));
+            }
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Compare what the model received in each request, in order. */
+    function expectReceived(observed: readonly string[], expected: readonly string[]) {
+      expect(observed).toEqual(expected);
+    }
+
+    /**
+     * The first request has the image, the request for a summary has a note in its place, and no
+     * later request has the image again. The service makes two or three requests.
+     */
+    function expectOmissionAfterFirst(observed: readonly string[]) {
+      expect(observed.slice(0, 2)).toEqual(["the image", "a note that the image is omitted"]);
+      expect(observed.slice(1)).not.toContain("the image");
+      expect(observed.length).toBeLessThanOrEqual(3);
+    }
+  },
+);
+
+/** Choose which requests the provider refuses and how. */
+type Refusal = {
+  /** Answer with this HTTP status. */
+  readonly status: number;
+
+  /** Name the error, as providers do for a full window. */
+  readonly code?: string;
+
+  /** Tell by its number, counted from 1, whether a request is refused. */
+  readonly refuses: (request: number) => boolean;
+};
+
+/** Refuse each request. */
+function everyRequest() {
+  return true;
+}
+
+/** Refuse only the request that carries the prompt first. */
+function firstRequest(request: number) {
+  return request === 1;
+}
+
+/** Answer with an HTTP error in the form of the model endpoint. */
+function refuseRequest(response: ServerResponse, { status, code }: Refusal) {
+  response.writeHead(status, {
+    "content-type": "application/json",
+  });
+
+  response.end(
+    JSON.stringify({
+      error: {
+        message: "Refused by the fixture",
+        type: "invalid_request_error",
+        code,
+      },
+    }),
+  );
+}
+
+/** Refuse or answer as the running case asks, and keep the requests of that case. */
+function refusingProvider() {
+  let refusal: Refusal | undefined;
+
+  let bodies: string[] = [];
+
+  /** Read the whole request before deciding about it. */
+  async function respond(request: IncomingMessage, response: ServerResponse) {
+    let body = "";
+
+    for await (const chunk of request) {
+      body += chunk;
+    }
+
+    bodies.push(body);
+
+    if (refusal?.refuses(bodies.length)) {
+      refuseRequest(response, refusal);
+    } else {
+      complete(response, textReply());
+    }
+  }
+
+  /** Begin a case with its own refusal and an empty list of requests. */
+  function answerWith(next: Refusal | undefined) {
+    refusal = next;
+
+    bodies = [];
+  }
+
+  /** Say for each request what it holds of the image. */
+  function received(image: Attachment) {
+    /** Look for the bytes first, then for the note that OpenCode puts in their place. */
+    function nameImage(body: string) {
+      if (body.includes(Buffer.from(image.bytes).toString("base64"))) {
+        return "the image";
+      }
+
+      return body.includes("[image/png omitted]") ? "a note that the image is omitted" : "no image";
+    }
+
+    return bodies.map(nameImage);
+  }
+
+  return {
+    respond,
+    answerWith,
+    received,
+  };
+}
+
+/** One file of a prompt receipt, as far as these cases change it. */
+const receiptFile = S.Struct({
+  /** Hold the content in base64. */
+  data: S.String,
+
+  /** Name the media type. */
+  mime: S.String,
+});
+
+/** Receive one file of a prompt receipt. */
+type ReceiptFile = typeof receiptFile.Type;
+
+/** A prompt reply that lists the files that the service kept. */
+const promptReply = S.Struct({
+  /** Hold the receipt. */
+  data: S.Struct({
+    /** Hold what the service kept of the prompt. */
+    payload: S.Struct({
+      /** List the kept files in their order. */
+      files: S.Array(receiptFile),
+    }),
+  }),
+});
+
+/** Leave the receipt as the service sent it. */
+function keepFiles(files: readonly ReceiptFile[]) {
+  return files;
+}
+
+/** Give the first file other bytes. */
+function replaceContent([first, ...rest]: readonly ReceiptFile[]) {
+  return [
+    {
+      ...first,
+      data: Buffer.from("other").toString("base64"),
+    },
+    ...rest,
+  ];
+}
+
+/** Give the first file another media type. */
+function replaceType([first, ...rest]: readonly ReceiptFile[]) {
+  return [
+    {
+      ...first,
+      mime: "image/jpeg",
+    },
+    ...rest,
+  ];
+}
+
+/** List the files backwards. */
+function reverseFiles(files: readonly ReceiptFile[]) {
+  return files.toReversed();
+}
+
+/** Leave one file out. */
+function dropLastFile(files: readonly ReceiptFile[]) {
+  return files.slice(0, -1);
+}
+
+/** Leave every file out. */
+function dropFiles() {
+  return [];
+}
+
+/** Change the files in the reply of a prompt and keep every other field. */
+function changedReceipt(send: typeof fetch, change: (files: readonly ReceiptFile[]) => unknown) {
+  /** Forward every reply except that of a prompt. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    const response = await send(request);
+
+    if (!new URL(request.url).pathname.endsWith("/prompt")) {
+      return response;
+    }
+
+    const reply: unknown = await response.json();
+
+    // The check keeps the original object, so fields that the schema does not name survive.
+    assert(S.is(promptReply)(reply));
+
+    return Response.json({
+      ...reply,
+      data: {
+        ...reply.data,
+        payload: {
+          ...reply.data.payload,
+          files: change(reply.data.payload.files),
+        },
+      },
+    });
+  }
+
+  return transport;
+}
+
+/** What the adapter reports about a model, or nothing for a model that is not listed. */
+type DeclaredMedia =
+  /** The service lists the configured model. */
+  | {
+      /** Name the media types that the model takes. */
+      readonly types: readonly string[];
+      /** Count the tokens of the window. */
+      readonly context: number;
+      /** Count the tokens kept for the reply. */
+      readonly output: number;
+    }
+  /** The service does not list the configured model. */
+  | undefined;
+
+/** Each model of the input fixture with its expected declaration, types sorted by name. */
+const declaredMedia: readonly (readonly [string, DeclaredMedia])[] = [
+  [
+    "all",
+    {
+      types: ["application/pdf", "image/jpeg", "image/png"],
+      context: 32000,
+      output: 4000,
+    },
+  ],
+  [
+    "picture",
+    {
+      types: ["image/jpeg", "image/png"],
+      context: 16000,
+      output: 2000,
+    },
+  ],
+  [
+    "words",
+    {
+      types: [],
+      context: 8000,
+      output: 1000,
+    },
+  ],
+  ["absent", undefined],
+];
+
 const observationBoundaries: readonly Boundary[] = [
   {
     on: "read history",
@@ -1087,38 +1943,56 @@ function probeCalls(options: Options) {
   };
 }
 
-/** Prepare session creation and lookup for the shared target. */
-function sessionCalls(options: Options) {
+/** Prepare session creation and lookup for one target. */
+function sessionCalls(options: Options, operation = target) {
   const layer = openCode(options);
 
   return {
     create: Sessions.use(
       /** Create the target's only session. */
       function createSession(sessions) {
-        return sessions.create(target);
+        return sessions.create(operation);
       },
     ).pipe(Effect.provide(layer)),
 
     locate: Sessions.use(
       /** Find the target's session without creating one. */
       function locateSession(sessions) {
-        return sessions.locate(target);
+        return sessions.locate(operation);
       },
     ).pipe(Effect.provide(layer)),
   };
 }
 
-/** Prepare dispatch and both observation services for one session of the shared target. */
-function workCalls(options: Options, session: string) {
+/** Name what a reconciliation must find, without the bytes. */
+function describePart({ digest, type }: Attachment) {
+  return {
+    digest,
+    type,
+  };
+}
+
+/** Prepare dispatch and both observation services for one session of one target. */
+function workCalls(
+  options: Options,
+  session: string,
+  inputs?: readonly Attachment[],
+  operation = target,
+) {
   const layer = openCode(options);
 
   const work = {
-    target,
+    target: operation,
     session,
+    ...(inputs
+      ? {
+          inputs: inputs.map(describePart),
+        }
+      : {}),
   };
 
   return {
-    submit: submit(session).pipe(Effect.provide(layer)),
+    submit: submit(session, inputs, operation).pipe(Effect.provide(layer)),
 
     observe: Observation.use(
       /** Read the current state of the session. */
@@ -1159,4 +2033,315 @@ function settled<E, R>(
 /** Check the public name of an outcome or state. */
 function expectOutcome(observed: string, expected: string) {
   expect(observed).toBe(expected);
+}
+
+/** One input as a submission carries it. */
+type Attachment = {
+  /** Identify the bytes by their lowercase SHA-256 digest. */
+  readonly digest: string;
+
+  /** Name the media type of the bytes. */
+  readonly type: InputType;
+
+  /** Supply the content. */
+  readonly bytes: Uint8Array;
+};
+
+/** Compute a digest independently of the adapter. */
+function digestOf(bytes: Uint8Array) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Attach synthetic bytes under their own digest. */
+function attachment(type: InputType, bytes: Uint8Array): Attachment {
+  return {
+    digest: digestOf(bytes),
+    type,
+    bytes,
+  };
+}
+
+/** Frame one PNG chunk with its length, name and CRC. */
+function pngChunk(name: string, data: Uint8Array) {
+  const body = Buffer.concat([Buffer.from(name), data]);
+
+  const frame = Buffer.alloc(body.length + 8);
+
+  frame.writeUInt32BE(data.length, 0);
+
+  body.copy(frame, 4);
+
+  frame.writeUInt32BE(crc32(body), body.length + 4);
+
+  return frame;
+}
+
+/** Build a PNG with one gray pixel. */
+function syntheticPng() {
+  // Width 1, height 1, 8 bits of gray without interlacing.
+  const header = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Build a baseline JPEG with one gray pixel, which a decoder accepts. */
+function syntheticJpeg() {
+  // Each Huffman table holds one code of one bit, for the symbol 0.
+  const table = [1, ...Array<number>(15).fill(0), 0];
+
+  return Buffer.from([
+    ...[0xff, 0xd8],
+    ...[0xff, 0xdb, 0, 67, 0, ...Array<number>(64).fill(1)],
+    ...[0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0],
+    ...[0xff, 0xc4, 0, 20, 0x00, ...table],
+    ...[0xff, 0xc4, 0, 20, 0x10, ...table],
+    ...[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0],
+    ...[0x3f, 0xff, 0xd9],
+  ]);
+}
+
+/** Build a PDF with one empty page. */
+function syntheticPdf() {
+  return Buffer.from(
+    [
+      "%PDF-1.7",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+      "2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj",
+      "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >> endobj",
+      "trailer << /Root 1 0 R >>",
+      "startxref",
+      "9",
+      "%%EOF",
+      "",
+    ].join("\n"),
+  );
+}
+
+/** Build one input of each type. */
+function syntheticInputs() {
+  return {
+    png: attachment("image/png", syntheticPng()),
+    jpeg: attachment("image/jpeg", syntheticJpeg()),
+    pdf: attachment("application/pdf", syntheticPdf()),
+  };
+}
+
+/** The part of the fixture configuration that the declared models keep. */
+const fixtureProvider = S.Struct({
+  /** Hold the only provider of the fixture. */
+  providers: S.Struct({
+    /** Describe the loopback provider. */
+    probe: S.Struct({
+      /** Name the variable with the synthetic key. */
+      env: S.Array(S.String),
+
+      /** Name the provider package. */
+      package: S.String,
+
+      /** Hold the address of the loopback endpoint. */
+      settings: S.Struct({
+        /** Give the address that was bound for this service. */
+        baseURL: S.String,
+      }),
+    }),
+  }),
+});
+
+/** Declare one model with its input types and limits. */
+function declaredModel(id: string, input: readonly string[], context: number, output: number) {
+  return {
+    modelID: id,
+    capabilities: {
+      tools: true,
+      input,
+      output: ["text"],
+    },
+    limit: {
+      context,
+      output,
+    },
+  };
+}
+
+/** Declare three models that differ in their input types and limits. */
+function inputSetup(home: string, directory: string, model: object) {
+  const { providers } = S.decodeUnknownSync(fixtureProvider)(model);
+
+  return configureModel(home, directory, {
+    model: "probe/all",
+    providers: {
+      probe: {
+        ...providers.probe,
+        models: {
+          all: declaredModel("all", ["text", "image", "pdf"], 32000, 4000),
+          picture: declaredModel("picture", ["text", "image"], 16000, 2000),
+          words: declaredModel("words", ["text"], 8000, 1000),
+        },
+      },
+    },
+  });
+}
+
+/** Select one of the declared models. */
+function usingModel(options: Options, id: string): Options {
+  return {
+    ...options,
+    model: {
+      providerID: "probe",
+      id,
+    },
+  };
+}
+
+/** Answer every model request with plain text and keep its body. */
+function modelRecorder() {
+  const bodies: string[] = [];
+
+  /** Keep the body and call no tool. */
+  function respond(body: string) {
+    bodies.push(body);
+
+    return undefined;
+  }
+
+  const scenario: Scenario = {
+    setup: inputSetup,
+    respond,
+  };
+
+  return {
+    scenario,
+
+    /** Copy the bodies that have arrived so far. */
+    bodies: () => [...bodies],
+  };
+}
+
+/** Give a separate operation and attempt to each case of one service. */
+function operationFor(name: string) {
+  return S.decodeUnknownSync(Target)({
+    ...target,
+    attemptId: `ATTEMPT-${name}`,
+    operationId: `OP-${name}`,
+  });
+}
+
+/** Ask the adapter what the configured model takes. */
+function readMedia(options: Options) {
+  return Dispatch.use(
+    /** An adapter without the method takes no inputs, which this service contradicts. */
+    function readSelectedModel(dispatch) {
+      return dispatch.media
+        ? dispatch.media(target)
+        : Effect.die(Error("The adapter reports no media"));
+    },
+  ).pipe(Effect.provide(openCode(options)));
+}
+
+/** Record the method, path and body of every request to the service. */
+function recordedRequests(send: typeof fetch) {
+  const sent: {
+    /** Join the method and the path. */
+    readonly line: string;
+    /** Keep the body as it leaves the adapter. */
+    readonly body: string;
+  }[] = [];
+
+  /** Copy the request before sending it. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    sent.push({
+      line: `${request.method} ${new URL(request.url).pathname}`,
+      body: await request.clone().text(),
+    });
+
+    return send(request);
+  }
+
+  return {
+    transport,
+
+    /** Copy the requests that were sent so far. */
+    requests: () => [...sent],
+  };
+}
+
+/** The messages of a model request. */
+const modelRequest = S.Struct({
+  /** Hold the messages in their order. */
+  messages: S.Array(
+    S.Struct({
+      /** Name the author. */
+      role: S.String,
+
+      /** Hold one string or a list of parts. */
+      content: S.optionalKey(S.Unknown),
+    }),
+  ),
+});
+
+/** Tell the messages of the user from the others. */
+function isUserMessage({
+  role,
+}: {
+  /** Name the author. */
+  readonly role: string;
+}) {
+  return role === "user";
+}
+
+/** Read the content of the last user message that the model received. */
+function promptContent(body: string | undefined) {
+  assert(body);
+
+  const { messages } = S.decodeUnknownSync(modelRequest)(JSON.parse(body));
+
+  return messages.filter(isUserMessage).at(-1)?.content;
+}
+
+/** Encode the bytes as the model has to receive them. */
+function dataUrl({ type, bytes }: Attachment) {
+  return `data:${type};base64,${Buffer.from(bytes).toString("base64")}`;
+}
+
+/** Name the part that the model receives for the input at this position. */
+function modelPart(input: Attachment, index: number) {
+  if (input.type === "application/pdf") {
+    return {
+      type: "file",
+      file: {
+        file_data: dataUrl(input),
+        filename: `input-${index + 1}.pdf`,
+      },
+    };
+  }
+
+  return {
+    type: "image_url",
+    image_url: {
+      url: dataUrl(input),
+    },
+  };
+}
+
+/** Put the text first and the inputs after it in their order. */
+function modelContent(inputs: readonly Attachment[]) {
+  return [
+    {
+      type: "text",
+      text: "probe",
+    },
+    ...inputs.map(modelPart),
+  ];
+}
+
+/** Compare the content of the user message with the whole expected value. */
+function expectPromptContent(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
 }

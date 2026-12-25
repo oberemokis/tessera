@@ -1,4 +1,4 @@
-import type { Plan } from "./api/operations.ts";
+import type { Plan, Status } from "./api/operations.ts";
 import type { Run } from "./core/guided.ts";
 import { type IssueBrief, issueTarget, type SavedIssue } from "./memory/repository-issue.ts";
 import { managedSlot } from "./workspace/allocation.ts";
@@ -21,6 +21,28 @@ function evidence(ownerId: Run["definition"]["command"]["actorId"], digest: stri
   };
 }
 
+/** The part of a status that reports the selected inputs. */
+type SelectionField = Pick<
+  typeof Status.Type,
+  /** A run without a saved selection has no such field. */
+  "inputs"
+>;
+
+/** Repeat the saved selection, or leave the field out in a phase that has none. */
+function selectionField(progress: Run["progress"]): SelectionField {
+  if (!("delivery" in progress)) {
+    return {};
+  }
+
+  if (!progress.delivery) {
+    return {};
+  }
+
+  return {
+    inputs: progress.delivery,
+  };
+}
+
 /** Never expose intermediate evidence, runtime handles or workspace paths. */
 export function status({ ticket, progress, definition }: Run) {
   const published =
@@ -30,6 +52,7 @@ export function status({ ticket, progress, definition }: Run) {
     ticket,
     phase: progress._tag,
     evidence: published,
+    ...selectionField(progress),
   };
 }
 
@@ -96,6 +119,36 @@ function issueField(issue?: ShownIssue): IssueField {
   };
 }
 
+/** The part of a plan that lists its frozen inputs. */
+type InputsField = Pick<
+  typeof Plan.Type,
+  /** A run that started without inputs has no such field. */
+  "inputs"
+>;
+
+/** One entry of the frozen manifest. */
+type FrozenInput = NonNullable<Run["definition"]["inputs"]>[number];
+
+/** Show what the approver judges. The owner and the size of an input stay in the definition. */
+function planInput({ digest, type, required }: FrozenInput) {
+  return {
+    digest,
+    type,
+    required,
+  };
+}
+
+/** List the inputs in the order of their delivery, or leave the field out for a run without any. */
+function inputsField({ inputs }: Run["definition"]): InputsField {
+  if (!inputs) {
+    return {};
+  }
+
+  return {
+    inputs: inputs.map(planInput),
+  };
+}
+
 /**
  * Reattachment must show the exact settings and input the approver was asked to accept.
  * @param run Committed run whose definition is shown.
@@ -116,6 +169,7 @@ export function plan({ ticket, definition, progress }: Run, issue?: ShownIssue):
     workspace: workspace(definition),
     inputEvidence: inputEvidence ? evidence(command.actorId, inputEvidence) : null,
     pendingDecision: progress._tag === "waiting" ? "accept-plan" : null,
+    ...inputsField(definition),
     ...issueField(issue),
   };
 }

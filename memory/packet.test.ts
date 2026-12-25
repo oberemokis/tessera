@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { Effect, Result } from "effect";
-import { expect, it } from "vitest";
+import { Effect, Result, Schema as S } from "effect";
+import { describe, expect, it } from "vitest";
 import { discoverSkills } from "../agents/skills.ts";
+import { Manifest } from "../core/input.ts";
 import { resolveRun, type Layer } from "../orchestration/settings.ts";
-import { assemble, type Plan } from "./packet.ts";
+import { assemble, selectInputs, type Plan } from "./packet.ts";
 import { failedReply } from "./reply.ts";
 import type { Access, Need } from "./retrieval.ts";
 
@@ -1306,5 +1307,468 @@ it(
     });
 
     expectRetrievalAttempts(attempts, []);
+  },
+);
+
+/** Describe a picture that costs exactly the given tokens: 750 pixels make one. */
+function picture(name: string, cost: number, required = true) {
+  return {
+    ownerId: "ACTOR-dev",
+    digest: digestOf(name),
+    required,
+    type: "image/png",
+    size: 100,
+    width: 750,
+    height: cost,
+  };
+}
+
+/** Describe a PDF, with its readable pages only when they are given. */
+function paper(
+  name: string,
+  {
+    required = true,
+    size = 100,
+    pages,
+  }: {
+    /** Block the delivery when this input cannot be sent. */
+    readonly required?: boolean;
+    /** Set the bytes that price a PDF without readable pages. */
+    readonly size?: number;
+    /** Set the readable pages. */
+    readonly pages?: number;
+  } = {},
+) {
+  const entry = {
+    ownerId: "ACTOR-dev",
+    digest: digestOf(name),
+    required,
+    type: "application/pdf",
+    size,
+  };
+
+  if (pages === undefined) {
+    return entry;
+  }
+
+  return {
+    ...entry,
+    pages,
+  };
+}
+
+/** Name one sent input. */
+function sentPart({
+  digest,
+  type,
+}: {
+  /** Identify the bytes. */
+  readonly digest: string;
+  /** Name their media type. */
+  readonly type: string;
+}) {
+  return {
+    digest,
+    type,
+  };
+}
+
+/** Name one input that is not sent, with its reason. */
+function refusal(name: string, reason: string) {
+  return {
+    digest: digestOf(name),
+    reason,
+  };
+}
+
+/** Select from a manifest on a route with every type and a free budget beside 500 output units. */
+function choose({
+  entries,
+  free = 100_000,
+  textBytes = 0,
+  types = ["image/png", "image/jpeg", "application/pdf"],
+  unavailable = [],
+}: {
+  /** Supply the manifest before decoding. */
+  readonly entries: readonly object[];
+  /** Set what the window leaves after the output, before the text. */
+  readonly free?: number;
+  /** Set the bytes of the text of the prompt. */
+  readonly textBytes?: number;
+  /** Set the types that the route declares. */
+  readonly types?: readonly string[];
+  /** Name the content that can no longer be read. */
+  readonly unavailable?: readonly string[];
+}) {
+  const manifest = Result.getOrThrow(S.decodeUnknownResult(Manifest)(entries));
+
+  return selectInputs({
+    manifest,
+    media: {
+      types,
+      context: free + 500,
+      output: 500,
+    },
+    textBytes,
+    unavailable: new Set(unavailable.map(digestOf)),
+  });
+}
+
+/** The selection lists exactly these inputs, in this order. */
+function expectDelivery(
+  observed: ReturnType<typeof selectInputs>,
+  expected: {
+    /** Require these inputs to be sent. */
+    readonly sent?: readonly object[];
+    /** Require these optional inputs to be left out. */
+    readonly omitted?: readonly object[];
+    /** Require these required inputs to block. */
+    readonly missing?: readonly object[];
+  },
+) {
+  expect(observed).toStrictEqual({
+    sent: [],
+    omitted: [],
+    missing: [],
+    ...expected,
+  });
+}
+
+const imagesOnly = ["image/png", "image/jpeg"];
+
+describe(
+  "selectInputs",
+  /** Choose what one submission carries. */
+  function describeSelection() {
+    it(
+      "sends everything that fits in the order of the manifest",
+      /** A required input charged first does not move in the list. */
+      function sendsInManifestOrder() {
+        const entries = [
+          paper("report", {
+            required: false,
+            pages: 2,
+          }),
+          picture("photo", 600),
+          picture("sketch", 100, false),
+        ];
+
+        const delivery = choose({
+          entries,
+        });
+
+        expectDelivery(delivery, {
+          sent: entries.map(sentPart),
+        });
+      },
+    );
+
+    it(
+      "omits an optional PDF on a route without PDF",
+      /** The other inputs are still sent. */
+      function omitsUnsupportedOption() {
+        const photo = picture("photo", 600);
+
+        const delivery = choose({
+          entries: [
+            paper("report", {
+              required: false,
+            }),
+            photo,
+          ],
+          types: imagesOnly,
+        });
+
+        expectDelivery(delivery, {
+          sent: [sentPart(photo)],
+          omitted: [refusal("report", "UnsupportedType")],
+        });
+      },
+    );
+
+    it(
+      "reports a required PDF on a route without PDF and sends nothing",
+      /** A missing requirement empties the delivery. */
+      function blocksUnsupportedRequirement() {
+        const delivery = choose({
+          entries: [picture("photo", 600), paper("report")],
+          types: imagesOnly,
+        });
+
+        expectDelivery(delivery, {
+          missing: [refusal("report", "UnsupportedType")],
+        });
+      },
+    );
+
+    it(
+      "reports content that cannot be read as Unavailable before its type",
+      /** The read failure wins over the unsupported type, required or not. */
+      function reportsUnavailableFirst() {
+        const optional = choose({
+          entries: [
+            paper("report", {
+              required: false,
+            }),
+          ],
+          types: imagesOnly,
+          unavailable: ["report"],
+        });
+
+        const required = choose({
+          entries: [picture("photo", 600), paper("report")],
+          types: imagesOnly,
+          unavailable: ["report"],
+        });
+
+        expectDelivery(optional, {
+          omitted: [refusal("report", "Unavailable")],
+        });
+
+        expectDelivery(required, {
+          missing: [refusal("report", "Unavailable")],
+        });
+      },
+    );
+
+    it(
+      "charges a required input before an earlier optional one",
+      /** The optional input gets only what the required one leaves. */
+      function chargesRequiredFirst() {
+        const photo = picture("photo", 600);
+
+        const delivery = choose({
+          entries: [picture("sketch", 500, false), photo],
+          free: 1000,
+        });
+
+        expectDelivery(delivery, {
+          sent: [sentPart(photo)],
+          omitted: [refusal("sketch", "Budget")],
+        });
+      },
+    );
+
+    it(
+      "sends a smaller optional input after one that does not fit",
+      /** An omission costs nothing. */
+      function sendsLaterSmallerOption() {
+        const first = picture("first", 600, false);
+
+        const third = picture("third", 400, false);
+
+        const delivery = choose({
+          entries: [first, picture("second", 500, false), third],
+          free: 1000,
+        });
+
+        expectDelivery(delivery, {
+          sent: [sentPart(first), sentPart(third)],
+          omitted: [refusal("second", "Budget")],
+        });
+      },
+    );
+
+    it(
+      "reports a required input that does not fit and sends nothing",
+      /** A later smaller requirement fits and is not reported. */
+      function blocksOversizedRequirement() {
+        const delivery = choose({
+          entries: [picture("large", 1001), picture("small", 100)],
+          free: 1000,
+        });
+
+        expectDelivery(delivery, {
+          missing: [refusal("large", "Budget")],
+        });
+      },
+    );
+
+    it.each([
+      {
+        input: "an image, rounded up",
+        // 1000 x 1000 / 750 is 1333.3.
+        entry: {
+          ...picture("input", 1000),
+          width: 1000,
+        },
+        cost: 1334,
+      },
+      {
+        input: "a PDF with three pages",
+        entry: paper("input", {
+          pages: 3,
+        }),
+        cost: 9000,
+      },
+      {
+        input: "a PDF without pages, by its size rounded up",
+        // 96,001 / 32 is 3000.03.
+        entry: paper("input", {
+          size: 96_001,
+        }),
+        cost: 3001,
+      },
+      {
+        input: "a small PDF without pages, at its minimum",
+        entry: paper("input"),
+        cost: 3000,
+      },
+    ])(
+      "fits $input in exactly its cost and not in one unit less",
+      /** Ten bytes of text take four units of the budget. */
+      function measuresExactCost({ entry, cost }) {
+        const exact = choose({
+          entries: [entry],
+          free: cost + 4,
+          textBytes: 10,
+        });
+
+        const short = choose({
+          entries: [entry],
+          free: cost + 3,
+          textBytes: 10,
+        });
+
+        expectDelivery(exact, {
+          sent: [sentPart(entry)],
+        });
+
+        expectDelivery(short, {
+          missing: [refusal("input", "Budget")],
+        });
+      },
+    );
+
+    it.each([
+      {
+        input: "fills",
+        textBytes: 3000,
+      },
+      {
+        input: "exceeds",
+        textBytes: 6000,
+      },
+    ])(
+      "gives every input Budget when the text alone $input the window",
+      /** Both optional and required inputs are refused. */
+      function refusesAllWithoutRoom({ textBytes }) {
+        const optional = choose({
+          entries: [
+            picture("photo", 1, false),
+            paper("report", {
+              required: false,
+            }),
+          ],
+          free: 1000,
+          textBytes,
+        });
+
+        const required = choose({
+          entries: [picture("photo", 1), paper("report")],
+          free: 1000,
+          textBytes,
+        });
+
+        expectDelivery(optional, {
+          omitted: [refusal("photo", "Budget"), refusal("report", "Budget")],
+        });
+
+        expectDelivery(required, {
+          missing: [refusal("photo", "Budget"), refusal("report", "Budget")],
+        });
+      },
+    );
+
+    it(
+      "keeps the earlier reasons when the text leaves no room",
+      /** Budget is judged after availability and type. */
+      function keepsReasonOrderWithoutRoom() {
+        const delivery = choose({
+          entries: [
+            picture("photo", 1, false),
+            paper("report", {
+              required: false,
+            }),
+          ],
+          free: 1000,
+          textBytes: 6000,
+          types: imagesOnly,
+          unavailable: ["photo"],
+        });
+
+        expectDelivery(delivery, {
+          omitted: [refusal("photo", "Unavailable"), refusal("report", "UnsupportedType")],
+        });
+      },
+    );
+
+    it(
+      "names every required input that fails, in manifest order",
+      /** Reasons differ and no failure hides another. */
+      function namesEveryMissingInput() {
+        const delivery = choose({
+          entries: [picture("large", 1001), picture("photo", 100), paper("report")],
+          free: 1000,
+          types: imagesOnly,
+        });
+
+        expectDelivery(delivery, {
+          missing: [refusal("large", "Budget"), refusal("report", "UnsupportedType")],
+        });
+      },
+    );
+
+    it(
+      "lists omissions in manifest order",
+      /** The order does not follow the reason or the charging. */
+      function ordersOmissions() {
+        const delivery = choose({
+          entries: [
+            picture("large", 1001, false),
+            picture("gone", 1, false),
+            paper("report", {
+              required: false,
+            }),
+          ],
+          free: 1000,
+          types: imagesOnly,
+          unavailable: ["gone"],
+        });
+
+        expectDelivery(delivery, {
+          omitted: [
+            refusal("large", "Budget"),
+            refusal("gone", "Unavailable"),
+            refusal("report", "UnsupportedType"),
+          ],
+        });
+      },
+    );
+
+    it(
+      "still names the optional inputs that fail when a required one is missing",
+      /** An optional input that fits beside the fitting requirements is in no list. */
+      function reportsOmissionsOfBlockedDelivery() {
+        const delivery = choose({
+          entries: [
+            picture("tight", 500, false),
+            picture("fitting", 300, false),
+            paper("report", {
+              required: false,
+            }),
+            picture("kept", 600),
+            picture("large", 600),
+          ],
+          free: 1000,
+          types: imagesOnly,
+        });
+
+        expectDelivery(delivery, {
+          omitted: [refusal("tight", "Budget"), refusal("report", "UnsupportedType")],
+          missing: [refusal("large", "Budget")],
+        });
+      },
+    );
   },
 );

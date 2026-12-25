@@ -31,6 +31,26 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "inputs of both clients import the file of the terminal's directory and not that of the server's root",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "inputs of both clients give the model the imported bytes in order whichever client starts",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "inputs of both clients leave a dropped path as text and open nothing there",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "inputs of both clients refuse a file attached in the plugin and start nothing",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "inputs of both clients show another client the submission of the first files after the source changed",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
     "checks a denied mount write before listing the real container workspace",
     "TESSERA_TEST_CONTAINER=1 with a local node:24-alpine image",
   ],

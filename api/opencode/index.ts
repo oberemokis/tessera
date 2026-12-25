@@ -153,6 +153,15 @@ function unsupportedPrompt() {
   };
 }
 
+/** Name the way to supply a file, and leave out its name and content. */
+function unsupportedFile() {
+  return {
+    ...unsupportedPrompt(),
+    reason:
+      "Attached files are not sent. Store each file with `tessera import` in a terminal and start with its reference in `inputs`.",
+  };
+}
+
 /** Forbid directory mismatches and forward commands only for the plugin's workspace. */
 async function invoke(
   ctx: Plugin.Context,
@@ -187,14 +196,25 @@ function register(ctx: Plugin.Context, bridge: Bridge) {
         async execute({ sessionID, prompt }) {
           const { files, agents, skills, text } = prompt;
 
-          /** The prompt includes at least one file, agent, or skill. */
-          function hasFilesAgentsOrSkills() {
-            return files?.length || agents?.length || skills?.length;
+          /** The prompt includes at least one agent or skill. */
+          function hasAgentsOrSkills() {
+            return agents?.length || skills?.length;
           }
 
-          const result = hasFilesAgentsOrSkills()
-            ? unsupportedPrompt()
-            : await invoke(ctx, bridge, sessionID, command, text);
+          /** Refuse everything but plain text, and forward the text of any other prompt. */
+          function answerPrompt() {
+            if (files?.length) {
+              return unsupportedFile();
+            }
+
+            if (hasAgentsOrSkills()) {
+              return unsupportedPrompt();
+            }
+
+            return invoke(ctx, bridge, sessionID, command, text);
+          }
+
+          const result = await answerPrompt();
 
           // Queue the result for this session without starting a model turn.
           await ctx.session.synthetic({

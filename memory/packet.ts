@@ -1,6 +1,7 @@
 import { Effect, Result } from "effect";
 import { selectSkills, type Request } from "../agents/selection.ts";
 import type { Skill } from "../agents/skills.ts";
+import type { Delivery, ManifestEntry, OmissionReason } from "../core/input.ts";
 import { sha256 } from "../digest.ts";
 import { replyInstructions, type Preferences } from "./reply.ts";
 import { retrieve, type Access, type ContextScope, type Need, type Provider } from "./retrieval.ts";
@@ -579,4 +580,207 @@ export function assemble<R>(plan: Plan, access: Access<R>, provider?: Provider, 
 
     return assemblePacket(instructions, scope, model, sources, packet);
   });
+}
+
+/** Charge one token for three bytes of text, which overestimates plain English prose. */
+const textBytesPerToken = 3;
+
+/** Charge one token for this many pixels. The provider may count a picture differently. */
+const pixelsPerToken = 750;
+
+/** Charge each page of a document for its text and its picture together. */
+const tokensPerPage = 3000;
+
+/** Charge a document without readable pages by its size, because its page count is unknown. */
+const documentBytesPerToken = 32;
+
+/** What the selected route declares about its model. */
+type MediaRoute = {
+  /** List the media types that the route takes. */
+  readonly types: readonly string[];
+
+  /** Supply the context window in tokens. */
+  readonly context: number;
+
+  /** Reserve this many tokens of the window for the answer. */
+  readonly output: number;
+};
+
+/** Everything that decides what one submission carries. */
+type InputSelection = {
+  /** List the frozen inputs, with distinct content, in the order of delivery. */
+  readonly manifest: readonly ManifestEntry[];
+
+  /** Describe the route that would receive them. */
+  readonly media: MediaRoute;
+
+  /** Count the UTF-8 bytes of the text that is sent with them. */
+  readonly textBytes: number;
+
+  /** Hold the digests of the content that the actor cannot read now. */
+  readonly unavailable: ReadonlySet<string>;
+};
+
+/** Estimate the tokens that the answer and the text leave for inputs. It can be negative. */
+function inputBudget({ context, output }: MediaRoute, textBytes: number) {
+  return context - output - Math.ceil(textBytes / textBytesPerToken);
+}
+
+/** Estimate a picture by its area. One without dimensions was never inspected and fits nowhere. */
+function pictureCost({
+  width = Number.POSITIVE_INFINITY,
+  height = Number.POSITIVE_INFINITY,
+}: ManifestEntry) {
+  return Math.ceil((width * height) / pixelsPerToken);
+}
+
+/** Estimate a document by its pages, or by its size but as at least one page. */
+function documentCost({ pages, size }: ManifestEntry) {
+  if (pages !== undefined) {
+    return pages * tokensPerPage;
+  }
+
+  return Math.max(tokensPerPage, Math.ceil(size / documentBytesPerToken));
+}
+
+/** Estimate the tokens of one input. */
+function inputCost(entry: ManifestEntry) {
+  if (entry.type === "application/pdf") {
+    return documentCost(entry);
+  }
+
+  return pictureCost(entry);
+}
+
+/** The stage cannot run without this input. */
+function isRequiredInput({ required }: ManifestEntry) {
+  return required;
+}
+
+/** The stage can run without this input. */
+function isOptionalInput({ required }: ManifestEntry) {
+  return !required;
+}
+
+/** Put the required inputs first, so that an optional one never takes their budget. */
+function chargingOrder(manifest: readonly ManifestEntry[]) {
+  return [...manifest.filter(isRequiredInput), ...manifest.filter(isOptionalInput)];
+}
+
+/** Find the inputs that cannot be sent. The key is their digest. */
+function refuseInputs({ manifest, media, textBytes, unavailable }: InputSelection) {
+  const refusals = new Map<string, OmissionReason>();
+
+  let remaining = inputBudget(media, textBytes);
+
+  /** Explain why this input cannot be sent. The first reason that applies wins. */
+  function refusalReason(
+    { digest, type }: ManifestEntry,
+    cost: number,
+  ): OmissionReason | undefined {
+    if (unavailable.has(digest)) {
+      return "Unavailable";
+    }
+
+    if (!media.types.includes(type)) {
+      return "UnsupportedType";
+    }
+
+    // Ask for a fit instead of an excess, so that a window that is not a number refuses too.
+    const fits = cost <= remaining;
+
+    return fits ? undefined : "Budget";
+  }
+
+  /** Take the cost of this input from the budget or record its refusal, which costs nothing. */
+  function charge(entry: ManifestEntry) {
+    const cost = inputCost(entry);
+
+    const reason = refusalReason(entry, cost);
+
+    if (reason) {
+      refusals.set(entry.digest, reason);
+
+      return;
+    }
+
+    remaining -= cost;
+  }
+
+  for (const entry of chargingOrder(manifest)) {
+    charge(entry);
+  }
+
+  return refusals;
+}
+
+/** List the refused ones of these inputs with their reasons, in the given order. */
+function refusedInputs(
+  entries: readonly ManifestEntry[],
+  refusals: ReadonlyMap<string, OmissionReason>,
+) {
+  const refused: Delivery["omitted"][number][] = [];
+
+  for (const { digest } of entries) {
+    const reason = refusals.get(digest);
+
+    if (reason) {
+      refused.push({
+        digest,
+        reason,
+      });
+    }
+  }
+
+  return refused;
+}
+
+/** List the inputs without a refusal in the order of the manifest. */
+function acceptedInputs(
+  manifest: readonly ManifestEntry[],
+  refusals: ReadonlyMap<string, OmissionReason>,
+) {
+  /** Nothing prevents the delivery of this input. */
+  function isAccepted({ digest }: ManifestEntry) {
+    return !refusals.has(digest);
+  }
+
+  /** Keep only what identifies the input to a service. */
+  function sentInput({ digest, type }: ManifestEntry) {
+    return {
+      digest,
+      type,
+    };
+  }
+
+  return manifest.filter(isAccepted).map(sentInput);
+}
+
+/**
+ * Choose what one submission carries. The cost of an input is an estimate.
+ * @param selection The frozen inputs, the route, the size of the text and the unreadable content.
+ * @returns The inputs to send, or none of them when at least one required input is missing.
+ */
+export function selectInputs(selection: InputSelection): Delivery {
+  const { manifest } = selection;
+
+  const refusals = refuseInputs(selection);
+
+  const missing = refusedInputs(manifest.filter(isRequiredInput), refusals);
+
+  const omitted = refusedInputs(manifest.filter(isOptionalInput), refusals);
+
+  if (missing.length > 0) {
+    return {
+      sent: [],
+      omitted,
+      missing,
+    };
+  }
+
+  return {
+    sent: acceptedInputs(manifest, refusals),
+    omitted,
+    missing,
+  };
 }

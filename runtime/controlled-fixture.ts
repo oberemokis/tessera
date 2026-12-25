@@ -1,5 +1,6 @@
 import { Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
+import type { Part } from "../core/input.ts";
 import {
   agentContract,
   type Executor,
@@ -17,6 +18,8 @@ import {
   Reconciliation,
   RuntimeFailure,
   Sessions,
+  takesInputs,
+  type Media,
   type Offer,
   type SubmissionGuard,
   type Target,
@@ -26,6 +29,10 @@ const capabilities = ["loadSession", "dispatch", "observe", "requestCancellation
 
 const unknownOutcome = new RuntimeFailure({
   reason: "UnknownOutcome",
+});
+
+const denied = new RuntimeFailure({
+  reason: "Denied",
 });
 
 /** Choose which reply a faulty executor loses after it has recorded the effect. */
@@ -57,6 +64,16 @@ type ExecutorOptions = {
 
   /** Report these observations with every probe. Without them the offer has no such key. */
   readonly observations?: readonly ControlEvidence[];
+
+  /**
+   * Answer every question about the media of the model with this value. Without the key the
+   * adapter has no such method and refuses every input.
+   */
+  readonly media?:
+    /** Take only the listed types. */
+    | Media
+    /** Answer like a service that does not list the model. This refuses every input too. */
+    | undefined;
 };
 
 /** Record effects by operation. Repeated effects stay visible because nothing is deduplicated. */
@@ -69,6 +86,9 @@ type Ledger = {
 
   /** List the capabilities enabled for every accepted prompt, in the same order. */
   readonly enabled: (readonly string[])[];
+
+  /** List the inputs of every accepted prompt, in the same order and without their bytes. */
+  readonly inputs: (readonly Part[])[];
 };
 
 /** Supply an operation and the session the host saved for it. */
@@ -84,6 +104,9 @@ type Work = {
 type Prompt = Work & {
   /** List the capabilities the host allows this prompt to use. */
   readonly enabled: readonly string[];
+
+  /** List the inputs in the order of delivery. An absent key means that there are none. */
+  readonly inputs?: readonly Part[];
 };
 
 /** Report what an operation spent, which the shared contract does not cover. */
@@ -153,6 +176,9 @@ type Behavior = {
 
   /** Supply the observations that every probe adds to its offer, or no key. */
   readonly observed: Pick<Offer, "observations">;
+
+  /** Supply the answer about the media of the model, or no key for an adapter without one. */
+  readonly route: Pick<ExecutorOptions, "media">;
 };
 
 /** Declare support without listing a capability both as provided and as unverified. */
@@ -252,6 +278,36 @@ function usageReader(ledger: Ledger): UsageReader {
   };
 }
 
+/** The part of the dispatch service that an adapter without inputs leaves out. */
+type MediaReader = {
+  /** Report what the model takes, or nothing for a model that the service does not list. */
+  readonly media?: (target: Target) => Effect.Effect<Behavior["route"]["media"], RuntimeFailure>;
+};
+
+/** Build the method that reports media, or leave it out unless the registration sets the option. */
+function mediaReader(route: Behavior["route"]): MediaReader {
+  if (!Object.hasOwn(route, "media")) {
+    return {};
+  }
+
+  /** Give the same answer for every target. */
+  function media() {
+    return Effect.succeed(route.media);
+  }
+
+  return {
+    media,
+  };
+}
+
+/** Name one input without its bytes. */
+function describePart({ digest, type }: Part): Part {
+  return {
+    digest,
+    type,
+  };
+}
+
 /** Accept a cancellation request without acting on it. */
 function cancel() {
   return Effect.succeed("requested" as const);
@@ -286,7 +342,7 @@ function services(
   sql: SqlClient.SqlClient,
   permit: SubmissionGuard,
 ): Context.Context<Lifecycle> {
-  const { deliver, extension } = behavior;
+  const { deliver, extension, route } = behavior;
 
   /** Record the session before the reply, because a lost reply does not undo it. */
   const create = Effect.fn(function* (target: Target) {
@@ -307,19 +363,26 @@ function services(
     Effect.mapError(reportUnknownOutcome),
   );
 
-  /** Count a prompt only after its permit commits, then deliver or lose the receipt. */
-  const submit = Effect.fn(function* ({ target, enabled }: Prompt) {
+  /**
+   * Count a prompt only after its permit commits, then deliver or lose the receipt. An input that
+   * the route does not take is refused before the claim.
+   */
+  const submit = Effect.fn(function* ({ target, enabled, inputs = [] }: Prompt) {
+    if (!takesInputs(route.media, inputs)) {
+      return yield* denied;
+    }
+
     const permitted = yield* claim;
 
     if (permitted !== true) {
-      return yield* new RuntimeFailure({
-        reason: "Denied",
-      });
+      return yield* denied;
     }
 
     ledger.prompted.push(target.operationId);
 
     ledger.enabled.push(enabled);
+
+    ledger.inputs.push(inputs.map(describePart));
 
     return yield* deliver("prompt", undefined);
   });
@@ -348,6 +411,7 @@ function services(
     }),
     Context.add(Dispatch, {
       submit,
+      ...mediaReader(route),
     }),
     Context.add(Observation, {
       observe,
@@ -376,6 +440,7 @@ export function controlledRuntime() {
     created: [],
     prompted: [],
     enabled: [],
+    inputs: [],
   };
 
   /** Register the runtime under one endpoint, varied only by the supplied options. */
@@ -391,6 +456,7 @@ export function controlledRuntime() {
       proves,
       extension,
       observed: declareObservations(options),
+      route: options,
     };
 
     /** Build the services for one step. The place does not affect this runtime. */
@@ -428,5 +494,8 @@ export function controlledRuntime() {
 
     /** List the capabilities enabled for each accepted prompt, in order. */
     enabled: (): readonly (readonly string[])[] => [...ledger.enabled],
+
+    /** List the digest and the type of each input for each accepted prompt, in order. */
+    inputs: (): readonly (readonly Part[])[] => [...ledger.inputs],
   };
 }

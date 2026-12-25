@@ -1,13 +1,19 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
-import { Effect, type Scope, Struct } from "effect";
+import { crc32, deflateSync } from "node:zlib";
+import { Effect, Redacted, type Scope, Struct } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
-import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
+import { childExit, type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { fixture } from "./api/local-fixture.ts";
 import { serveLocal } from "./api/local-server.ts";
 import type { Ticket } from "./core/guided.ts";
+import { sha256 } from "./digest.ts";
+import { launchArguments } from "./launch.ts";
 import {
   control,
   initial,
@@ -754,6 +760,319 @@ const verifyTruncatedReceipt = Effect.gen(function* () {
   expectSameCommand(requests[1], requests[0]);
 });
 
+/** Name a PDF that the import accepts. The mark keeps its bytes distinct. */
+function paper(mark: string) {
+  return Buffer.from(
+    `%PDF-1.7\n%${mark}\n1 0 obj\n<< /Type /Page >>\nendobj\nstartxref\n9\n%%EOF\n`,
+  );
+}
+
+/** Create a working directory that the scope removes. */
+const workingDirectory = Effect.acquireRelease(
+  Effect.promise(
+    /** Make a fresh directory under the system temporary directory. */
+    function makeDirectory() {
+      return mkdtemp(join(tmpdir(), "tessera-cli-import-"));
+    },
+  ),
+
+  /** Remove the directory with its files. */
+  function removeDirectory(directory) {
+    return Effect.promise(
+      /** Delete the whole tree. */
+      function deleteTree() {
+        return rm(directory, {
+          recursive: true,
+          force: true,
+        });
+      },
+    );
+  },
+);
+
+/** Create a working directory that holds one file. */
+const directoryWith = Effect.fn(function* (name: string, bytes: Buffer) {
+  const directory = yield* workingDirectory;
+
+  yield* Effect.promise(
+    /** Write the file of the scenario. */
+    function writeSample() {
+      return writeFile(join(directory, name), bytes);
+    },
+  );
+
+  return directory;
+});
+
+/** Run the real CLI in one working directory and collect both streams. */
+function runIn(server: Connection, cwd: string, args: readonly string[]) {
+  /** Spawn the CLI with the session alone and wait until both streams close. */
+  async function collect() {
+    // The CLI refuses a working directory whose settings could reach its process.
+    const command = [...launchArguments, join(import.meta.dirname, "api/cli.ts"), ...args];
+
+    const child = spawn(process.execPath, command, {
+      cwd,
+      env: {
+        TESSERA_ORIGIN: server.origin,
+        TESSERA_TOKEN: Redacted.value(server.token),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 15000,
+    });
+
+    /** Keep the exit code beside the diagnostics. */
+    function describeExit([code]: unknown[], stderr: string) {
+      return {
+        code,
+        stderr,
+      };
+    }
+
+    const [stdout, exit] = await Promise.all([text(child.stdout), childExit(child, describeExit)]);
+
+    return {
+      ...exit,
+      stdout,
+    };
+  }
+
+  return Effect.promise(collect);
+}
+
+/** Collect the result of one CLI run. */
+type Run = Effect.Success<ReturnType<typeof runIn>>;
+
+/** Import one file of the working directory into the project of the fixture. */
+function importIn(server: Connection, cwd: string, path: string) {
+  return runIn(server, cwd, ["import", path, ...project]);
+}
+
+/** The import printed one line with the reference, type and size of exactly these bytes. */
+function expectReference(run: Run, bytes: Buffer) {
+  expect(run.stderr).toBe("");
+
+  expect(run.code).toBe(0);
+
+  expect(run.stdout.endsWith("\n")).toBe(true);
+
+  expect(run.stdout.trimEnd()).not.toContain("\n");
+
+  expect(JSON.parse(run.stdout)).toStrictEqual({
+    reference: `${start.actorId}/${sha256(bytes)}`,
+    type: "application/pdf",
+    size: bytes.length,
+  });
+}
+
+/** The refusal is the usual one and neither stream repeats the path. */
+function expectImportRefused(run: Run, path: string) {
+  expect(run).toStrictEqual({
+    code: 2,
+    stderr: '{"error":"invalid"}\n',
+    stdout: "",
+  });
+
+  expect(run.stderr + run.stdout).not.toContain(path);
+}
+
+/** Read every stored artifact and audit entry as text. */
+const storedRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const artifacts = yield* sql`select row_to_json(t)::text as row from tessera_artifacts t`;
+
+  const audit = yield* sql`select row_to_json(t)::text as row from tessera_audit t`;
+
+  return JSON.stringify({
+    artifacts,
+    audit,
+  });
+});
+
+/** The rows record the content, and no part of the path that named it. */
+function expectNoPath(rows: string, digest: string, parts: readonly string[]) {
+  expect(rows).toContain(digest);
+
+  for (const part of parts) {
+    expect(rows).not.toContain(part);
+  }
+}
+
+/** Import one relative path from two directories, then refuse a path outside of them. */
+const verifyImport = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const name = "private-marker-name.pdf";
+
+  const first = paper("first");
+
+  const second = paper("second");
+
+  const here = yield* directoryWith(name, first);
+
+  const there = yield* directoryWith(name, second);
+
+  expectReference(yield* importIn(server, here, name), first);
+
+  expectReference(yield* importIn(server, there, name), second);
+
+  const outside = join(there, name);
+
+  expectImportRefused(yield* importIn(server, here, outside), outside);
+
+  expectNoPath(yield* storedRows, sha256(first), [name, basename(here), basename(there)]);
+});
+
+/** Frame one PNG chunk with its length, name and CRC. */
+function pngChunk(name: string, data: Uint8Array) {
+  const body = Buffer.concat([Buffer.from(name), data]);
+
+  const frame = Buffer.alloc(body.length + 8);
+
+  frame.writeUInt32BE(data.length, 0);
+
+  body.copy(frame, 4);
+
+  frame.writeUInt32BE(crc32(body), body.length + 4);
+
+  return frame;
+}
+
+/** Build a one-pixel gray PNG. */
+function picture() {
+  const header = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Count the stored artifacts, those of the fixture included. */
+const artifactRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const artifacts = yield* sql`select digest from tessera_artifacts`;
+
+  return artifacts.length;
+});
+
+/** The refused import added nothing, and the accepted one added its file. */
+function expectStoredArtifacts(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** Pass the check of the client with a name that lies about the content. */
+const verifyServerRefusal = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const name = "sample.pdf";
+
+  const lying = yield* directoryWith(name, picture());
+
+  const before = yield* artifactRows;
+
+  expectImportRefused(yield* importIn(server, lying, name), name);
+
+  expectStoredArtifacts(yield* artifactRows, before);
+
+  const document = paper("accepted");
+
+  const honest = yield* directoryWith(name, document);
+
+  expectReference(yield* importIn(server, honest, name), document);
+
+  expectStoredArtifacts(yield* artifactRows, before + 1);
+});
+
+/** The plan lists the inputs as the flags named them. */
+function expectPlannedInputs(observed: unknown, expected: readonly object[]) {
+  expect(observed).toHaveProperty("inputs", expected);
+}
+
+/** Start with two references and read their order from the plan. */
+const verifyStartInputs = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const lead = yield* listen(yield* approverSession());
+
+  const samples = [paper("one"), paper("two")];
+
+  /** Order by falling digest, so that a sorted list would differ. */
+  function byFallingDigest(left: Buffer, right: Buffer) {
+    return sha256(right).localeCompare(sha256(left));
+  }
+
+  samples.sort(byFallingDigest);
+
+  const flags: string[] = [];
+
+  const planned: object[] = [];
+
+  for (const [index, bytes] of samples.entries()) {
+    const directory = yield* directoryWith("sample.pdf", bytes);
+
+    expectReference(yield* importIn(server, directory, "sample.pdf"), bytes);
+
+    const required = index === 0;
+
+    const mode = required ? "required" : "optional";
+
+    flags.push("--input", `${start.actorId}/${sha256(bytes)}:${mode}`);
+
+    planned.push({
+      digest: sha256(bytes),
+      type: "application/pdf",
+      required,
+    });
+  }
+
+  yield* invoke(server, [...begin, ...flags]);
+
+  expectPlannedInputs(yield* invoke(lead.server, ["plan", ...execution]), planned);
+});
+
+/** Refuse malformed references before any request, and send a well formed one. */
+const verifyReferenceForm = Effect.gen(function* () {
+  const { requests, ipc } = yield* serveReceipt(
+    /** Send the declared receipt in full. */
+    function sendWhole(wire) {
+      return wire;
+    },
+  );
+
+  const digest = "a".repeat(64);
+
+  const malformed = [
+    digest,
+    `${start.actorId}/${digest}`,
+    `${start.actorId}/${digest}:maybe`,
+    `${start.actorId}/abc:required`,
+  ];
+
+  for (const reference of malformed) {
+    yield* invoke(ipc, [...begin, "--input", reference], 2, "invalid");
+  }
+
+  expectRequestCount(requests, 0);
+
+  yield* invoke(ipc, [...begin, "--input", `${start.actorId}/${digest}:required`]);
+
+  expectRequestCount(requests, 1);
+});
+
+test(
+  "refuse a malformed input reference before a request",
+  /** The CLI judges the form of each reference itself. */
+  function refuseMalformedReferences() {
+    return Effect.runPromise(Effect.scoped(verifyReferenceForm));
+  },
+  30000,
+);
+
 test(
   "accept a whole IPC receipt after one request and never fall back to TCP",
   /** The CLI finishes on a whole receipt even though the Windows relay then disconnects. */
@@ -878,6 +1197,36 @@ postgresSuite(
         return check(verifyEvidence);
       },
       15000,
+    );
+
+    test(
+      "import a file of the working directory without sending its path",
+
+      /** Each directory gives its own reference, and a refusal names no path. */
+      function importWithoutPath() {
+        return check(verifyImport);
+      },
+      30000,
+    );
+
+    test(
+      "report a file that the server refuses as invalid and store nothing",
+
+      /** The client judges the name alone, so the refusal of the content comes from the server. */
+      function refuseContentAtServer() {
+        return check(verifyServerRefusal);
+      },
+      30000,
+    );
+
+    test(
+      "start with inputs in the order of the flags",
+
+      /** The plan shows the references as the command line gave them. */
+      function startWithOrderedInputs() {
+        return check(verifyStartInputs);
+      },
+      30000,
     );
 
     test(

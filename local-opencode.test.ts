@@ -1,7 +1,7 @@
 import { Effect, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
-import { interruptedConnection } from "./api/cli-fixture.ts";
+import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
 import type { Receipt } from "./api/operations.ts";
 import type { Ticket } from "./core/guided.ts";
@@ -174,14 +174,7 @@ const verifyBinding = Effect.gen(function* () {
     },
   ];
 
-  /** The plugin rejects a start request with an attached file as invalid. */
-  function expectInvalidStartAttachments(observed: unknown, expected: unknown) {
-    expect(observed).toEqual(expected);
-  }
-
-  expectInvalidStartAttachments(yield* plugin.call("start", begin, files), {
-    error: "invalid",
-  });
+  expectRefusedAttachment(yield* plugin.call("start", begin, files));
 
   const other = yield* plugin.foreign;
 
@@ -629,6 +622,146 @@ const verifyApproval = Effect.gen(function* () {
   expectNoExposureAfterApproval(yield* approver.exposed, false);
 });
 
+/** An attached file is refused, and the reason names the way to supply it. */
+function expectRefusedAttachment(observed: unknown) {
+  expect(observed).toEqual({
+    error: "invalid",
+    reason: expect.stringContaining("tessera import"),
+  });
+}
+
+/** Store two documents and name them in an order that no sorting by digest produces. */
+const storedReferences = Effect.gen(function* () {
+  const digests: string[] = [];
+
+  for (const mark of ["one", "two"]) {
+    const bytes = Buffer.from(`%PDF-1.7\n%${mark}\nstartxref\n9\n%%EOF\n`);
+
+    const { digest } = yield* storeArtifact(owner, bytes, 60);
+
+    digests.push(digest);
+  }
+
+  digests.sort();
+
+  digests.reverse();
+
+  const [first, second] = digests;
+
+  return [`${owner.actorId}/${first}:required`, `${owner.actorId}/${second}:optional`];
+});
+
+/** Read the frozen manifest of one run. */
+const frozenInputs = Effect.fn(function* (runId: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const [row] = yield* sql<{
+    /** Carry the manifest of the stored proposal. */
+    inputs: unknown;
+  }>`select g.definition::jsonb->'inputs' as inputs from tessera_guided g
+    where g.definition::jsonb->'command'->>'runId'=${runId}`;
+
+  return row?.inputs;
+});
+
+/** Start a second run with the same references through the real CLI. */
+const startInTerminal = Effect.fn(function* (server: Connection, inputs: readonly string[]) {
+  /** Give each reference its own flag, in order. */
+  function inputFlag(reference: string) {
+    return ["--input", reference];
+  }
+
+  const child = yield* terminal(server, [
+    "start",
+    "--project",
+    owner.projectId,
+    "--actor",
+    owner.actorId,
+    "--task",
+    selection.taskId,
+    "--profile",
+    selection.profile,
+    "--run",
+    "RUN-terminal",
+    "--execution",
+    "EXEC-terminal",
+    "--request",
+    "REQUEST-terminal",
+    ...inputs.flatMap(inputFlag),
+  ]);
+
+  expectTerminalReceipt(yield* child.next);
+});
+
+/** The CLI printed the receipt of its own request. */
+function expectTerminalReceipt(observed: unknown) {
+  expect(observed).toMatchObject({
+    requestId: "REQUEST-terminal",
+  });
+}
+
+/** Both manifests hold two entries, and each entry equals its counterpart. */
+function expectSameManifest(plugin: unknown, cli: unknown) {
+  expect(plugin).toHaveLength(2);
+
+  expect(cli).toHaveLength(2);
+
+  expect(plugin).toHaveProperty("0.required", true);
+
+  expect(plugin).toStrictEqual(cli);
+}
+
+/** Start with the same references through the plugin and through the CLI. */
+const verifyInputs = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const plugin = yield* openCode(server, owner);
+
+  const inputs = yield* storedReferences;
+
+  const receipt = yield* plugin.call("start", {
+    ...begin,
+    inputs,
+  });
+
+  /** The plugin start was accepted. */
+  function expectPluginReceipt(observed: unknown) {
+    expect(observed).toMatchObject({
+      requestId: start.requestId,
+    });
+  }
+
+  expectPluginReceipt(receipt);
+
+  yield* startInTerminal(server, inputs);
+
+  expectSameManifest(yield* frozenInputs(start.runId), yield* frozenInputs("RUN-terminal"));
+});
+
+/** A refused attachment left no run behind. */
+function expectNoExecutions(observed: readonly object[]) {
+  expect(observed).toEqual([]);
+}
+
+/** Attach a picture to a start prompt. */
+const verifyAttachment = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const plugin = yield* openCode(server, owner);
+
+  const files = [
+    {
+      uri: "data:image/png;base64,iVBORw0KGgo=",
+    },
+  ];
+
+  expectRefusedAttachment(yield* plugin.call("start", begin, files));
+
+  const sql = yield* SqlClient.SqlClient;
+
+  expectNoExecutions(yield* sql`select 1 from tessera_executions`);
+});
+
 postgresSuite(
   "OpenCode commands over the local API",
   /** OpenCode resolves profiles, starts runs, resumes progress, and approves plans through the local API. */
@@ -663,6 +796,26 @@ postgresSuite(
       /** The plugin rejects malformed starts, caller overrides, and requests from foreign workspaces. */
       function rejectInvalidStartRequests() {
         return check(verifyBinding);
+      },
+      30000,
+    );
+
+    test(
+      "freeze the same manifest as the terminal",
+
+      /** The plugin passes the references of its JSON unchanged and in order. */
+      function freezeSameManifest() {
+        return check(verifyInputs);
+      },
+      45000,
+    );
+
+    test(
+      "refuse an attached file and name the import",
+
+      /** An attachment starts nothing, and the reply says how to supply the file. */
+      function refuseAttachment() {
+        return check(verifyAttachment);
       },
       30000,
     );

@@ -3,6 +3,7 @@ import type {
   Artifact,
   CiSelection,
   CiStart,
+  InputSelection,
   IssueSelection,
   Selection,
 } from "./api/operations.ts";
@@ -107,6 +108,17 @@ type Resource =
       operation: "ciState";
       /** The execution and the alias of the repository. */
       input: typeof CiSelection.Type;
+    }
+  /** Import a file as an input for later starts. The session grant alone decides about it. */
+  | {
+      /** Store the file under the actor of the session. */
+      operation: "importInput";
+      /** The project alone, because the grant must not depend on what the file holds. */
+      input: Pick<
+        typeof InputSelection.Type,
+        /** The project that receives the file. */
+        "projectId"
+      >;
     };
 
 /** A single read whose grant and audit precede the release of its result. */
@@ -120,7 +132,9 @@ export type Query = Exclude<
       /** Check permission to subscribe to changes in the run. */
       | "progress"
       /** Check permission to start a workflow, which has its own audit entry. */
-      | "ciStart";
+      | "ciStart"
+      /** Check permission to import a file, which has its own audit entry. */
+      | "importInput";
   }
 >;
 

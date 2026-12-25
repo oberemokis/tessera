@@ -1,5 +1,6 @@
 import { Data, Schema as S } from "effect";
 import { Bindings } from "./binding.ts";
+import { Delivery, Manifest } from "./input.ts";
 import { Command, DomainEvent, OperationId } from "./vocabulary.ts";
 
 /** Derive guided launch identities from the start command. */
@@ -169,6 +170,9 @@ const proposal = {
 
   /** Optionally provide a digest of the input evidence. */
   inputEvidence: S.optionalKey(digest),
+
+  /** Freeze the inputs of the stages in their order. A run that started without any has no such key. */
+  inputs: S.optionalKey(Manifest),
 };
 
 /** Supply a launch proposal and an optional nonblank external path. */
@@ -263,12 +267,20 @@ const work = {
   }),
 };
 
+/** Keep the selection of the inputs that belongs to the submission of one attempt. */
+const selection = {
+  /** List what the prompt carries. An absent key means that nothing was selected or needed. */
+  delivery: S.optionalKey(Delivery),
+};
+
 /** Pin a remote session to the authorized work and its lease. */
 const remote = {
   /** Keep the original grant, attempt and workspace identity. */
   ...work,
   /** Identify the session to query rather than opening another one. */
   session: text,
+  /** Keep the selected inputs from the submission until the review of its result. */
+  ...selection,
 };
 
 /** Record the output returned by the assigned session. */
@@ -347,6 +359,8 @@ export const Progress = S.Union([
     revision: digest,
     /** Supply the digest of the evidence supporting success. */
     evidence: digest,
+    /** Keep the inputs that the successful attempt was sent with. */
+    ...selection,
   }),
 
   /** Failure records a nonblank reason and an optional lease to retire. */
@@ -518,12 +532,33 @@ export function failedProgress(reason: string): Progress {
   };
 }
 
-/** Bind the passing evidence to the exact revision under review. */
-function succeeded(revision: string, evidence: string): Progress {
+/** Copy the saved selection of an attempt, without a key when the attempt had none. */
+function keptSelection({ delivery }: Pick<Remote, "delivery">): Pick<Remote, "delivery"> {
+  if (!delivery) {
+    return {};
+  }
+
+  return {
+    delivery,
+  };
+}
+
+/** Bind the passing evidence to the exact revision under review and to the inputs of its attempt. */
+function succeeded(
+  progress: Extract<
+    Progress,
+    {
+      /** Only a verified revision can succeed. */
+      _tag: "verify";
+    }
+  >,
+  evidence: string,
+): Progress {
   return {
     _tag: "succeeded",
-    revision,
+    revision: progress.revision,
     evidence,
+    ...keptSelection(progress),
   };
 }
 
@@ -661,7 +696,7 @@ export function reviewed(
   evidence: string,
 ): Progress {
   if (status === "passed") {
-    return succeeded(progress.revision, evidence);
+    return succeeded(progress, evidence);
   }
 
   if (status === "inconclusive") {

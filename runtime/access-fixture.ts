@@ -7,6 +7,7 @@ import type { Options } from "./opencode.ts";
 const operations = [
   ["read service", /^GET \/api\/info$/u],
   ["read location", /^GET \/api\/location$/u],
+  ["list models", /^GET \/api\/model$/u],
   ["create session", /^POST \/api\/session$/u],
   ["list children", /^GET \/api\/session$/u],
   ["list activity", /^GET \/api\/session\/active$/u],

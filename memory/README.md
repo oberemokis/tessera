@@ -223,6 +223,11 @@ request as `turn` on that assembly only. Keep the saved snapshot unchanged.
 Use `failedReply` with a safe summary and durable report reference. Deliver
 its full report and structured handoff through their authorized channels.
 
+Images and documents do not enter this packet. [inspectInput](input-file.ts) judges
+the bytes of a file before it is stored, and [selectInputs](packet.ts) chooses which
+files go with one prompt. Its token costs are estimates. The API guide describes the
+[limits, refusals and reasons](../api/README.md#images-and-documents).
+
 ## Recovery without chat
 
 Run [migrateContinuity](continuity.ts) after the state migrations. This

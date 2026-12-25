@@ -234,6 +234,35 @@ export const auditRead = Effect.fn(function* (
  ${allowed ? "client-v1" : "redacted"},'read',${allowed ? "allowed" : "denied"},${reason})`;
 });
 
+/**
+ * Record one decision about an import. An entry never holds the name or the size of a file.
+ * @param caller Session that asked for the import.
+ * @param digest Digest of the stored file. Omit it for a denial, which names no file.
+ */
+export const auditInputImport = Effect.fn(function* (
+  caller: {
+    /** The caller's project ID scopes the audit entry. */
+    projectId: string;
+    /** The actor ID identifies who imports the file. */
+    actorId: string;
+  },
+  digest?: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, actorId } = caller;
+
+  // An import has no request key, so the entry gets an audit ID of its own.
+  const requestId = `REQUEST-${randomUUID()}`;
+
+  const allowed = digest !== undefined;
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${projectId},${requestId},${actorId},'write.importInput',${digest ?? "redacted"},
+ ${allowed ? "client-v1" : "redacted"},'write',${allowed ? "allowed" : "denied"},
+ ${allowed ? "allow" : "forbidden"})`;
+});
+
 /** A journal start has no public receipt, but its original scope still protects the key. */
 export type Previous =
   /** A journal start supplies a reconstructed command and guided status without a ticket. */

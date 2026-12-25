@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { Context, Effect, Schema as S } from "effect";
 import type { Binding } from "../core/binding.ts";
 import {
@@ -9,13 +10,31 @@ import {
   type Ticket,
   type Work,
 } from "../core/guided.ts";
+import type { Delivery, ManifestEntry } from "../core/input.ts";
+import { selectInputs } from "../memory/packet.ts";
 import type { Support } from "../runtime/adapters.ts";
-import { Cancellation, Dispatch, Reconciliation, Sessions, Target } from "../runtime/runtime.ts";
+import {
+  Cancellation,
+  Dispatch,
+  Reconciliation,
+  Sessions,
+  Target,
+  type InputPart,
+  type Media,
+} from "../runtime/runtime.ts";
 import { admitPreparation, negotiate } from "../runtime/negotiation.ts";
 import { inspectRun, type Policy } from "./preflight.ts";
 
 const denied = new Blocked({
   reason: "Denied",
+});
+
+const uncertain = new Blocked({
+  reason: "Uncertain",
+});
+
+const unproven = new Blocked({
+  reason: "Evidence",
 });
 
 /** Each successful write commits before returning the new cursor. */
@@ -29,6 +48,24 @@ export class GuidedWriter extends Context.Service<
     readonly save: (ticket: Ticket, next: Progress) => Effect.Effect<Run, Blocked>;
   }
 >()("tessera/GuidedWriter") {}
+
+/** Read the content of a run's inputs with the access of the actor who started the run. */
+export class InputReader extends Context.Service<
+  InputReader,
+  {
+    /**
+     * Read one frozen input again. A storage that gives no answer blocks the step, because it says
+     * nothing about the input.
+     */
+    readonly read: (entry: ManifestEntry) => Effect.Effect<
+      /** Receive the content that still has the frozen digest, size and type. */
+      | Uint8Array
+      /** The content is gone, has changed or is closed to the actor. */
+      | undefined,
+      Blocked
+    >;
+  }
+>()("tessera/InputReader") {}
 
 /** List what implementation work needs from its executor. Launch records the same list in the binding. */
 export const agentCapabilities = ["loadSession", "dispatch", "observe", "requestCancellation"];
@@ -241,16 +278,33 @@ type Pending = Extract<
   }
 >;
 
+/** Name submitted work as the adapter expects it in a question about its state. */
+type SubmittedWork = Parameters<(typeof Reconciliation.Service)["reconcile"]>[0];
+
+/** Name the session and what its prompt carried. Without a selection the adapter judges no inputs. */
+function submittedWork({ session, delivery }: Pending, target: Target): SubmittedWork {
+  const handle = {
+    target,
+    session,
+  };
+
+  if (!delivery) {
+    return handle;
+  }
+
+  return {
+    ...handle,
+    inputs: delivery.sent,
+  };
+}
+
 /** Reconcile session progress, record cancellation before requesting it, and block on uncertainty. */
 const settle = Effect.fn(function* (run: Run, work: Pending, target: Target) {
   const writer = yield* GuidedWriter;
 
   const resolver = yield* Reconciliation;
 
-  const handle = {
-    target,
-    session: work.session,
-  };
+  const handle = submittedWork(work, target);
 
   const result = yield* resolver.reconcile(handle);
 
@@ -283,6 +337,194 @@ const settle = Effect.fn(function* (run: Run, work: Pending, target: Target) {
   return yield* writer.save(pending.ticket, draining(work));
 });
 
+/** Supply work ready to submit a prompt through its assigned session. */
+type Sending = Extract<
+  Work,
+  {
+    /** Identify prompt submission as the next runtime action. */
+    _tag: "send";
+  }
+>;
+
+/** Supply one prompt as the adapter takes it. */
+type Submission = Parameters<(typeof Dispatch.Service)["submit"]>[0];
+
+/** Supply a prompt before its inputs are attached. */
+type TextSubmission = Omit<
+  Submission,
+  /** Only a run with a manifest adds this key. */
+  "inputs"
+>;
+
+/** Hold the content that was read in this step. The key is its digest. */
+type Contents = ReadonlyMap<string, Uint8Array>;
+
+/** Describe an adapter that reports no media: it takes no input of any type. */
+const textOnly: Media = {
+  types: [],
+  context: 0,
+  output: 0,
+};
+
+/** Hide the reason of a failed question, because it proves nothing about the inputs. */
+function reportUncertain() {
+  return uncertain;
+}
+
+/** Ask what the route takes now. No answer blocks the step and refuses no input. */
+const readMedia = Effect.fn(function* (target: Target) {
+  const dispatch = yield* Dispatch;
+
+  if (!dispatch.media) {
+    return textOnly;
+  }
+
+  const media = yield* dispatch.media(target).pipe(Effect.mapError(reportUncertain));
+  if (!media) {
+    return yield* uncertain;
+  }
+
+  return media;
+});
+
+/** Read every frozen input again and keep the ones that are still intact and readable. */
+const readContents = Effect.fn(function* (manifest: readonly ManifestEntry[]) {
+  const reader = yield* InputReader;
+
+  const contents = new Map<string, Uint8Array>();
+
+  for (const entry of manifest) {
+    const bytes = yield* reader.read(entry);
+
+    if (bytes) {
+      contents.set(entry.digest, bytes);
+    }
+  }
+
+  return contents;
+});
+
+/** List the digests of the frozen inputs whose content could not be read. */
+function unreadableInputs(
+  manifest: readonly ManifestEntry[],
+  contents: Contents,
+): ReadonlySet<string> {
+  /** This step got no content for the input. */
+  function isUnreadable({ digest }: ManifestEntry) {
+    return !contents.has(digest);
+  }
+
+  /** Read the digest that names the input in a selection. */
+  function entryDigest({ digest }: ManifestEntry) {
+    return digest;
+  }
+
+  return new Set(manifest.filter(isUnreadable).map(entryDigest));
+}
+
+/** Attach the content to the selected inputs, or return nothing when the prompt must not be sent. */
+function partsToSend(
+  { sent, missing }: Delivery,
+  contents: Contents,
+): readonly InputPart[] | undefined {
+  if (missing.length > 0) {
+    return undefined;
+  }
+
+  const parts: InputPart[] = [];
+
+  for (const { digest, type } of sent) {
+    const bytes = contents.get(digest);
+
+    // A selection names only content that was read. Refuse a contradiction instead of sending less.
+    if (!bytes) {
+      return undefined;
+    }
+
+    parts.push({
+      digest,
+      type,
+      bytes,
+    });
+  }
+
+  return parts;
+}
+
+/** Save what the next step may send, and stay before the submission. */
+function selected(work: Sending, delivery: Delivery): Progress {
+  return {
+    ...work,
+    delivery,
+  };
+}
+
+/** Submit the prompt and return the run as its claim left it. */
+const submitPrompt = Effect.fn(function* (run: Run, submission: Submission) {
+  const writer = yield* GuidedWriter;
+
+  const dispatch = yield* Dispatch;
+
+  yield* dispatch.submit(submission);
+
+  // The adapter commits the observe cursor together with its submission fence.
+  return yield* writer.read(run.ticket);
+});
+
+/**
+ * Select the inputs again in every step and submit only a selection that an earlier step saved.
+ * @param run Run at its send phase.
+ * @param work Send phase with the saved selection, if there is one.
+ * @param prompt Prompt without its inputs.
+ * @param manifest Inputs that the launch froze.
+ * @returns The run with a new selection and no prompt sent, or the run after its submission.
+ */
+const sendWithInputs = Effect.fn(function* (
+  run: Run,
+  work: Sending,
+  prompt: TextSubmission,
+  manifest: readonly ManifestEntry[],
+) {
+  const writer = yield* GuidedWriter;
+
+  const contents = yield* readContents(manifest);
+
+  const media = yield* readMedia(prompt.target);
+
+  const delivery = selectInputs({
+    manifest,
+    media,
+    textBytes: Buffer.byteLength(prompt.payload),
+    unavailable: unreadableInputs(manifest, contents),
+  });
+
+  // Whoever reads the run must see the selection before a service gets it.
+  if (!isDeepStrictEqual(work.delivery, delivery)) {
+    return yield* writer.save(run.ticket, selected(work, delivery));
+  }
+
+  const inputs = partsToSend(delivery, contents);
+  if (!inputs) {
+    return yield* unproven;
+  }
+
+  return yield* submitPrompt(run, {
+    ...prompt,
+    inputs,
+  });
+});
+
+/** Submit the text at once, or select, save and submit its inputs when the launch froze some. */
+const send = Effect.fn(function* (run: Run, work: Sending, prompt: TextSubmission) {
+  const { inputs } = run.definition;
+
+  if (!inputs) {
+    return yield* submitPrompt(run, prompt);
+  }
+
+  return yield* sendWithInputs(run, work, prompt, inputs);
+});
+
 /** Supply work that only the runtime can advance. */
 type RuntimeWork =
   /** Supply a request to open or locate a runtime session. */
@@ -290,13 +532,7 @@ type RuntimeWork =
   /** Supply work to observe, interrupt, or track cancellation of an existing session. */
   | Pending
   /** Supply work ready to submit a prompt through its assigned session. */
-  | Extract<
-      Work,
-      {
-        /** Identify prompt submission as the next runtime action. */
-        _tag: "send";
-      }
-    >;
+  | Sending;
 
 /** The work still lacks its session, so a requirement may wait for that session's proof. */
 function lacksSession(work: RuntimeWork): work is SessionStart {
@@ -355,21 +591,13 @@ export const advanceRuntime = Effect.fn(function* (run: Run, work: RuntimeWork, 
     case "cancelling":
     case "draining":
       return yield* settle(run, work, target);
-    case "send": {
-      const writer = yield* GuidedWriter;
-
-      const dispatch = yield* Dispatch;
-
-      yield* dispatch.submit({
+    case "send":
+      return yield* send(run, work, {
         target,
         session: work.session,
         payload: run.definition.plan,
         hard: offer.hard,
         enabled: offer.enabled,
       });
-
-      // The adapter commits the observe cursor together with its submission fence.
-      return yield* writer.read(run.ticket);
-    }
   }
 });

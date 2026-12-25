@@ -8,6 +8,7 @@ import type {
   Control,
   Decision,
   Failure,
+  InputFile,
   IssueRuns,
   IssueSelection,
   RunSource,
@@ -16,6 +17,7 @@ import type {
 } from "./api/operations.ts";
 import { Operations, Plan } from "./api/operations.ts";
 import { Blocked, type Key, LaunchInput, type Run, type Ticket } from "./core/guided.ts";
+import { fitsTotalSize, type InputFacts, parseReference } from "./core/input.ts";
 import { commandDigest } from "./digest.ts";
 import type { RunKey, Snapshot } from "./events/progress.ts";
 import { snapshot, subscribe } from "./events/subscription.ts";
@@ -45,6 +47,7 @@ import {
 import { previewWorkflow, readWorkflows, startWorkflow } from "./local-ci.ts";
 import { progressSource } from "./local-progress.ts";
 import { plan, planIssue, publicSettings, type ShownIssue, status } from "./local-views.ts";
+import { detectInputType, type InputProblem, inspectInput } from "./memory/input-file.ts";
 import {
   type IssueBrief,
   type IssueRefusal,
@@ -61,9 +64,10 @@ import {
 import { type Approval, currentDenial } from "./policies/approval.ts";
 import { scopeFor } from "./state/guided-journal.ts";
 import { disclosure, loadGuided, RecordedDenial } from "./state/postgres-guided.ts";
-import { readArtifact } from "./state/postgres-artifacts.ts";
+import { readArtifact, storeArtifact } from "./state/postgres-artifacts.ts";
 import {
   auditCommandGrant,
+  auditInputImport,
   auditRead,
   denyCiStart,
   denyCommand,
@@ -99,10 +103,10 @@ function serviceFailure() {
   return unavailable;
 }
 
-/** The host supplies the plan and approver; only the client supplies the command. */
+/** The host supplies the plan and approver; only the client supplies the command and its inputs. */
 const Settings = S.Struct({
   /** Retain the launch schema's validation for all trusted settings. */
-  ...Struct.omit(LaunchInput.fields, ["command"]),
+  ...Struct.omit(LaunchInput.fields, ["command", "inputs"]),
   /** Require a reachable approver before any launch is recorded. */
   approverId: Plan.fields.approverId,
 });
@@ -335,6 +339,88 @@ function submitCiStart(
     },
   );
 }
+
+/** Keep an imported file for at least 30 days, so that a start can still refer to it: in seconds. */
+const importRetention = 2_592_000;
+
+/** Record that a session may not import a file, then refuse without a word about the file. */
+function refuseImport({ session }: SessionAccess): Load<never> {
+  return auditInputImport(session).pipe(
+    Effect.mapError(serviceFailure),
+    Effect.andThen(Effect.fail(denied)),
+  );
+}
+
+/** Name the problem of an unusable file and nothing else. */
+function fileRefusal(problem: InputProblem) {
+  return {
+    input: problem,
+  };
+}
+
+/**
+ * Store a file and its audit entry inside the transaction of the caller.
+ * @param session Session whose actor will own the file.
+ * @param bytes Content that passed the inspection.
+ * @param isPermitted Asks for the grant again, because the wait for the connection can outlast it.
+ * @returns The reference of the file, or nothing if the grant ended. Then nothing is stored.
+ */
+const storeInput = Effect.fn(function* (
+  session: ClientSession,
+  bytes: Uint8Array,
+  isPermitted: () => boolean,
+) {
+  if (!isPermitted()) {
+    return undefined;
+  }
+
+  const reference = yield* storeArtifact(session, bytes, importRetention);
+
+  yield* auditInputImport(session, reference.digest);
+
+  return reference;
+});
+
+/** Import a file under a grant that is current before the inspection and before the write. */
+const submitImport = Effect.fn(function* (
+  access: SessionAccess,
+  { projectId, type, bytes }: InputFile,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  /** Ask for the grant of the session now. The guided host has no say about a file. */
+  function isPermitted() {
+    return access.allowed({
+      operation: "importInput",
+      input: {
+        projectId,
+      },
+    });
+  }
+
+  // The problem of a file must not tell a caller without the grant anything.
+  if (!isPermitted()) {
+    return yield* refuseImport(access);
+  }
+
+  const facts = yield* Effect.fromResult(inspectInput(bytes, type)).pipe(
+    Effect.mapError(fileRefusal),
+  );
+
+  const stored = yield* sql
+    .withTransaction(storeInput(access.session, bytes, isPermitted))
+    .pipe(Effect.mapError(serviceFailure));
+  if (!stored) {
+    return yield* refuseImport(access);
+  }
+
+  return {
+    ownerId: stored.ownerId,
+    digest: stored.digest,
+    type: facts.type,
+    size: facts.size,
+  };
+});
 
 /** The reference is malformed, or the number belongs to another object. */
 function namesNoIssue({ _tag, reason }: ReadError) {
@@ -730,7 +816,7 @@ type Purpose =
 
 /** Take the command of the journal. An absent key stays absent, so that no digest changes. */
 function journalCommand(input: typeof Start.Type) {
-  return Struct.omit(input, ["profile", "issue"]);
+  return Struct.omit(input, ["profile", "issue", "inputs"]);
 }
 
 /** Reevaluate the live session and, for starts, the grant on the selected task. */
@@ -1338,6 +1424,96 @@ function storeCapture(input: typeof Start.Type, profile: string, source: SavedIs
   });
 }
 
+/** The part of a launch that holds its frozen inputs. */
+type FrozenInputs = Pick<
+  typeof LaunchInput.Type,
+  /** A start without inputs has no such field. */
+  "inputs"
+>;
+
+/** Hide the problem of a stored file, so that it looks like an absent one. */
+function hideProblem() {
+  return missing;
+}
+
+/** Describe stored bytes by what they are, because a reference claims no type. */
+function inspectStored(bytes: Uint8Array): Effect.Effect<InputFacts, typeof missing> {
+  const type = detectInputType(bytes);
+  if (!type) {
+    return Effect.fail(missing);
+  }
+
+  return Effect.fromResult(inspectInput(bytes, type)).pipe(Effect.mapError(hideProblem));
+}
+
+/** Read one input with the access of the actor who starts the run, then describe it. */
+const freezeInput = Effect.fn(function* (
+  { actorId, projectId }: typeof Start.Type,
+  reference: string,
+) {
+  const { ownerId, digest, required } = parseReference(reference);
+
+  const reader = {
+    actorId,
+    projectId,
+  };
+
+  const artifact = {
+    ownerId,
+    digest,
+  };
+
+  const bytes = yield* readArtifact(reader, artifact).pipe(Effect.mapError(readFailure));
+
+  const facts = yield* inspectStored(bytes);
+
+  return {
+    ...artifact,
+    required,
+    ...facts,
+  };
+});
+
+/** The inputs of a start are too large together. This failure undoes its transaction. */
+class OversizedInputs extends Data.TaggedError("OversizedInputs") {}
+
+/** Explain why the inputs of a start cannot be frozen. */
+type FreezeFailure =
+  /** One input is absent, hidden or unusable, or its storage does not answer. */
+  | Failure
+  /** Each input is usable, but one manifest cannot hold all of them. */
+  | OversizedInputs;
+
+/** Put the complete manifest into its field, or refuse a list that is too large together. */
+function buildManifest(
+  inputs: NonNullable<FrozenInputs["inputs"]>,
+): Effect.Effect<FrozenInputs, OversizedInputs> {
+  if (!fitsTotalSize(inputs)) {
+    return Effect.fail(new OversizedInputs());
+  }
+
+  return Effect.succeed({
+    inputs,
+  });
+}
+
+/** Freeze the inputs of a start in their order. One unavailable input refuses the whole start. */
+function freezeInputs(
+  input: typeof Start.Type,
+): Effect.Effect<FrozenInputs, FreezeFailure, SqlClient.SqlClient> {
+  if (!input.inputs) {
+    return Effect.succeed({});
+  }
+
+  /** Read one reference on behalf of this start. */
+  function freeze(reference: string) {
+    return freezeInput(input, reference);
+  }
+
+  // One at a time, so that only one file is in memory.
+  return Effect.forEach(input.inputs, freeze).pipe(Effect.flatMap(buildManifest));
+}
+
 /** Recheck access after preparation, before exposing a settings error or entering the savepoint. */
 const execute = Effect.fn(function* (access: SessionAccess, input: Command, prepared: Prepared) {
   if ("action" in input) {
@@ -1363,11 +1539,15 @@ const execute = Effect.fn(function* (access: SessionAccess, input: Command, prep
     return yield* Effect.fail(unavailable);
   }
 
+  // The launch asks for the grant again, because reading the files takes time.
+  const frozen = yield* freezeInputs(input);
+
   const host = access.bindHost(input, launch.snapshot);
 
   const run = yield* launchRun(host, {
     command,
     ...launch,
+    ...frozen,
   });
 
   if (captured) {
@@ -1677,6 +1857,23 @@ const prepare = Effect.fn(function* (access: SessionAccess, input: Command) {
     : yield* prepareAction(access, input);
 });
 
+/** The inputs of a start exceed the limit of one manifest together. */
+const inputsConflict = {
+  conflict: "inputs",
+} as const;
+
+/** Report the oversized list as data once the rollback has removed every trace of the start. */
+function oversizedInputs() {
+  return Effect.succeed(inputsConflict);
+}
+
+/** Commit one prepared command. Its release still asks for the grant before a conflict is shown. */
+function commitCommand(access: SessionAccess, input: Command, prepared: Prepared) {
+  return submitCommand(access, input, prepared).pipe(
+    Effect.catchTag("OversizedInputs", oversizedInputs),
+  );
+}
+
 /**
  * Prepare and commit one command. Of two equal starts that race, the later one receives the stored
  * receipt, and its own capture is dropped.
@@ -1689,7 +1886,7 @@ const settle = Effect.fn(function* (access: SessionAccess, input: Command) {
 
   const { stored, blocked } = prepared;
 
-  const outcome: Settled | undefined = blocked ?? (yield* submitCommand(access, input, prepared));
+  const outcome: Settled | undefined = blocked ?? (yield* commitCommand(access, input, prepared));
 
   return (
     outcome && {
@@ -1725,12 +1922,12 @@ function cancelsExecution(input: Command) {
 
 /** Settled command, holding either a ticket or the category of its conflict. */
 type Settled =
-  /** The transaction answered with a ticket or a conflict. */
-  | NonNullable<Effect.Success<ReturnType<typeof submitCommand>>>
+  /** The transaction answered with a ticket or a conflict, or oversized inputs undid it. */
+  | NonNullable<Effect.Success<ReturnType<typeof commitCommand>>>
   /** The issue of the run ended the command before its transaction. */
   | typeof sourceConflict;
 
-/** A conflict about the submitted target stores nothing, whether it is the version or the issue. */
+/** Every conflict except a reused key stores nothing: the version, the issue and the inputs. */
 function leavesKeyUnused(outcome: Settled) {
   return "conflict" in outcome && outcome.conflict !== "request";
 }
@@ -1806,7 +2003,9 @@ function conflictFailure(
     /** The execution has advanced since the submitted version. */
     | "version"
     /** The issue of the run needs a new review before the approval. */
-    | "source",
+    | "source"
+    /** The listed inputs are too large together. */
+    | "inputs",
 ) {
   return {
     _tag: "Conflict",
@@ -2033,6 +2232,11 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     );
   }
 
+  /** Import one file for later starts. It is no read, so it has audit entries of its own. */
+  function importInput(input: InputFile) {
+    return provide(submitImport(access, input));
+  }
+
   /** Map storage failures without disclosing artifact contents or ownership. */
   function loadArtifact(input: typeof Artifact.Type) {
     return readArtifact(session, input).pipe(Effect.mapError(readFailure));
@@ -2067,6 +2271,7 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     ciPreview,
     ciStart,
     ciState,
+    importInput,
     artifact,
   });
 }

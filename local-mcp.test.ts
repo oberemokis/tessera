@@ -911,6 +911,67 @@ const verifyCancellation = Effect.gen(function* () {
   expectAdapterExit(yield* child.finish, clean);
 });
 
+/** The published schema of the one listed tool has no argument for inputs. */
+function expectNoInputsProperty(observed: unknown) {
+  expect(observed).toHaveProperty("tools.0.name", "start");
+
+  expect(observed).toHaveProperty("tools.0.inputSchema.properties.requestId");
+
+  expect(observed).not.toHaveProperty("tools.0.inputSchema.properties.inputs");
+}
+
+/** The adapter refused the arguments as a tool error. */
+function expectRefusedArguments(observed: unknown) {
+  expect(observed).toMatchObject({
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: "Invalid tool arguments",
+      },
+    ],
+  });
+}
+
+/** The same call without the argument starts the run. */
+function expectStarted(observed: unknown) {
+  expect(observed).toMatchObject({
+    isError: false,
+    structuredContent: {
+      requestId: input.requestId,
+    },
+  });
+}
+
+/** Offer inputs to the start tool, then call it again without them. */
+const verifyNoInputsArgument = Effect.gen(function* () {
+  const { server } = yield* listen(yield* setup);
+
+  const child = yield* connect(server, {
+    ...owner,
+    tools: ["start"],
+  });
+
+  const list = yield* child.request(1, "tools/list");
+
+  expectNoInputsProperty(list.result);
+
+  const refused = yield* child.call(2, "start", {
+    ...input,
+    inputs: [`${owner.actorId}/${"a".repeat(64)}:required`],
+  });
+
+  expectRefusedArguments(refused.result);
+
+  expectNoCommandReceipts(yield* receipts, []);
+
+  const started = yield* child.call(3, "start", input);
+
+  expectStarted(started.result);
+
+  expectAdapterExit(yield* child.finish, clean);
+});
+
 postgresSuite(
   "Incoming stdio MCP",
   /** Test incoming MCP tool calls over standard input and output against PostgreSQL. */
@@ -975,6 +1036,16 @@ postgresSuite(
       /** A direct call of a CI start is an unknown tool. */
       function hideCiTools() {
         return check(verifyNoCiTools);
+      },
+      15000,
+    );
+
+    test(
+      "take no inputs through the start tool",
+
+      /** The start tool neither publishes nor accepts an argument for inputs. */
+      function refuseInputsArgument() {
+        return check(verifyNoInputsArgument);
       },
       15000,
     );

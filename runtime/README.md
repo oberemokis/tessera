@@ -50,6 +50,13 @@ operation ID. A missing session or a cancellation request does not establish
 termination. Unknown outcomes block repeat submission. Observations do not
 replace acceptance checks.
 
+An adapter that can send [images and documents](../api/README.md#images-and-documents)
+implements the optional method `Dispatch.media`. It returns the media types, the context
+window and the output reserve of the model that would receive the prompt, or `undefined`
+if the service does not list the model. A failed or empty answer stops the step with
+`Uncertain`. An adapter without the method takes no files: optional ones are left out as
+`UnsupportedType`, and a required one blocks the run.
+
 ## Executor registry
 
 A host registers every executor it trusts in the [adapter registry](adapters.ts).

@@ -25,7 +25,7 @@ export function jsonDigest(value: unknown) {
   return sha256(JSON.stringify(value));
 }
 
-/** A flat command property has no nested keys that the digest could miss. */
+/** A command property without nested keys, which the digest would miss. */
 type Scalar =
   /** Text, including branded identifiers and digests. */
   | string
@@ -35,12 +35,14 @@ type Scalar =
   | boolean
   /** An explicitly empty value, kept in the JSON text. */
   | null
+  /** An ordered list of texts. The JSON text keeps every element, so another order is another command. */
+  | readonly string[]
   /** An omitted optional value, absent from the JSON text. */
   | undefined;
 
 /**
  * List property names in the code unit order used by stored v1 digests.
- * @param command Decoded command whose property values are scalar.
+ * @param command Decoded command whose property values are scalars or lists of texts.
  * @returns A new array of the command's own property names.
  */
 function keysInStoredOrder(command: Readonly<Record<string, Scalar>>) {
@@ -49,7 +51,7 @@ function keysInStoredOrder(command: Readonly<Record<string, Scalar>>) {
 
 /**
  * Match equivalent flat v1 command payloads across clients.
- * @param command Decoded command whose property values are scalar.
+ * @param command Decoded command whose property values are scalars or lists of texts.
  * @returns Lowercase SHA-256 hex of the UTF-8 JSON in sorted key order.
  */
 export function commandDigest(command: Readonly<Record<string, Scalar>>) {
@@ -57,6 +59,7 @@ export function commandDigest(command: Readonly<Record<string, Scalar>>) {
   // locale-aware one, would report a repeated command as a conflicting one.
   const keys = keysInStoredOrder(command);
 
-  // A replacer list also filters nested keys, so this is only valid for flat commands.
+  // A replacer list also filters nested keys, so this is only valid for flat commands. It never
+  // filters the elements of a list.
   return sha256(JSON.stringify(command, keys));
 }

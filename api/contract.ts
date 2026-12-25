@@ -21,6 +21,9 @@ import {
   Conflict,
   Control,
   Decision,
+  ImportedInput,
+  InputRefusal,
+  InputSelection,
   IssueRuns,
   IssueSelection,
   Plan,
@@ -227,6 +230,30 @@ const operations = HttpApiGroup.make("operations").add(
     },
     /** Return the operations with their gates and the list of actions. */
     success: CiState,
+  }),
+  /** Import one file for later starts. */
+  Endpoint.post("importInput", `${project}/inputs`, {
+    /** Address one project. */
+    params: {
+      /** Select the project that receives the file. */
+      projectId,
+    },
+    /** Name the type in the query, because the body holds nothing but the file. */
+    query: {
+      /** Require the claim of exactly one accepted type. */
+      type: InputSelection.fields.type,
+    },
+    /** Take the bytes of the file without JSON conversion. */
+    payload: S.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+    /** Return the reference of the stored file. */
+    success: ImportedInput,
+    /** Distinguish an unusable file from a refused body. */
+    error: [
+      /** Report the problem of an unusable file with HTTP 422. */
+      InputRefusal.pipe(HttpApiSchema.status(422)),
+      /** Report a refused body like every other endpoint with one. */
+      ...bodyErrors,
+    ],
   }),
   /** Read published evidence by content identity. */
   Endpoint.get("artifact", `${project}/artifacts/:ownerId/:digest`, {

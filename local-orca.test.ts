@@ -1,15 +1,27 @@
 import { fixtureGit } from "./workspace/git-fixture.ts";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { crc32, deflateSync } from "node:zlib";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Effect, Result, Schedule, Schema as S, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import type { Connection } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
-import { Plan, Receipt } from "./api/operations.ts";
+import { Plan, Receipt, Start } from "./api/operations.ts";
 import {
   orca,
   orcaOutput,
@@ -45,6 +57,7 @@ import {
 import { readGuided, stepGuided } from "./guided.ts";
 import { initial, listen, owner, start } from "./local-api-fixture.ts";
 import { migrateOperations } from "./runtime/operations.ts";
+import { configureModel } from "./runtime/loopback-fixture.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
 import { savedOperations } from "./runtime/access-fixture.ts";
@@ -150,7 +163,7 @@ function managedCheckout() {
 }
 
 /** Migrate storage and prepare the checkout, evidence, and operator and approver servers. */
-const setup = Effect.fn(function* (service: Service, ownership: Ownership) {
+const setup = Effect.fn(function* (service: Service, ownership: Ownership, plan = initial.plan) {
   yield* migrate;
 
   yield* migrateOperations;
@@ -173,7 +186,10 @@ const setup = Effect.fn(function* (service: Service, ownership: Ownership) {
   });
 
   let allowed = true;
-  let current = proposed;
+  let current = {
+    ...proposed,
+    plan,
+  };
 
   /** Supply launch settings without the command, plus the evidence digest and any external path. */
   const prepare = () =>
@@ -253,14 +269,92 @@ type Actor = {
 
 const project = ["--project", owner.projectId];
 
-const execution = [...project, "--run", target.runId, "--execution", target.executionId];
-
 const profile = ["--task", selection.taskId, "--profile", selection.profile];
 
+/** Name one imported file that a run starts with. */
+type Selected = {
+  /** Name the stored content as `<ownerId>/<sha256>`. */
+  readonly reference: string;
+
+  /** Identify the stored content. */
+  readonly digest: string;
+
+  /** State the media type that the import reported. */
+  readonly type: string;
+
+  /** Say whether the stage can run without this file. */
+  readonly required: boolean;
+};
+
+/** Name one run of the suite and the files that it starts with. */
+type Launched = {
+  /** Name the run. */
+  readonly runId: typeof start.runId;
+
+  /** Name the execution of the run. */
+  readonly executionId: typeof start.executionId;
+
+  /** Name the start request. */
+  readonly requestId: typeof start.requestId;
+
+  /** List the files in the order of delivery. */
+  readonly inputs: readonly Selected[];
+};
+
+const firstRun: Launched = {
+  ...target,
+  requestId: start.requestId,
+  inputs: [],
+};
+
+/** Name the run and the execution on the command line. */
+function executionArguments({ runId, executionId }: Pick<Launched, "runId" | "executionId">) {
+  return [...project, "--run", runId, "--execution", executionId];
+}
+
+/** Write one input as a start takes it. */
+function inputText({ reference, required }: Selected) {
+  const mode = required ? "required" : "optional";
+
+  return `${reference}:${mode}`;
+}
+
+/** Name one input with its flag. */
+function inputFlag(selected: Selected) {
+  return ["--input", inputText(selected)];
+}
+
+/** Leave the key out, because an absent list must not change the digest of the request. */
+function listedInputs({ inputs }: Launched) {
+  return inputs.length > 0
+    ? {
+        inputs: inputs.map(inputText),
+      }
+    : {};
+}
+
+/** Name the manifest entry that the plan shows for one input. */
+function manifestEntry({ digest, type, required }: Selected) {
+  return {
+    digest,
+    type,
+    required,
+  };
+}
+
+/** A run without inputs has a plan without the key. */
+function plannedInputs({ inputs }: Launched) {
+  return inputs.length > 0
+    ? {
+        inputs: inputs.map(manifestEntry),
+      }
+    : {};
+}
+
 /** Build execution arguments with the actor, request ID, ticket cursor, and digest. */
-function change(ticket: Ticket, actorId: string, request: string) {
+function change(ticket: Ticket, actorId: string, request: string, chosen: Launched = firstRun) {
   return [
-    ...execution,
+    ...executionArguments(chosen),
     "--actor",
     actorId,
     "--request",
@@ -273,7 +367,12 @@ function change(ticket: Ticket, actorId: string, request: string) {
 }
 
 /** Prepare Orca terminal commands for an actor at the supplied checkout path. */
-const terminal = Effect.fn(function* (root: string, path: string, actor: Actor) {
+const terminal = Effect.fn(function* (
+  root: string,
+  path: string,
+  actor: Actor,
+  chosen: Launched = firstRun,
+) {
   const runtime = yield* orca(root);
 
   const call = yield* orcaTerminal(runtime, path);
@@ -281,6 +380,8 @@ const terminal = Effect.fn(function* (root: string, path: string, actor: Actor) 
   const { server, actorId } = actor;
 
   const config = ["config", ...project, ...profile];
+
+  const execution = executionArguments(chosen);
 
   return {
     wrongRoot: call(server, config, "/wrong"),
@@ -292,10 +393,14 @@ const terminal = Effect.fn(function* (root: string, path: string, actor: Actor) 
       "--actor",
       actorId,
       "--request",
-      start.requestId,
+      chosen.requestId,
+      ...chosen.inputs.flatMap(inputFlag),
     ]),
     plan: call(server, ["plan", ...execution]),
     status: call(server, ["status", ...execution]),
+
+    /** Import a file that lies below the directory of the terminal. */
+    importFile: (file: string) => call(server, ["import", file, ...project]),
 
     /** Request project evidence through Orca using its owner ID and digest. */
     evidence: ({ ownerId, digest }: Reference) =>
@@ -303,7 +408,7 @@ const terminal = Effect.fn(function* (root: string, path: string, actor: Actor) 
 
     /** Request plan approval through Orca using the ticket and request ID. */
     decide: (ticket: Ticket, id: string) =>
-      call(server, ["decide", ...change(ticket, actorId, id), "--action", "approve"]),
+      call(server, ["decide", ...change(ticket, actorId, id, chosen), "--action", "approve"]),
 
     /** Request a pause or resume using the ticket and an action-specific request ID. */
     control: (
@@ -313,15 +418,23 @@ const terminal = Effect.fn(function* (root: string, path: string, actor: Actor) 
         /** The operator asks Orca to resume the paused execution. */
         | "resume",
       ticket: Ticket,
-    ) => call(server, [action, ...change(ticket, actorId, "REQUEST-" + action)]),
+    ) => call(server, [action, ...change(ticket, actorId, "REQUEST-" + action, chosen)]),
   };
 });
 
 /** Connect the actor through Orca or OpenCode at the selected workspace path. */
-const connect = Effect.fn(function* (app: App, root: string, path: string, actor: Actor) {
+const connect = Effect.fn(function* (
+  app: App,
+  root: string,
+  path: string,
+  actor: Actor,
+  chosen: Launched = firstRun,
+) {
   if (app === "Orca") {
-    return yield* terminal(root, path, actor);
+    return yield* terminal(root, path, actor, chosen);
   }
+
+  const run = Struct.pick(chosen, ["runId", "executionId"]);
 
   const scope = {
     projectId: owner.projectId,
@@ -333,12 +446,13 @@ const connect = Effect.fn(function* (app: App, root: string, path: string, actor
   return {
     profile: call("profile", selection),
     begin: call("start", {
-      ...target,
+      ...run,
       ...selection,
-      requestId: start.requestId,
+      requestId: chosen.requestId,
+      ...listedInputs(chosen),
     }),
-    plan: call("plan", target),
-    status: call("attach", target),
+    plan: call("plan", run),
+    status: call("attach", run),
 
     /** Request evidence from OpenCode using the supplied artifact reference. */
     evidence: (ref: Reference) => call("evidence", ref),
@@ -346,7 +460,7 @@ const connect = Effect.fn(function* (app: App, root: string, path: string, actor
     /** Submit approval through OpenCode with the ticket digest, expected version, and request ID. */
     decide: (ticket: Ticket, requestId: string) =>
       call("decide", {
-        ...target,
+        ...run,
         requestId,
         action: "approve",
         digest: ticket.digest,
@@ -356,10 +470,10 @@ const connect = Effect.fn(function* (app: App, root: string, path: string, actor
 });
 
 /** Start the guided execution, verify its settings and evidence, and return the plan. */
-const begin = Effect.fn(function* (env: Scenario, app: App) {
+const begin = Effect.fn(function* (env: Scenario, app: App, chosen: Launched = firstRun) {
   const { tree, operator, reference } = env;
 
-  const first = yield* connect(app, tree.root, tree.path, operator);
+  const first = yield* connect(app, tree.root, tree.path, operator, chosen);
 
   /** The guided profile specifies detailed responses, tracked checks, and up to two sequential attempts. */
   function expectInitialGuidedProfile(observed: unknown, expected: unknown) {
@@ -394,6 +508,7 @@ const begin = Effect.fn(function* (env: Scenario, app: App) {
       id: expect.stringMatching(/^[0-9a-f]{64}$/u),
     },
     pendingDecision: "accept-plan",
+    ...plannedInputs(chosen),
   });
 
   /** The operator receives the evidence reference and original bytes in Base64. */
@@ -518,14 +633,22 @@ const resume = Effect.fn(function* (env: Scenario, ready: Ticket) {
 });
 
 /** Return both dispatch tickets and pending work, or throw outside the observation phase. */
-const dispatch = Effect.fn(function* (env: Scenario, ready: Ticket, service: Service) {
+const dispatch = Effect.fn(function* (
+  env: Scenario,
+  ready: Ticket,
+  service: Service,
+  selects = false,
+) {
   const { guided } = env;
 
   const open = yield* stepGuided(guided, ready);
 
   const send = yield* stepGuided(guided, open);
 
-  const observe = yield* stepGuided(guided, send);
+  // A run with inputs first saves its selection and submits it in the following step.
+  const submit = selects ? yield* stepGuided(guided, send) : send;
+
+  const observe = yield* stepGuided(guided, submit);
 
   yield* Effect.promise(service.waitForRequest);
 
@@ -2956,6 +3079,710 @@ postgresSuite(
       /** A further client needs only the saved identities. */
       async function attachFromTerminal() {
         await database().runPromise(Effect.scoped(attachWithoutSecondWorker()));
+      },
+      180000,
+    );
+  },
+);
+
+/** Frame one PNG chunk with its length, name and CRC. */
+function pngChunk(name: string, data: Uint8Array) {
+  const body = Buffer.concat([Buffer.from(name), data]);
+
+  const frame = Buffer.alloc(body.length + 8);
+
+  frame.writeUInt32BE(data.length, 0);
+
+  body.copy(frame, 4);
+
+  frame.writeUInt32BE(crc32(body), body.length + 4);
+
+  return frame;
+}
+
+/** Build a one-pixel gray PNG with this brightness. */
+function grayPicture(shade: number) {
+  const header = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, shade]))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Hold a one-pixel gray JPEG that an encoder produced, because the service may decode a picture. */
+const grayPhoto = Buffer.from(
+  [
+    "/9j/4AAQSkZJRgABAQAASABIAAD/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL",
+    "/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRol",
+    "JicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm",
+    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9sAQwACAgICAgIDAgID",
+    "BQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/90ABAAB/9oACAEB",
+    "AAA/APyfr//Z",
+  ].join(""),
+  "base64",
+);
+
+/** Build a PDF with one empty page. */
+function onePageDocument() {
+  return Buffer.from(
+    [
+      "%PDF-1.7",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+      "2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj",
+      "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >> endobj",
+      "trailer << /Root 1 0 R >>",
+      "startxref",
+      "9",
+      "%%EOF",
+      "",
+    ].join("\n"),
+  );
+}
+
+/** Describe one synthetic file that a test drops into a directory. */
+type Dropped = {
+  /** Name the file below the directory of the terminal. */
+  readonly file: string;
+
+  /** Supply its content. */
+  readonly bytes: Buffer;
+
+  /** State the media type that its extension claims. */
+  readonly type: string;
+};
+
+/** Name the required input that an import of this file by the operator gives. */
+function importedInput({ bytes, type }: Dropped): Selected {
+  const digest = sha256(bytes);
+
+  return {
+    reference: `${owner.actorId}/${digest}`,
+    digest,
+    type,
+    required: true,
+  };
+}
+
+/** The command line prints the reference of exactly these bytes and no path. */
+function expectImportReply(observed: unknown, { reference, type }: Selected, size: number) {
+  expect(observed).toEqual({
+    reference,
+    type,
+    size,
+  });
+}
+
+/** Write each file below the directory and import it in one terminal that stands there. */
+const importFiles = Effect.fn(function* (
+  root: string,
+  path: string,
+  actor: Actor,
+  files: readonly Dropped[],
+) {
+  const session = yield* terminal(root, path, actor);
+
+  const inputs: Selected[] = [];
+
+  for (const dropped of files) {
+    const location = join(path, dropped.file);
+
+    mkdirSync(dirname(location), {
+      recursive: true,
+    });
+
+    writeFileSync(location, dropped.bytes);
+
+    const input = importedInput(dropped);
+
+    expectImportReply(yield* session.importFile(dropped.file), input, dropped.bytes.length);
+
+    inputs.push(input);
+  }
+
+  return inputs;
+});
+
+/** Count the stored artifacts with this content. */
+const storedCopies = Effect.fn(function* (digest: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql`select digest from tessera_artifacts where digest=${digest}`;
+
+  return rows.length;
+});
+
+/** The store holds the content this many times. */
+function expectStoredCopies(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** Import from the worktree while the root of the server holds other bytes under the same name. */
+const importFromWorktreeOnly = Effect.fn(function* (service: Service) {
+  const env = yield* setup(service, "external");
+
+  const file = "inputs/sample.png";
+
+  const decoy = grayPicture(200);
+
+  const own = grayPicture(40);
+
+  mkdirSync(join(env.tree.root, "inputs"));
+
+  writeFileSync(join(env.tree.root, file), decoy);
+
+  yield* importFiles(env.tree.root, env.tree.path, env.operator, [
+    {
+      file,
+      bytes: own,
+      type: "image/png",
+    },
+  ]);
+
+  expectStoredCopies(yield* storedCopies(sha256(own)), 1);
+
+  expectStoredCopies(yield* storedCopies(sha256(decoy)), 0);
+});
+
+/** Keep the loopback provider of the fixture configuration as it is. */
+const fixtureProvider = S.Struct({
+  /** Hold the only provider of the fixture. */
+  providers: S.Struct({
+    /** Keep every field of the loopback provider. */
+    probe: S.Record(S.String, S.Unknown),
+  }),
+});
+
+/** Declare that the fixture model takes pictures and documents. */
+function mediaSetup(home: string, directory: string, model: object) {
+  const { providers } = S.decodeUnknownSync(fixtureProvider)(model);
+
+  return configureModel(home, directory, {
+    model: "probe/fixture",
+    providers: {
+      probe: {
+        ...providers.probe,
+        models: {
+          fixture: {
+            modelID: "fixture",
+            capabilities: {
+              tools: true,
+              input: ["text", "image", "pdf"],
+              output: ["text"],
+            },
+            limit: {
+              context: 200_000,
+              output: 4_000,
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+/** Answer every model request with plain text and keep its body. */
+function modelRecorder() {
+  const bodies: string[] = [];
+
+  /** Keep the body and call no tool. */
+  function respond(body: string) {
+    bodies.push(body);
+
+    return undefined;
+  }
+
+  const scenario: ModelScenario = {
+    setup: mediaSetup,
+    respond,
+  };
+
+  /** Return the body of the latest request. */
+  function latest() {
+    return bodies.at(-1) ?? "null";
+  }
+
+  return {
+    scenario,
+    latest,
+  };
+}
+
+/** Receive the messages of a model request. */
+const modelRequest = S.Struct({
+  /** Hold the messages in their order. */
+  messages: S.Array(
+    S.Struct({
+      /** Name the author. */
+      role: S.String,
+
+      /** Hold one string or a list of parts. */
+      content: S.optionalKey(S.Unknown),
+    }),
+  ),
+});
+
+/** Read the content of the last user message that the model received. */
+function promptContent(body: string) {
+  const { messages } = S.decodeUnknownSync(modelRequest)(JSON.parse(body));
+
+  /** Tell a message of the user from the others. */
+  function isUserMessage({ role }: (typeof messages)[number]) {
+    return role === "user";
+  }
+
+  return messages.filter(isUserMessage).at(-1)?.content;
+}
+
+/** Name the part that the model receives for the file at this position. */
+function modelPart({ bytes, type }: Dropped, index: number) {
+  const url = `data:${type};base64,${bytes.toString("base64")}`;
+
+  if (type === "application/pdf") {
+    return {
+      type: "file",
+      file: {
+        file_data: url,
+        filename: `input-${index + 1}.pdf`,
+      },
+    };
+  }
+
+  return {
+    type: "image_url",
+    image_url: {
+      url,
+    },
+  };
+}
+
+/** The model receives the unchanged text first and then exactly the files in their order. */
+function expectTextThenFiles(observed: unknown, files: readonly Dropped[]) {
+  expect(observed).toEqual([
+    {
+      type: "text",
+      text: initial.plan,
+    },
+    ...files.map(modelPart),
+  ]);
+}
+
+const secondRun: Launched = {
+  ...Struct.pick(
+    S.decodeUnknownSync(Start)({
+      ...initial.command,
+      runId: start.runId + "-again",
+      executionId: start.executionId + "-again",
+      requestId: start.requestId + "-again",
+    }),
+    ["runId", "executionId", "requestId"],
+  ),
+  inputs: [],
+};
+
+/** Approve the plan of one run through the approver's client and release that client. */
+function approveRun(env: Scenario, app: App, chosen: Launched, shown: Ticket) {
+  /** Decide as the approver. */
+  function* decideOnce() {
+    const lead = yield* connect(app, env.tree.root, env.tree.path, env.approver, chosen);
+
+    return receipt(yield* lead.decide(shown, chosen.requestId + "-approve")).ticket;
+  }
+
+  return Effect.scoped(Effect.gen(decideOnce));
+}
+
+/** The prompt is observed through the outcome of its session, not by a count of model calls. */
+function awaitNoRequest() {
+  return Promise.resolve();
+}
+
+/** Approve a started run, submit its prompt with the inputs and wait for the session to end. */
+const deliverInputs = Effect.fn(function* (
+  env: Scenario,
+  app: App,
+  chosen: Launched,
+  shown: Ticket,
+  service: Service,
+) {
+  const ready = yield* approveRun(env, app, chosen, shown);
+
+  const submitted = {
+    ...service,
+    waitForRequest: awaitNoRequest,
+  };
+
+  const pending = yield* dispatch(env, ready, submitted, true);
+
+  yield* completedSession(env.guided, yield* readGuided(env.guided, pending.observe));
+
+  return pending;
+});
+
+/** Import two pictures and a document in one terminal and start a run with them in each client. */
+const startWithBothClients = Effect.fn(function* (
+  service: Service,
+  model: ReturnType<typeof modelRecorder>,
+) {
+  const env = yield* setup(service, "managed");
+
+  const files: readonly Dropped[] = [
+    {
+      file: "inputs/sample.png",
+      bytes: grayPicture(40),
+      type: "image/png",
+    },
+    {
+      file: "inputs/sample.jpg",
+      bytes: grayPhoto,
+      type: "image/jpeg",
+    },
+    {
+      file: "inputs/sample.pdf",
+      bytes: onePageDocument(),
+      type: "application/pdf",
+    },
+  ];
+
+  const inputs = yield* Effect.scoped(
+    importFiles(env.tree.root, env.tree.path, env.operator, files),
+  );
+
+  // Only Tessera holds the bytes now, and the checkout is clean for the managed worktree.
+  rmSync(join(env.tree.path, "inputs"), {
+    recursive: true,
+  });
+
+  const clients: readonly (readonly [App, Launched])[] = [
+    ["Orca", firstRun],
+    ["OpenCode", secondRun],
+  ];
+
+  for (const [app, run] of clients) {
+    const chosen = {
+      ...run,
+      inputs,
+    };
+
+    // The plan of either client has to equal the one manifest of the import.
+    const view = yield* Effect.scoped(begin(env, app, chosen));
+
+    yield* deliverInputs(env, app, chosen, view.ticket, service);
+
+    expectTextThenFiles(promptContent(model.latest()), files);
+  }
+
+  expectServiceCount(service.calls(), 2);
+});
+
+/** Opening the writing end without waiting fails as long as nobody has the pipe open to read. */
+function expectNoReader(pipe: string) {
+  /** Open the writing end. */
+  function openWriter() {
+    return openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK);
+  }
+
+  expect(openWriter).toThrow("ENXIO");
+}
+
+/** The text is the whole prompt. The service may write a lone text as a string or as one part. */
+function expectTextAlone(observed: unknown, text: string) {
+  const onlyPart = [
+    {
+      type: "text",
+      text,
+    },
+  ];
+
+  expect([text, onlyPart]).toContainEqual(observed);
+}
+
+/**
+ * Start a run whose text names a picture by its absolute path. A start has no separate field for a
+ * correction, so the path stands in the plan, which is the caller's text that reaches the model.
+ */
+const keepDroppedPathAsText = Effect.fn(function* (
+  service: Service,
+  model: ReturnType<typeof modelRecorder>,
+) {
+  // A read of this pipe would wait for a writer, which never comes.
+  const pipe = join(dirname(service.options.directory), "dropped.png");
+
+  execFileSync("mkfifo", [pipe]);
+
+  const text = `Correct the layout shown in ${pipe}`;
+
+  const env = yield* setup(service, "external", text);
+
+  const session = yield* terminal(env.tree.root, env.tree.path, env.operator);
+
+  const { ticket } = receipt(yield* session.begin);
+
+  const ready = yield* approveRun(env, "Orca", firstRun, ticket);
+
+  const pending = yield* dispatch(env, ready, service);
+
+  yield* completedSession(env.guided, yield* readGuided(env.guided, pending.observe));
+
+  expectTextAlone(promptContent(model.latest()), text);
+
+  expectNoReader(pipe);
+});
+
+/** The plugin names the way to supply a file and repeats nothing about the attached one. */
+function expectRefusedAttachment(observed: unknown) {
+  expect(observed).toEqual({
+    error: "invalid",
+    reason:
+      "Attached files are not sent. Store each file with `tessera import` in a terminal and start with its reference in `inputs`.",
+  });
+}
+
+/** No start reached the journal. */
+function expectNoRun(observed: number) {
+  expect(observed).toBe(0);
+}
+
+/** Count the guided runs. */
+const guidedRuns = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const rows = yield* sql`select run_id from tessera_guided`;
+
+  return rows.length;
+});
+
+/** Attach a picture to the start command of the plugin. */
+const refuseAttachedFile = Effect.fn(function* (service: Service) {
+  const env = yield* setup(service, "external");
+
+  const file = join(env.tree.path, "attached.png");
+
+  writeFileSync(file, grayPicture(40));
+
+  const scope = {
+    projectId: owner.projectId,
+    actorId: env.operator.actorId,
+  };
+
+  const plugin = yield* openCode(env.operator.server, scope, env.tree.path);
+
+  const command = {
+    ...target,
+    ...selection,
+    requestId: start.requestId,
+  };
+
+  const attached = [
+    {
+      uri: pathToFileURL(file).href,
+    },
+  ];
+
+  expectRefusedAttachment(yield* plugin.call("start", command, attached));
+
+  expectNoRun(yield* guidedRuns);
+
+  expectServiceCount(service.calls(), 0);
+});
+
+/** A client reads exactly this reply. */
+function expectReply(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Name the status of a submitted run whose one file was sent. */
+function sentStatus(ticket: Ticket, { bytes, type }: Dropped) {
+  return {
+    ticket,
+    phase: "observe",
+    evidence: null,
+    inputs: {
+      sent: [
+        {
+          digest: sha256(bytes),
+          type,
+        },
+      ],
+      omitted: [],
+      missing: [],
+    },
+  };
+}
+
+/** Start and submit a run while one terminal client is attached, and keep what that client read. */
+const submitFromTerminal = Effect.fn(function* (env: Scenario, service: Service, picture: Dropped) {
+  const inputs = yield* importFiles(env.tree.root, env.tree.path, env.operator, [picture]);
+
+  // Only Tessera holds the bytes now, and the checkout is clean for the managed worktree.
+  rmSync(join(env.tree.path, picture.file));
+
+  const chosen = {
+    ...firstRun,
+    inputs,
+  };
+
+  const client = yield* connect("Orca", env.tree.root, env.tree.path, env.operator, chosen);
+
+  const view = yield* Effect.scoped(begin(env, "Orca", chosen));
+
+  const pending = yield* deliverInputs(env, "Orca", chosen, view.ticket, service);
+
+  const plan = yield* client.plan;
+
+  expectReply(plan, {
+    ...view,
+    ticket: pending.observe,
+    pendingDecision: null,
+  });
+
+  const status = yield* client.status;
+
+  expectReply(status, sentStatus(pending.observe, picture));
+
+  const operations = yield* operation;
+
+  expectSingleSubmittedOperation(operations, submittedOperation(pending.work));
+
+  return {
+    chosen,
+    plan,
+    status,
+    operations,
+  };
+});
+
+/** Attach the plugin and compare what it reads with what the terminal client read. */
+const attachFromPlugin = Effect.fn(function* (
+  env: Scenario,
+  first: Effect.Success<ReturnType<typeof submitFromTerminal>>,
+) {
+  const other = yield* connect(
+    "OpenCode",
+    env.tree.root,
+    env.tree.path,
+    env.operator,
+    first.chosen,
+  );
+
+  expectReply(yield* other.plan, first.plan);
+
+  // The attachment nests the status beside one progress frame.
+  expectObservationStatus(yield* other.status, {
+    status: first.status,
+  });
+});
+
+/** Disconnect the first client, replace its source file and attach the other client. */
+const keepSubmissionAcrossClients = Effect.fn(function* (
+  service: Service,
+  model: ReturnType<typeof modelRecorder>,
+) {
+  const env = yield* setup(service, "managed");
+
+  const picture: Dropped = {
+    file: "inputs/sample.png",
+    bytes: grayPicture(40),
+    type: "image/png",
+  };
+
+  // The scope releases the first client before the source is replaced.
+  const first = yield* Effect.scoped(submitFromTerminal(env, service, picture));
+
+  writeFileSync(join(env.tree.path, picture.file), grayPicture(200));
+
+  yield* Effect.scoped(attachFromPlugin(env, first));
+
+  expectUnchangedOperation(yield* operation, first.operations);
+
+  expectTextThenFiles(promptContent(model.latest()), [picture]);
+
+  expectServiceCount(service.prompts(), 1);
+
+  expectServiceCount(service.calls(), 1);
+});
+
+postgresSuite(
+  "inputs of both clients",
+  /** A file imported in a terminal reaches the model alike through both clients. */
+  function deliverImportedInputs({ database }) {
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "import the file of the terminal's directory and not that of the server's root",
+      /** A relative name is resolved where the person stands. */
+      async function importOwnFile() {
+        await fixture(
+          /** Import in a worktree that differs from the root of the server. */
+          async function importBesideDecoy(service) {
+            await database().runPromise(Effect.scoped(importFromWorktreeOnly(service)));
+          },
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "give the model the imported bytes in order whichever client starts",
+      /** The reference of a terminal import serves the command line and the plugin alike. */
+      async function startFromEitherClient() {
+        const model = modelRecorder();
+
+        await fixture(
+          /** Run the same list twice on one service. */
+          async function deliverTwice(service) {
+            await database().runPromise(Effect.scoped(startWithBothClients(service, model)));
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "leave a dropped path as text and open nothing there",
+      /** Only an imported reference makes a file part of a prompt. */
+      async function keepPathAsText() {
+        const model = modelRecorder();
+
+        await fixture(
+          /** Name a pipe in the text of the run. */
+          async function namePipeInText(service) {
+            await database().runPromise(Effect.scoped(keepDroppedPathAsText(service, model)));
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "refuse a file attached in the plugin and start nothing",
+      /** The plugin names the import instead of sending the text without its file. */
+      async function refuseAttachment() {
+        await fixture(
+          /** Attach a file to a start. */
+          async function attachToStart(service) {
+            await database().runPromise(Effect.scoped(refuseAttachedFile(service)));
+          },
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "show another client the submission of the first files after the source changed",
+      /** A submitted run is read from the store, not from the terminal that started it. */
+      async function attachAfterDisconnect() {
+        const model = modelRecorder();
+
+        await fixture(
+          /** Submit from a terminal and attach from the plugin. */
+          async function switchClients(service) {
+            await database().runPromise(Effect.scoped(keepSubmissionAcrossClients(service, model)));
+          },
+          model.scenario,
+        );
       },
       180000,
     );

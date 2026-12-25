@@ -169,3 +169,27 @@ it(
     expectDigest(digest, sha256('{"a":true,"b":null,"d":false,"e":0,"f":""}'));
   },
 );
+
+it(
+  "keeps the order and the elements of a command list",
+  /** Object keys are sorted, while list elements keep their order, so two orders differ. */
+  function verifyListOrder() {
+    const forward = commandDigest({
+      requestId: "request-1",
+      inputs: ["b", "a", "b"],
+    });
+
+    const reversed = commandDigest({
+      inputs: ["a", "b", "b"],
+      requestId: "request-1",
+    });
+
+    expectDigests(
+      [forward, reversed],
+      [
+        sha256('{"inputs":["b","a","b"],"requestId":"request-1"}'),
+        sha256('{"inputs":["a","b","b"],"requestId":"request-1"}'),
+      ],
+    );
+  },
+);

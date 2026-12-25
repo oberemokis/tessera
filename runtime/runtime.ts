@@ -1,4 +1,5 @@
 import { Context, Data, Effect, Schema as S, type Scope } from "effect";
+import type { InputType, Part } from "../core/input.ts";
 import {
   AttemptId,
   Command,
@@ -152,18 +153,73 @@ export type SubmissionGuard = Effect.Effect<boolean, RuntimeFailure, Scope.Scope
 /** A runtime call yields a value or signals a runtime failure. */
 type Call<A> = Effect.Effect<A, RuntimeFailure>;
 
+/** One image or document with its content, ready to be sent. */
+export type InputPart = {
+  /** Identify the bytes by their lowercase SHA-256 digest. The adapter refuses other bytes. */
+  readonly digest: string;
+
+  /** Name the media type of the bytes. */
+  readonly type: InputType;
+
+  /** Supply the content exactly as the model has to receive it. */
+  readonly bytes: Uint8Array;
+};
+
+/** What the selected route declares about its model. */
+export type Media = {
+  /** List the media types that the model takes. The list is empty for a model of text alone. */
+  readonly types: readonly string[];
+
+  /** Supply the context window in tokens. */
+  readonly context: number;
+
+  /** Supply the most tokens that one answer can have. */
+  readonly output: number;
+};
+
+/**
+ * Judge whether a route takes every input of a submission.
+ * @param media Declaration of the route. A route without one takes no inputs.
+ * @param inputs Inputs of the submission in any order.
+ * @returns True if the route lists the type of each input, and always without inputs.
+ */
+export function takesInputs(media: Media | undefined, inputs: readonly Pick<Part, "type">[]) {
+  /** The route lists the type of this input. */
+  function isTaken({ type }: Pick<Part, "type">) {
+    return media?.types.includes(type) ?? false;
+  }
+
+  return inputs.every(isTaken);
+}
+
 /** Supply a target and its external session identifier. */
-type Work = {
+type SessionWork = {
   /** Supply the target identifying the operation, workspace, and snapshot. */
   readonly target: Target;
   /** Supply the opaque session identifier from the external service. */
   readonly session: string;
 };
 
-/** Supply a target, session, payload, actual ceilings, and enabled capabilities. */
-type Submission = Work & {
+/** Supply submitted work, with the inputs that its prompt had. */
+type Work = SessionWork & {
+  /**
+   * List the inputs that the prompt was sent with, in their order. A completed attempt whose
+   * session kept other ones is reported as failed. Without the key, or with an empty list, the
+   * adapter does not judge inputs.
+   */
+  readonly inputs?: readonly Part[];
+};
+
+/** Supply a target, session, payload, inputs, actual ceilings, and enabled capabilities. */
+type Submission = SessionWork & {
   /** Supply the text payload for the authorized operation. */
   readonly payload: string;
+
+  /**
+   * Supply the inputs in the order of delivery. Only an adapter that reports media takes them. An
+   * absent key and an empty list both mean that the prompt is text alone.
+   */
+  readonly inputs?: readonly InputPart[];
 
   /** Specify the actual resource ceilings the adapter must enforce. */
   readonly hard: typeof Hard.Type;
@@ -230,6 +286,17 @@ export class Dispatch extends Context.Service<
   {
     /** Submit authorized work with enforceable ceilings; acceptance does not establish completion. */
     readonly submit: (request: Submission) => Call<void>;
+
+    /**
+     * Report what the selected model takes, without creating a session or submitting work.
+     * An adapter without this method takes no inputs.
+     */
+    readonly media?: (target: Target) => Call<
+      /** Receive the declared input types and limits of the model. */
+      | Media
+      /** The service does not list the model, so nothing proves that it takes any input. */
+      | undefined
+    >;
   }
 >()("tessera/Dispatch") {}
 

@@ -1,6 +1,7 @@
 import { Context, type Effect, Schema as S, type Stream } from "effect";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { HostState } from "../core/host-operation.ts";
+import { Delivery, InputReferences, InputType, ManifestEntry } from "../core/input.ts";
 import { RepositoryAlias } from "../core/repository.ts";
 import { Command, OperationId } from "../core/vocabulary.ts";
 import type { ProgressFrame, RunKey, Snapshot } from "../events/progress.ts";
@@ -76,6 +77,11 @@ export const Start = S.Struct({
    * repeated request returns the first receipt even if the issue was edited since.
    */
   issue: S.optionalKey(IssueReference),
+  /**
+   * Optionally list the imported files for the stages, each as `<ownerId>/<sha256>:required` or
+   * `<ownerId>/<sha256>:optional`. Their order is the order of delivery.
+   */
+  inputs: S.optionalKey(InputReferences),
 });
 
 /** A control or decision targets a specific version of a specific plan. */
@@ -140,7 +146,10 @@ function progressPhases() {
   return Progress.members.map(progressPhaseTag);
 }
 
-/** Only release the phase and the published evidence reference, never a runtime session or path. */
+/**
+ * Only release the phase, the published evidence reference and the selected inputs, never a runtime
+ * session or path.
+ */
 export const Status = S.Struct({
   /** Receive the ticket associated with the reported execution status. */
   ticket: Ticket,
@@ -158,6 +167,12 @@ export const Status = S.Struct({
       digest,
     }),
   ),
+
+  /**
+   * Receive which inputs the current attempt sends, leaves out or misses. The field is absent for a
+   * run without inputs, before the first selection and after a failure or a cancellation.
+   */
+  inputs: S.optionalKey(Delivery),
 });
 
 /** Configuration inspection and start use the same trusted task resolver. */
@@ -216,6 +231,18 @@ const PlanIssue = S.Struct({
   ready: S.Boolean,
 });
 
+/** Show one frozen input to the approver, without its owner and its size. */
+const PlanInput = S.Struct({
+  /** Receive the digest of the content. */
+  digest: ManifestEntry.fields.digest,
+
+  /** Receive the media type that the inspection found. */
+  type: InputType,
+
+  /** Learn whether a stage must not run without this input. */
+  required: ManifestEntry.fields.required,
+});
+
 /** A single committed review view; never resolve live task settings on reattachment. */
 export const Plan = S.Struct({
   /** Receive the execution ticket for the committed plan under review. */
@@ -268,6 +295,9 @@ export const Plan = S.Struct({
   /** Learn whether the plan awaits acceptance, with null indicating no pending decision. */
   pendingDecision: S.NullOr(S.Literal("accept-plan")),
 
+  /** Receive the frozen inputs in the order of delivery. A run without any has no such field. */
+  inputs: S.optionalKey(S.Array(PlanInput)),
+
   /**
    * Receive the captured issue behind the plan. A run that started without one has no such field.
    * The host confirms only the access of the reader, so the content there can be newer.
@@ -290,6 +320,47 @@ export const Artifact = S.Struct({
   ownerId: actorId,
   /** Supply the artifact's content digest, which alone grants no access. */
   digest,
+});
+
+/** Describe a file before its import. The host supplies the owner. */
+export const InputSelection = S.Struct({
+  /** Supply the project that receives the file, using at most 128 characters. */
+  projectId,
+
+  /** Claim the media type of the file. The import refuses bytes of another type. */
+  type: InputType,
+});
+
+/** Name an imported file, so that a start can refer to it. */
+export const ImportedInput = S.Struct({
+  /** Receive the actor who owns the file, limited to 128 characters. */
+  ownerId: actorId,
+
+  /** Receive the digest of the content. */
+  digest,
+
+  /** Receive the media type that the inspection found. */
+  type: InputType,
+
+  /** Receive the number of bytes. */
+  size: ManifestEntry.fields.size,
+});
+
+/** Tell why a file cannot become an input. Nothing was stored. */
+export const InputRefusal = S.Struct({
+  /** Receive the first problem of the file, without any part of its content. */
+  input: S.Literals([
+    /** The bytes do not start like the claimed type. */
+    "Type",
+    /** The file is larger than its type allows. */
+    "Size",
+    /** The picture is wider or higher than a side may be. */
+    "Pixels",
+    /** The document names an encryption entry. */
+    "Encrypted",
+    /** The structure is incomplete or contradicts itself. */
+    "Damaged",
+  ]),
 });
 
 /** Select the runs that started from one issue. */
@@ -728,7 +799,7 @@ export const CiState = S.Struct({
 
 /** Safe failures shared by transports. Internal errors never carry diagnostic details here. */
 export const Conflict = S.TaggedStruct("Conflict", {
-  /** Distinguish request reuse, a conflict with the execution state and an unsettled issue. */
+  /** Distinguish request reuse, the execution state, an unsettled issue and oversized inputs. */
   reason: S.Literals([
     /** The request identifier conflicts with a previous command. */
     "request",
@@ -739,6 +810,8 @@ export const Conflict = S.TaggedStruct("Conflict", {
      * needs a new review. Nothing was stored, so the same request can be sent again.
      */
     "source",
+    /** The listed inputs are too large together. Nothing was stored. */
+    "inputs",
   ]),
 });
 
@@ -754,12 +827,25 @@ export type Failure = {
     | "Missing";
 };
 
-/** Commands can report standard service failures or a conflict with one of three reasons. */
+/** Commands can report standard service failures or a conflict with its reason. */
 export type CommandFailure =
   /** The command reports access denial, unavailability, or a missing resource. */
   | Failure
-  /** The command conflicts with an earlier request, the execution state, or the run's issue. */
+  /** The command conflicts with an earlier request, the run, its issue, or the input limit. */
   | typeof Conflict.Type;
+
+/** An import can report standard service failures or the problem of the file. */
+export type ImportFailure =
+  /** The import reports access denial or unavailability. */
+  | Failure
+  /** The inspection refused the file. */
+  | typeof InputRefusal.Type;
+
+/** Supply one file together with its project and its claimed type. */
+export type InputFile = typeof InputSelection.Type & {
+  /** Supply the untrusted content. */
+  readonly bytes: Uint8Array;
+};
 
 /** Supply input and receive an effect with typed output and standard failures by default. */
 type Operation<Input, Output, E = Failure> = (input: Input) => Effect.Effect<Output, E>;
@@ -818,6 +904,9 @@ export class Operations extends Context.Service<
 
     /** Read the CI operations of a run and the actions of one repository. */
     ciState: Operation<typeof CiSelection.Type, typeof CiState.Type>;
+
+    /** Store one file for later starts. The same bytes keep their reference. */
+    importInput: Operation<InputFile, typeof ImportedInput.Type, ImportFailure>;
 
     /** Supply project, owner, and digest to retrieve artifact bytes subject to authorization. */
     artifact: Operation<typeof Artifact.Type, Uint8Array>;
