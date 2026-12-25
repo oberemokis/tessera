@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "055171f393045344b757148162a4f3ffdcc6edbcb51f03568d1c4fbfea7f473a",
+  "contract_sha256": "eba717c652587d3dc2bda8d3410c7af51f0190fd2adea87794addc5e40bf298a",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1513,6 +1513,18 @@
       "source_depends_on": ["G-08"]
     },
     {
+      "id": "G-24",
+      "title": "Close the open findings about approved host writes before the first route is enabled",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-10", "G-11", "G-12", "G-14"],
+      "number": 104,
+      "url": "https://github.com/oberemokis/tessera/issues/104",
+      "parent_id": null,
+      "acceptance_ids": ["G-24:AC-01", "G-24:AC-02", "G-24:AC-03", "G-24:AC-04", "G-24:AC-05"],
+      "source_depends_on": ["G-10", "G-11", "G-12", "G-14"]
+    },
+    {
       "id": "E-13",
       "title": "Harden restricted stages before a production route uses them",
       "area": "E",
@@ -1534,6 +1546,18 @@
         "E-13:AC-10"
       ],
       "source_depends_on": ["E-09"]
+    },
+    {
+      "id": "E-14",
+      "title": "Stop every known child session and keep a proven end",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-10"],
+      "number": 105,
+      "url": "https://github.com/oberemokis/tessera/issues/105",
+      "parent_id": null,
+      "acceptance_ids": ["E-14:AC-01", "E-14:AC-02", "E-14:AC-03", "E-14:AC-04"],
+      "source_depends_on": ["E-10"]
     },
     {
       "id": "A-12",

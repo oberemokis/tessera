@@ -9947,6 +9947,86 @@
       "area": "G"
     },
     {
+      "id": "G-24",
+      "title": "Close the open findings about approved host writes before the first route is enabled",
+      "depends_on": ["G-10", "G-11", "G-12", "G-14"],
+      "role": "implementer",
+      "problem": "The last security review of G-10 found no way to an unapproved remote change while the object store of the project is intact. Four gaps matter once a route is enabled. A recorded decision for a publication covers a whole installation, so a repository or an account that is added later inherits it. The checks of the history and the paths trust the objects of the project. A receipt is returned without a last check of the read access. The accepted run is not compared with the run of the request. The comments of G-12 and the workflow starts of G-14 had no independent security review, and neither had the last correction of G-11, because the owner decided on 2026-12-25 not to wait for further reviews.",
+      "goal": "Let a recorded decision cover exactly one repository and one account, check the history on objects whose content was verified, and return a receipt only to a caller who may still read both sides. Have every kind of approved write reviewed independently before a route uses it.",
+      "rationale": "No product route is enabled yet. The decisions of the owner about a route depend on what one entry covers.",
+      "outputs": [
+        "workspace/publication.ts",
+        "workspace/publication.test.ts",
+        "workspace/README.md",
+        "orchestration/publication.ts",
+        "orchestration/publication.test.ts",
+        "orchestration/README.md",
+        "publication.test.ts",
+        "docs/git-hosting.md",
+        "orchestration/review-request.ts",
+        "orchestration/host-feedback.ts",
+        "review-request.test.ts",
+        "host-feedback.test.ts",
+        "docs/reports.json#/G-24"
+      ],
+      "acceptance": [
+        "Record a decision for one project, repository and account. Refuse a second repository of the same installation and a changed account as disabled, without a request to the host and without using up the approval. Publish the recorded pair as the control.",
+        "Replace a commit in the object store of the project before the checks and put it back before the push. Send nothing and keep the branch. Publish an untouched history of the same shape.",
+        "End the read access to each side during the last look at the branch, and during the last look at a review request and at a comment. Withhold the receipt, record the denial and keep the stored outcome.",
+        "Ask to publish under another run than the one that accepted the commit. Refuse it as unaccepted without a stored operation.",
+        "Have the delivery of approved writes, the review requests, the comments and the workflow starts reviewed independently on one revision of the main branch. Resolve each finding or record the decision of the owner about it. No route is enabled before that."
+      ],
+      "acceptance_ids": ["G-24:AC-01", "G-24:AC-02", "G-24:AC-03", "G-24:AC-04", "G-24:AC-05"],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and the controlled Git and API servers of G-09, G-10 and G-11 with synthetic accounts and repositories."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The route of a publication is looked up by the name of the installation alone. The route of a review in G-11 names the project, the repository and the account.",
+          "source_ref": "orchestration/publication.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The staging repository reads the objects of the project as alternates, and Git does not hash a loose object again when it walks the history.",
+          "source_ref": "workspace/publication.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        }
+      ],
+      "assumptions": [
+        "A local transfer of the needed objects into the staging repository hashes them again. Prove it with the replaced commit of the second criterion."
+      ],
+      "unknowns": [
+        {
+          "question": "Can the host tell reliably that an account cannot bypass the protection of a branch?",
+          "blocks": "Checking the condition of a route instead of recording it.",
+          "resolution": "Read the current documentation of the host. Until then the recorded decision states the condition."
+        }
+      ],
+      "constraints": [
+        "Keep the reasons, the receipts and the order of the checks of G-10 and G-11 for every other case. Enable no route.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A live GitLab route, a check of the content for secrets, changes to branch protection and an enabled product route."
+      ],
+      "context_refs": [
+        "orchestration/publication.ts",
+        "workspace/publication.ts",
+        "workspace/README.md",
+        "policies/host-write.ts"
+      ],
+      "review_focus": "Try to use a recorded decision for another repository or account, to hide a commit from the checks and to read a receipt after the access ended.",
+      "verification_refs": ["docs/specs/security.json#/verification/1"],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
       "id": "E-13",
       "title": "Harden restricted stages before a production route uses them",
       "depends_on": ["E-09"],
@@ -10097,6 +10177,85 @@
       ],
       "review_focus": "Look for a difference between the approved stage and the running service that no gate reports, and for a credential that reaches a process without being named.",
       "verification_refs": ["docs/specs/security.json#/verification/5"],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "E"
+    },
+    {
+      "id": "E-14",
+      "title": "Stop every known child session and keep a proven end",
+      "depends_on": ["E-10"],
+      "role": "implementer",
+      "problem": "The last security review of E-10 left three medium findings and one low one. A cancellation reaches no child session if one of them cannot be placed or if a stage has more than 256. The harness does not pass an interruption on while the stage is unknown. A session without a recorded start can look finished although its last call was still running. A parallel cancellation can overwrite a proven end.",
+      "goal": "Send a stop to every session that is known to belong to the attempt, whatever else is unclear, and keep a proven end.",
+      "rationale": "The owner decided on 2026-12-25 to publish the code of E-10 with these findings open. They cost control over running work, not the lease, because the lease stays held in every case but the third.",
+      "outputs": [
+        "runtime/opencode-background.ts",
+        "runtime/opencode-background.test.ts",
+        "runtime/opencode-stop.ts",
+        "runtime/opencode-stop.test.ts",
+        "runtime/opencode-work.ts",
+        "runtime/opencode-work.test.ts",
+        "runtime/work-store.ts",
+        "runtime/work-store.test.ts",
+        "runtime/opencode.ts",
+        "orchestration/harness.ts",
+        "harness.test.ts",
+        "runtime/README.md",
+        "docs/reports.json#/E-14"
+      ],
+      "acceptance": [
+        "Cancel an attempt with 257 child sessions, and separately one with a child in another directory. Every session that was placed gets one interruption. The result stays unknown until the whole tree is seen at rest, and the lease stays held.",
+        "Request an interruption through the harness while the attempt is unknown because a child started a child. One cancellation is saved and the stop requests are sent. A denied caller sends nothing, and a request during a running cancellation keeps its present answer.",
+        "Interrupt a session without a recorded start between the read of its history and the read of its activity. The attempt does not advance while its last call has no proven end. An empty session that was never prompted still holds nothing back.",
+        "Save every end of an attempt from one client while another client that observed unfinished work cancels it. The attempt stays completed, and the second client learns that the cancellation came too late."
+      ],
+      "acceptance_ids": ["E-14:AC-01", "E-14:AC-02", "E-14:AC-03", "E-14:AC-04"],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and OpenCode 2.5.1 with a local model endpoint."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "The search for child sessions fails as a whole at more than 256 sessions or at one session in another directory, and the stop then knows only the prompted session.",
+          "source_ref": "runtime/opencode-background.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The harness reconciles before it interrupts and ends at an unknown attempt, so the adapter never receives the interruption.",
+          "source_ref": "orchestration/harness.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        }
+      ],
+      "assumptions": [
+        "The present order of the checks in the harness has no other caller that relies on an unknown attempt being refused before an interruption."
+      ],
+      "unknowns": [
+        {
+          "question": "Does an interrupted call that waits for a child return an answer to its parent?",
+          "blocks": "Holding an attempt back until each rest of an unrecorded session has its answer.",
+          "resolution": "Observe it on a real service first, because the rule could block a stage for good."
+        }
+      ],
+      "constraints": [
+        "Keep the decisions of E-10 for every other case, and never release a lease on an incomplete view.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "Limits of time, cost and depth for child sessions, which belong to E-10, limits for processes that a command detached, and a product route for Orca workers."
+      ],
+      "context_refs": [
+        "runtime/opencode-stop.ts",
+        "runtime/work-store.ts",
+        "runtime/README.md",
+        "orchestration/harness.ts"
+      ],
+      "review_focus": "Try to keep a child running after a cancellation, to complete an attempt with a live writer and to undo a proven end.",
+      "verification_refs": ["docs/specs/security.json#/verification/1"],
       "evidence": [],
       "scope": "proposal",
       "area": "E"

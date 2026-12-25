@@ -105,6 +105,7 @@ within this group. Each issue also lists its other prerequisites.
 - [E-11](https://github.com/oberemokis/tessera/issues/71) Import native outputs as private, verifiable stage evidence (proposal)
 - [E-12](https://github.com/oberemokis/tessera/issues/98) Close the review findings on imported outputs before a production host uses them (proposal)
 - [E-13](https://github.com/oberemokis/tessera/issues/101) Harden restricted stages before a production route uses them (proposal)
+- [E-14](https://github.com/oberemokis/tessera/issues/105) Stop every known child session and keep a proven end (proposal)
 
 ## F. [API and clients](https://github.com/oberemokis/tessera/milestone/6)
 
@@ -163,6 +164,7 @@ those checks on a live installation once access is available.
 - [G-21](https://github.com/oberemokis/tessera/issues/99) Close the review findings on host writes before a real host adapter uses them (proposal)
 - [G-22](https://github.com/oberemokis/tessera/issues/100) Prove what a required check tested and bound untrusted text in change inspections (proposal)
 - [G-23](https://github.com/oberemokis/tessera/issues/103) Close the review findings on runs from issues before a production host registers them (proposal)
+- [G-24](https://github.com/oberemokis/tessera/issues/104) Close the open findings about approved host writes before the first route is enabled (proposal)
 
 ## H. [Research and evaluation](https://github.com/oberemokis/tessera/milestone/8)
 
