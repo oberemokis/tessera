@@ -1951,5 +1951,34 @@
         }
       }
     }
+  },
+  "G-11": {
+    "01": {
+      "title": "One review request through an approved write",
+      "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1 and disposable PostgreSQL containers. The full check ran on 5469cc5, the last of the commits that were published together, and that commit also contains the other tasks. Of 4859 tests 4847 passed, 1307 of them on PostgreSQL, one failed, and 11 were skipped, because they need Windows, an installed Orca, a container image or a macOS sandbox. The failed one is a case of ci-control.test.ts: the start was refused instead of published after the test had stood still for about 19 seconds. A test with another database stood still at the same moment, so the likely cause is the rule that nothing is sent more than ten seconds after the operation was marked. The reason of the refusal was not recorded. That file passed completely when it ran alone on the same commit. Live is github.com with REST API version 2022-11-28 on 2026-12-25, with a classic personal access token of the owner. The live checks opened reviews in one disposable private repository, and one draft pull request from the owner's fork to the public practice repository octocat/Spoon-Knife, which was closed after 78 seconds. They ran on the commit of this change before it was placed on the evidence of G-10, with the same code. GitLab ran against a controlled API server only. It never met a real installation, so its route stays disabled until G-20. The function is a library call. No route, command or workflow calls it, and no installation is enabled. The owner decided on 2026-12-25 to publish a finished function without waiting for further reviews, so this version has no independent security review. The review of the version before it ended with six findings and no blocking one. Each of them was corrected, and the reviewer has not confirmed that. G-24 (#104) asks for this review before a route is enabled. Known limits: no host accepts a condition with these writes, so an edit between the last check and the write can be overwritten, and another client can open a second review at the same time. The title and the body are not searched for credentials. An opening between two repositories of one owner is refused on GitHub. Opening a review can start workflows of the target. A 403 of a live host for a write and an owner with two repositories of one network were not observed.",
+      "criteria": {
+        "G-11:AC-01": {
+          "result": "pass",
+          "observations": "On github.com the preview of an opening from the fork named the tips of both branches and the gaps of the host, and sent nothing. The opening sent one POST. The host showed the fork as the source repository and the practice repository as the base, each by its ID, the approved commit, the approved title and body, the draft state and the marker of the operation. The receipt holds the number, the ID, the address and the operation, and its row names the run. The same opening ran from a branch of the private repository. The controlled GitHub and GitLab servers got one opening each, with and without the draft state. The branch existed before, because a push is an operation of its own."
+        },
+        "G-11:AC-02": {
+          "result": "pass",
+          "observations": "A new title and a new body sent one PATCH each to the selected review, and every other field stayed. A body that a person edited after the approval was refused as changed, and the text of the person stayed. A closed review and one with another target were refused as closed and retargeted, both live. A review of another account is not changed. A change names one number and one approved version, so there is nothing to guess. Two gaps are named before the write: no host accepts a condition with an edit, and a new draft state is refused as draft-change, because GitHub answers such a request with 200 and changes nothing."
+        },
+        "G-11:AC-03": {
+          "result": "pass",
+          "observations": "A source that moved after the approval was refused as head-moved without a write, live in the fork and in the private repository. A source that moved between the last check and the write gave a published receipt with the source marked as stale and both observed commits, because both hosts open a review at a branch and not at a commit. A request for a review that stays at one commit is refused as immutable before anything is sent. The approval binds the two commits, so a later write for new commits needs a new request and a new approval. The receipt marks what is stale. No stored check is read or changed by this function."
+        },
+        "G-11:AC-04": {
+          "result": "pass",
+          "observations": "The publication of the commit and the opening are two operations with their own approvals and records. The tests start at the point where the branch is on the host, and no single test runs both. An interruption after the read of the target repository or of the source branch had sent nothing, and the next call wrote once. The answer of a live opening was discarded: the call found the review by its marker and its approved content, and the repeated call sent nothing. A dropped or damaged answer without such a review stayed uncertain and was never sent again. A review with the same title by a person, one from another repository and one with a copied marker were not taken as the result. A rival that opened the review first led to a refusal that lists the review of the rival. Calls at the same time wrote once."
+        },
+        "G-11:AC-05": {
+          "result": "pass",
+          "observations": "A role that may only read could inspect the review, and its write was denied with the reason approval, live in both repositories. Nothing was sent, and the audit trail holds the denial. A revoked approval sent nothing, and a new one worked. The loss of the read access to either side also stopped the write. Opening and changing a review are two actions of their own. An approval names its action and the digest of its bytes, so an opening gives no permission for a change, a merge, a workflow or a comment. A repeated request with other content was denied. The live process sent only GET, POST and PATCH requests to the addresses of reviews, branches and repositories. No token and no text of a review was in the database."
+        }
+      }
+    }
   }
 }

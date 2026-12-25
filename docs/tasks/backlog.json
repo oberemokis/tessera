@@ -7744,6 +7744,27 @@
         "state/postgres.test.ts",
         "state/postgres-review-requests.ts",
         "state/postgres-review-requests.test.ts",
+        "api/README.md",
+        "api/install.test.ts",
+        "api/install.ts",
+        "core/review-request.ts",
+        "docs/git-hosting.md",
+        "orchestration/README.md",
+        "orchestration/host-delivery.ts",
+        "owner-fixture.ts",
+        "policies/branch-publication.ts",
+        "policies/host-write.ts",
+        "policies/review-request.test.ts",
+        "policies/review-request.ts",
+        "publication.test.ts",
+        "review-request.test.ts",
+        "runtime/repository-host-fixture.ts",
+        "runtime/repository-host.test.ts",
+        "runtime/repository-host.ts",
+        "state/README.md",
+        "state/recovery.md",
+        "state/restore.test.ts",
+        "state/restore.ts",
         "docs/reports.json#/G-11"
       ],
       "acceptance": [
@@ -7811,7 +7832,45 @@
         "docs/specs/progress.json#/verification/6",
         "docs/specs/security.json#/verification/3"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-11:AC-01",
+          "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+          "result": "pass",
+          "check": "Open a draft from a live fork in another owner's repository, from a branch of one private repository, and on the controlled GitHub and GitLab servers.",
+          "artifact": "docs/reports.json#/G-11/01"
+        },
+        {
+          "acceptance_id": "G-11:AC-02",
+          "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+          "result": "pass",
+          "check": "Change the title or the body of the own review, also after a person edited, closed or retargeted it, and offer the review of somebody else.",
+          "artifact": "docs/reports.json#/G-11/01"
+        },
+        {
+          "acceptance_id": "G-11:AC-03",
+          "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+          "result": "pass",
+          "check": "Move the source or the target after the approval and between the last check and the write, and ask for a review that stays at one commit.",
+          "artifact": "docs/reports.json#/G-11/01"
+        },
+        {
+          "acceptance_id": "G-11:AC-04",
+          "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+          "result": "pass",
+          "check": "Interrupt the call before the request, lose or damage the answer of an opening, restart and let a rival open the same review.",
+          "artifact": "docs/reports.json#/G-11/01"
+        },
+        {
+          "acceptance_id": "G-11:AC-05",
+          "revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
+          "result": "pass",
+          "check": "Take the write role or the approval away while the read access stays, and use the approval of one action for another.",
+          "artifact": "docs/reports.json#/G-11/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-11/01",
+      "verified_revision": "0efaa5196f981e3989a8d962d473b3df9a9c5f7a",
       "scope": "proposal",
       "area": "G"
     },
