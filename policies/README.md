@@ -36,6 +36,18 @@ The audit trail keeps scoped IDs and stable reason codes independently of
 run events. A project auditor can query by request ID. Keep database access
 private to the adapter. No automatic deletion policy is assumed.
 
+## Merge adoption
+
+A [MergeAdoption](change-merge.ts) is the recorded decision of the owner to
+permit merges into one branch of one repository by one account. It names the
+required checks, the number of approving reviews and whether discussions must
+be resolved. The only method that it can name is `merge`. Without a decision
+no merge is available. The rules of the host must enforce everything that the
+decision requires, except the workflow of a check. A decision replaces no
+approval: `change.merge` needs the role `implementer` and an approval of its
+own. See [controlled merges](../orchestration/README.md#controlled-merges)
+for the refusals and the limits.
+
 ## Credential boundaries
 
 Persist only a validated [reference](secrets.ts), for example

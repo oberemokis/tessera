@@ -581,3 +581,99 @@ Known limits:
 - `approved.ref` is the branch of the present decision, because the store holds
   the approved branch only within a digest.
 - Only GitHub has a provider. A decision cannot enable GitLab.
+
+## Controlled merges
+
+[mergeChange](change-merge.ts) merges one approved pull request on GitHub with an
+ordinary merge commit. Each merge is a separate [host operation](#host-writes)
+with its own approval. Call `previewMerge` before asking for the approval. The
+preview runs every check except the approval and writes nothing. It returns the
+first reason against the merge, or the candidate with the terms of its approval.
+`support` lists each method with the reason against it, and is empty if no host
+was asked. The preview needs read access to the source and the destination, and
+fails with `AccessDenied` without it.
+
+The trusted host calls both functions. The local API and the CLI do not offer them.
+
+No merge is enabled by default. `adoptions` lists the recorded decisions of the
+owner in the trusted configuration. Each one names the project, the repository,
+the account, one target branch, the method `merge`, the required checks, the number
+of approving reviews and whether every discussion must be resolved. Text in a
+repository, an issue or an agent cannot adopt a method. `providers` and `readers`
+map each installation to its wire formats and enable nothing.
+
+The approval names the head and the present tip of the target. It also covers the
+target branch, the digest of the rules, the counted reviews, the required checks
+and the message of the commit. Any change of them needs a new approval.
+
+[The policy](../policies/change-merge.ts) names every reason for a refusal. Two of
+them can follow from the request and the configuration alone. They then store no
+operation, and the approval stays usable:
+
+- `notAdopted`: no decision names this target and method, or the installation has
+  no provider or no reader. Squash, rebase and a direct move of the branch always
+  end here, because a decision can name only `merge`.
+- `queue`: the request asks for a queue. No decision can adopt one, because an
+  accepted entry is no merge.
+
+Tessera reads before the merge, so only GitHub can refuse what changes in between.
+The active rules of the target branch must therefore enforce the decision:
+
+- `bypass`: the account can bypass a rule, or GitHub does not say whether it can.
+- `queue`: the rules send every merge through a queue.
+- `targetUnpinned`: no rule requires an up-to-date base. GitHub ignores such a rule
+  without a required check, so it does not count then.
+- `rules`: the rules do not permit a merge commit, or do not require the checks, the
+  approving reviews or the resolved discussions of the decision.
+
+The last reads before the merge have a fixed order:
+
+1. The rules of the target branch, and whether the account can bypass them.
+2. The reviews, the discussions and the checks.
+3. The change, and then the present tip of its target.
+4. Whether the head contains that tip.
+
+[decideMerge](../evaluation/merge-decision.ts) judges these answers without another
+request. Then the approval is checked once more, and one request names the approved
+head. A refusal by these checks ends the operation. Another try needs a new request
+ID and a new approval.
+
+The receipt says what is known about the merge:
+
+- `published` names the operation, the merge commit and its tree. The commit proves
+  the merge: it has two parents, the second one is the approved head, its files are
+  those of the head, and a line of its message names the operation.
+- `refused` means that this operation merged nothing. It gives the reason only if
+  this call saw one. A repeat of a refused operation sends nothing.
+- `uncertain` means that a merge may have been sent, but this proof is missing. The
+  call looks for the merge once and never sends it again. A repeat of the same
+  request only looks again. The reason is `mergedElsewhere` if a repeat finds the
+  change merged by a commit that does not name the operation.
+
+A repeat needs the earlier decision of the owner. If that decision is gone or requires
+other checks, the repeat fails with `HostDenied` and does not look for the merge.
+
+If the approval ends before anything is sent, the receipt says `refused` with the
+reason `forbidden`. Any other denied call fails with `HostDenied` and returns no
+receipt.
+
+Known limits:
+
+- The rules can change between the last read and the merge. GitHub then applies the
+  new rules, and the receipt does not show it.
+- A merge can start workflows and close issues. The approved bytes name this as
+  `notices`. A setting of the repository can also delete the source branch, which
+  the notices do not name.
+- Anyone with write access can report a status without a named producer. A required
+  check therefore needs a rule that names the same application, and a required
+  commit status is always refused as `rules`.
+- A rule names no workflow. If the decision requires one for a check, only Tessera
+  judges it.
+- Tessera reads rulesets only. A branch with nothing but a classic protection is
+  refused as `targetUnpinned`.
+- Tessera does not learn from GitHub whether a discussion is resolved. If the rules
+  require it, GitHub refuses a change with an open one, and the reason is
+  `rejected`.
+- The first parent of a published merge can differ from the approved tip, as long as
+  the files are those of the head.
+- Only GitHub has a provider.

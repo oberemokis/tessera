@@ -435,6 +435,94 @@ it.effect.each<[string]>([["repository.write"], ["execution.start"], ["ci.retry"
   },
 );
 
+/** Decode the merge of a change that the default scope can name. */
+function approvedMerge() {
+  return Result.getOrThrow(
+    decodeHostIntent({
+      projectId: scope.projectId,
+      actorId: scope.actorId,
+      requestId: scope.requestId,
+      runId: "RUN-a",
+      action: "change.merge",
+      source: destination,
+      sourceRevision: scope.candidate,
+      destination,
+      locator: "change/7/merge",
+      expected: "rev-tip",
+      candidate: scope.candidate,
+      payloadDigest: "b".repeat(64),
+    }),
+  );
+}
+
+// An approval cannot name "review.open" or "review.update"; those writes use "repository.write".
+it.effect.each<[string]>([
+  ["repository.write"],
+  ["repository.read"],
+  ["execution.start"],
+  ["ci.run"],
+  ["ci.retry"],
+  ["ci.cancel"],
+])(
+  "an approval of %s does not merge a change",
+  /** Only the approval of the identical action covers a merge. */
+  function refuseOtherActionForMerge([action]) {
+    return Effect.gen(
+      /** Compare the approval of the merge with the approval of another action. */
+      function* compareActions() {
+        const exact = yield* approvalOf("approve", {
+          action: "change.merge",
+        });
+
+        const other = yield* approvalOf("approve", {
+          action,
+        });
+
+        const intent = approvedMerge();
+
+        expectCoverage(approvesIntent(exact.scope, intent, scope.inputDigest), true);
+
+        expectCoverage(approvesIntent(other.scope, intent, scope.inputDigest), false);
+      },
+    );
+  },
+);
+
+it.effect.each<[string, string]>([
+  ["ref.update", "repository.write"],
+  ["review.open", "repository.write"],
+  ["review.update", "repository.write"],
+  ["ci.run", "ci.run"],
+  ["ci.retry", "ci.retry"],
+  ["ci.cancel", "ci.cancel"],
+])(
+  "an approval of a merge does not cover %s",
+  /** The approval of a merge stands for no other write. */
+  function refuseMergeForOtherWrite([action, covering]) {
+    return Effect.gen(
+      /** Compare the approval that covers the write with the approval of the merge. */
+      function* compareApprovals() {
+        const own = yield* approvalOf("approve", {
+          action: covering,
+        });
+
+        const merge = yield* approvalOf("approve", {
+          action: "change.merge",
+        });
+
+        const intent = {
+          ...approvedWrite(),
+          action,
+        };
+
+        expectCoverage(approvesIntent(own.scope, intent, scope.inputDigest), true);
+
+        expectCoverage(approvesIntent(merge.scope, intent, scope.inputDigest), false);
+      },
+    );
+  },
+);
+
 it.effect(
   "an approval of a CI start does not cover a repository write",
   /** A write of another action still needs the approval of a repository write. */

@@ -6,7 +6,7 @@ const { actorId, projectId } = Command.members[0].fields;
 /** Start targets with an ASCII letter or digit; allow underscores and hyphens thereafter. */
 const target = S.String.check(S.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/u));
 
-/** Choose to read a repository, write to it, start execution, or control its CI. */
+/** Choose to read a repository, write to it, start execution, control its CI, or merge a change. */
 const action = S.Literals([
   /** Request permission to read from the target repository. */
   "repository.read",
@@ -20,6 +20,8 @@ const action = S.Literals([
   "ci.retry",
   /** Request permission to stop a CI run of the target repository. */
   "ci.cancel",
+  /** Request permission to merge a change into a branch of the target repository. */
+  "change.merge",
 ]);
 
 /** Supply the requesting actor, project, action, and target without extra properties. */
@@ -46,6 +48,7 @@ const roles = {
     "ci.run",
     "ci.retry",
     "ci.cancel",
+    "change.merge",
   ],
 } satisfies Record<string, Request["action"][]>;
 
@@ -71,9 +74,9 @@ const Grant = S.Struct({
 
   /** Choose reviewer for read-only access or implementer for every action. */
   role: S.Literals([
-    /** Reviewers may read repositories but cannot write, start execution, or control CI. */
+    /** Reviewers may read repositories but cannot write, start execution, control CI, or merge. */
     "reviewer",
-    /** Implementers may read and write repositories, start execution, and control CI. */
+    /** Implementers may read and write repositories, start execution, control CI, and merge. */
     "implementer",
   ]),
 });

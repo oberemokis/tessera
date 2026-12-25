@@ -41,6 +41,17 @@ Keep failed attempts: a verified failed check overrides passing retries.
 A skipped check, missing report or failed required read cannot support a
 pass. Only a passing verdict for each required criterion permits completion.
 
+## Merge decisions
+
+[decideMerge](merge-decision.ts) decides whether a change may be merged as it
+is now. It compares the state of the change, the rules of the host, the
+reviews, the discussions and the checks with the recorded decision of the
+owner. It returns the exact candidate for an approval, or the first reason
+against the merge in a fixed order. It reads nothing, and its result permits
+nothing without that approval. See
+[controlled merges](../orchestration/README.md#controlled-merges) for the
+whole operation.
+
 ## Benchmarks and paired statistics
 
 Use [benchmark](benchmark.ts) on a single trusted capture. Before collection,

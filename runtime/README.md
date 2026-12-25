@@ -144,6 +144,17 @@ A production host has to refuse files with secrets before the
 [import](../state/README.md#protected-evidence). No such host exists: only tests connect
 a reader to the import.
 
+## Merge providers
+
+A [MergeProvider](change-merge.ts) translates the wire format of a merge for one host.
+It reads the rules, the change, the relation of two commits and a single commit. It
+builds the request of a merge and never sends it. The contract has no way to build a
+squash, a rebase or a queue entry. [githubMerge](github-merge.ts) is the only provider
+for a real host. The [controlled second form](change-merge-fixture.ts) is a test double
+with another wire format. It shows that the contract does not depend on GitHub, and it
+certifies no other host. [Controlled merges](../orchestration/README.md#controlled-merges)
+describes when a request is sent.
+
 ## OpenCode service
 
 [openCodeStore](operations.ts) owns the operation table. Run its `migrate` after

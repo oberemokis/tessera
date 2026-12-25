@@ -438,13 +438,13 @@ function expectSingleRevision(observed: number, expected: number) {
   expect(observed).toBe(expected);
 }
 
-it.effect.each(["ci.run", "ci.retry", "ci.cancel"])(
+it.effect.each(["ci.run", "ci.retry", "ci.cancel", "change.merge"])(
   "only an implementer with the matching tool may request %s",
-  /** A CI action needs the role and the tool of exactly this action. */
-  function limitCiAction(action) {
+  /** A controlled action needs the role and the tool of exactly this action. */
+  function limitControlledAction(action) {
     return Effect.gen(
       /** Permit the implementer, then vary the chain of roles and the tool profile. */
-      function* varyCiAccess() {
+      function* varyControlledAccess() {
         const control = {
           ...request,
           action,
@@ -457,7 +457,7 @@ it.effect.each(["ci.run", "ci.retry", "ci.cancel"])(
           lineage: [editor],
         };
 
-        expectCiActionAllowed(yield* authorize(control, Effect.succeed(route)), control);
+        expectControlledActionAllowed(yield* authorize(control, Effect.succeed(route)), control);
 
         for (const lineage of [[reviewer], [reviewer, editor], [editor, reviewer]]) {
           expectAccessReason(
@@ -487,10 +487,35 @@ it.effect.each(["ci.run", "ci.retry", "ci.cancel"])(
   },
 );
 
-/** Authorization returns the CI request unchanged for a matching implementer. */
-function expectCiActionAllowed(observed: unknown, expected: unknown) {
+/** Authorization returns the controlled request unchanged for a matching implementer. */
+function expectControlledActionAllowed(observed: unknown, expected: unknown) {
   expect(observed).toEqual(expected);
 }
+
+it.effect(
+  "facts for a repository write do not permit a merge",
+  /** A merge is its own action and never part of a write. */
+  function separateMerge() {
+    return Effect.gen(
+      /** Ask for a merge while the facts describe a repository write. */
+      function* requestMerge() {
+        const facts = {
+          ...current,
+          action: "repository.write",
+          tools: ["repository.write"],
+          lineage: [editor],
+        };
+
+        const control = {
+          ...request,
+          action: "change.merge",
+        };
+
+        expectAccessReason((yield* denial(facts, control)).reason, "identity");
+      },
+    );
+  },
+);
 
 it.effect(
   "facts for the start of an execution do not permit a CI start",

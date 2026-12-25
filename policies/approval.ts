@@ -27,7 +27,7 @@ const Scope = S.Struct({
   /** Identify the approver assigned to accept or reject the request. */
   approverId: actorId,
 
-  /** Choose a repository read, repository write, execution start, or CI action for approval. */
+  /** Choose a repository read or write, execution start, CI action, or merge for approval. */
   action: S.Literals([
     /** Seek approval to read from the target repository. */
     "repository.read",
@@ -41,6 +41,8 @@ const Scope = S.Struct({
     "ci.retry",
     /** Seek approval to stop a CI run of the target repository. */
     "ci.cancel",
+    /** Seek approval to merge a change into a branch of the target repository. */
+    "change.merge",
   ]),
 
   /** Specify the stage in which the approval applies. */
@@ -320,19 +322,20 @@ export const invalidation = Effect.fn(function* (input: Approval, facts: Facts, 
 });
 
 /** List the actions that only an approval of the identical action covers. */
-const ciActions: readonly string[] = CiAction.literals;
+const separateActions: readonly string[] = [...CiAction.literals, "change.merge"];
 
-/** Name the action that an approval must allow. Every write outside CI is a repository write. */
+/** Name the action that an approval must allow. Every other write is a repository write. */
 function requiredAction({ action }: HostIntent): string {
-  return ciActions.includes(action) ? action : "repository.write";
+  return separateActions.includes(action) ? action : "repository.write";
 }
 
 /**
  * Decide whether an approval covers exactly this remote write.
- * It must allow the identical action for a CI action and "repository.write" for every other write.
- * So an approval of a start covers no retry, and one of a repository write starts no workflow.
- * The project, actor, request, candidate and inputs must be the same, and its target must be the
- * alias of the destination. Expiry and revocation are checked elsewhere.
+ * It must allow the identical action for a CI action or a merge, and "repository.write" for every
+ * other write. So an approval of a start covers no retry, and one of a repository write neither
+ * starts a workflow nor merges a change. The project, actor, request, candidate and inputs must be
+ * the same, and its target must be the alias of the destination. Expiry and revocation are checked
+ * elsewhere.
  * @param scope Terms of the approval.
  * @param intent Decoded description of the write.
  * @param inputDigest Digest of the write's inputs.
