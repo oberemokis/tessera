@@ -1,10 +1,11 @@
 import { isShellNotFoundError } from "@opencode/client";
 import { Effect, Schema as S } from "effect";
+import type { ChildUse } from "./child-limits.ts";
 import type { WorkStopper } from "./opencode-stop.ts";
 import type { CommandReport, ObservedAttempt, RunningJob, WorkReader } from "./opencode-work.ts";
 import type { assignment, bindSessionTransport, remote } from "./opencode.ts";
 import { uncertain, unknownOperationOutcome } from "./operations.ts";
-import type { ObservationResult, Target } from "./runtime.ts";
+import type { ObservationResult, RuntimeFailure, Target } from "./runtime.ts";
 import type { WorkHistory } from "./work-history.ts";
 import { stageObservation } from "./work.ts";
 
@@ -97,10 +98,65 @@ const listedSession = S.Struct({
     /** Name its project directory. */
     directory: S.String,
   }),
+
+  // Only a stage with limits needs the use, so an unreadable one must not fail the walk itself.
+  /** Keep its cost unchecked until somebody reads the use. */
+  cost: S.optionalKey(S.Unknown),
+
+  /** Keep its tokens unchecked until somebody reads the use. */
+  tokens: S.optionalKey(S.Unknown),
+
+  /** Keep its times unchecked until somebody reads the use. */
+  time: S.optionalKey(S.Unknown),
 });
 
 /** Receive a child session whose relevant fields are checked. */
 type ListedSession = typeof listedSession.Type;
+
+/** Require an amount that can be added up. A negative one would hide the use of another session. */
+const amount = S.Finite.check(S.isGreaterThanOrEqualTo(0));
+
+/** Describe what one listed session has used by itself. */
+const sessionUse = S.Struct({
+  /** Hold its cost in US dollars. It is 0 for a model without a price. */
+  cost: amount,
+
+  /** Hold its tokens by their kind. */
+  tokens: S.Struct({
+    /** Count the tokens sent to the model, without the cached ones. */
+    input: amount,
+
+    /** Count the tokens of the answers. */
+    output: amount,
+
+    /** Count the tokens of the reasoning. */
+    reasoning: amount,
+
+    /** Count the cached tokens. */
+    cache: S.Struct({
+      /** Count the tokens read from the cache. */
+      read: amount,
+
+      /** Count the tokens written to the cache. */
+      write: amount,
+    }),
+  }),
+
+  /** Hold its times in milliseconds since the epoch. */
+  time: S.Struct({
+    /** Say when the session was created. */
+    created: amount,
+
+    /** Say when it last began to work. The key is absent if the service names no such time. */
+    busy: S.optionalKey(amount),
+
+    /** Say when it last came to rest. The key is absent before the first rest. */
+    idle: S.optionalKey(amount),
+  }),
+});
+
+/** Receive the use of a session whose fields are checked. */
+type SessionUse = typeof sessionUse.Type;
 
 /** Describe one page of a list of child sessions. */
 const sessionPage = S.Struct({
@@ -131,6 +187,9 @@ const decodeJobs = S.decodeUnknownEffect(S.Array(listedJob));
 
 /** Refuse the whole page if one session is unclear, because leaving it out would hide work. */
 const decodeSessions = S.decodeUnknownEffect(sessionPage);
+
+/** Refuse a session whose use is unclear, because its limit could not be judged. */
+const decodeUse = S.decodeUnknownEffect(sessionUse);
 
 /** Refuse a reply that does not say whether the session was working. */
 const decodeInterrupt = S.decodeUnknownEffect(interruptReply);
@@ -245,8 +304,8 @@ function archivedChildren(parentID: string): ChildList {
 
 /** One checked page of a list of children. */
 type ChildPage = {
-  /** Hold the IDs of the children in their order. */
-  readonly children: readonly string[];
+  /** Hold the children in their order. */
+  readonly children: readonly ListedSession[];
 
   /** Name the next page, or nothing at the end of the list. */
   readonly next: string | undefined;
@@ -265,11 +324,6 @@ function childQuery(list: ChildList, cursor: ChildPage["next"]) {
         ...firstPage,
         cursor,
       };
-}
-
-/** Return the ID of a listed session. */
-function sessionId({ id }: ListedSession) {
-  return id;
 }
 
 /** Name the page after this one. OpenCode names one even after the last session. */
@@ -291,18 +345,27 @@ const readChildPage = Effect.fn(function* (parent: string, directory: string, re
   }
 
   return {
-    children: page.data.map(sessionId),
+    children: page.data,
     next: nextPage(page),
   };
 });
+
+/** One session below the root of a walk. */
+type PlacedSession = {
+  /** Hold the session as the service lists it. */
+  readonly listed: ListedSession;
+
+  /** Count the levels below the root. A direct child has depth 1. */
+  readonly depth: number;
+};
 
 /** What one walk through the sessions below a session has found so far. */
 type Walk = {
   /** Identify the session at which the walk began. */
   readonly root: string;
 
-  /** Hold every session below it with the session directly above, in the order found. */
-  readonly below: Map<string, string>;
+  /** Hold every session below it by its ID, in the order found. */
+  readonly below: Map<string, PlacedSession>;
 };
 
 /** Tell whether the walk already knows a session. The root itself must not appear below itself. */
@@ -310,23 +373,85 @@ function isKnown({ root, below }: Walk, session: string) {
   return session === root || below.has(session);
 }
 
+/** Count the levels between the root and a session. Only the root has no place and thus no level. */
+function depthOf({ below }: Walk, session: string) {
+  return below.get(session)?.depth ?? 0;
+}
+
 /** Add the children of one page. A session with two places or too many sessions end the walk. */
 const placeChildren = Effect.fn(function* (
   walk: Walk,
   parent: string,
-  children: readonly string[],
+  children: readonly ListedSession[],
 ) {
+  const depth = depthOf(walk, parent) + 1;
+
   for (const child of children) {
-    if (isKnown(walk, child)) {
+    if (isKnown(walk, child.id)) {
       return yield* uncertain;
     }
 
-    walk.below.set(child, parent);
+    walk.below.set(child.id, {
+      listed: child,
+      depth,
+    });
   }
 
   if (walk.below.size > descendantLimit) {
     return yield* uncertain;
   }
+});
+
+/** Name the session directly above each found session, in the order found. */
+function parentsOf(below: Walk["below"]): ReadonlyMap<string, string> {
+  const parents = new Map<string, string>();
+
+  for (const [session, { listed }] of below) {
+    parents.set(session, listed.parentID);
+  }
+
+  return parents;
+}
+
+/** Add up the tokens of every kind. */
+function countTokens({ input, output, reasoning, cache }: SessionUse["tokens"]) {
+  return input + output + reasoning + cache.read + cache.write;
+}
+
+/** Return when a session came to rest, or nothing while it works. */
+function restedAt({ busy, idle }: SessionUse["time"]) {
+  // The service keeps the time of the last rest while the session works again.
+  const isWorking = idle === undefined || (busy !== undefined && idle < busy);
+
+  return isWorking ? undefined : idle;
+}
+
+/** Read what one session has used by itself. */
+const readUse = Effect.fn(function* ({ listed, depth }: PlacedSession) {
+  const { cost, tokens, time } = yield* decodeUse(listed).pipe(
+    Effect.mapError(unknownOperationOutcome),
+  );
+
+  const use: ChildUse = {
+    depth,
+    startedAt: time.created,
+    endedAt: restedAt(time),
+    cost,
+    tokens: countTokens(tokens),
+  };
+
+  return use;
+});
+
+/** Read what every found session has used. One unclear use makes the whole answer unusable. */
+const readUses = Effect.fn(function* (below: Walk["below"]) {
+  const uses: ChildUse[] = [];
+
+  for (const session of below.values()) {
+    uses.push(yield* readUse(session));
+  }
+
+  return uses;
 });
 
 /** Return the answer to an interrupt. */
@@ -372,6 +497,15 @@ export function attemptState({ decision, saved, history }: ReportedAttempt): Obs
   return stageObservation(decision, `${saved.session}:${history.ids.at(-1)}`);
 }
 
+/** Read the background work of a session, and also what its child sessions have used. */
+type BackgroundReader = WorkReader & {
+  /**
+   * Read what every session below a session has used by itself. The answer is uncertain if the use
+   * of any of them is unclear.
+   */
+  readonly childUses: (session: string) => Effect.Effect<readonly ChildUse[], RuntimeFailure>;
+};
+
 /**
  * Read and stop the background work of OpenCode sessions.
  * @param transport Client, access rules and reads of the adapter.
@@ -389,7 +523,7 @@ export function bindBackgroundWork(transport: Transport) {
   } = transport;
 
   /** Bind every read to the access of one target. */
-  function workReader(target: Target): WorkReader {
+  function workReader(target: Target): BackgroundReader {
     const whileAllowed = guard(target, "observe");
 
     /** Send one read under the access rule and the common deadline. */
@@ -520,8 +654,8 @@ export function bindBackgroundWork(transport: Transport) {
       yield* readList(walk, archivedChildren(parent), left);
     });
 
-    /** Walk through all sessions below a session and name the session above each of them. */
-    const descendants = Effect.fn(function* (session: string) {
+    /** Walk through all sessions below a session. */
+    const walkBelow = Effect.fn(function* (session: string) {
       const walk: Walk = {
         root: session,
         below: new Map(),
@@ -537,12 +671,23 @@ export function bindBackgroundWork(transport: Transport) {
       return walk.below;
     });
 
+    /** Name every session below a session together with the session directly above it. */
+    function descendants(session: string) {
+      return walkBelow(session).pipe(Effect.map(parentsOf));
+    }
+
+    /** Read what every session below a session has used by itself. */
+    function childUses(session: string) {
+      return walkBelow(session).pipe(Effect.flatMap(readUses));
+    }
+
     return {
       history,
       inbox,
       command,
       jobs,
       descendants,
+      childUses,
       active: sessionActivity(whileAllowed).pipe(Effect.map(activeSessions)),
     };
   }

@@ -23,6 +23,7 @@ import {
   replaceReply,
   savedOperations,
 } from "./access-fixture.ts";
+import type { ChildLimits } from "./child-limits.ts";
 import { configureModel, type ProviderSettings, withLoopbackService } from "./loopback-fixture.ts";
 import { openCode, type Options } from "./opencode.ts";
 import { migrateOperations } from "./operations.ts";
@@ -31,6 +32,7 @@ import {
   awaitingSessionOutcome,
   complete,
   type ModelCall,
+  type ModelUsage,
   serviceOptions,
   stdioService,
   textReply,
@@ -89,8 +91,8 @@ type HeldReply = {
   /** Tell whether the model request for this reply arrived. */
   readonly arrived: () => boolean;
 
-  /** Finish the open response with text. */
-  readonly send: () => void;
+  /** Finish the open response with text. Without a usage the reply counts no tokens. */
+  readonly send: (usage?: ModelUsage) => void;
 
   /** Finish the open response with a tool call under an ID that no other call of the service has. */
   readonly call: (tool: ModelCall, id: string) => void;
@@ -113,6 +115,9 @@ type Script = {
 
   /** Replies to the session that another client created below the prompted one, in order. */
   readonly stray?: readonly Step[];
+
+  /** Take the body of every model request. */
+  readonly heard?: (body: string) => void;
 };
 
 /** The services of the adapter that the tests call. */
@@ -364,13 +369,28 @@ function childPage(data: unknown, next: unknown = null) {
   };
 }
 
-/** Write the entry of one listed session. */
+/** Write the entry of one listed session, which rested at once and used nothing. */
 function childEntry(id: string, parentID: string, directory: string) {
   return {
     id,
     parentID,
     location: {
       directory,
+    },
+    cost: 0,
+    tokens: {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: {
+        read: 0,
+        write: 0,
+      },
+    },
+    time: {
+      created: 1,
+      updated: 1,
+      idle: 1,
     },
   };
 }
@@ -751,10 +771,10 @@ function heldReply(): HeldReply {
   }
 
   /** Finish the open response with text. */
-  function send() {
+  function send(usage?: ModelUsage) {
     assert(held, "No model request waits for a reply");
 
-    complete(held, textReply());
+    complete(held, textReply(), usage);
   }
 
   /** Finish the open response with a tool call. */
@@ -839,7 +859,7 @@ async function requestBody(request: IncomingMessage) {
 }
 
 /** Answer the prompted session and its child from their own lists of steps. */
-function scriptedModel({ parent, child = [], stray = [] }: Script) {
+function scriptedModel({ parent, child = [], stray = [], heard }: Script) {
   const parentSteps = [...parent];
 
   const childSteps = [...child];
@@ -868,6 +888,8 @@ function scriptedModel({ parent, child = [], stray = [] }: Script) {
   /** Give the next reply to the session that sent the request. */
   return async function respond(request: IncomingMessage, response: ServerResponse) {
     const body = await requestBody(request);
+
+    heard?.(body);
 
     const step = stepsOf(body).shift();
 
@@ -899,6 +921,85 @@ function allowEveryTool(home: string, directory: string, model: ProviderSettings
       },
     ],
   });
+}
+
+/** Configure the model with a price in US dollars per million tokens. */
+function allowEveryToolAtPrice(home: string, directory: string, model: ProviderSettings) {
+  const { probe } = model.providers;
+
+  const priced = {
+    ...model,
+    providers: {
+      probe: {
+        ...probe,
+        models: {
+          fixture: {
+            ...probe.models.fixture,
+            cost: {
+              input: 2,
+              output: 8,
+            },
+          },
+        },
+      },
+    },
+  };
+
+  return allowEveryTool(home, directory, priced);
+}
+
+/** How the scene of one case is set up. */
+type SceneSettings = {
+  /** Bound the children of the stage. An absent key leaves the stage without children. */
+  readonly children?: ChildLimits;
+
+  /** Configure the service and its model. An absent key leaves the model without a price. */
+  readonly setup?: typeof allowEveryTool;
+};
+
+// No case comes near these limits by accident: one hour and a million tokens.
+const generousLimits: ChildLimits = {
+  elapsedMs: 3_600_000,
+  cost: {
+    unit: "tokens",
+    atMost: 1_000_000,
+  },
+};
+
+/** The scene of every case that does not choose its own. */
+const commonScene: SceneSettings = {
+  children: generousLimits,
+};
+
+/** Bound the tokens of the children and leave them enough time. */
+function tokenLimit(atMost: number): ChildLimits {
+  return {
+    ...generousLimits,
+    cost: {
+      unit: "tokens",
+      atMost,
+    },
+  };
+}
+
+/** Bound the cost of the children in dollars and leave them enough time. */
+function dollarLimit(atMost: number): ChildLimits {
+  return {
+    ...generousLimits,
+    cost: {
+      unit: "usd",
+      atMost,
+    },
+  };
+}
+
+/** Name the limits of a scene as an option of the adapter, or leave the key out. */
+function childrenOption({ children }: SceneSettings): Pick<Options, "children"> {
+  return children
+    ? {
+        children,
+      }
+    : {};
 }
 
 /** Read the service through a client of the test, apart from the adapter under test. */
@@ -1361,6 +1462,156 @@ const foregroundWaits: readonly ForegroundWait[] = [
   },
 ];
 
+/** The listed sessions, of which only the identity is read. */
+const ListedSessions = S.Array(
+  S.Struct({
+    /** Identify the session. */
+    id: S.String,
+  }),
+);
+
+/** List the sessions directly below a session, as another client sees them. */
+async function listedChildren({ view }: Scene, parentID: string) {
+  const answer: unknown = await view.client.session.list({
+    parentID,
+  });
+
+  return S.decodeUnknownSync(ListedSessions)(listed(answer));
+}
+
+/** Name the only child of a session. */
+async function onlyChild(scene: Scene, session: string) {
+  const children = await listedChildren(scene, session);
+
+  const [child] = children;
+
+  assert(child, "No child session is listed");
+
+  expectReported(children.length, 1);
+
+  return child.id;
+}
+
+// 1500 tokens, which cost 0.006 dollars at the price of the priced model.
+const childUsage: ModelUsage = {
+  input: 1000,
+  output: 500,
+};
+
+/** The held replies of a case whose child reports its usage while the parent still works. */
+type SpendingReplies = {
+  /** Answer the parent after it has started the child. */
+  readonly parent: HeldReply;
+
+  /** Answer the only turn of the child. */
+  readonly child: HeldReply;
+};
+
+/** Create the held replies of one such case. */
+function spendingReplies(): SpendingReplies {
+  return {
+    parent: heldReply(),
+    child: heldReply(),
+  };
+}
+
+/** Let the parent start one child and keep both sessions waiting for the model. */
+function spendingScript({ parent, child }: SpendingReplies): Script {
+  return {
+    parent: [backgroundChild(), parent],
+    child: [child],
+  };
+}
+
+/** Let the child end its only turn with its usage while the parent still waits for the model. */
+async function endChildWithUsage(
+  scene: Scene,
+  session: string,
+  { parent, child }: SpendingReplies,
+) {
+  await requested(parent);
+
+  await requested(child);
+
+  const childSession = await onlyChild(scene, session);
+
+  child.send(childUsage);
+
+  await rested(scene, childSession);
+}
+
+/** One case about the use of a child. */
+type SpendingCase = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Bound the child and price the model. */
+  readonly settings: SceneSettings;
+};
+
+/** The limits that the usage of the child reaches. */
+const reachedCosts: readonly SpendingCase[] = [
+  {
+    title: "stop the work when the tokens of its children reach the limit",
+    settings: {
+      children: tokenLimit(1500),
+    },
+  },
+  {
+    title: "stop the work when the cost of its children reaches the limit in dollars",
+    settings: {
+      children: dollarLimit(0.005),
+      setup: allowEveryToolAtPrice,
+    },
+  },
+  {
+    title: "stop the work when a model without a price leaves the cost unmeasured",
+    settings: {
+      children: dollarLimit(1000),
+    },
+  },
+];
+
+/** The closest limits that the same usage does not reach. */
+const allowedCosts: readonly SpendingCase[] = [
+  {
+    title: "complete the work when its children stay one token below the limit",
+    settings: {
+      children: tokenLimit(1501),
+    },
+  },
+  {
+    title: "complete the work when its children stay below the limit in dollars",
+    settings: {
+      children: dollarLimit(0.007),
+      setup: allowEveryToolAtPrice,
+    },
+  },
+];
+
+/** Lose every interrupt before it reaches the service, so that it has no effect. */
+function dropInterrupts(send: typeof fetch) {
+  /** Send every other request unchanged. */
+  const transport: typeof fetch = async (...args) => {
+    const { pathname } = new URL(new Request(...args).url);
+
+    return pathname.endsWith("/interrupt") ? loseReply() : send(...args);
+  };
+
+  return transport;
+}
+
+/** Keep every option of an adapter except the limits for children. */
+function withoutChildren(options: Options): Options {
+  const copy = {
+    ...options,
+  };
+
+  Reflect.deleteProperty(copy, "children");
+
+  return copy;
+}
+
 /** Read the key and the kind of all enrolled work. */
 function savedWork() {
   return Effect.gen(
@@ -1622,6 +1873,141 @@ function roundsAndCommand(session: string, { child, shell }: Natives) {
   ];
 }
 
+// The answer names what it reports, so the error of a failed call cannot pass as an answer. The
+// group keeps its name without any call in it, so the question counts the calls.
+const automationQuestion =
+  'return "automation:" + (Object.keys(tools.automation ?? {}).length > 0)';
+
+/** Ask the code tool of OpenCode whether it offers automations. */
+function automationCall(): ModelCall {
+  return {
+    name: "execute",
+    arguments: JSON.stringify({
+      code: automationQuestion,
+    }),
+  };
+}
+
+/** A model request, of which only the roles and the contents of its messages are read. */
+const ModelRequest = S.Struct({
+  /** Hold the history that the model is told. */
+  messages: S.Array(
+    S.Struct({
+      /** Tell the result of a tool call, called tool, from other messages. */
+      role: S.String,
+
+      /** Hold what the message says. */
+      content: S.optional(S.Unknown),
+    }),
+  ),
+});
+
+/** Receive one checked message of a model request. */
+type ModelMessage = (typeof ModelRequest.Type)["messages"][number];
+
+/** Find the answer about automations in one message, if it is the result of a tool call. */
+function automationAnswerOf({ role, content }: ModelMessage) {
+  if (role !== "tool") {
+    return [];
+  }
+
+  return String(JSON.stringify(content)).match(/automation:(?:true|false)/u) ?? [];
+}
+
+/** Find the answers about automations in one model request. */
+function automationAnswersIn(body: string) {
+  const { messages } = S.decodeUnknownSync(ModelRequest)(JSON.parse(body));
+
+  return messages.flatMap(automationAnswerOf);
+}
+
+/** Keep every model request of one scene. */
+function requestLog() {
+  const bodies: string[] = [];
+
+  /** Add one request. */
+  function hear(body: string) {
+    bodies.push(body);
+  }
+
+  return {
+    bodies,
+    hear,
+  };
+}
+
+/** Tell whether the model was told any answer. */
+function holdsAnswer(answers: readonly string[]) {
+  return answers.length > 0;
+}
+
+/** Wait until the model is told an answer about automations and give each different one. */
+function toldAutomations(bodies: readonly string[]) {
+  /** Read the answers once, because every later request repeats them. */
+  function readAnswers() {
+    return [...new Set(bodies.flatMap(automationAnswersIn))];
+  }
+
+  return eventually(readAnswers, holdsAnswer);
+}
+
+/** A change of a listed child that leaves its use unreadable. */
+type UnreadableUse = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Replace these fields of the complete entry. */
+  readonly fields: Readonly<Record<string, unknown>>;
+};
+
+/** The entries from which the use of a child does not follow. */
+const unreadableUses: readonly UnreadableUse[] = [
+  {
+    title: "leave the outcome unknown when a listed child has no tokens",
+    fields: {
+      tokens: undefined,
+    },
+  },
+  {
+    title: "leave the outcome unknown when a listed child has a negative cost",
+    fields: {
+      cost: -1,
+    },
+  },
+  {
+    title: "leave the outcome unknown when a listed child has no time of creation",
+    fields: {
+      time: {
+        updated: 1,
+        idle: 1,
+      },
+    },
+  },
+];
+
+/** Connect an adapter that lists one existing session as the only child, with changed fields. */
+function listingChild(
+  { access, directory }: Scene,
+  child: string,
+  fields: UnreadableUse["fields"],
+) {
+  /** List the child below the prompted session and nothing anywhere else. */
+  function answer(query: ChildQuery) {
+    if (!startsPromptedList(query, child)) {
+      return childPage([]);
+    }
+
+    return childPage([
+      {
+        ...childEntry(child, query.parentID, directory),
+        ...fields,
+      },
+    ]);
+  }
+
+  return access.connect(answerChildLists(answer));
+}
+
 postgresSuite(
   "OpenCode background work",
   /** Every case has its own database and its own service. */
@@ -1631,6 +2017,7 @@ postgresSuite(
       script: Script,
       play: (scene: Scene) => Promise<void>,
       send: typeof fetch = fetch,
+      settings: SceneSettings = commonScene,
     ) {
       await database().runPromise(migrate);
 
@@ -1658,14 +2045,17 @@ postgresSuite(
       await withLoopbackService(
         {
           homePath: realpathSync,
-          setup: allowEveryTool,
+          setup: settings.setup ?? allowEveryTool,
           respond: scriptedModel(script),
           start: service.start,
           stop: stdioService.stop,
         },
         /** Connect the adapter and the client of the test to this service. */
         async function openScene({ baseUrl, directory, headers, calls }) {
-          const access = controlledAccess(serviceOptions(baseUrl, directory, headers, send));
+          const access = controlledAccess({
+            ...serviceOptions(baseUrl, directory, headers, send),
+            ...childrenOption(settings),
+          });
 
           const layer = openCode(access.options);
 
@@ -2742,6 +3132,9 @@ postgresSuite(
 
             expectReported(scene.access.count("list children"), 5);
           },
+          fetch,
+          // Without limits for children the case counts the requests of the walk alone.
+          {},
         );
       },
       60000,
@@ -2814,6 +3207,514 @@ postgresSuite(
               releaseCommands(scene);
             }
           },
+        );
+      },
+      60000,
+    );
+
+    // The control is "keep a resting parent running until its child session answers": the same
+    // call starts a child when the stage has limits.
+    test(
+      "start no child session for a stage without limits for children",
+      /** The call of the missing tool gets an error, and all other work goes on. */
+      async function refuseChild() {
+        await withScene(
+          {
+            parent: [backgroundChild(), backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Let the command run at rest, then let it end. */
+          async function playWithoutChildren(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            expectReported(await listedChildren(scene, session), []);
+
+            expectReported((await scene.view.runningJobs(session)).length, 1);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            releaseCommands(scene);
+
+            await completedState(scene, session);
+          },
+          fetch,
+          {},
+        );
+      },
+      60000,
+    );
+
+    for (const { title, settings } of reachedCosts) {
+      test(
+        title,
+        /** The use of an ended child counts while the parent still works. */
+        async function stopSpentWork() {
+          const replies = spendingReplies();
+
+          await withScene(
+            spendingScript(replies),
+            /** End the child with its usage, then follow the work. */
+            async function playSpentWork(scene) {
+              const session = await startWork(scene);
+
+              await endChildWithUsage(scene, session, replies);
+
+              expectReported(await finalState(scene, session), {
+                state: "cancelled",
+              });
+
+              expectSent(scene.access.count("interrupt session"));
+
+              expectReported(await scene.view.activeSessions(), []);
+            },
+            fetch,
+            settings,
+          );
+        },
+        60000,
+      );
+    }
+
+    for (const { title, settings } of allowedCosts) {
+      test(
+        title,
+        /** The tokens of the parent do not count, so they cannot fill the rest of the limit. */
+        async function completeAllowedWork() {
+          const replies = spendingReplies();
+
+          await withScene(
+            spendingScript(replies),
+            /** End the child with its usage, observe, then answer the parent. */
+            async function playAllowedWork(scene) {
+              const session = await startWork(scene);
+
+              await endChildWithUsage(scene, session, replies);
+
+              expectReported(await scene.run(observation(session)), {
+                state: "running",
+              });
+
+              replies.parent.send(childUsage);
+
+              await completedState(scene, session);
+
+              expectReported(scene.access.count("cancel job"), 0);
+
+              expectReported(scene.access.count("interrupt session"), 0);
+            },
+            fetch,
+            settings,
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "report work over its longest time as cancelled only after its command ends",
+      /** Child and parent are stopped, and the command that ignores the request is killed. */
+      async function stopSlowWork() {
+        const childReply = heldReply();
+
+        const parentReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild(), backgroundCommand(stubbornCommand), parentReply],
+            child: [childReply],
+          },
+          /** Observe while everything works and watch the state together with the process. */
+          async function playSlowWork(scene) {
+            try {
+              const session = await startWork(scene);
+
+              await requested(childReply);
+
+              await requested(parentReply);
+
+              const pid = await startedPid(scene);
+
+              const records = await stopRecords(scene, session, pid);
+
+              expectReported(records.filter(isFinal), [
+                {
+                  state: "cancelled",
+                  alive: false,
+                },
+              ]);
+
+              expectSent(scene.access.count("cancel job"));
+
+              expectSent(scene.access.count("interrupt session"));
+
+              expectReported(await scene.view.activeSessions(), []);
+
+              expectReported(await scene.view.runningJobs(session), []);
+            } finally {
+              // A failed test must not leave the command behind.
+              releaseCommands(scene);
+            }
+          },
+          fetch,
+          {
+            children: {
+              ...generousLimits,
+              elapsedMs: 1,
+            },
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop the work when a session appears below a child",
+      /** The depth is reached by the place of a session, also if it never works. */
+      async function stopDeepWork() {
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+          },
+          /** Observe with a direct child, then add a session below it. */
+          async function playDeepWork(scene) {
+            const session = await startWork(scene);
+
+            await requested(childReply);
+
+            await rested(scene, session);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            expectReported(scene.access.count("interrupt session"), 0);
+
+            await createStray(scene, {
+              parentID: await onlyChild(scene, session),
+            });
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+
+            expectReported(await scene.view.activeSessions(), []);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "complete work that has ended before anybody sees its reached limit",
+      /**
+       * A limit cannot cancel work whose every end is proven. The control with the same usage is
+       * "stop the work when the tokens of its children reach the limit".
+       */
+      async function keepProvenEnd() {
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+          },
+          /** Let child and parent end without an observation, then observe. */
+          async function playProvenEnd(scene) {
+            const session = await startWork(scene);
+
+            await requested(childReply);
+
+            await rested(scene, session);
+
+            childReply.send(childUsage);
+
+            await rested(scene, session, 2);
+
+            await completedState(scene, session);
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+          },
+          fetch,
+          {
+            children: tokenLimit(1500),
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "send a lost stop request of a reached limit again with the next observation",
+      /** The first request never reaches the service, so the parent still works after it. */
+      async function repeatLostStop() {
+        const replies = spendingReplies();
+
+        await withScene(
+          spendingScript(replies),
+          /** Observe while every interrupt is lost, then observe with all requests. */
+          async function playLostStop(scene) {
+            const session = await startWork(scene);
+
+            await endChildWithUsage(scene, session, replies);
+
+            const lossy = scene.access.connect(dropInterrupts(fetch));
+
+            // The design leaves open whether this observation reports a state or fails.
+            await scene.runWith(lossy, nameOutcome(observation(session)));
+
+            const lost = scene.access.count("interrupt session");
+
+            expectSent(lost);
+
+            expectReported(await scene.view.activeSessions(), [session]);
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+
+            expectSent(scene.access.count("interrupt session") - lost);
+
+            expectReported(await scene.view.activeSessions(), []);
+          },
+          fetch,
+          {
+            children: tokenLimit(1500),
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "deny an observation that has to stop work without the right to cancel it",
+      /** Reading does not grant stopping. The same scene stops with the right. */
+      async function refuseLimitStop() {
+        const replies = spendingReplies();
+
+        await withScene(
+          spendingScript(replies),
+          /** Observe the reached limit without one right, then with all of them. */
+          async function playRefusedStop(scene) {
+            const session = await startWork(scene);
+
+            await endChildWithUsage(scene, session, replies);
+
+            const limited = refusingOnly(scene.access.connect(fetch), "requestCancellation");
+
+            expectReported(
+              await scene.runWith(limited, nameOutcome(observation(session))),
+              "Denied",
+            );
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+
+            expectReported(await scene.view.activeSessions(), [session]);
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+          },
+          fetch,
+          {
+            children: tokenLimit(1500),
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report cancelled through an adapter without limits after a limit was reached",
+      /** The cancellation is saved, so it does not depend on the limits of a later reader. */
+      async function keepLimitCancellation() {
+        const replies = spendingReplies();
+
+        await withScene(
+          spendingScript(replies),
+          /** Reach the limit, then observe through an adapter that has none. */
+          async function playLaterReader(scene) {
+            const session = await startWork(scene);
+
+            await endChildWithUsage(scene, session, replies);
+
+            expectReported(await finalState(scene, session), {
+              state: "cancelled",
+            });
+
+            const unlimited = withoutChildren(scene.access.connect(fetch));
+
+            expectReported(await scene.runWith(unlimited, observation(session)), {
+              state: "cancelled",
+            });
+          },
+          fetch,
+          {
+            children: tokenLimit(1500),
+          },
+        );
+      },
+      60000,
+    );
+
+    // The control is "offer automations to a session that has no rules".
+    for (const { title, settings } of [
+      {
+        title: "offer no automation to a stage without limits for children",
+        settings: {},
+      },
+      {
+        title: "offer no automation to a stage with limits for children",
+        settings: commonScene,
+      },
+    ]) {
+      test(
+        title,
+        /** An automation could work after the stage, where no walk below it finds the work. */
+        async function hideAutomations() {
+          const log = requestLog();
+
+          await withScene(
+            {
+              parent: [automationCall()],
+              heard: log.hear,
+            },
+            /** Let the session of the stage ask for the tool. */
+            async function playStageQuestion(scene) {
+              await startWork(scene);
+
+              expectReported(await toldAutomations(log.bodies), ["automation:false"]);
+            },
+            fetch,
+            settings,
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "offer no automation to a child session",
+      /** A child has a copy of the rules of the session above it. */
+      async function hideAutomationsFromChild() {
+        const log = requestLog();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [automationCall()],
+            heard: log.hear,
+          },
+          /** Let only the child ask for the tool. */
+          async function playChildQuestion(scene) {
+            await startWork(scene);
+
+            expectReported(await toldAutomations(log.bodies), ["automation:false"]);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "offer automations to a session that has no rules",
+      /** The same call in the same directory answers yes, so the rules make the difference. */
+      async function offerAutomations() {
+        const log = requestLog();
+
+        await withScene(
+          {
+            parent: [],
+            stray: [automationCall()],
+            heard: log.hear,
+          },
+          /** Let another client create a session and ask for the tool there. */
+          async function playControlQuestion(scene) {
+            await promptAsStranger(scene, await createStray(scene, {}));
+
+            expectReported(await toldAutomations(log.bodies), ["automation:true"]);
+          },
+        );
+      },
+      60000,
+    );
+
+    for (const { title, fields } of unreadableUses) {
+      test(
+        title,
+        /** A use that nobody can read bounds nothing, and it is no reached limit either. */
+        async function refuseUnreadableUse() {
+          await withScene(
+            {
+              parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            },
+            /** Observe a complete entry of the child, then the changed one. */
+            async function playUnreadableUse(scene) {
+              const session = await startWork(scene);
+
+              await rested(scene, session);
+
+              // The history of a listed session is read, so the session has to exist.
+              const child = await createStray(scene, {});
+
+              const complete = listingChild(scene, child, {});
+
+              expectReported(await scene.runWith(complete, observation(session)), {
+                state: "running",
+              });
+
+              const changed = listingChild(scene, child, fields);
+
+              expectReported(
+                await scene.runWith(changed, nameOutcome(observation(session))),
+                "UnknownOutcome",
+              );
+
+              expectReported(scene.access.count("cancel job"), 0);
+
+              expectReported(scene.access.count("interrupt session"), 0);
+            },
+          );
+        },
+        60000,
+      );
+    }
+
+    test(
+      "ignore the use of a listed child for a stage without limits for children",
+      /** Nothing is judged there, so missing tokens are no obstacle. */
+      async function ignoreUnreadUse() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Observe the child that has no tokens. */
+          async function playIgnoredUse(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            const child = await createStray(scene, {});
+
+            const changed = listingChild(scene, child, {
+              tokens: undefined,
+            });
+
+            expectReported(await scene.runWith(changed, observation(session)), {
+              state: "running",
+            });
+          },
+          fetch,
+          {},
         );
       },
       60000,

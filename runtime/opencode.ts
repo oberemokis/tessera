@@ -1,9 +1,10 @@
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { Context, Effect, Layer } from "effect";
+import { Clock, Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { legacyAdapter } from "../core/binding.ts";
+import { jsonDigest } from "../digest.ts";
 import { agentContract, type Executor, type Place, type Registration } from "./adapters.ts";
 import {
   AgentRuntime,
@@ -18,6 +19,7 @@ import {
   type Offer,
 } from "./runtime.ts";
 import { createAccessPolicy } from "./access-policy.ts";
+import { type ChildLimits, checkedLimits, judgeChildren } from "./child-limits.ts";
 import { correlation } from "./history.ts";
 import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
 import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
@@ -67,6 +69,13 @@ export type Options = {
    * An absent key leaves the stage unrestricted.
    */
   restricted?: RestrictedRoute;
+
+  /**
+   * Allow direct child sessions within these limits, which count for all children of an attempt
+   * together. Observing the stage stops its work once a limit is reached. An absent key allows no
+   * child session. A restricted route excludes this key, because it decides about children itself.
+   */
+  children?: ChildLimits;
 };
 
 const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
@@ -277,9 +286,28 @@ function researchBinding(project: string, profile: string) {
   };
 }
 
-/** Defer to the client's defaults by omitting agent and permission overrides. */
-function unrestrictedSession() {
-  return {};
+/** Take the tool for child sessions away. */
+const noChildren: Restriction["permissions"][number] = {
+  action: "subagent",
+  resource: "*",
+  effect: "deny",
+};
+
+/** Take the tools for automations away. Their work could begin after the stage, unseen by it. */
+const noAutomations: Restriction["permissions"][number] = {
+  action: "automation_*",
+  resource: "*",
+  effect: "deny",
+};
+
+/**
+ * Keep the agent of the service. Without limits the session can start no child, because nothing
+ * would bound it. A child gets a copy of these rules from the session above it.
+ */
+function unrestrictedSession(children?: ChildLimits) {
+  return {
+    permissions: children ? [noAutomations] : [noChildren, noAutomations],
+  };
 }
 
 /** Forward only the agent and permission rules, never the local profile identity. */
@@ -291,9 +319,9 @@ function restrictedSession(agent: string, permissions: Restriction["permissions"
 }
 
 /** Select the session overrides for this assignment. */
-function sessionRestrictions(restriction?: Restriction) {
+function sessionRestrictions(restriction?: Restriction, children?: ChildLimits) {
   if (!restriction) {
-    return unrestrictedSession();
+    return unrestrictedSession(children);
   }
 
   return restrictedSession(restriction.agent, restriction.permissions);
@@ -335,8 +363,16 @@ function requireLocalService(baseUrl: string, route?: RestrictedRoute) {
   }
 }
 
-/** Common service, project and operation fences for dedicated OpenCode sessions. */
-export function assignment(options: Options, sql: SqlClient.SqlClient, restriction?: Restriction) {
+/**
+ * Common service, project and operation fences for dedicated OpenCode sessions. Only the checked
+ * copy of the limits allows child sessions. The key in the options alone does not.
+ */
+export function assignment(
+  options: Options,
+  sql: SqlClient.SqlClient,
+  restriction?: Restriction,
+  children?: ChildLimits,
+) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
 
   requireBareOrigin(baseUrl);
@@ -604,7 +640,7 @@ export function assignment(options: Options, sql: SqlClient.SqlClient, restricti
             },
             model,
             metadata: correlation(target),
-            ...sessionRestrictions(restriction),
+            ...sessionRestrictions(restriction, children),
           },
           {
             signal,
@@ -771,15 +807,16 @@ export function canSubmitSession(
 
 /**
  * Build OpenCode runtime services for capability discovery, sessions, dispatch, observation,
- * reconciliation, and cancellation. A given route restricts all of them.
+ * reconciliation, and cancellation. A route in the copied approval restricts all of them. Limits
+ * for children act on the session at its creation and on its work at each observation.
  */
 function adapter(
   options: Options,
   sql: SqlClient.SqlClient,
   permit: SubmissionGuard,
-  route?: RestrictedRoute,
+  { restricted: route, children }: Approval,
 ) {
-  const assigned = assignment(options, sql, route && routeRestriction(route));
+  const assigned = assignment(options, sql, route && routeRestriction(route), children);
 
   requireLocalService(options.baseUrl, route);
 
@@ -918,19 +955,6 @@ function adapter(
     if (state === "completed") {
       yield* stage.confirmResult(saved, messages, whileAllowed);
     }
-  });
-
-  /** Report the state of the work. A restricted stage proves its startup controls first. */
-  const observe = Effect.fn(function* (work: Work) {
-    const saved = yield* locateWork(work, stage?.admit);
-
-    const attempt = yield* observeAttempt(work, saved);
-
-    const status = attemptState(attempt);
-
-    yield* proveControls(work.target, attempt, status);
-
-    return status;
   });
 
   /**
@@ -1109,6 +1133,90 @@ function adapter(
     yield* withholdFailure(store.cancel(work.target), work.target, "requestCancellation");
   });
 
+  /** Ask OpenCode to stop the work. The caller has saved the cancellation if there is one to save. */
+  const requestStop = Effect.fn(function* ({ target, session }: Work) {
+    const stopping = stopWork(workStopper(target, workReader(target)), session);
+
+    const answer = yield* withholdFailure(stopping, target, "requestCancellation");
+
+    // Access can end during the last pause or reply, and then the answer is no longer public.
+    yield* confirm(target, "requestCancellation");
+
+    return answer;
+  });
+
+  /** Read what the children have used and name the limit that they have reached, if any. */
+  const reachedLimit = Effect.fn(function* ({ target, session }: Work, limits: ChildLimits) {
+    const uses = yield* workReader(target).childUses(session);
+
+    const now = yield* Clock.currentTimeMillis;
+
+    yield* confirm(target, "observe");
+
+    return judgeChildren(limits, uses, now);
+  });
+
+  /** Go on without the confirmation of a stop, because the next read shows what still runs. */
+  function forgiveLostStop(failure: RuntimeFailure): Effect.Effect<void, RuntimeFailure> {
+    return failure.reason === "Denied" ? Effect.fail(failure) : Effect.void;
+  }
+
+  /** Cancel work whose children reached a limit. This needs the same right as a cancellation. */
+  const stopAtLimit = Effect.fn(function* (work: Work) {
+    yield* confirm(work.target, "requestCancellation");
+
+    // Saved before any stop request, because the reply to one can be lost.
+    yield* saveCancellation(work);
+
+    yield* requestStop(work).pipe(Effect.catch(forgiveLostStop));
+  });
+
+  /**
+   * Hold unfinished work to the limits for its children. Work over a limit is stopped and read
+   * again. A repeated observation sends the requests again until every end is proven.
+   */
+  const enforceLimits = Effect.fn(function* (work: Work, attempt: Attempt) {
+    if (!children) {
+      return attempt;
+    }
+
+    // A limit cannot cancel work whose every end is proven.
+    if (observedEnd(attempt) === "finished now") {
+      return attempt;
+    }
+
+    const limit = yield* reachedLimit(work, children);
+
+    if (limit === undefined) {
+      return attempt;
+    }
+
+    yield* stopAtLimit(work);
+
+    // The stop changes the outcome of the session, so the session is located again too.
+    const saved = yield* locateWork(work);
+
+    return yield* observeAttempt(work, saved);
+  });
+
+  /**
+   * Report the state of the work. A restricted stage proves its startup controls first. Any other
+   * stage is stopped here once its children reach a limit.
+   */
+  const observe = Effect.fn(function* (work: Work) {
+    const saved = yield* locateWork(work, stage?.admit);
+
+    const observed = yield* observeAttempt(work, saved);
+
+    const attempt = yield* enforceLimits(work, observed);
+
+    const status = attemptState(attempt);
+
+    yield* proveControls(work.target, attempt, status);
+
+    return status;
+  });
+
   /**
    * Stop unfinished work and all of its background work. Work that this read proves finished gets
    * no request. If the work cannot be read completely, the requests are sent all the same, because
@@ -1116,7 +1224,7 @@ function adapter(
    * without a saved end, so that a lost read never turns a finished attempt into a cancelled one.
    */
   const cancel = Effect.fn(function* (work: Work) {
-    const { target, session } = work;
+    const { target } = work;
 
     /** Judge the service for this work. It answers no waiting request. */
     function admitService(info: unknown) {
@@ -1138,12 +1246,7 @@ function adapter(
       yield* saveCancellation(work);
     }
 
-    const stopping = stopWork(workStopper(target, workReader(target)), session);
-
-    const answer = yield* withholdFailure(stopping, target, "requestCancellation");
-
-    // Access can end during the last pause or reply, and then the answer is no longer public.
-    yield* confirm(target, "requestCancellation");
+    const answer = yield* requestStop(work);
 
     // No cancellation is saved for this attempt, so none may be confirmed.
     if (end === "finished earlier") {
@@ -1207,8 +1310,17 @@ function adapter(
   );
 }
 
-/** Copy the approval of a stage, so that a later change by the caller cannot widen it. */
-function copyApproval({ restricted }: Pick<Options, "restricted">): Pick<Options, "restricted"> {
+/** What the owner approved for a stage: a route, limits for children or neither, but never both. */
+type Approval = Pick<
+  Options,
+  /** Restrict the stage to an approved route. */
+  | "restricted"
+  /** Bound the child sessions of a stage without a route. */
+  | "children"
+>;
+
+/** Copy an approved route. */
+function copyRoute({ restricted }: Approval): Approval {
   return restricted
     ? {
         restricted: structuredClone(restricted),
@@ -1216,13 +1328,54 @@ function copyApproval({ restricted }: Pick<Options, "restricted">): Pick<Options
     : {};
 }
 
-/** Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction. */
+/** Check and copy the limits for children. */
+function copyLimits({ children }: Approval): Approval {
+  return children
+    ? {
+        children: checkedLimits(children),
+      }
+    : {};
+}
+
+/** Tell whether an approval holds a route and limits, of which only one can decide. */
+function isAmbiguous({ restricted, children }: Approval) {
+  return restricted !== undefined && children !== undefined;
+}
+
+/**
+ * Copy the approval of a stage, so that a later change by the caller cannot widen it.
+ * It throws for limits that bound nothing and for limits beside a route.
+ */
+function copyApproval(options: Approval): Approval {
+  if (isAmbiguous(options)) {
+    throw Error("Expected either a restricted route or limits for child sessions");
+  }
+
+  return {
+    ...copyRoute(options),
+    ...copyLimits(options),
+  };
+}
+
+/** Identify the approval of a stage. A stage without one adds nothing. */
+function identifyApproval({ restricted, children }: Approval): readonly string[] {
+  // The checked copy always has the same key order, so equal limits have equal digests.
+  return [
+    ...(restricted ? [routeDigest(restricted)] : []),
+    ...(children ? [jsonDigest(children)] : []),
+  ];
+}
+
+/**
+ * Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction.
+ * It throws for limits for children that bound nothing or stand beside a restricted route.
+ */
 export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
-  const { restricted: route } = copyApproval(options);
+  const approval = copyApproval(options);
 
   /** Reuse one operation store for each acquired runtime. */
   function bind(sql: SqlClient.SqlClient) {
-    return adapter(options, sql, permit, route);
+    return adapter(options, sql, permit, approval);
   }
 
   return Layer.effectContext(Effect.map(SqlClient.SqlClient, bind));
@@ -1237,6 +1390,32 @@ type ServiceOptions = Omit<
   | "workspace"
 >;
 
+/** What each binding reads again, because it can change after the registration. */
+type LiveOptions = Pick<
+  Options,
+  /** Credentials rotate. */
+  | "headers"
+  /** Access is decided live. */
+  | "allow"
+  /** The transport belongs to the credentials. */
+  | "fetch"
+>;
+
+/** Read the live options. An approval that appears only later is not among them. */
+function liveOptions({ headers, allow, fetch: send }: ServiceOptions): LiveOptions {
+  const live = {
+    headers,
+    allow,
+  };
+
+  return send
+    ? {
+        ...live,
+        fetch: send,
+      }
+    : live;
+}
+
 /** List the place values in their recorded order, or nothing while the place is unknown. */
 function placeIdentity(place?: Place) {
   return place ? [place.directory, place.workspace] : [];
@@ -1245,9 +1424,10 @@ function placeIdentity(place?: Place) {
 /**
  * Register OpenCode 2.5.1 as an agent executor without contacting the service.
  * It throws when the service URL is not a bare origin. For a restricted stage it also throws when
- * the service is not on a loopback address.
- * Registration fixes the URL, the model and the approval of a restricted stage. Each binding takes
- * the current headers and access rule.
+ * the service is not on a loopback address. It throws for limits for children that bound nothing or
+ * stand beside a restricted route.
+ * Registration fixes the URL, the model, the approved route and the limits for children. Each
+ * binding takes the current headers and access rule.
  */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
   const { baseUrl } = options;
@@ -1259,7 +1439,7 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
 
   const approval = copyApproval(options);
 
-  const approvalIdentity = approval.restricted ? [routeDigest(approval.restricted)] : [];
+  const approvalIdentity = identifyApproval(approval);
 
   // Bindings persist a digest of this URL, so a credential must never reach the identity.
   requireBareOrigin(baseUrl);
@@ -1276,8 +1456,8 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
   function bind(place: Place, permit: SubmissionGuard) {
     return openCode(
       {
-        // Credentials rotate and access is decided live, so only the target below is fixed.
-        ...options,
+        // Everything but the live options is fixed, so nothing can differ from the identity.
+        ...liveOptions(options),
         ...approval,
         baseUrl,
         model,

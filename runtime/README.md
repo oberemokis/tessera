@@ -155,7 +155,9 @@ binds `openCode` to each assigned directory and workspace. Supply the pinned
 `allow` callback checks the current actor, assigned target, workspace lease and
 action. Bind a client per assignment, with exclusive control of its
 single-prompt session. Use a non-retrying transport. Without a restricted route
-no tools are enforced here. Model ceilings are never enforced.
+the adapter withholds only the tools for
+[child sessions and automations](#limit-child-sessions). It enforces no ceiling
+for the model of the prompted session.
 
 The adapter binds the `allow` callback once, when its layer is built. Replacing
 it in the options later has no effect on that layer. It is asked before each
@@ -165,7 +167,7 @@ returns `Denied` and sends nothing more. A callback that throws counts as a refu
 and its error is not reported. A session created as access ends is still saved.
 Its creator can `locate` it when access returns.
 
-The ordinary adapter relies on the host for those restrictions. The
+The ordinary adapter relies on the host for all other restrictions. The
 session-free probe covers only the capabilities it advertises. It reads only the
 service version, because reading the project location makes OpenCode 2.5.1 run
 the project's plugins. A wrong directory or project is therefore found when the
@@ -255,6 +257,51 @@ parent session confirms its own end.
 Tessera has no command that declares work finished. If the host can no longer
 prove the end, the stage stays blocked.
 
+### Limit child sessions
+
+By default a stage without a [restricted route](#restricted-opencode-stages)
+cannot start a child session: its session gets no tool `subagent`. To allow
+direct children, pass `children` in the options of `openCode` or
+`openCodeExecutor`. Three limits then hold for all children of an attempt
+together. Each counts as reached at its value:
+
+| Limit | Set by | Reached when |
+| --- | --- | --- |
+| Depth | Fixed at one level | A child has a child of its own. |
+| Time | `elapsedMs` | This many milliseconds passed since the first child was created. The time ends with the last child at rest. |
+| Use | `cost.atMost` in the `cost.unit` `usd` or `tokens` | The children used this much. In `usd`, a child with tokens but no cost also counts, because its model has no price. |
+
+`openCode` and `openCodeExecutor` throw if `children` stands beside `restricted`
+or if a limit is not a positive finite number. `elapsedMs` must also be whole.
+Registration copies the limits. They belong to its identity, so changed limits
+make another registration.
+
+Every observation of an unfinished attempt judges the limits, and so does
+`reconcile`. If one is reached, the call saves the cancellation, stops the work
+like `requestCancellation` and observes again. The stage stays `running` or
+`unknown` until every end is proven, then it is `cancelled`. Until then each
+observation that finds a limit reached sends the stop requests again. The caller
+therefore needs the right `requestCancellation`. Without it, the observation
+returns `Denied` once a limit is reached. If the use of any child cannot be
+read, the observation returns `UnknownOutcome` and stops nothing. An attempt
+that has already ended at the observation keeps its result, even if its children
+used more than a limit.
+
+No session of a stage without a restricted route gets the tools for automations,
+with or without `children`. An automation could start work after the stage ended.
+
+Know what these limits do not cover:
+
+- A limit takes effect at the next observation, not at the moment it is reached.
+  Children can use more than the limit until then.
+- The time is measured with the clock of Tessera against the times that OpenCode
+  reports. Keep both clocks in agreement.
+- Only the cancellation is saved, not the limit that caused it.
+- Work that a command starts itself, such as another `opencode` process or a
+  request to the service, is not a child. Nothing here bounds it.
+- A session keeps the rules it was created with. One that an older Tessera
+  created can still start children and automations.
+
 ### Work in OpenCode
 
 These rules hold for OpenCode 2.5.1:
@@ -279,9 +326,10 @@ These rules hold for OpenCode 2.5.1:
 - If a result of background work wakes a session, and it then continues a session
   whose earlier call had failed, the attempt stays `UnknownOutcome`. A person has
   to resolve it.
-- A child that starts a child of its own blocks the stage for good. So does a
-  prompt to a child that its parent did not send. Do not write to a child
-  session yourself.
+- A child that starts a child of its own keeps the stage from completing. With
+  [limits](#limit-child-sessions) the next observation cancels the stage. A
+  prompt to a child that its parent did not send blocks the stage for good. Do
+  not write to a child session yourself.
 - OpenCode forgets its commands when it restarts. The end of such a command is
   proven only if Tessera saved it earlier or the session already received a
   completed result. Otherwise the stage stays blocked. Do not restart the

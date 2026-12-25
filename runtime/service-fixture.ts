@@ -64,6 +64,28 @@ export function textReply() {
   };
 }
 
+/** Say how many tokens the model reports for one reply. */
+export type ModelUsage = {
+  /** Count the tokens of the request. */
+  readonly input: number;
+
+  /** Count the tokens of the reply. */
+  readonly output: number;
+};
+
+/** Report the usage as the model endpoint does, or leave it out. */
+function usageReport(usage?: ModelUsage) {
+  return usage
+    ? {
+        usage: {
+          prompt_tokens: usage.input,
+          completion_tokens: usage.output,
+          total_tokens: usage.input + usage.output,
+        },
+      }
+    : {};
+}
+
 /** Encode one chat update or the terminal finish reason as a server-sent event. */
 function modelEvent(
   delta: object,
@@ -72,8 +94,10 @@ function modelEvent(
     | string
     /** Allow another event before announcing completion. */
     | null,
+  usage?: ModelUsage,
 ) {
   const event = {
+    ...usageReport(usage),
     id: "fixture",
     object: "chat.completion.chunk",
     created: 1,
@@ -98,6 +122,7 @@ export function complete(
     | ReturnType<typeof toolReply>
     /** A plain completion without a tool. */
     | ReturnType<typeof textReply>,
+  usage?: ModelUsage,
 ) {
   response.writeHead(200, {
     "content-type": "text/event-stream",
@@ -105,7 +130,8 @@ export function complete(
 
   response.write(modelEvent(reply.delta, null));
 
-  response.write(modelEvent({}, reply.finish));
+  // The endpoint counts the tokens at the end of a reply.
+  response.write(modelEvent({}, reply.finish, usage));
 
   response.end("data: [DONE]\n\n");
 }
