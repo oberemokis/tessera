@@ -220,6 +220,74 @@ function* createFeedbackReceiptTable() {
 
 const feedbackReceipts = Effect.gen(createFeedbackReceiptTable);
 
+/** Create the table of received events with the indexes that keep one accepted row per content. */
+function* createInboxTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // No foreign key to tessera_runs, because a subscription can exist before the first run. The
+  // adapters own the list of actions, so the check only keeps free text of a host out.
+  yield* sql`create table tessera_webhook_inbox(
+    id bigint generated always as identity primary key,
+    subscription_id text not null, project_id text not null,
+    delivery_id text not null, content_digest text not null,
+    kind text not null check(kind in ('issue','change','push','ci')),
+    object text, revision text, action text check(action ~ '^[a-z_]+$'),
+    state text not null check(state in ('accepted','quarantined','handled','expired')),
+    received_at timestamptz not null default clock_timestamp(),
+    expires_at timestamptz not null,
+    unique(subscription_id,delivery_id,content_digest))`;
+
+  yield* sql`create unique index tessera_webhook_inbox_accepted_content
+    on tessera_webhook_inbox(subscription_id,content_digest) where state='accepted'`;
+
+  yield* sql`create unique index tessera_webhook_inbox_accepted_delivery
+    on tessera_webhook_inbox(subscription_id,delivery_id) where state='accepted'`;
+
+  // Ended rows stay and still recognize a repeat, so every delivery searches all of them.
+  yield* sql`create index tessera_webhook_inbox_content
+    on tessera_webhook_inbox(subscription_id,content_digest)`;
+
+  yield* sql`create index tessera_webhook_inbox_open
+    on tessera_webhook_inbox(subscription_id,id) where state in ('accepted','quarantined')`;
+}
+
+/** Create the tables that count refusals, name possible losses and keep the last served times. */
+function* createReceiverTables() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // One row for each hour bounds what a stranger can write.
+  yield* sql`create table tessera_webhook_refusals(
+    subscription_id text,
+    reason text check(reason in ('unauthenticated','stale','oversized','malformed',
+      'repository','kind','backlog','conflict')),
+    hour timestamptz, count integer not null check(count>0),
+    primary key(subscription_id,reason,hour))`;
+
+  yield* sql`create table tessera_webhook_gaps(
+    id bigint generated always as identity primary key,
+    subscription_id text not null, project_id text not null,
+    reason text not null check(reason in ('offline','backlog','expired')),
+    since timestamptz not null, until timestamptz,
+    closed_by text, closed_at timestamptz,
+    check(until>=since),
+    check((closed_by is null)=(closed_at is null)))`;
+
+  yield* sql`create unique index tessera_webhook_gaps_open
+    on tessera_webhook_gaps(subscription_id,reason) where closed_at is null`;
+
+  yield* sql`create table tessera_webhook_receivers(
+    subscription_id text primary key, served_at timestamptz not null)`;
+}
+
+/** Create everything that the webhook receiver stores. */
+function* createWebhookTables() {
+  yield* createInboxTable();
+
+  yield* createReceiverTables();
+}
+
+const webhookInbox = Effect.gen(createWebhookTables);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -302,11 +370,22 @@ export const beforeFeedbackReceipts = run({
   loader: Migrator.fromRecord(withReviewRequests),
 });
 
+const withFeedbackReceipts = {
+  ...withReviewRequests,
+  "010_feedback_receipts": feedbackReceipts,
+};
+
+/** Restore the last schema without the webhook inbox for upgrade tests. */
+export const beforeWebhookInbox = run({
+  table,
+  loader: Migrator.fromRecord(withFeedbackReceipts),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withReviewRequests,
-    "010_feedback_receipts": feedbackReceipts,
+    ...withFeedbackReceipts,
+    "011_webhook_inbox": webhookInbox,
   }),
 });

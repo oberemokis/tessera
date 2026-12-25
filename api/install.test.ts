@@ -9,6 +9,7 @@ import {
   beforeImports,
   beforeReviewRequests,
   beforeRunSources,
+  beforeWebhookInbox,
 } from "../state/migrations.ts";
 import { readArtifact, setReader, storeArtifact } from "../state/postgres-artifacts.ts";
 import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.ts";
@@ -311,7 +312,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 10);
+    retained(await db.runPromise(Effect.gen(storedState)), 11);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -354,7 +355,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 10);
+    retained(upgraded, 11);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -436,6 +437,18 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       table: "tessera_feedback_receipts",
     },
+    {
+      table: "tessera_webhook_inbox",
+    },
+    {
+      table: "tessera_webhook_refusals",
+    },
+    {
+      table: "tessera_webhook_gaps",
+    },
+    {
+      table: "tessera_webhook_receivers",
+    },
   ])("counts the table $table in the inventory", laterInventory, 30_000);
 
   test.each<PreviousSchema>([
@@ -462,6 +475,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 9,
       schema: beforeFeedbackReceipts,
+    },
+    {
+      version: 10,
+      schema: beforeWebhookInbox,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

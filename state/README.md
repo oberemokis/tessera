@@ -221,7 +221,7 @@ A start without an issue has no row either. To tell the two apart, the loaders l
 the command that started the execution in `tessera_client_commands`. The migration adds
 the index `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 10 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 11 for an upgrade.
 
 ## Review requests
 
@@ -243,3 +243,90 @@ path of a line. A repeated call adds a row and leaves the earlier ones. A reques
 is refused for its form, a disabled route or a foreign address adds none. Neither does
 a call that fails. [readFeedbackReceipts](postgres-feedback.ts) returns the receipts of
 a run, oldest first.
+
+## Webhook inbox
+
+Migration `011_webhook_inbox` adds four tables for the
+[webhook receiver](../api/README.md#webhook-receiver):
+
+| Table | Content |
+| --- | --- |
+| `tessera_webhook_inbox` | One row for each stored event, with its state and times. |
+| `tessera_webhook_refusals` | The number of refused deliveries for each subscription, reason and hour in UTC. All unknown subscriptions share the name `unknown`. |
+| `tessera_webhook_gaps` | The periods in which events can be missing, with their reason and the actor who closed them. |
+| `tessera_webhook_receivers` | The last time at which each subscription was served. |
+
+An inbox row holds the IDs of the subscription, project and delivery, the kind, the
+object (such as `issue/7`), the commit, the action and the SHA-256 digest of the raw
+body. The delivery ID is the only header value that it copies. No table holds the body,
+a signature, a title, a branch name, a person's name or a key.
+
+A row starts nothing. It is a hint, so read the present state through an authorized
+service before acting on it.
+
+### Repeats and conflicts
+
+[acceptEntry](postgres-inbox.ts) stores one event in a transaction of its own and returns
+its verdict after the commit. Deliveries of one subscription wait for each other.
+
+- Content that the inbox accepted before is a `duplicate`, also under another delivery ID
+  and after its row was handled or expired. It adds no row.
+- A known delivery ID with other content is a `conflict`, also after its row was handled or
+  expired. The first row stays as it is. The other content becomes a `quarantined` row,
+  which needs a decision. Repeating the same conflict adds no further row. Once somebody
+  handled the quarantined row, its content counts as accepted before.
+
+GitHub does not sign the delivery ID. Somebody who holds a signed body that the inbox never
+received can therefore send it under an ID of their choice. That uses up the ID, so the real
+delivery with it ends as a `conflict` and waits in quarantine. Nothing limits the number of
+quarantined rows, so watch it.
+
+### Backlog and retention
+
+The backlog counts `accepted` rows only. When it is full, a new event is not stored and a
+`backlog` gap opens. `settleEntry` marks an accepted or quarantined row as `handled`.
+Handling an accepted row makes room.
+
+An accepted row that nobody handled within `retentionMs` becomes `expired` and opens an
+`expired` gap. This happens when the next event reaches the inbox, so `readInbox` can
+still show a row whose time is over. A quarantined row does not expire.
+
+Handled and expired rows stay, because their digest recognizes a repeat. Nothing removes
+them yet, and nothing removes refusal counts or closed gaps either. Plan for this growth.
+
+### Gaps
+
+A gap says that something can be missing, not what. Each subscription has at most one
+open gap for each reason, and a further loss extends it:
+
+- `offline`: nothing served the subscription for longer than tolerated. The trusted host
+  calls `openReceiver` when it starts to serve, before its first `markServed`, which would
+  hide the pause. It then calls `markServed` at a fixed interval and at a clean stop.
+  Tolerate a longer pause than this interval. The first start has nothing to compare and
+  opens no gap.
+- `backlog`: an event was refused because too many waited.
+- `expired`: rows ended before somebody handled them.
+
+Other losses open no gap. Examples are a delivery that ended as `failed`, one that met a
+full listener and one that the repository host never sent.
+
+Only a complete rescan closes a gap. The trusted host passes `closeGap` an effect that
+reads the present state of the repository host and says whether it read everything. The
+store cannot check that claim. One transaction then closes the gap and adds the found
+objects as accepted rows, even beyond the backlog. The result is `false` if there is no
+such open gap, if the rescan is incomplete or if the gap grew meanwhile. An open gap then
+stays open.
+
+### Access
+
+`readInbox`, `settleEntry` and `closeGap` need an actor with a current grant for
+`repository.read` on the configured repository. Its API address and repository ID must be
+those of the subscription. `closeGap` checks the grant before the rescan and again before
+the write. A refused access does not reach the database. The inbox of a revoked
+subscription stays readable.
+
+Settling an entry and closing a gap each write a `tessera_audit` row in the same
+transaction. Reads and refused access write none, so the caller audits them.
+`acceptEntry`, `countRefusal`, `openReceiver` and `markServed` check no grant. Keep them
+inside the trusted host. Every step commits on its own and is `Blocked` inside a caller's
+transaction or on a restored copy.

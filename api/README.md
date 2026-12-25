@@ -541,6 +541,190 @@ The bridge supports the terminal CLI only. Native panels, remote or paired
 terminals, Orca-managed dispatch and creating or deleting worktrees through
 Orca are outside this integration.
 
+## Webhook receiver
+
+[serveWebhooks](webhook.ts) opens a listener for the signed deliveries of a
+repository host. It is off by default. No command starts it, so only a trusted
+host process can open it. A public address and a tunnel are not adopted.
+
+An accepted delivery starts nothing. It is a hint that something changed. The
+consumer reads the [inbox](../state/README.md#webhook-inbox) and then asks an
+authorized service for the present state.
+
+### Open the listener
+
+```ts
+const { origin } = yield* serveWebhooks({ host: "127.0.0.1", port: 8787 }, services);
+```
+
+`host` must be `127.0.0.1` and `port` a whole number from 1024 through 65535.
+Any other setting is refused. A failed start is a `LocalServerError` with the
+reason `invalid`, `busy` or `unavailable`. The calling scope owns the listener.
+Its end interrupts the running deliveries and closes their connections.
+
+The trusted host supplies these `services`:
+
+- `subscription` reads one subscription by its ID. The receiver asks again for
+  every delivery, so a revocation needs no restart. Decode stored values with
+  the [Subscription](../policies/subscription.ts) schema first. The receiver
+  does not check them against it.
+- `reserved` lists every alias that the API, a host or an agent uses. A key
+  under one of these aliases never proves a delivery.
+- `secrets` builds [localSecrets](../policies/local-secrets.ts) around the
+  `authorize` and `consume` callbacks that the receiver passes.
+- `formats` lists the supported hosts. Supply [githubFormat](github-webhook.ts)
+  alone, as [GitLab](#signatures) stays disabled.
+- `inbox` connects `accept` to `acceptEntry` and `refuse` to `countRefusal` of
+  the [PostgreSQL inbox](../state/postgres-inbox.ts). Provide the database and
+  turn every error into `InboxFailure`.
+- `log` writes one line with the ID of a known subscription, the outcome and
+  the number of bytes read.
+
+### Adopt a subscription
+
+A subscription binds one repository at one installation to one project. Every
+field is required:
+
+```json
+{
+  "id": "<at least 32 random letters and digits>",
+  "projectId": "PROJECT-a",
+  "provider": "github",
+  "apiRoot": "https://api.github.com",
+  "repositoryId": "101",
+  "kinds": ["issue", "change", "push", "ci"],
+  "secrets": [{ "secret": { "owner": "harness", "id": "webhook-widgets-a" }, "until": null }],
+  "revoked": false,
+  "limits": {
+    "bodyBytes": 1048576,
+    "backlog": 100,
+    "retentionMs": 86400000,
+    "freshnessMs": 300000
+  }
+}
+```
+
+The limits above are examples, because the schema has no defaults. `bodyBytes`
+can be at most 26,214,400 (25 MiB). `backlog` limits the accepted events that
+nobody handled, and `retentionMs` says how long such an event waits.
+`freshnessMs` limits the distance between a signed time and now, in both
+directions.
+
+The host calls `/v1/webhooks/<id>` below the origin. The body must be a JSON
+object, so select the content type `application/json` at GitHub. `kinds` allows
+these events:
+
+| Kind | GitHub event | GitLab event |
+| --- | --- | --- |
+| `issue` | `issues` | `Issue Hook` |
+| `change` | `pull_request` | `Merge Request Hook` |
+| `push` | `push` | `Push Hook` |
+| `ci` | `check_run`, `check_suite`, `workflow_run`, `status` | `Pipeline Hook`, `Job Hook` |
+
+A `ping` of GitHub with a valid signature gets 202 and leaves no entry.
+
+### Order of checks
+
+1. The method and the address. Then the number of deliveries in progress.
+2. The subscription, for its body limit. An unknown one gets 1 MiB.
+3. The declared length. The body of a larger delivery stays unread.
+4. The body, which is read to its end or just beyond the limit.
+5. The subscription again, in its present state.
+6. The signature over the raw bytes, with every usable key, the newest first.
+7. The signed time, if the host signs one.
+8. The event name and the form of the body.
+9. The repository ID in the body, then the kind.
+10. The inbox. The answer follows its commit.
+
+### Answers
+
+The answer is a status without text:
+
+| Status | Outcome | Meaning |
+| --- | --- | --- |
+| 202 | `accepted` | The inbox holds the event, or a `ping` needed no entry. |
+| 202 | `duplicate` | The inbox already knew the same content. |
+| 400 | `malformed` | The body does not have the form of its event. |
+| 401 | `unauthenticated` | Nothing proves the sender. |
+| 401 | `stale` | The signed time is too far from now. |
+| 403 | `repository` | The body names another repository. |
+| 403 | `kind` | The event is not supported or not allowed. |
+| 404 | none | The address or the method is another one. |
+| 409 | `conflict` | A known delivery ID came with other content. |
+| 413 | `oversized` | The declared length is above the limit. |
+| 503 | `backlog` | Too many accepted events wait. |
+| 503 | `failed` | The receiver could not finish. |
+| 503 | none | 16 deliveries are already in progress. |
+
+An unknown subscription, a revoked one and a wrong key all get 401. Two
+differences remain. The response time can tell a subscription with a usable key
+from an unknown one. A revoked subscription with a limit of its own can answer
+413 where an unknown one answers 401.
+
+A body without a declared length can grow past the limit. The receiver then
+counts it as `oversized` and closes the connection without a status.
+
+After `failed` the event can already be stored, for example when only the log
+failed. A repeat is then a `duplicate`. The receiver never asks a host to
+deliver again, and `failed` opens no [gap](../state/README.md#gaps). Watch the
+log for this outcome. A 404, a 503 for a full listener and an upload that breaks
+off write no log line.
+
+### Signatures
+
+A valid signature proves that the sender knows the key and that the signed
+bytes are unchanged. It grants no access and approves no action. A missing or
+repeated signature header proves nothing.
+
+- **GitHub** sends `X-Hub-Signature-256` with `sha256=` and the hexadecimal
+  HMAC-SHA-256 of the raw body. The key is the secret as UTF-8 text. GitHub
+  signs neither the time, the delivery ID nor the event name, so an old delivery
+  can be sent again. The inbox then finds the same content. The body itself must
+  fit the event name, and a body with the subject of another event is
+  `malformed`.
+- **GitLab** sends `webhook-id`, `webhook-timestamp` and `webhook-signature`.
+  A signature is `v1,` and the Base64 HMAC-SHA-256 of the ID, the time in seconds
+  and the raw body, joined by dots. The key is Base64, with or without the prefix
+  `whsec_`. `X-Gitlab-Token` is not read, so a delivery with this token alone
+  gets 401.
+
+GitLab stays disabled until
+[G-20](https://github.com/oberemokis/tessera/issues/95) observes a real
+installation. The code does not enforce this. Leave
+[gitlabFormat](gitlab-webhook.ts) out of `formats` and adopt no GitLab
+subscription. Without its format such a subscription answers 503.
+
+### Rotate a key
+
+A subscription holds one key, or two during a rotation. The newest comes first,
+and only that one may have no end. The aliases must differ.
+
+1. Store the new key under a new alias.
+2. Put it first in `secrets`. Give the old key an `until` in epoch milliseconds.
+3. Replace the key at the repository host before that time.
+4. After `until` the old key proves nothing. Remove it from the subscription and
+   from its store.
+
+To withdraw a leaked key at once, remove it from `secrets`. Set `revoked` to
+`true` to end the whole subscription.
+
+### Limits and exposure
+
+- The listener takes 16 deliveries at a time. It allows 16 KiB of headers and
+  10 seconds for a complete request.
+- Reading the subscription, judging the delivery and counting a refusal may each
+  take 10 seconds. The first two then end as `failed`. A lost count does not
+  change the answer.
+- The receiver shares no address and no credential with the
+  [control API](#local-http-server). It takes no bearer and has no route to a
+  command or to a repository host.
+- Every process of the machine can reach a loopback listener. Only the signature
+  separates a delivery of the host from any other request.
+- The listener speaks plain HTTP. A relay in front of it sees the content of the
+  deliveries.
+
+The [tests](webhook.test.ts) send synthetic deliveries on the loopback.
+
 ## Local installation and recovery
 
 Install from a reviewed source revision on a **single-user macOS or Linux**
@@ -669,7 +853,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 009, guided, harness,
+the [journal](../state/migrations.ts) through 011, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -734,7 +918,7 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   001–004, 001–005, 001–006, 001–007 and 001–008 prefixes and the full 001–009
+   prefixes from 001–004 through 001–010 and the full 001–011
    sequence. A failed transaction rolls back; a committed upgrade is
    forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and

@@ -51,6 +51,7 @@ const migrations = [
   "run_sources",
   "review_requests",
   "feedback_receipts",
+  "webhook_inbox",
 ];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */

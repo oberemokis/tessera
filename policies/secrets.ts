@@ -4,7 +4,7 @@ import { Context, Data, Effect, Schema } from "effect";
 const id = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]{0,63}$/u));
 
 /** Callers pair a secret alias with either harness or runtime ownership. */
-const Reference = Schema.Struct({
+export const SecretReference = Schema.Struct({
   /** The owner determines whether the harness or runtime manages the credential. */
   owner: Schema.Literals([
     /** Harness ownership directs the provider to resolve and deliver the secret locally. */
@@ -17,7 +17,7 @@ const Reference = Schema.Struct({
 });
 
 /** Only provider aliases belong in durable settings. */
-export type SecretReference = typeof Reference.Type;
+export type SecretReference = typeof SecretReference.Type;
 
 /** Stable codes never carry rejected input, subprocess output or downstream causes. */
 export class SecretFailure extends Data.TaggedError("SecretFailure")<{
@@ -36,7 +36,7 @@ export class SecretFailure extends Data.TaggedError("SecretFailure")<{
 }> {}
 
 /** Accept only a declared secret reference before looking up its value. */
-const decode = Schema.decodeUnknownEffect(Reference, {
+const decode = Schema.decodeUnknownEffect(SecretReference, {
   onExcessProperty: "error",
 });
 

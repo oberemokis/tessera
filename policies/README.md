@@ -55,6 +55,16 @@ plaintext out of telemetry and return no private result. The handle is revoked
 on exit; this cannot erase copies retained by the consumer. A failed operation
 may already have taken effect. Reconcile before any retry.
 
+## Webhook subscriptions
+
+A [subscription](subscription.ts) binds the signed deliveries of one repository
+at one installation to one project. It names the allowed kinds of events, the
+limits and one or two keys. Each key is a harness reference under an alias that
+nothing else uses. These rules choose the usable keys, admit or refuse an event
+and give each outcome its status. They grant no access and approve no action.
+See the [webhook receiver](../api/README.md#webhook-receiver) for its setup and
+the [webhook inbox](../state/README.md#webhook-inbox) for what is stored.
+
 ## Responsibilities
 
 - Decide whether an action is allowed for a task, agent and workspace.
