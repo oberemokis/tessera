@@ -15,6 +15,9 @@ import { actGuided, readGuided, startGuided, stepGuided, type GuidedHost } from 
 import { targetFor } from "../orchestration/guided.ts";
 import type { Layer } from "../orchestration/settings.ts";
 import { createRegistry, type ExecutionKey, type OperationStore } from "../runtime/adapters.ts";
+import { claudeInstallation } from "../runtime/claude-fixture.ts";
+import { claudeStore } from "../runtime/claude-store.ts";
+import { claudeExecutor } from "../runtime/claude.ts";
 import { controlledRuntime } from "../runtime/controlled-fixture.ts";
 import { openCode, type Options } from "../runtime/opencode.ts";
 import { migrateOperations, openCodeStore } from "../runtime/operations.ts";
@@ -1030,6 +1033,271 @@ postgresSuite(
             expectNoNewEffects(controlled);
           },
         );
+      },
+      90000,
+    );
+
+    /** Register Claude Code over one stand-in installation. */
+    function standInExecutor({
+      executable,
+      stateDirectory,
+    }: ReturnType<typeof claudeInstallation>) {
+      /** Allow every action of the executor. */
+      function allow() {
+        return true;
+      }
+
+      return claudeExecutor({
+        executable,
+        stateDirectory,
+        model: "haiku",
+        tools: ["Read", "Edit", "Write"],
+        allow,
+      });
+    }
+
+    /** Step until the run has submitted its prompt. */
+    async function submittedRun(host: GuidedHost, ticket: Ticket): Promise<Run> {
+      const run = await database().runPromise(readGuided(host, ticket));
+      if (run.progress._tag === "observe") {
+        return run;
+      }
+
+      return submittedRun(host, await database().runPromise(stepGuided(host, run.ticket)));
+    }
+
+    /** Keep a backup of a legacy run and of a Claude run whose session is held. */
+    async function heldClaude(
+      options: Options,
+      installation: ReturnType<typeof claudeInstallation>,
+      signal: AbortSignal,
+    ) {
+      // The worker of the legacy run installs the workflow that inspection checks.
+      const { host, proposal, point } = await approve(options, "approved", startLegacy(options));
+
+      await runWorker(options, point.ticket, "before", signal);
+
+      await database().runPromise(claudeStore.migrate);
+
+      const claude = standInExecutor(installation);
+
+      const serving = {
+        ...host,
+        executors: Result.getOrThrow(createRegistry([claude])),
+      };
+
+      const settings = launch(proposal.base, 2, {
+        kind: "run",
+        file: "default.jsonc",
+        config: {
+          version: 1,
+          runtime: {
+            adapter: "claude",
+          },
+        },
+      });
+
+      const first = await startBound(serving, {
+        ...settings,
+        command: controlledProposal(proposal).command,
+        inputEvidence: proposal.inputEvidence,
+      });
+
+      const lead = await approverClient(options);
+
+      const { ticket } = await database().runPromise(actGuided(lead, first.ticket, "approve"));
+
+      const run = await submittedRun(serving, ticket);
+
+      if (run.progress._tag !== "observe") {
+        throw Error("Expected a submitted session");
+      }
+
+      return {
+        serving,
+        claude,
+        ticket: run.ticket,
+        session: run.progress.session,
+        point: {
+          ticket: run.ticket,
+          registration: first.definition.registration,
+          workflowId: "guided-restart",
+        },
+        intact: backup(),
+      };
+    }
+
+    /** Locate a restored session through the Claude adapter without a permit to send. */
+    function claudeObserver(claude: ReturnType<typeof standInExecutor>) {
+      return Effect.fn(
+        /** Compare the saved session of the target with the one that the run names. */
+        function* locateSaved(run: Run, work: Remote) {
+          const target = yield* targetFor(run, work);
+
+          const place = {
+            directory: work.lease.path,
+            workspace: work.lease.identity,
+          };
+
+          const layer = claude.implementation.bind(place, Effect.succeed(false));
+
+          const found = yield* Sessions.pipe(
+            Effect.flatMap(
+              /** Ask for the saved session of the target. */
+              function locateSession(sessions) {
+                return sessions.locate(target);
+              },
+            ),
+            Effect.provide(layer),
+          );
+
+          return found === work.session ? ("located" as const) : ("unknown" as const);
+        },
+      );
+    }
+
+    /** Name the adapter of the restored Claude run as OpenCode. */
+    const rebindToOpenCode = Effect.gen(
+      /** Change the saved definition of the Claude run only, with the digest that the table checks. */
+      function* changeBinding() {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`with rebound as (
+            select project_id,run_id,
+              replace(definition,'"adapter":"claude"','"adapter":"opencode"') as definition
+            from tessera_guided)
+          update tessera_guided as saved set
+            definition=rebound.definition,
+            digest=encode(sha256(convert_to(rebound.definition,'UTF8')),'hex')
+          from rebound
+          where saved.project_id=rebound.project_id and saved.run_id=rebound.run_id`;
+      },
+    );
+
+    test(
+      "inspect a restored Claude run only through its own store",
+      /** The restored session is located, and no inspection starts a process. */
+      async function inspectClaude({ signal }) {
+        const installation = claudeInstallation({
+          holds: true,
+        });
+
+        try {
+          await fixture(
+            /** Inspect with both readers, without the owner and with another binding. */
+            async function inspectCopies({ options }) {
+              const held = await heldClaude(options, installation, signal);
+
+              const readers = readersOf(openCodeReader, ["claude", claudeStore.read]);
+
+              /** Restore the backup and point the workflow at the Claude run. */
+              async function restoreClaude() {
+                await restore(held.intact);
+
+                await database().runPromise(retargetWorkflow(held.ticket));
+              }
+
+              await restoreClaude();
+
+              const found = await database().runPromise(
+                inspectRestore(held.point, claudeObserver(held.claude), readers, readEnrolledWork),
+              );
+
+              await restoreClaude();
+
+              const probe = countingObserver();
+
+              await expectInspectionFailure(
+                inspectWith(held.point, probe.locate, readersOf(openCodeReader), readEnrolledWork),
+                {
+                  _tag: "RestoreMismatch",
+                  reason: "adapter",
+                },
+              );
+
+              await restoreClaude();
+
+              await database().runPromise(rebindToOpenCode);
+
+              // The approval covers the digest of the original definition, so this copy is another run.
+              await expectInspectionFailure(
+                inspectWith(held.point, probe.locate, readers, readEnrolledWork),
+                {
+                  _tag: "RestoreMismatch",
+                  reason: "snapshot",
+                },
+              );
+
+              expect(found.sessions).toEqual([
+                {
+                  session: held.session,
+                  submitted: true,
+                  state: "located",
+                },
+              ]);
+
+              expect(found.unmatchedOperations).toEqual([]);
+
+              expectServiceCount(probe.count(), 0);
+
+              expect(installation.starts()).toHaveLength(1);
+            },
+          );
+        } finally {
+          installation.dispose();
+        }
+      },
+      90000,
+    );
+
+    test(
+      "finish a restored Claude run with the start from before the backup",
+      /** The released session ends, and the original host continues its ticket. */
+      async function continueClaude({ signal }) {
+        const installation = claudeInstallation({
+          holds: true,
+        });
+
+        try {
+          await fixture(
+            /** Put the backup back without the restore hold, then release and finish. */
+            async function finishRestored({ options }) {
+              const held = await heldClaude(options, installation, signal);
+
+              await held.intact();
+
+              await reconnect();
+
+              installation.release();
+
+              const submitted = await database().runPromise(readGuided(held.serving, held.ticket));
+
+              await database().runPromise(completedSession(held.serving, submitted));
+
+              /** Step until the run succeeds, at most a bounded number of times. */
+              async function finish(ticket: Ticket, remaining: number): Promise<string> {
+                const next = await database().runPromise(stepGuided(held.serving, ticket));
+
+                const { progress } = await database().runPromise(readGuided(held.serving, next));
+                if (progress._tag === "succeeded") {
+                  return progress._tag;
+                }
+
+                if (remaining === 0) {
+                  return progress._tag;
+                }
+
+                return finish(next, remaining - 1);
+              }
+
+              expect(await finish(held.ticket, 10)).toBe("succeeded");
+
+              expect(installation.starts()).toHaveLength(1);
+            },
+          );
+        } finally {
+          installation.dispose();
+        }
       },
       90000,
     );

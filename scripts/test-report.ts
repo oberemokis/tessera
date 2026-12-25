@@ -96,6 +96,30 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "pending decisions of both clients take an escalation of a worker and the reply to it for no approval",
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
+  [
+    "standalone run run the task on the installed Claude Code",
+    "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
+  [
+    "standalone run cancel the installed Claude Code",
+    "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
+  [
+    "composable harnesses pass one gate behind OpenCode and the installed Claude Code",
+    "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
+  [
+    "composable harnesses fail one gate behind OpenCode and the installed Claude Code",
+    "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
+  [
+    "Orca client handoff switch clients during a Claude session (managed tree)",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable and TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
+  [
+    "Orca client handoff switch clients during a Claude session (external tree)",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable and TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
+  ],
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */

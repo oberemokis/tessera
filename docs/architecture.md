@@ -21,7 +21,8 @@ Orca is an agent development environment (ADE). Its [terminal bridge](../api/orc
 checks the worktree and calls the CLI. The worktree can remain externally
 owned. Neither the client nor the workspace owner selects an executor.
 Tessera coordinates sessions, workspaces, decisions and recovery.
-The OpenCode service executes agent work; deterministic stages need no session.
+The OpenCode service or [Claude Code](../runtime/README.md#claude-code) executes
+agent work; deterministic stages need no session.
 
 ```text
 OpenCode plugin or Tessera CLI (standalone or in Orca)
@@ -32,7 +33,7 @@ OpenCode plugin or Tessera CLI (standalone or in Orca)
      /    |     \
   State Runtime Workspace
           |       |
-   OpenCode service
+   OpenCode service or Claude Code
           |       |
      Task session + Git worktree
 ```
@@ -52,8 +53,8 @@ cross-session coordination. A session transcript cannot replace those records.
 The [guided](../guided.ts) and [nested harness](../harness.ts) hosts receive a
 registry of trusted executors. Launch selects one for each agent stage and saves
 the choice with the run. [Restore](../state/restore.ts) reads operation records
-through one reader per adapter. OpenCode is the only production executor; the
-controlled runtime is a test fixture. The [binding rules](specs/runtime.json)
+through one reader per adapter. OpenCode and Claude Code are the production
+executors; the controlled runtime is a test fixture. The [binding rules](specs/runtime.json)
 allow a different runtime to review an authorized artifact from an OpenCode
 stage. Switching clients reconnects to the same run; it never transfers an
 executing session.
@@ -106,7 +107,9 @@ can supply several services; selecting one never selects the others.
    required capability, approval, budget or isolation guarantee must be
    enforceable for the whole operation. An advertised feature grants no
    access. Follow [runtime admission](specs/runtime.json) for checks that
-   need an authorized, isolated session.
+   need an authorized, isolated session. If a harness launch cannot choose an
+   executor or a tool, it answers `HarnessBlocked` with `reason: "Invalid"` and
+   `stage`, the ID of the first stage without a usable choice.
 3. **Record and execute.** Freeze the non-secret choices and requirements
    at launch. Record intent before effects and bind each external operation
    to its adapter, target and lease. A client can reconnect without owning
@@ -134,8 +137,8 @@ non-secret service identity and implementation in the
 record the choice. An executor that keeps operation records also supplies a store
 with its tables, migration, schema check and reads. Launch checks only the
 selected executor's store. Restore inspection needs a reader for every installed
-store. [Installation](../api/install.ts) currently sets up only the OpenCode store,
-so another store must be added there.
+store. [Installation](../api/install.ts) sets up only the OpenCode store. A host that
+registers Claude Code [runs `claudeStore.migrate` itself](../runtime/README.md#migrate-the-store).
 
 For example, consider the proposed [browser check](native-capabilities.md).
 A CLI in Orca may start an OpenCode stage on an external worktree. A
@@ -147,8 +150,9 @@ adapter such as Playwright would implement that contract too. Its absence
 cannot trigger a switch to a user's signed-in browser.
 
 The [delivery plan](PLAN.md#capability-adapters) separates these contracts
-from proving a second real executor. Concrete browser providers and the
-second executor remain delivery choices.
+from proving a second real executor. That executor is
+[Claude Code](../runtime/README.md#claude-code). Concrete browser providers
+remain delivery choices.
 
 ### Binding a repository
 
@@ -302,7 +306,7 @@ six-package layout.
 | --- | --- |
 | [core](../core/README.md) | Shared domain schemas, identifiers, commands, events and pure state transitions |
 | [orchestration](../orchestration/README.md) | Planning coordination, scheduling, stage progression, retries and reconciliation |
-| [runtime](../runtime/README.md) | Execution services, the OpenCode adapter, the repository lookup, the inspection of changes and proposed Git hosting operations |
+| [runtime](../runtime/README.md) | Execution services, the OpenCode and Claude Code adapters, the repository lookup, the inspection of changes and proposed Git hosting operations |
 | [state](../state/README.md) | Storage service contract and durable domain/recovery records |
 | [memory](../memory/README.md) | Reusable knowledge, provenance and cross-session context |
 | [policies](../policies/README.md) | Permission decisions, resource limits and approval rules |

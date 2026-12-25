@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   Context,
@@ -40,6 +41,9 @@ import {
   type Executor,
   type Registration,
 } from "./runtime/adapters.ts";
+import { claudeInstallation } from "./runtime/claude-fixture.ts";
+import { claudeStore } from "./runtime/claude-store.ts";
+import { claudeExecutor } from "./runtime/claude.ts";
 import { controlledRuntime } from "./runtime/controlled-fixture.ts";
 import {
   approverClient,
@@ -3304,18 +3308,23 @@ const approvalStatuses = Effect.gen(function* () {
   return yield* sql`select status from tessera_approvals`;
 });
 
-/** Check which adapter a run records, keeps and recovers through. */
-function adapterBinding({
+/** Build the host steps that the cases about executors share. */
+function hostSteps({
   database,
-  reconnect,
   migrateDatabase,
   read,
   step,
-  act,
-  approve,
-  settle,
-  denials,
-}: GuidedContext) {
+}: Pick<
+  GuidedContext,
+  /** Reach the current database. */
+  | "database"
+  /** Prepare its tables. */
+  | "migrateDatabase"
+  /** Read a run. */
+  | "read"
+  /** Advance a run. */
+  | "step"
+>) {
   /** Prepare a repository and a host that trusts exactly the supplied executors. */
   async function boundHost(options: Options, ...entries: Registration<Executor>[]) {
     const base = repository(options.directory, "approved");
@@ -3348,6 +3357,795 @@ function adapterBinding({
 
     return advanceUntil(host, await step(host, run.ticket), phase);
   }
+
+  /** Refuse each substitute host and leave the saved run, including its lease, as it was. */
+  async function expectSubstitutesBlocked(
+    host: GuidedHost,
+    ticket: Ticket,
+    substitutes: readonly GuidedHost[],
+  ) {
+    const saved = await read(host, ticket);
+
+    for (const substitute of substitutes) {
+      await expectTicketRejection(step(substitute, ticket), {
+        reason: "Drift",
+      });
+    }
+
+    expect(await read(host, ticket)).toEqual(saved);
+  }
+
+  /** Read the durable receipt that names the current writer of a leased checkout. */
+  async function writerReceipt({ project }: GuidedHost, path: string) {
+    const { state } = await Effect.runPromise(provisionRoots(project, project.root));
+
+    return readFile(leaseReceiptPath(state, path), "utf8");
+  }
+
+  /** Collect what a client switch must keep: operation, session, lease, writer and bindings. */
+  async function heldWork(host: GuidedHost, ticket: Ticket) {
+    const { definition, progress } = await read(host, ticket);
+
+    if (!("session" in progress)) {
+      throw Error("Missing attached session");
+    }
+
+    return {
+      operation: progress.grant,
+      session: progress.session,
+      lease: progress.lease,
+      writer: await writerReceipt(host, progress.lease.path),
+      bindings: definition.bindings,
+    };
+  }
+
+  return {
+    boundHost,
+    start,
+    advanceUntil,
+    expectSubstitutesBlocked,
+    writerReceipt,
+    heldWork,
+  };
+}
+
+/** Allow every action of the Claude executor. */
+function allowClaude() {
+  return true;
+}
+
+/** Register Claude Code over one stand-in installation. */
+function standInExecutor({ executable, stateDirectory }: ReturnType<typeof claudeInstallation>) {
+  return claudeExecutor({
+    executable,
+    stateDirectory,
+    model: "haiku",
+    tools: ["Read", "Edit", "Write"],
+    allow: allowClaude,
+  });
+}
+
+/** Tell whether a process still exists. */
+function isRunning(pid: number) {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
+
+/** A finished Claude run has one start and no OpenCode effect. */
+const oneStart = {
+  starts: 1,
+  openCodeOperations: 0,
+  openCodeCalls: 0,
+};
+
+/** Check that the guided route runs, cancels and recovers on the Claude executor. */
+function claudeExecution(context: GuidedContext) {
+  const { database, reconnect, read, step, act, approve, settle } = context;
+
+  const { boundHost, start, advanceUntil, expectSubstitutesBlocked, writerReceipt, heldWork } =
+    hostSteps(context);
+
+  /** Give a case one stand-in installation and remove it afterwards. */
+  async function withClaude(
+    changes: Parameters<typeof claudeInstallation>[0],
+    use: (installation: ReturnType<typeof claudeInstallation>, service: Service) => Promise<void>,
+    mode?: Parameters<typeof fixture>[1],
+  ) {
+    const installation = claudeInstallation(changes);
+
+    try {
+      await fixture(
+        /** Run the case beside the OpenCode service of this fixture. */
+        function useInstallation(service) {
+          return use(installation, service);
+        },
+        mode,
+      );
+    } finally {
+      installation.dispose();
+    }
+  }
+
+  /** Prepare a host with these executors and the table of the Claude adapter. */
+  async function claudeHost(options: Options, ...entries: Registration<Executor>[]) {
+    const bound = await boundHost(options, ...entries);
+
+    await database().runPromise(claudeStore.migrate);
+
+    return bound;
+  }
+
+  /** Count the starts of the stand-in together with every OpenCode effect. */
+  async function claudeEffects(
+    installation: ReturnType<typeof claudeInstallation>,
+    service: Service,
+  ) {
+    const operations = await database().runPromise(openCodeOperations);
+
+    return {
+      starts: installation.starts().length,
+      openCodeOperations: operations.length,
+      openCodeCalls: service.calls(),
+    };
+  }
+
+  /** Wait until the held session has announced itself, so that it handles an interrupt. */
+  async function awaitHeldSession(
+    { stateDirectory }: ReturnType<typeof claudeInstallation>,
+    session: string,
+  ) {
+    const events = join(stateDirectory, `${session}.out`);
+
+    /** Tell whether the first event was written. */
+    function hasAnnounced() {
+      return existsSync(events) && readFileSync(events, "utf8").includes('"subtype":"init"');
+    }
+
+    await expect
+      .poll(hasAnnounced, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+  }
+
+  /** Wait until the only started process has ended. */
+  async function awaitEndedProcess(installation: ReturnType<typeof claudeInstallation>) {
+    /** List the started processes that still exist. */
+    function survivors() {
+      /** Read the process ID of one start. */
+      function startedProcess({ pid }: ReturnType<typeof installation.starts>[number]) {
+        return pid;
+      }
+
+      return installation.starts().map(startedProcess).filter(isRunning);
+    }
+
+    await expect
+      .poll(survivors, {
+        timeout: 10_000,
+      })
+      .toEqual([]);
+  }
+
+  /** Start and approve a run on the default Claude executor, then submit its prompt. */
+  async function submitted(options: Options, host: GuidedHost, proposal: unknown) {
+    const first = await start(host, proposal);
+
+    const ready = await approve(options, first.ticket);
+
+    return advanceUntil(host, ready.ticket, "observe");
+  }
+
+  /** Put the proposal of a run on a detached external checkout. */
+  async function externalProposal(options: Options, base: string) {
+    const path = join(dirname(options.directory), "linked");
+
+    await git(options.directory, "worktree", "add", "--detach", path, base);
+
+    return {
+      ...launch(base, 2, runtimeDefault("claude")),
+      externalPath: path,
+    };
+  }
+
+  /** Ask for the external checkout as a second writer. */
+  function competingWriter(
+    host: GuidedHost,
+    { base, externalPath }: Awaited<ReturnType<typeof externalProposal>>,
+  ) {
+    const request = {
+      taskId: "TASK-a",
+      executionId: "EXEC-two",
+      ownership: "external",
+      dirty: "preserve",
+      base,
+      path: externalPath,
+      setup: [],
+    };
+
+    return database().runPromise(allocate(host.project, request, {}));
+  }
+
+  test(
+    "finish a guided run on Claude without OpenCode",
+    /** One start in the leased directory serves a run that was paused and resumed. */
+    async function deliverOnClaude() {
+      await withClaude(
+        {},
+        /** Start, approve, pause, resume and finish. */
+        async function deliver(installation, service) {
+          const { options } = service;
+
+          const registration = standInExecutor(installation);
+
+          const { base, host } = await claudeHost(options, registration);
+
+          const proposal = launch(base, 2, runtimeDefault("claude"));
+
+          const first = await start(host, proposal);
+
+          const ready = await approve(options, first.ticket);
+
+          const paused = await act(host, ready.ticket, "pause");
+
+          const resumed = await act(host, paused.ticket, "resume");
+
+          const observe = await advanceUntil(host, resumed.ticket, "observe");
+
+          const held = await heldWork(host, observe);
+
+          const done = await settle(host, observe);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+
+          expect(installation.starts()).toMatchObject([
+            {
+              directory: await realpath(held.lease.path),
+              prompt: proposal.plan,
+            },
+          ]);
+
+          expect(done.definition.bindings).toMatchObject([
+            {
+              stage: "implement",
+              contract: agentContract,
+              adapter: "claude",
+              origin: {
+                _tag: "default",
+                from: ["run:default.jsonc"],
+              },
+              settings: jsonDigest(registration.identity()),
+            },
+          ]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep a waiting Claude run after the default changes to OpenCode",
+    /** The edit selects the executor of new runs only. */
+    async function editDefault() {
+      await withClaude(
+        {},
+        /** Edit and reorder on a second client, then finish the old run there. */
+        async function changeThenFinish(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(
+            options,
+            standInExecutor(installation),
+            openCodeExecutor(options),
+          );
+
+          const first = await start(host, launch(base, 2, runtimeDefault("claude")));
+
+          await reconnect();
+
+          const next = withExecutors(
+            await operatorClient(options),
+            openCodeExecutor(options),
+            standInExecutor(installation),
+          );
+
+          const later = await start(next, {
+            ...nextLaunch(base),
+            snapshot: launch(base, 2, runtimeDefault("opencode")).snapshot,
+          });
+
+          const ready = await approve(options, first.ticket);
+
+          const done = await settle(next, ready.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expect(done.definition.bindings).toEqual(first.definition.bindings);
+
+          expect(later.definition.bindings).toMatchObject([
+            {
+              adapter: "opencode",
+            },
+          ]);
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each(["managed", "external"] as const)(
+    "continue a held Claude session from another client on a %s worktree",
+    /** The second client keeps the operation, session, lease, writer and binding. */
+    async function switchClient(ownership) {
+      await withClaude(
+        {
+          holds: true,
+        },
+        /** Submit on one client, reconnect, release and finish on another. */
+        async function continueElsewhere(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(options, standInExecutor(installation));
+
+          const proposal =
+            ownership === "external"
+              ? await externalProposal(options, base)
+              : launch(base, 2, runtimeDefault("claude"));
+
+          const observe = await submitted(options, host, proposal);
+
+          const held = await heldWork(host, observe);
+
+          await awaitHeldSession(installation, held.session);
+
+          await reconnect();
+
+          const next = withExecutors(await operatorClient(options), standInExecutor(installation));
+
+          const running = await step(next, observe);
+
+          expect(await heldWork(next, running)).toEqual(held);
+
+          installation.release();
+
+          const done = await settle(next, running);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+
+          // Success retires an external writer, so only a managed receipt stays to be compared.
+          if (ownership === "managed") {
+            expect(await writerReceipt(next, held.lease.path)).toBe(held.writer);
+          }
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "cancel a held Claude session and free its writer",
+    /** The interrupt ends the process before the checkout takes another writer. */
+    async function cancelHeld() {
+      await withClaude(
+        {
+          holds: true,
+        },
+        /** Cancel on an external checkout, then ask for a second writer. */
+        async function cancelThenAllocate(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(options, standInExecutor(installation));
+
+          const proposal = await externalProposal(options, base);
+
+          const observe = await submitted(options, host, proposal);
+
+          const held = await heldWork(host, observe);
+
+          await awaitHeldSession(installation, held.session);
+
+          const interrupted = await act(host, observe, "cancel");
+
+          const done = await settle(host, interrupted.ticket);
+
+          expectGuidedStage(interrupted.progress._tag, "interrupt");
+
+          expectGuidedStage(done.progress._tag, "cancelled");
+
+          await awaitEndedProcess(installation);
+
+          await expect(competingWriter(host, proposal)).resolves.toBeDefined();
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep the lease while a Claude session ignores the interrupt",
+    /** An unconfirmed cancellation leaves the run pending until the process ends. */
+    async function cancelIgnored() {
+      await withClaude(
+        {
+          holds: true,
+          stops: false,
+        },
+        /** Cancel, confirm that the writer is still held, then release the session. */
+        async function cancelThenRelease(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(options, standInExecutor(installation));
+
+          const proposal = await externalProposal(options, base);
+
+          const observe = await submitted(options, host, proposal);
+
+          const held = await heldWork(host, observe);
+
+          await awaitHeldSession(installation, held.session);
+
+          const interrupted = await act(host, observe, "cancel");
+
+          const pending = await step(host, interrupted.ticket);
+
+          // The step records its cancellation request and then waits for the runtime to stop.
+          expectGuidedStage((await read(host, pending)).progress._tag, "draining");
+
+          expect(await heldWork(host, pending)).toEqual(held);
+
+          await expect(competingWriter(host, proposal)).rejects.toThrow();
+
+          installation.release();
+
+          const done = await settle(host, pending);
+
+          expectGuidedStage(done.progress._tag, "cancelled");
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "keep the lease of a lost Claude process without a second start",
+    /** A killed child leaves the outcome unknown, and no other executor may take over. */
+    async function loseProcess() {
+      await withClaude(
+        {
+          holds: true,
+        },
+        /** Kill the held child, then step again on both hosts. */
+        async function killThenStep(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(options, standInExecutor(installation));
+
+          const observe = await submitted(options, host, launch(base, 2, runtimeDefault("claude")));
+
+          const held = await heldWork(host, observe);
+
+          await awaitHeldSession(installation, held.session);
+
+          for (const { pid } of installation.starts()) {
+            process.kill(pid, "SIGKILL");
+          }
+
+          await awaitEndedProcess(installation);
+
+          const saved = await read(host, observe);
+
+          for (const ticket of [observe, observe]) {
+            await expectTicketRejection(step(host, ticket), {
+              reason: "Uncertain",
+            });
+          }
+
+          await expectSubstitutesBlocked(host, observe, [
+            withExecutors(host, openCodeExecutor(options)),
+          ]);
+
+          expect(await read(host, observe)).toEqual(saved);
+
+          expect(await heldWork(host, observe)).toEqual(held);
+
+          expect(await claudeEffects(installation, service)).toEqual(oneStart);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "reattach a run without bindings to its OpenCode session beside the Claude store",
+    /** A second registered executor must not move or repeat old work. */
+    async function reattachLegacy() {
+      await withClaude(
+        {},
+        /** Open the session with OpenCode only, then finish on a host with both executors. */
+        async function finishOnBoth(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await claudeHost(options, openCodeExecutor(options));
+
+          const definition = legacyDefinition(
+            launch(base),
+            legacyRegistration(host.project, options),
+          );
+
+          const first = await database().runPromise(
+            beginGuided(definition, host.authorize, host.authority),
+          );
+
+          const ready = await approve(options, first.ticket);
+
+          const send = await advanceUntil(host, ready.ticket, "send");
+
+          const held = await heldWork(host, send);
+
+          await reconnect();
+
+          const both = withExecutors(
+            await operatorClient(options),
+            openCodeExecutor(options),
+            standInExecutor(installation),
+          );
+
+          const observe = await step(both, send);
+
+          const attached = await heldWork(both, observe);
+
+          const done = await settle(both, observe);
+
+          expect(attached).toEqual(held);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expect(service.prompts()).toBe(1);
+
+          expect(installation.starts()).toEqual([]);
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse a launch on Claude while its table is missing",
+    /** The launch checks the store of its executor before it records a run. */
+    async function launchWithoutTable() {
+      await withClaude(
+        {},
+        /** Launch before and after the migration. */
+        async function migrateThenLaunch(installation, { options }) {
+          const { base, host } = await boundHost(options, standInExecutor(installation));
+
+          const proposal = launch(base, 2, runtimeDefault("claude"));
+
+          await expectRunRejection(start(host, proposal), {
+            reason: "Invalid",
+          });
+
+          expect(await database().runPromise(storedLaunches)).toEqual([]);
+
+          await database().runPromise(claudeStore.migrate);
+
+          const first = await start(host, proposal);
+
+          expect(first.definition.bindings).toMatchObject([
+            {
+              adapter: "claude",
+            },
+          ]);
+
+          expect(installation.starts()).toEqual([]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "refuse a step of a run without bindings while the Claude table is missing",
+    /** Such a run reads every registered store, so the unmigrated one blocks until it exists. */
+    async function stepWithoutTable() {
+      await withClaude(
+        {},
+        /** Step the attached OpenCode run before and after the migration. */
+        async function migrateThenFinish(installation, service) {
+          const { options } = service;
+
+          const { base, host } = await boundHost(options, openCodeExecutor(options));
+
+          const both = withExecutors(
+            host,
+            openCodeExecutor(options),
+            standInExecutor(installation),
+          );
+
+          const definition = legacyDefinition(
+            launch(base),
+            legacyRegistration(host.project, options),
+          );
+
+          const first = await database().runPromise(
+            beginGuided(definition, host.authorize, host.authority),
+          );
+
+          const ready = await approve(options, first.ticket);
+
+          const send = await advanceUntil(host, ready.ticket, "send");
+
+          const saved = await read(host, send);
+
+          // An unreadable store never counts as an empty one.
+          await expectTicketRejection(step(both, send), {
+            reason: "UnknownOutcome",
+          });
+
+          expect(await read(host, send)).toEqual(saved);
+
+          expect(service.prompts()).toBe(0);
+
+          await database().runPromise(claudeStore.migrate);
+
+          const done = await settle(both, send);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expect(service.prompts()).toBe(1);
+
+          expect(installation.starts()).toEqual([]);
+        },
+        "complete",
+      );
+    },
+    60000,
+  );
+
+  /** Name the two choices that a worker without them cannot make. */
+  const workerChoices = ["worker/effort", "worker/verified-model"];
+
+  /** Register a simulated worker without the choices beside an executor that declares both. */
+  async function workerHost(options: Options) {
+    const worker = controlledRuntime();
+
+    const capable = controlledRuntime();
+
+    const declaring = capable.executor();
+
+    const { base, host } = await boundHost(
+      options,
+      {
+        ...worker.executor(),
+        adapter: "orca-worker",
+      },
+      {
+        ...declaring,
+        support: {
+          ...declaring.support,
+          capabilities: [...declaring.support.capabilities, ...workerChoices],
+        },
+      },
+    );
+
+    return {
+      base,
+      // The policy grants both choices, so only the worker itself can lack them.
+      host: granting(host, new Set(workerChoices)),
+      worker,
+      capable,
+    };
+  }
+
+  /** Name the simulated worker and what the run needs from it. */
+  function workerNeeding(needs: Parameters<typeof controlledNeeding>[0]): Layer {
+    return {
+      kind: "run",
+      file: "needs.jsonc",
+      config: {
+        version: 1,
+        runtime: {
+          adapter: "orca-worker",
+          ...needs,
+        },
+      },
+    };
+  }
+
+  test(
+    "record missing worker choices as gaps (controlled simulation)",
+    /** Optional needs start the run on the named worker, never on the capable executor. */
+    async function recordGaps() {
+      await fixture(
+        /** Start with both choices optional and read the binding. */
+        async function startWithGaps({ options }) {
+          const { base, host, capable } = await workerHost(options);
+
+          const needs = workerNeeding({
+            optionalCapabilities: workerChoices,
+          });
+
+          const first = await start(host, launch(base, 2, needs));
+
+          expect(first.definition.bindings).toMatchObject([
+            {
+              adapter: "orca-worker",
+              gaps: workerChoices,
+            },
+          ]);
+
+          expect([capable.sessions(), capable.prompts()]).toEqual([0, 0]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each(["worker/effort", "worker/verified-model"])(
+    "refuse a worker without the required %s (controlled simulation)",
+    /** A required choice blocks the launch before a row, a session or a prompt. */
+    async function refuseRequiredChoice(name) {
+      await fixture(
+        /** Offer the launch and count the effects of both executors. */
+        async function launchRefused({ options }) {
+          const { base, host, worker, capable } = await workerHost(options);
+
+          const needs = workerNeeding({
+            requiredCapabilities: [name],
+          });
+
+          await expectRunRejection(start(host, launch(base, 2, needs)), {
+            reason: "Invalid",
+          });
+
+          expect(await database().runPromise(storedLaunches)).toEqual([]);
+
+          expect([
+            worker.sessions(),
+            worker.prompts(),
+            capable.sessions(),
+            capable.prompts(),
+          ]).toEqual([0, 0, 0, 0]);
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** Check which adapter a run records, keeps and recovers through. */
+function adapterBinding({
+  database,
+  reconnect,
+  migrateDatabase,
+  read,
+  step,
+  act,
+  approve,
+  settle,
+  denials,
+}: GuidedContext) {
+  const { boundHost, start, advanceUntil, expectSubstitutesBlocked, writerReceipt, heldWork } =
+    hostSteps({
+      database,
+      migrateDatabase,
+      read,
+      step,
+    });
 
   /** Count controlled and OpenCode effects together, so a substitute cannot hide. */
   async function countEffects(controlled: ReturnType<typeof controlledRuntime>, service: Service) {
@@ -3393,23 +4191,6 @@ function adapterBinding({
     const { id, version, capability } = countedDigest(builtinDigest).registration.implementation;
 
     return jsonDigest([id, version, capability, adapter]);
-  }
-
-  /** Refuse each substitute host and leave the saved run, including its lease, as it was. */
-  async function expectSubstitutesBlocked(
-    host: GuidedHost,
-    ticket: Ticket,
-    substitutes: readonly GuidedHost[],
-  ) {
-    const saved = await read(host, ticket);
-
-    for (const substitute of substitutes) {
-      await expectTicketRejection(step(substitute, ticket), {
-        reason: "Drift",
-      });
-    }
-
-    expectUnchanged(await read(host, ticket), saved);
   }
 
   test(
@@ -3580,30 +4361,6 @@ function adapterBinding({
     },
     60000,
   );
-
-  /** Read the durable receipt that names the current writer of a leased checkout. */
-  async function writerReceipt({ project }: GuidedHost, path: string) {
-    const { state } = await Effect.runPromise(provisionRoots(project, project.root));
-
-    return readFile(leaseReceiptPath(state, path), "utf8");
-  }
-
-  /** Collect what a client switch must keep: operation, session, lease, writer and bindings. */
-  async function heldWork(host: GuidedHost, ticket: Ticket) {
-    const { definition, progress } = await read(host, ticket);
-
-    if (!("session" in progress)) {
-      throw Error("Missing attached session");
-    }
-
-    return {
-      operation: progress.grant,
-      session: progress.session,
-      lease: progress.lease,
-      writer: await writerReceipt(host, progress.lease.path),
-      bindings: definition.bindings,
-    };
-  }
 
   test(
     "keep the operation, session and lease when another client continues the run",
@@ -4789,6 +5546,8 @@ function verifyGuidedDelivery(fixture: DatabaseFixture) {
   interruptRecovery(context);
 
   adapterBinding(context);
+
+  claudeExecution(context);
 }
 
 postgresSuite("guided delivery", verifyGuidedDelivery);

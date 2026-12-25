@@ -1,7 +1,8 @@
 # Runtime
 
 Effect contracts for agent execution engines. OpenCode is the first adapter and
-the only production executor. The controlled runtime is a test fixture.
+[Claude Code](#claude-code) the second. Both are production executors. The
+controlled runtime is a test fixture.
 
 ## Responsibilities
 
@@ -19,7 +20,7 @@ runtime handles the engine interaction for each attempt. A timeout or lost
 connection requires status reconciliation before assuming execution stopped.
 
 This logical layer covers execution adapters; the long-lived Tessera process
-composes multiple layers. Additional production adapters are a future extension.
+composes multiple layers. Further production adapters are a future extension.
 
 ## Stage negotiation
 
@@ -505,6 +506,221 @@ one real worker.
   approves nothing in Tessera.
 
 See the [adapter tests](orca-decisions.test.ts) with recorded answers.
+
+## Claude Code
+
+The [adapter](claude.ts) runs agent work with an installed Claude Code (`claude -p`). Its
+adapter ID is `claude`. It needs no service, and neither OpenCode nor Orca has to run.
+
+### Register the executor
+
+Add `claudeExecutor` to the [registry](#executor-registry), alone or beside
+`openCodeExecutor`:
+
+```ts
+import { createRegistry } from "./adapters.ts";
+import { claudeExecutor } from "./claude.ts";
+import { openCodeExecutor } from "./opencode.ts";
+
+// The result is a failure if two entries share one adapter ID.
+const executors = createRegistry([
+  openCodeExecutor(openCodeOptions),
+  claudeExecutor({
+    executable: "/absolute/path/to/claude",
+    model: "haiku",
+    tools: ["Read", "Edit", "Write"],
+    stateDirectory: "/absolute/path/to/private-directory",
+    allow: isAllowed,
+  }),
+]);
+```
+
+- `tools` takes only `Read`, `Edit` and `Write`. An empty list allows no tool.
+- `stateDirectory` must exist, be private (mode 0700) and lie outside every worktree.
+- `allow` receives the target and the action. Every step asks it again.
+- A saved binding covers the program path, the model, the tools and `stateDirectory`. If
+  one of them changes, a saved run is refused. The version is not part of the binding.
+
+A guided run has one agent stage. Set `runtime.adapter` or the `adapter` of the stage
+`implement` to `claude`. The `adapter` of the stage `test` selects the tool of the check,
+not an executor. To use both executors in one run, start a harness with one agent stage
+that names `opencode` and another that names `claude`.
+
+### Example runs
+
+**One executor, from any terminal.** Put the choice into the developer settings of the host.
+Neither OpenCode nor Orca has to run:
+
+```json
+{
+  "version": 1,
+  "runtime": { "adapter": "claude" }
+}
+```
+
+Start the task with the [Tessera CLI](../api/README.md). The `plan` command then shows the
+adapter `claude`, the file that chose it and the gaps of the stage.
+
+**Both executors in one harness.** Claude Code writes a file, a check reads it with a pure
+tool, and OpenCode gets the reference that this check accepted:
+
+```json
+{
+  "schemaVersion": 1,
+  "projectId": "PROJECT-a",
+  "runId": "RUN-mixed",
+  "executionId": "EXEC-mixed",
+  "objective": {
+    "revision": "0123456789abcdef0123456789abcdef01234567",
+    "brief": "Draft a note and review it",
+    "selected": []
+  },
+  "bounds": { "depth": 1, "children": 3, "concurrency": 1, "timeoutMs": 600000, "retries": 0 },
+  "stages": [
+    {
+      "_tag": "sequence",
+      "id": "STAGE-root",
+      "parent": null,
+      "input": null,
+      "when": "always",
+      "failure": "block",
+      "units": 3,
+      "grants": ["check", "loadSession", "dispatch", "observe", "requestCancellation"],
+      "result": "STAGE-review"
+    },
+    {
+      "_tag": "agent",
+      "id": "STAGE-draft",
+      "parent": "STAGE-root",
+      "input": null,
+      "when": "always",
+      "failure": "block",
+      "units": 1,
+      "grants": ["loadSession", "dispatch", "observe", "requestCancellation"],
+      "maxAttempts": 1,
+      "adapter": "claude",
+      "instructions": "Write the draft to note.txt."
+    },
+    {
+      "_tag": "check",
+      "id": "STAGE-note",
+      "parent": "STAGE-root",
+      "input": null,
+      "when": "always",
+      "failure": "block",
+      "units": 1,
+      "grants": ["check"],
+      "maxAttempts": 1,
+      "rule": "The note is complete.",
+      "tool": {
+        "contract": { "id": "file-text", "version": "1" },
+        "input": "{\"path\":\"note.txt\"}"
+      }
+    },
+    {
+      "_tag": "agent",
+      "id": "STAGE-review",
+      "parent": "STAGE-root",
+      "input": "STAGE-note",
+      "when": "always",
+      "failure": "block",
+      "units": 1,
+      "grants": ["loadSession", "dispatch", "observe", "requestCancellation"],
+      "maxAttempts": 1,
+      "adapter": "opencode",
+      "instructions": "Review the note."
+    }
+  ]
+}
+```
+
+The host supplies a tool for the contract `file-text` and the evaluator that judges the check. The
+second session never sees the prompt or the answer of the first one. The
+[harness tests](../harness.test.ts) run this arrangement in both orders.
+
+### Migrate the store
+
+Run [`claudeStore.migrate`](claude-store.ts) after the migrations of the state and before
+the first run. It creates the table `tessera_claude` and can be repeated. The
+[installation](../api/install.ts) does not do this. A host without this executor needs
+nothing, and saved OpenCode runs keep their adapter.
+
+If the host registers the executor without the table:
+
+- A launch that selects `claude` is refused before anything is recorded.
+- An old run without saved bindings cannot continue, because its operation is searched in
+  every registered store. The missing table gives `UnknownOutcome`.
+- A run with a saved binding to OpenCode is not affected.
+
+### What runs
+
+Each operation gets one process. A small [launcher](claude-launch.ts) starts it and ends
+at once, so the process outlives the host and a closed Orca terminal.
+
+- **Files.** The process reads the prompt from a private file and writes its events to
+  another one. Both lie in `stateDirectory`, beside a file with the error output. They
+  hold prompts and answers. Nobody removes them, so plan their removal yourself.
+- **Login.** The process uses the login of the account that runs the host.
+- **Environment.** It receives `HOME`, `PATH`, `USER`, `LANG`, `TMPDIR` and
+  `DISABLE_AUTOUPDATER=1`, and nothing else. An API key of the host does not reach it.
+- **Rights.** It starts in the assigned directory with the registered tools only. It has
+  no shell and loads no MCP server, no hooks and no settings of the project. If the session
+  reports another tool or an MCP server, the attempt fails.
+- **Protected paths.** Claude Code itself refused to write to `.git`, `.claude` and
+  `.mcp.json` when this was tried. The adapter adds no rule of its own for them.
+
+### Recover and cancel
+
+A start is claimed once and never repeated. An observation reads the event file first and
+then looks for the process:
+
+| Evidence | State |
+| --- | --- |
+| A successful result | `completed` |
+| An abort after a saved cancellation | `cancelled` |
+| No such end, and the process lives | `running` |
+| Another result, and the process is gone | `failed` |
+| No result, the known process is gone, and a cancellation was saved | `cancelled` |
+| No result, and the process is gone or was never found | `unknown` |
+
+`unknown` blocks the run and keeps its workspace. A restart of the machine during the work
+also ends there, unless a cancellation was saved before.
+
+A cancellation is saved first. Then the group of the process gets an interrupt and up to
+ten seconds to end. The answer is `confirmed` if the next observation says `cancelled`, and
+`requested` otherwise. The adapter does not declare confirmed cancellation as a capability,
+because it cannot confirm the end of a process whose identity was lost.
+
+An event file above 32 MiB is refused as `InvalidReport`, and the run then never ends by
+itself. A cancellation still saves the stop and interrupts the process, but its outcome
+stays unknown. A person has to decide about the worktree.
+
+### Not supported
+
+- [Images and documents](../api/README.md#images-and-documents) as inputs.
+- Questions and permission requests. The API reports `missing: ["decisions"]`.
+- [Restricted stages](#restricted-opencode-stages) and limits for child sessions.
+- Hard budgets. The option `--max-budget-usd` of Claude Code ends only the next turn, so
+  the adapter does not offer it as a limit.
+- The usage report `opencode/usage-report`, which only OpenCode has.
+- Shell and search tools, subagents and MCP servers.
+- API keys and several logins.
+- Windows.
+
+A required capability that the adapter lacks refuses the launch, and an optional one is
+recorded as a gap. A required file blocks the run before its prompt, and an optional one is
+left out as `UnsupportedType`.
+
+### Versions and checks
+
+The adapter was checked with Claude Code 2.1.358. It accepts version 2.1.355 and later ones
+below 3. Before it sends work, it asks the program for its version and its login. Another
+version or a missing login gives `Unavailable`.
+
+Set `TESSERA_TEST_CLAUDE` to the absolute path of the program to run the live cases. They use
+your login and start small sessions of the model `haiku`. The cases in an
+[Orca terminal](../local-orca.test.ts) also need `TESSERA_TEST_ORCA`. CI skips all of them.
+The [other tests](claude.test.ts) use a stand-in for the program.
 
 ## Restricted OpenCode stages
 

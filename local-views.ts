@@ -1,4 +1,5 @@
 import type { Plan, Status } from "./api/operations.ts";
+import type { Binding } from "./core/binding.ts";
 import type { Run } from "./core/guided.ts";
 import { type IssueBrief, issueTarget, type SavedIssue } from "./memory/repository-issue.ts";
 import { managedSlot } from "./workspace/allocation.ts";
@@ -149,6 +150,37 @@ function inputsField({ inputs }: Run["definition"]): InputsField {
   };
 }
 
+/** The part of a plan that lists the adapter of each stage. */
+type BindingsField = Pick<
+  typeof Plan.Type,
+  /** A run from before the bindings has no such field. */
+  "bindings"
+>;
+
+/** Show who does the work and why. The fingerprint and the optional wishes stay private. */
+function planBinding({ stage, contract, adapter, origin, required, gaps }: Binding) {
+  return {
+    stage,
+    contract,
+    adapter,
+    origin,
+    required,
+    gaps,
+  };
+}
+
+/** List the choices in their saved order, or leave the field out for a run that saved none. */
+function bindingsField({ bindings }: Run["definition"]): BindingsField {
+  // An empty list was saved as well, so only a missing one leaves the field out.
+  if (!bindings) {
+    return {};
+  }
+
+  return {
+    bindings: bindings.map(planBinding),
+  };
+}
+
 /**
  * Reattachment must show the exact settings and input the approver was asked to accept.
  * @param run Committed run whose definition is shown.
@@ -170,6 +202,7 @@ export function plan({ ticket, definition, progress }: Run, issue?: ShownIssue):
     inputEvidence: inputEvidence ? evidence(command.actorId, inputEvidence) : null,
     pendingDecision: progress._tag === "waiting" ? "accept-plan" : null,
     ...inputsField(definition),
+    ...bindingsField(definition),
     ...issueField(issue),
   };
 }

@@ -144,6 +144,14 @@ function refuseLaunch() {
   return invalid;
 }
 
+/** Name the stage that has no usable implementation, but not the registration that rejected it. */
+function refuseStage(stage: Stage["id"]) {
+  return new HarnessBlocked({
+    reason: "Invalid",
+    stage,
+  });
+}
+
 /** Deny a step whose recorded executor or tool this host no longer supplies unchanged. */
 function denyStep() {
   return denied;
@@ -329,9 +337,16 @@ function bindCheckTool(
   return bindTool(operations, toolRequest(stage));
 }
 
-/** Choose the implementation that this kind of stage needs. */
-function bindStage(host: HarnessHost, stage: BoundStage) {
-  return isAgentStage(stage) ? bindExecutor(host, stage) : bindCheckTool(host, stage);
+/** Choose the implementation that this kind of stage needs, or name the stage that has none. */
+function bindStage(host: HarnessHost, stage: BoundStage): Result.Result<Binding, HarnessBlocked> {
+  const chosen = isAgentStage(stage) ? bindExecutor(host, stage) : bindCheckTool(host, stage);
+
+  /** Keep the cause private: the caller named this stage and learns nothing else. */
+  function nameStage() {
+    return refuseStage(stage.id);
+  }
+
+  return Result.mapError(chosen, nameStage);
 }
 
 /** Choose every executor and tool in plan order. A plan needs only what its stages use. */
@@ -347,7 +362,7 @@ function bindStages(host: HarnessHost, { stages }: HarnessPlan) {
     return bindings;
   }
 
-  return Result.mapError(Result.gen(bindInOrder), refuseLaunch);
+  return Result.gen(bindInOrder);
 }
 
 /** Pair each stage that needs an implementation with its name, leaving out a stage without one. */

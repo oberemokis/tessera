@@ -30,6 +30,7 @@ import { openCodeDecisions } from "./opencode-decisions.ts";
 import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
 import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { stopWork } from "./opencode-stop.ts";
+import { bindUsageReport, sessionUsage, UsageReport } from "./opencode-usage.ts";
 import {
   hasSavedEnd,
   observeWork,
@@ -91,7 +92,14 @@ export type Options = {
   decisions?: true;
 };
 
-const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
+/** List what the adapter offers. The probe, the declared support and each submission share it. */
+const capabilities = Object.freeze([
+  "loadSession",
+  "dispatch",
+  "observe",
+  "requestCancellation",
+  sessionUsage.capability,
+]);
 
 export const denied = new RuntimeFailure({
   reason: "Denied",
@@ -626,6 +634,12 @@ export function assignment(
       return yield* uncertain;
     }
 
+    // Only the usage report needs these numbers, so unreadable ones must not fail the lookup.
+    const usage: unknown = {
+      cost: session.cost,
+      tokens: session.tokens,
+    };
+
     return {
       ...saved,
       info,
@@ -633,6 +647,7 @@ export function assignment(
       project,
       outcome: session.outcome,
       isFork: session.fork !== undefined,
+      usage,
     };
   });
 
@@ -1166,8 +1181,9 @@ export function canSubmitSession(
 
 /**
  * Build OpenCode runtime services for capability discovery, sessions, dispatch, observation,
- * reconciliation, and cancellation. A route in the copied approval restricts all of them. Limits
- * for children act on the session at its creation and on its work at each observation.
+ * reconciliation, cancellation, and the usage report. A route in the copied approval restricts all
+ * of them. Limits for children act on the session at its creation and on its work at each
+ * observation.
  */
 function adapter(
   options: Options,
@@ -1776,6 +1792,7 @@ function adapter(
     Context.add(Cancellation, {
       cancel,
     }),
+    Context.add(UsageReport, bindUsageReport(assigned, stage?.admit)),
   );
 }
 

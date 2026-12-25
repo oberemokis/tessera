@@ -1,4 +1,5 @@
 import { Context, type Effect, Schema as S, type Stream } from "effect";
+import { Binding } from "../core/binding.ts";
 import { DecisionState, Reply, Shown } from "../core/decision.ts";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { HostState } from "../core/host-operation.ts";
@@ -244,6 +245,27 @@ const PlanInput = S.Struct({
   required: ManifestEntry.fields.required,
 });
 
+/** Show one saved adapter choice, without its fingerprint and the full list of optional wishes. */
+const PlanBinding = S.Struct({
+  /** Receive the name of the stage. */
+  stage: Binding.fields.stage,
+
+  /** Receive the contract that the adapter serves for this stage. */
+  contract: Binding.fields.contract,
+
+  /** Receive the name of the adapter that does the work. */
+  adapter: Binding.fields.adapter,
+
+  /** Learn whether the stage, the default or the legacy rule chose the adapter, and from where. */
+  origin: Binding.fields.origin,
+
+  /** Receive the capabilities that the stage cannot run without. */
+  required: Binding.fields.required,
+
+  /** Receive the optional capabilities that the adapter lacks. */
+  gaps: Binding.fields.gaps,
+});
+
 /** A single committed review view; never resolve live task settings on reattachment. */
 export const Plan = S.Struct({
   /** Receive the execution ticket for the committed plan under review. */
@@ -298,6 +320,13 @@ export const Plan = S.Struct({
 
   /** Receive the frozen inputs in the order of delivery. A run without any has no such field. */
   inputs: S.optionalKey(S.Array(PlanInput)),
+
+  /**
+   * Learn which adapter does the work of each stage, what chose it and which optional capabilities
+   * it lacks. The choices are fixed at launch and keep their saved order. A run from before the
+   * bindings has no such field.
+   */
+  bindings: S.optionalKey(S.Array(PlanBinding)),
 
   /**
    * Receive the captured issue behind the plan. A run that started without one has no such field.

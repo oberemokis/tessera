@@ -3,7 +3,10 @@
 Tessera is a local platform for composing engineering harnesses, from project
 specifications to verified code changes, research reports and measured comparisons.
 Use the [Tessera CLI or OpenCode plugin](api/README.md) to control a run.
-The CLI also works in an Orca terminal. The OpenCode service executes agent work.
+The CLI also works in an Orca terminal. The OpenCode service or Claude Code executes
+agent work, as the [runtime guide](runtime/README.md) describes. Orca is the development
+environment that shows worktrees and terminals, the CLI and the plugin are clients, and
+the OpenCode service and Claude Code are executors.
 
 ## Documentation
 
@@ -28,10 +31,12 @@ and put `opencode` 2.5.1 and `rg` on `PATH`:
 TESSERA_TEST_POSTGRES=1 bun run check
 ```
 
-CI fails when a test is skipped without an accepted reason. Nine platform tests
-stay skipped there: seven need an Orca executable (`TESSERA_TEST_ORCA`), one needs
-a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`) and one needs macOS
-(`TESSERA_TEST_SANDBOX=1`). Each run summary lists them with the test counts.
+CI fails when a test is skipped without an accepted reason. The
+[list of accepted skips](scripts/test-report.ts) names each test and what it needs: an
+Orca executable (`TESSERA_TEST_ORCA`), an installed Claude Code with a login
+(`TESSERA_TEST_CLAUDE`), a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`),
+macOS (`TESSERA_TEST_SANDBOX=1`) or Windows. Each run summary lists the skipped tests
+with the test counts.
 
 ## Git hooks
 

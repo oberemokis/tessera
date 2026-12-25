@@ -460,6 +460,9 @@ export class HarnessBlocked extends Data.TaggedError("HarnessBlocked")<{
     | "Stale"
     /** Indicate that uncertainty prevents the harness from proceeding. */
     | "Uncertain";
+
+  /** Name the stage whose executor or tool an admitted launch could not choose. */
+  readonly stage?: Stage["id"];
 }> {}
 
 /** Evaluate synchronously without effects. A runtime or tool observation is never a verdict. */

@@ -7,12 +7,14 @@ import {
   Configuration,
   Decision,
   Operations,
-  type Plan,
+  Plan,
   type Receipt as ReceiptSchema,
   Start,
   type Status,
 } from "./api/operations.ts";
-import type { Ticket } from "./core/guided.ts";
+import { agentContract } from "./core/binding.ts";
+import { Launch, type Run, type Ticket } from "./core/guided.ts";
+import { DomainEvent } from "./core/vocabulary.ts";
 import {
   answer,
   changeDuringInsert,
@@ -29,6 +31,7 @@ import {
   waitForQuery,
 } from "./local-api-fixture.ts";
 import { type ClientSession, localOperations } from "./local-api.ts";
+import { plan as planView } from "./local-views.ts";
 import { decodeAuthority, type Facts } from "./policies/approval.ts";
 import { startExecution } from "./state/postgres.ts";
 import { auditHistory } from "./state/postgres-approvals.ts";
@@ -1259,6 +1262,18 @@ function* inspectPublicApi() {
     plan: initial.plan,
     approverId: initial.approverId,
     expiresAt: initial.expiresAt,
+    bindings: [
+      {
+        stage: "implement",
+        contract: agentContract,
+        adapter: "opencode",
+        origin: {
+          _tag: "legacy",
+        },
+        required: ["loadSession", "dispatch", "observe", "requestCancellation"],
+        gaps: [],
+      },
+    ],
   });
 }
 
@@ -1321,6 +1336,134 @@ function expectPublicPlan(
 
   expect(plan).toEqual(expectedPlan);
 }
+
+/** A saved choice of the settings' default, with one requirement and one recorded gap. */
+const defaultBinding = {
+  stage: "implement",
+  contract: agentContract,
+  adapter: "claude",
+  origin: {
+    _tag: "default",
+    from: ["developer.jsonc"],
+  },
+  required: ["dispatch"],
+  optional: ["claude/usage-report"],
+  gaps: ["claude/usage-report"],
+  settings: "b".repeat(64),
+};
+
+/** What a plan shows of that choice: neither the optional names nor the fingerprint. */
+const shownBinding = {
+  stage: "implement",
+  contract: agentContract,
+  adapter: "claude",
+  origin: {
+    _tag: "default",
+    from: ["developer.jsonc"],
+  },
+  required: ["dispatch"],
+  gaps: ["claude/usage-report"],
+};
+
+/** The saved choices of a run, which a run recorded before bindings lacks. */
+type SavedChoices = {
+  /** List the choices fixed at launch. */
+  readonly bindings?: readonly (typeof defaultBinding)[];
+};
+
+/** Build a committed run that waits for its approval, with the choices saved at launch. */
+function waitingRun(saved: SavedChoices): Run {
+  const definition = S.decodeUnknownSync(Launch)({
+    ...initial,
+    registration: "d".repeat(64),
+    ...saved,
+  });
+
+  const started = S.decodeUnknownSync(DomainEvent.members[0])({
+    _tag: "ExecutionStarted",
+    schemaVersion: 1,
+    runId: start.runId,
+    executionId: start.executionId,
+    eventId: "EVENT-one",
+    sequence: 1,
+    actorId: start.actorId,
+    taskId: start.taskId,
+    stageId: "STAGE-plan",
+    attemptId: "ATTEMPT-one",
+    operationId: "OP-one",
+  });
+
+  return {
+    ticket: {
+      ...key,
+      digest: "c".repeat(64),
+      cursor: 1,
+    },
+    definition,
+    start: started,
+    progress: {
+      _tag: "waiting",
+    },
+  };
+}
+
+test(
+  "show the saved executor choice without its optional names and fingerprint",
+  /** The approver sees which executor each stage uses and where the choice came from. */
+  function showSavedChoice() {
+    const run = waitingRun({
+      bindings: [defaultBinding],
+    });
+
+    const view = planView(run);
+
+    expect(view).toHaveProperty("bindings", [shownBinding]);
+  },
+);
+
+test(
+  "leave the bindings out of the plan of a run that was saved without any",
+  /** Old runs keep their form, and the twin with one saved choice has the key. */
+  function omitAbsentBindings() {
+    const unboundRun = waitingRun({});
+    const boundRun = waitingRun({
+      bindings: [defaultBinding],
+    });
+
+    const unbound = planView(unboundRun);
+    const bound = planView(boundRun);
+
+    expect({
+      unbound: Object.hasOwn(unbound, "bindings"),
+      bound: Object.hasOwn(bound, "bindings"),
+    }).toEqual({
+      unbound: false,
+      bound: true,
+    });
+  },
+);
+
+test(
+  "decode a plan with and without bindings by its schema",
+  /** A client that refuses unknown keys reads both forms. */
+  function decodeBothForms() {
+    const decode = S.decodeUnknownSync(Plan, {
+      onExcessProperty: "error",
+    });
+    const unboundView = planView(waitingRun({}));
+    const boundView = planView(
+      waitingRun({
+        bindings: [defaultBinding],
+      }),
+    );
+
+    const unbound = decode(unboundView);
+    const bound = decode(boundView);
+
+    expect(unbound).not.toHaveProperty("bindings");
+    expect(bound).toHaveProperty("bindings", [shownBinding]);
+  },
+);
 
 /** Exercise transport, schema and lookup failures on the same empty database. */
 function* rejectIncompatibleRequests() {

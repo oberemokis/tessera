@@ -1,4 +1,6 @@
 import { once } from "node:events";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   Context,
   Effect,
@@ -27,7 +29,7 @@ import {
   webCryptoDigest,
   type Exchange,
 } from "./orchestration/content-digest-fixture.ts";
-import type { Bound, Operations } from "./orchestration/tools.ts";
+import { builtin, type Bound, type Operations } from "./orchestration/tools.ts";
 import { client, revision } from "./harness-fixture.ts";
 import {
   cancelHarness,
@@ -45,6 +47,11 @@ import {
 } from "./runtime/adapters.ts";
 import { controlledRuntime } from "./runtime/controlled-fixture.ts";
 import { openCode, openCodeExecutor, type Options } from "./runtime/opencode.ts";
+import { claudeExecutor, type ClaudeOptions } from "./runtime/claude.ts";
+import { claudeInstallation } from "./runtime/claude-fixture.ts";
+import { liveInstallation, liveProgram } from "./runtime/claude-live-fixture.ts";
+import { claudeStore } from "./runtime/claude-store.ts";
+import { configureModel } from "./runtime/loopback-fixture.ts";
 import { AgentRuntime, Cancellation, Reconciliation } from "./runtime/runtime.ts";
 import { harnessTarget } from "./orchestration/harness.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
@@ -610,6 +617,15 @@ function expectHarnessTicket(observed: HarnessTicket, expected: HarnessTicket) {
  */
 async function expectHarnessRejection(observed: Promise<HarnessTicket>, expected: object) {
   await expect(observed).rejects.toMatchObject(expected);
+}
+
+/**
+ * Check that a refusal does not even carry the key of a stage, so it tells the caller nothing.
+ * @param observed - Refused ticket operation.
+ * @returns Resolves only if the rejection has no stage.
+ */
+async function expectNoRefusedStage(observed: Promise<HarnessTicket>) {
+  await expect(observed).rejects.not.toHaveProperty("stage");
 }
 
 /**
@@ -2765,6 +2781,8 @@ function composeHarnessStages(fixture: DatabaseFixture) {
 
   toolBindings(context);
 
+  realExecutors(context);
+
   legacyRecords(context);
 }
 
@@ -3850,9 +3868,13 @@ function adapterBindings({
             },
           ]);
 
-          await expectHarnessRejection(start(refused, host), {
+          const refusal = start(refused, host);
+
+          await expectHarnessRejection(refusal, {
             reason: "Denied",
           });
+
+          await expectNoRefusedStage(refusal);
 
           expectStoredValue(await database().runPromise(storedDefinitions), []);
 
@@ -6336,6 +6358,1433 @@ function legacyRecords({ database, start, read, step, drain, until }: HarnessCon
       );
     },
     60000,
+  );
+}
+
+/** Name the model of the stand-in, which only the identity of the executor reads. */
+const claudeModel = "stand-in-model";
+
+/** Describe the Claude executor of one installation, with the tools a case needs. */
+function claudeOptions(
+  installation: ReturnType<typeof claudeInstallation>,
+  model: string = claudeModel,
+): ClaudeOptions {
+  return {
+    executable: installation.executable,
+    model,
+    tools: ["Read", "Write"],
+    stateDirectory: installation.stateDirectory,
+
+    /** Allow every action in the fixture. */
+    allow: () => true,
+  };
+}
+
+/** Trust OpenCode and the Claude adapter side by side, both at the place of the service. */
+function pairedHost(service: Options, claude: ClaudeOptions): HarnessHost {
+  return withExecutors(client(service), openCodeExecutor(service), claudeExecutor(claude));
+}
+
+/** Fingerprint the Claude settings and the assigned place that a binding covers. */
+function claudeSettings(
+  installation: ReturnType<typeof claudeInstallation>,
+  { directory, workspace }: Options,
+) {
+  const identity = [
+    "claude",
+    installation.executable,
+    claudeModel,
+    "Read",
+    "Write",
+    installation.stateDirectory,
+  ];
+
+  const place = [directory, workspace];
+
+  return jsonDigest([identity, place]);
+}
+
+/** Read every session of the Claude store. */
+const claudeRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql<{
+    /** Identify the operation that the session serves. */
+    operation_id: string;
+
+    /** Identify the session. */
+    session_id: string | null;
+
+    /** Say whether the prompt was claimed. */
+    submitted: boolean;
+  }>`select operation_id,session_id,submitted from tessera_claude`;
+});
+
+/** Receive what a case with both executors works with. */
+type Paired = {
+  /** The isolated OpenCode service. */
+  readonly service: Parameters<Parameters<typeof fixture>[0]>[0];
+
+  /** The stand-in for Claude Code. */
+  readonly installation: ReturnType<typeof claudeInstallation>;
+
+  /** The host that trusts both executors. */
+  readonly host: HarnessHost;
+};
+
+/** Read the session that the pending observation waits for, or an empty string. */
+function observedSession({ progress }: HarnessRun): string {
+  const work = progress.attempts.at(-1);
+
+  return work?._tag === "observe" ? work.session : "";
+}
+
+/** Choose the adapter of one stage of a two-stage run. */
+type StageAdapter =
+  /** The stage runs on OpenCode. */
+  | "opencode"
+  /** The stage runs on Claude Code. */
+  | "claude";
+
+const artifact = "artifact-content-canary";
+
+const artifactPath = "artifact.txt";
+
+const subjectPath = "subject.txt";
+
+const acceptedSubject = "accepted subject";
+
+const checkedStageId = "STAGE-checked";
+
+const producerInstructions = "producer-instructions-canary";
+
+/** Describe the shared contract of the file reader. */
+const fileTextContract = {
+  id: "file-text",
+  version: "1",
+  description: "Read one file of the leased directory",
+  capability: "file-text",
+  input: S.Struct({
+    /** Name the file inside the leased directory. */
+    path: S.String,
+  }),
+  output: S.Struct({
+    /** Receive the whole content of the file. */
+    text: S.String,
+  }),
+  timeoutMs: 1000,
+  cache: "pure" as const,
+};
+
+/** Register a pure tool that reads one file of the given directory. */
+function fileTextTool(directory: string): Registration<Bound> {
+  /** Read the named file when the check runs. */
+  function readText({ path }: typeof fileTextContract.input.Type) {
+    /** Return the content in the shape of the output contract. */
+    function content() {
+      return {
+        text: readFileSync(join(directory, path), "utf8"),
+      };
+    }
+
+    return Effect.sync(content);
+  }
+
+  /** The adapter has no settings, so its name is its whole identity. */
+  function identity() {
+    return [fileTextContract.id];
+  }
+
+  return {
+    adapter: fileTextContract.id,
+    contract: {
+      id: fileTextContract.id,
+      version: fileTextContract.version,
+    },
+    support: {
+      capabilities: [fileTextContract.capability],
+      unverified: [],
+      preparation: "isolated",
+    },
+    identity,
+    implementation: builtin(fileTextContract, readText),
+  };
+}
+
+/** Plan the check that reads one file through the pure tool. */
+function fileCheck(path: string) {
+  return {
+    ...check,
+    id: checkedStageId,
+    tool: {
+      contract: {
+        id: fileTextContract.id,
+        version: fileTextContract.version,
+      },
+      input: JSON.stringify({
+        path,
+      }),
+    },
+  };
+}
+
+/** Plan the agent stage that works before the check. */
+function producerStage(adapter: StageAdapter) {
+  return {
+    ...agent,
+    id: "STAGE-producer",
+    adapter,
+    instructions: producerInstructions,
+  };
+}
+
+/** Plan the agent stage that takes its input from the check. */
+function consumerStage(adapter: StageAdapter) {
+  return {
+    ...agent,
+    id: "STAGE-consumer",
+    adapter,
+    input: checkedStageId,
+  };
+}
+
+/** Plan one agent stage of an arrangement in front of the gate. */
+function agentStage(adapter: StageAdapter) {
+  return {
+    ...agent,
+    id: `STAGE-${adapter}`,
+    adapter,
+  };
+}
+
+/** Pass every check, handing on what it observed or else the fixed artifact. */
+function passingArtifact(host: HarnessHost): HarnessHost {
+  /** Leave agent stages to the fixture evaluator. */
+  function evaluate(input: Evaluation) {
+    if (input.stage._tag !== "check") {
+      return host.evaluate(input);
+    }
+
+    return {
+      status: "passed",
+      reference: input.observation ?? artifact,
+    };
+  }
+
+  return {
+    ...host,
+    evaluate,
+  };
+}
+
+/** Judge a check by its observation alone and record everything the judgement reads. */
+function judgingSubject(host: HarnessHost, evaluations: unknown[]): HarnessHost {
+  const accepted = JSON.stringify({
+    text: acceptedSubject,
+  });
+
+  /** Leave agent stages to the fixture evaluator. */
+  function evaluate(input: Evaluation) {
+    const { stage, objective, observation } = input;
+
+    if (stage._tag !== "check") {
+      return host.evaluate(input);
+    }
+
+    evaluations.push({
+      stage,
+      objective,
+      observation,
+    });
+
+    return {
+      status: observation === accepted ? "passed" : "failed",
+      reference: "gate",
+    };
+  }
+
+  return {
+    ...host,
+    evaluate,
+  };
+}
+
+/** Name the agent stages that can work in front of the gate. */
+const gateArrangements: readonly {
+  /** Describe what precedes the check. */
+  readonly arrangement: string;
+
+  /** List the adapters of the preceding stages in order. */
+  readonly agents: readonly StageAdapter[];
+}[] = [
+  {
+    arrangement: "alone",
+    agents: [],
+  },
+  {
+    arrangement: "behind OpenCode",
+    agents: ["opencode"],
+  },
+  {
+    arrangement: "behind Claude",
+    agents: ["claude"],
+  },
+  {
+    arrangement: "behind both",
+    agents: ["opencode", "claude"],
+  },
+];
+
+/** Judge both subjects in one arrangement. */
+function subjectRows(arranged: (typeof gateArrangements)[number]) {
+  return [
+    {
+      ...arranged,
+      subject: "passing",
+      text: acceptedSubject,
+      status: "succeeded",
+    },
+    {
+      ...arranged,
+      subject: "failing",
+      text: "rejected subject",
+      status: "failed",
+    },
+  ];
+}
+
+const gateRows = gateArrangements.flatMap(subjectRows);
+
+/** Name the native feature that only the OpenCode adapter declares. */
+const usageCapability = "opencode/usage-report";
+
+/** Plan one agent stage on the named adapter with these needs. */
+function neededOn(adapter: string, required: readonly string[], optional: readonly string[]) {
+  return plan([
+    {
+      ...agent,
+      adapter,
+      grants: preparingGrants,
+      needs: {
+        required,
+        optional,
+      },
+    },
+  ]);
+}
+
+/** Grant the native names that a case can change while it runs. */
+function granting(host: HarnessHost, native: ReadonlySet<string>): HarnessHost {
+  /** Read the native names current policy grants. */
+  function currentNativeGrants() {
+    return [...native];
+  }
+
+  return {
+    ...host,
+    nativeGrants: currentNativeGrants,
+  };
+}
+
+/** Offer an executor that declares one more capability. */
+function declaring(entry: Registration<Executor>, name: string): Registration<Executor> {
+  return {
+    ...entry,
+    support: {
+      ...entry.support,
+      capabilities: [...entry.support.capabilities, name],
+    },
+  };
+}
+
+/** Run OpenCode and the Claude adapter side by side under one harness. */
+function realExecutors(context: HarnessContext) {
+  const { database, start, read, step, until } = context;
+
+  /** Give a case both executors, and remove the installation whatever happens. */
+  async function withBoth(
+    scenario: (paired: Paired) => Promise<void>,
+    behavior: Parameters<typeof claudeInstallation>[0] = {},
+    reply: Parameters<typeof fixture>[1] = "complete",
+  ) {
+    const installation = claudeInstallation(behavior);
+
+    try {
+      await database().runPromise(claudeStore.migrate);
+
+      await fixture(
+        /** Trust both executors at the place of this service. */
+        async function runPaired(service) {
+          const host = pairedHost(service.options, claudeOptions(installation));
+
+          await scenario({
+            service,
+            installation,
+            host,
+          });
+        },
+        reply,
+      );
+    } finally {
+      installation.dispose();
+    }
+  }
+
+  /** Bring one agent stage to its end. OpenCode needs its outcome awaited outside the harness. */
+  async function finishStage(host: HarnessHost, adapter: StageAdapter, options: Options) {
+    const observing = await until(host, "observe");
+
+    if (adapter === "opencode") {
+      await database().runPromise(completion(observing, options));
+    }
+
+    return observing;
+  }
+
+  test.each([
+    {
+      order: "OpenCode before Claude",
+      first: "opencode",
+      second: "claude",
+    },
+    {
+      order: "Claude before OpenCode",
+      first: "claude",
+      second: "opencode",
+    },
+  ] as const)(
+    "bind, admit and record each stage on its own executor: $order",
+    /** Each adapter gets one operation in its own store and one start. */
+    async function runBothAdapters({ first, second }) {
+      await withBoth(
+        /** Record what admission receives, then finish both stages. */
+        async function finishBoth({ service, installation, host }) {
+          const { options } = service;
+
+          const admitted: unknown[] = [];
+
+          /** Keep the choices that admission received before the first effect. */
+          function recordChoices(_: unknown, choices: readonly unknown[]) {
+            admitted.push({
+              choices,
+              starts: installation.starts().length,
+              calls: service.calls(),
+            });
+
+            return true;
+          }
+
+          const watched: HarnessHost = {
+            ...host,
+            admit: recordChoices,
+          };
+
+          const input = pairedPlan(
+            {
+              adapter: first,
+            },
+            {
+              adapter: second,
+            },
+          );
+
+          await start(input, watched);
+
+          const launched = admitted[0];
+
+          const sessions = {
+            opencode: "",
+            claude: "",
+          };
+
+          sessions[first] = observedSession(await finishStage(watched, first, options));
+
+          await until(watched, "open");
+
+          sessions[second] = observedSession(await finishStage(watched, second, options));
+
+          const done = await until(watched, "succeeded");
+
+          const settings = {
+            opencode: openCodeSettings(options),
+            claude: claudeSettings(installation, options),
+          };
+
+          const origin = {
+            _tag: "stage",
+            from: ["plan"],
+          };
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectRecorded(definition.bindings, [
+            agentBinding("STAGE-first", first, origin, settings[first]),
+            agentBinding("STAGE-second", second, origin, settings[second]),
+          ]);
+
+          expectRecorded(launched, {
+            choices: [
+              {
+                stage: "STAGE-first",
+                adapter: first,
+              },
+              {
+                stage: "STAGE-second",
+                adapter: second,
+              },
+            ],
+            starts: 0,
+            calls: 0,
+          });
+
+          expectHarnessState(done, {
+            status: "succeeded",
+            spent: 2,
+          });
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              session_id: sessions.opencode,
+              submitted: true,
+            },
+          ]);
+
+          expectOperationFields(await database().runPromise(claudeRows), [
+            {
+              session_id: sessions.claude,
+              submitted: true,
+            },
+          ]);
+
+          expectRecorded(installation.starts().length, 1);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "hand a file written by Claude to an OpenCode stage through a check",
+    /** Only the artifact crosses, never the conversation. */
+    async function handArtifactToOpenCode() {
+      const bodies: string[] = [];
+
+      /** Keep every model request and answer with text. */
+      function recordBody(body: string): undefined {
+        bodies.push(body);
+      }
+
+      await withBoth(
+        /** Write with Claude, read with the tool, then continue on OpenCode. */
+        async function finishThroughArtifact({ service, host }) {
+          const { options } = service;
+
+          const checked = toolHost(
+            passingArtifact(host),
+            [fileTextTool(options.directory)],
+            "file-text",
+          );
+
+          const input = sequencePlan([
+            producerStage("claude"),
+            fileCheck(artifactPath),
+            consumerStage("opencode"),
+          ]);
+
+          await start(input, checked);
+
+          await finishStage(checked, "claude", options);
+
+          await until(checked, "open");
+
+          await finishStage(checked, "opencode", options);
+
+          expectHarnessState(await until(checked, "succeeded"), {
+            status: "succeeded",
+            spent: 3,
+          });
+
+          expect(bodies).toHaveLength(1);
+
+          expect(bodies[0]).toContain(artifact);
+
+          expect(bodies[0]).not.toContain(producerInstructions);
+
+          expect(bodies[0]).not.toContain("answer canary");
+        },
+        {
+          writes: {
+            path: artifactPath,
+            text: artifact,
+          },
+        },
+        {
+          setup: configureModel,
+          respond: recordBody,
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "hand fixed content from a check to a Claude stage behind OpenCode",
+    /** Claude receives the checked content and nothing of the first session. */
+    async function handContentToClaude() {
+      await withBoth(
+        /** Finish on OpenCode, pass the check, then continue on Claude. */
+        async function finishThroughContent({ service, installation, host }) {
+          const { options } = service;
+
+          const checked = passingArtifact(host);
+
+          const contentCheck = {
+            ...check,
+            id: checkedStageId,
+          };
+
+          const input = sequencePlan([
+            producerStage("opencode"),
+            contentCheck,
+            consumerStage("claude"),
+          ]);
+
+          await start(input, checked);
+
+          await finishStage(checked, "opencode", options);
+
+          await until(checked, "open");
+
+          await finishStage(checked, "claude", options);
+
+          expectHarnessState(await until(checked, "succeeded"), {
+            status: "succeeded",
+            spent: 3,
+          });
+
+          const starts = installation.starts();
+
+          expect(starts).toHaveLength(1);
+
+          expect(starts[0]?.prompt).toContain(artifact);
+
+          expect(starts[0]?.prompt).not.toContain(producerInstructions);
+
+          // The model of the fixture answers every turn with this word.
+          expect(starts[0]?.prompt).not.toContain("Done");
+        },
+      );
+    },
+    120000,
+  );
+
+  /** A refused launch leaves no record and no effect on either side. */
+  async function expectNothingCreated({ service, installation }: Paired) {
+    expectStoredValue(await database().runPromise(storedDefinitions), []);
+
+    expectOperations(await database().runPromise(operations), []);
+
+    expectOperations(await database().runPromise(claudeRows), []);
+
+    expectRecorded(installation.starts(), []);
+
+    expectServiceCount(service.calls(), 0);
+  }
+
+  test.each([
+    {
+      adapter: "opencode",
+      name: "confirmedCancellation",
+    },
+    {
+      adapter: "claude",
+      name: "confirmedCancellation",
+    },
+    {
+      adapter: "claude",
+      name: usageCapability,
+    },
+  ] as const)(
+    "refuse $adapter at launch when it cannot supply the required $name",
+    /** Only an adapter that declares the name is admitted. */
+    async function refuseUndeclaredNeed({ adapter, name }) {
+      await withBoth(
+        /** Offer the launch to the adapter, then to a twin that declares the name. */
+        async function refuseThenAdmit(paired) {
+          const { service, installation, host } = paired;
+
+          const { options } = service;
+
+          await expectHarnessRejection(start(neededOn(adapter, [name], []), host), {
+            reason: "Invalid",
+            stage: agent.id,
+          });
+
+          await expectNothingCreated(paired);
+
+          const twin = withExecutors(
+            host,
+            openCodeExecutor(options),
+            claudeExecutor(claudeOptions(installation)),
+            declaring(controlledRuntime().executor(), name),
+          );
+
+          await start(neededOn("controlled", [name], []), twin);
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectRecorded(definition.bindings, [
+            {
+              ...agentBinding(agent.id, "controlled", planOrigin, controlledSettings(options)),
+              required: [...agentGrants, name],
+            },
+          ]);
+        },
+      );
+    },
+    120000,
+  );
+
+  test.each([
+    {
+      adapter: "opencode",
+      gaps: [],
+    },
+    {
+      adapter: "claude",
+      gaps: [usageCapability],
+    },
+  ] as const)(
+    "finish a stage with an optional OpenCode usage report on $adapter",
+    /** The adapter without the report records a gap and still does the work. */
+    async function recordOptionalGap({ adapter, gaps }) {
+      await withBoth(
+        /** Grant the name, finish the stage and compare the recorded gap. */
+        async function finishWithOptional({ service, installation, host }) {
+          const { options } = service;
+
+          const granted = granting(host, new Set([usageCapability]));
+
+          await start(neededOn(adapter, [], [usageCapability]), granted);
+
+          await finishStage(granted, adapter, options);
+
+          expectHarnessState(await until(granted, "succeeded"), {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          const settings = {
+            opencode: openCodeSettings(options),
+            claude: claudeSettings(installation, options),
+          };
+
+          const definition = parseDefinition(await database().runPromise(storedDefinitions));
+
+          expectRecorded(definition.bindings, [
+            {
+              ...agentBinding(agent.id, adapter, planOrigin, settings[adapter]),
+              optional: [usageCapability],
+              gaps,
+            },
+          ]);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "finish an OpenCode stage that requires the usage report it is granted",
+    /** Declared support and a native grant together admit the requirement. */
+    async function finishRequiredReport() {
+      await withBoth(
+        /** Run the stage to its end. */
+        async function finishRequired({ service, installation, host }) {
+          const granted = granting(host, new Set([usageCapability]));
+
+          await start(neededOn("opencode", [usageCapability], []), granted);
+
+          await finishStage(granted, "opencode", service.options);
+
+          expectHarnessState(await until(granted, "succeeded"), {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          expectServiceCount(service.calls(), 1);
+
+          expectRecorded(installation.starts(), []);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "open nothing on OpenCode without the grant of a required usage report",
+    /** Support alone does not permit a native name. */
+    async function withholdRequiredReport() {
+      await withBoth(
+        /** Launch, then refuse the first step that would open a session. */
+        async function refuseWithoutGrant({ service, host }) {
+          await start(neededOn("opencode", [usageCapability], []), host);
+
+          const open = await until(host, "open");
+
+          await expectHarnessRejection(step(open.ticket, host), {
+            reason: "Denied",
+          });
+
+          expectOperations(await database().runPromise(operations), []);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "refuse an unknown adapter beside a usable default",
+    /** A wrong name never falls back to another executor. */
+    async function refuseUnknownAdapter() {
+      await withBoth(
+        /** Misspell the adapter, then name it correctly. */
+        async function refuseThenRun(paired) {
+          const { service, installation, host } = paired;
+
+          const defaulted = {
+            ...host,
+            fallback: openCodeDefault,
+          };
+
+          await expectHarnessRejection(start(neededOn("claude-code", [], []), defaulted), {
+            reason: "Invalid",
+            stage: agent.id,
+          });
+
+          await expectNothingCreated(paired);
+
+          await start(neededOn("claude", [], []), defaulted);
+
+          expectHarnessState(await until(defaulted, "succeeded"), {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          expectRecorded(installation.starts().length, 1);
+
+          expectOperations(await database().runPromise(operations), []);
+
+          expectServiceCount(service.calls(), 0);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "name the refused stage of a plan with two executors",
+    /** Only the stage whose executor lacks a need is named. */
+    async function nameRefusedStage() {
+      await withBoth(
+        /** Require too much of the second stage, then drop the need. */
+        async function refuseThenStart(paired) {
+          const { host } = paired;
+
+          const first = agentStage("opencode");
+
+          const second = agentStage("claude");
+
+          const demanding = {
+            ...second,
+            needs: {
+              required: ["confirmedCancellation"],
+              optional: [],
+            },
+          };
+
+          await expectHarnessRejection(start(sequencePlan([first, demanding]), host), {
+            reason: "Invalid",
+            stage: second.id,
+          });
+
+          await expectNothingCreated(paired);
+
+          expect(await start(sequencePlan([first, second]), host)).toMatchObject(key);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "send nothing once the grant of an OpenCode feature is withdrawn",
+    /** The session waits for the grant and takes one prompt after it returns. */
+    async function holdWithoutNativeGrant() {
+      await withBoth(
+        /** Withdraw the name at the send step, then grant it again. */
+        async function withdrawAndRestore({ service, installation, host }) {
+          const native = new Set<string>([usageCapability]);
+
+          const granted = granting(host, native);
+
+          await start(neededOn("opencode", [usageCapability], []), granted);
+
+          const send = await until(granted, "send");
+
+          native.delete(usageCapability);
+
+          await expectHarnessRejection(step(send.ticket, granted), {
+            reason: "Denied",
+          });
+
+          // The status already names the stage that waits, so the refusal of a step needs no field.
+          expectHarnessState(await read(granted), {
+            pending: {
+              _tag: "send",
+              stageId: agent.id,
+            },
+          });
+
+          const opened = await database().runPromise(operations);
+
+          expectOperationFields(opened, [
+            {
+              session_id: expect.any(String),
+              submitted: false,
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 0);
+
+          native.add(usageCapability);
+
+          await finishStage(granted, "opencode", service.options);
+
+          await until(granted, "succeeded");
+
+          expectOperations(await database().runPromise(operations), [
+            {
+              ...opened[0],
+              submitted: true,
+            },
+          ]);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectRecorded(installation.starts(), []);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Wait until the stand-in has noted its one start, which happens in its own process. */
+  async function expectOneStart(installation: ReturnType<typeof claudeInstallation>) {
+    /** Count the starts seen so far. */
+    function countStarts() {
+      return installation.starts().length;
+    }
+
+    await expect
+      .poll(countStarts, {
+        timeout: 30000,
+      })
+      .toBe(1);
+  }
+
+  test.each([
+    {
+      substitute: "without a Claude executor",
+      model: null,
+    },
+    {
+      substitute: "whose Claude executor names another model",
+      model: "another-model",
+    },
+  ])(
+    "keep a held Claude session from a host $substitute",
+    /** Only the original executor continues the session, and never with a second start. */
+    async function denySubstituteHost({ model }) {
+      await withBoth(
+        /** Hold the session, offer it to the substitute, then finish on the original host. */
+        async function refuseThenFinish({ service, installation, host }) {
+          const { options } = service;
+
+          await start(neededOn("claude", [], []), host);
+
+          const observing = await until(host, "observe");
+
+          await expectOneStart(installation);
+
+          const rows = await database().runPromise(claudeRows);
+
+          const starts = installation.starts();
+
+          const others = model === null ? [] : [claudeExecutor(claudeOptions(installation, model))];
+
+          const substitute = withExecutors(host, openCodeExecutor(options), ...others);
+
+          await expectHarnessRejection(step(observing.ticket, substitute), {
+            reason: "Denied",
+          });
+
+          expectOperations(await database().runPromise(claudeRows), rows);
+
+          expectRecorded(installation.starts(), starts);
+
+          expectRecorded(observedSession(await read(host)), observedSession(observing));
+
+          installation.release();
+
+          expectHarnessState(await until(host, "succeeded"), {
+            status: "succeeded",
+            spent: 1,
+          });
+
+          expectOperations(await database().runPromise(claudeRows), rows);
+
+          expectRecorded(installation.starts(), starts);
+        },
+        {
+          holds: true,
+        },
+      );
+    },
+    120000,
+  );
+
+  test.each(gateRows)(
+    "judge a $subject subject the same way $arrangement",
+    /** Who worked before the check changes neither its input nor its verdict. */
+    async function judgeAlike({ agents, text, status }) {
+      await withBoth(
+        /** Finish the agent stages, then record what the check is evaluated with. */
+        async function evaluateBehind({ service, host }) {
+          const { options } = service;
+
+          writeFileSync(join(options.directory, subjectPath), text);
+
+          const evaluations: unknown[] = [];
+
+          const gate = toolHost(
+            judgingSubject(host, evaluations),
+            [fileTextTool(options.directory)],
+            "file-text",
+          );
+
+          const stages = agents.map(agentStage);
+
+          await start(sequencePlan([...stages, fileCheck(subjectPath)]), gate);
+
+          for (const [index, adapter] of agents.entries()) {
+            if (index > 0) {
+              await until(gate, "open");
+            }
+
+            await finishStage(gate, adapter, options);
+          }
+
+          expectHarnessState(await until(gate, status), {
+            status,
+            spent: agents.length + 1,
+          });
+
+          expectRecorded(evaluations, [
+            {
+              stage: {
+                ...fileCheck(subjectPath),
+                parent: root.id,
+              },
+              objective,
+              observation: JSON.stringify({
+                text,
+              }),
+            },
+          ]);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Receive what a case with the installed Claude Code works with. */
+  type Live = {
+    /** The isolated OpenCode service. */
+    readonly service: Paired["service"];
+
+    /** The installed Claude Code and the controls of its sessions. */
+    readonly installation: ReturnType<typeof liveInstallation>;
+
+    /** The settings of the Claude executor. */
+    readonly claude: ClaudeOptions;
+
+    /** Every request that reached the local model of OpenCode. */
+    readonly bodies: readonly string[];
+  };
+
+  /** Give a case OpenCode and the installed Claude Code, and remove its sessions afterwards. */
+  async function withLive(scenario: (live: Live) => Promise<void>) {
+    if (liveProgram === undefined) {
+      throw Error("The case needs the installed Claude Code");
+    }
+
+    const installation = liveInstallation(liveProgram);
+
+    const bodies: string[] = [];
+
+    /** Keep every model request and answer with text. */
+    function recordBody(body: string): undefined {
+      bodies.push(body);
+    }
+
+    try {
+      await database().runPromise(claudeStore.migrate);
+
+      await fixture(
+        /** Run the case at the place of this service. */
+        async function runLive(service) {
+          await scenario({
+            service,
+            installation,
+            claude: installation.options(["Read", "Write"]),
+            bodies,
+          });
+        },
+        {
+          setup: configureModel,
+          respond: recordBody,
+        },
+      );
+    } finally {
+      installation.dispose();
+    }
+  }
+
+  /** Read the process of every session of the Claude store. */
+  const claudeProcesses = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql<{
+      /** Identify the process of the session. */
+      pid: number;
+
+      /** Identify the session. */
+      session_id: string;
+    }>`select pid,session_id from tessera_claude`;
+  });
+
+  /** Follow the dispatched live session until the harness records its end. */
+  async function finishLiveStage(host: HarnessHost, installation: Live["installation"]) {
+    await until(host, "observe");
+
+    for (const { pid, session_id } of await database().runPromise(claudeProcesses)) {
+      installation.track({
+        pid,
+        session: session_id,
+      });
+    }
+
+    /** Observe the session once, unless its end is already recorded. */
+    async function observeSession() {
+      const current = await read(host);
+
+      if (current.pending?._tag !== "observe") {
+        return "ended";
+      }
+
+      await step(current.ticket, host);
+
+      return "working";
+    }
+
+    await expect
+      .poll(observeSession, {
+        timeout: 90000,
+        interval: 500,
+      })
+      .toBe("ended");
+  }
+
+  /** Run the gate with nothing before it, in an execution of its own, and read its end. */
+  async function judgeAlone(gate: HarnessHost, status: string) {
+    await database().runPromise(startSecondExecution);
+
+    await start(
+      {
+        ...sequencePlan([fileCheck(subjectPath)]),
+        ...secondKey,
+      },
+      gate,
+    );
+
+    /** Advance the second run once unless it has ended. */
+    async function advanceAlone() {
+      const current = await database().runPromise(readHarness(gate, secondKey));
+
+      if (current.status !== status) {
+        await step(current.ticket, gate);
+      }
+
+      return current.status;
+    }
+
+    await expect
+      .poll(advanceAlone, {
+        timeout: 30000,
+      })
+      .toBe(status);
+
+    return database().runPromise(readHarness(gate, secondKey));
+  }
+
+  /** Pass the artifact check only for the expected word, and hand on what the file holds. */
+  function judgingArtifact(host: HarnessHost, stageId: string, word: string): HarnessHost {
+    /** Leave every other stage to the given host. */
+    function evaluate(input: Evaluation) {
+      if (input.stage.id !== stageId) {
+        return host.evaluate(input);
+      }
+
+      const { text } = S.decodeUnknownSync(fileTextContract.output)(
+        JSON.parse(input.observation ?? "{}"),
+      );
+
+      const content = text.trim();
+
+      return content === word
+        ? {
+            status: "passed",
+            reference: content,
+          }
+        : {
+            status: "failed",
+            reference: "rejected artifact",
+          };
+    }
+
+    return {
+      ...host,
+      evaluate,
+    };
+  }
+
+  /** Name one choice that admission receives. */
+  type LiveChoice = Parameters<HarnessHost["admit"]>[1][number];
+
+  /** Keep the stage and adapter of one choice or saved binding. */
+  function choiceOf({ stage, adapter }: LiveChoice) {
+    return {
+      stage,
+      adapter,
+    };
+  }
+
+  /** Read the verdict of the last attempt, which only a finished attempt has. */
+  function lastVerdict({ progress }: Awaited<ReturnType<typeof read>>) {
+    const last = progress.attempts.at(-1);
+
+    return last?._tag === "done" ? last.verdict : undefined;
+  }
+
+  /** Report whether a file of the state directory holds the events of a session. */
+  function isEventFile(name: string) {
+    return name.endsWith(".out");
+  }
+
+  test.runIf(liveProgram !== undefined).each([
+    {
+      ending: "pass",
+      text: acceptedSubject,
+      status: "succeeded",
+      verdict: "passed",
+    },
+    {
+      ending: "fail",
+      text: "rejected subject",
+      status: "failed",
+      verdict: "failed",
+    },
+  ])(
+    "$ending one gate behind OpenCode and the installed Claude Code",
+    /** A real second runtime hands on its artifact and leaves the verdict of the gate as it was. */
+    async function judgeBehindLive({ text, status, verdict }) {
+      await withLive(
+        /** Judge the subject alone, then behind a stage on each executor. */
+        async function compareGate({ service, installation, claude, bodies }) {
+          const { options } = service;
+
+          const word = `word-${crypto.randomUUID().slice(0, 8)}`;
+
+          const answer = `done-${crypto.randomUUID().slice(0, 8)}`;
+
+          const artifactStageId = "STAGE-artifact";
+
+          writeFileSync(join(options.directory, subjectPath), text);
+
+          const evaluations: unknown[] = [];
+
+          const gate = toolHost(
+            judgingSubject(pairedHost(options, claude), evaluations),
+            [fileTextTool(options.directory)],
+            "file-text",
+          );
+
+          const admitted: unknown[] = [];
+
+          /** Keep the choices that admission received and the effects made by then. */
+          function recordChoices(_: unknown, choices: readonly LiveChoice[]) {
+            admitted.push({
+              choices: choices.map(choiceOf),
+              sessionFiles: readdirSync(claude.stateDirectory).length,
+              calls: service.calls(),
+            });
+
+            return true;
+          }
+
+          const mixed: HarnessHost = {
+            ...judgingArtifact(gate, artifactStageId, word),
+            admit: recordChoices,
+          };
+
+          const producer = {
+            ...producerStage("claude"),
+            instructions: `Write the file ${artifactPath} with exactly the word ${word} and no other text, then answer ${answer}. ${producerInstructions}`,
+          };
+
+          const artifactCheck = {
+            ...fileCheck(artifactPath),
+            id: artifactStageId,
+          };
+
+          const consumer = {
+            ...consumerStage("opencode"),
+            input: artifactStageId,
+          };
+
+          const choices = [
+            {
+              stage: producer.id,
+              adapter: "claude",
+            },
+            {
+              stage: artifactStageId,
+              adapter: "file-text",
+            },
+            {
+              stage: consumer.id,
+              adapter: "opencode",
+            },
+            {
+              stage: checkedStageId,
+              adapter: "file-text",
+            },
+          ];
+
+          const alone = await judgeAlone(gate, status);
+
+          await start(
+            sequencePlan([producer, artifactCheck, consumer, fileCheck(subjectPath)]),
+            mixed,
+          );
+
+          const launched = admitted[0];
+
+          await finishLiveStage(mixed, installation);
+
+          await until(mixed, "open");
+
+          await finishStage(mixed, "opencode", options);
+
+          const behind = await until(mixed, status);
+
+          const judged = {
+            status: verdict,
+            reference: "gate",
+          };
+
+          expectRecorded([lastVerdict(alone), lastVerdict(behind)], [judged, judged]);
+
+          const evaluation = {
+            stage: {
+              ...fileCheck(subjectPath),
+              parent: root.id,
+            },
+            objective,
+            observation: JSON.stringify({
+              text,
+            }),
+          };
+
+          expectRecorded(evaluations, [evaluation, evaluation]);
+
+          expectHarnessState(behind, {
+            status,
+            spent: 4,
+          });
+
+          expectRecorded(launched, {
+            choices,
+            sessionFiles: 0,
+            calls: 0,
+          });
+
+          /** Say what of the first stage a request carries, without printing the request. */
+          function carriedBy(body: string) {
+            return {
+              artifact: body.includes(word),
+              objective: body.includes(producerInstructions),
+              answer: body.includes(answer),
+            };
+          }
+
+          expectRecorded(bodies.map(carriedBy), [
+            {
+              artifact: true,
+              objective: false,
+              answer: false,
+            },
+          ]);
+
+          expectOperationFields(await database().runPromise(claudeRows), [
+            {
+              submitted: true,
+            },
+          ]);
+
+          expectOperationFields(await database().runPromise(operations), [
+            {
+              submitted: true,
+            },
+          ]);
+
+          expectRecorded(readdirSync(claude.stateDirectory).filter(isEventFile).length, 1);
+
+          expectServiceCount(service.calls(), 1);
+
+          expectServiceCount(service.prompts(), 1);
+
+          const rows = await database().runPromise(storedDefinitions);
+
+          /** Select the definition of the mixed run, which alone names the first stage. */
+          function isMixedDefinition({ definition }: (typeof rows)[number]) {
+            return definition.includes(producer.id);
+          }
+
+          const definition = parseDefinition(rows.filter(isMixedDefinition));
+
+          expectRecorded(definition.bindings.map(choiceOf), choices);
+        },
+      );
+    },
+    180000,
   );
 }
 

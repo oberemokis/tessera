@@ -20,8 +20,12 @@ import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Effect, Result, Schedule, Schema as S, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
-import type { Connection } from "./api/cli-fixture.ts";
+import { type Connection, terminal as standaloneCli } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
+import { claudeExecutor, type ClaudeOptions } from "./runtime/claude.ts";
+import { liveInstallation, liveProgram, type LiveSession } from "./runtime/claude-live-fixture.ts";
+import { claudeStore } from "./runtime/claude-store.ts";
+import type { Layer } from "./orchestration/settings.ts";
 import { Plan, Receipt, Start } from "./api/operations.ts";
 import {
   orca,
@@ -43,7 +47,13 @@ import {
   type StartedCheck,
   type StartedOperation,
 } from "./evaluation/evidence.ts";
-import { createRegistry, recallBinding, resolveBinding, type Place } from "./runtime/adapters.ts";
+import {
+  agentContract,
+  createRegistry,
+  recallBinding,
+  resolveBinding,
+  type Place,
+} from "./runtime/adapters.ts";
 import {
   openCodeOutputs,
   orcaOutputs,
@@ -60,7 +70,7 @@ import {
   launch,
   repository,
 } from "./guided-fixture.ts";
-import { readGuided, stepGuided } from "./guided.ts";
+import { type GuidedHost, readGuided, stepGuided } from "./guided.ts";
 import { initial, listen, owner, start } from "./local-api-fixture.ts";
 import { migrateOperations, uncertain } from "./runtime/operations.ts";
 import { configureModel } from "./runtime/loopback-fixture.ts";
@@ -105,7 +115,9 @@ type App =
   /** Orca routes the actor's requests through the terminal. */
   | "Orca"
   /** OpenCode scopes client requests to the project and actor. */
-  | "OpenCode";
+  | "OpenCode"
+  /** The Tessera CLI runs outside of Orca. */
+  | "Standalone";
 
 /** Callers select a managed execution worktree or an existing external worktree. */
 type Ownership =
@@ -197,12 +209,33 @@ function sessionOffer(decisions: Offered) {
     : {};
 }
 
+/** Say how the hosts of a scenario run the agent stage. */
+type Hosting = {
+  /** Add the choice of an executor to the private settings of the developer. */
+  readonly settings: Pick<Layer["config"], "runtime">;
+
+  /** Give a host of the fixture its executors. */
+  readonly host: (host: GuidedHost) => GuidedHost;
+};
+
+/** Leave the host of the fixture as it is. */
+function unchangedHost(host: GuidedHost) {
+  return host;
+}
+
+/** A run without a configured choice keeps the OpenCode executor of the fixture. */
+const openCodeHosting: Hosting = {
+  settings: {},
+  host: unchangedHost,
+};
+
 /** Migrate storage and prepare the checkout, evidence, and operator and approver servers. */
 const setup = Effect.fn(function* (
   service: Service,
   ownership: Ownership,
   plan = initial.plan,
   decisions?: Offered,
+  hosting: Hosting = openCodeHosting,
 ) {
   yield* migrate;
 
@@ -222,6 +255,7 @@ const setup = Effect.fn(function* (
       output: {
         responseLength: "detailed",
       },
+      ...hosting.settings,
     },
   });
 
@@ -261,21 +295,23 @@ const setup = Effect.fn(function* (
     prepare,
   };
 
+  const hosted = hosting.host(guided);
+
   const operator = yield* listen({
     ...binding,
-    guided,
+    guided: hosted,
   });
 
   const approver = yield* listen({
     ...binding,
-    guided: lead,
+    guided: hosting.host(lead),
     actorId: initial.approverId,
   });
 
   return {
     tree,
     reference,
-    guided,
+    guided: hosted,
     operator: {
       server: operator.server,
       actorId: owner.actorId,
@@ -434,26 +470,19 @@ function replyFlags(reply: Reply) {
   return Object.entries(reply.values).flatMap(valueFlag);
 }
 
-/** Prepare Orca terminal commands for an actor at the supplied checkout path. */
-const terminal = Effect.fn(function* (
-  root: string,
-  path: string,
-  actor: Actor,
-  chosen: Launched = firstRun,
-) {
-  const runtime = yield* orca(root);
+const configArguments = ["config", ...project, ...profile];
 
-  const call = yield* orcaTerminal(runtime, path);
+/** Run one command of the Tessera CLI against a server and give its JSON reply. */
+type CommandLine = (server: Connection, args: string[]) => Effect.Effect<unknown>;
 
+/** Name the commands of the Tessera CLI, whichever process runs them. */
+function cliCommands(call: CommandLine, actor: Actor, chosen: Launched) {
   const { server, actorId } = actor;
-
-  const config = ["config", ...project, ...profile];
 
   const execution = executionArguments(chosen);
 
   return {
-    wrongRoot: call(server, config, "/wrong"),
-    profile: call(server, config),
+    profile: call(server, configArguments),
     begin: call(server, [
       "start",
       ...execution,
@@ -504,9 +533,57 @@ const terminal = Effect.fn(function* (
       ticket: Ticket,
     ) => call(server, [action, ...change(ticket, actorId, "REQUEST-" + action, chosen)]),
   };
+}
+
+/** Prepare Orca terminal commands for an actor at the supplied checkout path. */
+const terminal = Effect.fn(function* (
+  root: string,
+  path: string,
+  actor: Actor,
+  chosen: Launched = firstRun,
+) {
+  const runtime = yield* orca(root);
+
+  const call = yield* orcaTerminal(runtime, path);
+
+  return {
+    wrongRoot: call(actor.server, configArguments, "/wrong"),
+    ...cliCommands(call, actor, chosen),
+  };
 });
 
-/** Connect the actor through Orca or OpenCode at the selected workspace path. */
+/** Run one command in the real CLI outside of Orca. A refusal arrives on the error stream. */
+const standaloneReply = Effect.fn(
+  /** Read the one line of the reply, then the exit status of the process. */
+  function* readStandaloneReply(server: Connection, args: string[], directory: string) {
+    const child = yield* standaloneCli(server, args, directory);
+
+    const line = yield* child.next;
+
+    const { code, stderr } = yield* child.exit;
+
+    if (code === 0) {
+      return line;
+    }
+
+    const refusal: unknown = JSON.parse(stderr);
+
+    return refusal;
+  },
+  Effect.scoped,
+);
+
+/** Bind the standalone CLI to the workspace that the other clients work in. */
+function standaloneAt(directory: string) {
+  /** Run one command there and read its reply. */
+  function runCommand(server: Connection, args: string[]) {
+    return standaloneReply(server, args, directory);
+  }
+
+  return runCommand;
+}
+
+/** Connect the actor through one client at the selected workspace path. */
 const connect = Effect.fn(function* (
   app: App,
   root: string,
@@ -516,6 +593,10 @@ const connect = Effect.fn(function* (
 ) {
   if (app === "Orca") {
     return yield* terminal(root, path, actor, chosen);
+  }
+
+  if (app === "Standalone") {
+    return cliCommands(standaloneAt(path), actor, chosen);
   }
 
   const run = Struct.pick(chosen, ["runId", "executionId"]);
@@ -564,8 +645,30 @@ const connect = Effect.fn(function* (
   };
 });
 
+/** Name the executor that a plan shows for the agent stage. */
+type ShownExecutor = {
+  /** Name the adapter of the binding. */
+  readonly adapter: string;
+
+  /** Say which choice named the adapter. */
+  readonly origin: object;
+};
+
+/** A run without a configured choice shows the legacy executor. */
+const legacyExecutor: ShownExecutor = {
+  adapter: "opencode",
+  origin: {
+    _tag: "legacy",
+  },
+};
+
 /** Start the guided execution, verify its settings and evidence, and return the plan. */
-const begin = Effect.fn(function* (env: Scenario, app: App, chosen: Launched = firstRun) {
+const begin = Effect.fn(function* (
+  env: Scenario,
+  app: App,
+  chosen: Launched = firstRun,
+  executor: ShownExecutor = legacyExecutor,
+) {
   const { tree, operator, reference } = env;
 
   const first = yield* connect(app, tree.root, tree.path, operator, chosen);
@@ -603,6 +706,15 @@ const begin = Effect.fn(function* (env: Scenario, app: App, chosen: Launched = f
       id: expect.stringMatching(/^[0-9a-f]{64}$/u),
     },
     pendingDecision: "accept-plan",
+    bindings: [
+      {
+        stage: "implement",
+        contract: agentContract,
+        ...executor,
+        required: ["loadSession", "dispatch", "observe", "requestCancellation"],
+        gaps: [],
+      },
+    ],
     ...plannedInputs(chosen),
   });
 
@@ -733,6 +845,9 @@ const dispatch = Effect.fn(function* (
   ready: Ticket,
   service: Service,
   selects = false,
+  started: Effect.Effect<unknown, unknown, SqlClient.SqlClient> = Effect.promise(
+    service.waitForRequest,
+  ),
 ) {
   const { guided } = env;
 
@@ -745,7 +860,7 @@ const dispatch = Effect.fn(function* (
 
   const observe = yield* stepGuided(guided, submit);
 
-  yield* Effect.promise(service.waitForRequest);
+  yield* started;
 
   const pending = yield* readGuided(guided, observe);
   if (pending.progress._tag !== "observe") {
@@ -788,7 +903,7 @@ const visitPendingExecution = Effect.fn(function* (
 
   const status = observationStatus(view.ticket);
 
-  expectObservationStatus(reconnected, app === "Orca" ? status : attachmentStatus(status));
+  expectObservationStatus(reconnected, app === "OpenCode" ? attachmentStatus(status) : status);
 
   const plan = yield* next.plan;
 
@@ -1009,6 +1124,7 @@ const verifyClientSwitches = Effect.fn(function* (
   review: typeof Plan.Type,
   pending: Pending,
   trees: string,
+  ledger: typeof operation = operation,
 ) {
   const { observe, work } = pending;
 
@@ -1018,7 +1134,7 @@ const verifyClientSwitches = Effect.fn(function* (
     pendingDecision: null,
   };
 
-  const initial = yield* operation;
+  const initial = yield* ledger;
 
   expectSingleSubmittedOperation(initial, submittedOperation(work));
 
@@ -1028,7 +1144,7 @@ const verifyClientSwitches = Effect.fn(function* (
 
     yield* verifyPendingReplay(env, pending);
 
-    const record = yield* operation;
+    const record = yield* ledger;
 
     expectUnchangedOperation(record, initial);
 
@@ -1108,6 +1224,210 @@ const handoff = Effect.fn(function* (service: Service, ownership: Ownership) {
   expectServiceCount(service.prompts(), 1);
 
   expectServiceCount(service.calls(), 1);
+});
+
+/** Read stored Claude operations in the same columns as the OpenCode operations. */
+const claudeOperation: typeof operation = Effect.gen(
+  /** Select the target fields from the saved binding. */
+  function* readClaudeOperations() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select project_id, run_id, execution_id, operation_id, session_id,
+      binding->'target'->>'attemptId' as attempt, binding->'target'->>'workspace' as workspace,
+      submitted from tessera_claude`;
+  },
+);
+
+/** Name the installed program of one live case. */
+type Installation = ReturnType<typeof liveInstallation>;
+
+/** Prepare the installed program, whose path only a requested live run has. */
+function requestedInstallation() {
+  if (!liveProgram) {
+    throw Error("Set TESSERA_TEST_CLAUDE to the Claude Code executable");
+  }
+
+  return liveInstallation(liveProgram);
+}
+
+/** Kill what still runs and remove the private files of the case. */
+function disposeInstallation(live: Installation) {
+  return Effect.sync(live.dispose);
+}
+
+/** Choose the Claude executor by a private setting and register it alone. */
+function claudeHosting(options: ClaudeOptions): Hosting {
+  const executors = Result.getOrThrow(createRegistry([claudeExecutor(options)]));
+
+  /** Replace the executors of a host of the fixture. */
+  function claudeHost(host: GuidedHost) {
+    return {
+      ...host,
+      executors,
+    };
+  }
+
+  return {
+    settings: {
+      runtime: {
+        adapter: "claude",
+      },
+    },
+    host: claudeHost,
+  };
+}
+
+/** Read the process and the session of the started run. Without a process ID nothing is signaled. */
+const startedSession = Effect.gen(
+  /** Require a row with a saved process. */
+  function* readStartedSession() {
+    const sql = yield* SqlClient.SqlClient;
+
+    const [started] = yield* sql<LiveSession>`select pid, session_id as session
+      from tessera_claude where pid is not null`;
+
+    if (!started) {
+      throw Error("Missing Claude session");
+    }
+
+    return started;
+  },
+);
+
+/** Hold the started session, so that it cannot end while the clients change. */
+const holdSession = Effect.fn(
+  /** Stop the group of the session that the dispatch started. */
+  function* holdStartedSession(live: Installation) {
+    const started = yield* startedSession;
+
+    live.hold(started);
+  },
+);
+
+/** Keep the process ID of each line that names the session, without keeping its command. */
+function sessionProcesses({ session }: LiveSession) {
+  const listing = execFileSync("ps", ["-ww", "-Ao", "pid=,command="], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+
+  /** The command of the process carries the ID of the session. */
+  function namesSession(line: string) {
+    return line.includes(`--session-id ${session}`);
+  }
+
+  /** Take the process ID, which leads the line. */
+  function processId(line: string) {
+    return Number.parseInt(line, 10);
+  }
+
+  return listing.split("\n").filter(namesSession).map(processId);
+}
+
+/** Wait until the resumed session has no process left. */
+function sessionEnd(started: LiveSession) {
+  /** Poll for up to one minute, because the model decides how long the work takes. */
+  async function awaitSessionEnd() {
+    /** List what still runs of the session. */
+    function running() {
+      return sessionProcesses(started);
+    }
+
+    await expect
+      .poll(running, {
+        timeout: 60000,
+        interval: 200,
+      })
+      .toEqual([]);
+  }
+
+  return Effect.promise(awaitSessionEnd);
+}
+
+/** The one started process still carries the session, and no other process does. */
+function expectOneSessionProcess(observed: readonly number[], expected: readonly number[]) {
+  expect(observed).toEqual(expected);
+}
+
+/** The OpenCode executor has no saved operation. */
+function expectNoOpenCodeOperation(observed: readonly SqlConnection.Row[]) {
+  expect(observed).toEqual([]);
+}
+
+/** Visit a pending Claude run through every client and check that nothing starts again. */
+const claudeHandoff = Effect.fn(function* handOffClaude(service: Service, ownership: Ownership) {
+  const live = yield* Effect.acquireRelease(
+    Effect.sync(requestedInstallation),
+    disposeInstallation,
+  );
+
+  const hosting = claudeHosting(live.options(["Read"]));
+
+  const env = yield* setup(service, ownership, initial.plan, undefined, hosting);
+
+  yield* claudeStore.migrate;
+
+  const first = ownership === "managed" ? "OpenCode" : "Orca";
+
+  const second = ownership === "managed" ? "Orca" : "OpenCode";
+
+  const original = git(env.tree.root, "list", "--porcelain");
+
+  const review = yield* Effect.scoped(
+    begin(env, first, firstRun, {
+      adapter: "claude",
+      origin: {
+        _tag: "default",
+        from: ["private:developer.jsonc"],
+      },
+    }),
+  );
+
+  env.changeDefaults();
+
+  const ready = yield* Effect.scoped(answer(env, second, review));
+
+  const resumed = yield* Effect.scoped(resume(env, ready));
+
+  const beforeDispatch = git(env.tree.root, "list", "--porcelain");
+
+  expectOriginalWorktreesBeforeDispatch(beforeDispatch, original);
+
+  const pending = yield* dispatch(env, resumed, service, false, holdSession(live));
+
+  const trees = verifyDispatchCheckout(env.tree, pending.work, review, original);
+
+  const started = yield* startedSession;
+
+  const submitted = yield* claudeOperation;
+
+  for (const app of ["OpenCode", "Orca", "Standalone", "OpenCode"] as const) {
+    yield* verifyClientSwitches(env, [app], review, pending, trees, claudeOperation);
+
+    expectOneSessionProcess(sessionProcesses(started), [started.pid]);
+
+    expectNoOpenCodeOperation(yield* operation);
+
+    expectServiceCount(service.prompts(), 0);
+
+    expectServiceCount(service.calls(), 0);
+  }
+
+  live.resume(started);
+
+  yield* sessionEnd(started);
+
+  yield* verifyCapture(env, pending);
+
+  const completed = yield* claudeOperation;
+
+  expectUnchangedOperation(completed, submitted);
+
+  expectNoOpenCodeOperation(yield* operation);
+
+  expectServiceCount(service.prompts(), 0);
+
+  expectServiceCount(service.calls(), 0);
 });
 
 /** Both producers use this relative name, so only the root tells their files apart. */
@@ -2146,6 +2466,21 @@ postgresSuite(
           );
         },
         180000,
+      );
+
+      test.runIf(Boolean(process.env.TESSERA_TEST_ORCA) && liveProgram !== undefined)(
+        `switch clients during a Claude session (${ownership} tree)`,
+
+        /** Start the service fixture, whose OpenCode service must stay unused. */
+        function startClaudeHandoffFixture() {
+          return fixture(
+            /** Run the Claude handoff against the test database. */
+            async function runDatabaseClaudeHandoff(service) {
+              await database().runPromise(Effect.scoped(claudeHandoff(service, ownership)));
+            },
+          );
+        },
+        240000,
       );
     }
 

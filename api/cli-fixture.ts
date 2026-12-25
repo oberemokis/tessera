@@ -2,7 +2,9 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { Effect, Redacted } from "effect";
+import { launchArguments } from "../launch.ts";
 import { tcpPort } from "./local-fixture.ts";
 import type { LocalServer } from "./local-server.ts";
 
@@ -81,13 +83,20 @@ function cliExitDetails([code, signal]: Awaited<ReturnType<typeof once>>, stderr
   };
 }
 
-/** Launch the CLI with only session environment variables and a 15-second timeout. */
-function launch({ origin, token, socket }: Connection, args: string[]) {
-  const child = spawn(process.execPath, ["api/cli.ts", ...args], {
+/** Locate the CLI by its own path, because a caller may start it in another directory. */
+const program = fileURLToPath(new URL("cli.ts", import.meta.url));
+
+/** Launch the CLI with its launch flags, only session variables and a 15-second timeout. */
+function launch({ origin, token, socket }: Connection, args: string[], directory: string) {
+  const child = spawn(process.execPath, [...launchArguments, program, ...args], {
+    cwd: directory,
     env: {
       TESSERA_ORIGIN: origin,
       TESSERA_TOKEN: Redacted.value(token),
       TESSERA_SOCKET: socket,
+
+      // Without a home Bun would look for compiled code in the directory of the caller.
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
     },
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 15000,
@@ -130,13 +139,13 @@ function launch({ origin, token, socket }: Connection, args: string[]) {
   };
 }
 
-/** Run the real CLI with only this session in its environment, terminating it on scope exit. */
-export function terminal(server: Connection, args: string[]) {
+/** Run the real CLI in a directory with only this session in its environment, until scope exit. */
+export function terminal(server: Connection, args: string[], directory = process.cwd()) {
   return Effect.acquireRelease(
     Effect.sync(
       /** Start the CLI with the supplied server connection and arguments. */
       function launchSessionCli() {
-        return launch(server, args);
+        return launch(server, args, directory);
       },
     ),
 

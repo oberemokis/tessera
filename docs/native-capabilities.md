@@ -7,10 +7,13 @@ Orca 1.4.310. The links below pin upstream documentation or declarations.
 The comparison identifies integration work. It does not certify the features
 on a running pair of hosts.
 
-Today the [OpenCode plugin](../api/opencode/index.ts) accepts a text request.
+Today the [OpenCode plugin](../api/opencode/index.ts) accepts commands as text.
+A start can name imported files, but an attachment is refused.
 The [Orca bridge](../api/orca.ts) checks the selected worktree and invokes
 the Tessera CLI. The [OpenCode service adapter](../runtime/opencode.ts)
-submits text and observes an exclusive operation. The [F-07 report](reports.json)
+submits text, images and documents and observes an exclusive operation.
+The [Claude Code adapter](../runtime/claude.ts) submits only text.
+[Routes](#routes) compares them. The [F-07 report](reports.json)
 covers a client handoff on Orca 1.4.308. That test did not exercise Orca's
 native worker, chat or browser.
 
@@ -27,6 +30,33 @@ For a browser check, keep the executor and assertion fixed. Change the
 browser adapter between runs. Verify the same result and protected evidence
 format on each host, then lose the selected page before an action. The adapter
 must report the loss and leave other pages untouched.
+
+## Routes
+
+Checked on 2026-12-26 with OpenCode 2.5.1, Orca 1.4.310 and Claude Code 2.1.358.
+"Checked" means an automated check on the real host, with a scripted model behind
+OpenCode. "Controlled" means a check against a stand-in. "No" means that Tessera
+offers nothing on this route, and "not checked" that no check covers it.
+
+| Route | Part | Commands and status | Agent work | Attached files | Pending questions |
+| --- | --- | --- | --- | --- | --- |
+| Tessera CLI, any terminal | client | checked | no | imports and names files; checked | lists and answers; controlled, checked only in Orca |
+| Tessera CLI in an Orca terminal | client | checked | no | imports and names files; checked | lists and answers; checked |
+| OpenCode plugin | client | checked | no | names imported files; checked. Cannot import | lists and answers; checked |
+| OpenCode service | executor | no | checked | checked | checked |
+| [Claude Code](../runtime/README.md#claude-code) | executor | no | checked | no | no |
+| OpenCode Desktop | client of the OpenCode service | not checked | no | not checked | not checked |
+| Orca worker | host feature | no | controlled agent in a real worker; no product route | no | adapter checked; no product route |
+| Orca chat | host feature | no | no | no | no |
+
+A client can lose a feature while the executor stays the same. For example, the CLI
+can import a file and pause, resume or cancel a run. The
+[plugin](../api/README.md#opencode-commands) has no command for any of these. If you
+move from the CLI to the plugin, the run goes on with its saved binding, its executor
+and the files that its start named.
+
+An Orca worker that cannot set the requested effort or prove its model is a simulation
+in the checks. Nobody observed it on a real worker.
 
 ## Proposed checks
 

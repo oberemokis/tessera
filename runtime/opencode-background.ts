@@ -2,6 +2,7 @@ import { isShellNotFoundError } from "@opencode/client";
 import { Effect, Schema as S } from "effect";
 import type { ChildUse } from "./child-limits.ts";
 import type { WorkStopper } from "./opencode-stop.ts";
+import { amount, usageFields } from "./opencode-usage.ts";
 import type { CommandReport, ObservedAttempt, RunningJob, WorkReader } from "./opencode-work.ts";
 import type { assignment, bindSessionTransport, remote } from "./opencode.ts";
 import { uncertain, unknownOperationOutcome } from "./operations.ts";
@@ -113,34 +114,10 @@ const listedSession = S.Struct({
 /** Receive a child session whose relevant fields are checked. */
 type ListedSession = typeof listedSession.Type;
 
-/** Require an amount that can be added up. A negative one would hide the use of another session. */
-const amount = S.Finite.check(S.isGreaterThanOrEqualTo(0));
-
-/** Describe what one listed session has used by itself. */
+/** Describe what one listed session has used by itself, and when. */
 const sessionUse = S.Struct({
-  /** Hold its cost in US dollars. It is 0 for a model without a price. */
-  cost: amount,
-
-  /** Hold its tokens by their kind. */
-  tokens: S.Struct({
-    /** Count the tokens sent to the model, without the cached ones. */
-    input: amount,
-
-    /** Count the tokens of the answers. */
-    output: amount,
-
-    /** Count the tokens of the reasoning. */
-    reasoning: amount,
-
-    /** Count the cached tokens. */
-    cache: S.Struct({
-      /** Count the tokens read from the cache. */
-      read: amount,
-
-      /** Count the tokens written to the cache. */
-      write: amount,
-    }),
-  }),
+  /** Hold its cost and its tokens in the form of the usage report. */
+  ...usageFields,
 
   /** Hold its times in milliseconds since the epoch. */
   time: S.Struct({

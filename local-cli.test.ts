@@ -1,19 +1,39 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { crc32, deflateSync } from "node:zlib";
-import { Effect, Redacted, type Scope, Struct } from "effect";
+import {
+  type Duration,
+  Effect,
+  Option,
+  Redacted,
+  Result,
+  Schedule,
+  Schema as S,
+  type Scope,
+  Struct,
+} from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { childExit, type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { fixture } from "./api/local-fixture.ts";
 import { serveLocal } from "./api/local-server.ts";
+import { Receipt } from "./api/operations.ts";
 import type { Field, Reply, Shown } from "./core/decision.ts";
-import type { Ticket } from "./core/guided.ts";
+import type { Run as GuidedRun, Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
+import {
+  approverClient,
+  completedSession,
+  launch,
+  operatorClient,
+  repository,
+} from "./guided-fixture.ts";
+import { type GuidedHost, readGuided, stepGuided } from "./guided.ts";
 import { launchArguments } from "./launch.ts";
 import {
   control,
@@ -44,9 +64,18 @@ import {
 import { listPending } from "./local-decisions.ts";
 import { issueServers } from "./memory/repository-issue-fixture.ts";
 import { issueSource } from "./memory/repository-issue.ts";
+import { createRegistry, type Executor, type Registration } from "./runtime/adapters.ts";
+import { claudeInstallation } from "./runtime/claude-fixture.ts";
+import { liveInstallation, liveProgram, type LiveSession } from "./runtime/claude-live-fixture.ts";
+import { claudeStore } from "./runtime/claude-store.ts";
+import { type ClaudeOptions, claudeExecutor } from "./runtime/claude.ts";
 import type { SentReply } from "./runtime/decisions.ts";
+import { migrateOperations } from "./runtime/operations.ts";
+import { fixture as serviceFixture } from "./runtime/service-fixture.ts";
+import { migrate } from "./state/migrations.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
+import { migrateGuided } from "./state/postgres-guided.ts";
 
 const project = ["--project", start.projectId];
 
@@ -1754,6 +1783,718 @@ postgresSuite(
         return check(verifyHiddenExecution);
       },
       30000,
+    );
+  },
+);
+
+/** Name the adapter that takes the task. */
+type Adapter =
+  /** Claude Code, the stand-in or the installed program. */
+  | "claude"
+  /** The OpenCode service. */
+  | "opencode";
+
+/** Supply the options of a host, as the OpenCode registration of the fixture reads them. */
+type HostOptions = Parameters<typeof operatorClient>[0];
+
+/** Describe one executor that takes the same task. */
+type Side = {
+  /** Name the adapter that the plan must show and that the host must register alone. */
+  readonly adapter: Adapter;
+
+  /** Supply the options of the host. */
+  readonly options: HostOptions;
+
+  /** Replace the OpenCode registration of the host with Claude Code, or keep it. */
+  readonly claude?: ClaudeOptions;
+
+  /** Keep the submitted work unfinished. */
+  readonly hold: Effect.Effect<void, unknown, SqlClient.SqlClient>;
+
+  /** Let the held work go on. */
+  readonly release: (
+    host: GuidedHost,
+    observe: Ticket,
+  ) => Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>;
+
+  /** Bound the wait for a new state of the released work. */
+  readonly patience: Duration.Input;
+};
+
+/** Name the adapter of one registration. */
+function adapterName({ adapter }: Registration<Executor>) {
+  return adapter;
+}
+
+/** Register a host for one role, with the executor of the side. */
+const openHost = Effect.fn(
+  /** Keep everything of the fixture host but its executors. */
+  function* registerSide(create: typeof operatorClient, { options, claude }: Side) {
+    const host = yield* Effect.promise(
+      /** Register the project of the side. */
+      function createHost() {
+        return create(options);
+      },
+    );
+
+    if (!claude) {
+      return host;
+    }
+
+    return {
+      ...host,
+      executors: Result.getOrThrow(createRegistry([claudeExecutor(claude)])),
+    };
+  },
+);
+
+/** Install the journals, commit the repository and serve both roles to the CLI. */
+const openRun = Effect.fn(
+  /** The settings name the adapter of the side, so the plan records that choice. */
+  function* serveRun(side: Side) {
+    yield* migrate;
+
+    yield* migrateOperations;
+
+    yield* migrateGuided;
+
+    yield* claudeStore.migrate;
+
+    const base = repository(side.options.directory, "approved");
+
+    const proposed = launch(base, 2, {
+      kind: "private",
+      file: "developer.jsonc",
+      config: {
+        version: 1,
+        runtime: {
+          adapter: side.adapter,
+        },
+      },
+    });
+
+    /** Answer every selection with the settings of this run. */
+    function prepare() {
+      return Effect.succeed(Struct.omit(proposed, ["command"]));
+    }
+
+    const guided = yield* openHost(operatorClient, side);
+
+    const lead = yield* openHost(approverClient, side);
+
+    const binding = {
+      ...owner,
+      allow: allowEveryRequest,
+      prepare,
+    };
+
+    const operator = yield* listen({
+      ...binding,
+      guided,
+    });
+
+    const approver = yield* listen({
+      ...binding,
+      actorId: initial.approverId,
+      guided: lead,
+    });
+
+    return {
+      guided,
+      operator: operator.server,
+      approver: approver.server,
+    };
+  },
+);
+
+/** Grant both sessions of a run every request. */
+function allowEveryRequest(): true {
+  return true;
+}
+
+/** Serve the run of one side to its clients and keep its host. */
+type ServedRun = Effect.Success<ReturnType<typeof openRun>>;
+
+/** Name the request flags of one operator control. */
+function controlCommand(
+  action:
+    /** Suspend the run before its work. */
+    | "pause"
+    /** Continue the suspended run. */
+    | "resume"
+    /** Stop the run. */
+    | "cancel",
+  { digest, cursor }: Ticket,
+) {
+  return [
+    action,
+    ...execution,
+    ...operator,
+    "--request",
+    "REQUEST-" + action,
+    "--digest",
+    digest,
+    "--cursor",
+    String(cursor),
+  ];
+}
+
+const printedReceipt = S.decodeUnknownSync(Receipt);
+
+/** Start, plan, approve, pause and resume through the CLI. */
+const approveThroughCli = Effect.fn(
+  /** Return the ready ticket and the plan that the approver was shown. */
+  function* prepareRun({ operator: server, approver }: ServedRun) {
+    const started = printedReceipt(yield* invoke(server, begin));
+
+    const plan = yield* invoke(approver, ["plan", ...execution]);
+
+    const approved = printedReceipt(
+      yield* invoke(approver, decision(started.ticket.digest, "approve")),
+    );
+
+    const paused = printedReceipt(yield* invoke(server, controlCommand("pause", approved.ticket)));
+
+    const resumed = printedReceipt(yield* invoke(server, controlCommand("resume", paused.ticket)));
+
+    return {
+      plan,
+      ready: resumed.ticket,
+    };
+  },
+);
+
+/** Drive the host from the ready ticket to the observation of the submitted work. */
+const dispatchWork = Effect.fn(
+  /** Allocate, open the session, then submit. */
+  function* submitWork(guided: GuidedHost, ready: Ticket) {
+    const open = yield* stepGuided(guided, ready);
+
+    const send = yield* stepGuided(guided, open);
+
+    return yield* stepGuided(guided, send);
+  },
+);
+
+/** Step the observation until the outcome moves the cursor, within the patience of the side. */
+function awaitNextCursor(guided: GuidedHost, ticket: Ticket, patience: Duration.Input) {
+  /** The step saved a new state of the run. */
+  function hasMoved({ cursor }: Ticket) {
+    return cursor !== ticket.cursor;
+  }
+
+  return stepGuided(guided, ticket).pipe(
+    Effect.repeat({
+      until: hasMoved,
+      schedule: Schedule.spaced("100 millis"),
+    }),
+    Effect.timeout(patience),
+  );
+}
+
+/** Capture the released work, verify it and return the finished run. */
+const finishWork = Effect.fn(
+  /** The capture, the revision and the verdict each take one step. */
+  function* completeRun(guided: GuidedHost, observe: Ticket, patience: Duration.Input) {
+    const capture = yield* awaitNextCursor(guided, observe, patience);
+
+    const verify = yield* stepGuided(guided, capture);
+
+    const done = yield* stepGuided(guided, verify);
+
+    return yield* readGuided(guided, done);
+  },
+);
+
+/** Read the claim of every operation in both stores. */
+const storedStarts = Effect.gen(
+  /** One row is one operation, so a second start would show as a second row. */
+  function* readBothStores() {
+    const sql = yield* SqlClient.SqlClient;
+
+    const claude = yield* sql`select submitted from tessera_claude`;
+
+    const opencode = yield* sql`select submitted from tessera_opencode`;
+
+    return {
+      claude,
+      opencode,
+    };
+  },
+);
+
+/** The store of the side holds its one start, and the other store holds nothing. */
+function expectedStarts(adapter: Adapter) {
+  const none: object[] = [];
+
+  const one = [
+    {
+      submitted: true,
+    },
+  ];
+
+  return adapter === "claude"
+    ? {
+        claude: one,
+        opencode: none,
+      }
+    : {
+        claude: none,
+        opencode: one,
+      };
+}
+
+/** The plan names the adapter of the side, and the host registers no other executor. */
+function expectChosenExecutor(plan: unknown, registered: readonly string[], adapter: Adapter) {
+  expect(plan).toMatchObject({
+    bindings: [
+      {
+        adapter,
+      },
+    ],
+  });
+
+  expect(registered).toEqual([adapter]);
+}
+
+/** A new CLI process shows the pending observation of the same ticket. */
+function expectPendingStatus(observed: unknown, ticket: Ticket) {
+  expect(observed).toEqual({
+    ticket,
+    phase: "observe",
+    evidence: null,
+  });
+}
+
+/** The run succeeded, and the CLI shows its evidence. */
+function expectSucceededStatus(observed: unknown, { ticket, progress }: GuidedRun) {
+  const digest = progress._tag === "succeeded" ? progress.evidence : undefined;
+
+  expect(observed).toEqual({
+    ticket,
+    phase: "succeeded",
+    evidence: {
+      ownerId: start.actorId,
+      digest,
+    },
+  });
+}
+
+/** Each store has exactly these operations. */
+function expectStoredStarts(observed: object, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+/** Run one guided task through the standalone CLI on the executor of the side. */
+const runTask = Effect.fn(
+  /** Read the status while the work is held, then again after the host finished it. */
+  function* runGuidedTask(side: Side) {
+    const served = yield* openRun(side);
+
+    const { plan, ready } = yield* approveThroughCli(served);
+
+    const observe = yield* dispatchWork(served.guided, ready);
+
+    yield* side.hold;
+
+    const pending = yield* invoke(served.operator, ["status", ...execution]);
+
+    yield* side.release(served.guided, observe);
+
+    const finished = yield* finishWork(served.guided, observe, side.patience);
+
+    const succeeded = yield* invoke(served.operator, ["status", ...execution]);
+
+    const registered = [...served.guided.executors.entries.values()].map(adapterName);
+
+    expectChosenExecutor(plan, registered, side.adapter);
+
+    expectPendingStatus(pending, observe);
+
+    expectSucceededStatus(succeeded, finished);
+
+    expectStoredStarts(yield* storedStarts, expectedStarts(side.adapter));
+  },
+);
+
+/** Prepare a repository for a host whose OpenCode options point to a closed port. */
+const claudeRepository = Effect.gen(
+  /** Keep the repository below the scratch directory, which also serves Git as its home. */
+  function* prepareRepository() {
+    const scratch = yield* workingDirectory;
+
+    const directory = join(realpathSync(scratch), "repository");
+
+    mkdirSync(directory);
+
+    // The shared repository fixture commits this file.
+    writeFileSync(join(directory, "opencode.jsonc"), "{}\n");
+
+    return {
+      directory,
+      workspace: "workspace",
+      baseUrl: "http://127.0.0.1:1",
+      headers: {},
+      model: {
+        id: "local",
+        providerID: "test",
+      },
+
+      /** No request may reach the closed port. */
+      allow: () => false,
+    } satisfies HostOptions;
+  },
+);
+
+/** Install a stand-in whose sessions wait for their release, and remove it with the scope. */
+const standIn = Effect.acquireRelease(
+  Effect.sync(
+    /** Create the installation of one case. */
+    function installStandIn() {
+      return claudeInstallation({
+        holds: true,
+      });
+    },
+  ),
+
+  /** Kill what still runs and delete the installation. */
+  function disposeStandIn(installation) {
+    return Effect.sync(installation.dispose);
+  },
+);
+
+/** Run the task on the stand-in and require that it was started once. */
+const runOnStandIn = Effect.gen(
+  /** The stand-in holds every session until the case releases it. */
+  function* runStandInTask() {
+    const installation = yield* standIn;
+
+    const options = yield* claudeRepository;
+
+    yield* runTask({
+      adapter: "claude",
+      options,
+      claude: {
+        executable: installation.executable,
+        model: "haiku",
+        tools: ["Read"],
+        stateDirectory: installation.stateDirectory,
+
+        /** Allow the case to use its own sessions. */
+        allow: () => true,
+      },
+      hold: Effect.void,
+
+      /** Let the waiting session end. */
+      release: () => Effect.sync(installation.release),
+      patience: "5 seconds",
+    });
+
+    /** The program was started once. */
+    function expectOneStart(observed: number) {
+      expect(observed).toBe(1);
+    }
+
+    expectOneStart(installation.starts().length);
+  },
+);
+
+/** Install the controls of the installed program, and remove its process and record with the scope. */
+function installedProgram(executable: string) {
+  return Effect.acquireRelease(
+    Effect.sync(
+      /** Create the private files of one case. */
+      function installLive() {
+        return liveInstallation(executable);
+      },
+    ),
+
+    /** Kill what still runs and delete the records. */
+    function disposeLive(installation) {
+      return Effect.sync(installation.dispose);
+    },
+  );
+}
+
+const decodeSessions = S.decodeUnknownSync(
+  S.Tuple([
+    S.Struct({
+      session_id: S.String,
+      pid: S.Number,
+    }),
+  ]),
+);
+
+/** Read the only started session from the store of Claude Code. */
+const startedSession = Effect.gen(
+  /** The row holds the process that the adapter identified. */
+  function* readSession() {
+    const sql = yield* SqlClient.SqlClient;
+
+    const [row] = decodeSessions(yield* sql`select session_id, pid from tessera_claude`);
+
+    return {
+      pid: row.pid,
+      session: row.session_id,
+    } satisfies LiveSession;
+  },
+);
+
+/** Run the task on the installed program, held while the clients change. */
+function runOnInstalled(executable: string) {
+  return Effect.gen(
+    /** Stop the session after its submission and let it go on after the status read. */
+    function* runInstalledTask() {
+      const installation = yield* installedProgram(executable);
+
+      const options = yield* claudeRepository;
+
+      yield* runTask({
+        adapter: "claude",
+        options,
+        claude: installation.options(["Read"]),
+        hold: Effect.map(startedSession, installation.hold),
+
+        /** Continue the stopped session. */
+        release: () => Effect.map(startedSession, installation.resume),
+        patience: "60 seconds",
+      });
+    },
+  );
+}
+
+/** Receive the settings and controls of the isolated OpenCode service. */
+type Service = Parameters<Parameters<typeof serviceFixture>[0]>[0];
+
+/** Run the task on the real OpenCode service with its local model. */
+function runOnOpenCode(service: Service) {
+  return runTask({
+    adapter: "opencode",
+    options: service.options,
+    hold: Effect.promise(service.waitForRequest),
+
+    /** Finish the model answer and wait until the service shows the outcome. */
+    release: (host, observe) =>
+      Effect.gen(
+        /** Wait without advancing the run. */
+        function* finishModel() {
+          service.finish();
+
+          yield* completedSession(host, yield* readGuided(host, observe));
+        },
+      ),
+    patience: "5 seconds",
+  });
+}
+
+/** Tell whether an event line is a result that reports an abort. Other lines do not count. */
+function isAbortedResult(line: string) {
+  return Option.isSome(decodeAbortedResult(line));
+}
+
+const decodeAbortedResult = S.decodeUnknownOption(
+  S.fromJsonString(
+    S.Struct({
+      type: S.Literal("result"),
+      terminal_reason: S.String.check(S.isPattern(/^aborted/u)),
+    }),
+  ),
+);
+
+/** Read the complete lines of the private event file of one session. Never print them. */
+function eventLines(stateDirectory: string, { session }: LiveSession) {
+  return readFileSync(join(stateDirectory, `${session}.out`), "utf8")
+    .split("\n")
+    .slice(0, -1);
+}
+
+/** Tell whether no process has this ID any more. */
+function isGone(pid: number) {
+  try {
+    process.kill(pid, 0);
+
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Look again until the condition holds, or fail at the deadline. */
+function waitUntil(condition: () => boolean, deadline: Duration.Input) {
+  /** The last look found the condition. */
+  function isMet(met: boolean) {
+    return met;
+  }
+
+  return Effect.sync(condition).pipe(
+    Effect.repeat({
+      until: isMet,
+      schedule: Schedule.spaced("20 millis"),
+    }),
+    Effect.timeout(deadline),
+  );
+}
+
+/** Step a stopping run until it is cancelled. */
+const awaitCancelled = Effect.fn(
+  /** Each step asks the executor again, at most until the deadline. */
+  function* stepToCancelled(guided: GuidedHost, ticket: Ticket) {
+    let current = ticket;
+
+    const stepOnce = Effect.gen(
+      /** Advance one step and report the phase. */
+      function* advance() {
+        current = yield* stepGuided(guided, current);
+
+        return (yield* readGuided(guided, current)).progress._tag;
+      },
+    );
+
+    /** The stop is complete. */
+    function isCancelled(phase: GuidedRun["progress"]["_tag"]) {
+      return phase === "cancelled";
+    }
+
+    yield* stepOnce.pipe(
+      Effect.repeat({
+        until: isCancelled,
+        schedule: Schedule.spaced("100 millis"),
+      }),
+      Effect.timeout("60 seconds"),
+    );
+  },
+);
+
+/** The session ended: its process is gone and its result reports the abort. */
+function expectAbortedSession(observed: object) {
+  expect(observed).toEqual({
+    gone: true,
+    aborted: true,
+  });
+}
+
+/** Cancel a held session of the installed program through the CLI. */
+function cancelInstalled(executable: string) {
+  return Effect.gen(
+    /** The signal stays pending while the session is stopped, so no answer of the model can win. */
+    function* stopInstalledSession() {
+      const installation = yield* installedProgram(executable);
+
+      const options = yield* claudeRepository;
+
+      const claude = installation.options(["Read"]);
+
+      const served = yield* openRun({
+        adapter: "claude",
+        options,
+        claude,
+        hold: Effect.void,
+
+        /** This case stops the work and never releases it. */
+        release: () => Effect.void,
+        patience: "60 seconds",
+      });
+
+      const { ready } = yield* approveThroughCli(served);
+
+      const observe = yield* dispatchWork(served.guided, ready);
+
+      const session = yield* startedSession;
+
+      installation.track(session);
+
+      /** The program has written its first event. */
+      function hasFirstEvent() {
+        return eventLines(claude.stateDirectory, session).length > 0;
+      }
+
+      // An interrupt before the first event leaves no result, so wait for that event.
+      yield* waitUntil(hasFirstEvent, "60 seconds");
+
+      installation.hold(session);
+
+      const stopRequest = printedReceipt(
+        yield* invoke(served.operator, controlCommand("cancel", observe)),
+      );
+
+      const signalled = yield* stepGuided(served.guided, stopRequest.ticket);
+
+      installation.resume(session);
+
+      yield* awaitCancelled(served.guided, signalled);
+
+      /** The process of the session has ended. */
+      function hasEnded() {
+        return isGone(session.pid);
+      }
+
+      yield* waitUntil(hasEnded, "60 seconds");
+
+      expectAbortedSession({
+        gone: isGone(session.pid),
+        aborted: eventLines(claude.stateDirectory, session).some(isAbortedResult),
+      });
+    },
+  );
+}
+
+postgresSuite(
+  "standalone run",
+  /** The same guided task runs through the standalone CLI on each executor. */
+  function exerciseStandaloneRun({ database }) {
+    /** Run one scoped scenario on the database. */
+    function check<E>(
+      program: Effect.Effect<
+        void,
+        E,
+        /** The database runtime supplies a SQL client. */
+        | SqlClient.SqlClient
+        /** The scope releases the servers, directories and installations. */
+        | Scope.Scope
+      >,
+    ) {
+      return database().runPromise(Effect.scoped(program));
+    }
+
+    test(
+      "run the task on OpenCode",
+      /** The real service answers through its local model. */
+      function runTaskOnOpenCode() {
+        return serviceFixture(
+          /** Run the task while the service is up. */
+          function useService(service) {
+            return check(runOnOpenCode(service));
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "run the task on a stand-in for Claude Code",
+      /** No service of OpenCode takes part. */
+      function runTaskOnStandIn() {
+        return check(runOnStandIn);
+      },
+      30000,
+    );
+
+    test.runIf(liveProgram !== undefined)(
+      "run the task on the installed Claude Code",
+      /** Use the login of the person who runs the case. */
+      function runTaskOnInstalled() {
+        return check(runOnInstalled(liveProgram ?? ""));
+      },
+      180000,
+    );
+
+    test.runIf(liveProgram !== undefined)(
+      "cancel the installed Claude Code",
+      /** Stop a session that has started and not yet answered. */
+      function cancelTaskOnInstalled() {
+        return check(cancelInstalled(liveProgram ?? ""));
+      },
+      180000,
     );
   },
 );
