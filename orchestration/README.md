@@ -329,11 +329,19 @@ whether the review is open, and both branches. A push does not change it.
 
 `routes` lists the recorded decisions. Each one names one project, one
 installation, one repository and one account, and nothing in it is a wildcard. A
-new write to any other target is refused as `disabled`, and an opening whose
-source the provider cannot name as `source`. Both refusals send nothing and store no operation and no
-receipt. Only the audit trail receives an entry. The approval stays usable, so the
-same request and approval work after the route is enabled. An earlier write keeps
-its outcome if its route is disabled later.
+new write is refused before any request to the host in these cases:
+
+- `disabled`: no recorded decision names its target.
+- `source`: the provider cannot name the source of the opening.
+- `text`: a line of the new body starts with `/` and a letter, also after spaces
+  or tabs, and the host is GitLab, which can run such a line as a command.
+- `draft-change`: the write changes the title of an existing review on GitLab,
+  which keeps the draft state only in the title.
+
+These refusals store no operation and no receipt. Only the audit trail receives
+an entry. The approval stays usable, so the same request and approval work after
+a missing route is enabled. An earlier write keeps its outcome if its route is
+disabled later.
 
 A new body ends with a marker that names the operation. After a lost answer, the
 marker and the approved content attribute a review to its operation. A new title
@@ -349,6 +357,9 @@ last check and the write. The approved bytes name what can happen in it as
   same time.
 - `unconditional-edit`: a change overwrites an edit of the same field. The other
   fields stay as they are.
+- `source-by-owner`: a host that finds the source by its owner and branch can take
+  another repository of that owner. Every opening between two repositories has
+  this notice.
 
 The receipt says what is known about the write:
 
@@ -367,15 +378,19 @@ write or see the outcome, the request ID belongs to another write, or another
 participant changed the operation first. This proves nothing about the review,
 because a request may already have acted.
 
-`observed` is what the host shows after the outcome, or `null` if that read
-failed. `stale` names each branch of an opening that is no longer at its approved
-commit. `others` lists further open reviews of the same branches.
+`observed` is what the host shows after the outcome. It is `null` if that read
+failed or if a value of the host does not fit the receipt, such as a page address
+with a space. `review` describes the review of the operation. If an opening has
+none, `review` is the one that the answer to the write showed, or `null` without
+one. That review can differ from the approved one, and only the call that received
+the answer can name it. `stale` names each branch of an opening that is no longer
+at its approved commit. `others` lists further open reviews of the same branches.
 
 Each receipt is recorded in [`tessera_review_requests`](../state/README.md#review-requests)
 without the title and the body. The caller supplies `record`, which stores it,
 next to `store`, which holds the host operations. A request that is refused for
-its form, for a disabled route or for a source that the provider cannot name adds
-no row. Neither does a call that fails.
+its form, or before any request to the host as described above, adds no row.
+Neither does a call that fails.
 
 Known limits:
 
@@ -389,6 +404,14 @@ Known limits:
   `draft-change`.
 - GitHub names a source only by its owner and branch. An opening from another
   repository of the same owner is refused there as `source`.
+- For the same reason, an opening from a fork can create a review from another
+  repository of the owner of that fork. The request names the fork in `head_repo`,
+  but GitHub ignores a wrong name: on 2026-12-25 it answered 201 to a repository
+  that does not exist. Tessera cannot prevent such a review and never reports it
+  as `published`. A person must close it.
+- The refusals of command lines and new titles on GitLab follow its documentation.
+  The behavior itself was not observed. A command line in a code block is refused
+  as well.
 - The marker is recognized only with its own line ends. A rewrite to CRLF hides
   it, and a lost answer then stays `uncertain`.
 - A review whose author was deleted attributes nothing. If one exists for the

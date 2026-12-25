@@ -145,6 +145,18 @@ function headOf({ path }: ReviewPlace, ref: string) {
   return `${owner}:${ref}`;
 }
 
+/** Name the source repository of an opening between two repositories. */
+function headRepository(target: ReviewPlace, source: ReviewPlace): WriteRequest["body"] {
+  if (source.repositoryId === target.repositoryId) {
+    return {};
+  }
+
+  // GitHub ignores a wrong name without an error, so this field proves nothing about the source.
+  return {
+    head_repo: source.path.at(-1) ?? "",
+  };
+}
+
 /** Build the write that opens a pull request in the target repository. */
 function creation(
   target: ReviewPlace,
@@ -157,6 +169,7 @@ function creation(
     body: {
       title,
       head: headOf(source, from.ref),
+      ...headRepository(target, source),
       base: into.ref,
       body,
       draft,

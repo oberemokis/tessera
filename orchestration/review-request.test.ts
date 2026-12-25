@@ -173,14 +173,39 @@ function expectDefect(plan: () => unknown) {
   expect(plan).toThrow();
 }
 
-test(
-  "plans the opening that an approval covers",
+/** Describe an opening and what its approval says about the source. */
+type PlannedOpening = {
+  /** Name the place of the source. */
+  readonly place: string;
+
+  /** Supply the source repository. */
+  readonly source: RepositoryBinding;
+
+  /** Receive the notices that the approval covers. */
+  readonly notices: readonly string[];
+};
+
+const plannedOpenings: readonly PlannedOpening[] = [
+  {
+    place: "a fork",
+    source: fork,
+    notices: ["moving-head", "duplicate-race", "source-by-owner"],
+  },
+  {
+    place: "the target repository",
+    source: destination,
+    notices: ["moving-head", "duplicate-race"],
+  },
+];
+
+test.each(plannedOpenings)(
+  "plans the opening from $place that an approval covers",
   /** Compare the whole plan with a written one. */
-  function planOpening() {
+  function planOpening({ source, notices }) {
     const payload = JSON.stringify({
       version: 1,
       action: "review.open",
-      sourceRepository: "102",
+      sourceRepository: source.repositoryId,
       sourceRef: "feature",
       sourceRevision: sourceCommit,
       targetRepository: "101",
@@ -190,11 +215,15 @@ test(
       body: "First line\nSecond line",
       draft: true,
       head: "ref",
-      notices: ["moving-head", "duplicate-race"],
+      notices,
+    });
+
+    const request = openRequest({
+      source,
     });
 
     expectPlan(
-      planned(openRequest()),
+      planned(request),
       Result.succeed({
         intent: {
           projectId: "PROJECT-journal",
@@ -202,16 +231,16 @@ test(
           requestId: "REQUEST-review",
           runId: "RUN-a",
           action: "review.open",
-          source: fork,
+          source,
           sourceRevision: sourceCommit,
           destination,
-          locator: `review/${jsonDigest(["102", "feature", "main"])}`,
+          locator: `review/${jsonDigest([source.repositoryId, "feature", "main"])}`,
           expected: null,
           candidate: sourceCommit,
           payloadDigest: sha256(payload),
         },
         payload,
-        notices: ["moving-head", "duplicate-race"],
+        notices,
       }),
     );
   },

@@ -174,7 +174,14 @@ type SettledFacts<Reason extends string> = {
 
 /** Keep what one call learns, so that a failure after it cannot hide it. */
 type Delivery<Reason extends string> = {
-  /** Hold the first reason against the write from before it started. */
+  /** Hold why the route could not carry the write. Only the judgement of the route sets it. */
+  withheld:
+    /** The route denied the approval for this reason. */
+    | Reason
+    /** The route has never denied the approval. */
+    | null;
+
+  /** Hold the reason against the write from before it started. Only the dispatch sets it. */
   refusal:
     /** The write did not start for this reason. */
     | Reason
@@ -312,7 +319,7 @@ function writingAdapter<Reason extends string>({
 }: DeliveryCall<Reason>): HostAdapter {
   const { progress } = delivery;
 
-  /** Keep the reason of a failure. */
+  /** Keep the reason of a failed dispatch for the receipt. */
   function keepReason(reason: Reason) {
     delivery.refusal = reason;
 
@@ -374,7 +381,8 @@ function operationServices(services: DeliveryServices, adapter: HostAdapter): Ho
 
 /**
  * Judge the route each time before the current facts for the approval are resolved.
- * A route that cannot carry the write denies the approval, and the delivery keeps the reason.
+ * A route that cannot carry the write denies the approval, and the delivery keeps the reason apart
+ * from the one of a failed dispatch.
  */
 function judgedWrite<Reason extends string>({
   write,
@@ -384,7 +392,7 @@ function judgedWrite<Reason extends string>({
 
   /** Keep the reason here, because the denial of an approval cannot name it. */
   function denyApproval(reason: Reason) {
-    delivery.refusal = reason;
+    delivery.withheld = reason;
 
     return Effect.fail(
       new AccessDenied({
@@ -474,13 +482,18 @@ function runWrite<Reason extends string>(
   );
 }
 
-/** Read the reason if this call denied the approval itself, and null for any other denial. */
+/** Detect a denial of the approval from before the write started. */
+function endsBeforeWrite({ reason }: HostDenied, { answer }: WriteProgress) {
+  // A write that has started can have an effect, so the call must not end as if it sent nothing.
+  return reason === "approval" && answer === null;
+}
+
+/** Read the reason if the route denied the approval, and null for any other denial. */
 function ownReason<Reason extends string>(
-  { refusal }: Delivery<Reason>,
-  { reason }: HostDenied,
-): Delivery<Reason>["refusal"] {
-  // The dispatch keeps a reason as well, but no call that got so far is denied as "approval".
-  return reason === "approval" ? refusal : null;
+  { withheld, progress }: Delivery<Reason>,
+  denied: HostDenied,
+): Delivery<Reason>["withheld"] {
+  return endsBeforeWrite(denied, progress) ? withheld : null;
 }
 
 /** Turn a denial that the route caused into a withheld end, and keep any other denial. */
@@ -500,7 +513,7 @@ function explainDenial<Reason extends string>(
   });
 }
 
-/** Name the reason that this call saw for a write without an effect. */
+/** Name the reason of the host or of the dispatch for a write without an effect. */
 function seenReason<Reason extends string>({
   refusal,
   progress,
@@ -524,7 +537,7 @@ function runRoutedWrite<Reason extends string>(
     };
   }
 
-  /** Look for the reason that this call kept. */
+  /** Look for the reason that the route gave. */
   function explain(denied: HostDenied) {
     return explainDenial(delivery, denied);
   }
@@ -570,6 +583,7 @@ export function deliverWrite<Reason extends string>(
       const call: DeliveryCall<Reason> = {
         write,
         delivery: {
+          withheld: null,
           refusal: null,
           progress: {
             answer: null,

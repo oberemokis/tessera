@@ -964,8 +964,13 @@ type Creation = {
   readonly expected: WriteRequest;
 };
 
-/** Describe the opening of a GitHub review. */
-function githubCreation(name: string, source: ReviewPlace, head: string, draft: boolean): Creation {
+/** Describe the opening of a GitHub review with the fields that name its source. */
+function githubCreation(
+  name: string,
+  source: ReviewPlace,
+  named: WriteRequest["body"],
+  draft: boolean,
+): Creation {
   return {
     name,
     reviews: githubForm.reviews,
@@ -976,7 +981,7 @@ function githubCreation(name: string, source: ReviewPlace, head: string, draft: 
       segments: ["repos", "acme", "widgets", "pulls"],
       body: {
         title: "Add a widget",
-        head,
+        ...named,
         base: "main",
         body: "Adds a widget.",
         draft,
@@ -1013,10 +1018,30 @@ function gitlabCreation(
 
 const sameRepository: ReviewPlace = targetPlace;
 
+const renamedFork: ReviewPlace = {
+  repositoryId: "103",
+  path: ["forker", "renamed"],
+};
+
+const fromFork: WriteRequest["body"] = {
+  head: "forker:feature/x",
+  head_repo: "widgets",
+};
+
+const fromRenamedFork: WriteRequest["body"] = {
+  head: "forker:feature/x",
+  head_repo: "renamed",
+};
+
+const fromItself: WriteRequest["body"] = {
+  head: "acme:feature/x",
+};
+
 const creations: Creation[] = [
-  githubCreation("a ready GitHub review from a fork", forkPlace, "forker:feature/x", false),
-  githubCreation("a GitHub draft from a fork", forkPlace, "forker:feature/x", true),
-  githubCreation("a GitHub review from itself", sameRepository, "acme:feature/x", false),
+  githubCreation("a ready GitHub review from a fork", forkPlace, fromFork, false),
+  githubCreation("a GitHub draft from a fork", forkPlace, fromFork, true),
+  githubCreation("a GitHub review from a renamed fork", renamedFork, fromRenamedFork, false),
+  githubCreation("a GitHub review from itself", sameRepository, fromItself, false),
   gitlabCreation("a ready GitLab review from a fork", forkPlace, "forker/widgets", false),
   gitlabCreation("a GitLab draft from a fork", forkPlace, "forker/widgets", true),
   gitlabCreation("a GitLab review from itself", sameRepository, "acme/widgets", false),
@@ -1168,11 +1193,24 @@ const openingTerms: ReviewTerms = {
   opening: openingOf(false),
 };
 
-const openingText =
-  '{"version":1,"action":"review.open","sourceRepository":"102","sourceRef":"feature/x",' +
-  `"sourceRevision":"${sourceCommit}","targetRepository":"101","targetRef":"main",` +
-  `"targetRevision":"${targetCommit}","title":"Add a widget","body":"Adds a widget.",` +
-  '"draft":false,"head":"ref","notices":["moving-head","duplicate-race"]}';
+const ownOpeningTerms: ReviewTerms = {
+  ...openingTerms,
+  sourceRepositoryId: "101",
+};
+
+/** Write out the approved text of an opening. */
+function openingTextOf(sourceRepository: string, notices: string) {
+  return (
+    `{"version":1,"action":"review.open","sourceRepository":"${sourceRepository}",` +
+    `"sourceRef":"feature/x","sourceRevision":"${sourceCommit}","targetRepository":"101",` +
+    `"targetRef":"main","targetRevision":"${targetCommit}","title":"Add a widget",` +
+    `"body":"Adds a widget.","draft":false,"head":"ref","notices":[${notices}]}`
+  );
+}
+
+const openingText = openingTextOf("102", '"moving-head","duplicate-race","source-by-owner"');
+
+const ownOpeningText = openingTextOf("101", '"moving-head","duplicate-race"');
 
 /** Describe the terms of a change of review 7. */
 function updateTerms(change: TextChange): ReviewTerms {
@@ -1204,6 +1242,8 @@ it("write the approved bytes of an opening and of a change in a fixed order", wr
 /** Compare both payloads with their written-out text. */
 function writeApprovedBytes() {
   expectEqual(textOf(reviewPayload(openingTerms)), openingText);
+
+  expectEqual(textOf(reviewPayload(ownOpeningTerms)), ownOpeningText);
 
   expectEqual(textOf(reviewPayload(updateTerms(newTitle))), updateText("title", "New title"));
 }
@@ -1280,6 +1320,28 @@ const shownWrites: Shown[] = [
       {
         draft: true,
       },
+    ],
+  },
+  {
+    name: "an opening within one repository",
+    terms: ownOpeningTerms,
+    review: {
+      ...githubReview,
+      body: `Adds a widget.\n\n${markedComment}`,
+      source: {
+        repositoryId: "101",
+        ref: "feature/x",
+      },
+    },
+    text: ownOpeningText,
+    others: [
+      {
+        source: {
+          repositoryId: "102",
+          ref: "feature/x",
+        },
+      },
+      deletedSource,
     ],
   },
   {

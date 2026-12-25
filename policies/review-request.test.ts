@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import type { ReviewReason, SideName, Tips } from "../core/review-request.ts";
 import {
   changeRefusal,
+  gitlabRefusal,
   markBody,
   markerOf,
   openingRefusal,
@@ -15,6 +16,7 @@ import {
   splitMarker,
   staleSides,
   updateRefusal,
+  type WrittenText,
 } from "./review-request.ts";
 
 const sourceCommit = "a".repeat(40);
@@ -454,6 +456,110 @@ describe(
       /** A title is no comment of a body. */
       function acceptMarkerInTitle() {
         expectValue(changeRefusal(newTitle(`Explain ${markerStart}`)), undefined);
+      },
+    );
+  },
+);
+
+/** Pair a text that GitLab would interpret with the nearest one that it only shows. */
+type InterpretedCase = {
+  /** Name the cause in the case title. */
+  readonly name: string;
+
+  /** Name the expected reason. */
+  readonly reason: ReviewReason;
+
+  /** Supply the write with the one cause. */
+  readonly refused: WrittenText;
+
+  /** Supply the write without that cause. */
+  readonly accepted: WrittenText;
+};
+
+/** Open a review with this body. */
+function openedWith(body: string): WrittenText {
+  return {
+    kind: "open",
+    opening: {
+      title: "Add search",
+      body,
+    },
+  };
+}
+
+/** Replace the body of a review. */
+function rewrittenTo(value: string): WrittenText {
+  return {
+    kind: "update",
+    change: {
+      field: "body",
+      value,
+    },
+  };
+}
+
+/** Replace the title of a review. */
+function retitledTo(value: string): WrittenText {
+  return {
+    kind: "update",
+    change: {
+      field: "title",
+      value,
+    },
+  };
+}
+
+describe(
+  "gitlabRefusal",
+  /** Judge a text that GitLab would interpret. */ function describeGitlabRefusal() {
+    test.each<InterpretedCase>([
+      {
+        name: "a new review whose body is a command",
+        reason: "text",
+        refused: openedWith("/approve"),
+        accepted: openedWith("approve"),
+      },
+      {
+        name: "a new review with a command in the last line",
+        reason: "text",
+        refused: openedWith("Adds the index.\n\n/target_branch main"),
+        accepted: openedWith("Adds the index.\n\nSee docs/target_branch main"),
+      },
+      {
+        name: "a new review with a command behind a carriage return",
+        reason: "text",
+        refused: openedWith("Adds the index.\r\n/merge"),
+        accepted: openedWith("Adds the index.\r\n// merge"),
+      },
+      {
+        name: "a new review with an indented command",
+        reason: "text",
+        refused: openedWith("Adds the index.\n \t/Merge"),
+        accepted: openedWith("Adds the index.\n \t/ Merge"),
+      },
+      {
+        name: "a new review with a command in a code block",
+        reason: "text",
+        refused: openedWith("```\n/close\n```"),
+        accepted: openedWith("```\n1/close\n```"),
+      },
+      {
+        name: "a new body with a command",
+        reason: "text",
+        refused: rewrittenTo("First\n/label ~bug"),
+        accepted: rewrittenTo("First\n~bug /label"),
+      },
+      {
+        name: "a new title",
+        reason: "draft-change",
+        refused: retitledTo("Add search"),
+        accepted: rewrittenTo("Add search"),
+      },
+    ])(
+      "refuses $name as $reason and accepts its neighbour",
+      /** Only the one cause decides between the reason and no reason. */
+      function refuseInterpreted({ reason, refused, accepted }) {
+        expectValue([gitlabRefusal(refused), gitlabRefusal(accepted)], [reason, undefined]);
       },
     );
   },

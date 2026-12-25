@@ -200,10 +200,16 @@ export const ReviewReceipt = S.Struct({
   /** Supply the stored receipt of the effect, and null without an attributed one. */
   effect: S.NullOr(HostReceipt),
 
-  /** Supply what was read after the outcome, and null if nothing was read. */
+  /**
+   * Supply what was read after the outcome, and null if nothing was read or a value of the host does
+   * not fit here.
+   */
   observed: S.NullOr(
     S.Struct({
-      /** Describe the review, or say that none was found. */
+      /**
+       * Describe the review of the operation, or say that none was found. Without an attributed
+       * effect it can be the review that the answer to the write showed.
+       */
       review: S.NullOr(ObservedReview),
 
       /** Supply the present commits of both branches. */

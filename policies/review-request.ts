@@ -127,6 +127,25 @@ export type SelectedReview = {
   readonly version: string;
 };
 
+/** Hold the text that one write would give to a host. */
+export type WrittenText =
+  /** The write opens a review. */
+  | {
+      /** Select an opening. */
+      readonly kind: "open";
+
+      /** Supply the text of the review. */
+      readonly opening: ReviewText;
+    }
+  /** The write changes one text of a review. */
+  | {
+      /** Select a change. */
+      readonly kind: "update";
+
+      /** Supply the new text. */
+      readonly change: TextChange;
+    };
+
 /** Receive the body of a review apart from the marker behind it. */
 export type MarkedBody = {
   /** Receive the body without its marker, or the unchanged body without one. */
@@ -159,6 +178,12 @@ const bodyBreaker = /(?![\t\n\r])\p{Cc}/u;
 
 /** Match the words that GitLab turns into the draft state. */
 const draftPrefix = /^\s*(?:draft:|\[draft\]|\(draft\)|wip:|\[wip\])/iu;
+
+/**
+ * Match a line that GitLab can run as a command instead of showing it. The white space stays
+ * within the line, so that a body of empty lines cannot make the search slow.
+ */
+const commandLine = /^[^\S\r\n\u2028\u2029]*\/[a-z]/imu;
 
 const markerStart = "<!-- tessera-operation:";
 
@@ -337,6 +362,53 @@ export function changeRefusal(change: ReviewChange):
   const rules = change.field === "title" ? titleRules : bodyRules;
 
   return firstReason(rules, change.value);
+}
+
+/** Read the body that a write gives to a review. A new title gives none. */
+function writtenBody(text: WrittenText) {
+  if (text.kind === "open") {
+    return text.opening.body;
+  }
+
+  const { field, value } = text.change;
+
+  return field === "body" ? value : "";
+}
+
+/** Detect a body with a command. A code block is no exception, so its lines count as well. */
+function containsCommand(text: WrittenText) {
+  return commandLine.test(writtenBody(text));
+}
+
+/** Detect a new title for an existing review. */
+function replacesTitle(text: WrittenText) {
+  // GitLab keeps the draft state only in the title, so a new title writes that state as well.
+  return text.kind === "update" && text.change.field === "title";
+}
+
+/** List the causes against a write at GitLab, the first one to report at the top. */
+const gitlabRules: readonly Rule<WrittenText>[] = [
+  {
+    reason: "text",
+    applies: containsCommand,
+  },
+  {
+    reason: "draft-change",
+    applies: replacesTitle,
+  },
+];
+
+/**
+ * Check a write against what GitLab does with its text. The form of the text is already accepted.
+ * @param text Text of the write.
+ * @returns The first reason against the write at GitLab, or nothing if GitLab only shows the text.
+ */
+export function gitlabRefusal(text: WrittenText):
+  /** The write is refused for this reason. */
+  | ReviewReason
+  /** GitLab only shows the text. */
+  | undefined {
+  return firstReason(gitlabRules, text);
 }
 
 /** List the open reviews to one target branch. */

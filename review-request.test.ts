@@ -6,6 +6,7 @@ import { HostDenied } from "./core/host-operation.ts";
 import type { RepositoryBinding } from "./core/repository.ts";
 import type { ReviewReason, ReviewReceipt } from "./core/review-request.ts";
 import { jsonDigest } from "./digest.ts";
+import { deliverWrite, type HostWrite } from "./orchestration/host-delivery.ts";
 import {
   previewReviewRequest,
   publishReviewRequest,
@@ -750,14 +751,6 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       wire: "title",
       /** A draft of GitHub keeps its title. */
       sent: () => "Keep the journal",
-    },
-    {
-      form: "gitlab",
-      field: "title",
-      value: "Keep the journal",
-      wire: "title",
-      /** A draft of GitLab spells the state in its title. */
-      sent: () => "Draft: Keep the journal",
     },
     {
       form: "github",
@@ -2070,7 +2063,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
           target: base,
         },
         review: null,
-        notices: ["moving-head", "duplicate-race"],
+        notices: ["moving-head", "duplicate-race", "source-by-owner"],
       },
     },
     {
@@ -2170,6 +2163,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
           success: {
             refusal: "disabled",
             tips: null,
+            notices: ["moving-head", "duplicate-race", "source-by-owner"],
           },
         },
       );
@@ -2322,6 +2316,587 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       });
     },
   );
+
+  test.each(forms)(
+    "describes the review from another source that the write answer shows on $form",
+    /** Only the call with the answer knows the review, since the lookup of the pair misses it. */
+    async function describeOtherSource({ form }) {
+      const world = await openWorld(form);
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      world.forge.distort({
+        sourceRepositoryId: reviewSibling.repositoryId,
+      });
+
+      const { url } = observedReview(world);
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+        operationId: null,
+        observed: {
+          review: {
+            number: 21,
+            url,
+            version: expectDigest(),
+          },
+          others: [],
+        },
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result: "uncertain",
+        observed: {
+          review: null,
+        },
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Fail after the write has started and no answer proves its result. */
+  function sendUnanswered(
+    ...[, , progress]: Parameters<HostWrite<"unreachable">["send"]>
+  ): Effect.Effect<void, "unreachable"> {
+    progress.answer = "unknown";
+
+    return Effect.fail("unreachable");
+  }
+
+  /** Fail before the write starts. */
+  function sendNothing(): Effect.Effect<void, "unreachable"> {
+    return Effect.fail("unreachable");
+  }
+
+  /** Reserve in the real store once, and deny the approval at every later reservation. */
+  function endingStore(): ReviewServices["store"] {
+    let reserved = false;
+
+    /** Forward the first reservation alone. */
+    function reserveOperation(
+      ...asked: Parameters<ReviewServices["store"]["reserveOperation"]>
+    ): ReturnType<ReviewServices["store"]["reserveOperation"]> {
+      if (reserved) {
+        return Effect.fail(
+          new HostDenied({
+            reason: "approval",
+          }),
+        );
+      }
+
+      reserved = true;
+
+      return hostOperationStore.reserveOperation(...asked);
+    }
+
+    return {
+      ...hostOperationStore,
+      reserveOperation,
+    };
+  }
+
+  /** Supply the real store unchanged. */
+  function realStore(): ReviewServices["store"] {
+    return hostOperationStore;
+  }
+
+  /** List no effect of any operation. */
+  function observeNothing() {
+    return Effect.succeed([]);
+  }
+
+  /** Name no reason against the route. */
+  function withholdNothing() {
+    return undefined;
+  }
+
+  /** Describe how a delivery ends for one behavior of the sender. */
+  const sentEnds: readonly {
+    /** Name the sent write in the title. */
+    readonly sent: string;
+
+    /** Supply the store of the delivery. */
+    readonly store: () => ReviewServices["store"];
+
+    /** Behave as the sender of the write. */
+    readonly send: HostWrite<"unreachable">["send"];
+
+    /** List the expected fields of the result. */
+    readonly expected: object;
+  }[] = [
+    {
+      sent: "a write without an answer",
+      store: endingStore,
+      send: sendUnanswered,
+      expected: {
+        failure: {
+          _tag: "HostDenied",
+          reason: "approval",
+        },
+      },
+    },
+    {
+      sent: "a write that never started",
+      store: realStore,
+      send: sendNothing,
+      expected: {
+        success: {
+          kind: "settled",
+          outcome: {
+            result: "absent",
+          },
+          reason: "unreachable",
+        },
+      },
+    },
+  ];
+
+  test.each(sentEnds)(
+    "ends a delivery of $sent truthfully",
+    /** Deliver the approved opening with a controlled sender. */
+    async function endDelivery({ store, send, expected }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const { intent, payload } = Result.getOrThrow(reviewPlan(request));
+
+      const write: HostWrite<"unreachable"> = {
+        intent,
+        payload,
+        services: servicesFor(world, authority, {
+          store: store(),
+        }),
+        withheld: withholdNothing,
+        observe: observeNothing,
+        send,
+      };
+
+      const delivery = Effect.result(deliverWrite(write, authority));
+
+      expectFields(await database().runPromise(delivery), expected);
+    },
+  );
+
+  /** Publish and require a receipt without a description of the host, stored once. */
+  async function expectUnobserved(world: World, request: ReviewRequest) {
+    const authority = await approve(request);
+
+    const returned = await publish(world, request, authority);
+
+    expectFields(returned, {
+      result: "published",
+      operationId: authority.grant,
+      observed: null,
+    });
+
+    expectEqual(await storedReceipts(), [returned]);
+
+    expectEqual(world.forge.writes().length, 1);
+  }
+
+  /** Change the body of a review whose source branch has an ideographic space in its name. */
+  function changeOfSpacedBranch(world: World) {
+    const sourceRef = "fea\u3000ture";
+
+    world.forge.setBranch(reviewFork, sourceRef, head);
+
+    world.forge.open({
+      title,
+      body,
+      sourceRef,
+    });
+
+    return updateRequest(world, {
+      field: "body",
+      value: "Other line",
+    });
+  }
+
+  /** Open a review whose page address the host shows with a space. */
+  async function openingWithSpacedPage(world: World) {
+    world.forge.distort({
+      url: `${world.servers.first.origin}/a page`,
+    });
+
+    return openRequest(world);
+  }
+
+  /** Open a review whose page address is longer than a receipt accepts. */
+  async function openingWithLongPage(world: World) {
+    world.forge.distort({
+      url: `${world.servers.first.origin}/${"a".repeat(2000)}`,
+    });
+
+    return openRequest(world);
+  }
+
+  test.each([
+    {
+      text: "a source branch with an ideographic space",
+      arrange: changeOfSpacedBranch,
+    },
+    {
+      text: "a page address with a space",
+      arrange: openingWithSpacedPage,
+    },
+    {
+      text: "a page address beyond 2000 characters",
+      arrange: openingWithLongPage,
+    },
+  ])(
+    "keeps the receipt of a published write with $text",
+    /** Text of the host that a receipt cannot hold leaves only the description out. */
+    async function keepReceipt({ arrange }) {
+      const world = await openWorld();
+
+      await expectUnobserved(world, await arrange(world));
+    },
+  );
+
+  /** Open a review whose body has a line that GitLab runs as a command. */
+  async function openingWithQuickAction(world: World) {
+    return openRequest(world, {
+      body: "First line\n/target_branch release",
+    });
+  }
+
+  /** Change the title of a seeded review. */
+  function titleChange(world: World) {
+    seedReview(world);
+
+    return updateRequest(world, {
+      field: "title",
+      value: "Keep the journal",
+    });
+  }
+
+  /** Name the writes whose text GitLab would not keep as approved. */
+  const gitlabTexts: readonly {
+    /** Name the write in the title. */
+    readonly command: string;
+
+    /** Name the refusal on GitLab. */
+    readonly reason: ReviewReason;
+
+    /** Build the request of the write. */
+    readonly arrange: (world: World) => Promise<ReviewRequest>;
+  }[] = [
+    {
+      command: "an opening with a quick action in its body",
+      reason: "text",
+      arrange: openingWithQuickAction,
+    },
+    {
+      command: "a change of the title",
+      reason: "draft-change",
+      arrange: titleChange,
+    },
+  ];
+
+  test.each(gitlabTexts)(
+    "refuses $command on gitlab without a request to the host",
+    /** Preview and publish name the same reason and keep nothing. */
+    async function refuseGitlabText({ reason, arrange }) {
+      const world = await openWorld("gitlab");
+
+      const request = await arrange(world);
+
+      const authority = await approve(request);
+
+      const before = world.servers.first.requests().length;
+
+      expectFields(await preview(world, request, authority), {
+        success: {
+          refusal: reason,
+          tips: null,
+        },
+      });
+
+      expectFields(await publish(world, request, authority), {
+        result: "refused",
+        reason,
+        operationId: null,
+        observed: null,
+      });
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectEqual(await rowsOf("tessera_review_requests"), []);
+
+      expectEqual(world.servers.first.requests().length, before);
+
+      expectEqual(world.forge.writes(), []);
+    },
+  );
+
+  test.each(gitlabTexts)(
+    "publishes $command on github",
+    /** The other provider keeps the same text as approved. */
+    async function publishGithubText({ arrange }) {
+      const world = await openWorld();
+
+      const request = await arrange(world);
+
+      const authority = await approve(request);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        operationId: authority.grant,
+      });
+    },
+  );
+
+  test(
+    "names a disabled route before a quick action on gitlab",
+    /** The route is judged before the text of the provider. */
+    async function disabledBeforeText() {
+      const world = await openWorld("gitlab");
+
+      const request = await openingWithQuickAction(world);
+
+      const authority = await approve(request);
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes: [],
+        }),
+        {
+          result: "refused",
+          reason: "disabled",
+        },
+      );
+    },
+  );
+
+  /** Keep the arguments of every receipt, then store it in the real journal. */
+  function keepingJournal() {
+    const keys: Parameters<typeof recordReview>[0][] = [];
+
+    /** Keep the key, then store the receipt. */
+    function record(...[key, receipt]: Parameters<typeof recordReview>) {
+      keys.push(key);
+
+      return recordReview(key, receipt);
+    }
+
+    return {
+      keys,
+      record,
+    };
+  }
+
+  test(
+    "writes and records its own copy of the request",
+    /** The caller changes its object while the host answers the first read, before the write. */
+    async function ownRequest() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** Change the object of the caller, then confirm the target repository. */
+      function changeRequest() {
+        Object.assign(request, {
+          requestId: "REQUEST-changed",
+        });
+
+        Object.assign(request.opening, {
+          title: "Changed title",
+          body: "Changed body",
+        });
+
+        Object.assign(request.opening.source, {
+          revision: moved,
+        });
+
+        return success({
+          id: 101,
+          full_name: "acme/widgets",
+        });
+      }
+
+      world.servers.first.answerWith(
+        hostRoutes.github.repository(reviewTarget.path),
+        changeRequest,
+      );
+
+      const journal = keepingJournal();
+
+      expectFields(
+        await publish(world, request, authority, {
+          record: journal.record,
+        }),
+        {
+          result: "published",
+          operationId: authority.grant,
+          approved: {
+            source: head,
+            target: base,
+          },
+        },
+      );
+
+      expectFields(reviewOf(world, 21), {
+        title,
+        head,
+      });
+
+      expectEqual(splitMarker(reviewOf(world, 21).body), {
+        body,
+        marker: markerOf(authority.grant),
+      });
+
+      expectEqual(journal.keys, [
+        {
+          projectId,
+          actorId: "ACTOR-owner",
+          requestId: "REQUEST-open",
+          runId: "RUN-a",
+        },
+      ]);
+    },
+  );
+
+  /** Publish, abort the call after one answer of the host and require that it rejects. */
+  async function interruptAfter(
+    world: World,
+    request: ReviewRequest,
+    authority: OwnerAuthority,
+    address: string,
+  ) {
+    const controller = new AbortController();
+
+    const host = abortingAfter(world.host, address, controller);
+
+    const services = servicesFor(world, authority, {
+      host,
+    });
+
+    const call = database().runPromise(publishReviewRequest(request, authority, services), {
+      signal: controller.signal,
+    });
+
+    await expectRejected(call);
+  }
+
+  /** Repeat the command, which publishes under the same approval. */
+  async function finishSameCommand(world: World, request: OpenRequest, authority: OwnerAuthority) {
+    expectFields(await publish(world, request, authority), {
+      result: "published",
+      operationId: authority.grant,
+    });
+  }
+
+  /** Repeat the command, which stays open, then publish a new command with a new approval. */
+  async function finishNewCommand(world: World, request: OpenRequest, authority: OwnerAuthority) {
+    expectFields(await publish(world, request, authority), {
+      result: "uncertain",
+    });
+
+    expectEqual(world.forge.writes(), []);
+
+    const again = openRequest(
+      world,
+      {},
+      {
+        requestId: "REQUEST-again",
+      },
+    );
+
+    const renewed = await approve(again);
+
+    expectFields(await publish(world, again, renewed), {
+      result: "published",
+      operationId: renewed.grant,
+    });
+  }
+
+  /** Name the reads of a write before and after its operation is marked as sent. */
+  const interruptions: readonly {
+    /** Name the interrupted read in the title. */
+    readonly read: string;
+
+    /** Supply the end of the path of the request. */
+    readonly address: string;
+
+    /** Publish after the interruption. */
+    readonly finish: (
+      world: World,
+      request: OpenRequest,
+      authority: OwnerAuthority,
+    ) => Promise<void>;
+  }[] = [
+    {
+      read: "the target repository",
+      address: "/repos/acme/widgets",
+      finish: finishSameCommand,
+    },
+    {
+      read: "the source branch",
+      address: "/branches/feature",
+      finish: finishNewCommand,
+    },
+  ];
+
+  test.each(interruptions)(
+    "writes once after an interruption at the read of $read",
+    /** The abort follows a real answer, so no step is cut off while it runs. */
+    async function resumeInterrupted({ address, finish }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      await interruptAfter(world, request, authority, address);
+
+      expectEqual(world.forge.writes(), []);
+
+      await finish(world, request, authority);
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+}
+
+/** Replace the transport with one that aborts once, after the answer for a chosen path. */
+function abortingAfter(
+  host: ReviewServices["host"],
+  address: string,
+  controller: AbortController,
+): ReviewServices["host"] {
+  const fetch = new Proxy(host.fetch, {
+    /** Await the real answer, abort the call once, then return the answer. */
+    async apply(target, self, parameters: [URL, RequestInit]) {
+      const answer: unknown = await Reflect.apply(target, self, parameters);
+
+      const [url] = parameters;
+
+      if (url.pathname.endsWith(address)) {
+        // A second abort of the same controller does nothing.
+        controller.abort();
+      }
+
+      return answer;
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+/** Require a call to reject. */
+async function expectRejected(call: Promise<unknown>) {
+  await expect(call).rejects.toBeDefined();
 }
 
 postgresSuite("review requests", testReviewRequests);

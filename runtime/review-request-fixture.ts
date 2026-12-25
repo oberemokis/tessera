@@ -99,6 +99,13 @@ export type ForgeReview = {
 
   /** Name the target branch. */
   readonly targetRef: string;
+
+  /** Supply the address of the page of the review. */
+  readonly url:
+    /** The host shows this address. */
+    | string
+    /** The host shows the usual address below its origin. */
+    | null;
 };
 
 /** Say what the host does with a write. */
@@ -122,6 +129,9 @@ const decodePull = S.decodeUnknownSync(
 
     /** Receive the owner and the branch, separated by a colon. */
     head: S.String,
+
+    /** Receive the name of the source repository. The real host ignores a wrong name. */
+    head_repo: S.optionalKey(S.String),
 
     /** Receive the target branch. */
     base: S.String,
@@ -282,9 +292,9 @@ function changedMerge(body: unknown): Requested {
       };
 }
 
-/** Supply the address of a review page below the origin of the server. */
-function reviewUrl(origin: string, number: number) {
-  return `${origin}/${samplePath.join("/")}/reviews/${number}`;
+/** Supply the address of a review page, which is below the origin of the server by default. */
+function reviewUrl(origin: string, { number, url }: ForgeReview) {
+  return url ?? `${origin}/${samplePath.join("/")}/reviews/${number}`;
 }
 
 /** Build the immutable identifier of a review, which differs from its number. */
@@ -299,7 +309,7 @@ function shownPull(origin: string, review: ForgeReview, target: string | null) {
   return {
     id: reviewId(review.number),
     number: review.number,
-    html_url: reviewUrl(origin, review.number),
+    html_url: reviewUrl(origin, review),
     title: review.title,
     body: review.body === "" ? null : review.body,
     user: {
@@ -342,7 +352,7 @@ function shownMerge(origin: string, review: ForgeReview) {
   return {
     id: reviewId(review.number),
     iid: review.number,
-    web_url: reviewUrl(origin, review.number),
+    web_url: reviewUrl(origin, review),
     title: review.draft ? `${draftPrefix}${review.title}` : review.title,
     description: review.body === "" ? null : review.body,
     author: {
@@ -637,6 +647,7 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
       sourceRef: "feature",
       head: "0".repeat(40),
       targetRef: "main",
+      url: null,
       ...changes,
     };
 
@@ -831,7 +842,7 @@ export function shownReview(origin: string, review: ForgeReview): ReviewState {
   return {
     id: String(reviewId(number)),
     number,
-    url: reviewUrl(origin, number),
+    url: reviewUrl(origin, review),
     title,
     body,
     authorId,

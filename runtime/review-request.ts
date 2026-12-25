@@ -92,10 +92,34 @@ export type ReviewNotice =
   /** Another client can open a review of the same pair at the same time. */
   | "duplicate-race"
   /** An edit between the last check and the write is overwritten in the changed field. */
-  | "unconditional-edit";
+  | "unconditional-edit"
+  /**
+   * The host finds the source by its owner and branch, so another repository of that owner can
+   * become the source.
+   */
+  | "source-by-owner";
 
-/** List the notices of an opening in their fixed order. */
-export const openingNotices: readonly ReviewNotice[] = ["moving-head", "duplicate-race"];
+/** List the notices of an opening within one repository. */
+const sameRepositoryNotices: readonly ReviewNotice[] = ["moving-head", "duplicate-race"];
+
+/** List the notices of an opening between two repositories. */
+const crossRepositoryNotices: readonly ReviewNotice[] = [
+  ...sameRepositoryNotices,
+  "source-by-owner",
+];
+
+/**
+ * List the notices of an opening in their fixed order.
+ * @param sourceRepositoryId Repository with the proposed commits, or null for an unknown one.
+ * @param targetRepositoryId Repository that would receive them, or null for an unknown one.
+ * @returns The notices, one more if the two repositories differ.
+ */
+export function openingNotices(
+  sourceRepositoryId: ShownSide["repositoryId"],
+  targetRepositoryId: ShownSide["repositoryId"],
+): readonly ReviewNotice[] {
+  return sourceRepositoryId === targetRepositoryId ? sameRepositoryNotices : crossRepositoryNotices;
+}
 
 /** List the notices of a change. */
 export const changeNotices: readonly ReviewNotice[] = ["unconditional-edit"];
@@ -177,7 +201,7 @@ function openingBytes({ source, target, head }: ReviewOpening, shown: ShownOpeni
     body: shown.body,
     draft: shown.draft,
     head,
-    notices: openingNotices,
+    notices: openingNotices(shown.source.repositoryId, shown.target.repositoryId),
   });
 
   return new TextEncoder().encode(text);
