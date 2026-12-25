@@ -7896,6 +7896,18 @@
         "state/postgres.test.ts",
         "state/postgres-feedback.ts",
         "state/postgres-feedback.test.ts",
+        "api/install.test.ts",
+        "api/install.ts",
+        "core/host-feedback.ts",
+        "host-feedback.test.ts",
+        "orchestration/README.md",
+        "policies/host-write.test.ts",
+        "runtime/repository-host.test.ts",
+        "state/README.md",
+        "state/host-receipts.ts",
+        "state/postgres-review-requests.ts",
+        "state/restore.test.ts",
+        "state/restore.ts",
         "docs/reports.json#/G-12"
       ],
       "acceptance": [
@@ -7963,7 +7975,45 @@
         "docs/specs/security.json#/verification/3",
         "docs/specs/progress.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-12:AC-01",
+          "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+          "result": "pass",
+          "check": "Preview and post an update and a final result on the live issue of a run and on the controlled GitHub and GitLab servers.",
+          "artifact": "docs/reports.json#/G-12/01"
+        },
+        {
+          "acceptance_id": "G-12:AC-02",
+          "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+          "result": "pass",
+          "check": "Place a finding on a changed and on an unchanged line of a live pull request, push before and during the write, and name a line that the change does not show.",
+          "artifact": "docs/reports.json#/G-12/01"
+        },
+        {
+          "acceptance_id": "G-12:AC-03",
+          "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+          "result": "pass",
+          "check": "Offer a credential, a private path, a foreign address, a command and hidden text, change the readers, and compare the live page with the preview.",
+          "artifact": "docs/reports.json#/G-12/01"
+        },
+        {
+          "acceptance_id": "G-12:AC-04",
+          "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+          "result": "pass",
+          "check": "End the write right, the read right or the approval after the preview, and use the approval of one kind for another.",
+          "artifact": "docs/reports.json#/G-12/01"
+        },
+        {
+          "acceptance_id": "G-12:AC-05",
+          "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+          "result": "pass",
+          "check": "Lose the answer, repeat the call from two clients and after a restart, let a person change the comment and offer the own comment as an event.",
+          "artifact": "docs/reports.json#/G-12/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-12/01",
+      "verified_revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
       "scope": "proposal",
       "area": "G"
     },

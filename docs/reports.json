@@ -1980,5 +1980,34 @@
         }
       }
     }
+  },
+  "G-12": {
+    "01": {
+      "title": "Run updates and review feedback through an approved write",
+      "revision": "833ee5594716f03bebfa04a66fffe1dc36543041",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1 and disposable PostgreSQL containers. The full check ran on 5469cc5, the last of the commits that were published together, and that commit also contains the other tasks. Of 4859 tests 4847 passed, 1307 of them on PostgreSQL, one failed, and 11 were skipped, because they need Windows, an installed Orca, a container image or a macOS sandbox. The failed one is a case of ci-control.test.ts: the start was refused instead of published after the test had stood still for about 19 seconds. A test with another database stood still at the same moment, so the likely cause is the rule that nothing is sent more than ten seconds after the operation was marked. The reason of the refusal was not recorded. That file passed completely when it ran alone on the same commit. Live is github.com with REST API version 2022-11-28 on 2026-12-25, with a classic personal access token of the owner. It used one disposable private repository with synthetic issues and changes and ran on 5469cc5, which contains this commit. GitLab ran against a controlled API server only. It never met a real installation, so its route stays disabled until G-20. The function is a library call. No route, command or workflow calls it, and no installation is enabled. The owner decided on 2026-12-25 to publish a finished function without waiting for further reviews, so this version has no independent security review. G-24 (#104) asks for one before a route is enabled. Known limits: private prose is not recognized, so the approval of the exact text is the control. The readers, the lock and the head can change between the last check and the write, because no host accepts a condition with a comment. A new request with a new approval posts a second comment. A comment changes the content version of its issue. The request is copied before its content is judged, so a later change by the caller has no effect; no test covers this copy. A repository that is not private and a 403 of a live host for a comment were not observed.",
+      "criteria": {
+        "G-12:AC-01": {
+          "result": "pass",
+          "observations": "On github.com the preview returned the exact body, the page, the present readers and the gaps of the host, and sent nothing. The update and the final result sent one POST each and had approvals of their own. Each receipt names the operation, the ID and the address of the comment. The approved bytes hold the repository, the readers, the issue with its ID and number, the exact body and the notices, and the approval holds their digest. The issue must be the one that the execution was started from, and another one was refused as origin. The same two comments were posted on the controlled GitHub and GitLab servers. A closed issue also accepts an update, and a locked one does not."
+        },
+        "G-12:AC-02": {
+          "result": "pass",
+          "observations": "On a live pull request a finding was placed at the approved commit, side and line, once on a changed and once on an unchanged line of the diff. The approval binds the change by its ID and number, the head and the base, and on GitLab also the start of the diff. A push after the approval gave head-moved without a write. A push between the last check and the write gave a published receipt with outdated set to true, and the comment stayed at the approved commit. A line that the change does not show was refused as position and a file without a readable patch as precision. A general comment is a separate kind with its own decision and approval, and nothing falls back to it. The controlled GitLab server got the position in its own form."
+        },
+        "G-12:AC-03": {
+          "result": "pass",
+          "observations": "A text with a credential, a private path, a reference to an artifact, an address of another host, a hidden character or a line that looks like a command was refused before the approval was used, and nothing was sent. The rules refuse and never rewrite, so the approved digest always covers the text that is sent. The page of the live comment showed the approved text without an active mention, reference or link and without the marker, and the issue that the text named got no event. A change of the readers after the approval was refused as audience. Another destination changes the approved bytes, so the old approval does not fit. Private prose is not recognized. A person approves the exact text for that reason."
+        },
+        "G-12:AC-04": {
+          "result": "pass",
+          "observations": "The write right, the read right and the approval ended behind a preview, and each time nothing was written. The approval also ended during the last read before the write, with the same result. The update, the comment on a change and the finding are three actions. The approval of an update was refused for a comment and the other way round, and the same holds for a comment and a finding. A kind without a recorded decision was refused as disabled without using the approval up. The code can only read and post comments: the servers received no other request, so nothing was merged, closed or resolved. A comment is never read as an approval, and no gate depends on one."
+        },
+        "G-12:AC-05": {
+          "result": "pass",
+          "observations": "The answers to a live update and to a live finding were discarded. Both calls found their comment by the marker of the operation, the account and the approved content, and one comment existed each time. The repeated call sent nothing, also after a restart with a new database connection, and two calls at the same time wrote once. If a person had edited or deleted the comment before the look, the result stayed uncertain and nothing was sent again. The comment of a person was never changed, because no code edits comments. The own comment, offered as the content of an event, was recognized, and an answer that quotes it was not taken for it. No receiver of events exists yet, so this check has no product caller."
+        }
+      }
+    }
   }
 }
