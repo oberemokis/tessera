@@ -6018,6 +6018,35 @@
         "runtime/opencode.test.ts",
         "memory/packet.test.ts",
         "local-orca.test.ts",
+        "api/http.ts",
+        "api/import-file.test.ts",
+        "api/import-file.ts",
+        "api/mcp.ts",
+        "api/operations.ts",
+        "core/guided.ts",
+        "core/input.test.ts",
+        "core/input.ts",
+        "digest.test.ts",
+        "digest.ts",
+        "guided-inputs.test.ts",
+        "guided.ts",
+        "local-access.ts",
+        "local-api.ts",
+        "local-cli.test.ts",
+        "local-inputs.test.ts",
+        "local-mcp.test.ts",
+        "local-opencode.test.ts",
+        "local-views.ts",
+        "memory/README.md",
+        "memory/input-file.test.ts",
+        "memory/input-file.ts",
+        "orchestration/guided.ts",
+        "runtime/README.md",
+        "runtime/access-fixture.ts",
+        "runtime/controlled-fixture.ts",
+        "scripts/test-report.ts",
+        "state/postgres-artifacts.ts",
+        "state/postgres-commands.ts",
         "docs/reports.json#/D-08"
       ],
       "acceptance": [
@@ -6112,7 +6141,52 @@
         "docs/specs/context.json#/verification/7",
         "docs/specs/configuration.json#/verification/4"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "D-08:AC-01",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "Import a PNG, a JPEG and a PDF from a terminal of Orca, start one run from the CLI and one from the plugin, and compare the parts of the request at the model with the files.",
+          "artifact": "docs/reports.json#/D-08/01"
+        },
+        {
+          "acceptance_id": "D-08:AC-02",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "Drop a path into a terminal, attach a file in the chat, place different bytes under one path for the client and the server, and import a link, a pipe, a foreign path, a false type and oversize files.",
+          "artifact": "docs/reports.json#/D-08/01"
+        },
+        {
+          "acceptance_id": "D-08:AC-03",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "Deliver optional and required files to a smaller window, a model for text only, a route without PDF and a provider that refuses the parts, and count the requests.",
+          "artifact": "docs/reports.json#/D-08/01"
+        },
+        {
+          "acceptance_id": "D-08:AC-04",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "End the read right between the selection and the claim, name files of another project and actor and one that never existed, and return the right before the next step.",
+          "artifact": "docs/reports.json#/D-08/01"
+        },
+        {
+          "acceptance_id": "D-08:AC-05",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "Start in one client, replace the source file, leave after the submission and continue in the other client. Lose the reply to the prompt and repeat the start with the same and another list.",
+          "artifact": "docs/reports.json#/D-08/01"
+        },
+        {
+          "acceptance_id": "D-08:AC-06",
+          "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+          "result": "pass",
+          "check": "Compare the frozen lists of both clients and run one table of delivery cases on the OpenCode adapter and on a controlled adapter without PDF.",
+          "artifact": "docs/reports.json#/D-08/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/D-08/01",
+      "verified_revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
       "scope": "proposal",
       "area": "D"
     },

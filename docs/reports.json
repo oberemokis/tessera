@@ -2075,5 +2075,38 @@
         }
       }
     }
+  },
+  "D-08": {
+    "01": {
+      "title": "Files as inputs of a guided run through both clients",
+      "revision": "e9bc845248de89d04d481d11eaa6ace2c6d05426",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1, Orca 1.4.310 and disposable PostgreSQL containers. The full check ran on b482de0, which differs from this commit only by the list of accepted skips in scripts/test-report.ts. Of 5663 tests 5647 passed, 1460 of them on PostgreSQL, none failed, and 16 were skipped, because they need Windows, an installed Orca, a container image or a macOS sandbox. The hook before the push ran the check again on this commit: 4187 tests passed without PostgreSQL and none failed. Five live cases ran on this commit in an isolated Orca, all five passed, with a real OpenCode service and a model on loopback that records every request, so the parts were judged by their bytes at the provider. The pictures and documents are synthetic. Text-only models, models without PDF, small windows, lost replies and revoked rights are controlled cases against the real service or against a controlled adapter. No paid model and no real provider took part. The owner decided on 2026-12-25 to publish a finished function without waiting for further reviews, so this version has no independent review. Decisions of this version: no conversion is authorized, and a file that would need one is refused at the import. A run takes at most eight files, a picture 3,932,160 bytes and 2000 by 2000 pixels, a PDF 10 MiB, all together 20 MiB. An import is kept for 30 days. Known limits: the cost of a file against the window is an estimate and leaves out the system prompt of the service. A right that ends after the claim of the prompt no longer stops that one prompt. The selection is missing in the status after a failure or a cancellation, but the journal keeps it. A real provider can still scale a picture on its own side. The MCP start takes no files. Windows and Linux were not run.",
+      "criteria": {
+        "D-08:AC-01": {
+          "result": "pass",
+          "observations": "Live in Orca: the CLI imported a PNG, a JPEG and a PDF in one terminal, and one run started with the three references from the plugin and one from the CLI. In both runs the model on loopback received the text and then the three files in the order of the list, each with its media type and with bytes equal to the file on disk. The answer of the import names only the reference, the type and the size. No conversion is authorized: a picture over the limits, which the service would convert, was refused at the import, so no part needed a mark. A run without files kept its records, its steps and the body of its prompt."
+        },
+        "D-08:AC-02": {
+          "result": "pass",
+          "observations": "Live in Orca: a path that was dropped into the terminal stayed text of the prompt, and Tessera opened no file for it. A file that was attached in the chat of the plugin was refused with a reason that names the import command, and no run started. With different bytes under one path in the directory of the terminal and in the root of the server, the import took those of the terminal, and the path never left the CLI. The CLI refused a path outside of the directory, a link that leads outside, a link whose target has another type than its name, a directory, a pipe and another extension. It refused a file one byte over the limit, and a very large one without reading it. The server refused a PNG that claimed to be a PDF. In each case nothing was stored and no model was called."
+        },
+        "D-08:AC-03": {
+          "result": "pass",
+          "observations": "In controlled runs a smaller window, a model for text only and a route without PDF each left out the optional files that did not fit and named the digest and the reason of each: Budget, UnsupportedType or Unavailable. The same cases with a required file blocked the run before a prompt, with zero submissions and an unspent operation. With the real service and a provider that refused the parts with HTTP 400 or 415 the attempt failed after one call. When the provider reported an exceeded window, the service itself asked for a summary without the pictures. Tessera judged that attempt as failed, so an answer without the files never counted as a success."
+        },
+        "D-08:AC-04": {
+          "result": "pass",
+          "observations": "When the read right ended between the selection and the claim, the claim was refused inside its transaction and the adapter received no prompt. A reference of another project, one of another actor without a grant and one that never existed gave the same answer, without a type, a size or a name. An import without the right, with another project or without a credential was denied before the bytes were judged. After the right had returned, the next step read the files again, compared their digests with the frozen list and sent exactly these bytes."
+        },
+        "D-08:AC-05": {
+          "result": "pass",
+          "observations": "Live in Orca: a run started in one client, the client left after the submission, and the other client showed the same submission with the same list of files and the same operation. The source file had been replaced in the meantime, and neither the list nor the bytes at the model changed. In a controlled run the reply to the prompt was lost and the run was finished from the other client with one prompt in total. A repeat of a start answered from its first receipt without reading a file, and the same request with another list was a conflict."
+        },
+        "D-08:AC-06": {
+          "result": "pass",
+          "observations": "Both clients froze the same list with the same digests in the same order. One suite of delivery cases ran against the real OpenCode adapter and against a controlled adapter without PDF: the sent digests, the left out ones and their reasons were compared for both. A required file that the route refused gave zero submissions on either. The adapter gets bytes, digests and types only. Paths, rights and the inspection of a file are decided before it, in the import and in the guided run."
+        }
+      }
+    }
   }
 }
