@@ -80,7 +80,7 @@ These are design decisions, not a list of implemented features.
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
 | How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
-| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted, and one [webhook ingress](#webhook-ingress) that is off by default. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
@@ -239,6 +239,45 @@ evidence for a start as follows:
   another token type has to repeat it.
 
 Items 4 and 6 concern only a re-run and a cancellation. They are not met.
+
+## Webhook ingress
+
+On 2026-12-25 the owner adopted one path for the deliveries of a repository host:
+
+| Part | Value |
+| --- | --- |
+| Receiver | [serveWebhooks](../api/webhook.ts) on `127.0.0.1`, a listener of its own beside the control API |
+| Default | Off. No command and no setting of a project opens it. |
+| Way to the receiver | For the live check only: the relay of the GitHub CLI, which opens an outgoing connection |
+| Repository | ID `1509542945` on github.com, the disposable one of the probes, through the owner's account |
+| Authentication | GitHub: `X-Hub-Signature-256` over the raw body |
+| End | The deletion of the repository |
+
+Not adopted: a public address, a general tunnel, a reverse proxy, forwarding to another
+address and every GitLab route. [G-20](https://github.com/oberemokis/tessera/issues/95)
+owns the live check of GitLab. Each of them needs a decision of its own.
+
+The two topologies compare as follows:
+
+- **A listener with a public address** receives every request of the network. It needs a
+  name, a certificate and an exposed port, so a mistake in it is open to everybody.
+- **A relay** connects outwards, so no port is open. It sees the content of each delivery,
+  and it can hold back or repeat one. It cannot change one, because the receiver checks
+  the signature itself and the relay does not know the key.
+
+The live check ran on 2026-12-25 with REST API version `2022-11-28` on one temporary
+webhook. It showed:
+
+- **Signature:** the relay delivered the bytes unchanged, and each signature matched them.
+  A changed bit, another key and a revoked subscription were refused.
+- **Rotation:** GitHub signs with one key at a time. Both keys have to be known until the
+  last delivery with the old one has arrived.
+- **Redelivery:** the relay does not forward a redelivery that GitHub starts. With the
+  receiver away, GitHub records a failure, and it
+  [does not deliver again by itself](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
+  The gap and the rescan cover this.
+- **Unsigned parts:** the delivery ID and the kind are in headers that GitHub does not
+  sign. The body has to match the kind, and the digest of the body finds a repeat.
 
 ## Bun as the only runtime
 

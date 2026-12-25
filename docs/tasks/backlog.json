@@ -8703,12 +8703,21 @@
         "api/webhook-fixture.ts",
         "api/github-webhook.ts",
         "api/gitlab-webhook.ts",
+        "api/install.ts",
+        "api/install.test.ts",
+        "api/README.md",
         "state/migrations.ts",
         "state/postgres.test.ts",
         "state/postgres-inbox.ts",
         "state/postgres-inbox.test.ts",
+        "state/restore.ts",
+        "state/restore.test.ts",
+        "state/recovery.md",
+        "state/README.md",
         "policies/subscription.ts",
         "policies/subscription.test.ts",
+        "policies/secrets.ts",
+        "policies/README.md",
         "docs/decisions.md",
         "docs/reports.json#/G-18"
       ],
@@ -8777,7 +8786,45 @@
         "docs/specs/security.json#/verification/3",
         "docs/specs/api.json#/verification/3"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-18:AC-01",
+          "revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
+          "result": "pass",
+          "check": "Receive live deliveries of an issue, a change, a push and a CI run through a relay, sign the same kinds for GitLab, and send a delivery to the command API and the bearer of that API to the receiver.",
+          "artifact": "docs/reports.json#/G-18/01"
+        },
+        {
+          "acceptance_id": "G-18:AC-02",
+          "revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
+          "result": "pass",
+          "check": "Change single bytes, spaces, keys, headers, the scheme, the time, the repository and the kind of a signed delivery, and send bodies above the limit with and without a declared length.",
+          "artifact": "docs/reports.json#/G-18/01"
+        },
+        {
+          "acceptance_id": "G-18:AC-03",
+          "revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
+          "result": "pass",
+          "check": "End the connection before the commit and the process after it, deliver again, send ten equal deliveries at once and put another content under a used ID.",
+          "artifact": "docs/reports.json#/G-18/01"
+        },
+        {
+          "acceptance_id": "G-18:AC-04",
+          "revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
+          "result": "pass",
+          "check": "Change the key of the live webhook, let the old key end, revoke the subscription, repeat real deliveries, read as another principal and search the stored rows and the log for private values.",
+          "artifact": "docs/reports.json#/G-18/01"
+        },
+        {
+          "acceptance_id": "G-18:AC-05",
+          "revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
+          "result": "pass",
+          "check": "Stop the receiver during a live delivery, hand it over later twice, fill the backlog, rescan the live repository in part and completely, and count the runs and the requests of the receiver.",
+          "artifact": "docs/reports.json#/G-18/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-18/01",
+      "verified_revision": "21b45e3b8a72e808f59762f5951d4494ef1c9368",
       "scope": "proposal",
       "area": "G"
     },
