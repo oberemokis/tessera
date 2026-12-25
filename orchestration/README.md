@@ -496,3 +496,88 @@ Known limits:
   hunks is refused as `position`.
 - GitLab does not say whether a finding is outdated. Its format is not tested
   against a live host, so its route stays disabled until G-20.
+
+## GitHub Actions
+
+[startCi](ci-control.ts) starts one workflow that the owner has adopted. Each
+start is a separate [host operation](#host-writes) with its own approval.
+`ciPlan` returns what that approval covers without asking the host. Call
+`previewCi` before asking for the approval. The preview runs every check except
+the approval, writes nothing and returns the first reason against the start, the
+terms of the approval and each action with the reason against it. `readCi` lists
+the operations of one run of Tessera with the present state of their runs. It
+never writes. Both need read access to the repository, and fail with
+`AccessDenied` without it.
+
+A client of the local API or of the CLI can preview a start, start it once the
+owner has approved it, and read the state of a run. No client route approves,
+repeats or cancels a run: the owner approves a start in the trusted host, and
+the same request returns its first receipt. Of two clients that race with one
+request, the loser can receive `uncertain` and learns the outcome by repeating
+the request. An alias that is unknown and an alias without a decision get the
+same answers, so after the end of a decision only the state shows an earlier
+start.
+
+No action is enabled by default. `decisions` lists the recorded decisions of the
+owner. Each one names the project, the repository, the account, one action, the
+workflow with its path and the SHA-256 digest of its definition, one branch and
+a rule for each input. `providers` maps each installation to its wire format and
+enables nothing.
+
+The approval covers the repository, the account, the actor, the workflow with
+the recorded path and digest, the branch, its commit and the inputs. A decision
+with another path or digest changes these bytes. The start then needs a new
+approval, and a repeat of an earlier start fails with `HostDenied`. `readCi`
+still lists that start.
+
+[The policy](../policies/ci-control.ts) judges a request before anything is sent.
+A refusal stores no operation. Only the audit trail receives an entry, and the
+approval stays unused:
+
+- `notAdopted`: no decision names this target and action, or the installation has
+  no provider.
+- `workflow`, `ref`, `inputs`: the request differs from the decision. A request
+  that gives no valid operation is also refused as `inputs`, without an entry.
+- `fork`: the destination is a change from another repository.
+- `exactCommit`: the request needs one exact commit, but GitHub starts a workflow
+  only at a branch.
+- `attemptUnbound`: GitHub cannot limit a retry or a cancellation to the approved
+  attempt, so it could affect a later one. No decision enables them, and no code
+  can send them.
+
+Then the call reads the workflow, its definition at the approved commit and, last,
+the branch. It sends nothing if one of them differs from the approval.
+
+The receipt says what is known about the start:
+
+- `published` names the run and its first attempt. `revision` is the commit that
+  GitHub showed right after the start, or `null` if that read failed.
+- `refused` means that this operation started nothing. It gives the reason only
+  if this call saw one. A repeat of a refused operation sends nothing.
+- `uncertain` means that no answer names a run of the approved workflow. GitHub
+  returns neither the inputs nor an ID of the request, and a title proves nothing.
+  So the operation stays `uncertain` for good, and nothing is sent again. Check
+  the runs at GitHub before asking for a start with a new request ID.
+
+`gate` in the answer of `readCi` says what a run proves about the approved commit:
+
+- `eligible`: the approved attempt finished with success on the approved commit.
+- `failed`: it finished without success or was canceled.
+- `mismatch`: the run uses another commit, or it is not the approved one.
+- `inconclusive`: the run has not finished, could not be read or is not known.
+
+Only `eligible` satisfies a gate. `published` says nothing about the result.
+
+Known limits:
+
+- The branch can move between the last check and the start. The run then uses
+  another commit and can never satisfy the gate. The approved bytes name this as
+  the notice `branch-can-move`.
+- A started run costs minutes of the account, whatever its gate says.
+- The digest does not cover what the workflow downloads while it runs.
+- GitHub answers 401, 403 or 404 if the account lost its access. The checks then
+  report a missing branch as `ref` or a missing definition as `definition`.
+  Nothing starts in that case.
+- `approved.ref` is the branch of the present decision, because the store holds
+  the approved branch only within a digest.
+- Only GitHub has a provider. A decision cannot enable GitLab.

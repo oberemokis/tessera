@@ -1,7 +1,7 @@
 import { inspect } from "node:util";
 import { Effect, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 import {
   decodeHostIntent,
   type HostConflict,
@@ -21,6 +21,7 @@ import {
   auditHostDenial,
   confirmDispatched,
   markDispatched,
+  readRunOperations,
   reserveOperation,
   settleOperation,
 } from "./postgres-host-operations.ts";
@@ -1821,5 +1822,190 @@ postgresSuite(
         ]);
       },
     );
+
+    describe("readRunOperations(projectId, runId)", declareRunReads);
+
+    /** Declare the cases of the list of CI operations of one run. */
+    function declareRunReads() {
+      /** Reserve one operation with one action, in one repository on both sides. */
+      async function reserveAction(
+        key: string,
+        action: string,
+        locator: string,
+        owner: object = {},
+        intentOwner: object = owner,
+      ) {
+        const command = await approve(
+          key,
+          {
+            action,
+            ...owner,
+          },
+          {
+            action: action === "repository.write" ? "ref.update" : action,
+            source: destination,
+            locator,
+            ...intentOwner,
+          },
+        );
+
+        return {
+          command,
+          ticket: ticketOf(await reserve(command)),
+        };
+      }
+
+      /** List the CI operations of one run. */
+      function runOperations(projectId: string, runId: string) {
+        return database().runPromise(readRunOperations(projectId, runId));
+      }
+
+      test("list the CI operations of one run in the order of their creation", listOwnOperations);
+
+      /** Create operations of three owners and read one of them. */
+      async function listOwnOperations() {
+        // The request keys are out of order, so that sorting by them cannot pass.
+        const start = await reserveAction("c", "ci.run", "ci/workflow/466375730");
+
+        const cancel = await reserveAction("a", "ci.cancel", "ci/run/1/attempt/1");
+
+        await reserveAction("d", "repository.write", "refs/heads/main");
+
+        const retry = await reserveAction("b", "ci.retry", "ci/run/1/attempt/2");
+
+        await reserveAction(
+          "e",
+          "ci.run",
+          "ci/workflow/2",
+          {},
+          {
+            runId: "RUN-b",
+          },
+        );
+
+        const elsewhere = {
+          ...destination,
+          projectId: "PROJECT-b",
+        };
+
+        await reserveAction(
+          "f",
+          "ci.run",
+          "ci/workflow/3",
+          {
+            projectId: "PROJECT-b",
+          },
+          {
+            projectId: "PROJECT-b",
+            source: elsewhere,
+            destination: elsewhere,
+          },
+        );
+
+        const sent = sendingTicket(await mark(start.ticket, start.command));
+
+        await settle(sent, receipt);
+
+        const listed = await runOperations("PROJECT-a", "RUN-a");
+
+        const rows = await operations();
+
+        expectRunList(listed, [
+          storedEntry(rows, start.command),
+          storedEntry(rows, cancel.command),
+          storedEntry(rows, retry.command),
+        ]);
+
+        expectFields(listed, [
+          {
+            ticket: {
+              receipt,
+            },
+          },
+          {
+            ticket: {
+              state: "recorded",
+              receipt: null,
+            },
+          },
+          {
+            ticket: {
+              state: "recorded",
+              receipt: null,
+            },
+          },
+        ]);
+      }
+
+      test("give an empty list for a run without a CI operation", listNothing);
+
+      /** Read a run with one operation, a run with a repository write only and an unknown run. */
+      async function listNothing() {
+        await reserveAction("a", "ci.run", "ci/workflow/466375730");
+
+        await reserveAction(
+          "b",
+          "repository.write",
+          "refs/heads/main",
+          {},
+          {
+            runId: "RUN-b",
+          },
+        );
+
+        expectLength(await runOperations("PROJECT-a", "RUN-a"), 1);
+
+        expectValue(await runOperations("PROJECT-a", "RUN-b"), []);
+
+        expectValue(await runOperations("PROJECT-a", "RUN-c"), []);
+
+        expectValue(await runOperations("PROJECT-b", "RUN-a"), []);
+      }
+
+      test("refuse to read inside the caller's transaction", blockInOuterTransaction);
+
+      /** Read alone, then inside a transaction. */
+      async function blockInOuterTransaction() {
+        await reserveAction("a", "ci.run", "ci/workflow/466375730");
+
+        expectLength(await runOperations("PROJECT-a", "RUN-a"), 1);
+
+        await expectBlocked(
+          database().runPromise(inOuterTransaction(readRunOperations("PROJECT-a", "RUN-a"))),
+        );
+      }
+    }
   },
 );
+
+/** Describe what the list must show of one command, from its stored row. */
+function storedEntry(rows: readonly SqlConnection.Row[], { grant, intent }: HostAuthority) {
+  /** Match the row of the operation. */
+  function isOwnRow(row: SqlConnection.Row) {
+    return row["operation_id"] === grant;
+  }
+
+  const row = rows.find(isOwnRow);
+
+  return {
+    ticket: {
+      operationId: grant,
+      requestId: intent.requestId,
+      state: row?.["state"],
+    },
+    intent: {
+      action: intent.action,
+      requestId: intent.requestId,
+    },
+  };
+}
+
+/** The list holds exactly these operations in this order. */
+function expectRunList(observed: unknown, expected: readonly object[]) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** The list has this many operations. */
+function expectLength(observed: readonly unknown[], length: number) {
+  expect(observed).toHaveLength(length);
+}

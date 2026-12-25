@@ -2,6 +2,7 @@ import { Effect, Schema as S } from "effect";
 import type { HostIntent } from "../core/host-operation.ts";
 import { Command, DomainEvent, StageId } from "../core/vocabulary.ts";
 import { authorize } from "./access.ts";
+import { CiAction } from "./ci-control.ts";
 
 const { actorId, projectId, requestId } = Command.members[0].fields;
 const { approvalId, inputDigest } = DomainEvent.members[1].fields;
@@ -26,7 +27,7 @@ const Scope = S.Struct({
   /** Identify the approver assigned to accept or reject the request. */
   approverId: actorId,
 
-  /** Choose a repository read, repository write, or execution start for approval. */
+  /** Choose a repository read, repository write, execution start, or CI action for approval. */
   action: S.Literals([
     /** Seek approval to read from the target repository. */
     "repository.read",
@@ -34,6 +35,12 @@ const Scope = S.Struct({
     "repository.write",
     /** Seek approval to start execution for the target. */
     "execution.start",
+    /** Seek approval to start a workflow in the CI of the target repository. */
+    "ci.run",
+    /** Seek approval to repeat a CI run of the target repository. */
+    "ci.retry",
+    /** Seek approval to stop a CI run of the target repository. */
+    "ci.cancel",
   ]),
 
   /** Specify the stage in which the approval applies. */
@@ -312,10 +319,20 @@ export const invalidation = Effect.fn(function* (input: Approval, facts: Facts, 
   return access._tag === "Failure" ? access.failure.reason : undefined;
 });
 
+/** List the actions that only an approval of the identical action covers. */
+const ciActions: readonly string[] = CiAction.literals;
+
+/** Name the action that an approval must allow. Every write outside CI is a repository write. */
+function requiredAction({ action }: HostIntent): string {
+  return ciActions.includes(action) ? action : "repository.write";
+}
+
 /**
  * Decide whether an approval covers exactly this remote write.
- * It must allow "repository.write" for the same project, actor, request, candidate and inputs, and
- * its target must be the alias of the destination. Expiry and revocation are checked elsewhere.
+ * It must allow the identical action for a CI action and "repository.write" for every other write.
+ * So an approval of a start covers no retry, and one of a repository write starts no workflow.
+ * The project, actor, request, candidate and inputs must be the same, and its target must be the
+ * alias of the destination. Expiry and revocation are checked elsewhere.
  * @param scope Terms of the approval.
  * @param intent Decoded description of the write.
  * @param inputDigest Digest of the write's inputs.
@@ -327,7 +344,7 @@ export function approvesIntent(
   inputDigest: string,
 ): boolean {
   return (
-    scope.action === "repository.write" &&
+    scope.action === requiredAction(intent) &&
     scope.projectId === intent.projectId &&
     scope.actorId === intent.actorId &&
     scope.requestId === intent.requestId &&

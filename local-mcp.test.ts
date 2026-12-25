@@ -1,4 +1,4 @@
-import { Effect, type Scope, Struct } from "effect";
+import { Effect, Schema as S, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
@@ -212,6 +212,87 @@ const verifyScope = Effect.gen(function* () {
 
   expectAdapterExit(yield* child.finish, clean);
 });
+
+/** Detect `ci` as a word of a name, also inside a camel case name. */
+function namesCi(name: string) {
+  return name
+    .split(/[^A-Za-z]+|(?=[A-Z])/u)
+    .join(" ")
+    .split(" ")
+    .some(isCiWord);
+}
+
+/** Compare one word without its case. */
+function isCiWord(word: string) {
+  return word.toLowerCase() === "ci";
+}
+
+/** Decode the names of the listed tools. */
+const decodeListing = S.decodeUnknownSync(
+  S.Struct({
+    /** Receive each listed tool. */
+    tools: S.Array(
+      S.Struct({
+        /** Receive the name of the tool. */
+        name: S.String,
+      }),
+    ),
+  }),
+);
+
+/** Read the name of one listed tool. */
+function nameOf({
+  name,
+}: {
+  /** Name the tool. */
+  readonly name: string;
+}) {
+  return name;
+}
+
+/** Require that no listed tool has `ci` as a word of its name. */
+function expectNoCiTool(listed: unknown) {
+  const names = decodeListing(listed).tools.map(nameOf);
+
+  expect(names).toContain("start");
+
+  expect(names.filter(namesCi)).toEqual([]);
+}
+
+/** Require the error of an unknown tool. */
+function expectUnknownTool(observed: unknown) {
+  expect(observed).toMatchObject({
+    code: -32602,
+  });
+}
+
+/** Verify that no grant of tools exposes a CI action. */
+const verifyNoCiTools = Effect.gen(
+  /** Grant every known tool, then list the tools and call a CI start directly. */
+  function* listEveryTool() {
+    const { server } = yield* listen(yield* setup);
+
+    const ipc = {
+      ...server,
+      socket: server.path,
+    };
+
+    const child = yield* connect(ipc, {
+      ...owner,
+      tools: ["configuration", "status", "start"],
+    });
+
+    expectUnknownTool((yield* child.call(1, "ciStart", input)).error);
+
+    const list = yield* child.request(2, "tools/list");
+
+    expectNoCiTool(list.result);
+
+    expectNoCommandReceipts(yield* receipts, []);
+
+    expectAdapterExit(yield* child.finish, clean);
+  },
+);
 
 const invalidFields = [
   {
@@ -884,6 +965,16 @@ postgresSuite(
       /** The adapter discards oversized frames, reports malformed JSON, and serves the next request. */
       function recoverFromFramingErrors() {
         return check(verifyFraming);
+      },
+      15000,
+    );
+
+    test(
+      "expose no CI tool to a peer with every known tool",
+
+      /** A direct call of a CI start is an unknown tool. */
+      function hideCiTools() {
+        return check(verifyNoCiTools);
       },
       15000,
     );

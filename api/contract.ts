@@ -12,6 +12,11 @@ import {
 import { ProgressFrame, Snapshot } from "../events/progress.ts";
 import {
   Artifact,
+  CiPreview,
+  CiReceipt,
+  CiSelection,
+  CiStart,
+  CiState,
   Configuration,
   Conflict,
   Control,
@@ -68,6 +73,14 @@ const tooLarge = S.TaggedStruct("PayloadTooLarge", {}).pipe(
   HttpApiSchema.status(413),
 );
 
+/** Every endpoint with a body can refuse its size and its media type. */
+const bodyErrors = [
+  /** Return a bodyless error for an oversized payload. */
+  tooLarge,
+  /** Describe an unsupported media type with HTTP 415. */
+  S.String.pipe(HttpApiSchema.asText(), HttpApiSchema.status(415)),
+] as const;
+
 /** Mutating endpoints share the same receipt and error representation. */
 const command = {
   /** Return the committed receipt, including for a verified replay. */
@@ -76,10 +89,8 @@ const command = {
   error: [
     /** Report a conflicting command with HTTP 409. */
     Conflict.pipe(HttpApiSchema.status(409)),
-    /** Return a bodyless error for an oversized payload. */
-    tooLarge,
-    /** Describe an unsupported media type with HTTP 415. */
-    S.String.pipe(HttpApiSchema.asText(), HttpApiSchema.status(415)),
+    /** Report a refused body like every other endpoint with one. */
+    ...bodyErrors,
   ],
 } as const;
 
@@ -186,6 +197,36 @@ const operations = HttpApiGroup.make("operations").add(
     params: Target,
     /** Return the captured quotes and whether they are still current. */
     success: RunSource,
+  }),
+  /** Check a workflow start without starting it. */
+  Endpoint.post("ciPreview", "/v1/ci/preview", {
+    /** Validate the same request that a start would send. */
+    payload: CiStart,
+    /** Return the first reason against the start and the terms of an approval. */
+    success: CiPreview,
+    /** Report only a refused body. A refused start is a part of the preview. */
+    error: bodyErrors,
+  }),
+  /** Start one workflow with the approval of the owner. */
+  Endpoint.post("ciStart", "/v1/ci", {
+    /** Validate the repository, the workflow, the target and the inputs. */
+    payload: CiStart,
+    /** Return what is known about the start, including for a repeated request. */
+    success: CiReceipt,
+    /** Report only a refused body. A refused start is a receipt, so there is no conflict. */
+    error: bodyErrors,
+  }),
+  /** Read the CI operations of the run that contains the execution. */
+  Endpoint.get("ciState", `${execution}/ci`, {
+    /** Identify the execution within its run. */
+    params: Target,
+    /** Name the repository whose actions are listed. */
+    query: {
+      /** Require exactly one configured alias. */
+      repository: CiSelection.fields.repository,
+    },
+    /** Return the operations with their gates and the list of actions. */
+    success: CiState,
   }),
   /** Read published evidence by content identity. */
   Endpoint.get("artifact", `${project}/artifacts/:ownerId/:digest`, {

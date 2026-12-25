@@ -2,9 +2,11 @@ import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { Effect, Option } from "effect";
 import { CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
 import { input, reply, report, watch } from "./cli-client.ts";
-import { client, encodedArtifact, transport } from "./client.ts";
+import { client, encodedArtifact, invalidInput, transport } from "./client.ts";
 import {
   Artifact,
+  CiSelection,
+  CiStart,
   Control,
   Decision,
   IssueSelection,
@@ -373,6 +375,186 @@ const evidence = Command.make(
   ),
 );
 
+/** Name the repository of a workflow. */
+const repositoryFlag = Flag.String("repository").pipe(
+  Flag.withDescription("Alias of a configured repository."),
+);
+
+/** Describe a workflow start with the same flags for its preview and for the start itself. */
+const workflowFlags = {
+  /** Select the execution that the start belongs to. */
+  ...execution,
+  /** Reuse this identifier when retrying the same start. */
+  requestId: identity.requestId,
+  /** Name the repository that contains the workflow. */
+  repository: repositoryFlag,
+  /** Supply the identifier that the host assigned to the workflow. */
+  workflowId: Flag.String("workflow"),
+  /** Pin the commit that the approval covers. */
+  revision: Flag.String("revision"),
+  /** Start through this branch when provided. */
+  branch: Flag.optional(
+    Flag.String("branch").pipe(
+      Flag.withDescription("Branch at this revision. Without it only the commit may run."),
+    ),
+  ),
+  /** Collect the inputs of the workflow, which can have none. */
+  inputs: Flag.String("input").pipe(
+    Flag.withDescription("Workflow input as <name>=<value>. Repeat it for each input."),
+    Flag.atLeast(0),
+  ),
+};
+
+/** Hold the name and the value of one workflow input. */
+type InputEntry = readonly [name: string, value: string];
+
+/** Receive one split input before the malformed ones are found. */
+type ParsedInput =
+  /** The text names an input and its value. */
+  | InputEntry
+  /** The text has no name or no equals sign. */
+  | undefined;
+
+/** Split an input at its first equals sign, because a value can contain the sign itself. */
+function inputEntry(text: string): ParsedInput {
+  const at = text.indexOf("=");
+
+  // Position zero leaves an empty name, and a negative one means that the sign is missing.
+  return at > 0 ? [text.slice(0, at), text.slice(at + 1)] : undefined;
+}
+
+/** Detect an input that has a name and an equals sign. */
+function isInputEntry(entry: ParsedInput): entry is InputEntry {
+  return entry !== undefined;
+}
+
+/** Take the name of an input. */
+function inputName([name]: InputEntry) {
+  return name;
+}
+
+/** Detect a repeated name, whose first value would otherwise be lost without a notice. */
+function hasRepeatedName(entries: readonly InputEntry[]) {
+  return new Set(entries.map(inputName)).size !== entries.length;
+}
+
+/** Collect the inputs by name, or reject all of them if one is malformed. */
+function workflowInputs(texts: readonly string[]) {
+  const entries = texts.map(inputEntry).filter(isInputEntry);
+
+  if (entries.length !== texts.length) {
+    return Effect.fail(invalidInput());
+  }
+
+  if (hasRepeatedName(entries)) {
+    return Effect.fail(invalidInput());
+  }
+
+  return Effect.succeed(Object.fromEntries(entries));
+}
+
+/** Run the branch while it is at this commit. */
+function branchTarget(ref: string, revision: string) {
+  return {
+    kind: "branch",
+    ref,
+    revision,
+  };
+}
+
+/** Run only this commit. */
+function commitTarget(revision: string) {
+  return {
+    kind: "commit",
+    revision,
+  };
+}
+
+/** Choose the branch if the caller named one, or the commit alone. */
+function workflowTarget(branch: Option.Option<string>, revision: string) {
+  return Option.isSome(branch) ? branchTarget(branch.value, revision) : commitTarget(revision);
+}
+
+/** Build a command that previews a workflow start or carries it out. */
+function workflowCommand(
+  name:
+    /** Check the start without an effect. */
+    | "preview"
+    /** Start the workflow with the approval of the owner. */
+    | "run",
+) {
+  return Command.make(
+    name,
+    workflowFlags,
+    Effect.fn(
+      /** Validate the request, then display the preview or the receipt. A refusal is an answer. */
+      function* submitWorkflow({ branch, revision, inputs, ...args }) {
+        const payload = yield* input(CiStart, {
+          schemaVersion: 1,
+          ...args,
+          target: workflowTarget(branch, revision),
+          inputs: yield* workflowInputs(inputs),
+        });
+
+        const api = yield* client;
+
+        if (name === "preview") {
+          return yield* reply(
+            api.ciPreview({
+              payload,
+            }),
+          );
+        }
+
+        yield* reply(
+          api.ciStart({
+            payload,
+          }),
+        );
+      },
+    ),
+  );
+}
+
+/** Show the CI operations of a run and the actions of one repository. */
+const workflowState = Command.make(
+  "state",
+  {
+    /** Select the execution whose run is read. */
+    ...execution,
+    /** Name the repository whose actions are listed. */
+    repository: repositoryFlag,
+  },
+  Effect.fn(
+    /** Validate the selection and display the present state. */
+    function* showWorkflowState(args) {
+      const { repository, ...params } = yield* input(CiSelection, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.ciState({
+          params,
+          query: {
+            repository,
+          },
+        }),
+      );
+    },
+  ),
+);
+
+/** Group the CI commands. A repetition and a cancellation of a run have no command. */
+const ci = Command.make("ci").pipe(
+  Command.withSubcommands([
+    workflowCommand("preview").pipe(
+      Command.withDescription("Check a workflow start without starting it."),
+    ),
+    workflowCommand("run").pipe(Command.withDescription("Start an approved workflow once.")),
+    workflowState.pipe(Command.withDescription("Show the CI operations of a run.")),
+  ]),
+);
+
 const cli = Command.make("tessera").pipe(
   Command.withDescription(
     "Use the local API with TESSERA_ORIGIN, TESSERA_TOKEN and optional TESSERA_SOCKET.",
@@ -392,6 +574,7 @@ const cli = Command.make("tessera").pipe(
     control("resume").pipe(Command.withDescription("Resume a paused execution.")),
     control("cancel").pipe(Command.withDescription("Cancel the execution at the given ticket.")),
     evidence.pipe(Command.withDescription("Retrieve evidence as base64 in JSON.")),
+    ci.pipe(Command.withDescription("Preview, start and read workflow runs.")),
   ]),
 );
 

@@ -44,9 +44,18 @@ export type ReadAuthority = {
   >;
 };
 
-/** Compare the authenticated caller with the actor and the project of a write. */
-function isOriginalCaller(intent: HostIntent, { actorId, projectId }: ReadAuthority) {
-  return actorId === intent.actorId && projectId === intent.projectId;
+/** Identify the caller whom the answer of a read check has to name. */
+export type ExpectedCaller = Pick<
+  ReadAuthority,
+  /** Identify the actor who may read. */
+  | "actorId"
+  /** Identify the project in which the actor may read. */
+  | "projectId"
+>;
+
+/** Compare the authenticated caller with the expected actor and project. */
+function isOriginalCaller(expected: ExpectedCaller, { actorId, projectId }: ReadAuthority) {
+  return actorId === expected.actorId && projectId === expected.projectId;
 }
 
 /** Compare the repository behind an alias with the saved one. IDs are unique at one host only. */
@@ -56,17 +65,17 @@ function isOriginalRepository(saved: RepositoryBinding, { repository }: ReadAuth
 
 /**
  * Decide whether a read check answers for the original caller and the original repository.
- * @param intent Decoded description of the write.
+ * @param expected Actor and project that asked for the check, such as those of a write.
  * @param saved Source or destination that was checked.
  * @param authority Result of the check.
  * @returns Whether the caller, the project, the host and the repository are still the same.
  */
 export function readsOriginal(
-  intent: HostIntent,
+  expected: ExpectedCaller,
   saved: RepositoryBinding,
   authority: ReadAuthority,
 ): boolean {
-  return isOriginalCaller(intent, authority) && isOriginalRepository(saved, authority);
+  return isOriginalCaller(expected, authority) && isOriginalRepository(saved, authority);
 }
 
 /** List the source and the destination of a write, even if both are the same repository. */

@@ -3,6 +3,7 @@ import type { HostIntent } from "./core/host-operation.ts";
 import type { RepositoryBinding } from "./core/repository.ts";
 import { AccessDenied } from "./policies/access.ts";
 import { decodeApproval, type Approval } from "./policies/approval.ts";
+import { CiAction } from "./policies/ci-control.ts";
 import { hostInputDigest } from "./policies/host-write.ts";
 import {
   lookupRepository,
@@ -34,6 +35,9 @@ export type OwnerFacts = {
 
   /** List the aliases that the owner may read. */
   readonly readable: Set<string>;
+
+  /** Name another project than the shared one. Without it the owner writes for the shared project. */
+  readonly project?: string;
 };
 
 /** Identify a consumed approval. */
@@ -45,8 +49,15 @@ export type OwnerAuthority = Pick<
   | "grant"
 >;
 
+/** Name the project that the owner works for. */
+function projectOf({ project }: OwnerFacts) {
+  return project ?? projectId;
+}
+
 /** Resolve the owner's read grant for one alias, or deny it once the test removes it. */
-function readFacts({ readable }: OwnerFacts, alias: string): Effect.Effect<unknown, AccessDenied> {
+function readFacts(owned: OwnerFacts, alias: string): Effect.Effect<unknown, AccessDenied> {
+  const { readable } = owned;
+
   if (!readable.has(alias)) {
     return Effect.fail(
       new AccessDenied({
@@ -55,9 +66,11 @@ function readFacts({ readable }: OwnerFacts, alias: string): Effect.Effect<unkno
     );
   }
 
+  const project = projectOf(owned);
+
   const context = {
     actorId: owner,
-    projectId,
+    projectId: project,
     stageId: stage,
     environment: "preview",
   };
@@ -66,7 +79,7 @@ function readFacts({ readable }: OwnerFacts, alias: string): Effect.Effect<unkno
     ...context,
     action: "repository.read",
     resource: {
-      projectId,
+      projectId: project,
       target: alias,
     },
     lineage: [
@@ -89,7 +102,7 @@ function callerOf(facts: OwnerFacts, alias: string): RepositoryCaller {
 
   return {
     actorId: owner,
-    projectId,
+    projectId: projectOf(facts),
     facts: Effect.suspend(resolve),
   };
 }
@@ -143,6 +156,14 @@ export function approvalFacts(
   };
 }
 
+/** List the actions that need an approval of the identical action. */
+const ciActions: readonly string[] = CiAction.literals;
+
+/** Name the action that the approval must allow. Every write outside CI is a repository write. */
+function approvedAction({ action }: HostIntent) {
+  return ciActions.includes(action) ? action : "repository.write";
+}
+
 /** Decode the terms that cover one planned write. */
 function scopeFor(intent: HostIntent): Approval["scope"] {
   const { scope } = Effect.runSync(
@@ -154,7 +175,7 @@ function scopeFor(intent: HostIntent): Approval["scope"] {
         approvalId: intent.requestId.replace("REQUEST", "APPROVAL"),
         actorId: intent.actorId,
         approverId: "ACTOR-lead",
-        action: "repository.write",
+        action: approvedAction(intent),
         stageId: stage,
         environment: "preview",
         target: intent.destination.alias,
@@ -269,7 +290,7 @@ export function ownerServices(facts: OwnerFacts, { scope }: OwnerAuthority) {
   function read({ alias, apiRoot, repositoryId }: RepositoryBinding) {
     return Effect.as(callerOf(facts, alias).facts, {
       actorId: owner,
-      projectId,
+      projectId: projectOf(facts),
       repository: {
         apiRoot,
         repositoryId,

@@ -1,8 +1,11 @@
 import { Context, type Effect, Schema as S, type Stream } from "effect";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
-import { Command } from "../core/vocabulary.ts";
+import { HostState } from "../core/host-operation.ts";
+import { RepositoryAlias } from "../core/repository.ts";
+import { Command, OperationId } from "../core/vocabulary.ts";
 import type { ProgressFrame, RunKey, Snapshot } from "../events/progress.ts";
 import { IssueReference, SavedIssue } from "../memory/repository-issue.ts";
+import { CiAction, CiReason } from "../policies/ci-control.ts";
 
 /** Derive the public start fields from the journal's start command. */
 const start = Command.members[0].fields;
@@ -449,6 +452,280 @@ export const RunSource = S.Struct({
   brief: Brief,
 });
 
+/** Name a configured repository with the same limit as every other identifier of a request. */
+const repository = RepositoryAlias.check(limit);
+
+/** Supply a commit as 40 lowercase hexadecimal digits, because a short form can change its meaning. */
+const revision = S.String.check(S.isPattern(/^[0-9a-f]{40}$/u));
+
+/** Limit the number of inputs, so that a request stays small enough to review. */
+const maxInputs = 25;
+
+/** Accept the name of an input within the limit of every identifier. */
+function isShortName(name: string) {
+  return name.length <= maxIdentifierLength;
+}
+
+/** Accept a small set of inputs with short names. The policy decides which names are permitted. */
+function hasFewInputs(inputs: Readonly<Record<string, string>>) {
+  const names = Object.keys(inputs);
+
+  return names.length <= maxInputs && names.every(isShortName);
+}
+
+/** Say what a requested start would run. */
+const CiTarget = S.Union([
+  /** Run the present commit of a branch. */
+  S.Struct({
+    /** Select a branch. */
+    kind: S.Literal("branch"),
+
+    /** Supply the short name of the branch, limited to 255 characters. */
+    ref: S.String.check(S.isMaxLength(255)),
+
+    /** Supply the commit that the approver saw at the branch. */
+    revision,
+  }),
+
+  /** Run one commit, wherever the branches are. */
+  S.Struct({
+    /** Select a commit. */
+    kind: S.Literal("commit"),
+
+    /** Supply the only commit that may run. */
+    revision,
+  }),
+]);
+
+/**
+ * Ask for the start of one workflow, for a preview or for the start itself. The host supplies the
+ * actor, the account, the decision and the approval, so a request cannot name any of them.
+ */
+export const CiStart = S.Struct({
+  /** Identify the execution that the start belongs to. */
+  ...Target.fields,
+
+  /** Require the same wire version as the other commands. */
+  schemaVersion,
+
+  /** Identify the request. A repeated request returns what is known about the first one. */
+  requestId,
+
+  /** Name the alias of the repository that contains the workflow. */
+  repository,
+
+  /** Supply the identifier that the host assigned to the workflow, with 1 to 32 digits. */
+  workflowId: S.String.check(S.isPattern(/^[0-9]{1,32}$/u)),
+
+  /** Name the branch or the commit to run. */
+  target: CiTarget,
+
+  /** Supply the value of each input. There are at most 25, each with at most 128 characters. */
+  inputs: S.Record(S.String, S.String.check(limit)).check(S.makeFilter(hasFewInputs)),
+});
+
+/** Select the CI state of one run, together with the repository whose actions are listed. */
+export const CiSelection = S.Struct({
+  /** Identify the execution whose run is read. */
+  ...Target.fields,
+
+  /** Name the alias of the repository. */
+  repository,
+});
+
+/** Show one action and whether it is available. */
+const CiSupport = S.Struct({
+  /** Receive the name of the action. */
+  action: CiAction,
+
+  /** Receive the reason against the action, or null if it is available. */
+  reason: S.NullOr(CiReason),
+
+  /** Learn which jobs the action would affect. */
+  affects: S.Literals([
+    /** The action affects the whole run. */
+    "run",
+    /** The action affects the failed jobs and the jobs that depend on them. */
+    "failedAndDependents",
+    /** The action affects one job and the jobs that depend on it. */
+    "jobAndDependents",
+  ]),
+
+  /** Receive the scope of a retry. Every other action has null. */
+  scope: S.NullOr(
+    S.Literals([
+      /** The retry repeats every job. */
+      "all",
+      /** The retry repeats the failed jobs. */
+      "failed",
+      /** The retry repeats one job. */
+      "job",
+    ]),
+  ),
+});
+
+/** Show what a start would meet now. A preview stores nothing and starts nothing. */
+export const CiPreview = S.Struct({
+  /** Receive the first reason against the start, or null if every check passes. */
+  reason: S.NullOr(CiReason),
+
+  /** Receive every action with the reason against it. */
+  support: S.Array(CiSupport),
+
+  /** Receive the terms that an approval must name, or null if the request gives none. */
+  terms: S.NullOr(
+    S.Struct({
+      /** Receive the name of the action. */
+      action: S.String,
+
+      /** Receive the alias of the repository. */
+      target: S.String,
+
+      /** Receive the commit that the approval covers. */
+      candidate: S.String,
+
+      /** Receive the digest of every input of the operation. */
+      inputDigest: S.String,
+    }),
+  ),
+});
+
+/** Name one attempt of a run at the host. */
+const hostRun = {
+  /** Receive the identifier that the host assigned to the run. */
+  id: S.String,
+
+  /** Receive the number of the attempt. The first one is 1. */
+  attempt: S.Int,
+};
+
+/** Receive what is known about a start after one call. A refusal is an answer and not an error. */
+export const CiReceipt = S.Struct({
+  /** Receive the name of the action. */
+  action: CiAction,
+
+  /** Learn what is known about the start. */
+  result: S.Literals([
+    /** The host started a run for this operation. */
+    "published",
+    /** The start had no effect. */
+    "refused",
+    /** The host may have started a run. Nothing is sent again. */
+    "uncertain",
+  ]),
+
+  /** Receive the reason for a refusal that this call saw, or null. */
+  reason: S.NullOr(CiReason),
+
+  /** Receive the operation behind the started run, or null if no run is attributed to it. */
+  operationId: S.NullOr(OperationId),
+
+  /** Receive the started attempt, or null if no run is attributed to the operation. */
+  hostRun: S.NullOr(
+    S.Struct({
+      /** Receive the identifier and the number of the attempt. */
+      ...hostRun,
+
+      /** Receive the commit that the host showed after the start, or null if it was not read. */
+      revision: S.NullOr(S.String),
+    }),
+  ),
+});
+
+/** Show one attempt of a run as the host reports it now. */
+const CiRun = S.Struct({
+  /** Receive the identifier and the number of the attempt. */
+  ...hostRun,
+
+  /** Receive the commit that the run really uses. */
+  revision: S.String,
+
+  /** Receive the short name of the branch that the run started from. */
+  ref: S.String,
+
+  /** Receive the identifier of the workflow. */
+  workflowId: S.String,
+
+  /** Receive the identifier of the repository that contains the run. */
+  repositoryId: S.String,
+
+  /** Receive the identifier of the repository that contains the commit. */
+  sourceRepositoryId: S.String,
+
+  /** Learn how far the run is. */
+  phase: S.Literals([
+    /** The run waits for its start. */
+    "queued",
+    /** The run executes jobs. */
+    "running",
+    /** The host accepted a cancellation, but the run did not end yet. */
+    "stopping",
+    /** The run ended by itself. */
+    "completed",
+    /** The run ended through a cancellation. */
+    "canceled",
+    /** The host reports a phase that Tessera does not know. */
+    "unknown",
+  ]),
+
+  /** Learn how the run ended, or receive null without a result. */
+  conclusion: S.NullOr(
+    S.Literals([
+      /** The host reports a success. */
+      "success",
+      /** The host reports a failure. */
+      "failure",
+      /** The host reports another end, for example a skipped run. */
+      "other",
+    ]),
+  ),
+});
+
+/** Show one stored operation together with what the host shows now. */
+const CiObservation = S.Struct({
+  /** Receive the identifier of the operation. */
+  operationId: OperationId,
+
+  /** Receive the name of the action. */
+  action: CiAction,
+
+  /** Learn what is known about the effect of the operation. */
+  state: HostState,
+
+  /** Receive what the approval was about. */
+  approved: S.Struct({
+    /** Receive the branch that the present decision permits, or null without such a decision. */
+    ref: S.NullOr(S.String),
+
+    /** Receive the approved commit, or null for an action that names none. */
+    revision: S.NullOr(S.String),
+  }),
+
+  /** Receive the started attempt, or null if none is known or it could not be read. */
+  run: S.NullOr(CiRun),
+
+  /** Learn what the attempt proves about the approved commit. */
+  gate: S.Literals([
+    /** The approved commit passed. */
+    "eligible",
+    /** The approved commit did not pass. */
+    "failed",
+    /** The run is not the approved one, so its result does not count. */
+    "mismatch",
+    /** The evidence is missing or not complete. */
+    "inconclusive",
+  ]),
+});
+
+/** Show the CI operations of one run and the actions of the named repository. */
+export const CiState = S.Struct({
+  /** Receive the operations of the run in the order of their creation, whoever started them. */
+  operations: S.Array(CiObservation),
+
+  /** Receive every action with the reason against it. */
+  support: S.Array(CiSupport),
+});
+
 /** Safe failures shared by transports. Internal errors never carry diagnostic details here. */
 export const Conflict = S.TaggedStruct("Conflict", {
   /** Distinguish request reuse, a conflict with the execution state and an unsettled issue. */
@@ -532,6 +809,15 @@ export class Operations extends Context.Service<
 
     /** Supply an execution key to read its captured issue. This asks the host of the issue. */
     runSource: Operation<Key, typeof RunSource.Type>;
+
+    /** Check a workflow start against its host without starting it. */
+    ciPreview: Operation<typeof CiStart.Type, typeof CiPreview.Type>;
+
+    /** Start one workflow with the approval of the owner. A refusal is a receipt with its reason. */
+    ciStart: Operation<typeof CiStart.Type, typeof CiReceipt.Type>;
+
+    /** Read the CI operations of a run and the actions of one repository. */
+    ciState: Operation<typeof CiSelection.Type, typeof CiState.Type>;
 
     /** Supply project, owner, and digest to retrieve artifact bytes subject to authorization. */
     artifact: Operation<typeof Artifact.Type, Uint8Array>;

@@ -389,3 +389,71 @@ it.effect.each<[string, object]>([
 function expectCoverage(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
 }
+
+/** Decode the start of a workflow that the default scope can name. */
+function approvedStart() {
+  return Result.getOrThrow(
+    decodeHostIntent({
+      projectId: scope.projectId,
+      actorId: scope.actorId,
+      requestId: scope.requestId,
+      runId: "RUN-a",
+      action: "ci.run",
+      source: destination,
+      sourceRevision: scope.candidate,
+      destination,
+      locator: "ci/workflow/7001",
+      expected: null,
+      candidate: scope.candidate,
+      payloadDigest: "b".repeat(64),
+    }),
+  );
+}
+
+it.effect.each<[string]>([["repository.write"], ["execution.start"], ["ci.retry"], ["ci.cancel"]])(
+  "an approval of %s does not start a workflow",
+  /** Only the approval of the identical action covers a CI start. */
+  function refuseOtherActionForStart([action]) {
+    return Effect.gen(
+      /** Compare the approval of the start with the approval of another action. */
+      function* compareActions() {
+        const exact = yield* approvalOf("approve", {
+          action: "ci.run",
+        });
+
+        const other = yield* approvalOf("approve", {
+          action,
+        });
+
+        const intent = approvedStart();
+
+        expectCoverage(approvesIntent(exact.scope, intent, scope.inputDigest), true);
+
+        expectCoverage(approvesIntent(other.scope, intent, scope.inputDigest), false);
+      },
+    );
+  },
+);
+
+it.effect(
+  "an approval of a CI start does not cover a repository write",
+  /** A write of another action still needs the approval of a repository write. */
+  function refuseStartForWrite() {
+    return Effect.gen(
+      /** Compare both approvals against the ref update. */
+      function* compareWriteApprovals() {
+        const write = yield* approvalOf("approve");
+
+        const start = yield* approvalOf("approve", {
+          action: "ci.run",
+        });
+
+        const intent = approvedWrite();
+
+        expectCoverage(approvesIntent(write.scope, intent, scope.inputDigest), true);
+
+        expectCoverage(approvesIntent(start.scope, intent, scope.inputDigest), false);
+      },
+    );
+  },
+);

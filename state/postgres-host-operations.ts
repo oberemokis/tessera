@@ -14,6 +14,7 @@ import {
 } from "../core/host-operation.ts";
 import type { AccessDenied } from "../policies/access.ts";
 import { approvesIntent } from "../policies/approval.ts";
+import { CiAction } from "../policies/ci-control.ts";
 import {
   boundRepositories,
   hostInputDigest,
@@ -48,6 +49,9 @@ type OperationKey = Pick<
   | "requestId"
 >;
 
+/** Hold the fields of a key as text. A row supplies them before they are validated. */
+type KeyFields = Readonly<Record<keyof OperationKey, string>>;
+
 /** Receive one version of an operation before it is validated. */
 type VersionRow = {
   /** Receive the grant that identifies the operation. */
@@ -72,8 +76,17 @@ type OperationRow = VersionRow & {
   input_digest: string;
 };
 
-/** Hold a locked operation. Its row cannot change before the transaction ends. */
-type StoredOperation = {
+/** Receive an operation of a run together with the part of its key that the query does not fix. */
+type RunOperationRow = OperationRow & {
+  /** Receive the actor of the command. */
+  actor_id: string;
+
+  /** Receive the request of the command. */
+  request_id: string;
+};
+
+/** Hold one stored operation. Only a step that locked its row can rely on it until the commit. */
+export type StoredOperation = {
   /** Supply the current version. */
   readonly ticket: Ticket;
 
@@ -253,7 +266,7 @@ const holdsRead = Effect.fn(function* (intent: HostIntent, read: HostChecks["rea
 });
 
 /** Validate one version of an operation. A row of another shape is a defect and no refusal. */
-function ticketFrom({ projectId, actorId, requestId }: OperationKey, row: VersionRow) {
+function ticketFrom({ projectId, actorId, requestId }: KeyFields, row: VersionRow) {
   return decodeTicket({
     operationId: row.operation_id,
     projectId,
@@ -265,6 +278,17 @@ function ticketFrom({ projectId, actorId, requestId }: OperationKey, row: Versio
   }).pipe(Effect.orDie);
 }
 
+/** Validate the version of a stored row. The write stays unchecked until a step needs it. */
+const operationFrom = Effect.fn(function* (key: KeyFields, row: OperationRow) {
+  const stored: StoredOperation = {
+    ticket: yield* ticketFrom(key, row),
+    intent: row.intent,
+    inputDigest: row.input_digest,
+  };
+
+  return stored;
+});
+
 /** Lock the operation of a command until the transaction ends, or return nothing without one. */
 const lockOperation = Effect.fn(function* (key: OperationKey) {
   const sql = yield* SqlClient.SqlClient;
@@ -274,17 +298,7 @@ const lockOperation = Effect.fn(function* (key: OperationKey) {
     where project_id=${key.projectId} and actor_id=${key.actorId} and request_id=${key.requestId}
     for update`;
 
-  if (!row) {
-    return undefined;
-  }
-
-  const stored: StoredOperation = {
-    ticket: yield* ticketFrom(key, row),
-    intent: row.intent,
-    inputDigest: row.input_digest,
-  };
-
-  return stored;
+  return row ? yield* operationFrom(key, row) : undefined;
 });
 
 /** Compare the version that a participant holds with the locked one. */
@@ -661,6 +675,55 @@ export function settleOperation(
     | "absent",
 ): StoreStep<Ticket, HostDenied> {
   return commitDecision(settleLocked(ticket, outcome));
+}
+
+/** Read the CI operations of one run without a lock, because the reader changes nothing. */
+const selectRunOperations = Effect.fn(function* (projectId: string, runId: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  // An operation has no time of its creation. Its reservation audits the first valid check of the
+  // grant in the same transaction, so that entry gives the order. An operation without the entry
+  // comes last and is never left out.
+  const rows = yield* sql<RunOperationRow>`
+    select stored.actor_id,stored.request_id,stored.operation_id,stored.fence,stored.state,
+      stored.receipt,stored.intent,stored.input_digest
+    from tessera_host_operations as stored
+    where stored.project_id=${projectId} and stored.intent->>'runId'=${runId}
+      and stored.intent->>'action' in ${sql.in(CiAction.literals)}
+    order by (
+      select min(entry.id) from tessera_audit as entry
+      where entry.project_id=stored.project_id and entry.request_id=stored.request_id
+        and entry.operation_id=stored.operation_id
+        and entry.event='retry' and entry.result='valid'
+    ),stored.request_id,stored.actor_id`;
+
+  /** Validate one row under the project of the query. */
+  function operationOf(row: RunOperationRow) {
+    const key: KeyFields = {
+      projectId,
+      actorId: row.actor_id,
+      requestId: row.request_id,
+    };
+
+    return operationFrom(key, row);
+  }
+
+  return yield* Effect.forEach(rows, operationOf);
+});
+
+/**
+ * List the stored CI operations of one run, whatever is known about their effects.
+ * The order is the one in which their grants were first confirmed. The reservation does this, so
+ * it is the order of creation unless someone checked a grant before its reservation.
+ * @param projectId Project of the run.
+ * @param runId Run whose operations are read.
+ * @returns The operations, oldest first, or an empty list. Another write of the run is left out.
+ */
+export function readRunOperations(
+  projectId: string,
+  runId: string,
+): StoreStep<readonly StoredOperation[]> {
+  return commitStep(selectRunOperations(projectId, runId));
 }
 
 /** Record a refusal that no other step records, with safe metadata of the intent only. */

@@ -80,7 +80,7 @@ These are design decisions, not a list of implemented features.
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
 | How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
-| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. The measured [GitHub Actions controls](#github-actions-controls) stay disabled. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
@@ -102,8 +102,9 @@ The model endpoint is a local fixture that holds its HTTP response open.
 
 ## GitHub Actions controls
 
-**Not adopted on 2026-12-24: dispatch, re-run and cancellation of GitHub Actions stay
-disabled.** No measured endpoint has a field for the expected commit or the approved
+**Re-run, cancellation and the dispatch of an exact commit stay disabled. On 2026-12-25
+the owner adopted one [start](#adopted-start) in a disposable repository, and no
+other.** No measured endpoint has a field for the expected commit or the approved
 attempt. After a lost answer to a dispatch, a search cannot safely tell which run
 belongs to the request.
 
@@ -142,7 +143,7 @@ after the last check.
 | Re-run of one job | The job ID, which belongs to one attempt | The answer was `201 {}`. The job and its dependent job ran again. The other failed job did not, and the run stayed `failure`. In another run a job ID of attempt 1 got `403` after attempt 2 had ended, and nothing ran. | Supported for a job of the current attempt, together with its dependent job. Inconclusive as a guard for the approved attempt. |
 | Cancellation | The run ID | The answer was `202 {}`. The run stayed `in_progress` for about 30 more seconds. A step with `if: always()` ran to its end before the run became `completed` with `cancelled`. After that the same request got `409`. A cancellation decided for attempt 1 cancelled attempt 2. | Supported as a request. Only the final state, read afterwards, proves the result. Unsupported for one attempt. |
 | Forced cancellation | The run ID | The answer was `202 {}`. One second later the run was `completed` with `cancelled`. The jobs API still showed the sleeping step as `in_progress`, and the log was missing (`404`), also three minutes later. | Inconclusive for the end of the remote process. |
-| Refusal before a send (policy) | The role, repository, tool profile, current grant and candidate | A local script used a transport that only counts. [`authorize`](../policies/access.ts) refused a reader role, another repository and a tool profile with an additional shell. [`currentDenial`](../policies/approval.ts) refused a grant reduced or withdrawn after the approval and a changed candidate, and `guard` refused a stored approval that was revoked. Each refusal sent nothing. The permitted controls sent exactly once. | Supported for the decisions of these functions in a script. Inconclusive for a product route, because none exists. |
+| Refusal before a send (policy) | The role, repository, tool profile, current grant and candidate | A local script used a transport that only counts. [`authorize`](../policies/access.ts) refused a reader role, another repository and a tool profile with an additional shell. [`currentDenial`](../policies/approval.ts) refused a grant reduced or withdrawn after the approval and a changed candidate, and `guard` refused a stored approval that was revoked. Each refusal sent nothing. The permitted controls sent exactly once. | Supported for the decisions of these functions in a script. Inconclusive for a product route, because none existed on that day. |
 
 ### Unresolved races and limits
 
@@ -163,15 +164,16 @@ after the last check.
   run. The sender of the re-run appeared in `triggering_actor`.
 - Cleanup steps still act after an accepted cancellation. After a forced one the state of
   the run does not show that the process on the runner stopped, and its log is lost.
-- The action `execution.start` does not tell dispatch, re-run and cancellation apart.
+- The action `execution.start` does not tell dispatch, re-run and cancellation apart. The
+  later actions `ci.run`, `ci.retry` and `ci.cancel` do.
 - [Host operations](../orchestration/host-operation.ts) store a write before it is sent
-  and repeat an uncertain one only if a second effect is impossible. They have no adapter
-  for Actions.
-- The rule that an exact commit cannot go through an endpoint that only takes a ref
-  exists only in the script. It sent nothing for an exact commit and once for an
-  authorized branch.
-- No product route for Actions exists, so there is no audit record of a refusal. There is
-  also no role `researcher`. The role `reviewer` stood for it.
+  and repeat an uncertain one only if a second effect is impossible. Only the start of a
+  workflow has an adapter for them.
+- The script had the rule that an exact commit cannot go through an endpoint that only
+  takes a ref. It sent nothing for an exact commit and once for an authorized branch.
+  [startCi](../orchestration/README.md#github-actions) keeps the same rule.
+- The script left no audit record of a refusal, because no product route existed on that
+  day. There is also no role `researcher`. The role `reviewer` stood for it.
 - Not measured: tags, GitHub Enterprise Server, organization policies, fine-grained
   tokens, GitHub Apps, environments with required reviewers, concurrency groups,
   self-hosted runners, reusable workflows, runs older than 30 days, and the delay until a
@@ -201,6 +203,42 @@ would change a verdict:
 7. The denied requests of the script go through the product route. Each one sends nothing
    and leaves an audit record.
 8. The same probes give the same results with the token type of the installation.
+
+### Adopted start
+
+On 2026-12-25 the owner allowed the action `ci.run` for the live checks of
+[startCi](../orchestration/README.md#github-actions). The decision covers only this
+target:
+
+| Part | Value |
+| --- | --- |
+| Repository | ID `1509542945` on github.com, the disposable one of the probes, through the owner's account |
+| Workflow | `inert.yml` with the ID `466375730` and the SHA-256 digest `f259a5c91bdb852bf06ff9ffbe4493a54349df0cf76f2cb49d0ac91e568e20d8` |
+| Branch | One synthetic branch, which the check creates and removes |
+| Inputs | `operation` is an identifier. `mode` is `pass` or `fail-once`. |
+| End | The deletion of the repository |
+
+No installation has a recorded decision, so every start there is refused as `notAdopted`.
+Another repository, workflow, definition, branch or account needs a decision of its own.
+
+The live check ran on 2026-12-25 with REST API version `2022-11-28`. It meets the required
+evidence for a start as follows:
+
+- **Item 1:** the three actions are separate in the access scope and in the approval, and
+  tests refuse an approval of one for another. In the live check a re-run and a
+  cancellation were refused as `attemptUnbound`, and nothing was sent.
+- **Item 2:** a branch moved between the last check and the start. The run used the new
+  commit, and its gate was `mismatch`.
+- **Item 3:** the answer to one start was discarded. The operation stayed `uncertain`. The
+  same call after a restart sent nothing, and one run existed.
+- **Item 5:** not met, because GitHub does not enforce a commit. So a start for an exact
+  commit is refused as `exactCommit`. The adopted start is for a branch that may move.
+- **Item 7:** each refusal sent nothing. Tests show the audit records, also for the local
+  API and the CLI.
+- **Item 8:** the check used a classic personal access token. An installation with
+  another token type has to repeat it.
+
+Items 4 and 6 concern only a re-run and a cancellation. They are not met.
 
 ## Bun as the only runtime
 

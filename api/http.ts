@@ -138,6 +138,32 @@ const handlers = HttpApiBuilder.group(
             },
           )
           .handle(
+            "ciPreview",
+            /** Check a workflow start and translate failures into HTTP errors. */
+            function previewWorkflowStart({ payload }) {
+              return operations.ciPreview(payload).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "ciStart",
+            /** Submit a workflow start. A refusal is a receipt, so only failures become HTTP errors. */
+            function startWorkflow({ payload }) {
+              return operations.ciStart(payload).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "ciState",
+            /** Combine the execution with the alias to read the CI state of its run. */
+            function fetchCiState({ params, query }) {
+              return operations
+                .ciState({
+                  ...params,
+                  ...query,
+                })
+                .pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
             "artifact",
             /** Retrieve artifact bytes by project, owner, and digest, translating failures into HTTP errors. */
             function fetchEvidenceBytes({ params }) {

@@ -107,6 +107,28 @@ export const denyCommand = Effect.fn(function* (
   return false as const;
 });
 
+/**
+ * Record that a session may not start a workflow, or may not see the outcome of its start. The store
+ * of host operations records every later refusal and the start itself, so neither belongs here.
+ */
+export const denyCiStart = Effect.fn(function* (
+  caller: {
+    /** The audit entry belongs to the project of the authenticated caller. */
+    readonly projectId: string;
+    /** The audit entry names the authenticated actor. */
+    readonly actorId: string;
+  },
+  requestId: Identity["requestId"],
+  reason: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, actorId } = caller;
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${projectId},${requestId},${actorId},'ci.run','redacted','redacted','start','denied',${reason})`;
+});
+
 /** Name the handoff of one execution together with its grant. */
 type Handoff = Key & {
   /** Name the actor who started the run, whose access to its issue counts. */
@@ -185,7 +207,11 @@ export const auditRead = Effect.fn(function* (
     /** The caller asks which runs started from an issue. */
     | "issueRuns"
     /** The caller requests the captured issue of an execution. */
-    | "runSource",
+    | "runSource"
+    /** The caller checks a workflow start without starting it. */
+    | "ciPreview"
+    /** The caller requests the CI operations of a run. */
+    | "ciState",
   target: string,
   reason:
     /** The audit records an allowed read with its target and policy. */

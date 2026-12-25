@@ -24,6 +24,7 @@ import {
   boundRepositories,
   hostInputDigest,
   readsOriginal,
+  type ExpectedCaller,
   type HostAuthority,
   type HostChecks,
   type ReadAuthority,
@@ -316,14 +317,14 @@ type ReadServices = Pick<
 
 /** Check one repository now. Access of another caller or to another repository is denied. */
 const checkRead = Effect.fn(function* (
-  intent: HostIntent,
+  caller: ExpectedCaller,
   saved: RepositoryBinding,
   { read }: ReadServices,
 ) {
   const authority = yield* read(saved);
 
   // The check can succeed for whoever asks now, and an alias can lead elsewhere by now.
-  if (!readsOriginal(intent, saved, authority)) {
+  if (!readsOriginal(caller, saved, authority)) {
     return yield* new AccessDenied({
       reason: "identity",
     });
@@ -333,22 +334,22 @@ const checkRead = Effect.fn(function* (
 });
 
 /**
- * Check that the caller of a write may read each repository now. It runs without a network and
+ * Check that a caller, such as the one of a write, may read each repository now. It runs without a network and
  * audits nothing. The first denial ends the check. An answer for another actor, project or
  * repository is a denial as well.
- * @param intent Write whose actor and project the answers must name.
+ * @param caller Actor and project that the answers must name.
  * @param repositories Saved repositories in the order of the checks.
  * @param services Read check of the authenticated caller.
  * @returns The confirmed access to each repository in the same order.
  */
 export function checkReads(
-  intent: HostIntent,
+  caller: ExpectedCaller,
   repositories: readonly RepositoryBinding[],
   services: ReadServices,
 ): Effect.Effect<readonly ReadAuthority[], AccessDenied> {
-  /** Check one repository for the caller of the write. */
+  /** Check one repository for this caller. */
   function check(saved: RepositoryBinding) {
-    return checkRead(intent, saved, services);
+    return checkRead(caller, saved, services);
   }
 
   return Effect.forEach(repositories, check);

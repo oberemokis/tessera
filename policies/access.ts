@@ -6,7 +6,7 @@ const { actorId, projectId } = Command.members[0].fields;
 /** Start targets with an ASCII letter or digit; allow underscores and hyphens thereafter. */
 const target = S.String.check(S.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/u));
 
-/** Choose to read a repository, write to it, or start execution. */
+/** Choose to read a repository, write to it, start execution, or control its CI. */
 const action = S.Literals([
   /** Request permission to read from the target repository. */
   "repository.read",
@@ -14,6 +14,12 @@ const action = S.Literals([
   "repository.write",
   /** Request permission to start execution for the target. */
   "execution.start",
+  /** Request permission to start a workflow in the CI of the target repository. */
+  "ci.run",
+  /** Request permission to repeat a CI run of the target repository. */
+  "ci.retry",
+  /** Request permission to stop a CI run of the target repository. */
+  "ci.cancel",
 ]);
 
 /** Supply the requesting actor, project, action, and target without extra properties. */
@@ -33,7 +39,14 @@ type Request = typeof Request.Type;
 
 const roles = {
   reviewer: ["repository.read"],
-  implementer: ["repository.read", "repository.write", "execution.start"],
+  implementer: [
+    "repository.read",
+    "repository.write",
+    "execution.start",
+    "ci.run",
+    "ci.retry",
+    "ci.cancel",
+  ],
 } satisfies Record<string, Request["action"][]>;
 
 /** Supply actor, project, and stage identifiers plus a nonempty environment name. */
@@ -56,11 +69,11 @@ const Grant = S.Struct({
   /** Name the resource to which this grant applies. */
   target,
 
-  /** Choose reviewer for read-only access or implementer for reading, writing, and execution. */
+  /** Choose reviewer for read-only access or implementer for every action. */
   role: S.Literals([
-    /** Reviewers may read repositories but cannot write or start execution. */
+    /** Reviewers may read repositories but cannot write, start execution, or control CI. */
     "reviewer",
-    /** Implementers may read and write repositories and start execution. */
+    /** Implementers may read and write repositories, start execution, and control CI. */
     "implementer",
   ]),
 });

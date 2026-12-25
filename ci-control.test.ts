@@ -1,0 +1,1662 @@
+import { Effect, Exit, Result, Scope } from "effect";
+import { SqlClient } from "effect/sql";
+import { beforeEach, expect, onTestFinished, test } from "vitest";
+import type { HostIntent } from "./core/host-operation.ts";
+import { sha256 } from "./digest.ts";
+import { ciPlan, previewCi, readCi, startCi, type CiServices } from "./orchestration/ci-control.ts";
+import {
+  approvalFacts,
+  approveWrite,
+  ownerServices,
+  projectId,
+  savedBinding,
+  type OwnerAuthority,
+  type OwnerFacts,
+} from "./owner-fixture.ts";
+import { approvesIntent, decodeApproval } from "./policies/approval.ts";
+import { hostInputDigest } from "./policies/host-write.ts";
+import {
+  ciDefinition,
+  ciHost,
+  ciRevisions,
+  ciSite,
+  type CiForm,
+} from "./runtime/ci-control-fixture.ts";
+import {
+  firstSite,
+  repositoryServers,
+  syntheticToken,
+  type ReceivedRequest,
+} from "./runtime/repository-host-fixture.ts";
+import { RepositoryFailure } from "./runtime/repository-host.ts";
+import { migrate } from "./state/migrations.ts";
+import { decideApproval } from "./state/postgres-approvals.ts";
+import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
+import { readRunOperations } from "./state/postgres-host-operations.ts";
+
+const moved = "e".repeat(40);
+
+/** List both wire formats. */
+const forms: readonly CiForm[] = ["github", "controlled"];
+
+/** Start the controlled servers. They close when the test ends. */
+function openServers() {
+  const scope = Effect.runSync(Scope.make());
+
+  /** Close the servers. */
+  function close() {
+    return Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+
+  onTestFinished(close);
+
+  return Effect.runPromise(Scope.provide(repositoryServers(), scope));
+}
+
+/** Require that nothing but reads and starts reached the host. */
+function expectOnlyStarts(requests: readonly ReceivedRequest[]) {
+  for (const { method, path } of requests) {
+    if (method !== "GET") {
+      expect(method).toBe("POST");
+
+      expect(path).toMatch(/\/(dispatches|launches)$/u);
+    }
+  }
+}
+
+/** Build a host with the workflow and save the binding of its repository. */
+async function openWorld(form: CiForm = "github") {
+  const ci = ciHost(await openServers(), form);
+
+  /** Check every request of the test when it ends. */
+  function checkRequests() {
+    expectOnlyStarts(ci.forge.requests());
+  }
+
+  onTestFinished(checkRequests);
+
+  const facts: OwnerFacts = {
+    role: "implementer",
+    readable: new Set([ciSite.alias]),
+  };
+
+  const destination = await savedBinding(ci.host, facts, {
+    alias: ciSite.alias,
+  });
+
+  return {
+    ci,
+    facts,
+    destination,
+  };
+}
+
+/** Receive the host and the binding of one test. */
+type World = Awaited<ReturnType<typeof openWorld>>;
+
+/** Receive one request for a CI action. */
+type Request = Parameters<typeof startCi>[0];
+
+/** Receive a request for a start. */
+type Start = Extract<
+  Request,
+  {
+    /** Select a start. */
+    readonly action: "ci.run";
+  }
+>;
+
+/** Identify who asks, with the given request ID and run. */
+function requested({ destination }: World, requestId: string, runId = "RUN-a") {
+  return {
+    projectId,
+    actorId: "ACTOR-owner",
+    requestId,
+    runId,
+    destination,
+  };
+}
+
+/** Ask to start the workflow at `main`, with some fields replaced. */
+function startRequest(world: World, changes: Partial<Start> = {}): Start {
+  return {
+    ...requested(world, "REQUEST-start"),
+    action: "ci.run",
+    workflowId: "466375730",
+    target: {
+      kind: "branch",
+      ref: "main",
+      revision: ciRevisions.main,
+    },
+    inputs: {
+      operation: "op-1",
+      mode: "pass",
+    },
+    ...changes,
+  };
+}
+
+/** Supply the decisions and the provider of the host. */
+function planServices({ ci, destination }: World) {
+  return {
+    decisions: [ci.decision(projectId)],
+    providers: new Map([[destination.binding.adapter, ci.provider]]),
+  };
+}
+
+/** Supply the real store and the present facts, with some services replaced. */
+function servicesFor(
+  world: World,
+  authority: OwnerAuthority,
+  changes: Partial<CiServices> = {},
+): CiServices {
+  return {
+    ...ownerServices(world.facts, authority),
+    host: world.ci.host,
+    ...planServices(world),
+    operations: readRunOperations,
+    ...changes,
+  };
+}
+
+/** Require an exact value. */
+function expectEqual(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require the listed fields of a value. */
+function expectFields(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Require a value to be absent from a text. */
+function expectWithout(text: string, secret: string) {
+  expect(text).not.toContain(secret);
+}
+
+/** Register the tests of CI actions against a real journal. */
+function testCiControl({ database, reconnect }: DatabaseFixture) {
+  /** Create the tables of the test. */
+  async function prepare() {
+    await database().runPromise(migrate);
+  }
+
+  beforeEach(prepare);
+
+  /** Plan one request, with some services replaced, because the payload names the decision. */
+  function intentOf(world: World, request: Request, changes: Partial<CiServices> = {}) {
+    const services = {
+      ...planServices(world),
+      ...changes,
+    };
+
+    return Result.getOrThrow(ciPlan(request, services)).intent;
+  }
+
+  /** Ask for an approval of the planned action and consume it. */
+  function approve(world: World, request: Request, changes: Partial<CiServices> = {}) {
+    return approveWrite(database, intentOf(world, request, changes));
+  }
+
+  /** Start and receive the receipt or the failure as a value. */
+  function start(
+    world: World,
+    request: Request,
+    authority: OwnerAuthority,
+    changes: Partial<CiServices> = {},
+  ) {
+    const call = startCi(request, authority, servicesFor(world, authority, changes));
+
+    return database().runPromise(Effect.result(call));
+  }
+
+  /** Start and require a receipt. */
+  async function receiptOf(...asked: Parameters<typeof start>) {
+    return Result.getOrThrow(await start(...asked));
+  }
+
+  /** Name the owner as the reader of the run that every start of these tests belongs to. */
+  function readerOf(world: World): Parameters<typeof readCi>[0] {
+    return intentOf(world, startRequest(world));
+  }
+
+  /** Read the CI operations of one run. */
+  function read(world: World, authority: OwnerAuthority, changes: Partial<CiServices> = {}) {
+    const call = readCi(readerOf(world), servicesFor(world, authority, changes));
+
+    return database().runPromise(Effect.result(call));
+  }
+
+  /** Read every row of one table. */
+  async function rowsOf(
+    table:
+      /** Read the operations. */
+      | "tessera_host_operations"
+      /** Read the audit. */
+      | "tessera_audit"
+      /** Read the approvals. */
+      | "tessera_approvals",
+  ) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(sql`select * from ${sql(table)}`);
+  }
+
+  test.each(forms)(
+    "starts one run on the %s host and never again",
+    /** Repeat the command, also after a restart. */
+    async function startOnce(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const receipt = await receiptOf(world, request, authority);
+
+      expectFields(receipt, {
+        action: "ci.run",
+        result: "published",
+        reason: null,
+        operationId: authority.grant,
+        hostRun: {
+          id: "51600000001",
+          attempt: 1,
+          revision: ciRevisions.main,
+        },
+      });
+
+      expectFields(world.ci.forge.launches(), [
+        {
+          method: "POST",
+        },
+      ]);
+
+      expectFields(JSON.parse(world.ci.forge.launches()[0]?.body ?? "null"), {
+        [form === "github" ? "inputs" : "variables"]: {
+          operation: "op-1",
+          mode: "pass",
+        },
+      });
+
+      expectEqual(await receiptOf(world, request, authority), receipt);
+
+      await reconnect();
+
+      expectEqual(await receiptOf(world, request, authority), receipt);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  test.each(forms)(
+    "sends once for two clients with one request and twice for two requests on the %s host",
+    /** Each request has its own approval. */
+    async function raceClients(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      await Promise.all([start(world, request, authority), start(world, request, authority)]);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+
+      const other = startRequest(world, {
+        requestId: "REQUEST-other",
+      });
+
+      const renewed = await approve(world, other);
+
+      expectFields(await receiptOf(world, other, renewed), {
+        result: "published",
+      });
+
+      expectEqual(world.ci.forge.runs().length, 2);
+    },
+  );
+
+  /** Describe a refusal that needs no request to the host. */
+  type Withheld = {
+    /** Name the cause in the title. */
+    readonly cause: string;
+
+    /** Name the reported reason. */
+    readonly reason: string;
+
+    /** Build the refused request. */
+    readonly refused?: (world: World) => Request;
+
+    /** Replace the recorded decisions. */
+    readonly decisions?: (world: World) => CiServices["decisions"];
+  };
+
+  /** Record the decision of the sample workflow with some fields replaced. */
+  function recorded(changes: Parameters<World["ci"]["decision"]>[1]) {
+    /** Build the list of decisions. */
+    return function decisions({ ci }: World) {
+      return [ci.decision(projectId, changes)];
+    };
+  }
+
+  /** Ask for a start with some fields replaced. */
+  function changed(changes: Partial<Start>) {
+    /** Build the request. */
+    return function refused(world: World) {
+      return startRequest(world, changes);
+    };
+  }
+
+  /** Ask for a retry of the whole run, of the failed jobs or of one job. */
+  function retried(
+    scope: Extract<
+      Request,
+      {
+        /** Select a retry. */
+        readonly action: "ci.retry";
+      }
+    >["scope"],
+  ) {
+    /** Build the request. */
+    return function refused(world: World): Request {
+      return {
+        ...requested(world, "REQUEST-start"),
+        action: "ci.retry",
+        hostRun: {
+          id: "51600000001",
+          attempt: 1,
+        },
+        scope,
+      };
+    };
+  }
+
+  /** Ask to stop a run. */
+  function cancelled(world: World): Request {
+    return {
+      ...requested(world, "REQUEST-start"),
+      action: "ci.cancel",
+      hostRun: {
+        id: "51600000001",
+        attempt: 1,
+      },
+    };
+  }
+
+  /** Record no decision. */
+  function none() {
+    return [];
+  }
+
+  /** Name a fork as the selected change of the destination. */
+  function forked(world: World): Request {
+    return startRequest(world, {
+      destination: {
+        ...world.destination,
+        object: {
+          kind: "change",
+          number: 21,
+          sourceRepositoryId: "102",
+          targetRepositoryId: ciSite.repositoryId,
+        },
+      },
+    });
+  }
+
+  /** Record the decision for a project that does not ask. */
+  function otherProject({ ci }: World) {
+    return [ci.decision("PROJECT-other")];
+  }
+
+  const withheldCases: readonly Withheld[] = [
+    {
+      cause: "no decision",
+      reason: "notAdopted",
+      decisions: none,
+    },
+    {
+      cause: "a decision for another project",
+      reason: "notAdopted",
+      decisions: otherProject,
+    },
+    {
+      cause: "a decision for another account",
+      reason: "notAdopted",
+      decisions: recorded({
+        principalId: "999",
+      }),
+    },
+    {
+      cause: "a decision for another repository",
+      reason: "notAdopted",
+      decisions: recorded({
+        repositoryId: "999",
+      }),
+    },
+    {
+      cause: "a decision for another API root",
+      reason: "notAdopted",
+      decisions: recorded({
+        apiRoot: "https://other.example.test/api/v3",
+      }),
+    },
+    {
+      cause: "a decision for a retry only",
+      reason: "notAdopted",
+      decisions: recorded({
+        action: "ci.retry",
+      }),
+    },
+    {
+      cause: "a pinned commit",
+      reason: "exactCommit",
+      refused: changed({
+        target: {
+          kind: "commit",
+          revision: ciRevisions.main,
+        },
+      }),
+    },
+    {
+      cause: "a fork",
+      reason: "fork",
+      refused: forked,
+    },
+    {
+      cause: "another workflow",
+      reason: "workflow",
+      refused: changed({
+        workflowId: "466375731",
+      }),
+    },
+    {
+      cause: "another branch",
+      reason: "ref",
+      refused: changed({
+        target: {
+          kind: "branch",
+          ref: "feature/one",
+          revision: ciRevisions.feature,
+        },
+      }),
+    },
+    {
+      cause: "a missing input",
+      reason: "inputs",
+      refused: changed({
+        inputs: {
+          operation: "op-1",
+        },
+      }),
+    },
+    {
+      cause: "an additional input",
+      reason: "inputs",
+      refused: changed({
+        inputs: {
+          operation: "op-1",
+          mode: "pass",
+          extra: "1",
+        },
+      }),
+    },
+    {
+      cause: "an unfit input",
+      reason: "inputs",
+      refused: changed({
+        inputs: {
+          operation: "op-1",
+          mode: "slow",
+        },
+      }),
+    },
+    {
+      cause: "a retry of the run",
+      reason: "attemptUnbound",
+      refused: retried({
+        kind: "all",
+      }),
+    },
+    {
+      cause: "a retry of the failed jobs",
+      reason: "attemptUnbound",
+      refused: retried({
+        kind: "failed",
+      }),
+    },
+    {
+      cause: "a retry of one job",
+      reason: "attemptUnbound",
+      refused: retried({
+        kind: "job",
+        jobId: "7",
+      }),
+    },
+    {
+      cause: "a cancellation",
+      reason: "attemptUnbound",
+      refused: cancelled,
+    },
+  ];
+
+  /** Repeat each row of a table for both wire formats. */
+  function inEveryForm<Row extends object>(rows: readonly Row[]) {
+    /** Name the wire format in every row. */
+    function rowsOfForm(form: CiForm) {
+      /** Add the wire format to one row. */
+      function withForm(row: Row) {
+        return {
+          ...row,
+          form,
+        };
+      }
+
+      return rows.map(withForm);
+    }
+
+    return forms.flatMap(rowsOfForm);
+  }
+
+  test.each(inEveryForm(withheldCases))(
+    "withholds a start for $cause on the $form host before any request",
+    /** The refused request has its own approval. The sound request is the control. */
+    async function withhold({ form, reason, refused, decisions }) {
+      const world = await openWorld(form);
+
+      const request = refused?.(world) ?? startRequest(world);
+
+      const changes = decisions
+        ? {
+            decisions: decisions(world),
+          }
+        : {};
+
+      const authority = await approve(world, request, changes);
+
+      const requests = world.ci.forge.requests().length;
+
+      const audited = (await rowsOf("tessera_audit")).length;
+
+      expectFields(await receiptOf(world, request, authority, changes), {
+        result: "refused",
+        reason,
+        operationId: null,
+        hostRun: null,
+      });
+
+      expectFields(await previewOf(world, request, authority, changes), {
+        success: {
+          reason,
+        },
+      });
+
+      expectEqual(world.ci.forge.requests().length, requests);
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectEqual((await rowsOf("tessera_audit")).length, audited + 1);
+
+      const sound = startRequest(world, {
+        requestId: "REQUEST-sound",
+      });
+
+      expectFields(await receiptOf(world, sound, await approve(world, sound)), {
+        result: "published",
+      });
+    },
+  );
+
+  /** Preview and receive the preview or the failure as a value. */
+  function previewOf(
+    world: World,
+    request: Request,
+    authority: OwnerAuthority,
+    changes: Partial<CiServices> = {},
+  ) {
+    const call = previewCi(request, servicesFor(world, authority, changes));
+
+    return database().runPromise(Effect.result(call));
+  }
+
+  /** Change the host so that it refuses, and give the services that the case replaces. */
+  type HostCause = (world: World) => Partial<CiServices>;
+
+  /** Show the workflow as disabled. */
+  function disable({ ci }: World): Partial<CiServices> {
+    ci.forge.changeWorkflow({
+      active: false,
+    });
+
+    return {};
+  }
+
+  /** Show the workflow with another path. */
+  function relocate({ ci }: World): Partial<CiServices> {
+    ci.forge.changeWorkflow({
+      path: ".github/workflows/other.yml",
+    });
+
+    return {};
+  }
+
+  /** Delete the branch. */
+  function deleteBranch({ ci }: World): Partial<CiServices> {
+    ci.forge.moveBranch("main", null);
+
+    return {};
+  }
+
+  /** Move the branch. */
+  function moveBranch({ ci }: World): Partial<CiServices> {
+    ci.forge.moveBranch("main", moved);
+
+    return {};
+  }
+
+  /** Change the definition at the same path. */
+  function rewrite({ ci }: World): Partial<CiServices> {
+    ci.forge.define(ciRevisions.main, `${ciDefinition}# changed\n`);
+
+    return {};
+  }
+
+  /** Remove the definition. */
+  function remove({ ci }: World): Partial<CiServices> {
+    ci.forge.define(ciRevisions.main, null);
+
+    return {};
+  }
+
+  /** Define a text and record exactly its digest, so that only the text can be refused. */
+  function recordText(text: string): HostCause {
+    /** Build the decision for the text. */
+    return function arrange({ ci }: World) {
+      ci.forge.define(ciRevisions.main, text);
+
+      return {
+        decisions: [
+          ci.decision(projectId, {
+            workflow: {
+              id: "466375730",
+              path: ".github/workflows/inert.yml",
+              digest: sha256(text),
+            },
+          }),
+        ],
+      };
+    };
+  }
+
+  const hostCauses = [
+    {
+      cause: "an inactive workflow",
+      reason: "workflow",
+      arrange: disable,
+    },
+    {
+      cause: "another path",
+      reason: "workflow",
+      arrange: relocate,
+    },
+    {
+      cause: "a missing branch",
+      reason: "ref",
+      arrange: deleteBranch,
+    },
+    {
+      cause: "a moved branch",
+      reason: "moved",
+      arrange: moveBranch,
+    },
+    {
+      cause: "a changed definition",
+      reason: "definition",
+      arrange: rewrite,
+    },
+    {
+      cause: "no definition",
+      reason: "definition",
+      arrange: remove,
+    },
+    {
+      cause: "a text with secrets",
+      reason: "secrets",
+      arrange: recordText(`${ciDefinition}# \${{ secrets.TOKEN }}\n`),
+    },
+    {
+      cause: "an unpinned reference",
+      reason: "definition",
+      arrange: recordText(`${ciDefinition}      - uses: actions/checkout@v4\n`),
+    },
+  ];
+
+  test.each(inEveryForm(hostCauses))(
+    "sends nothing and previews $reason for $cause on the $form host",
+    /** An unchanged second host is the control. */
+    async function refuseAfterRead({ form, reason, arrange }) {
+      const control = await openWorld(form);
+
+      const sound = startRequest(control, {
+        requestId: "REQUEST-control",
+      });
+
+      expectFields(await previewOf(control, sound, await approve(control, sound)), {
+        success: {
+          reason: null,
+        },
+      });
+
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const changes = arrange(world);
+
+      const authority = await approve(world, request, changes);
+
+      expectFields(await previewOf(world, request, authority, changes), {
+        success: {
+          reason,
+        },
+      });
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      expectFields(await receiptOf(world, request, authority, changes), {
+        result: "refused",
+        reason,
+        hostRun: null,
+      });
+
+      expectEqual(world.ci.forge.launches(), []);
+    },
+  );
+
+  /** Start once with a sound approval and give everything that a later step needs. */
+  async function startedWorld(form: CiForm = "github") {
+    const world = await openWorld(form);
+
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    const receipt = await receiptOf(world, request, authority);
+
+    return {
+      world,
+      request,
+      authority,
+      receipt,
+    };
+  }
+
+  const branchCases = [
+    {
+      branch: "moves before the start",
+      to: moved,
+      gate: "mismatch",
+    },
+    {
+      branch: "stays",
+      to: ciRevisions.main,
+      gate: "eligible",
+    },
+  ];
+
+  test.each(inEveryForm(branchCases))(
+    "gates a successful run as $gate when the branch $branch on the $form host",
+    /** The branch moves after the last read. */
+    async function gateMovedBranch({ form, to, gate }) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      /** Put the branch at the commit of the case. */
+      function push() {
+        world.ci.forge.moveBranch("main", to);
+      }
+
+      world.ci.forge.onLaunch(push);
+
+      expectFields(await receiptOf(world, request, authority), {
+        result: "published",
+        hostRun: {
+          revision: to,
+        },
+      });
+
+      world.ci.forge.setRun("51600000001", {
+        phase: "completed",
+        conclusion: "success",
+      });
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              gate,
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  const lostAnswers = [
+    {
+      mode: "lose",
+    },
+    {
+      mode: "garble",
+    },
+    {
+      mode: "drop",
+    },
+  ] as const;
+
+  test.each(inEveryForm(lostAnswers))(
+    "keeps a start with the answer $mode uncertain for good on the $form host",
+    /** Repeat the command and read the run, also after a restart. */
+    async function keepUncertain({ form, mode }) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      world.ci.forge.control(mode);
+
+      const uncertain = {
+        result: "uncertain",
+        hostRun: null,
+      };
+
+      expectFields(await receiptOf(world, request, authority), uncertain);
+
+      world.ci.forge.control("answer");
+
+      expectFields(await receiptOf(world, request, authority), uncertain);
+
+      await reconnect();
+
+      expectFields(await receiptOf(world, request, authority), uncertain);
+
+      const requests = world.ci.forge.requests().length;
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              run: null,
+              gate: "inconclusive",
+            },
+          ],
+        },
+      });
+
+      expectEqual(world.ci.forge.requests().length, requests);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Start a second request with its own approval and require that it is published. */
+  async function expectPublishedStart(world: World) {
+    const kept = startRequest(world, {
+      requestId: "REQUEST-kept",
+    });
+
+    expectFields(await receiptOf(world, kept, await approve(world, kept)), {
+      result: "published",
+      reason: null,
+    });
+  }
+
+  test.each(forms)(
+    "reports a rejected start as refused on the %s host",
+    /** The host answers with a validation error. The unchanged answer is the control. */
+    async function refuseRejected(form) {
+      const world = await openWorld(form);
+
+      world.ci.forge.control("reject");
+
+      const request = startRequest(world);
+
+      expectFields(await receiptOf(world, request, await approve(world, request)), {
+        result: "refused",
+        reason: "rejected",
+        hostRun: null,
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+
+      world.ci.forge.control("answer");
+
+      await expectPublishedStart(world);
+    },
+  );
+
+  /** Describe a launch whose run is not the approved one. */
+  type ForeignRun = {
+    /** Name what differs, in the title. */
+    readonly other: string;
+
+    /** Replace these fields of the run. */
+    readonly changes: Parameters<World["ci"]["forge"]["distort"]>[0];
+  };
+
+  const foreignRuns: readonly ForeignRun[] = [
+    {
+      other: "workflow",
+      changes: {
+        workflowId: "466375731",
+      },
+    },
+    {
+      other: "repository",
+      changes: {
+        repositoryId: "999",
+      },
+    },
+  ];
+
+  test.each(inEveryForm(foreignRuns))(
+    "does not take a run of another $other as the effect on the $form host",
+    /** The answer names a run that was not approved. An unchanged run is the control. */
+    async function refuseForeignRun({ form, changes }) {
+      const world = await openWorld(form);
+
+      world.ci.forge.distort(changes);
+
+      const request = startRequest(world);
+
+      expectFields(await receiptOf(world, request, await approve(world, request)), {
+        result: "uncertain",
+        hostRun: null,
+      });
+
+      world.ci.forge.distort({});
+
+      await expectPublishedStart(world);
+    },
+  );
+
+  test.each(forms)(
+    "never takes a run with the same title and inputs for an uncertain start on the %s host",
+    /** The only run at the host belongs to the second request. */
+    async function keepUncertainBesideTwin(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      world.ci.forge.control("drop");
+
+      expectFields(await receiptOf(world, request, authority), {
+        result: "uncertain",
+      });
+
+      world.ci.forge.control("answer");
+
+      const twin = startRequest(world, {
+        requestId: "REQUEST-twin",
+      });
+
+      const twinAuthority = await approve(world, twin);
+
+      expectFields(await receiptOf(world, twin, twinAuthority), {
+        result: "published",
+      });
+
+      world.ci.forge.setRun("51600000001", {
+        phase: "completed",
+        conclusion: "success",
+      });
+
+      expectFields(await receiptOf(world, request, authority), {
+        result: "uncertain",
+        hostRun: null,
+      });
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              operationId: authority.grant,
+              run: null,
+              gate: "inconclusive",
+            },
+            {
+              operationId: twinAuthority.grant,
+              run: {
+                id: "51600000001",
+              },
+              gate: "eligible",
+            },
+          ],
+        },
+      });
+
+      expectEqual(world.ci.forge.launches().length, 2);
+    },
+  );
+
+  /** Take the right to write away. */
+  function endWrite({ facts }: World) {
+    facts.role = "reviewer";
+  }
+
+  test.each(forms)(
+    "starts nothing on the %s host for a reviewer who holds an approved start",
+    /** The right to write ends before the call. An implementer's start is the control. */
+    async function refuseReviewer(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      endWrite(world);
+
+      expectFields(await start(world, request, authority), {
+        failure: {
+          _tag: "HostDenied",
+        },
+      });
+
+      expectEqual(world.ci.forge.launches(), []);
+
+      world.facts.role = "implementer";
+
+      await expectPublishedStart(world);
+    },
+  );
+
+  test.each(forms)(
+    "starts nothing on the %s host once the right to write ends inside the last read",
+    /** The start after the right returns is the control. */
+    async function refuseEndedRight(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      /** End the right once the branch was read. */
+      function tip(...asked: Parameters<World["ci"]["provider"]["tip"]>) {
+        /** Take the right away. */
+        function end() {
+          return Effect.sync(
+            /** Change the role. */
+            function change() {
+              endWrite(world);
+            },
+          );
+        }
+
+        return Effect.tap(world.ci.provider.tip(...asked), end);
+      }
+
+      const providers = new Map([
+        [
+          world.destination.binding.adapter,
+          {
+            ...world.ci.provider,
+            tip,
+          },
+        ],
+      ]);
+
+      expectFields(
+        await receiptOf(world, request, authority, {
+          providers,
+        }),
+        {
+          result: "refused",
+          reason: "forbidden",
+        },
+      );
+
+      expectEqual(world.ci.forge.launches(), []);
+
+      world.facts.role = "implementer";
+
+      await expectPublishedStart(world);
+    },
+  );
+
+  test.each(forms)(
+    "keeps the run ID on the %s host when the right ends after the start",
+    /** The right ends while the host carries out the start. */
+    async function keepRunId(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      /** End the right. */
+      function end() {
+        endWrite(world);
+      }
+
+      world.ci.forge.onLaunch(end);
+
+      expectFields(await receiptOf(world, request, authority), {
+        hostRun: {
+          id: "51600000001",
+          attempt: 1,
+        },
+      });
+    },
+  );
+
+  test.each(forms)(
+    "keeps the run ID without a commit when the first read of the run fails on the %s host",
+    /** A later read shows the commit. */
+    async function keepIdWithoutCommit(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      /** Fail the read as an unavailable host does. */
+      function run() {
+        return Effect.fail(
+          new RepositoryFailure({
+            instance: firstSite.instance,
+            reason: "Unavailable",
+          }),
+        );
+      }
+
+      const providers = new Map([
+        [
+          world.destination.binding.adapter,
+          {
+            ...world.ci.provider,
+            run,
+          },
+        ],
+      ]);
+
+      expectFields(
+        await receiptOf(world, request, authority, {
+          providers,
+        }),
+        {
+          result: "published",
+          hostRun: {
+            id: "51600000001",
+            attempt: 1,
+            revision: null,
+          },
+        },
+      );
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              run: {
+                revision: ciRevisions.main,
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  /** Consume an approval of a repository write whose other terms are those of the start. */
+  async function approveAsWrite(world: World, request: Request): Promise<OwnerAuthority> {
+    const { intent } = Result.getOrThrow(ciPlan(request, planServices(world)));
+
+    const { scope } = Effect.runSync(
+      decodeApproval({
+        event: "request",
+        scope: {
+          projectId: intent.projectId,
+          requestId: intent.requestId,
+          approvalId: "APPROVAL-write",
+          actorId: intent.actorId,
+          approverId: "ACTOR-lead",
+          action: "repository.write",
+          stageId: "STAGE-publish",
+          environment: "preview",
+          target: intent.destination.alias,
+          candidate: intent.candidate,
+          policy: "policy-1",
+          inputDigest: hostInputDigest(intent),
+          expiresAt: Date.UTC(2099, 0, 1),
+        },
+      }),
+    );
+
+    /** Decide one event of the approval. */
+    function decide(
+      event:
+        /** Ask for the approval. */
+        | "request"
+        /** Accept the request. */
+        | "approve",
+    ) {
+      const role = event === "approve" ? "approver" : "operator";
+
+      return database().runPromise(
+        decideApproval(
+          {
+            event,
+            scope,
+          },
+          Effect.succeed(approvalFacts(scope, role)),
+        ),
+      );
+    }
+
+    await decide("request");
+
+    const { operationId } = await decide("approve");
+
+    if (operationId === undefined) {
+      throw Error("The approval was not consumed");
+    }
+
+    return {
+      scope,
+      grant: operationId,
+    };
+  }
+
+  test(
+    "starts nothing with an approval of a repository write",
+    /** An approval of the start is the control. */
+    async function refuseWriteApproval() {
+      const world = await openWorld();
+
+      const request = startRequest(world);
+
+      expectFields(await start(world, request, await approveAsWrite(world, request)), {
+        failure: {
+          _tag: "HostDenied",
+        },
+      });
+
+      expectEqual(world.ci.forge.launches(), []);
+
+      const other = startRequest(world, {
+        requestId: "REQUEST-other",
+      });
+
+      expectFields(await receiptOf(world, other, await approve(world, other)), {
+        result: "published",
+      });
+    },
+  );
+
+  test(
+    "permits no repository write with an approval of a start",
+    /** Only the action differs, because each digest is the one of the compared intent. */
+    async function permitStartOnly() {
+      const world = await openWorld();
+
+      const request = startRequest(world);
+
+      const intent = intentOf(world, request);
+
+      const { scope } = await approve(world, request);
+
+      const push: HostIntent = {
+        ...intent,
+        action: "branch.push",
+      };
+
+      const pushScope = {
+        ...scope,
+        inputDigest: hostInputDigest(push),
+      };
+
+      expectEqual(approvesIntent(pushScope, push, hostInputDigest(push)), false);
+
+      expectEqual(approvesIntent(scope, intent, hostInputDigest(intent)), true);
+    },
+  );
+
+  test(
+    "lists no repository write of the same run",
+    /** Store a write of the run beside a start and read the run. */
+    async function listCiOnly() {
+      const { world, authority } = await startedWorld();
+
+      const request = startRequest(world, {
+        requestId: "REQUEST-push",
+      });
+
+      const push: HostIntent = {
+        ...intentOf(world, request),
+        action: "branch.push",
+      };
+
+      const pushed = await approveWrite(database, push);
+
+      const { store, write } = ownerServices(world.facts, pushed);
+
+      const command = {
+        intent: push,
+        ...pushed,
+      };
+
+      await database().runPromise(store.reserveOperation(command, hostInputDigest(push), write));
+
+      expectEqual((await rowsOf("tessera_host_operations")).length, 2);
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              operationId: authority.grant,
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  test(
+    "keeps the token out of receipts, refusals and rows",
+    /** Read a published and a refused start. */
+    async function keepTokenSecret() {
+      const { world, receipt } = await startedWorld();
+
+      const refused = startRequest(world, {
+        requestId: "REQUEST-refused",
+        workflowId: "466375731",
+      });
+
+      const refusal = await receiptOf(world, refused, await approve(world, refused));
+
+      const rows = [
+        await rowsOf("tessera_host_operations"),
+        await rowsOf("tessera_audit"),
+        await rowsOf("tessera_approvals"),
+      ];
+
+      /** Turn the row counters of PostgreSQL into text. */
+      function jsonValue(_key: string, value: unknown) {
+        return typeof value === "bigint" ? String(value) : value;
+      }
+
+      expectWithout(
+        JSON.stringify([receipt, refusal, rows], jsonValue),
+        syntheticToken(firstSite.instance),
+      );
+    },
+  );
+
+  test(
+    "previews the terms and the support list without a record",
+    /** Without a decision each action names why it is not available. */
+    async function previewTerms() {
+      const world = await openWorld();
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const intent = intentOf(world, request);
+
+      expectFields(await previewOf(world, request, authority), {
+        success: {
+          reason: null,
+          terms: {
+            action: "ci.run",
+            target: ciSite.alias,
+            candidate: ciRevisions.main,
+            inputDigest: hostInputDigest(intent),
+          },
+        },
+      });
+
+      expectEqual(intent.candidate, ciRevisions.main);
+
+      const bare = await previewOf(world, request, authority, {
+        decisions: [],
+      });
+
+      expectFields(Result.getOrThrow(bare).support, [
+        {
+          action: "ci.run",
+          reason: "notAdopted",
+        },
+        {
+          reason: "attemptUnbound",
+        },
+        {
+          reason: "attemptUnbound",
+        },
+        {
+          reason: "attemptUnbound",
+        },
+        {
+          reason: "attemptUnbound",
+        },
+      ]);
+
+      expectEqual(await rowsOf("tessera_host_operations"), []);
+
+      const requests = world.ci.forge.requests().length;
+
+      world.facts.readable.delete(ciSite.alias);
+
+      expectFields(await previewOf(world, request, authority), {
+        failure: {
+          _tag: "AccessDenied",
+        },
+      });
+
+      expectEqual(world.ci.forge.requests().length, requests);
+    },
+  );
+
+  test.each([
+    {
+      form: "github",
+      phase: "queued",
+      conclusion: null,
+      gate: "inconclusive",
+    },
+    {
+      form: "github",
+      phase: "running",
+      conclusion: null,
+      gate: "inconclusive",
+    },
+    {
+      form: "controlled",
+      phase: "stopping",
+      conclusion: null,
+      gate: "inconclusive",
+    },
+    {
+      form: "github",
+      phase: "completed",
+      conclusion: "success",
+      gate: "eligible",
+    },
+    {
+      form: "github",
+      phase: "completed",
+      conclusion: "failure",
+      gate: "failed",
+    },
+    {
+      form: "github",
+      phase: "canceled",
+      conclusion: null,
+      gate: "failed",
+    },
+  ] as const)(
+    "reads the phase $phase with the gate $gate",
+    /** Set the state at the host and read it. */
+    async function readPhase({ form, phase, conclusion, gate }) {
+      const { world, authority } = await startedWorld(form);
+
+      world.ci.forge.setRun("51600000001", {
+        phase,
+        conclusion,
+      });
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              action: "ci.run",
+              approved: {
+                ref: "main",
+                revision: ciRevisions.main,
+              },
+              run: {
+                phase,
+                conclusion,
+              },
+              gate,
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  test(
+    "never gates a later attempt and lists only its own run",
+    /** Another run of Tessera starts as well. */
+    async function readOwnAttempt() {
+      const { world, authority } = await startedWorld();
+
+      const other = startRequest(world, {
+        requestId: "REQUEST-other",
+        runId: "RUN-b",
+      });
+
+      await receiptOf(world, other, await approve(world, other));
+
+      world.ci.forge.setRun("51600000001", {
+        attempt: 2,
+        phase: "completed",
+        conclusion: "success",
+      });
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              operationId: authority.grant,
+              run: null,
+              gate: "inconclusive",
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  test(
+    "lets a reviewer read and withholds the run without the read right",
+    /** The right also ends between the request and the answer. */
+    async function readWithRights() {
+      const { world, authority } = await startedWorld();
+
+      const listed = await read(world, authority);
+
+      endWrite(world);
+
+      expectEqual(await read(world, authority), listed);
+
+      /** End the read right once the run was read. */
+      function run(...asked: Parameters<World["ci"]["provider"]["run"]>) {
+        /** Take the right away. */
+        function end() {
+          return Effect.sync(
+            /** Remove the alias. */
+            function removeAlias() {
+              world.facts.readable.delete(ciSite.alias);
+            },
+          );
+        }
+
+        return Effect.tap(world.ci.provider.run(...asked), end);
+      }
+
+      const providers = new Map([
+        [
+          world.destination.binding.adapter,
+          {
+            ...world.ci.provider,
+            run,
+          },
+        ],
+      ]);
+
+      const denied = {
+        failure: {
+          _tag: "AccessDenied",
+        },
+      };
+
+      const during = await read(world, authority, {
+        providers,
+      });
+
+      expectFields(during, denied);
+
+      expectWithout(JSON.stringify(during), "51600000001");
+
+      expectFields(await read(world, authority), denied);
+    },
+  );
+
+  test(
+    "leaves the run alone when the reader is interrupted",
+    /** The answer of the host never arrives at the caller. */
+    async function interruptReader() {
+      const { world, authority } = await startedWorld();
+
+      const before = world.ci.forge.runs();
+
+      /** Read the run and then never answer. */
+      function run(...asked: Parameters<World["ci"]["provider"]["run"]>) {
+        return Effect.andThen(world.ci.provider.run(...asked), Effect.never);
+      }
+
+      const providers = new Map([
+        [
+          world.destination.binding.adapter,
+          {
+            ...world.ci.provider,
+            run,
+          },
+        ],
+      ]);
+
+      const call = readCi(
+        readerOf(world),
+        servicesFor(world, authority, {
+          providers,
+        }),
+      );
+
+      await database().runPromise(Effect.timeoutOption(call, "500 millis"));
+
+      expectEqual(world.ci.forge.runs(), before);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+}
+
+postgresSuite("CI control", testCiControl);

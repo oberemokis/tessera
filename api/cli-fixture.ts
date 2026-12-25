@@ -147,6 +147,17 @@ export function terminal(server: Connection, args: string[]) {
   );
 }
 
+/** Detect a path that starts a guided run or a CI run. */
+function startsWork(
+  path:
+    /** Supply the path of the request. */
+    | string
+    /** The request has no path. */
+    | undefined,
+) {
+  return path === "/v1/start" || path === "/v1/ci";
+}
+
 /** Create an interruptible relay that drops the first HTTP 200 start receipt. */
 function interruptedRelay(server: LocalServer) {
   /** Ignore disconnection requests until the relay forwards a response. */
@@ -175,9 +186,9 @@ function interruptedRelay(server: LocalServer) {
 
     // Observe the committed receipt upstream but lose it before the CLI reads any bytes.
 
-    /** The relay receives its first HTTP 200 response for the exact start path. */
+    /** The relay receives its first HTTP 200 response for the exact path of a start. */
     function isFirstSuccessfulStartResponse() {
-      return loseReceipt && path === "/v1/start" && response.statusCode === 200;
+      return loseReceipt && startsWork(path) && response.statusCode === 200;
     }
 
     if (isFirstSuccessfulStartResponse()) {

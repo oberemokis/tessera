@@ -2,6 +2,9 @@ import { Cause, Data, Effect, Layer, Option, type Result, Schema as S, Struct } 
 import { SqlClient } from "effect/sql";
 import type {
   Artifact,
+  CiReceipt,
+  CiSelection,
+  CiStart,
   Control,
   Decision,
   Failure,
@@ -39,6 +42,7 @@ import {
   sameCaller,
   type SessionAccess,
 } from "./local-access.ts";
+import { previewWorkflow, readWorkflows, startWorkflow } from "./local-ci.ts";
 import { progressSource } from "./local-progress.ts";
 import { plan, planIssue, publicSettings, type ShownIssue, status } from "./local-views.ts";
 import {
@@ -61,6 +65,7 @@ import { readArtifact } from "./state/postgres-artifacts.ts";
 import {
   auditCommandGrant,
   auditRead,
+  denyCiStart,
   denyCommand,
   type Previous,
   priorCommand,
@@ -254,6 +259,81 @@ const read = Effect.fn(function* <A>(access: SessionAccess, query: Query, load: 
 /** Translate private guided read failures at the public API boundary. */
 function loadExecution(session: ClientSession, input: Key) {
   return readGuided(session.guided, input).pipe(Effect.mapError(readFailure));
+}
+
+/** Keep the coordinates of an execution alone, because its lookup refuses any other field. */
+function executionKey({ projectId, runId, executionId }: Key): Key {
+  return {
+    projectId,
+    runId,
+    executionId,
+  };
+}
+
+/** Do CI work for an execution that exists and that the caller may read. */
+function forExecution<A>(access: SessionAccess, input: Key, work: Load<A>): Load<A> {
+  const key = executionKey(input);
+
+  return Effect.gen(
+    /** Check the execution first, because a hidden one must not cause a request to a host. */
+    function* checkThenWork() {
+      if (!access.canReadExecution(key)) {
+        return yield* Effect.fail(denied);
+      }
+
+      yield* loadExecution(access.session, key);
+
+      return yield* work;
+    },
+  );
+}
+
+/** Record that a session may not start a workflow or see its receipt, then refuse. */
+function refuseCiStart(
+  { session }: SessionAccess,
+  { requestId }: typeof CiStart.Type,
+): Load<never> {
+  return denyCiStart(session, requestId, "forbidden").pipe(
+    Effect.mapError(serviceFailure),
+    Effect.andThen(Effect.fail(denied)),
+  );
+}
+
+/**
+ * Start a workflow under a grant that is current before and after the work. A grant that ends in
+ * between hides the receipt, but the stored operation stays and the same request returns it later.
+ */
+function submitCiStart(
+  access: SessionAccess,
+  input: typeof CiStart.Type,
+): Load<typeof CiReceipt.Type> {
+  /** Ask for the grant of the session and the read of the execution now. */
+  function isPermitted() {
+    return access.canRead({
+      operation: "ciStart",
+      input,
+    });
+  }
+
+  return Effect.gen(
+    /** Check, start and check again. */
+    function* startBetweenChecks() {
+      if (!isPermitted()) {
+        return yield* refuseCiStart(access, input);
+      }
+
+      const work = forExecution(access, input, startWorkflow(access.session, input));
+
+      const result = yield* Effect.result(work);
+
+      // Losing access must hide a failure as well, because it also tells about the execution.
+      if (!isPermitted()) {
+        return yield* refuseCiStart(access, input);
+      }
+
+      return yield* Effect.fromResult(result);
+    },
+  );
 }
 
 /** The reference is malformed, or the number belongs to another object. */
@@ -1916,6 +1996,43 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     return provide(read(access, query, load).pipe(Effect.flatMap(release)));
   }
 
+  /** Check a workflow start at its host without starting it. */
+  function ciPreview(input: typeof CiStart.Type) {
+    const load = forExecution(access, input, previewWorkflow(session, input));
+
+    return provide(
+      read(
+        access,
+        {
+          operation: "ciPreview",
+          input,
+        },
+        load,
+      ),
+    );
+  }
+
+  /** Start a workflow once. It is no read, so it has audit entries of its own. */
+  function ciStart(input: typeof CiStart.Type) {
+    return provide(submitCiStart(access, input));
+  }
+
+  /** Read the CI operations of a run and the actions of one repository. */
+  function ciState(input: typeof CiSelection.Type) {
+    const load = forExecution(access, input, readWorkflows(session, input));
+
+    return provide(
+      read(
+        access,
+        {
+          operation: "ciState",
+          input,
+        },
+        load,
+      ),
+    );
+  }
+
   /** Map storage failures without disclosing artifact contents or ownership. */
   function loadArtifact(input: typeof Artifact.Type) {
     return readArtifact(session, input).pipe(Effect.mapError(readFailure));
@@ -1947,6 +2064,9 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     configuration,
     issueRuns,
     runSource,
+    ciPreview,
+    ciStart,
+    ciState,
     artifact,
   });
 }

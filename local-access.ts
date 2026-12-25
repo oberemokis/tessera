@@ -1,11 +1,22 @@
 import { Effect, Schema as S } from "effect";
-import type { Artifact, IssueSelection, Selection } from "./api/operations.ts";
+import type {
+  Artifact,
+  CiSelection,
+  CiStart,
+  IssueSelection,
+  Selection,
+} from "./api/operations.ts";
 import { Control, Decision, Start } from "./api/operations.ts";
 import { Blocked, type Key, type Run } from "./core/guided.ts";
+import type { HostIntent } from "./core/host-operation.ts";
+import type { RepositoryBinding } from "./core/repository.ts";
 import type { RunKey, Snapshot } from "./events/progress.ts";
 import type { GuidedHost } from "./guided.ts";
+import type { CiServices } from "./orchestration/ci-control.ts";
 import { permitted } from "./orchestration/guided.ts";
+import type { AccessDenied } from "./policies/access.ts";
 import { decodeAuthority } from "./policies/approval.ts";
+import type { HostAuthority } from "./policies/host-write.ts";
 import { bindStartAccess } from "./state/postgres.ts";
 
 /** Only public command shapes may be recovered from a receipt. */
@@ -75,20 +86,82 @@ type Resource =
       operation: "issueRuns";
       /** The project and the reference of the issue. */
       input: typeof IssueSelection.Type;
+    }
+  /** Check a workflow start. The execution also needs a grant from the guided host. */
+  | {
+      /** Ask what a start would meet, without starting it. */
+      operation: "ciPreview";
+      /** The complete request, including the repository and the workflow. */
+      input: typeof CiStart.Type;
+    }
+  /** Start a workflow. The execution also needs a grant from the guided host. */
+  | {
+      /** Start it with the approval of the owner, or return its earlier receipt. */
+      operation: "ciStart";
+      /** The complete request, including the repository and the workflow. */
+      input: typeof CiStart.Type;
+    }
+  /** Read the CI operations of a run. The execution also needs a grant from the guided host. */
+  | {
+      /** List the operations and the actions of one repository. */
+      operation: "ciState";
+      /** The execution and the alias of the repository. */
+      input: typeof CiSelection.Type;
     };
 
 /** A single read whose grant and audit precede the release of its result. */
 export type Query = Exclude<
   Resource,
   {
-    /** Operations with independent transaction or subscription checks. */
+    /** Operations that are no reads or have checks of their own. */
     operation:
       /** Check permission to submit or replay a write. */
       | "command"
       /** Check permission to subscribe to changes in the run. */
-      | "progress";
+      | "progress"
+      /** Check permission to start a workflow, which has its own audit entry. */
+      | "ciStart";
   }
 >;
+
+/** Every resource whose answer needs a current grant, including the receipt of a CI start. */
+type Disclosure =
+  /** A read. */
+  | Query
+  /** A workflow start, whose receipt reveals the execution like a read does. */
+  | Extract<
+      Resource,
+      {
+        /** Select the start of a workflow. */
+        operation: "ciStart";
+      }
+    >;
+
+/** Supply the approval of the owner for one action together with its current facts. */
+type CiAuthority = Pick<
+  HostAuthority,
+  /** Supply the terms of the approval. */
+  | "scope"
+  /** Supply the operation ID that the consumed approval created. */
+  | "grant"
+> &
+  Pick<
+    CiServices,
+    /** Resolve the current facts for the approval. */
+    "write"
+  >;
+
+/** Everything that a session needs for CI actions. No part of it comes from a request. */
+export type CiAccess = {
+  /** Find the saved repository behind a configured alias, or nothing for any other alias. */
+  readonly binding: (alias: string) => RepositoryBinding | undefined;
+
+  /** Everything except the facts of an approval, which exist only for one action. */
+  readonly services: Omit<CiServices, "write">;
+
+  /** Supply the approval of the owner for exactly this action. */
+  readonly authority: (intent: HostIntent) => Effect.Effect<CiAuthority, AccessDenied>;
+};
 
 /** Trusted bindings for one credential. Check live grants even for an identical retry. */
 export type ClientSession = {
@@ -102,6 +175,8 @@ export type ClientSession = {
   readonly allow: (resource: Resource) => boolean;
   /** Resolve trusted launch settings for this task, or undefined for an unknown selection. */
   readonly prepare: (input: typeof Selection.Type) => Effect.Effect<unknown>;
+  /** Supply the CI actions that the owner adopted. A session without it adopts none. */
+  readonly ci?: CiAccess;
 };
 
 /** Principal to compare against the authenticated session, never against a body alone. */
@@ -126,17 +201,25 @@ export function actionOf(input: Command) {
   return "action" in input ? input.action : "start";
 }
 
-/** Only per-execution queries need a second check from the guided host. */
-function targetsExecution(query: Query): query is Extract<
-  Query,
+/** Name every operation on one execution. The guided host decides about its read as well. */
+const executionOperations: ReadonlySet<Disclosure["operation"]> = new Set([
+  "plan",
+  "status",
+  "runSource",
+  "ciPreview",
+  "ciStart",
+  "ciState",
+]);
+
+/** Only per-execution operations need a second check from the guided host. */
+function targetsExecution(query: Disclosure): query is Extract<
+  Disclosure,
   {
     /** Grant on an execution. */
     input: Key;
   }
 > {
-  return (
-    query.operation === "plan" || query.operation === "status" || query.operation === "runSource"
-  );
+  return executionOperations.has(query.operation);
 }
 
 /** A policy change can invalidate the saved profile while the client waits for a lock. */
@@ -152,7 +235,7 @@ export function createSessionAccess(session: ClientSession) {
   }
 
   /** Require both session and host access to disclose an execution. */
-  function canRead(query: Query) {
+  function canRead(query: Disclosure) {
     if (!allowed(query)) {
       return false;
     }

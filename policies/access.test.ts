@@ -437,3 +437,82 @@ it.effect(
 function expectSingleRevision(observed: number, expected: number) {
   expect(observed).toBe(expected);
 }
+
+it.effect.each(["ci.run", "ci.retry", "ci.cancel"])(
+  "only an implementer with the matching tool may request %s",
+  /** A CI action needs the role and the tool of exactly this action. */
+  function limitCiAction(action) {
+    return Effect.gen(
+      /** Permit the implementer, then vary the chain of roles and the tool profile. */
+      function* varyCiAccess() {
+        const control = {
+          ...request,
+          action,
+        };
+
+        const route = {
+          ...current,
+          action,
+          tools: [action],
+          lineage: [editor],
+        };
+
+        expectCiActionAllowed(yield* authorize(control, Effect.succeed(route)), control);
+
+        for (const lineage of [[reviewer], [reviewer, editor], [editor, reviewer]]) {
+          expectAccessReason(
+            (yield* denial(
+              {
+                ...route,
+                lineage,
+              },
+              control,
+            )).reason,
+            "grant",
+          );
+        }
+
+        expectAccessReason(
+          (yield* denial(
+            {
+              ...route,
+              tools: ["repository.read"],
+            },
+            control,
+          )).reason,
+          "profile",
+        );
+      },
+    );
+  },
+);
+
+/** Authorization returns the CI request unchanged for a matching implementer. */
+function expectCiActionAllowed(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+it.effect(
+  "facts for the start of an execution do not permit a CI start",
+  /** One action of the current facts never stands for another. */
+  function separateCiStart() {
+    return Effect.gen(
+      /** Ask for a CI start while the facts describe an execution start. */
+      function* requestCiStart() {
+        const facts = {
+          ...current,
+          action: "execution.start",
+          tools: ["execution.start"],
+          lineage: [editor],
+        };
+
+        const control = {
+          ...request,
+          action: "ci.run",
+        };
+
+        expectAccessReason((yield* denial(facts, control)).reason, "identity");
+      },
+    );
+  },
+);
