@@ -2166,5 +2166,42 @@
         }
       }
     }
+  },
+  "F-10": {
+    "01": {
+      "title": "Pending native questions and permission requests across clients",
+      "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+      "context": "Checked on 2026-12-25 with OpenCode 2.5.1, Orca 1.4.310, PostgreSQL 18.7 and Bun 1.5.0 on macOS. Nine live cases ran Tessera's command line in a real Orca terminal and its plugin in a real OpenCode service, each with a temporary repository, a temporary Orca profile and resources that the case created. Two of them, and the case of the escalation, started a real worker of Orca. All questions, commands and accounts are synthetic. The OpenCode cases run a real service with a scripted model, and a shell command that appends one line to a file counts the effects. No independent review was held: by a decision of the owner on 2026-12-25 open findings do not block a finished function. Limits: the adapter for Orca is not connected to a product route, so its proof is one real worker for each case. The outcome of a permission is judged by the tool call, so it shows that the tool ran or was refused and not whose reply caused it; two equal calls with different outcomes prove nothing. If the confirmation of a permission reply is lost while a long command runs, the receipt stays uncertain until the command ends. Tessera cannot show a request inside a child session. Saved permissions are read only when a session is created. A restart of OpenCode ends the wait, and nobody is asked again. A decision whose deadline has passed still reads as pending until somebody replies too late; that reply is refused and the decision becomes expired. Between the lookup of a host and the send a host can still go away; the outcome is then resolved against the original request. A process that dies between the claim and the send leaves a claim that only a repeat of the same reply resolves. A prompt from outside in the same session leaves the question open but makes the result of the run uncertain. Text that a plugin has already written into a session cannot be withdrawn. Windows and Linux were not run.",
+      "criteria": {
+        "F-10:AC-01": {
+          "result": "pass",
+          "observations": "In the live cases a real OpenCode operation paused at a structured question. The plugin showed it and the command line in Orca answered it, and the same in reverse. Both clients listed the same decision, the model got the chosen option alone as its tool result, and the operation went on once with two model calls in all. A further prompt that named the other option left the question open and unchanged in both clients. Against a real OpenCode service a structured question was listed with its field and choices, one offered choice was sent, the question tool returned exactly that choice to the model and the operation continued once. A dismissal ended the question without an answer. A follow-up prompt that names a choice left the question open, and no timer or absent client supplied an answer: a reply after the deadline was refused and not sent, and the decision became expired."
+        },
+        "F-10:AC-02": {
+          "result": "pass",
+          "observations": "The words coordinator approval disabled and enabled are read as a Tessera approval that is absent or already used. In the live cases the command line in Orca allowed a waiting shell command once and rejected another one: the first ran one time, the second never, OpenCode saved no permission, and the ticket and the approvals of Tessera stayed as they were. A real worker of Orca escalated, and its coordinator replied approved. While the plan waited for its approval no prompt was sent, and only the approval in Tessera let the run start; a second escalation after that changed nothing. A question of a real worker took one offered answer, refused a text that was not offered and refused a second answer, and a stopped worker was offered nothing. On a real OpenCode service a permission request showed the exact input of its shell command. The command had not run while the request waited. After once it ran exactly one time and no grant was saved; after reject it never ran. The reply always cannot be expressed in the contract. A project with a saved grant gets no session for a stage that offers decisions, because OpenCode would run the tool without asking. A plan that waits for its Tessera approval starts nothing and lists nothing, and an answered question or permission used no Tessera grant."
+        },
+        "F-10:AC-03": {
+          "result": "pass",
+          "observations": "One of ten concurrent replies of two actors won in PostgreSQL, and every other one was refused. An answer, a dismissal and a cancellation of the run raced through two clients of the application, and both authorized clients read the same final state. A reply was refused for an actor without the grant and after another plan, another request, another text of the question, a cancelled run or a passed deadline. When another client of OpenCode decided first, a real service kept that decision and the adapter reported another outcome, which Tessera records as superseded. When the command line and the plugin answered the same question at once, one got the receipt, the other one got settled, and one reply was sent."
+        },
+        "F-10:AC-04": {
+          "result": "pass",
+          "observations": "The claim with its retry ID is committed before anything is sent. In controlled runs the process lost the native answer, and a new one asked about the original request before any repeat: a proven effect became applied, an open request on the original instance allowed one repeat of the same reply, and everything else became uncertain and was never sent again. On a real OpenCode service a question reply and a permission reply whose answers were lost were both proven from the state of the service, with one effect each. After a restart of that service the wait was reported as lost and nothing was asked again. A claim kept its reply and its retry ID across a new connection to the database, and every step that writes a decision was blocked on a held restore."
+        },
+        "F-10:AC-05": {
+          "result": "pass",
+          "observations": "The access of a client ended before the list, during the native read and between the claim and the send. The client then received no question, choice, answer or ID, its reply was refused and not sent, and another authorized client answered the original wait. On a real OpenCode service an access that ended while a response was in flight withheld that response. In the command line and in the plugin an execution that the client may not see ended exactly like one that does not exist."
+        },
+        "F-10:AC-06": {
+          "result": "pass",
+          "observations": "Without the interactive host the run, its operation and the deadline of the wait stayed the same, and the list named the missing capability. A form or permission request that Tessera cannot show exactly is only counted as host-only, with no text, so the user returns to the prompt of the host. After the host came back the same request could be answered, and the number of submitted tasks stayed one. In the live case the service of the host was cut off while a question waited. The command line and the plugin both kept the saved decision with its deadline and named the missing capability, and a reply was refused without a claim. After the connection was back the other client answered the same question once, the run kept its ticket, execution and operation, and no other task was sent."
+        },
+        "F-10:AC-07": {
+          "result": "pass",
+          "observations": "The command line and the plugin use the same two HTTP operations and showed the same decision with its digest. The MCP server has no tool that lists or answers a decision. Two authorized clients read one typed decision with the same choices. The same reply under the same request ID returned the same receipt and left one audit entry; another reply under that ID was refused. An adapter that cannot send a kind of reply left the request pending and named the capability. No path of a question reply reads or writes a Tessera approval, and a test with one request ID in both stores left the grant unused."
+        }
+      }
+    }
   }
 }

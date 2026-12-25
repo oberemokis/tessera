@@ -6578,10 +6578,44 @@
         "api/opencode/index.ts",
         "api/cli.ts",
         "runtime/opencode.ts",
-        "state/postgres-approvals.ts",
         "state/postgres-approvals.test.ts",
-        "api/local-server.test.ts",
         "local-orca.test.ts",
+        "api/client.ts",
+        "api/http.ts",
+        "api/install.test.ts",
+        "api/install.ts",
+        "api/opencode-client.ts",
+        "api/orca-worker-fixture.ts",
+        "core/decision.test.ts",
+        "core/decision.ts",
+        "guided.ts",
+        "local-access.ts",
+        "local-api.ts",
+        "local-cli.test.ts",
+        "local-decisions-fixture.ts",
+        "local-decisions.test.ts",
+        "local-decisions.ts",
+        "local-mcp.test.ts",
+        "local-opencode.test.ts",
+        "runtime/README.md",
+        "runtime/adapters.ts",
+        "runtime/controlled-fixture.ts",
+        "runtime/decision-controlled.ts",
+        "runtime/decisions.ts",
+        "runtime/opencode-decisions.test.ts",
+        "runtime/opencode-decisions.ts",
+        "runtime/orca-decisions.test.ts",
+        "runtime/orca-decisions.ts",
+        "scripts/test-report.ts",
+        "state/README.md",
+        "state/host-receipts.ts",
+        "state/migrations.ts",
+        "state/postgres-commands.ts",
+        "state/postgres-decisions.test.ts",
+        "state/postgres-decisions.ts",
+        "state/postgres.test.ts",
+        "state/restore.test.ts",
+        "state/restore.ts",
         "docs/reports.json#/F-10"
       ],
       "acceptance": [
@@ -6668,7 +6702,59 @@
         "docs/specs/runtime.json#/verification/0",
         "docs/specs/api.json#/verification/4"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "F-10:AC-01",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Pause a real OpenCode operation at a question, show it in the plugin and answer it in the command line in Orca, repeat in reverse, dismiss it and send a further prompt that names an option.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-02",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Allow and reject a real shell command from Orca, let a real worker of Orca escalate before and after the Tessera approval, answer a worker's question and stop a worker that waits.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-03",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Race ten replies in PostgreSQL and answers, a dismissal and a cancellation through two clients, and reply after a change of the plan, the actor, the target, the request and the deadline.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-04",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Lose the native answer after the claim, end the process, restart the service, and compare the effects of a real service with the receipts.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-05",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "End the access of a client before the list, during the native read, between the claim and the send and during a response, and let another client answer.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-06",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Cut the host from its service while a question waits, read and answer in both clients, connect it again, and read the run before and after.",
+          "artifact": "docs/reports.json#/F-10/01"
+        },
+        {
+          "acceptance_id": "F-10:AC-07",
+          "revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
+          "result": "pass",
+          "check": "Compare the command line and the plugin on one decision, repeat one reply under its request ID, use the ID for another reply and answer through an adapter without the needed capability.",
+          "artifact": "docs/reports.json#/F-10/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/F-10/01",
+      "verified_revision": "5fc60d7a3651ca965d5b24890be24cc27eb38384",
       "scope": "proposal",
       "area": "F"
     },
