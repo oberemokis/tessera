@@ -2203,5 +2203,58 @@
         }
       }
     }
+  },
+  "E-08": {
+    "01": {
+      "title": "One harness on the OpenCode service and on Claude Code",
+      "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+      "context": "Checked on 2026-12-26 with OpenCode 2.5.1, Claude Code 2.1.358, Orca 1.4.310, PostgreSQL 18.7 and Bun 1.5.0 on macOS. The owner chose Claude Code as the second runtime on 2026-12-23. Six live sessions of the model haiku ran with the login of the owner; every other case with Claude Code runs against a stand-in program that writes the measured event format. The OpenCode cases run a real service with a scripted model. A live session is held with a stop signal to its process group while the clients change, so no case depends on the time of the model. The Orca worker of AC-10 is a controlled simulation. OpenCode Desktop and Orca of the owner kept running; the cases show that the route of Claude Code calls neither, they do not stop those programs. The full check passed 6090 tests on this revision; 31 platform cases were skipped with accepted reasons, and the live cases named here were run apart from it. No independent review was held: by a decision of the owner on 2026-12-25 open findings do not block a finished function. Limits: no attached files, restricted stages, hard budgets, shell, search tools, subagents or MCP servers on Claude Code; a lost process leaves an unknown outcome that a person must resolve; nobody removes the private files of a session; Windows and Linux were not run.",
+      "criteria": {
+        "E-08:AC-01": {
+          "result": "pass",
+          "observations": "A harness with one stage on each executor ran in both orders. The plan and the saved bindings named the adapter, its origin, its needs and its gaps for every stage before the launch, and each adapter received only its own operation. The next stage got the artifact through a check with a pure tool: the file that Claude wrote, or a fixed text, appeared in the prompt of the next stage, and neither the prompt nor the answer of the stage before did. With the installed Claude Code the first stage wrote a file with a word that was drawn for the run, the check passed only for that word, and the one request to the model of the OpenCode stage contained it. Admission saw all four choices before a session, a file or a request existed."
+        },
+        "E-08:AC-02": {
+          "result": "pass",
+          "observations": "Whole guided runs and nested harness runs finished on each adapter through the same contracts. The guided route, the negotiation, the registry and the operation contract are unchanged; the shared harness only learned to name the stage of a refused launch. An import scan keeps OpenCode out of every shared module. Restore read a copy with a held Claude session through the store of its own adapter, located the session and started nothing; without that reader, or with a changed binding, the copy was refused. After the restore the run finished with the one start from before the backup. A run from before the bindings reattached to its OpenCode operation on a host that registers both executors and sent its prompt once."
+        },
+        "E-08:AC-03": {
+          "result": "pass",
+          "observations": "The same guided task ran through the standalone command line on the OpenCode service, on the stand-in and on the installed Claude Code, with the same specification, plan and check. A new command line process read the pending observation while the work was held, with the same ticket, and the finished run with its evidence afterwards. The store of the chosen adapter held one submitted operation and the other store held none. The Claude rows registered no OpenCode executor, their client pointed to a closed port and no OpenCode record was written. A deterministic check ran alone without any agent session."
+        },
+        "E-08:AC-04": {
+          "result": "pass",
+          "observations": "A run on the installed Claude Code was started in one client, approved in another and dispatched once. While its session was held, the OpenCode plugin, the command line in an Orca terminal, the standalone command line and the plugin again read it in turn, once with a managed and once with an external worktree. After every switch the execution, attempt, operation, session, workspace, ticket and pending decision were the same, a repeated step dispatched nothing, and exactly one process carried the session. After its release the session finished and its evidence was recorded. No OpenCode operation was saved and the OpenCode service got no request. The same switches for an OpenCode run passed on this revision, with one request to the model."
+        },
+        "E-08:AC-05": {
+          "result": "pass",
+          "observations": "The default was changed to OpenCode and the order of the executors was reversed while the approval of a Claude run was pending. After a new connection the old run finished on Claude with one start, and only a new run recorded OpenCode. A host without Claude Code, or with another model or other tools, could not continue a held session: it was refused as drift, and the run and its lease stayed as they were. A run without bindings was recovered only from its one unambiguous OpenCode record."
+        },
+        "E-08:AC-06": {
+          "result": "pass",
+          "observations": "Neither adapter declares a confirmed cancellation, so a stage that requires it was refused on both before a record, a session or a prompt. An unknown adapter beside a usable default and a missing required capability were refused in the same way, and the refusal of the harness names the affected stage; a caller whom admission refuses learns no stage. A later step that lost its grant is refused, and the pending attempt in the status names the stage. The guided route has one agent stage, and its launch answers only invalid. A permission that was withdrawn before the prompt, or on resume, sent nothing to either runtime."
+        },
+        "E-08:AC-07": {
+          "result": "pass",
+          "observations": "The start of Claude Code is claimed in the database before the process starts, and the claim is never repeated. A host that was killed after the start left a session that finished by itself, and a new host read its result. A claim without a start, a killed process and a lost identity stayed unknown, started nothing again and kept the lease. Two hosts that submitted at the same moment started one process. A cancellation interrupted only the process whose saved identity matched, and a process that took over its number got no signal. On the installed program a cancellation through the command line ended the session as aborted. Its process was gone and its own result reported the abort. The OpenCode side of these cases is unchanged since E-08.1."
+        },
+        "E-08:AC-08": {
+          "result": "pass",
+          "observations": "The usage report of a real OpenCode service returned exactly the tokens and the cost of its own session. As an optional need its absence on Claude Code was recorded as a gap and the stage finished; as a required need it was refused before a submission. Without the grant nothing was opened on OpenCode, and after a withdrawal nothing was sent. Neither adapter offers a hard budget, and the report cannot satisfy one. No other executor took over, and no workflow imports a provider type."
+        },
+        "E-08:AC-09": {
+          "result": "pass",
+          "observations": "The probe of Claude Code reads the version and the login state of the program, opens no session and runs no code of the project. A program that is missing, too old, logged out or answers something else is unavailable. Creating a session only writes a row, so there is no external effect that a lost reply could hide. The incomplete live catalog, the isolated preparation with a saved intent, the lost setup reply and the refused unsafe setup are proven on OpenCode and the controlled runtime by the cases of E-08.1, which passed again on this revision."
+        },
+        "E-08:AC-10": {
+          "result": "pass",
+          "observations": "In the live cases of AC-04 all three clients connected to the same linked worktree; the command lines started inside it with the documented launch flags. Each showed the same frozen settings, revision and binding with its adapter, origin, needs and gaps, although the defaults of the host changed after the launch; the current settings were read separately and showed the change. The parts of these runs were: the plugin on OpenCode 2.5.1, a terminal of Orca 1.4.310 and the command line under Bun as clients, one local Tessera host, the adapter claude with Claude Code 2.1.358, the model haiku and the single tool Read. A client shows the adapter and its gaps; the model and the tools stay in the settings of the host and in the saved fingerprint. A simulated Orca worker without a choice of effort and of a verified model showed both as gaps when they were optional; a required one blocked the launch before a record, a session or a prompt. A second executor that offers both choices was registered beside it and stayed unused. The table of routes in docs/native-capabilities.md states the checked versions, the unsupported parts and the simulations."
+        },
+        "E-08:AC-11": {
+          "result": "pass",
+          "observations": "One unchanged check of a file gave the same pass and the same fail alone, behind OpenCode and Claude Code, and in the reverse order. The same held with the installed Claude Code: the evaluator received the same input and gave the same verdict as in a run with the check alone. Compared with E-08.1 the production change is the adapter in runtime/claude*.ts, the optional usage report of the OpenCode adapter, one field of the plan view that shows the saved bindings and one field of the harness refusal that names the stage. No workflow, shared authorization, recovery rule, evidence format or criterion changed."
+        }
+      }
+    }
   }
 }

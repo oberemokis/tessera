@@ -5589,20 +5589,42 @@
       "rationale": "Tessera owns the workflow, approvals and evidence. The ADE supplies a place to work. A runtime executes one assigned operation. Changing the client must not change the executor, and changing the executor for new work must not require a client change.",
       "outputs": [
         "README.md",
+        "api/cli-fixture.ts",
+        "api/operations.ts",
+        "core/harness.ts",
         "docs/architecture.md",
-        "docs/specs/configuration.json",
+        "docs/native-capabilities.md",
         "docs/specs/runtime.json",
-        "core/settings.ts",
-        "orchestration/",
-        "guided.ts",
-        "harness.ts",
-        "runtime/",
-        "state/restore.ts",
-        "state/restore.test.ts",
         "guided.test.ts",
         "harness.test.ts",
+        "harness.ts",
+        "local-api.test.ts",
         "local-cli.test.ts",
         "local-orca.test.ts",
+        "local-views.ts",
+        "runtime/README.md",
+        "runtime/claude-events.test.ts",
+        "runtime/claude-events.ts",
+        "runtime/claude-evidence.ts",
+        "runtime/claude-fixture.ts",
+        "runtime/claude-launch.ts",
+        "runtime/claude-live-fixture.ts",
+        "runtime/claude-place.ts",
+        "runtime/claude-process.test.ts",
+        "runtime/claude-process.ts",
+        "runtime/claude-program.ts",
+        "runtime/claude-store.test.ts",
+        "runtime/claude-store.ts",
+        "runtime/claude-work.ts",
+        "runtime/claude-worker.ts",
+        "runtime/claude.test.ts",
+        "runtime/claude.ts",
+        "runtime/opencode-background.ts",
+        "runtime/opencode-usage.test.ts",
+        "runtime/opencode-usage.ts",
+        "runtime/opencode.ts",
+        "scripts/test-report.ts",
+        "state/restore.test.ts",
         "docs/reports.json#/E-08"
       ],
       "acceptance": [
@@ -5742,7 +5764,87 @@
         "docs/specs/configuration.json#/verification/12",
         "docs/specs/harnesses.json#/verification/5"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-08:AC-01",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Run a harness with one stage on each executor in both orders, and search the prompt of the second stage for the artifact and for the text of the first stage.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-02",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Run guided and harness workflows on each adapter, restore a copy with a held Claude session through its own store, and continue an old OpenCode run on a host with both executors.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-03",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Run one task through the standalone command line on OpenCode, the stand-in and the installed Claude Code, with no OpenCode executor and a closed port in the Claude rows.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-04",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Move a held Claude session and an OpenCode operation between the plugin, the command line in an Orca terminal and the standalone command line, with a managed and an external worktree.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-05",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Change the default while an approval is pending, reconnect, and try to continue with a host that has another executor, model or tool list.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-06",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Require a confirmed cancellation, an unknown adapter and a missing capability, withdraw a permission before the prompt and on resume, and count the submissions to both runtimes.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-07",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Kill the host and the session, lose the identity, race two submissions, give the process number to another process and cancel the installed program.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-08",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Read the usage report of a real OpenCode service, use it as an optional and as a required need of both adapters, and withdraw its grant.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-09",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Probe a program that is missing, old, logged out or damaged, and rerun the cases of E-08.1 for the live catalog and the preparation.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-10",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Compare the frozen settings from three clients on one worktree, and simulate an Orca worker without a choice of effort and model.",
+          "artifact": "docs/reports.json#/E-08/01"
+        },
+        {
+          "acceptance_id": "E-08:AC-11",
+          "revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
+          "result": "pass",
+          "check": "Judge one good and one bad file with the same check alone and behind both executors, and compare the changed files with E-08.1.",
+          "artifact": "docs/reports.json#/E-08/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-08/01",
+      "verified_revision": "16e540bc094bce10fe6a024ef78f9f51205366f7",
       "scope": "proposal",
       "area": "E"
     },
