@@ -188,5 +188,5 @@ try {
     }
   }
 } finally {
-  docker("rm", "-f", container);
+  docker("rm", "-f", "-v", container);
 }

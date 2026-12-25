@@ -200,7 +200,7 @@ export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) =>
         /** Forcibly remove the suite's PostgreSQL container if one exists. */
         function removePostgresContainer() {
           if (container) {
-            docker("rm", "-f", container);
+            docker("rm", "-f", "-v", container);
           }
         },
       );
