@@ -11,14 +11,19 @@
     "revocation": "Check access before releasing each event, including queued replay. When permission expires, is revoked or cannot be verified, discard unsent data and close the stream. Require fresh authorization before returning a snapshot or resuming from a cursor. A cursor is not a credential.",
     "reconnect": "Return a consistent snapshot with a cursor binding run ID and sequence. Open the stream after that cursor and resume via Last-Event-ID. Reject a mismatched run before replay. Deduplicate by run and sequence. Request a fresh authorized snapshot on a gap or expired cursor. Coordinate replay and live delivery so events committed during attachment are not lost.",
     "local": "Use a short user-private endpoint path, restrict socket or pipe access and serialize server startup. For browser access validate Host and Origin and authenticate requests and streams.",
-    "clients": "Offer JSON command output and JSON Lines for CLI streams. A local stdio MCP bridge can expose selected operations through the same API. This inbound interface is separate from OpenCode-owned outbound research connections."
+    "clients": "Offer JSON command output and JSON Lines for CLI streams. A local stdio MCP bridge can expose selected operations through the same API. This inbound interface is separate from OpenCode-owned outbound research connections.",
+    "decisions": "List the native questions and permission requests of one execution with GET /v1/projects/{projectId}/runs/{runId}/executions/{executionId}/decisions. Send one reply with POST /v1/decisions/answer. POST /v1/decisions remains the approval of a plan, and neither operation replaces the other. Listing needs the grant pending, a reply needs answerQuestion or answerPermission. Offer both operations over HTTP, in the terminal client and in the OpenCode plugin. Do not offer them over MCP, because an agent must not answer in place of a person. Status, the run snapshot and its events stay unchanged while a request waits, so that they reveal no question to a client without the grant.",
+    "decisionRecovery": "After a reconnect list the decisions again. They keep their ID, text and deadline. Repeat an uncertain reply with the same request ID to get its receipt. While the host cannot be asked, return the saved decisions with canAnswer false, the route host-only and the missing capability decisions. Refuse a new reply then without a claim. Report a wait that ended with its OpenCode process as lost, or as uncertain after a claim, and ask nobody again."
   },
   "verification": [
     "Revoke access while replay is queued and live events arrive. The subscriber receives no further protected data, including after reconnect. The run continues for authorized clients.",
     "Supply a cursor from another run with the same sequence. Reject it without disclosing that run's events.",
     "An event committed between snapshot and subscription reaches the client. A duplicate after reconnect does not advance it twice.",
     "An expired cursor triggers a fresh snapshot; a caller without access receives no history.",
-    "Submitting the same command through CLI and MCP under the same actor, project and request ID returns one receipt."
+    "Submitting the same command through CLI and MCP under the same actor, project and request ID returns one receipt.",
+    "Two clients reply to the same native request at once. One reply takes effect, the other client gets the reason settled, and both read the same state.",
+    "The grant ends between the claim and the send of a reply. Nothing is sent, the refusal equals the one for an unknown decision, and another authorized client can answer.",
+    "The host cannot be asked. The list shows the saved decision with its state and deadline, and a reply is refused without a claim. After the host is back another client answers it."
   ],
   "openQuestions": [
     "Define endpoint schemas, authentication, API compatibility and cursor retention.",

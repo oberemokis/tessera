@@ -9,6 +9,7 @@ import {
   type Registration,
   type Support,
 } from "./adapters.ts";
+import type { DecisionAdapter } from "./decisions.ts";
 import type { ControlEvidence } from "./restrictions.ts";
 import {
   AgentRuntime,
@@ -74,6 +75,12 @@ type ExecutorOptions = {
     | Media
     /** Answer like a service that does not list the model. This refuses every input too. */
     | undefined;
+
+  /**
+   * Hand over this adapter for pending decisions, whatever place and operation ask for it. Without
+   * the key the executor has no such member. The declared support stays the same either way.
+   */
+  readonly decisions?: DecisionAdapter;
 };
 
 /** Record effects by operation. Repeated effects stay visible because nothing is deduplicated. */
@@ -300,6 +307,31 @@ function mediaReader(route: Behavior["route"]): MediaReader {
   };
 }
 
+/** The part of an executor that one without pending decisions leaves out. */
+type DecisionOpener = Pick<
+  Executor,
+  /** Select the member that binds the pending decisions of one operation. */
+  "decisions"
+>;
+
+/** Build the member that hands over the adapter, or leave it out unless the option is set. */
+function decisionOpener({ decisions: adapter }: ExecutorOptions): DecisionOpener {
+  if (!adapter) {
+    return {};
+  }
+
+  const bound = Effect.succeed(adapter);
+
+  /** Hand over the same adapter for every place and operation. */
+  function decisions() {
+    return bound;
+  }
+
+  return {
+    decisions,
+  };
+}
+
 /** Name one input without its bytes. */
 function describePart({ digest, type }: Part): Part {
   return {
@@ -479,6 +511,7 @@ export function controlledRuntime() {
 
       implementation: {
         bind,
+        ...decisionOpener(options),
       },
     };
   }

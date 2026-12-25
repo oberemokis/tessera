@@ -7,6 +7,7 @@ import { serveLocal } from "./local-server.ts";
 import {
   maxIdentifierLength,
   Operations,
+  type AnswerFailure,
   type CommandFailure,
   type Failure,
   type ImportFailure,
@@ -26,6 +27,11 @@ function response(error: Failure) {
 
 /** Preserve command conflicts and convert other failures to HTTP errors. */
 function commandResponse(error: CommandFailure) {
+  return error._tag === "Conflict" ? error : response(error);
+}
+
+/** Preserve the reason against a reply and convert other failures to HTTP errors. */
+function answerResponse(error: AnswerFailure) {
   return error._tag === "Conflict" ? error : response(error);
 }
 
@@ -167,6 +173,20 @@ const handlers = HttpApiBuilder.group(
                   ...query,
                 })
                 .pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "pending",
+            /** List the native requests of an execution and translate failures into HTTP errors. */
+            function listPendingDecisions({ params }) {
+              return operations.pending(params).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "answer",
+            /** Send the reply to a native request and preserve the reason of a refusal. */
+            function answerPendingDecision({ payload }) {
+              return operations.answer(payload).pipe(Effect.mapError(answerResponse));
             },
           )
           .handle(

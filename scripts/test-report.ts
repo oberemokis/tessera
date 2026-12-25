@@ -60,6 +60,42 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "a network logon of the Windows pipe owner is denied",
     "TESSERA_TEST_OWNER_PASSWORD for a disposable Windows account running the tests",
   ],
+  [
+    "pending decisions of both clients answer in the terminal what the plugin showed",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients answer in the plugin what the terminal showed",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients take a further prompt that names an option for no answer",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients let a command run once and approve nothing in Tessera",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients run no command after a rejection and approve nothing in Tessera",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients answer a worker of Orca once",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients offer nothing for a stopped worker",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients keep the question while the host is away",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "pending decisions of both clients take an escalation of a worker and the reply to it for no approval",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */

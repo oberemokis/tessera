@@ -129,6 +129,28 @@ export const denyCiStart = Effect.fn(function* (
  values(${projectId},${requestId},${actorId},'ci.run','redacted','redacted','start','denied',${reason})`;
 });
 
+/**
+ * Record that a session may not reply to a native request, or may not see the receipt of its reply.
+ * The entry names no decision. The store of decisions records the claim of a reply itself.
+ */
+export const denyAnswer = Effect.fn(function* (
+  caller: {
+    /** The audit entry belongs to the project of the authenticated caller. */
+    readonly projectId: string;
+    /** The audit entry names the authenticated actor. */
+    readonly actorId: string;
+  },
+  requestId: Identity["requestId"],
+  reason: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, actorId } = caller;
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${projectId},${requestId},${actorId},'write.answer','redacted','redacted','answer','denied',${reason})`;
+});
+
 /** Name the handoff of one execution together with its grant. */
 type Handoff = Key & {
   /** Name the actor who started the run, whose access to its issue counts. */
@@ -211,7 +233,9 @@ export const auditRead = Effect.fn(function* (
     /** The caller checks a workflow start without starting it. */
     | "ciPreview"
     /** The caller requests the CI operations of a run. */
-    | "ciState",
+    | "ciState"
+    /** The caller lists the pending decisions of an execution. */
+    | "pending",
   target: string,
   reason:
     /** The audit records an allowed read with its target and policy. */

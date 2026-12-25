@@ -8,6 +8,7 @@ import {
   type SavedOperation,
 } from "../core/binding.ts";
 import { jsonDigest } from "../digest.ts";
+import type { DecisionAdapter } from "./decisions.ts";
 import {
   RuntimeFailure,
   type AgentRuntime,
@@ -480,6 +481,15 @@ export type Executor = {
 
   /** Supply the adapter's operation records. Omit it when the adapter keeps none. */
   readonly store?: OperationStore;
+
+  /**
+   * Bind the pending decisions of one operation to its place and its session. Omit it when the
+   * adapter offers none. The declared support does not list it, so saved bindings stay valid.
+   */
+  readonly decisions?: (
+    place: Place,
+    target: Target,
+  ) => Effect.Effect<DecisionAdapter, never, SqlClient.SqlClient>;
 };
 
 /**

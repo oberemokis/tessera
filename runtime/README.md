@@ -406,6 +406,106 @@ command line of Orca 1.4.310. Only tests use it; no product route does.
 Limits: none of this was run on Windows. The Orca states `liveness: "live"`,
 `stop_unknown` and `release_unknown` were tested only with recorded answers.
 
+## Pending decisions
+
+A session can hold a question or a permission request open. A
+[DecisionAdapter](decisions.ts) reads these requests and sends a reply. The
+[API](../api/README.md#pending-decisions) decides who may reply, and the
+[store](../state/README.md#pending-decisions) keeps the claim.
+
+### Contract of a decision adapter
+
+An executor offers the adapter with the optional function `decisions(place, target)`. It
+is not part of the declared support, so saved bindings stay valid. Without it, the API
+reports `missing: ["decisions"]`. The adapter is bound to one session.
+
+| Member | Contract |
+| --- | --- |
+| `replies` | The kinds of reply that the adapter can send. |
+| `list` | The requests that are open now. `hostOnly` counts those that only the host can show. A failure never means that nothing waits. |
+| `find` | What became of one request, without changing it. |
+| `reply` | Sends one claimed reply with its saved retry ID. Neither success nor failure is an outcome, so call `find` afterwards. |
+
+`find` compares the native outcome with the claimed reply:
+
+| `found` | Meaning |
+| --- | --- |
+| `open` | The request still waits. |
+| `same` | It has the outcome that the reply asked for. |
+| `other` | It has another outcome. |
+| `cancelled` | It was closed without an answer. |
+| `gone` | The host does not hold it any more and names no outcome. |
+| `unknown` | The host cannot tell. |
+
+`sameInstance` says whether the report comes from the instance that opened the request.
+Only an `open` request on the same instance permits sending a saved reply again.
+
+An adapter without its host must fail. The API treats every failure of `list` as an absent
+host, except `Denied`.
+
+### Decisions in OpenCode
+
+The [adapter](opencode-decisions.ts) works with OpenCode 2.5.1. Turn it on with
+`decisions: true` in the options of `openCode` or `openCodeExecutor`. On a
+[restricted route](#restricted-opencode-stages) this key has no effect.
+
+It sends an answer, a permission decision (`once` or `reject`) and a dismissal. An
+instance is one process of the service. These facts prove an outcome:
+
+- **Question:** OpenCode keeps the form with the answer that won. The adapter compares it
+  with the claimed answer. OpenCode reports a dismissal and a native cancellation in the
+  same way, so after a claimed dismissal both count as `same`.
+- **Permission:** OpenCode takes only the first decision and then forgets the request. If
+  it accepts the reply, that proves the winner within the same call. Otherwise the tool
+  call decides: a completed call proves `once`, and a refused one proves `reject`. This
+  proves the effect, not whose reply caused it.
+
+A forgotten permission request does not name its tool call. The adapter finds the call
+again by its input. Several calls with the same input prove a decision only if they agree.
+
+Limits:
+
+- OpenCode writes a refusal down only after the whole step. If the answer to a permission
+  reply was lost, its outcome stays unknown until then.
+- A restart of OpenCode ends every wait. The adapter cannot restore it.
+- Only the host can show a form that the question tool did not open, a field that is
+  neither text nor a list of texts, a choice whose value differs from its label and a
+  permission request without a tool call in the history.
+- The requests of child sessions are neither listed nor counted.
+- A forked session is refused, because its history began elsewhere.
+
+See the [adapter tests](opencode-decisions.test.ts).
+
+### Saved grants
+
+A saved grant of OpenCode lets a tool run without a request, so nobody would be asked.
+With `decisions: true` the adapter therefore reads the saved grants of the project before
+it creates a session. It returns `Denied` if there is one, or if the list does not prove
+that there is none. This happens before the reservation, so the same operation can start
+once the grant is removed.
+
+The grants are read only at this moment. If somebody saves one later, its tool runs
+without a request. Without `decisions: true` no grants are read.
+
+### Decisions in Orca
+
+The [adapter](orca-decisions.ts) reaches the questions of one supervised worker. No
+product route uses it. Only tests do, and each [live test](../local-orca.test.ts) starts
+one real worker.
+
+- It sends only an answer: one text, which must be one of the options if there are any.
+  Orca itself would take any text. A dismissal and a permission are not supported.
+- It reads with `check --peek`, so the messages stay unread for the coordinator. A question
+  is open only while the worker can take an answer.
+- Orca records an accepted reply under its retry ID. `request-show` with the state
+  `completed` proves `same`. The state `absent` proves nothing.
+- Orca does not record a refusal. `answer_conflict` proves `other`, and
+  `dispatch_inactive` proves `gone`. Only the adapter that sent the reply remembers them.
+- An escalation of the worker is no question, so it is not listed. A reply to it in Orca
+  approves nothing in Tessera.
+
+See the [adapter tests](orca-decisions.test.ts) with recorded answers.
+
 ## Restricted OpenCode stages
 
 A stage can require restrictions that the native settings of OpenCode cannot

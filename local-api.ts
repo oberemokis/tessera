@@ -1,6 +1,9 @@
 import { Cause, Data, Effect, Layer, Option, type Result, Schema as S, Struct } from "effect";
 import { SqlClient } from "effect/sql";
 import type {
+  Answer,
+  AnswerFailure,
+  AnswerReceipt,
   Artifact,
   CiReceipt,
   CiSelection,
@@ -45,6 +48,7 @@ import {
   type SessionAccess,
 } from "./local-access.ts";
 import { previewWorkflow, readWorkflows, startWorkflow } from "./local-ci.ts";
+import { answerPending, listPending } from "./local-decisions.ts";
 import { progressSource } from "./local-progress.ts";
 import { plan, planIssue, publicSettings, type ShownIssue, status } from "./local-views.ts";
 import { detectInputType, type InputProblem, inspectInput } from "./memory/input-file.ts";
@@ -69,6 +73,7 @@ import {
   auditCommandGrant,
   auditInputImport,
   auditRead,
+  denyAnswer,
   denyCiStart,
   denyCommand,
   type Previous,
@@ -333,6 +338,71 @@ function submitCiStart(
       // Losing access must hide a failure as well, because it also tells about the execution.
       if (!isPermitted()) {
         return yield* refuseCiStart(access, input);
+      }
+
+      return yield* Effect.fromResult(result);
+    },
+  );
+}
+
+/** Give a caller without access the same answer as for an execution that does not exist. */
+function hideDenial(failure: Failure): Failure {
+  return failure._tag === "Denied" ? missing : failure;
+}
+
+/** Record that a session may not reply or see its receipt, then hide that the decision exists. */
+function refuseAnswer({ session }: SessionAccess, { requestId }: typeof Answer.Type): Load<never> {
+  return denyAnswer(session, requestId, "forbidden").pipe(
+    Effect.mapError(serviceFailure),
+    Effect.andThen(Effect.fail(missing)),
+  );
+}
+
+/** Ask for a grant of either kind. Only the stored decision tells which one the reply needs. */
+function mayAnswer(access: SessionAccess, input: typeof Answer.Type) {
+  const target = {
+    ...executionKey(input),
+    decisionId: input.decisionId,
+  };
+
+  const mayAnswerQuestion = access.canRead({
+    operation: "answerQuestion",
+    input: target,
+  });
+
+  const mayAnswerPermission = access.canRead({
+    operation: "answerPermission",
+    input: target,
+  });
+
+  return mayAnswerQuestion || mayAnswerPermission;
+}
+
+/** Reply on the caller's connection, and fail with the reason if the reply was not sent. */
+type AnswerWork = Effect.Effect<typeof AnswerReceipt.Type, AnswerFailure, SqlClient.SqlClient>;
+
+/**
+ * Reply to a native request under a grant that is current before and after the work. A grant that
+ * ends in between hides the receipt, but a sent reply stays and the same request returns it later.
+ */
+function submitAnswer(access: SessionAccess, input: typeof Answer.Type): AnswerWork {
+  return Effect.gen(
+    /** Check, reply and check again. */
+    function* answerBetweenChecks() {
+      if (!mayAnswer(access, input)) {
+        return yield* refuseAnswer(access, input);
+      }
+
+      const result = yield* Effect.result(answerPending(access.session, input));
+
+      // The work itself checks the grant for the kind of the stored request.
+      const isDenied = result._tag === "Failure" && result.failure._tag === "Denied";
+
+      // Losing access must hide a failure as well, because it also tells about the decision.
+      const isHidden = isDenied || !mayAnswer(access, input);
+
+      if (isHidden) {
+        return yield* refuseAnswer(access, input);
       }
 
       return yield* Effect.fromResult(result);
@@ -2232,6 +2302,23 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     );
   }
 
+  /** List the native requests of an execution. A hidden execution looks like an unknown one. */
+  function pending(key: Key) {
+    const load = listPending(session, key);
+
+    const query: Query = {
+      operation: "pending",
+      input: key,
+    };
+
+    return provide(read(access, query, load).pipe(Effect.mapError(hideDenial)));
+  }
+
+  /** Reply to one native request. It is no read, so it has audit entries of its own. */
+  function answer(input: typeof Answer.Type) {
+    return provide(submitAnswer(access, input));
+  }
+
   /** Import one file for later starts. It is no read, so it has audit entries of its own. */
   function importInput(input: InputFile) {
     return provide(submitImport(access, input));
@@ -2271,6 +2358,8 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     ciPreview,
     ciStart,
     ciState,
+    pending,
+    answer,
     importInput,
     artifact,
   });

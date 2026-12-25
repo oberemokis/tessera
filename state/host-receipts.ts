@@ -61,7 +61,9 @@ export type ReceiptLog<A> = {
 };
 
 /** Commit a step on its own. A caller's transaction and a restored copy both block it. */
-const commitStep = Effect.fn(function* <A, E>(step: Effect.Effect<A, E, SqlClient.SqlClient>) {
+export const commitStep = Effect.fn(function* <A, E>(
+  step: Effect.Effect<A, E, SqlClient.SqlClient>,
+) {
   const sql = yield* recoveryClient;
 
   return yield* sql.withTransaction(Effect.andThen(requireDatabase("live"), step));

@@ -11,6 +11,7 @@ import { expect, test } from "vitest";
 import { childExit, type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { fixture } from "./api/local-fixture.ts";
 import { serveLocal } from "./api/local-server.ts";
+import type { Field, Reply, Shown } from "./core/decision.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
 import { launchArguments } from "./launch.ts";
@@ -20,11 +21,30 @@ import {
   listen,
   owner,
   approverSession,
+  sessionGrant,
   setup,
   start,
 } from "./local-api-fixture.ts";
+import {
+  askColour,
+  askPush,
+  colourQuestion,
+  dismiss,
+  key,
+  once,
+  openWorld,
+  pendingOf,
+  pushPermission,
+  receiptOf,
+  red,
+  type Seen,
+  storedStates,
+  type World,
+} from "./local-decisions-fixture.ts";
+import { listPending } from "./local-decisions.ts";
 import { issueServers } from "./memory/repository-issue-fixture.ts";
 import { issueSource } from "./memory/repository-issue.ts";
+import type { SentReply } from "./runtime/decisions.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 
@@ -1237,6 +1257,503 @@ postgresSuite(
         return check(verifyIssueCommands);
       },
       20000,
+    );
+  },
+);
+
+/** Open a run that waits in its native session and serve it to the CLI of its first client. */
+const openTerminal = Effect.gen(
+  /** Start the run, then listen with the session of the first client. */
+  function* openDecisionTerminal() {
+    const world = yield* openWorld;
+
+    const { server } = yield* listen(world.first);
+
+    return {
+      ...world,
+      server,
+    };
+  },
+);
+
+const listing = ["decision", "list", ...execution];
+
+/** Name the reply command for one seen decision, without the reply itself. */
+function answerCommand(
+  { decisionId }: Pick<Seen, "decisionId">,
+  requestId: string,
+  executionId: string = start.executionId,
+) {
+  return [
+    "decision",
+    "answer",
+    ...run,
+    "--execution",
+    executionId,
+    "--decision",
+    decisionId,
+    "--request",
+    requestId,
+  ];
+}
+
+/** Build a whole reply command, which carries the digest that the client has seen. */
+function answering(
+  seen: Pick<
+    Seen,
+    /** Name the decision. */
+    | "decisionId"
+    /** Name the content that the client has read. */
+    | "seen"
+  >,
+  requestId: string,
+  flags: readonly string[],
+  executionId: string = start.executionId,
+) {
+  return [...answerCommand(seen, requestId, executionId), "--seen", seen.seen, ...flags];
+}
+
+/** Read the reply of one native send. */
+function replyOf({ reply }: SentReply) {
+  return reply;
+}
+
+/** The native side took exactly these replies, in this order. */
+function expectSent(observed: readonly SentReply[], replies: readonly Reply[]) {
+  expect(observed.map(replyOf)).toEqual(replies);
+}
+
+/** The stored decisions have exactly these states. */
+function expectStates(observed: readonly string[], states: readonly string[]) {
+  expect(observed).toEqual(states);
+}
+
+/** The command printed this value. */
+function expectPrinted(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Copy a value as a client reads it from one line of JSON. */
+function asJson(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/** List through the CLI, answer the colour question and repeat the same command. */
+const verifyListAndAnswer = Effect.gen(
+  /** The CLI shows the view of the client, and a repeat returns the first receipt. */
+  function* listThenAnswerTwice() {
+    const world = yield* openTerminal;
+
+    askColour(world);
+
+    const listed = yield* invoke(world.server, listing);
+
+    expectPrinted(listed, asJson(yield* listPending(world.first, key)));
+
+    const waiting = yield* pendingOf(world.first);
+
+    const args = answering(waiting, "REQUEST-colour", ["--value", "colour=red"]);
+
+    const answered = yield* invoke(world.server, args);
+
+    const repeated = yield* invoke(world.server, args);
+
+    expectPrinted(answered, receiptOf(waiting.decisionId, "REQUEST-colour", red));
+
+    expectPrinted(repeated, answered);
+
+    expectSent(world.controlled.sent(), [red]);
+  },
+);
+
+/** Describe a flag that is a whole reply of its own. */
+type FlagRow = {
+  /** Name the flag. */
+  readonly flag: string;
+
+  /** Open the native request that takes this reply. */
+  readonly ask: (world: World) => unknown;
+
+  /** Describe what the request shows, so that its decision can be picked. */
+  readonly shown: Shown;
+
+  /** Supply the reply that the native side must receive. */
+  readonly reply: Reply;
+};
+
+const flagRows: readonly FlagRow[] = [
+  {
+    flag: "--allow-once",
+    ask: askPush,
+    shown: pushPermission,
+    reply: once,
+  },
+  {
+    flag: "--reject",
+    ask: askPush,
+    shown: pushPermission,
+    reply: {
+      kind: "permission",
+      decision: "reject",
+    },
+  },
+  {
+    flag: "--dismiss",
+    ask: askColour,
+    shown: colourQuestion,
+    reply: dismiss,
+  },
+];
+
+/** Answer one request with a single flag. */
+const verifyFlag = Effect.fn(
+  /** The flag alone names the kind and the content of the reply. */
+  function* sendFlag({ flag, ask, shown, reply }: FlagRow) {
+    const world = yield* openTerminal;
+
+    ask(world);
+
+    const waiting = yield* pendingOf(world.first, shown);
+
+    const printed = yield* invoke(world.server, answering(waiting, "REQUEST-flag", [flag]));
+
+    expectPrinted(printed, receiptOf(waiting.decisionId, "REQUEST-flag", reply));
+
+    expectSent(world.controlled.sent(), [reply]);
+  },
+);
+
+/** Send two entries for a field that takes one choice. */
+const verifyEntriesOfSingleField = Effect.gen(
+  /** The server judges the list against the request and refuses it without effect. */
+  function* refuseList() {
+    const world = yield* openTerminal;
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    const flags = ["--item", "colour=red", "--item", "colour=blue"];
+
+    yield* invoke(world.server, answering(waiting, "REQUEST-list", flags), 5, "invalid");
+
+    expectSent(world.controlled.sent(), []);
+
+    expectStates(yield* storedStates, ["pending"]);
+  },
+);
+
+/** Ask a question with these fields, then answer it with these flags through the CLI. */
+const answerOwnQuestion = Effect.fn(
+  /** Return what the native side received. */
+  function* askThenAnswer(fields: readonly [Field, ...Field[]], flags: readonly string[]) {
+    const world = yield* openTerminal;
+
+    const shown: Shown = {
+      kind: "question",
+      title: "Tell more.",
+      fields,
+    };
+
+    world.controlled.ask({
+      source: "opencode",
+      session: "native-session",
+      request: "question-own",
+      shown,
+    });
+
+    const waiting = yield* pendingOf(world.first, shown);
+
+    yield* invoke(world.server, answering(waiting, "REQUEST-own", flags));
+
+    return world.controlled.sent();
+  },
+);
+
+/** Name a field that takes any text. */
+function freeField(key: string, many: boolean): Field {
+  return {
+    key,
+    label: key,
+    choices: [],
+    freeText: true,
+    many,
+  };
+}
+
+/** Send a text that holds the separator, quotes and a line end. */
+const verifyExactText = Effect.gen(
+  /** Only the first `=` separates the key, and nothing of the text is changed. */
+  function* keepText() {
+    const text = "a=b \"double\" 'single'\n  second line ";
+
+    const sent = yield* answerOwnQuestion([freeField("note", false)], ["--value", `note=${text}`]);
+
+    expectSent(sent, [
+      {
+        kind: "answer",
+        values: {
+          note: text,
+        },
+      },
+    ]);
+  },
+);
+
+/** Describe the list flags of one reply and what they stand for. */
+type ItemRow = {
+  /** Name the situation. */
+  readonly name: string;
+
+  /** Supply the flags of the reply. */
+  readonly flags: readonly string[];
+
+  /** Supply the values that the native side must receive. */
+  readonly values: Readonly<Record<string, string | readonly string[]>>;
+};
+
+const itemRows: readonly ItemRow[] = [
+  {
+    name: "one entry",
+    flags: ["--item", "size=S", "--value", "note=soon"],
+    values: {
+      size: ["S"],
+      note: "soon",
+    },
+  },
+  {
+    name: "two entries",
+    flags: ["--item", "size=S", "--value", "note=soon", "--item", "size=M"],
+    values: {
+      size: ["S", "M"],
+      note: "soon",
+    },
+  },
+];
+
+/** Send list entries beside a single text. */
+const verifyItems = Effect.fn(
+  /** Each entry of one key joins its list in order, also a list of one. */
+  function* sendItems({ flags, values }: ItemRow) {
+    const sent = yield* answerOwnQuestion(
+      [freeField("size", true), freeField("note", false)],
+      flags,
+    );
+
+    expectSent(sent, [
+      {
+        kind: "answer",
+        values,
+      },
+    ]);
+  },
+);
+
+/** List the reply flags that name no single reply. */
+const wrongReplies: readonly (readonly string[])[] = [
+  [],
+  ["--value", "colour=red", "--dismiss"],
+  ["--allow-once", "--reject"],
+  ["--value", "colour"],
+  ["--value", "=red"],
+  ["--value", "colour=red", "--value", "colour=blue"],
+  ["--value", "colour=red", "--item", "colour=blue"],
+  ["--value", "colour=red", "--allow-always"],
+];
+
+/** Make wrong calls, then one sound call for the same decision. */
+const verifyWrongCalls = Effect.gen(
+  /** A wrong call ends before it can claim the decision, so the sound one is still accepted. */
+  function* refuseWrongCalls() {
+    const world = yield* openTerminal;
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    for (const flags of wrongReplies) {
+      yield* invoke(world.server, answering(waiting, "REQUEST-wrong", flags), 2, "invalid");
+    }
+
+    const unseen = [...answerCommand(waiting, "REQUEST-wrong"), "--value", "colour=red"];
+
+    yield* invoke(world.server, unseen, 2, "invalid");
+
+    expectSent(world.controlled.sent(), []);
+
+    expectStates(yield* storedStates, ["pending"]);
+
+    const sound = answering(waiting, "REQUEST-wrong", ["--value", "colour=red"]);
+
+    const printed = yield* invoke(world.server, sound);
+
+    expectPrinted(printed, receiptOf(waiting.decisionId, "REQUEST-wrong", red));
+  },
+);
+
+/** Run a command to its end and collect everything that it printed. */
+const ending = Effect.fn(
+  /** Read standard output before the exit. */
+  function* runToEnd(server: Connection, args: string[]) {
+    const child = yield* terminal(server, args);
+
+    const output = yield* child.remaining;
+
+    return {
+      output,
+      ...(yield* child.exit),
+    };
+  },
+);
+
+/** How every command about an execution that the caller cannot see ends. */
+const unseenEnding = {
+  output: [],
+  code: 4,
+  signal: null,
+  stderr: '{"error":"missing"}\n',
+};
+
+/** The hidden and the unknown execution end alike, without a word about the question. */
+function expectSameEnding(observed: object) {
+  expect(observed).toStrictEqual({
+    hiddenList: unseenEnding,
+    unknownList: unseenEnding,
+    hiddenAnswer: unseenEnding,
+    unknownAnswer: unseenEnding,
+  });
+}
+
+/** Withdraw the grant, then compare the real execution with one that does not exist. */
+const verifyHiddenExecution = Effect.gen(
+  /** A caller without access learns nothing, also not that the decision exists. */
+  function* hideExecution() {
+    const world = yield* openWorld;
+
+    const grant = sessionGrant();
+
+    const { server } = yield* listen({
+      ...world.first,
+      allow: grant.allow,
+    });
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    grant.revoke();
+
+    const unknown = "EXEC-unknown";
+
+    const flags = ["--value", "colour=red"];
+
+    const hiddenList = yield* ending(server, listing);
+
+    const unknownList = yield* ending(server, ["decision", "list", ...run, "--execution", unknown]);
+
+    const hiddenAnswer = yield* ending(server, answering(waiting, "REQUEST-hidden", flags));
+
+    const unknownAnswer = yield* ending(
+      server,
+      answering(waiting, "REQUEST-unknown", flags, unknown),
+    );
+
+    expectSameEnding({
+      hiddenList,
+      unknownList,
+      hiddenAnswer,
+      unknownAnswer,
+    });
+
+    expectSent(world.controlled.sent(), []);
+
+    expectStates(yield* storedStates, ["pending"]);
+  },
+);
+
+postgresSuite(
+  "pending decisions in the terminal",
+  /** Read and answer native requests through the real CLI against PostgreSQL. */
+  function exerciseDecisionCommands({ database }) {
+    /** Run one scoped scenario on the database. */
+    function check<E>(
+      program: Effect.Effect<
+        void,
+        E,
+        /** The database runtime supplies a SQL client. */
+        | SqlClient.SqlClient
+        /** The scope releases the server and the CLI processes. */
+        | Scope.Scope
+      >,
+    ) {
+      return database().runPromise(Effect.scoped(program));
+    }
+
+    test(
+      "list the pending view and answer a question once",
+      /** The same command again prints the same receipt and sends nothing. */
+      function listAndAnswer() {
+        return check(verifyListAndAnswer);
+      },
+      30000,
+    );
+
+    test.for(flagRows)(
+      "send the reply that $flag names",
+      {
+        timeout: 30000,
+      },
+      /** Each flag without a value is one kind of reply. */
+      function sendNamedReply(row) {
+        return check(verifyFlag(row));
+      },
+    );
+
+    test(
+      "refuse two entries for a field that takes one choice",
+      /** The refusal of the server ends with code 5 and leaves the decision pending. */
+      function refuseEntries() {
+        return check(verifyEntriesOfSingleField);
+      },
+      30000,
+    );
+
+    test(
+      "send a text with separators, quotes and a line end unchanged",
+      /** The native side receives exactly the text of the argument. */
+      function sendExactText() {
+        return check(verifyExactText);
+      },
+      30000,
+    );
+
+    test.for(itemRows)(
+      "send list entries as a list with $name",
+      {
+        timeout: 30000,
+      },
+      /** A list flag makes a list, also for one entry. */
+      function sendList(row) {
+        return check(verifyItems(row));
+      },
+    );
+
+    test(
+      "refuse a call that names no single reply before a request",
+      /** No wrong call claims the decision or reaches the native side. */
+      function refuseWrongForms() {
+        return check(verifyWrongCalls);
+      },
+      60000,
+    );
+
+    test(
+      "end alike for a hidden and an unknown execution",
+      /** Lost access prints no question, choice or identifier. */
+      function hideAfterRevoke() {
+        return check(verifyHiddenExecution);
+      },
+      30000,
     );
   },
 );

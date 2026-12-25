@@ -19,6 +19,7 @@
     },
     "commands": "Authorize before lookup or replay. Scope request IDs to actor and project. Store the command identity, payload digest and result with the transition. An identical retry returns the original receipt even after the version advances. Reject key reuse with different input. Distinct commands compete on expected version.",
     "approval": "Bind a decision to one pending request, authorized actor, action, input digest, candidate or plan, target and applicable policy. Consume once. Recheck validity at dispatch; changed scope, expiry or revocation requires a new decision.",
+    "nativeDecisions": "A question or a permission request that a native session holds open is no approval of Tessera and consumes none. Show the wait only in the list of pending decisions of its execution (platform.api /design/decisions). Execution status, progress events and snapshots stay unchanged. Save a reply as a claim before it is sent. Record as its outcome only what the native side proves, and keep the state uncertain without a proof.",
     "candidateStates": {
       "execution": [
         "pending",
@@ -106,6 +107,7 @@
       "Checkpoint at boundaries, before corrections and on pause. Link workflow position, Git snapshot, context, decisions, configuration and evaluation artifacts.",
       "On restart acquire ownership, inspect the actual tree, compare the snapshot, locate active sessions and reconcile pending operations.",
       "Resume observation of live work. Validate known results. Restore a missing tree only from a sufficient snapshot. Block unresolved effects for a decision.",
+      "After a reconnect read the pending native decisions again. Look up a claimed reply before it is sent again, and send it only if the request is still open in the native process that opened it. If that process has ended, report the wait as lost, or as uncertain after a claim.",
       "Assign one retry owner and shared limit. DBOS step recovery, Effect interruption and domain transactions are distinct. Verify their interaction experimentally."
     ]
   },
@@ -120,7 +122,9 @@
     "Duplicate or out-of-order observations do not regress state.",
     "Prior acceptance cannot cover a changed candidate. A cancelled session must be confirmed before cleanup.",
     "Completed statuses remain locally queryable after worktree cleanup without modifying tracked specifications.",
-    "Cancel an attempt while its native work runs and lose the reply to a stop request. Keep the cancellation, and report the attempt as cancelled only after every end is proven, even if a unit succeeds late."
+    "Cancel an attempt while its native work runs and lose the reply to a stop request. Keep the cancellation, and report the attempt as cancelled only after every end is proven, even if a unit succeeds late.",
+    "End the process after a reply to a native request was claimed and before it is sent. The repeat of the same actor sends the saved reply once. After a restart of the native side it sends nothing and reports uncertain.",
+    "Answer a native question and permit a native tool call. The stored approvals of the run stay the same, and no second prompt is sent."
   ],
   "openQuestions": [
     "Are local files read projections only or must an export support migration to a fresh database and machine? A projection alone cannot recover Git objects, DBOS history or external sessions.",

@@ -8,6 +8,9 @@ const commands = {
   plan: "Read the frozen plan and approval ticket.",
   decide: "Approve or reject a digest at the expected version with a new request ID.",
   evidence: "Read authorized evidence by owner and digest.",
+  pending: "List the questions and permission requests that wait in a run and execution.",
+  answer:
+    "Reply to one pending decision with its seen digest and a request ID. Repeat the same input to recover.",
 };
 
 const unavailable = {
@@ -185,7 +188,7 @@ async function invoke(
 
 /** Register Tessera commands and return controls for removing them. */
 function register(ctx: Plugin.Context, bridge: Bridge) {
-  /** Add all six Tessera commands with descriptions and session-specific actions. */
+  /** Add all eight Tessera commands with descriptions and session-specific actions. */
   function addTesseraCommands(editor: CommandEditor) {
     for (const [command, description] of Object.entries(commands)) {
       editor.add({

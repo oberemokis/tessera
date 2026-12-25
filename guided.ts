@@ -55,10 +55,11 @@ import {
   type BindingRequest,
   type Executor,
   type Named,
+  type Place,
   type Registration,
   type Registry,
 } from "./runtime/adapters.ts";
-import { RuntimeFailure } from "./runtime/runtime.ts";
+import { RuntimeFailure, type Target } from "./runtime/runtime.ts";
 import { readArtifact, requireReadable, type Reference } from "./state/postgres-artifacts.ts";
 import { denyHandoff } from "./state/postgres-commands.ts";
 import {
@@ -1213,6 +1214,69 @@ const requireOriginalOperation = Effect.fn(function* (
   }
 });
 
+/** Name the checkout of a lease as an executor expects it. */
+function placeOf({ path, identity }: Lease): Place {
+  return {
+    directory: path,
+    workspace: identity,
+  };
+}
+
+/** Everything that leads to the native requests of one session. It grants no access to them. */
+export type DecisionTarget = {
+  /** Receive the executor that the run was approved with. It may offer no decisions. */
+  readonly executor: Registration<Executor>;
+
+  /** Receive the operation that opened the session. */
+  readonly target: Target;
+
+  /** Receive the checkout in which the session works. */
+  readonly place: Place;
+
+  /** Receive the native session. */
+  readonly session: string;
+
+  /** Receive the operation that the run was granted. */
+  readonly grant: Work["grant"];
+
+  /** Receive the digest of the plan that the run works under. */
+  readonly planDigest: Ticket["digest"];
+};
+
+/**
+ * Find the session whose native requests a client may see. Nothing is started, and the run stays as
+ * it is. A run that is being stopped still has its session, so the caller must check the phase
+ * before it sends a reply. A damaged run fails with the decoding error of its target.
+ * @param host Host whose registered executors are searched.
+ * @param run Run as it was loaded. The caller has checked the access to it.
+ * @returns The target, or nothing without a session or without the unchanged executor.
+ */
+export const decisionTarget = Effect.fn(function* (host: GuidedHost, run: Run) {
+  const { definition, progress, ticket } = run;
+
+  // A finished run keeps no session either, so this covers every phase that has nothing to ask.
+  if (!("session" in progress)) {
+    return undefined;
+  }
+
+  const recalled = Result.getOrNull(recallExecutor(host, definition));
+
+  if (!recalled) {
+    return undefined;
+  }
+
+  const found: DecisionTarget = {
+    executor: recalled.executor,
+    target: yield* targetFor(run, progress),
+    place: placeOf(restoreLease(definition, progress.lease)),
+    session: progress.session,
+    grant: progress.grant,
+    planDigest: ticket.digest,
+  };
+
+  return found;
+});
+
 /** Advance runtime work in the active checkout with policy capabilities and guarded submissions. */
 const runSession = Effect.fn(function* (
   host: GuidedHost,
@@ -1236,14 +1300,9 @@ const runSession = Effect.fn(function* (
 
   const sql = yield* SqlClient.SqlClient;
 
-  const place = {
-    directory: lease.path,
-    workspace: lease.identity,
-  };
-
   const permit = submissionGuard(host, run, lease, revision, sql);
 
-  const layer = executor.implementation.bind(place, permit);
+  const layer = executor.implementation.bind(placeOf(lease), permit);
 
   /** Authority, access and policy are still those that this step was admitted with. */
   function isCurrent() {

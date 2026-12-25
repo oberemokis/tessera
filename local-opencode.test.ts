@@ -4,6 +4,7 @@ import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
 import { openCode } from "./api/opencode-fixture.ts";
 import type { Receipt } from "./api/operations.ts";
+import type { Reply } from "./core/decision.ts";
 import type { Ticket } from "./core/guided.ts";
 import {
   control,
@@ -11,9 +12,24 @@ import {
   listen,
   owner,
   approverSession,
+  sessionGrant,
   setup,
   start,
 } from "./local-api-fixture.ts";
+import {
+  askColour,
+  blue,
+  colourQuestion,
+  key,
+  openWorld,
+  pendingOf,
+  receiptOf,
+  red,
+  type Seen,
+  storedStates,
+} from "./local-decisions-fixture.ts";
+import { listPending } from "./local-decisions.ts";
+import type { SentReply } from "./runtime/decisions.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 
@@ -838,6 +854,398 @@ postgresSuite(
         return check(verifyApproval);
       },
       45000,
+    );
+  },
+);
+
+/** Open a run that waits in its native session and connect OpenCode as its first client. */
+const openPlugin = Effect.gen(
+  /** Start the run, listen with the first client and start the plugin host. */
+  function* openDecisionPlugin() {
+    const world = yield* openWorld;
+
+    const { server } = yield* listen(world.first);
+
+    const plugin = yield* openCode(server, owner);
+
+    return {
+      ...world,
+      server,
+      plugin,
+    };
+  },
+);
+
+/** Write the input of one reply command for a seen decision. */
+function replyInput(
+  { decisionId, seen }: Pick<Seen, "decisionId" | "seen">,
+  requestId: string,
+  reply: Reply,
+) {
+  return {
+    ...target,
+    decisionId,
+    requestId,
+    seen,
+    reply,
+  };
+}
+
+/** Read the reply of one native send. */
+function replyOf({ reply }: SentReply) {
+  return reply;
+}
+
+/** The native side took exactly these replies, in this order. */
+function expectSent(observed: readonly SentReply[], replies: readonly Reply[]) {
+  expect(observed.map(replyOf)).toEqual(replies);
+}
+
+/** The stored decisions have exactly these states. */
+function expectStates(observed: readonly string[], states: readonly string[]) {
+  expect(observed).toEqual(states);
+}
+
+/** Copy a value as a client reads it from one line of JSON. */
+function asJson(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/** The plugin shows the same view as the server builds, with all that a person decides by. */
+function expectWaitingQuestion(observed: unknown, view: unknown) {
+  expect(observed).toEqual(view);
+
+  expect(observed).toMatchObject({
+    decisions: [
+      {
+        source: "opencode",
+        kind: "question",
+        consequence: "The session continues with this answer.",
+        shown: colourQuestion,
+        deadline: expect.anything(),
+      },
+    ],
+  });
+}
+
+/** The plugin replied with this value. */
+function expectPluginReply(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Read the view through the plugin and answer its question. */
+const verifyPluginAnswer = Effect.gen(
+  /** The two commands show the question and send its answer once. */
+  function* listAndAnswer() {
+    const world = yield* openPlugin;
+
+    askColour(world);
+
+    const listed = yield* world.plugin.call("pending", target);
+
+    expectWaitingQuestion(listed, asJson(yield* listPending(world.first, key)));
+
+    const waiting = yield* pendingOf(world.first);
+
+    const answered = yield* world.plugin.call("answer", replyInput(waiting, "REQUEST-colour", red));
+
+    expectPluginReply(answered, receiptOf(waiting.decisionId, "REQUEST-colour", red));
+
+    expectSent(world.controlled.sent(), [red]);
+  },
+);
+
+/** List the inputs of the answer command that are no structured reply of this session. */
+function wrongInputs(waiting: Pick<Seen, "decisionId" | "seen">) {
+  const sound = replyInput(waiting, "REQUEST-wrong", red);
+
+  return [
+    "red please",
+    '"red"',
+    Struct.omit(sound, ["seen"]),
+    {
+      ...sound,
+      projectId: key.projectId,
+    },
+    {
+      ...sound,
+      reply: {
+        kind: "always",
+      },
+    },
+  ];
+}
+
+/** Give the answer command free text and wrong JSON, then one sound input. */
+const verifyWrongInputs = Effect.gen(
+  /** No text is read as a reply, so only the structured input sends one. */
+  function* refuseWrongInputs() {
+    const world = yield* openPlugin;
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    for (const input of wrongInputs(waiting)) {
+      expectPluginReply(yield* world.plugin.call("answer", input), {
+        error: "invalid",
+      });
+    }
+
+    expectSent(world.controlled.sent(), []);
+
+    expectStates(yield* storedStates, ["pending"]);
+
+    const sound = replyInput(waiting, "REQUEST-wrong", red);
+
+    expectPluginReply(
+      yield* world.plugin.call("answer", sound),
+      receiptOf(waiting.decisionId, "REQUEST-wrong", red),
+    );
+  },
+);
+
+/** Run the answer command of the CLI to its end and collect what it printed. */
+const answerInTerminal = Effect.fn(
+  /** Either standard output holds a receipt or standard error holds the refusal. */
+  function* runAnswer(server: Connection, { decisionId, seen }: Pick<Seen, "decisionId" | "seen">) {
+    const child = yield* terminal(server, [
+      "decision",
+      "answer",
+      "--project",
+      key.projectId,
+      "--run",
+      key.runId,
+      "--execution",
+      key.executionId,
+      "--decision",
+      decisionId,
+      "--request",
+      "REQUEST-cli",
+      "--seen",
+      seen,
+      "--value",
+      "colour=red",
+    ]);
+
+    const output = yield* child.remaining;
+
+    return {
+      output,
+      ...(yield* child.exit),
+    };
+  },
+);
+
+/** Everything that the CLI left after its answer command. */
+type TerminalEnding = Effect.Success<ReturnType<typeof answerInTerminal>>;
+
+/** Read what the CLI printed in the shape of a plugin reply. */
+function terminalReply({ code, output, stderr }: TerminalEnding): unknown {
+  return JSON.parse(code === 0 ? output.join("\n") : stderr);
+}
+
+/** One client got the receipt of the only native reply, and the other one learned `settled`. */
+function expectOneWinner(
+  ending: TerminalEnding,
+  plugin: unknown,
+  sent: readonly SentReply[],
+  decisionId: string,
+) {
+  const isTerminalWinner = ending.code === 0;
+
+  const settled = {
+    error: "settled",
+  };
+
+  const expected = isTerminalWinner
+    ? {
+        terminal: receiptOf(decisionId, "REQUEST-cli", red),
+        plugin: settled,
+      }
+    : {
+        terminal: settled,
+        plugin: receiptOf(decisionId, "REQUEST-plugin", blue),
+      };
+
+  expect(ending.code).toBe(isTerminalWinner ? 0 : 5);
+
+  expect({
+    terminal: terminalReply(ending),
+    plugin,
+  }).toEqual(expected);
+
+  expectSent(sent, [isTerminalWinner ? red : blue]);
+}
+
+/** Both clients list the one decision as applied. */
+function expectAppliedForBoth(terminalView: unknown, pluginView: unknown) {
+  const applied = {
+    decisions: [
+      {
+        state: "applied",
+      },
+    ],
+  };
+
+  expect(terminalView).toMatchObject(applied);
+
+  expect(pluginView).toMatchObject(applied);
+}
+
+/** Answer one question from the CLI of one actor and the plugin of another at the same time. */
+const verifyRace = Effect.gen(
+  /** Each client has its own session and credential, and only one reply wins. */
+  function* answerAtOnce() {
+    const world = yield* openWorld;
+
+    const first = yield* listen(world.first);
+
+    const second = yield* listen(world.second);
+
+    const plugin = yield* openCode(second.server, {
+      ...owner,
+      actorId: initial.approverId,
+    });
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    const [ending, replied] = yield* Effect.all(
+      [
+        answerInTerminal(first.server, waiting),
+        plugin.call("answer", replyInput(waiting, "REQUEST-plugin", blue)),
+      ],
+      {
+        concurrency: "unbounded",
+      },
+    );
+
+    expectOneWinner(ending, replied, world.controlled.sent(), waiting.decisionId);
+
+    const listing = yield* terminal(first.server, [
+      "decision",
+      "list",
+      "--project",
+      key.projectId,
+      "--run",
+      key.runId,
+      "--execution",
+      key.executionId,
+    ]);
+
+    expectAppliedForBoth(yield* listing.next, yield* plugin.call("pending", target));
+  },
+);
+
+/** A hidden execution and an unknown one give the same reply, which names nothing. */
+function expectMissingForAll(observed: readonly unknown[]) {
+  const missing = {
+    error: "missing",
+  };
+
+  expect(observed).toStrictEqual([missing, missing, missing, missing]);
+}
+
+/** Withdraw the grant, then compare the real execution with one that does not exist. */
+const verifyPluginRevoke = Effect.gen(
+  /** A caller without access learns nothing, also not that the decision exists. */
+  function* hideFromPlugin() {
+    const world = yield* openWorld;
+
+    const grant = sessionGrant();
+
+    const { server } = yield* listen({
+      ...world.first,
+      allow: grant.allow,
+    });
+
+    const plugin = yield* openCode(server, owner);
+
+    askColour(world);
+
+    const waiting = yield* pendingOf(world.first);
+
+    grant.revoke();
+
+    const unknown = {
+      ...target,
+      executionId: "EXEC-unknown",
+    };
+
+    const reply = replyInput(waiting, "REQUEST-hidden", red);
+
+    const replies = [
+      yield* plugin.call("pending", target),
+      yield* plugin.call("pending", unknown),
+      yield* plugin.call("answer", reply),
+      yield* plugin.call("answer", {
+        ...reply,
+        ...unknown,
+      }),
+    ];
+
+    expectMissingForAll(replies);
+
+    expectSent(world.controlled.sent(), []);
+
+    expectStates(yield* storedStates, ["pending"]);
+  },
+);
+
+postgresSuite(
+  "pending decisions in the plugin",
+  /** Read and answer native requests through the real OpenCode plugin against PostgreSQL. */
+  function exercisePluginDecisions({ database }) {
+    /** Run one scoped scenario on the database. */
+    function check<E>(
+      program: Effect.Effect<
+        void,
+        E,
+        /** The database runtime supplies a SQL client. */
+        | SqlClient.SqlClient
+        /** The scope releases the server, the plugin host and the CLI processes. */
+        | Scope.Scope
+      >,
+    ) {
+      return database().runPromise(Effect.scoped(program));
+    }
+
+    test(
+      "show the pending question and answer it once",
+      /** The plugin prints the view and the receipt. */
+      function showAndAnswer() {
+        return check(verifyPluginAnswer);
+      },
+      30000,
+    );
+
+    test(
+      "send nothing for free text or a wrong input",
+      /** Each wrong input ends with `invalid` and leaves the decision pending. */
+      function refuseFreeText() {
+        return check(verifyWrongInputs);
+      },
+      60000,
+    );
+
+    test(
+      "let one of two clients answer the same question",
+      /** The CLI and the plugin of different actors reply at once. */
+      function raceClients() {
+        return check(verifyRace);
+      },
+      60000,
+    );
+
+    test(
+      "reply alike for a hidden and an unknown execution",
+      /** Lost access reveals neither the question nor the decision. */
+      function hideAfterRevoke() {
+        return check(verifyPluginRevoke);
+      },
+      30000,
     );
   },
 );

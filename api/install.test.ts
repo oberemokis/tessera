@@ -4,6 +4,7 @@ import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import {
   beforeClientCommands,
+  beforeDecisions,
   beforeFeedbackReceipts,
   beforeHostOperations,
   beforeImports,
@@ -312,7 +313,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 11);
+    retained(await db.runPromise(Effect.gen(storedState)), 12);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -355,7 +356,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 11);
+    retained(upgraded, 12);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -449,6 +450,9 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       table: "tessera_webhook_receivers",
     },
+    {
+      table: "tessera_decisions",
+    },
   ])("counts the table $table in the inventory", laterInventory, 30_000);
 
   test.each<PreviousSchema>([
@@ -479,6 +483,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 10,
       schema: beforeWebhookInbox,
+    },
+    {
+      version: 11,
+      schema: beforeDecisions,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

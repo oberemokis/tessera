@@ -11,6 +11,9 @@ import {
 } from "effect/http-api";
 import { ProgressFrame, Snapshot } from "../events/progress.ts";
 import {
+  Answer,
+  AnswerConflict,
+  AnswerReceipt,
   Artifact,
   CiPreview,
   CiReceipt,
@@ -26,6 +29,7 @@ import {
   InputSelection,
   IssueRuns,
   IssueSelection,
+  PendingView,
   Plan,
   Receipt,
   RunSource,
@@ -230,6 +234,27 @@ const operations = HttpApiGroup.make("operations").add(
     },
     /** Return the operations with their gates and the list of actions. */
     success: CiState,
+  }),
+  /** List the native requests of one execution. */
+  Endpoint.get("pending", `${execution}/decisions`, {
+    /** Identify the execution within its run. */
+    params: Target,
+    /** Return the decisions, where to answer them and what the adapter lacks. */
+    success: PendingView,
+  }),
+  /** Reply to one native request. This decides about no plan. */
+  Endpoint.post("answer", "/v1/decisions/answer", {
+    /** Validate the decision, the digest of the shown request and the reply. */
+    payload: Answer,
+    /** Return what is known about the reply, including for a repeated request. */
+    success: AnswerReceipt,
+    /** Distinguish a reply that was not sent from a refused body. */
+    error: [
+      /** Report the reason against the reply with HTTP 409. */
+      AnswerConflict.pipe(HttpApiSchema.status(409)),
+      /** Report a refused body like every other endpoint with one. */
+      ...bodyErrors,
+    ],
   }),
   /** Import one file for later starts. */
   Endpoint.post("importInput", `${project}/inputs`, {

@@ -215,7 +215,8 @@ missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
 has reason `request` for key reuse with changed input, `version` for a
 stale ticket, wrong digest or invalid transition, `inputs` for a start whose
 [files](#images-and-documents) are too large together, or `source` for an approval
-that the [issue of the run](#runs-from-an-issue) blocks. The server checks the
+that the [issue of the run](#runs-from-an-issue) blocks. A reply to a pending
+decision has [reasons of its own](#send-a-reply). The server checks the
 current role before reporting a stale ticket or a blocked approval, and before
 it asks the host of an issue. A decision or control with no verifiable execution
 returns 403, just like a role denial. Refresh status before a new action. Command
@@ -406,6 +407,187 @@ attachment on a `/tessera-*` command is refused with a hint to import the file i
 See the [import and start tests](../local-inputs.test.ts) and the
 [selection tests](../guided-inputs.test.ts) for complete exchanges.
 
+## Pending decisions
+
+An agent can stop and wait for a person: it asks a question, or a tool call needs a
+permission. Tessera lists these native requests of one execution and sends one reply back.
+Listing answers nothing. Tessera never answers by itself, not even when a deadline passes.
+
+### Who decides what
+
+There are four authorities, and none of them stands in for another:
+
+| Authority | What waits | Possible reply | Where to reply |
+| --- | --- | --- | --- |
+| Question in OpenCode | The question tool of the session | A value for every field, or a dismissal | Here, with the grant `answerQuestion` |
+| Permission in OpenCode | One tool call | `once` or `reject` | Here, with the grant `answerPermission` |
+| Question of an Orca worker | One supervised worker | One text. If the question has options, it must be one of them. | In Orca. The [adapter](../runtime/README.md#decisions-in-orca) is not connected to a product route. |
+| Tessera approval | The plan of a run | `approve` or `reject` | [`POST /v1/decisions`](#guided-http-api), by the assigned approver |
+
+Tessera never sends the permanent permission `always` of OpenCode.
+
+A reply to a native request leaves the Tessera approval of the run as it is, whether that is
+absent or already consumed. Tessera reads the requirement "coordinator approval disabled and
+enabled" as these two cases. Before the plan is approved there is no session, so nothing is
+listed.
+
+### Turn the operations on
+
+Both operations are off by default. The trusted host turns them on in three places:
+
+1. Pass `decisions: true` in the options of `openCode` or `openCodeExecutor`. This also
+   [refuses projects with saved grants](../runtime/README.md#saved-grants).
+2. Set `decisions: { windowSeconds: 900 }` in the `ClientSession`. The value is the time to
+   reply in whole seconds, from 60 to 86400. It starts when Tessera stores a request. Any
+   other value gives 503. Without `decisions` both operations give 404.
+3. Let `session.allow` grant `pending` to list, `answerQuestion` to answer or dismiss a
+   question and `answerPermission` to decide about a tool call. No grant includes another
+   one. Each also needs the grant of the guided host to `read` the execution.
+
+### List the requests
+
+`GET /v1/projects/{projectId}/runs/{runId}/executions/{executionId}/decisions` returns the
+stored `decisions` in any state, the oldest first. Every client sees the same requests:
+
+- `decisionId`, `source` (`opencode` or `orca`) and `kind` (`question` or `permission`).
+- `shown`: the question with its fields and choices, or the tool call with its action,
+  resources and input. This text comes from a model or a tool, so do not trust it.
+- `consequence`: a fixed sentence of Tessera that says what a reply leads to.
+- `seen`: the digest of the shown text. A reply must repeat it.
+- `deadline`: the end of the time to reply, in milliseconds since the Unix epoch.
+- `state`: see [the states](#states-of-a-decision).
+- `canAnswer`: whether this client may reply now. It does not look at the deadline, so
+  compare `deadline` yourself.
+- `receipt`: only for the actor who claimed the reply.
+
+Beside the list, `route` is `tessera` if Tessera shows every open request, and `host-only` if
+at least one can only be seen or answered at the host. `missing` names what the adapter
+lacks: `decisions`, or a kind of reply that it cannot send.
+
+`/status`, the run snapshot and its events do not change while a request waits. They reach
+clients without the grant `pending`, and a view of the whole run must not reveal a question.
+Call the list to learn whether something waits.
+
+### Send a reply
+
+`POST /v1/decisions/answer` takes `schemaVersion: 1`, `projectId`, `runId`, `executionId`,
+`decisionId`, a new `requestId`, `seen` and one `reply`:
+
+- `{ "kind": "answer", "values": { "<key>": "blue" } }` with a value for every field of the
+  question. A field with `many: true` takes a list. There are no default values.
+- `{ "kind": "permission", "decision": "once" }` or `"reject"`.
+- `{ "kind": "dismiss" }` closes a question without an answer.
+
+The body names no actor, because the session supplies it. The receipt holds `decisionId`,
+`requestId`, `state`, `reply` and `recordedAt`, the time of the claim. Read its `state`: a
+claimed reply is not always the one that won.
+
+Tessera first saves the reply as a claim, checks the run and the grants again and then sends
+it. If two clients reply at once, one claim wins and the other client gets `settled`. Repeat
+an uncertain request with the same body and `requestId`: it returns the saved receipt. It
+sends the saved reply again only if the request is still open in the same OpenCode process.
+While the host does not respond, a repeat whose outcome is not known yet gives 503. Its
+receipt stays in the list. If a client disconnects, a reply that has begun still goes on.
+
+A refused reply is not sent. It gives 409 with one of these reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `settled` | Another reply was claimed first, or the decision has ended. |
+| `otherReply` | The request ID belongs to another reply or another decision. |
+| `stale` | The text, plan or grant of the run is not the one of the request, or the run has ended or is stopping. |
+| `expired` | The deadline passed before a claim. |
+| `invalid` | The request does not take this reply, for example because a value is missing, blank or not offered. |
+| `unsupported` | The adapter cannot send this kind of reply, or its host cannot be asked now. |
+
+A missing grant gives 404, like an unknown execution or decision. If a grant ends before the
+send, Tessera sends nothing and takes the claim back. If it ends after the send, the reply
+took effect, but its receipt is hidden.
+
+### Use a client
+
+The [terminal client](#terminal-client) has two commands:
+
+```sh
+bun api/cli.ts decision list --project PROJECT-a --run RUN-guided --execution EXEC-one
+bun api/cli.ts decision answer --project PROJECT-a --run RUN-guided --execution EXEC-one \
+  --decision '<decisionId>' --seen '<seen>' --request REQUEST-answer --value '<key>=blue'
+```
+
+Give exactly one kind of reply:
+
+- `--value <key>=<text>` for a field with one value, and `--item <key>=<text>` for each
+  value of a list, in order. Both can stand in one answer.
+- `--allow-once` or `--reject` for a permission.
+- `--dismiss` to close a question.
+
+The [OpenCode plugin](#opencode-commands) has the same two operations:
+
+```text
+/tessera-pending {"runId":"RUN-guided","executionId":"EXEC-one"}
+/tessera-answer {"runId":"RUN-guided","executionId":"EXEC-one","decisionId":"<decisionId>","requestId":"REQUEST-answer","seen":"<seen>","reply":{"kind":"permission","decision":"once"}}
+```
+
+The [MCP server](#incoming-mcp-over-stdio) has no such tool. Its caller is an agent, and an
+agent must not answer in place of a person.
+
+### States of a decision
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Nobody has claimed a reply. |
+| `intended` | A reply is claimed. Its effect is not proven yet. |
+| `applied` | The native side has the outcome that the claimed reply asked for. |
+| `superseded` | The native side has another outcome, for example from a reply in its own prompt. |
+| `cancelled` | The native side closed the request without an answer. |
+| `lost` | The wait ended before anybody claimed a reply, for example after a restart of OpenCode. |
+| `expired` | A reply came after the deadline. Tessera did not send it, and the native wait goes on. |
+| `uncertain` | The claimed reply may have taken effect. Nothing proves or excludes it. |
+
+Only `pending`, `intended` and `uncertain` can still change. `expired` is stored when
+somebody replies too late. Until then a late decision still reads as `pending`.
+
+### While the host is away
+
+`host-only` tells you to go to the prompt of the host, because Tessera cannot show or answer
+at least one request. This happens in two cases:
+
+- A request has a form that Tessera cannot show. The other requests stay answerable, and
+  `missing` stays empty.
+- The host cannot be asked: it does not respond, or its executor is missing, was changed or
+  offers no decisions. The list then returns the saved decisions with their state and
+  deadline, `canAnswer: false` and `missing: ["decisions"]`. New requests are not listed
+  before the host answers again.
+
+A new reply to an absent host is refused with `unsupported` and claims nothing, so any
+authorized client can answer once the host is back. The deadline does not stop meanwhile.
+
+A host that denies access is not away. Both operations then return 503 (`unavailable`).
+
+### Limits of decisions
+
+- A reply in the prompt of the host still wins if it comes first. The deadline stops only
+  the reply through Tessera.
+- After a restart of OpenCode the wait is lost. Tessera reports `lost`, or `uncertain` if a
+  reply was claimed, and asks nobody again.
+- `applied` for a permission can rest on the tool call alone. This proves that the tool ran
+  or was refused, not whose reply did it.
+- If the answer to a permission reply was lost, the state stays `uncertain` until the tool
+  call ends. OpenCode writes a refusal down only after the whole step.
+- If the process of Tessera dies between the claim and the send, the claim stays. Only its
+  actor can repeat the reply, or somebody answers in the prompt of the host.
+- If the first call takes its claim back while a repeat of it sends the reply, the decision
+  can end as `superseded`. The native request still takes at most one reply.
+- The requests of a child session are not listed. Answer them in OpenCode.
+- The plugin writes its results into the inbox of the session. Tessera cannot take this text
+  back after a grant has ended.
+- Over HTTP a missing grant for one kind of reply looks like an unknown decision. In the list
+  the same client sees `canAnswer: false`.
+
+See the [decision tests](../local-decisions.test.ts) for complete exchanges, the
+[store](../state/README.md#pending-decisions) for what is kept and the
+[adapters](../runtime/README.md#pending-decisions) for what proves an outcome.
+
 ## Run progress
 
 Use `GET /v1/projects/{projectId}/runs/{runId}/snapshot` for the committed
@@ -476,6 +658,9 @@ Interrupting `watch` leaves the execution running.
 Exit code 0 means success. On failure, read the JSON `error` on stderr:
 1 `unavailable` (including a dropped stream after retry), 2 `invalid`,
 3 `unauthorized` or `forbidden`, 4 `missing`, 5 `request`, `version`, `source` or `inputs`.
+A refused `decision answer` also exits with 5 and prints one of the
+[reasons against a reply](#send-a-reply). One of them is `invalid`, so the exit code tells
+it from malformed input.
 See the [subprocess tests](../local-cli.test.ts) for complete exchanges.
 
 ## Launch flags
@@ -547,8 +732,8 @@ returns `-32700`; the next frame can still be processed.
   `executionId`.
 - Grant `start` explicitly to request approval for a new run. Supply `taskId`,
   `runId`, `executionId`, `requestId` and optional `profile` and `issue`. The host
-  supplies the actor, project and initial version. Approval, run control and both
-  issue routes stay outside this tool set.
+  supplies the actor, project and initial version. Approval, run control, both
+  issue routes and [pending decisions](#pending-decisions) stay outside this tool set.
 
 The [shared client](client.ts) authenticates every call with the host's bearer.
 The API checks current access, including on replay. A successful call returns
@@ -616,6 +801,8 @@ agent mentions or skills. For example:
   inspect the frozen plan before `/tessera-decide`. Send its ticket's `runId`,
   `executionId`, `digest` and `cursor` (as `expectedVersion`), a new `requestId`
   and `action` (`approve` or `reject`).
+- `pending` lists the [pending decisions](#pending-decisions) of an execution, and
+  `answer` replies to one. Neither approves a plan.
 
 Read results in the session inbox (`session.inbox.list`, synthetic
 `payload.text`). They can enter a later model context; use only sessions
@@ -982,7 +1169,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 011, guided, harness,
+the [journal](../state/migrations.ts) through 012, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -1047,7 +1234,7 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   prefixes from 001–004 through 001–010 and the full 001–011
+   prefixes from 001–004 through 001–011 and the full 001–012
    sequence. A failed transaction rolls back; a committed upgrade is
    forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and

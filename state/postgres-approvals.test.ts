@@ -2,6 +2,7 @@ import { SqlClient, type SqlConnection } from "effect/sql";
 import { Effect } from "effect";
 import { expect, test } from "vitest";
 import { auditHistory, decideApproval } from "./postgres-approvals.ts";
+import { claimReply, observeDecisions } from "./postgres-decisions.ts";
 import { migrate } from "./migrations.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 
@@ -549,5 +550,161 @@ postgresSuite(
     function expectGrantDenialEntry(observed: readonly SqlConnection.Row[], expected: unknown) {
       expect(observed).toContainEqual(expected);
     }
+
+    /** Store the run that the approval and the decisions share. */
+    function* insertRun() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`insert into tessera_runs(project_id,run_id,version)
+        values(${plan.projectId},'RUN-a',1)`;
+
+      yield* sql`insert into tessera_executions(project_id,run_id,execution_id,status)
+        values(${plan.projectId},'RUN-a','EXEC-a','running')`;
+    }
+
+    /** Read every approval and intent as text. */
+    function* selectLedger() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* sql`select
+        (select jsonb_agg(to_jsonb(a))::text from tessera_approvals a) as approvals,
+        (select jsonb_agg(to_jsonb(i))::text from tessera_intents i) as intents`;
+    }
+
+    /** Claim a question reply and a permission decision beside the open approval. */
+    function* claimBothKinds() {
+      const run = {
+        projectId: plan.projectId,
+        runId: "RUN-a",
+        executionId: "EXEC-a",
+        grantId: "GRANT-a",
+        planDigest: plan.inputDigest,
+      };
+
+      const decisions = yield* observeDecisions(
+        run,
+        [
+          {
+            source: "opencode",
+            instance: "INSTANCE-1",
+            session: "SESSION-1",
+            request: "NATIVE-question",
+            shown: {
+              kind: "question",
+              title: "May the work continue?",
+              fields: [
+                {
+                  key: "note",
+                  label: "Note",
+                  choices: ["yes"],
+                  freeText: true,
+                  many: false,
+                },
+              ],
+            },
+          },
+          {
+            source: "opencode",
+            instance: "INSTANCE-1",
+            session: "SESSION-1",
+            request: "NATIVE-permission",
+            shown: {
+              kind: "permission",
+              action: plan.action,
+              resources: [plan.target],
+              input: "{}",
+            },
+          },
+        ],
+        600,
+      );
+
+      /** Claim the reply that fits the kind of one decision. */
+      function claimFitting({
+        projectId,
+        decisionId,
+        shownDigest,
+        shown,
+      }: (typeof decisions)[number]) {
+        return claimReply(
+          {
+            projectId,
+            decisionId,
+          },
+          {
+            actorId: plan.approverId,
+            requestId: `REQUEST-${shown.kind}`,
+            seen: shownDigest,
+            planDigest: run.planDigest,
+            grantId: run.grantId,
+            reply:
+              shown.kind === "question"
+                ? {
+                    kind: "answer",
+                    values: {
+                      note: "yes",
+                    },
+                  }
+                : {
+                    kind: "permission",
+                    decision: "once",
+                  },
+          },
+        );
+      }
+
+      return yield* Effect.forEach(decisions, claimFitting);
+    }
+
+    /** Both claims win, and the ledger stays as it was until the approval is consumed once. */
+    function expectUntouchedLedger(observed: unknown, expected: object) {
+      expect(observed).toMatchObject(expected);
+    }
+
+    test(
+      "a claimed question reply or permission decision consumes no approval",
+      /** The pending approval keeps every byte and can still be consumed once. */
+      async function keepApprovalUnused() {
+        await open();
+
+        await database().runPromise(Effect.gen(insertRun));
+
+        const before = await database().runPromise(Effect.gen(selectLedger));
+
+        const claims = await database().runPromise(Effect.gen(claimBothKinds));
+
+        const after = await database().runPromise(Effect.gen(selectLedger));
+
+        const consumed = await submit("approve", lead);
+
+        const again = await submit("approve", lead);
+
+        expectUntouchedLedger(
+          {
+            claims,
+            after,
+            consumed,
+            again,
+          },
+          {
+            claims: [
+              {
+                _tag: "claimed",
+              },
+              {
+                _tag: "claimed",
+              },
+            ],
+            after: before,
+            consumed: {
+              result: "consumed",
+            },
+            again: {
+              result: "denied",
+            },
+          },
+        );
+      },
+    );
   },
 );

@@ -3,6 +3,7 @@ import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import {
   beforeClientCommands,
+  beforeDecisions,
   beforeFeedbackReceipts,
   beforeReviewRequests,
   beforeRunSources,
@@ -75,6 +76,7 @@ postgresSuite(
           [9, "review_requests"],
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
+          [12, "pending_decisions"],
         ]);
 
         expectOriginalRunVersion(
@@ -133,6 +135,7 @@ postgresSuite(
           [9, "review_requests"],
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
+          [12, "pending_decisions"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -343,6 +346,7 @@ postgresSuite(
           [9, "review_requests"],
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
+          [12, "pending_decisions"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -379,6 +383,7 @@ postgresSuite(
           [9, "review_requests"],
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
+          [12, "pending_decisions"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -405,7 +410,7 @@ postgresSuite(
 
     test(
       "add the webhook inbox to a version 10 database and keep its rows",
-      /** The one later migration keeps the stored start, creates empty tables and runs once. */
+      /** The later migrations keep the stored start, create empty tables and run once. */
       async function addWebhookInbox() {
         await database().runPromise(beforeWebhookInbox);
 
@@ -431,7 +436,10 @@ postgresSuite(
             repeated: await database().runPromise(migrate),
           },
           {
-            applied: [[11, "webhook_inbox"]],
+            applied: [
+              [11, "webhook_inbox"],
+              [12, "pending_decisions"],
+            ],
             kept: before,
             added: [
               {
@@ -447,8 +455,52 @@ postgresSuite(
       },
     );
 
-    /** The upgrade applies one migration once, keeps the start and leaves the inbox empty. */
+    /** The upgrade applies each migration once, keeps the start and leaves the inbox empty. */
     function expectWebhookUpgrade(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "add the pending decisions to a version 11 database and keep its rows",
+      /** The one later migration keeps the stored start, creates an empty table and runs once. */
+      async function addPendingDecisions() {
+        await database().runPromise(beforeDecisions);
+
+        Result.getOrThrow(await submit(start));
+
+        const before = await snapshot();
+
+        const applied = await database().runPromise(migrate);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        const added = await database().runPromise(
+          sql`select count(*)::int decisions from tessera_decisions`,
+        );
+
+        expectDecisionUpgrade(
+          {
+            applied,
+            kept: await snapshot(),
+            added,
+            repeated: await database().runPromise(migrate),
+          },
+          {
+            applied: [[12, "pending_decisions"]],
+            kept: before,
+            added: [
+              {
+                decisions: 0,
+              },
+            ],
+            repeated: [],
+          },
+        );
+      },
+    );
+
+    /** The upgrade applies one migration once, keeps the start and leaves the table empty. */
+    function expectDecisionUpgrade(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -465,6 +517,7 @@ postgresSuite(
         expectLaterMigrations(await database().runPromise(migrate), [
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
+          [12, "pending_decisions"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -667,7 +720,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 11);
+        expectEveryMigration(await database().runPromise(migrate), 12);
 
         const command = {
           ...start,
@@ -710,7 +763,7 @@ postgresSuite(
       },
     );
 
-    /** A fresh database applies all eleven migrations. */
+    /** A fresh database applies every migration once. */
     function expectEveryMigration(observed: unknown, expected: number) {
       expect(observed).toHaveLength(expected);
     }

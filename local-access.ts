@@ -109,6 +109,27 @@ type Resource =
       /** The execution and the alias of the repository. */
       input: typeof CiSelection.Type;
     }
+  /** List pending decisions. The execution also needs a grant from the guided host. */
+  | {
+      /** Read what the native side of the execution holds open. This permits no reply. */
+      operation: "pending";
+      /** A single execution in this project. */
+      input: Key;
+    }
+  /** Reply to one pending decision. The execution also needs a grant from the guided host. */
+  | {
+      /** Choose the right by the kind of the request. Neither right follows from another one. */
+      operation:
+        /** Answer or dismiss a question. */
+        | "answerQuestion"
+        /** Decide about one tool call. This is no approval of Tessera. */
+        | "answerPermission";
+      /** The execution and the decision, without the reply. */
+      input: Key & {
+        /** The decision that the reply belongs to. */
+        readonly decisionId: string;
+      };
+    }
   /** Import a file as an input for later starts. The session grant alone decides about it. */
   | {
       /** Store the file under the actor of the session. */
@@ -133,21 +154,31 @@ export type Query = Exclude<
       | "progress"
       /** Check permission to start a workflow, which has its own audit entry. */
       | "ciStart"
+      /** Check permission to answer a question, which has its own audit entry. */
+      | "answerQuestion"
+      /** Check permission to decide about a tool call, which has its own audit entry. */
+      | "answerPermission"
       /** Check permission to import a file, which has its own audit entry. */
       | "importInput";
   }
 >;
 
-/** Every resource whose answer needs a current grant, including the receipt of a CI start. */
+/** Every resource whose answer needs a current grant, including the receipt of a write. */
 type Disclosure =
   /** A read. */
   | Query
-  /** A workflow start, whose receipt reveals the execution like a read does. */
+  /** A write whose receipt reveals the execution like a read does. */
   | Extract<
       Resource,
       {
-        /** Select the start of a workflow. */
-        operation: "ciStart";
+        /** Select the writes that check the execution like a read. */
+        operation:
+          /** Select the start of a workflow. */
+          | "ciStart"
+          /** Select the answer to a question. */
+          | "answerQuestion"
+          /** Select the decision about a tool call. */
+          | "answerPermission";
       }
     >;
 
@@ -191,6 +222,11 @@ export type ClientSession = {
   readonly prepare: (input: typeof Selection.Type) => Effect.Effect<unknown>;
   /** Supply the CI actions that the owner adopted. A session without it adopts none. */
   readonly ci?: CiAccess;
+  /** Offer the pending decisions of native requests. A session without it has no such operation. */
+  readonly decisions?: {
+    /** Supply the seconds to reply, from 60 to 86400. They start when a request is stored. */
+    readonly windowSeconds: number;
+  };
 };
 
 /** Principal to compare against the authenticated session, never against a body alone. */
@@ -223,6 +259,9 @@ const executionOperations: ReadonlySet<Disclosure["operation"]> = new Set([
   "ciPreview",
   "ciStart",
   "ciState",
+  "pending",
+  "answerQuestion",
+  "answerPermission",
 ]);
 
 /** Only per-execution operations need a second check from the guided host. */

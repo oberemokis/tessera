@@ -221,7 +221,7 @@ A start without an issue has no row either. To tell the two apart, the loaders l
 the command that started the execution in `tessera_client_commands`. The migration adds
 the index `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 11 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 12 for an upgrade.
 
 ## Review requests
 
@@ -330,3 +330,71 @@ transaction. Reads and refused access write none, so the caller audits them.
 `acceptEntry`, `countRefusal`, `openReceiver` and `markServed` check no grant. Keep them
 inside the trusted host. Every step commits on its own and is `Blocked` inside a caller's
 transaction or on a restored copy.
+
+## Pending decisions
+
+Migration `012_pending_decisions` adds `tessera_decisions`. It keeps the
+[questions and permission requests](../api/README.md#pending-decisions) that an agent held
+open, each with the reply that one actor claimed.
+[postgres-decisions.ts](postgres-decisions.ts) holds every step on this table.
+
+Each native request has one row. The project, run, source, instance, session and native
+request ID identify it together. A request that is seen again keeps its decision ID, its
+text and its deadline.
+
+| Part of a row | Content |
+| --- | --- |
+| Address | The project, run and execution, and the names of the request on the native side. |
+| Shown text | The question, or the tool call with its input, and the digest of this text. |
+| Terms | The grant and the plan digest of the run, and the deadline. |
+| State | The [state](../api/README.md#states-of-a-decision), the time of creation and the time of the final state. |
+| Claim | The actor, request ID, reply, retry ID and time. It is empty until somebody claims a reply. |
+
+The deadline is the time of the database when the request was stored, plus the window that
+the host configured.
+
+The shown text and the reply can be private, such as a command with a path or a typed
+answer. Protect them like the other private rows. No code removes a row, not even after its
+final state. Plan for this growth.
+
+### Order of the refusals
+
+`claimReply` judges a reply in this order. The first match decides:
+
+1. The same actor used the request ID before. The same reply to the same decision is a
+   repeat and returns the saved row. Anything else is `otherReply`.
+2. `settled`: the decision is not `pending` any more.
+3. `expired`: the deadline has passed. Only this refusal changes the row, which stays
+   `expired` for good.
+4. `stale`: the shown text, the plan or the grant is not the one of the row.
+5. `invalid`: the reply does not fit the request.
+
+If several replies arrive together, one is claimed and the others are `settled`. A claimed
+row never expires. A late decision still reads as `pending` until somebody tries to claim
+it, so compare the deadline yourself.
+
+### Outcome and withdrawal
+
+`settleDecision` records what the native side reported. `applied`, `superseded`,
+`cancelled`, `lost` and `expired` are final, and no later report changes them.
+
+`withdrawReply` takes a claim back if nothing was sent for it. It needs the retry ID of that
+claim and works only while the row is `intended`. The row is then as it was before the
+claim, and anybody with the grant can claim it again.
+
+If the process dies between the claim and the send, the row stays `intended`. Nothing frees
+it after a time. Only a repeat by the same actor or a reply in the prompt of the host can
+end it.
+
+### Access to decisions
+
+The store checks no grant. Call it only from the trusted host, as
+[local-decisions.ts](../local-decisions.ts) does after its own checks. Every writing step
+commits on its own and is `Blocked` inside a caller's transaction or on a restored copy.
+
+A claim writes one `tessera_audit` row with the action `write.answer` in the same
+transaction. The row names the decision and holds no text of the question or the answer. A
+repeat or a refused claim adds none in the store. A withdrawal keeps the row of its claim
+and adds none, so this row alone does not prove that a reply was sent.
+
+See the [store tests](postgres-decisions.test.ts) for each refusal and state.

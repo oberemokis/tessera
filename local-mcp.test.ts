@@ -294,6 +294,62 @@ const verifyNoCiTools = Effect.gen(
   },
 );
 
+/** Name what would let an agent read or answer a decision that waits for a person. */
+const decisionTools = ["pending", "answer"];
+
+/** Require that the adapter refuses to start with a scope that names the tool. */
+const expectRefusedGrant = Effect.fn(
+  /** Start an adapter with the tool in its scope and wait for its exit. */
+  function* grantTool(server: Connection, tool: string) {
+    const child = yield* adapter(server, {
+      ...owner,
+      tools: ["status", tool],
+    });
+
+    expectAdapterExit(yield* child.finish, {
+      ...clean,
+      code: 2,
+    });
+  },
+);
+
+/** Require that the session lists exactly the three tools that start and read a run. */
+function expectOnlyRunTools(listed: unknown) {
+  const names = decodeListing(listed).tools.map(nameOf);
+
+  expect(names).toEqual(["configuration", "status", "start"]);
+}
+
+/** Verify that an agent can neither be granted nor call a tool that answers for a person. */
+const verifyNoDecisionTools = Effect.gen(
+  /** Refuse grants of decision tools, then call them in a session that holds every tool. */
+  function* withholdDecisionTools() {
+    const { server } = yield* listen(yield* setup);
+
+    // The control: a name that no version of the adapter knows ends the same way.
+    for (const tool of ["unknownTool", ...decisionTools]) {
+      yield* expectRefusedGrant(server, tool);
+    }
+
+    const child = yield* connect(server, {
+      ...owner,
+      tools: ["configuration", "status", "start"],
+    });
+
+    for (const [index, tool] of ["unknownTool", ...decisionTools].entries()) {
+      expectUnknownTool((yield* child.call(index + 1, tool, target)).error);
+    }
+
+    const list = yield* child.request("list", "tools/list");
+
+    expectOnlyRunTools(list.result);
+
+    expectNoCommandReceipts(yield* receipts, []);
+
+    expectAdapterExit(yield* child.finish, clean);
+  },
+);
+
 const invalidFields = [
   {
     actorId: initial.approverId,
@@ -1038,6 +1094,16 @@ postgresSuite(
         return check(verifyNoCiTools);
       },
       15000,
+    );
+
+    test(
+      "expose no tool that reads or answers a pending decision",
+
+      /** A decision tool can be neither granted nor called, so only a person answers. */
+      function hideDecisionTools() {
+        return check(verifyNoDecisionTools);
+      },
+      30000,
     );
 
     test(

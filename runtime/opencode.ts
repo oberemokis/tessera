@@ -26,6 +26,7 @@ import { createAccessPolicy } from "./access-policy.ts";
 import { type ChildLimits, checkedLimits, judgeChildren } from "./child-limits.ts";
 import { correlation } from "./history.ts";
 import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
+import { openCodeDecisions } from "./opencode-decisions.ts";
 import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
 import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { stopWork } from "./opencode-stop.ts";
@@ -80,6 +81,14 @@ export type Options = {
    * child session. A restricted route excludes this key, because it decides about children itself.
    */
   children?: ChildLimits;
+
+  /**
+   * Offer the questions and permission requests that a session holds open. A project with a saved
+   * grant then gets no new session, because OpenCode would run a granted tool without asking. An
+   * absent key offers nothing and reads no grants. A restricted route makes this key void, because
+   * it decides about permissions itself.
+   */
+  decisions?: true;
 };
 
 const capabilities = Object.freeze(["loadSession", "dispatch", "observe", "requestCancellation"]);
@@ -333,6 +342,11 @@ function sessionRestrictions(restriction?: Restriction, children?: ChildLimits) 
   return restrictedSession(restriction.agent, restriction.permissions);
 }
 
+/** The project has no saved grant. An unreadable reply does not prove that. */
+function provesNoGrant(grants: unknown) {
+  return Array.isArray(grants) && grants.length === 0;
+}
+
 /** Report whether the text is exactly an origin, with no credentials, path or query. */
 function isBareOrigin(baseUrl: string) {
   // Parsing first matters: the URL constructor's own error would repeat the rejected text.
@@ -392,6 +406,9 @@ export function assignment(
   const bind = operations(sql);
 
   const { canAccess } = createAccessPolicy(workspace, allow);
+
+  // A restricted stage judges the saved grants at its own gates.
+  const offersDecisions = options.decisions === true && restriction === undefined;
 
   /** Raise an access denial when workspace policy forbids the target action. */
   function authorize(target: Target, action: string) {
@@ -615,7 +632,36 @@ export function assignment(
       store,
       project,
       outcome: session.outcome,
+      isFork: session.fork !== undefined,
     };
+  });
+
+  /** Refuse a project with a saved grant, because a granted tool runs without a request. */
+  const refuseSavedGrants = Effect.fn(function* (target: Target, projectID: string) {
+    const whileAllowed = guard(target, "create");
+
+    const grants = yield* remote(
+      /** Fetch the grants that any client of the service has saved for the project. */
+      function fetchSavedGrants(signal) {
+        /** Request the saved grants. */
+        function requestGrants() {
+          return client.permission.saved.list(
+            {
+              projectID,
+            },
+            {
+              signal,
+            },
+          );
+        }
+
+        return whileAllowed(requestGrants);
+      },
+    );
+
+    if (!provesNoGrant(grants)) {
+      return yield* denied;
+    }
   });
 
   /** Reserve and create the target's session, then store and return its verified ID. */
@@ -624,6 +670,11 @@ export function assignment(
 
     // The wait can end between two guarded reads, so its refusal needs its own access check.
     yield* withholdFailure(gate.awaitAgent(target, guard(target, "create")), target, "create");
+
+    // Before the reservation, so that the operation can start once the grant is removed.
+    if (offersDecisions) {
+      yield* refuseSavedGrants(target, project);
+    }
 
     // A lost creation reply must leave a durable reservation that prevents a second session.
     yield* withholdFailure(store.reserve, target, "create");
@@ -1784,6 +1835,25 @@ function identifyApproval({ restricted, children }: Approval): readonly string[]
   ];
 }
 
+/** What a stage offers beside its lifecycle. */
+type Offering = Pick<Options, "decisions">;
+
+/** Copy the offer of pending decisions. A route has none, because it judges permissions itself. */
+function copyOffering({ decisions, restricted }: Approval & Offering): Offering {
+  const isOffered = decisions === true && restricted === undefined;
+
+  return isOffered
+    ? {
+        decisions: true,
+      }
+    : {};
+}
+
+/** Identify the offer of a stage. A stage without one adds nothing. */
+function identifyOffering({ decisions }: Offering): readonly string[] {
+  return decisions ? ["decisions"] : [];
+}
+
 /**
  * Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction.
  * It throws for limits for children that bound nothing or stand beside a restricted route.
@@ -1844,8 +1914,8 @@ function placeIdentity(place?: Place) {
  * It throws when the service URL is not a bare origin. For a restricted stage it also throws when
  * the service is not on a loopback address. It throws for limits for children that bound nothing or
  * stand beside a restricted route.
- * Registration fixes the URL, the model, the approved route and the limits for children. Each
- * binding takes the current headers and access rule.
+ * Registration fixes the URL, the model, the approved route, the limits for children and the offer
+ * of pending decisions. Each binding takes the current headers and access rule.
  */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
   const { baseUrl } = options;
@@ -1857,33 +1927,51 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
 
   const approval = copyApproval(options);
 
-  const approvalIdentity = identifyApproval(approval);
+  const offering = copyOffering(options);
+
+  const stageIdentity = [...identifyApproval(approval), ...identifyOffering(offering)];
 
   // Bindings persist a digest of this URL, so a credential must never reach the identity.
   requireBareOrigin(baseUrl);
 
   requireLocalService(baseUrl, approval.restricted);
 
-  /** Identify the service, model and approval without credential headers. */
+  /** Identify the service, model, approval and offer without credential headers. */
   function identity(place?: Place) {
     // Saved registration digests depend on this order, so a reordered list would block old runs.
-    return [baseUrl, ...placeIdentity(place), model.providerID, model.id, ...approvalIdentity];
+    return [baseUrl, ...placeIdentity(place), model.providerID, model.id, ...stageIdentity];
+  }
+
+  /** Complete the options for the assigned place. */
+  function optionsAt({ directory, workspace }: Place): Options {
+    return {
+      // Everything but the live options is fixed, so nothing can differ from the identity.
+      ...liveOptions(options),
+      ...approval,
+      ...offering,
+      baseUrl,
+      model,
+      directory,
+      workspace,
+    };
   }
 
   /** Build the OpenCode lifecycle services for the assigned place. */
   function bind(place: Place, permit: SubmissionGuard) {
-    return openCode(
-      {
-        // Everything but the live options is fixed, so nothing can differ from the identity.
-        ...liveOptions(options),
-        ...approval,
-        baseUrl,
-        model,
-        directory: place.directory,
-        workspace: place.workspace,
-      },
-      permit,
-    );
+    return openCode(optionsAt(place), permit);
+  }
+
+  /** Reach the pending decisions of one operation at the assigned place. */
+  function decisions(place: Place, target: Target) {
+    /** Give the decisions the same client, access rules and checks as the lifecycle services. */
+    function bindDecisions(sql: SqlClient.SqlClient) {
+      return openCodeDecisions(target, {
+        ...assignment(optionsAt(place), sql),
+        remote,
+      });
+    }
+
+    return Effect.map(SqlClient.SqlClient, bindDecisions);
   }
 
   return {
@@ -1899,6 +1987,11 @@ export function openCodeExecutor(options: ServiceOptions): Registration<Executor
     implementation: {
       bind,
       store: openCodeStore,
+      ...(offering.decisions
+        ? {
+            decisions,
+          }
+        : {}),
     },
   };
 }

@@ -14,7 +14,7 @@ import {
   invalidInput,
   progressHeaders,
 } from "./client.ts";
-import { Artifact, Decision, Selection, Start, Target } from "./operations.ts";
+import { Answer, Artifact, Decision, Selection, Start, Target } from "./operations.ts";
 
 const strict = {
   onExcessProperty: "error",
@@ -44,6 +44,9 @@ const attachment = S.Struct({
 
 /** Supply decision details without actor ID, project ID, or schema version. */
 const decision = S.Struct(Struct.omit(Decision.fields, ["actorId", "projectId", "schemaVersion"]));
+
+/** Supply a reply to a native request without project ID or schema version. */
+const answer = S.Struct(Struct.omit(Answer.fields, ["projectId", "schemaVersion"]));
 
 /** Identify evidence by owner and digest within the current project. */
 const reference = S.Struct(Struct.omit(Artifact.fields, ["projectId"]));
@@ -215,6 +218,31 @@ const decide = Effect.fn(function* (api: Api, scope: Principal, text: string) {
   });
 });
 
+/** Fetch the native requests of the project's target execution. Reading them answers nothing. */
+const pending = Effect.fn(function* (api: Api, { projectId }: Principal, text: string) {
+  const target = yield* parse(S.Struct(execution), text);
+
+  return yield* api.pending({
+    params: {
+      projectId,
+      ...target,
+    },
+  });
+});
+
+/** Submit the reply to one native request. The server takes the actor from the session. */
+const respond = Effect.fn(function* (api: Api, { projectId }: Principal, text: string) {
+  const args = yield* parse(answer, text);
+
+  return yield* api.answer({
+    payload: {
+      ...args,
+      projectId,
+      schemaVersion: 1,
+    },
+  });
+});
+
 /** Bind the command runner to the authenticated client, actor, and project. */
 function commands(api: Api, scope: Principal) {
   /** Run the selected command or report unknown commands as invalid. */
@@ -232,6 +260,10 @@ function commands(api: Api, scope: Principal) {
         return yield* decide(api, scope, text);
       case "evidence":
         return yield* evidence(api, scope, text);
+      case "pending":
+        return yield* pending(api, scope, text);
+      case "answer":
+        return yield* respond(api, scope, text);
       default:
         return yield* Effect.fail("invalid");
     }

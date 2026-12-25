@@ -4,7 +4,7 @@ import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import { HttpApiClient, HttpApiError } from "effect/http-api";
 import { hasTrustedLaunch } from "../launch.ts";
 import { ClientApi } from "./contract.ts";
-import { type Artifact, Conflict } from "./operations.ts";
+import { AnswerConflict, type Artifact, Conflict } from "./operations.ts";
 
 const socketPath = process.env.TESSERA_SOCKET;
 
@@ -169,8 +169,15 @@ function missingResource() {
   };
 }
 
-/** Keep the public command conflict reason, omitting the command itself. */
-function clientConflict(reason: (typeof Conflict.Type)["reason"]) {
+/** Name why the server refused a command or a reply to a native request. */
+type ConflictReason =
+  /** The command conflicts with an earlier request, the run, its issue or the input limit. */
+  | (typeof Conflict.Type)["reason"]
+  /** The decision takes no reply any more, or it does not take this one. */
+  | (typeof AnswerConflict.Type)["reason"];
+
+/** Keep the public conflict reason, omitting the command or the reply itself. */
+function clientConflict(reason: ConflictReason) {
   return {
     code: 5,
     error: reason,
@@ -213,6 +220,11 @@ export function failure(error: unknown) {
   }
 
   if (S.is(Conflict)(error)) {
+    return clientConflict(error.reason);
+  }
+
+  // Both conflicts have the same tag, so only the reasons of the schema tell them apart.
+  if (S.is(AnswerConflict)(error)) {
     return clientConflict(error.reason);
   }
 

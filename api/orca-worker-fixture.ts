@@ -30,6 +30,15 @@ export type ControlledWorker = {
       | "failed",
   ) => Effect.Effect<void>;
 
+  /** Let the agent ask its coordinator with fixed choices, and return the ID of the question. */
+  readonly ask: (question: string, choices: readonly string[]) => Effect.Effect<string>;
+
+  /** Let the agent read the answer to its question. A question without an answer is a defect. */
+  readonly receive: (questionId: string) => Effect.Effect<string>;
+
+  /** Let the agent report to its coordinator that it is blocked, and return the ID of the message. */
+  readonly escalate: (text: string) => Effect.Effect<string>;
+
   /** Tell whether the process of the agent still runs. */
   readonly isRunning: () => boolean;
 
@@ -42,8 +51,14 @@ export type SupervisedOrca = {
   /** Supply what the command line needs to reach this Orca. */
   readonly installation: OrcaInstallation;
 
+  /** Identify the terminal that starts the workers and answers their questions. */
+  readonly coordinator: string;
+
   /** Create one task and start one worker for it in the repository. */
   readonly startWorker: (spec: string) => Effect.Effect<ControlledWorker>;
+
+  /** Reply to a message of a worker from the terminal of the coordinator. */
+  readonly reply: (messageId: string, text: string) => Effect.Effect<void>;
 
   /** Count how often Orca has started the agent. */
   readonly launches: () => number;
@@ -169,6 +184,37 @@ const reportSent = S.decodeUnknownSync(
       }),
     ),
   ),
+);
+
+/** Receive the new question of an agent. */
+const questionAsked = S.fromJsonString(
+  answerWith(
+    S.Struct({
+      /** Identify the question. */
+      messageId: S.NonEmptyString,
+    }),
+  ),
+);
+
+/** Receive the answer to a question of an agent. */
+const questionAnswered = S.fromJsonString(
+  answerWith(
+    S.Struct({
+      /** Receive the text exactly as it was sent. An open question has null here and is refused. */
+      answer: S.String,
+    }),
+  ),
+);
+
+/** Receive the message that Orca stored for the other side. */
+const messageStored = answerWith(
+  S.Struct({
+    /** Describe the stored message. */
+    message: S.Struct({
+      /** Identify the message. */
+      id: S.NonEmptyString,
+    }),
+  }),
 );
 
 /** Receive the observation of a client in another terminal. */
@@ -440,6 +486,60 @@ function sendReport(agent: Agent, binary: string, worker: OrcaWorker, outcome: O
   return requireAnswer(Effect.tryPromise(exchangeReport).pipe(Effect.timeout(20000)), "send");
 }
 
+/** Run one command of an agent about a question, so that Orca names the agent as the sender. */
+function exchangeQuestion<A>(
+  agent: Agent,
+  binary: string,
+  { terminal }: OrcaWorker,
+  schema: S.ConstraintDecoder<A>,
+  options: readonly string[],
+) {
+  /** Send the command from the terminal of the agent and read what Orca says. */
+  async function runAsk() {
+    const args = ["orchestration", "ask", ...options, "--from", terminal, "--full", "--json"];
+
+    return S.decodeUnknownSync(schema)(await runInAgent(agent, binary, args));
+  }
+
+  return requireAnswer(Effect.tryPromise(runAsk).pipe(Effect.timeout(20000)), "ask");
+}
+
+/** Send an escalation from the terminal of the agent and return the ID of the message. */
+function sendEscalation(
+  agent: Agent,
+  binary: string,
+  { terminal, taskId, dispatchId }: OrcaWorker,
+  text: string,
+) {
+  /** Name the task and the dispatch, so that Orca files the message under this worker. */
+  async function runSend() {
+    const args = [
+      "orchestration",
+      "send",
+      "--from",
+      terminal,
+      "--type",
+      "escalation",
+      "--subject",
+      "blocked",
+      "--body",
+      text,
+      "--task-id",
+      taskId,
+      "--dispatch-id",
+      dispatchId,
+      "--full",
+      "--json",
+    ];
+
+    const stdout = await runInAgent(agent, binary, args);
+
+    return S.decodeUnknownSync(S.fromJsonString(messageStored))(stdout).result.message.id;
+  }
+
+  return requireAnswer(Effect.tryPromise(runSend).pipe(Effect.timeout(20000)), "send");
+}
+
 /** Everything that the start of a worker needs. */
 type Supervision = {
   /** Supply the isolated Orca. */
@@ -508,9 +608,49 @@ const launchWorker = Effect.fn(function* (supervision: Supervision, spec: string
     return sendReport(agent, runtime.binary, identities, outcome);
   }
 
+  /** Exchange one command of this agent about a question. */
+  function exchange<A>(schema: S.ConstraintDecoder<A>, ...options: string[]) {
+    return exchangeQuestion(agent, runtime.binary, identities, schema, options);
+  }
+
+  /** Send the question and end the turn without waiting for the answer. */
+  const ask = Effect.fn(function* (question: string, choices: readonly string[]) {
+    const { result } = yield* exchange(
+      questionAsked,
+      "--question",
+      question,
+      "--options",
+      choices.join(","),
+    );
+
+    return result.messageId;
+  });
+
+  /** Take the saved question up again. The wait is short, because the answer is already there. */
+  const receive = Effect.fn(function* (questionId: string) {
+    const { result } = yield* exchange(
+      questionAnswered,
+      "--resume",
+      questionId,
+      "--wait",
+      "--timeout-ms",
+      "2000",
+    );
+
+    return result.answer;
+  });
+
+  /** Report that the work is blocked. Orca holds nothing back for such a message. */
+  function escalate(text: string) {
+    return sendEscalation(agent, runtime.binary, identities, text);
+  }
+
   const worker: ControlledWorker = {
     identities,
     report,
+    ask,
+    receive,
+    escalate,
     isRunning: agent.isRunning,
     ended: agent.ended,
   };
@@ -650,6 +790,22 @@ export const supervisedOrca = Effect.fn(function* (repository: string) {
     return launchWorker(supervision, spec);
   }
 
+  /** Send the text as the coordinator. */
+  const reply = Effect.fn(function* (messageId: string, text: string) {
+    yield* orchestrate(
+      runtime,
+      messageStored,
+      "reply",
+      "--id",
+      messageId,
+      "--body",
+      text,
+      "--from",
+      coordinator,
+      "--full",
+    );
+  });
+
   /** Ask Orca for the workers of this run. */
   function workers() {
     return listWorkers(runtime, supervision.runId);
@@ -667,7 +823,9 @@ export const supervisedOrca = Effect.fn(function* (repository: string) {
 
   const supervisor: SupervisedOrca = {
     installation,
+    coordinator,
     startWorker,
+    reply,
     launches: agents.countLaunches,
     workers,
     terminals,

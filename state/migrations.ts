@@ -288,6 +288,35 @@ function* createWebhookTables() {
 
 const webhookInbox = Effect.gen(createWebhookTables);
 
+/** Create the table that keeps each native request of a run and the one reply that was claimed. */
+function* createDecisionTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // The shown text and the reply are untrusted. No other column holds a text of a model.
+  yield* sql`create table tessera_decisions(
+    project_id text, decision_id text,
+    run_id text not null, execution_id text not null, grant_id text not null,
+    source text not null check(source in ('opencode','orca')),
+    instance text not null, session text not null, request text not null,
+    shown jsonb not null, shown_digest text not null, plan_digest text not null,
+    deadline timestamptz not null,
+    state text not null default 'pending' check(state in ('pending','intended','applied',
+      'superseded','cancelled','lost','expired','uncertain')),
+    actor_id text, request_id text, reply jsonb, retry uuid, claimed_at timestamptz,
+    created_at timestamptz not null default clock_timestamp(), settled_at timestamptz,
+    primary key(project_id,decision_id),
+    unique(project_id,run_id,source,instance,session,request),
+    foreign key(project_id,run_id,execution_id) references tessera_executions,
+    check(num_nulls(actor_id,request_id,reply,retry,claimed_at) in (0,5)),
+    check((settled_at is null)=(state in ('pending','intended','uncertain'))))`;
+
+  // One request ID of an actor answers one decision, whichever run the decision belongs to.
+  yield* sql`create unique index tessera_decisions_reply
+    on tessera_decisions(project_id,actor_id,request_id) where request_id is not null`;
+}
+
+const pendingDecisions = Effect.gen(createDecisionTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -381,11 +410,22 @@ export const beforeWebhookInbox = run({
   loader: Migrator.fromRecord(withFeedbackReceipts),
 });
 
+const withWebhookInbox = {
+  ...withFeedbackReceipts,
+  "011_webhook_inbox": webhookInbox,
+};
+
+/** Restore the last schema without pending decisions for upgrade tests. */
+export const beforeDecisions = run({
+  table,
+  loader: Migrator.fromRecord(withWebhookInbox),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withFeedbackReceipts,
-    "011_webhook_inbox": webhookInbox,
+    ...withWebhookInbox,
+    "012_pending_decisions": pendingDecisions,
   }),
 });

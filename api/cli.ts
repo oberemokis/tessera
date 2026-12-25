@@ -5,6 +5,7 @@ import { input, reply, report, watch } from "./cli-client.ts";
 import { client, encodedArtifact, invalidInput, transport } from "./client.ts";
 import { readImport } from "./import-file.ts";
 import {
+  Answer,
   Artifact,
   CiSelection,
   CiStart,
@@ -487,53 +488,60 @@ const workflowFlags = {
   ),
 };
 
-/** Hold the name and the value of one workflow input. */
-type InputEntry = readonly [name: string, value: string];
+/** Hold a key and the value that a caller gave for it. */
+type Entry<Value> = readonly [key: string, value: Value];
 
-/** Receive one split input before the malformed ones are found. */
-type ParsedInput =
-  /** The text names an input and its value. */
-  | InputEntry
-  /** The text has no name or no equals sign. */
+/** Receive one split text before the malformed ones are found. */
+type ParsedEntry =
+  /** The text names a key and its value. */
+  | Entry<string>
+  /** The text has no key or no equals sign. */
   | undefined;
 
-/** Split an input at its first equals sign, because a value can contain the sign itself. */
-function inputEntry(text: string): ParsedInput {
+/** Split a text at its first equals sign, because a value can contain the sign itself. */
+function textEntry(text: string): ParsedEntry {
   const at = text.indexOf("=");
 
-  // Position zero leaves an empty name, and a negative one means that the sign is missing.
+  // Position zero leaves an empty key, and a negative one means that the sign is missing.
   return at > 0 ? [text.slice(0, at), text.slice(at + 1)] : undefined;
 }
 
-/** Detect an input that has a name and an equals sign. */
-function isInputEntry(entry: ParsedInput): entry is InputEntry {
+/** Detect a text that has a key and an equals sign. */
+function isTextEntry(entry: ParsedEntry): entry is Entry<string> {
   return entry !== undefined;
 }
 
-/** Take the name of an input. */
-function inputName([name]: InputEntry) {
-  return name;
+/** Take the key of an entry. */
+function entryKey([key]: Entry<unknown>) {
+  return key;
 }
 
-/** Detect a repeated name, whose first value would otherwise be lost without a notice. */
-function hasRepeatedName(entries: readonly InputEntry[]) {
-  return new Set(entries.map(inputName)).size !== entries.length;
+/** Detect a repeated key, whose first value would otherwise be lost without a notice. */
+function hasRepeatedKey(entries: readonly Entry<unknown>[]) {
+  return new Set(entries.map(entryKey)).size !== entries.length;
 }
 
-/** Collect the inputs by name, or reject all of them if one is malformed. */
-function workflowInputs(texts: readonly string[]) {
-  const entries = texts.map(inputEntry).filter(isInputEntry);
+/** Split the texts in their order, or reject all of them if one is malformed. */
+function textEntries(texts: readonly string[]) {
+  const entries = texts.map(textEntry).filter(isTextEntry);
 
-  if (entries.length !== texts.length) {
-    return Effect.fail(invalidInput());
-  }
-
-  if (hasRepeatedName(entries)) {
-    return Effect.fail(invalidInput());
-  }
-
-  return Effect.succeed(Object.fromEntries(entries));
+  return entries.length === texts.length ? Effect.succeed(entries) : Effect.fail(invalidInput());
 }
+
+/** Collect the values by key, or reject all of them if a key is repeated. */
+function entryRecord<Value>(entries: readonly Entry<Value>[]) {
+  // `Object.fromEntries` defines own keys, so `__proto__` stays an ordinary key as well.
+  return hasRepeatedKey(entries)
+    ? Effect.fail(invalidInput())
+    : Effect.succeed(Object.fromEntries(entries));
+}
+
+/** Collect the workflow inputs by name, or reject all of them if one is malformed or repeated. */
+const workflowInputs = Effect.fn(function* (texts: readonly string[]) {
+  const entries = yield* textEntries(texts);
+
+  return yield* entryRecord(entries);
+});
 
 /** Run the branch while it is at this commit. */
 function branchTarget(ref: string, revision: string) {
@@ -637,6 +645,217 @@ const ci = Command.make("ci").pipe(
   ]),
 );
 
+/** Build a flag that is a whole reply of its own. Without the flag its value is false. */
+function replyFlag(name: string, description: string) {
+  return Flag.Boolean(name).pipe(Flag.withDescription(description), Flag.withDefault(false));
+}
+
+/** Describe a reply to one native request. The caller must give exactly one kind of reply. */
+const answerFlags = {
+  /** Select the execution that waits for the reply. */
+  ...execution,
+  /** Name the decision as the list shows it. */
+  decisionId: Flag.String("decision").pipe(Flag.withDescription("Decision ID from the list.")),
+  /** Reuse this identifier with the same reply when the answer was lost. */
+  requestId: identity.requestId,
+  /** Repeat the digest of the request that the caller has read. */
+  seen: Flag.String("seen").pipe(Flag.withDescription("Digest of the request from the list.")),
+  /** Collect the fields that get one text, which can be none. */
+  values: Flag.String("value").pipe(
+    Flag.withDescription("Text of a field as <key>=<text>. Use each key once."),
+    Flag.atLeast(0),
+  ),
+  /** Collect the entries of the fields that get a list, which can be none. */
+  items: Flag.String("item").pipe(
+    Flag.withDescription("List entry of a field as <key>=<text>. Repeat it in order."),
+    Flag.atLeast(0),
+  ),
+  /** Let the tool run this one time. */
+  allowOnce: replyFlag(
+    "allow-once",
+    "Let this one tool call run. This approves no plan of Tessera.",
+  ),
+  /** Keep the tool from running. */
+  reject: replyFlag("reject", "Keep this one tool call from running."),
+  /** End the question without an answer. */
+  dismiss: replyFlag("dismiss", "Dismiss the question without an answer."),
+};
+
+/** Receive the flags that can make up a reply. */
+type ReplyFlags = {
+  /** Supply the fields with one text, each as `<key>=<text>`. */
+  readonly values: readonly string[];
+
+  /** Supply the list entries in their order, each as `<key>=<text>`. */
+  readonly items: readonly string[];
+
+  /** Let the tool run this one time. */
+  readonly allowOnce: boolean;
+
+  /** Keep the tool from running. */
+  readonly reject: boolean;
+
+  /** End the question without an answer. */
+  readonly dismiss: boolean;
+};
+
+/** Hold what an answer gives for one field. The server judges whether the field takes it. */
+type AnswerValue =
+  /** The caller gave one text. */
+  | string
+  /** The caller gave list entries, which can be a single one. */
+  | readonly string[];
+
+/** Take the text of an entry. */
+function entryText([, text]: Entry<string>) {
+  return text;
+}
+
+/** Turn the entries that share a key into one list. */
+function listEntry([key, entries]: Entry<readonly Entry<string>[]>): Entry<readonly string[]> {
+  return [key, entries.map(entryText)];
+}
+
+/** Join the entries of each key into a list in the order of the flags. */
+function listEntries(entries: readonly Entry<string>[]) {
+  return [...Map.groupBy(entries, entryKey)].map(listEntry);
+}
+
+/** Collect the values of an answer by key, or reject all of them if a key has no single value. */
+const answerValues = Effect.fn(function* (values: readonly string[], items: readonly string[]) {
+  const texts = yield* textEntries(values);
+
+  const lists = listEntries(yield* textEntries(items));
+
+  // Each list has a key of its own, so a repeated key has two texts, or a text beside a list.
+  const entries: readonly Entry<AnswerValue>[] = [...texts, ...lists];
+
+  return yield* entryRecord(entries);
+});
+
+/** Answer the fields of a question. */
+function answerReply(values: Readonly<Record<string, AnswerValue>>) {
+  return {
+    kind: "answer",
+    values,
+  };
+}
+
+/** Decide about one tool call. A permanent permission has no form here. */
+function permissionReply(
+  decision:
+    /** Let the tool run this one time. */
+    | "once"
+    /** Keep the tool from running. */
+    | "reject",
+) {
+  return {
+    kind: "permission",
+    decision,
+  };
+}
+
+/** End a question without an answer. */
+function dismissal() {
+  return {
+    kind: "dismiss",
+  };
+}
+
+/** The caller gave this kind of reply. */
+function isGiven(given: boolean) {
+  return given;
+}
+
+/** Choose the reply that the flags describe, or reject them unless they give exactly one kind. */
+const chosenReply = Effect.fn(function* (flags: ReplyFlags) {
+  const { values, items, allowOnce, reject, dismiss } = flags;
+
+  const hasAnswer = values.length > 0 || items.length > 0;
+
+  const given = [hasAnswer, allowOnce, reject, dismiss].filter(isGiven);
+
+  if (given.length !== 1) {
+    return yield* Effect.fail(invalidInput());
+  }
+
+  if (allowOnce) {
+    return permissionReply("once");
+  }
+
+  if (reject) {
+    return permissionReply("reject");
+  }
+
+  if (dismiss) {
+    return dismissal();
+  }
+
+  return answerReply(yield* answerValues(values, items));
+});
+
+/** Show the native requests of an execution. Reading them answers nothing. */
+const listDecisions = Command.make(
+  "list",
+  execution,
+  Effect.fn(
+    /** Validate the execution target and display its requests with their digests. */
+    function* showDecisions(args) {
+      const params = yield* input(Target, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.pending({
+          params,
+        }),
+      );
+    },
+  ),
+);
+
+/** Reply to one native request with the digest that the caller has seen. */
+const answerDecision = Command.make(
+  "answer",
+  answerFlags,
+  Effect.fn(
+    /** Validate the whole call, then send the reply and display its receipt. */
+    function* submitReply({ values, items, allowOnce, reject, dismiss, ...args }) {
+      const chosen = yield* chosenReply({
+        values,
+        items,
+        allowOnce,
+        reject,
+        dismiss,
+      });
+
+      const payload = yield* input(Answer, {
+        schemaVersion: 1,
+        ...args,
+        reply: chosen,
+      });
+
+      const api = yield* client;
+
+      yield* reply(
+        api.answer({
+          payload,
+        }),
+      );
+    },
+  ),
+);
+
+/** Group the commands for native requests. The approval of a plan stays with `decide`. */
+const decision = Command.make("decision").pipe(
+  Command.withSubcommands([
+    listDecisions.pipe(
+      Command.withDescription("Show the questions and permission requests of an execution."),
+    ),
+    answerDecision.pipe(Command.withDescription("Send one reply to a request from the list.")),
+  ]),
+);
+
 const cli = Command.make("tessera").pipe(
   Command.withDescription(
     "Use the local API with TESSERA_ORIGIN, TESSERA_TOKEN and optional TESSERA_SOCKET.",
@@ -658,6 +877,7 @@ const cli = Command.make("tessera").pipe(
     control("cancel").pipe(Command.withDescription("Cancel the execution at the given ticket.")),
     evidence.pipe(Command.withDescription("Retrieve evidence as base64 in JSON.")),
     ci.pipe(Command.withDescription("Preview, start and read workflow runs.")),
+    decision.pipe(Command.withDescription("List and answer what waits inside a run.")),
   ]),
 );
 

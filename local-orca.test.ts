@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   constants,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -30,8 +31,13 @@ import {
   terminalService,
 } from "./api/orca-fixture.ts";
 import { type ControlledWorker, supervisedOrca } from "./api/orca-worker-fixture.ts";
+import type { NativeRequest, Reply } from "./core/decision.ts";
+import type { DecisionAdapter, SentReply } from "./runtime/decisions.ts";
+import { orcaDecisions } from "./runtime/orca-decisions.ts";
 import type { Ticket } from "./core/guided.ts";
 import { sha256 } from "./digest.ts";
+import type { ClientSession } from "./local-api.ts";
+import { receiptOf } from "./local-decisions-fixture.ts";
 import {
   evaluateImports,
   type StartedCheck,
@@ -44,7 +50,7 @@ import {
   outputContract,
   type OutputReader,
 } from "./runtime/native-output.ts";
-import type { Scenario as ModelScenario } from "./runtime/service-fixture.ts";
+import type { ModelCall, Scenario as ModelScenario } from "./runtime/service-fixture.ts";
 import { startExecution } from "./state/postgres.ts";
 import { allowTestStart } from "./state/start-fixture.ts";
 import {
@@ -56,7 +62,7 @@ import {
 } from "./guided-fixture.ts";
 import { readGuided, stepGuided } from "./guided.ts";
 import { initial, listen, owner, start } from "./local-api-fixture.ts";
-import { migrateOperations } from "./runtime/operations.ts";
+import { migrateOperations, uncertain } from "./runtime/operations.ts";
 import { configureModel } from "./runtime/loopback-fixture.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
@@ -68,6 +74,7 @@ import {
   orcaCommand,
   OrcaWorker,
   releaseWorker,
+  stopWorker,
   workerUnit,
 } from "./runtime/orca-work.ts";
 import { type SavedWork, workStore } from "./runtime/work-store.ts";
@@ -162,8 +169,41 @@ function managedCheckout() {
   return {};
 }
 
+/** Supply the settings of a session that offers pending decisions. */
+type Offered = ClientSession["decisions"];
+
+/** Let the executor offer pending decisions only to a session that asks for them. */
+function executorOptions(
+  options: Service["options"],
+  decisions: Offered,
+): Service["options"] & {
+  /** Offer the pending decisions of the sessions. */
+  readonly decisions?: true;
+} {
+  return decisions
+    ? {
+        ...options,
+        decisions: true,
+      }
+    : options;
+}
+
+/** Leave the key out, because a session without it offers no pending decisions. */
+function sessionOffer(decisions: Offered) {
+  return decisions
+    ? {
+        decisions,
+      }
+    : {};
+}
+
 /** Migrate storage and prepare the checkout, evidence, and operator and approver servers. */
-const setup = Effect.fn(function* (service: Service, ownership: Ownership, plan = initial.plan) {
+const setup = Effect.fn(function* (
+  service: Service,
+  ownership: Ownership,
+  plan = initial.plan,
+  decisions?: Offered,
+) {
   yield* migrate;
 
   yield* migrateOperations;
@@ -202,19 +242,20 @@ const setup = Effect.fn(function* (service: Service, ownership: Ownership, plan 
   const guided = yield* Effect.promise(
     /** Create the operator's guided client using the fixture's service options. */
     function openOperatorClient() {
-      return operatorClient(service.options);
+      return operatorClient(executorOptions(service.options, decisions));
     },
   );
 
   const lead = yield* Effect.promise(
     /** Create the approver's guided client using the fixture's service options. */
     function openApproverClient() {
-      return approverClient(service.options);
+      return approverClient(executorOptions(service.options, decisions));
     },
   );
 
   const binding = {
     ...owner,
+    ...sessionOffer(decisions),
     /** Report whether the shared access setting currently permits requests. */
     allow: () => allowed,
     prepare,
@@ -366,6 +407,33 @@ function change(ticket: Ticket, actorId: string, request: string, chosen: Launch
   ];
 }
 
+/** Name a listed decision as a reply repeats it. */
+type Listed = {
+  /** Identify the decision. */
+  readonly decisionId: string;
+
+  /** Repeat the digest of the shown request. */
+  readonly seen: string;
+};
+
+/** Write the text of one field as the flags of the command line. */
+function valueFlag([key, text]: [string, unknown]) {
+  return ["--value", `${key}=${String(text)}`];
+}
+
+/** Write a reply as the flags of the command line. */
+function replyFlags(reply: Reply) {
+  if (reply.kind === "permission") {
+    return reply.decision === "once" ? ["--allow-once"] : ["--reject"];
+  }
+
+  if (reply.kind === "dismiss") {
+    return ["--dismiss"];
+  }
+
+  return Object.entries(reply.values).flatMap(valueFlag);
+}
+
 /** Prepare Orca terminal commands for an actor at the supplied checkout path. */
 const terminal = Effect.fn(function* (
   root: string,
@@ -398,6 +466,22 @@ const terminal = Effect.fn(function* (
     ]),
     plan: call(server, ["plan", ...execution]),
     status: call(server, ["status", ...execution]),
+    pending: call(server, ["decision", "list", ...execution]),
+
+    /** Reply to a listed decision with the flags of the command line. */
+    answerDecision: ({ decisionId, seen }: Listed, requestId: string, reply: Reply) =>
+      call(server, [
+        "decision",
+        "answer",
+        ...execution,
+        "--decision",
+        decisionId,
+        "--request",
+        requestId,
+        "--seen",
+        seen,
+        ...replyFlags(reply),
+      ]),
 
     /** Import a file that lies below the directory of the terminal. */
     importFile: (file: string) => call(server, ["import", file, ...project]),
@@ -453,6 +537,17 @@ const connect = Effect.fn(function* (
     }),
     plan: call("plan", run),
     status: call("attach", run),
+    pending: call("pending", run),
+
+    /** Reply to a listed decision through the plugin. */
+    answerDecision: ({ decisionId, seen }: Listed, requestId: string, reply: Reply) =>
+      call("answer", {
+        ...run,
+        decisionId,
+        requestId,
+        seen,
+        reply,
+      }),
 
     /** Request evidence from OpenCode using the supplied artifact reference. */
     evidence: (ref: Reference) => call("evidence", ref),
@@ -3782,6 +3877,1002 @@ postgresSuite(
             await database().runPromise(Effect.scoped(keepSubmissionAcrossClients(service, model)));
           },
           model.scenario,
+        );
+      },
+      180000,
+    );
+  },
+);
+
+/** Offer pending decisions with ten minutes to reply. */
+const decisionWindow = {
+  windowSeconds: 600,
+};
+
+const offeredColour = "crimson";
+
+const chosenColour = "emerald";
+
+/** Ask the user one question with two options. */
+const questionCall: ModelCall = {
+  name: "question",
+  arguments: JSON.stringify({
+    questions: [
+      {
+        header: "Colour",
+        question: "Which colour?",
+        options: [
+          {
+            label: offeredColour,
+            description: "Warm",
+          },
+          {
+            label: chosenColour,
+            description: "Cool",
+          },
+        ],
+      },
+    ],
+  }),
+};
+
+const effectFile = "effect.txt";
+
+/** Append one line to a file of the checkout. */
+const shellCall: ModelCall = {
+  name: "shell",
+  arguments: JSON.stringify({
+    command: `printf 'line\\n' >> ${effectFile}`,
+  }),
+};
+
+/** Make every shell command wait for a permission. */
+function askForShell(home: string, directory: string, model: object) {
+  return configureModel(home, directory, {
+    ...model,
+    permissions: [
+      {
+        action: "shell",
+        resource: "*",
+        effect: "ask",
+      },
+    ],
+  });
+}
+
+/** A tool result is a message of the tool. */
+function isToolMessage({ role }: (typeof modelRequest.Type)["messages"][number]) {
+  return role === "tool";
+}
+
+/** Read the tool results that a model request carries. */
+function toolMessages(body: string) {
+  return S.decodeUnknownSync(modelRequest)(JSON.parse(body)).messages.filter(isToolMessage);
+}
+
+/** Call the tool until the request holds its result, and keep the latest request. */
+function toolModel(call: ModelCall, configure: ModelScenario["setup"]) {
+  const bodies: string[] = [];
+
+  /** Answer a request that already has a tool result with plain text. */
+  function respond(body: string) {
+    bodies.push(body);
+
+    return toolMessages(body).length === 0 ? call : undefined;
+  }
+
+  const scenario: ModelScenario = {
+    setup: configure,
+    respond,
+  };
+
+  /** Write the tool results of the latest request as one text. */
+  function latestResults() {
+    return JSON.stringify(toolMessages(bodies.at(-1) ?? "null"));
+  }
+
+  return {
+    scenario,
+    latestResults,
+  };
+}
+
+/** Start a run in a terminal, approve it and submit its prompt. */
+const startPromptedRun = Effect.fn(function* (env: Scenario, service: Service) {
+  const session = yield* terminal(env.tree.root, env.tree.path, env.operator);
+
+  const { ticket } = receipt(yield* session.begin);
+
+  const ready = yield* approveRun(env, "Orca", firstRun, ticket);
+
+  return yield* dispatch(env, ready, service);
+});
+
+/** Reach the run's session as a further client of the service. */
+function serviceClient(service: Service) {
+  return OpenCode.make({
+    baseUrl: service.options.baseUrl,
+    headers: service.options.headers,
+    fetch,
+  });
+}
+
+/** Read the only decision of a view, which a reply names. */
+const oneDecision = S.decodeUnknownSync(
+  S.Struct({
+    /** Require exactly one decision. */
+    decisions: S.Tuple([
+      S.Struct({
+        /** Identify the decision. */
+        decisionId: S.String,
+
+        /** Repeat the digest of the shown request. */
+        seen: S.String,
+      }),
+    ]),
+  }),
+);
+
+/** Read the decisions of a view without judging them. */
+const anyDecisions = S.decodeUnknownSync(
+  S.Struct({
+    /** Hold the listed decisions. */
+    decisions: S.Array(S.Unknown),
+  }),
+);
+
+/** The model has not called its tool yet. */
+function listsNothing(view: unknown) {
+  return anyDecisions(view).decisions.length === 0;
+}
+
+/** Say when to list again, for about ten seconds of pauses at most. */
+const untilListed = {
+  while: listsNothing,
+  times: 100,
+  schedule: Schedule.spaced(100),
+};
+
+/** Describe the question as both clients show it while it waits. */
+function expectedQuestion() {
+  return {
+    decisionId: expect.any(String),
+    source: "opencode",
+    kind: "question",
+    consequence: "The session continues with this answer.",
+    shown: {
+      kind: "question",
+      title: expect.any(String),
+      fields: [
+        {
+          key: "q0",
+          label: expect.any(String),
+          choices: [offeredColour, chosenColour],
+          freeText: true,
+          many: false,
+        },
+      ],
+    },
+    seen: expect.any(String),
+    deadline: expect.anything(),
+    state: "pending",
+    canAnswer: true,
+  };
+}
+
+/** Describe the permission of the shell command as both clients show it while it waits. */
+function expectedPermission() {
+  return {
+    decisionId: expect.any(String),
+    source: "opencode",
+    kind: "permission",
+    consequence: "The tool runs once. This is no Tessera approval.",
+    shown: {
+      kind: "permission",
+      action: "shell",
+      resources: expect.any(Array),
+      input: expect.stringContaining(effectFile),
+    },
+    seen: expect.any(String),
+    deadline: expect.anything(),
+    state: "pending",
+    canAnswer: true,
+  };
+}
+
+/** The view holds exactly these decisions, all of which Tessera can answer. */
+function expectView(observed: unknown, ...decisions: readonly unknown[]) {
+  expect(observed).toEqual({
+    decisions,
+    route: "tessera",
+    missing: [],
+  });
+}
+
+/** The second client lists exactly what the first one showed. */
+function expectSameView(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The reply returns exactly this receipt. */
+function expectAnswerReceipt(observed: unknown, expected: ReturnType<typeof receiptOf>) {
+  expect(observed).toEqual(expected);
+}
+
+/** The model got the chosen option as its tool result and not the other one. */
+function expectChosenAlone(observed: string) {
+  expect(observed).toContain(chosenColour);
+
+  expect(observed).not.toContain(offeredColour);
+}
+
+/** Let the model ask in a run, and show the question in one of two connected clients. */
+const showQuestion = Effect.fn(function* (service: Service, showing: App, answering: App) {
+  const env = yield* setup(service, "external", initial.plan, decisionWindow);
+
+  const pending = yield* startPromptedRun(env, service);
+
+  const first = yield* connect(showing, env.tree.root, env.tree.path, env.operator);
+
+  const second = yield* connect(answering, env.tree.root, env.tree.path, env.operator);
+
+  const shown = yield* first.pending.pipe(Effect.repeat(untilListed));
+
+  expectView(shown, expectedQuestion());
+
+  return {
+    env,
+    pending,
+    first,
+    second,
+    shown,
+  };
+});
+
+/** Receive the waiting question with both clients and the run. */
+type ShownQuestion = Effect.Success<ReturnType<typeof showQuestion>>;
+
+/** Answer in the second client what the first one showed, and describe the view that follows. */
+const answerInSecond = Effect.fn(function* ({ second, shown }: ShownQuestion) {
+  const listed = yield* second.pending;
+
+  expectSameView(listed, shown);
+
+  const [decision] = oneDecision(listed).decisions;
+
+  const reply: Reply = {
+    kind: "answer",
+    values: {
+      q0: chosenColour,
+    },
+  };
+
+  const applied = receiptOf(decision.decisionId, "REQUEST-colour", reply);
+
+  expectAnswerReceipt(yield* second.answerDecision(decision, "REQUEST-colour", reply), applied);
+
+  return {
+    ...expectedQuestion(),
+    decisionId: decision.decisionId,
+    seen: decision.seen,
+    state: "applied",
+    canAnswer: false,
+    receipt: applied,
+  };
+});
+
+/** Show a question in one client and answer it in the other one. */
+const answerAcrossClients = Effect.fn(function* (
+  service: Service,
+  model: ReturnType<typeof toolModel>,
+  showing: App,
+  answering: App,
+) {
+  const question = yield* showQuestion(service, showing, answering);
+
+  const { env, pending, first } = question;
+
+  const answered = yield* answerInSecond(question);
+
+  yield* completedSession(env.guided, yield* readGuided(env.guided, pending.observe));
+
+  expectChosenAlone(model.latestResults());
+
+  expectServiceCount(service.calls(), 2);
+
+  expectView(yield* first.pending, answered);
+});
+
+/** Send a prompt to the waiting session from outside Tessera. */
+function promptFromOutside(service: Service, session: string) {
+  return Effect.promise(
+    /** The text names an offered option. */
+    function promptAgain() {
+      return serviceClient(service).session.prompt({
+        sessionID: session,
+        text: `Use ${offeredColour}.`,
+      });
+    },
+  );
+}
+
+/** Nothing proves the outcome of the run. */
+function expectUncertain(observed: unknown) {
+  expect(observed).toStrictEqual(uncertain);
+}
+
+/** Wait until the model has got both the answer and the further prompt. */
+function awaitSecondCall(service: Service) {
+  /** The session has not gone on yet. */
+  function isWaiting(calls: number) {
+    return calls < 2;
+  }
+
+  return Effect.sync(service.calls).pipe(
+    Effect.repeat({
+      while: isWaiting,
+      times: 100,
+      schedule: Schedule.spaced(100),
+    }),
+  );
+}
+
+/**
+ * Send a further prompt while a question waits, and answer the question after it. The prompt is no
+ * answer. It also takes the proof away that the result belongs to the run alone, so the run stays
+ * uncertain.
+ */
+const answerAfterFurtherPrompt = Effect.fn(
+  /** The question stays the same, and only the reply of the client reaches the tool. */
+  function* answerDespitePrompt(service: Service, model: ReturnType<typeof toolModel>) {
+    const question = yield* showQuestion(service, "OpenCode", "Orca");
+
+    const { env, pending, first } = question;
+
+    yield* promptFromOutside(service, pending.work.session);
+
+    const answered = yield* answerInSecond(question);
+
+    yield* awaitSecondCall(service);
+
+    expectChosenAlone(model.latestResults());
+
+    const run = yield* readGuided(env.guided, pending.observe);
+
+    const refused = yield* completedSession(env.guided, run).pipe(Effect.flip);
+
+    expectUncertain(refused);
+
+    expectServiceCount(service.calls(), 2);
+
+    expectView(yield* first.pending, answered);
+  },
+);
+
+/** Read the lines that the shell command has written into the checkout. */
+function writtenLines(directory: string) {
+  const path = join(directory, effectFile);
+
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
+}
+
+/** Read the approvals of Tessera in a stable order. */
+const approvalRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`select approval_id,status,scope from tessera_approvals order by approval_id`;
+});
+
+/** Read what an approval of Tessera would change. */
+const tesseraState = Effect.fn(function* (env: Scenario, observe: Ticket) {
+  const { ticket } = yield* readGuided(env.guided, observe);
+
+  return {
+    ticket,
+    approvals: yield* approvalRows,
+  };
+});
+
+/** Wait until the session is idle and read the permissions that its project has saved. */
+function grantsOfIdleSession(service: Service, sessionID: string) {
+  const client = serviceClient(service);
+
+  return Effect.promise(
+    /** Wait for the end of the turn before the list is read. */
+    async function readSavedGrants() {
+      await client.experimental.session.wait(
+        {
+          sessionID,
+        },
+        {
+          signal: AbortSignal.timeout(60000),
+        },
+      );
+
+      const { projectID } = await client.session.get({
+        sessionID,
+      });
+
+      return client.permission.saved.list({
+        projectID,
+      });
+    },
+  );
+}
+
+/** The command wrote exactly these lines. */
+function expectLines(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The reply saved no permission for later calls. */
+function expectNoSavedGrant(observed: unknown) {
+  expect(observed).toStrictEqual([]);
+}
+
+/** The ticket of the run and its approvals are as before the reply. */
+function expectSameTesseraState(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Decide in a terminal about the shell command that the run waits to make. */
+const decideShellCommand = Effect.fn(function* (
+  service: Service,
+  decision: "once" | "reject",
+  lines: readonly string[],
+) {
+  const env = yield* setup(service, "external", initial.plan, decisionWindow);
+
+  const pending = yield* startPromptedRun(env, service);
+
+  const client = yield* connect("Orca", env.tree.root, env.tree.path, env.operator);
+
+  const shown = yield* client.pending.pipe(Effect.repeat(untilListed));
+
+  expectView(shown, expectedPermission());
+
+  expectLines(writtenLines(env.tree.path), []);
+
+  const before = yield* tesseraState(env, pending.observe);
+
+  const [listed] = oneDecision(shown).decisions;
+
+  const reply: Reply = {
+    kind: "permission",
+    decision,
+  };
+
+  expectAnswerReceipt(
+    yield* client.answerDecision(listed, "REQUEST-shell", reply),
+    receiptOf(listed.decisionId, "REQUEST-shell", reply),
+  );
+
+  expectNoSavedGrant(yield* grantsOfIdleSession(service, pending.work.session));
+
+  expectLines(writtenLines(env.tree.path), lines);
+
+  expectSameTesseraState(yield* tesseraState(env, pending.observe), before);
+});
+
+/** Let the test read and answer the questions of its own worker at any time. */
+function allowWorkerActions() {
+  return true;
+}
+
+/** Start the only worker of a new repository in a temporary Orca, with the adapter for it. */
+const superviseWorker = Effect.fn(
+  /** The worker has sent no message yet. */
+  function* startSupervised(spec: string) {
+    const { root } = yield* disposableRepository;
+
+    const supervisor = yield* supervisedOrca(root);
+
+    const worker = yield* supervisor.startWorker(spec);
+
+    const command = orcaCommand(supervisor.installation);
+
+    const adapter = orcaDecisions({
+      command,
+      worker: worker.identities,
+      coordinator: supervisor.coordinator,
+      allow: allowWorkerActions,
+    });
+
+    return {
+      supervisor,
+      worker,
+      command,
+      adapter,
+    };
+  },
+);
+
+/** Receive a supervised worker, with its Orca and the adapter for it. */
+type Supervised = Effect.Success<ReturnType<typeof superviseWorker>>;
+
+/** Let a supervised worker of a temporary Orca ask one question with two options. */
+const askFromWorker = Effect.fn(
+  /** Start the worker and wait until its question is saved. */
+  function* startAsking() {
+    const supervised = yield* superviseWorker("Ask for a colour.");
+
+    const question = yield* supervised.worker.ask("Which colour?", [offeredColour, chosenColour]);
+
+    return {
+      ...supervised,
+      question,
+    };
+  },
+);
+
+/** Receive the worker that waits for an answer, with its Orca and the adapter for it. */
+type Asking = Effect.Success<ReturnType<typeof askFromWorker>>;
+
+/** Describe the list that holds the question of this worker alone. */
+function listedQuestion({ worker, question }: Asking) {
+  const { runId, dispatchId } = worker.identities;
+
+  return {
+    requests: [
+      {
+        source: "orca",
+        instance: runId,
+        session: dispatchId,
+        request: question,
+        shown: {
+          kind: "question",
+          title: "Which colour?",
+          fields: [
+            {
+              key: "answer",
+              label: "Answer",
+              choices: [offeredColour, chosenColour],
+              freeText: false,
+              many: false,
+            },
+          ],
+        },
+      },
+    ],
+    hostOnly: 0,
+  };
+}
+
+/** Return the first listed request, or throw if the list is empty. */
+function firstRequest({ requests }: Effect.Success<DecisionAdapter["list"]>): NativeRequest {
+  const [request] = requests;
+
+  if (!request) {
+    throw Error("Expected a listed request");
+  }
+
+  return request;
+}
+
+/** Build one answer to the question under a new retry ID. */
+function textAnswer(request: NativeRequest, text: string): SentReply {
+  return {
+    request,
+    reply: {
+      kind: "answer",
+      values: {
+        answer: text,
+      },
+    },
+    retry: randomUUID(),
+  };
+}
+
+/** The adapter lists exactly these requests. */
+function expectNativeList(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** The reply failed with this reason. */
+function expectRefusedReply(observed: RuntimeFailure, expected: RuntimeFailure["reason"]) {
+  expect(observed.reason).toBe(expected);
+}
+
+/** The worker reads exactly this answer. */
+function expectReceivedText(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** The adapter reports that nothing can take an answer to the request of this process. */
+function expectGone(observed: unknown) {
+  expect(observed).toStrictEqual({
+    found: "gone",
+    sameInstance: true,
+  });
+}
+
+/** Refuse a text of its own, then send one answer and refuse a different second one. */
+const answerWorkerOnce = Effect.fn(
+  /** The worker reads the first answer before and after the second attempt. */
+  function* answerOnce() {
+    const asking = yield* askFromWorker();
+
+    const { supervisor, worker, question, adapter } = asking;
+
+    const listed = yield* adapter.list;
+
+    expectNativeList(listed, listedQuestion(asking));
+
+    const request = firstRequest(listed);
+
+    const unoffered = textAnswer(request, "turquoise");
+
+    expectRefusedReply(yield* Effect.flip(adapter.reply(unoffered)), "Unavailable");
+
+    expectNativeList(yield* adapter.list, listedQuestion(asking));
+
+    yield* adapter.reply(textAnswer(request, chosenColour));
+
+    expectReceivedText(yield* worker.receive(question), chosenColour);
+
+    const second = textAnswer(request, offeredColour);
+
+    expectRefusedReply(yield* Effect.flip(adapter.reply(second)), "UnknownOutcome");
+
+    expectReceivedText(yield* worker.receive(question), chosenColour);
+
+    const workers = yield* supervisor.workers();
+
+    expectSingleLaunch(supervisor.launches(), workers, worker.identities.dispatchId);
+  },
+);
+
+/** Stop a worker that waits for an answer and then try to answer it. */
+const answerStoppedWorker = Effect.fn(
+  /** Orca keeps the message, but the adapter offers and delivers nothing. */
+  function* answerStopped() {
+    const { worker, command, adapter } = yield* askFromWorker();
+
+    const request = firstRequest(yield* adapter.list);
+
+    yield* stopWorker(command, worker.identities, randomUUID());
+
+    yield* awaitEnd(worker);
+
+    expectNativeList(yield* adapter.list, {
+      requests: [],
+      hostOnly: 0,
+    });
+
+    const late = textAnswer(request, chosenColour);
+
+    expectRefusedReply(yield* Effect.flip(adapter.reply(late)), "UnknownOutcome");
+
+    expectGone(yield* adapter.find(late));
+
+    // A question that Orca no longer held unread would be `unknown` here, not `gone`.
+    expectGone(
+      yield* adapter.find({
+        request,
+      }),
+    );
+  },
+);
+
+/** Let the test cut the requests that the host sends to its service, and restore them. */
+function switchedTransport(service: Service) {
+  const send = service.options.fetch ?? fetch;
+
+  let isCut = false;
+
+  /** Send a request, unless the transport is cut. */
+  async function transport(...request: Parameters<typeof fetch>) {
+    if (isCut) {
+      throw new TypeError("The host transport is down");
+    }
+
+    return send(...request);
+  }
+
+  return {
+    service: {
+      ...service,
+      options: {
+        ...service.options,
+        fetch: transport,
+      },
+    },
+
+    /** Fail every further request. */
+    cut() {
+      isCut = true;
+    },
+
+    /** Send requests again. */
+    restore() {
+      isCut = false;
+    },
+  };
+}
+
+/** Read the only decision of a view with all its fields. */
+const wholeDecision = S.decodeUnknownSync(
+  S.Struct({
+    /** Require exactly one decision. */
+    decisions: S.Tuple([S.Record(S.String, S.Unknown)]),
+  }),
+);
+
+/** Describe the saved decision of a view while the host of the run cannot be asked. */
+function savedView(shown: unknown) {
+  const [decision] = wholeDecision(shown).decisions;
+
+  return {
+    decisions: [
+      {
+        ...decision,
+        canAnswer: false,
+      },
+    ],
+    route: "host-only",
+    missing: ["decisions"],
+  };
+}
+
+/** The run keeps its ticket, execution and operation. */
+function expectSameRun(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/**
+ * Cut the host from its service while a question waits, and answer it after the host is back. Both
+ * clients keep the saved decision, and the refused reply of the plugin leaves no claim.
+ */
+const answerAfterAbsence = Effect.fn(
+  /** Both clients keep one decision, and the model gets one answer. */
+  function* answerAfterReturn(service: Service, model: ReturnType<typeof toolModel>) {
+    const link = switchedTransport(service);
+
+    const env = yield* setup(link.service, "external", initial.plan, decisionWindow);
+
+    const pending = yield* startPromptedRun(env, link.service);
+
+    const command = yield* connect("Orca", env.tree.root, env.tree.path, env.operator);
+
+    const plugin = yield* connect("OpenCode", env.tree.root, env.tree.path, env.operator);
+
+    const shown = yield* command.pending.pipe(Effect.repeat(untilListed));
+
+    expectView(shown, expectedQuestion());
+
+    expectSameView(yield* plugin.pending, shown);
+
+    const before = yield* readGuided(env.guided, pending.observe);
+
+    const [decision] = oneDecision(shown).decisions;
+
+    const reply: Reply = {
+      kind: "answer",
+      values: {
+        q0: chosenColour,
+      },
+    };
+
+    link.cut();
+
+    expectSameView(yield* command.pending, savedView(shown));
+
+    expectSameView(yield* plugin.pending, savedView(shown));
+
+    expectReply(yield* plugin.answerDecision(decision, "REQUEST-colour", reply), {
+      error: "unsupported",
+    });
+
+    expectServiceCount(service.calls(), 1);
+
+    link.restore();
+
+    expectSameView(yield* command.pending, shown);
+
+    // Another request ID would be refused if the plugin had left a claim.
+    expectAnswerReceipt(
+      yield* command.answerDecision(decision, "REQUEST-terminal", reply),
+      receiptOf(decision.decisionId, "REQUEST-terminal", reply),
+    );
+
+    yield* completedSession(env.guided, yield* readGuided(env.guided, pending.observe));
+
+    expectChosenAlone(model.latestResults());
+
+    expectServiceCount(service.calls(), 2);
+
+    expectSameRun(yield* readGuided(env.guided, pending.observe), before);
+  },
+);
+
+/** Let the worker escalate, and reply with the word of an approval as its coordinator. */
+const replyToEscalation = Effect.fn(
+  /** Both messages go through the command line of the worker's own Orca. */
+  function* escalateAndReply({ supervisor, worker }: Supervised) {
+    const message = yield* worker.escalate("The task is blocked until the plan is approved.");
+
+    yield* supervisor.reply(message, "approved");
+  },
+);
+
+/** Reply to an escalation while the plan waits for its approval, and again after its use. */
+const escalateAroundApproval = Effect.fn(
+  /** Only the approval in Tessera lets the run send its prompt. */
+  function* keepApprovalApart(service: Service) {
+    const supervised = yield* superviseWorker("Report that you are blocked.");
+
+    const env = yield* setup(service, "external");
+
+    const view = yield* begin(env, "Orca");
+
+    const waiting = yield* tesseraState(env, view.ticket);
+
+    yield* replyToEscalation(supervised);
+
+    expectSameTesseraState(yield* tesseraState(env, view.ticket), waiting);
+
+    expectServiceCount(service.prompts(), 0);
+
+    expectNativeList(yield* supervised.adapter.list, {
+      requests: [],
+      hostOnly: 0,
+    });
+
+    const ready = yield* approveRun(env, "Orca", firstRun, view.ticket);
+
+    const pending = yield* dispatch(env, ready, service);
+
+    expectServiceCount(service.prompts(), 1);
+
+    const used = yield* tesseraState(env, pending.observe);
+
+    yield* replyToEscalation(supervised);
+
+    expectSameTesseraState(yield* tesseraState(env, pending.observe), used);
+
+    expectServiceCount(service.prompts(), 1);
+  },
+);
+
+postgresSuite(
+  "pending decisions of both clients",
+  /** What one client shows, the other one answers, and the native session goes on. */
+  function answerNativeRequests({ database }) {
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "answer in the terminal what the plugin showed",
+      /** The command line answers the decision that the plugin listed. */
+      async function answerInTerminal() {
+        const model = toolModel(questionCall, configureModel);
+
+        await fixture(
+          /** Show in the plugin and answer in an Orca terminal. */
+          async function showInPlugin(service) {
+            await database().runPromise(
+              Effect.scoped(answerAcrossClients(service, model, "OpenCode", "Orca")),
+            );
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "answer in the plugin what the terminal showed",
+      /** The plugin answers the decision that the command line listed. */
+      async function answerInPlugin() {
+        const model = toolModel(questionCall, configureModel);
+
+        await fixture(
+          /** Show in an Orca terminal and answer in the plugin. */
+          async function showInTerminal(service) {
+            await database().runPromise(
+              Effect.scoped(answerAcrossClients(service, model, "Orca", "OpenCode")),
+            );
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "take a further prompt that names an option for no answer",
+      /** The question waits on, and the terminal answers it. */
+      async function promptWhileWaiting() {
+        const model = toolModel(questionCall, configureModel);
+
+        await fixture(
+          /** Prompt the waiting session through a third client. */
+          async function promptFromThird(service) {
+            await database().runPromise(Effect.scoped(answerAfterFurtherPrompt(service, model)));
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "let a command run once and approve nothing in Tessera",
+      /** A permission for one call is no approval and no saved grant. */
+      async function allowOnce() {
+        const model = toolModel(shellCall, askForShell);
+
+        await fixture(
+          /** Allow the command from an Orca terminal. */
+          async function allowCommand(service) {
+            await database().runPromise(
+              Effect.scoped(decideShellCommand(service, "once", ["line"])),
+            );
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "run no command after a rejection and approve nothing in Tessera",
+      /** A rejection from the terminal keeps the command from running. */
+      async function rejectCommand() {
+        const model = toolModel(shellCall, askForShell);
+
+        await fixture(
+          /** Reject the command from an Orca terminal. */
+          async function refuseCommand(service) {
+            await database().runPromise(Effect.scoped(decideShellCommand(service, "reject", [])));
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "answer a worker of Orca once",
+      /** Only an offered option reaches the worker, and only the first one. */
+      async function answerWorker() {
+        await database().runPromise(Effect.scoped(answerWorkerOnce()));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "offer nothing for a stopped worker",
+      /** A question of a stopped worker is neither listed nor answered. */
+      async function offerNothing() {
+        await database().runPromise(Effect.scoped(answerStoppedWorker()));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "keep the question while the host is away",
+      /** The same decision is answered once after the host is back. */
+      async function keepQuestion() {
+        const model = toolModel(questionCall, configureModel);
+
+        await fixture(
+          /** Ask in a run and lose the host before the answer. */
+          async function loseHost(service) {
+            await database().runPromise(Effect.scoped(answerAfterAbsence(service, model)));
+          },
+          model.scenario,
+        );
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "take an escalation of a worker and the reply to it for no approval",
+      /** The word of a coordinator neither grants nor consumes an approval of Tessera. */
+      async function replyIsNoApproval() {
+        await fixture(
+          /** Escalate beside a run whose plan needs its approval. */
+          async function escalateBesideRun(service) {
+            await database().runPromise(Effect.scoped(escalateAroundApproval(service)));
+          },
         );
       },
       180000,

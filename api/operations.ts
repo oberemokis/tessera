@@ -1,4 +1,5 @@
 import { Context, type Effect, Schema as S, type Stream } from "effect";
+import { DecisionState, Reply, Shown } from "../core/decision.ts";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { HostState } from "../core/host-operation.ts";
 import { Delivery, InputReferences, InputType, ManifestEntry } from "../core/input.ts";
@@ -797,6 +798,111 @@ export const CiState = S.Struct({
   support: S.Array(CiSupport),
 });
 
+/** Name one pending decision in the form of every other identifier. */
+const decisionId = S.String.check(S.isPattern(/^DECISION-[A-Za-z0-9][A-Za-z0-9_-]*$/u), limit);
+
+/**
+ * Reply to one native request of an execution. The host supplies the actor, and a reply to a
+ * permission request is no approval of Tessera.
+ */
+export const Answer = S.Struct({
+  /** Identify the execution that waits for the reply. */
+  ...Target.fields,
+
+  /** Require the same wire version as the other commands. */
+  schemaVersion,
+
+  /** Identify the decision, as the list of pending decisions names it. */
+  decisionId,
+
+  /** Identify the request. A repeated request with the same reply returns the first receipt. */
+  requestId,
+
+  /** Supply the digest of the request that the client showed. Another digest is refused. */
+  seen: digest,
+
+  /** Supply the reply. Whether the request takes it is decided against the stored request. */
+  reply: Reply,
+});
+
+/** Receive what is known about a claimed reply. Only the actor who claimed it gets the receipt. */
+export const AnswerReceipt = S.Struct({
+  /** Receive the identifier of the decision. */
+  decisionId,
+
+  /** Receive the identifier of the request that claimed the reply. */
+  requestId,
+
+  /** Learn where the decision stands. A claimed reply does not have to be the one that won. */
+  state: DecisionState,
+
+  /** Receive the reply as it was claimed. */
+  reply: Reply,
+
+  /** Receive the time of the claim in milliseconds since the Unix epoch. It never changes. */
+  recordedAt: S.Int,
+});
+
+/** Show one native request and whether the reading client may answer it. */
+const PendingDecision = S.Struct({
+  /** Receive the identifier under which a client replies. */
+  decisionId,
+
+  /** Learn which tool holds the request. */
+  source: S.Literals([
+    /** OpenCode holds the request. */
+    "opencode",
+    /** Orca holds the request. */
+    "orca",
+  ]),
+
+  /** Learn which kind of reply the request takes. */
+  kind: S.Literals([
+    /** The request takes an answer or a dismissal. */
+    "question",
+    /** The request takes only a permission decision. */
+    "permission",
+  ]),
+
+  /** Receive a fixed sentence of Tessera that says what a reply leads to. */
+  consequence: S.String,
+
+  /** Receive the untrusted text of the request, or null if Tessera cannot show it. */
+  shown: S.NullOr(Shown),
+
+  /** Receive the digest of the request, which a reply must repeat. */
+  seen: digest,
+
+  /** Receive the end of the time to reply in milliseconds since the Unix epoch. */
+  deadline: S.Int,
+
+  /** Learn where the decision stands. */
+  state: DecisionState,
+
+  /** Learn whether the reading client may reply now. */
+  canAnswer: S.Boolean,
+
+  /** Receive the receipt of the reading client. The field is absent if it claimed no reply. */
+  receipt: S.optionalKey(AnswerReceipt),
+});
+
+/** Show the native requests of one execution. Reading them answers nothing. */
+export const PendingView = S.Struct({
+  /** Receive the stored decisions in any state, the oldest first. */
+  decisions: S.Array(PendingDecision),
+
+  /** Learn where every open request can be answered. */
+  route: S.Literals([
+    /** Tessera shows every open request. */
+    "tessera",
+    /** At least one open request can only be seen or answered at the host. */
+    "host-only",
+  ]),
+
+  /** Name what the adapter lacks: `decisions`, or a kind of reply that it cannot send. */
+  missing: S.Array(S.String),
+});
+
 /** Safe failures shared by transports. Internal errors never carry diagnostic details here. */
 export const Conflict = S.TaggedStruct("Conflict", {
   /** Distinguish request reuse, the execution state, an unsettled issue and oversized inputs. */
@@ -812,6 +918,25 @@ export const Conflict = S.TaggedStruct("Conflict", {
     "source",
     /** The listed inputs are too large together. Nothing was stored. */
     "inputs",
+  ]),
+});
+
+/** Refuse a reply to a native request. The call sent nothing, and the reason holds no content. */
+export const AnswerConflict = S.TaggedStruct("Conflict", {
+  /** Distinguish the end of a decision, request reuse and a reply that does not fit. */
+  reason: S.Literals([
+    /** Another reply won, or the decision ended. */
+    "settled",
+    /** The request identifier already belongs to another reply or to another decision. */
+    "otherReply",
+    /** The client saw another text, or the run, its plan or its grant changed. */
+    "stale",
+    /** The time to reply passed before the claim. */
+    "expired",
+    /** The request does not take this reply. */
+    "invalid",
+    /** The adapter of the run cannot send this reply. */
+    "unsupported",
   ]),
 });
 
@@ -833,6 +958,13 @@ export type CommandFailure =
   | Failure
   /** The command conflicts with an earlier request, the run, its issue, or the input limit. */
   | typeof Conflict.Type;
+
+/** A reply can report standard service failures or the reason why it was not sent. */
+export type AnswerFailure =
+  /** The reply reports access denial, unavailability, or a missing decision. */
+  | Failure
+  /** The decision does not take the reply, or does not take it any more. */
+  | typeof AnswerConflict.Type;
 
 /** An import can report standard service failures or the problem of the file. */
 export type ImportFailure =
@@ -904,6 +1036,12 @@ export class Operations extends Context.Service<
 
     /** Read the CI operations of a run and the actions of one repository. */
     ciState: Operation<typeof CiSelection.Type, typeof CiState.Type>;
+
+    /** Supply an execution key to list its native requests. Listing them answers nothing. */
+    pending: Operation<Key, typeof PendingView.Type>;
+
+    /** Reply once to one native request. This is no approval, and a repeat returns the receipt. */
+    answer: Operation<typeof Answer.Type, typeof AnswerReceipt.Type, AnswerFailure>;
 
     /** Store one file for later starts. The same bytes keep their reference. */
     importInput: Operation<InputFile, typeof ImportedInput.Type, ImportFailure>;
