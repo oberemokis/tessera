@@ -6133,9 +6133,42 @@
         "runtime/operations.ts",
         "state/restore.ts",
         "workspace/allocation.ts",
-        "runtime/opencode.test.ts",
         "state/restore.test.ts",
         "local-orca.test.ts",
+        "README.md",
+        "api/orca-attach.ts",
+        "api/orca-fixture.ts",
+        "api/orca-worker-fixture.ts",
+        "api/orca-worker.ts",
+        "runtime/access-fixture.ts",
+        "runtime/opencode-background.test.ts",
+        "runtime/opencode-background.ts",
+        "runtime/opencode-restricted-session.ts",
+        "runtime/opencode-restricted.test.ts",
+        "runtime/opencode-restrictions.test.ts",
+        "runtime/opencode-restrictions.ts",
+        "runtime/opencode-stop.test.ts",
+        "runtime/opencode-stop.ts",
+        "runtime/opencode-work.test.ts",
+        "runtime/opencode-work.ts",
+        "runtime/opencode.ts",
+        "runtime/orca-work.test.ts",
+        "runtime/orca-work.ts",
+        "runtime/work-history.test.ts",
+        "runtime/work-history.ts",
+        "runtime/work-parity.test.ts",
+        "runtime/work-store.test.ts",
+        "runtime/work-store.ts",
+        "runtime/work.test.ts",
+        "runtime/work.ts",
+        "scripts/test-report.ts",
+        "state/recovery.md",
+        "workflows/engineering.test.ts",
+        "workspace/README.md",
+        "workspace/allocation.test.ts",
+        "runtime/child-limits.test.ts",
+        "runtime/child-limits.ts",
+        "runtime/service-fixture.ts",
         "docs/reports.json#/E-10"
       ],
       "acceptance": [
@@ -6228,7 +6261,59 @@
         "docs/specs/progress.json#/verification/7",
         "docs/specs/progress.json#/verification/8"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-10:AC-01",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Run a child through two rounds beside a background command that ends last, once with a failure and once with success, and observe after each rest of the parent.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-02",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Settle an Orca task as failed while its worker lives, release it, release a checked success twice beside another worker, and attach from a terminal.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-03",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Offer a restricted stage the tool that starts children, nest a child, enroll two children at once at the limit and review the work of the implementer.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-04",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Leave an interruption, a stop and a release without proof, then ask for the lease, the cleanup and another start.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-05",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Cancel while a child or a command still ends with success or failure, and ask for the lease before and after the last writer is gone.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-06",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Lose replies, restart the service, repeat and reorder reports and give a message that only claims to be a result.",
+          "artifact": "docs/reports.json#/E-10/01"
+        },
+        {
+          "acceptance_id": "E-10:AC-07",
+          "revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
+          "result": "pass",
+          "check": "Give both adapters equivalent observations and compare the decision, the budget and the lease, also with the kinds of work swapped.",
+          "artifact": "docs/reports.json#/E-10/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-10/01",
+      "verified_revision": "06adc85b404747a01ed346826eb9c8ef8e2a76c8",
       "scope": "proposal",
       "area": "E"
     },
@@ -10062,7 +10147,7 @@
         "Refuse a session whose model has another variant than the route approves. Report an instruction part of an unknown form as unprovable, also a known message with an unknown field, and list each known harmless part. A route with skills whose session offers no skill tool reports them as missing. Make all four startup controls optional and change one byte of the compiled settings: the stage is refused. The caller receives the gaps of every gate.",
         "Cancel with a target that does not belong to the session. Compare the directory and the metadata of the session before any request that opens a project. Refuse a read of production.env, .env-prod and their variants in any letter case. An ordinary name such as environment.ts is still read. A checkout directory below the root of its repository either resolves a relative path as OpenCode does or is refused.",
         "Let a second client answer a waiting read with once, first while the access rule of Tessera refuses the read and then while it permits it. The session does not complete in either case, because the adapter accepts only calls that it answered itself, also after a restart. The same read answered by Tessera completes, and it still completes when the access ends after the answer.",
-        "Add a prompt of another client to a running session, and separately change a nested AGENTS.md between the check and the read. Cancel still sends one interruption, decided from the saved session and its activity. A cancel for a session of another operation sends none. A settings file that sets only providers or only compaction is named as a conflict with its place."
+        "Add a prompt of another client to a running session, and separately change a nested AGENTS.md between the check and the read. Cancel still sends the stop requests for the work of the stage, decided from the saved records and the activity of the session. A cancel for a session of another operation sends none. A settings file that sets only providers or only compaction is named as a conflict with its place."
       ],
       "acceptance_ids": [
         "E-13:AC-01",
@@ -10137,7 +10222,7 @@
         },
         {
           "kind": "observation",
-          "statement": "Cancel needs a valid history of the session. The diagnosis of conflicts maps neither providers nor compaction to a control.",
+          "statement": "Cancel sends its stop requests also when the history of the session cannot be read. Without proven settings it is admitted only while the service lists the session as active, so a session at rest gets no request. The diagnosis of conflicts maps neither providers nor compaction to a control.",
           "source_ref": "runtime/opencode-settings.ts"
         },
         {
