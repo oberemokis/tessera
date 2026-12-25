@@ -4,6 +4,7 @@ import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import {
   beforeClientCommands,
+  beforeFeedbackReceipts,
   beforeHostOperations,
   beforeImports,
   beforeReviewRequests,
@@ -310,7 +311,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 9);
+    retained(await db.runPromise(Effect.gen(storedState)), 10);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -353,7 +354,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 9);
+    retained(upgraded, 10);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -432,6 +433,9 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       table: "tessera_review_requests",
     },
+    {
+      table: "tessera_feedback_receipts",
+    },
   ])("counts the table $table in the inventory", laterInventory, 30_000);
 
   test.each<PreviousSchema>([
@@ -454,6 +458,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 8,
       schema: beforeReviewRequests,
+    },
+    {
+      version: 9,
+      schema: beforeFeedbackReceipts,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

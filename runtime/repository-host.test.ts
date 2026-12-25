@@ -3060,6 +3060,29 @@ const writeForms: WriteForm[] = [
     privateToken: syntheticToken(secondSite.instance),
     version: null,
   },
+  {
+    name: "a POST with an object inside the body to GitLab",
+    site: secondSite,
+    provider: "gitlab",
+    /** Select the second server. */
+    select: (servers) => servers.second,
+    request: {
+      method: "POST",
+      segments: ["projects", "acme/widgets", "merge_requests", "7", "discussions"],
+      body: {
+        body: "Close the file.",
+        position: {
+          position_type: "text",
+          new_path: "src/journal.ts",
+          new_line: 5,
+        },
+      },
+    },
+    route: "/projects/acme%2Fwidgets/merge_requests/7/discussions",
+    authorization: null,
+    privateToken: syntheticToken(secondSite.instance),
+    version: null,
+  },
 ];
 
 it.live.each(writeForms)(

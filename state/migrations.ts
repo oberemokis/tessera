@@ -203,6 +203,23 @@ function* createReviewRequestTable() {
 
 const reviewRequests = Effect.gen(createReviewRequestTable);
 
+/** Create the table that keeps what each call learned about a comment, without its text. */
+function* createFeedbackReceiptTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // No foreign key, because a refused command has no operation. A repeated command adds a row.
+  yield* sql`create table tessera_feedback_receipts(
+    id bigint generated always as identity primary key,
+    project_id text not null, actor_id text not null, request_id text not null,
+    run_id text not null, receipt jsonb not null,
+    created_at timestamptz not null default clock_timestamp())`;
+
+  yield* sql`create index tessera_feedback_receipts_run
+    on tessera_feedback_receipts(project_id,run_id,id)`;
+}
+
+const feedbackReceipts = Effect.gen(createFeedbackReceiptTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -274,11 +291,22 @@ export const beforeReviewRequests = run({
   loader: Migrator.fromRecord(withRunSources),
 });
 
+const withReviewRequests = {
+  ...withRunSources,
+  "009_review_requests": reviewRequests,
+};
+
+/** Restore the last schema without receipts of comments for upgrade tests. */
+export const beforeFeedbackReceipts = run({
+  table,
+  loader: Migrator.fromRecord(withReviewRequests),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withRunSources,
-    "009_review_requests": reviewRequests,
+    ...withReviewRequests,
+    "010_feedback_receipts": feedbackReceipts,
   }),
 });

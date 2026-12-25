@@ -419,3 +419,80 @@ Known limits:
 - GitHub closes a review if its source branch is deleted. That is a decision of
   the host and no result of an operation.
 - The commits, the title and the body are not searched for credentials.
+
+## Run updates and review feedback
+
+[publishFeedback](host-feedback.ts) posts one approved text as one new comment. An
+`issue.update` goes to the issue that the run was started from, a `change.comment`
+to a pull request or merge request as a whole, and a `change.finding` to one of its
+lines. Each comment is a separate [host operation](#host-writes) with its own
+approval. No comment is edited or deleted.
+
+The owner approves the exact body, the readers of the repository, the issue or the
+change, the commits that the text is about, and the line of a finding. `feedbackPlan`
+returns what the approval covers without asking the host. Call `previewFeedback`
+before asking for the approval. The preview runs every check except the approval and
+writes nothing. It returns the body, the first reason against the comment, the page
+and the present readers. It needs read access to the destination and fails with
+`AccessDenied` without it.
+
+The body names the run and the commit in its first line. The text follows in a
+fence, so a mention, a reference or HTML in it has no effect.
+[The policy](../policies/host-feedback.ts) refuses a text with a credential, a
+private path, a reference to an artifact, a hidden character, an HTML comment or a
+line that looks like a command. An address must lead to the destination.
+
+These checks come right before the write:
+
+- An update needs the actor, the repository and the issue of the start of its
+  execution. Anything else is refused as `origin`. A closed issue is accepted.
+- The readers must be the approved ones. An issue must not be confidential, and
+  neither an issue nor a change may be locked.
+- A change must be open and at its approved head. For a finding, the base and the
+  start must match as well, and the host must show the line. A line that did not
+  change is named by its new number only.
+
+`routes` lists the recorded decisions. Each one enables some kinds of text for one
+destination of one project. Any other write is refused as `disabled`, and a foreign
+address as `link`. Both refusals send nothing and store no operation and no receipt.
+Only the audit trail receives an entry, and the approval stays usable.
+
+Every comment ends with a marker that names the operation. After a lost answer, only
+a comment of our own account with this marker can belong to the operation.
+
+The receipt says what is known about the comment:
+
+- `published` names the operation that posted the comment. The host showed the
+  approved content.
+- `refused` means that this operation posted nothing. It gives the reason only if
+  this call saw one. A repeat of the same request sends nothing, except after a
+  refusal as `disabled` once the route is enabled.
+- `uncertain` means that no answer proves the result. The call looks for the comment
+  once and never sends it again. A repeat of the same request looks again and sends
+  nothing. If the comment stays hidden, look at the page before a new approval.
+
+`observed` gives the ID and the address of a published comment, read again after the
+outcome. If that read fails, they come from the answer to this call. `null` means
+that the comment is not published, was not found or could not be read. `outdated` is
+`true` if the change no longer shows the line, and `null` if the host does not say.
+
+A denied call fails with `HostDenied` and returns no receipt, as for a
+[review request](#review-requests). Each receipt is recorded in
+[`tessera_feedback_receipts`](../state/README.md#run-updates-and-review-feedback)
+through `record`, without the text and the path of a line. A request that is refused
+for its form, as `disabled` or as `link` adds no row. The caller also supplies
+`source`, which reads the captured issue of an execution.
+
+Known limits:
+
+- Private prose is not recognized, so the approval of the exact text is the control.
+  The search for credentials also refuses harmless prose, such as a word behind
+  `bearer`.
+- The readers and the head can change between the last check and the write.
+- A new request with a new approval posts a second comment.
+- A comment changes the content version of its issue, from which another run may
+  have been started.
+- GitHub can cut a long patch without saying so. A line behind a cut between two
+  hunks is refused as `position`.
+- GitLab does not say whether a finding is outdated. Its format is not tested
+  against a live host, so its route stays disabled until G-20.

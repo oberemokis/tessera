@@ -4,10 +4,12 @@ import { decodeHostIntent, type HostEvidence, type HostState } from "../core/hos
 import {
   attribute,
   boundRepositories,
+  coversTarget,
   hostInputDigest,
   mayDispatch,
   readsOriginal,
   type ReadAuthority,
+  type RouteTarget,
 } from "./host-write.ts";
 
 const destination = {
@@ -716,6 +718,97 @@ it(
     expectRepositories(boundRepositories(shared), [shared.destination, shared.destination]);
   },
 );
+
+/** The decision for exactly the project, the repository and the account of the destination. */
+const enabledTarget: RouteTarget = {
+  projectId: intent.projectId,
+  adapter: destination.binding.adapter,
+  apiRoot: destination.apiRoot,
+  repositoryId: destination.repositoryId,
+  principalId: destination.principalId,
+};
+
+/** Name one difference between a decision and the write that it is compared with. */
+type CoverCase = {
+  /** Name the difference in the case title. */
+  readonly name: string;
+
+  /** Replace fields of the decision. */
+  readonly route: Partial<RouteTarget>;
+
+  /** Replace fields of the saved destination before it is decoded. */
+  readonly saved: object;
+};
+
+it.each<CoverCase>([
+  {
+    name: "another project of the route",
+    route: {
+      projectId: "PROJECT-b",
+    },
+    saved: {},
+  },
+  {
+    name: "another project of the saved binding",
+    route: {},
+    saved: {
+      projectId: "PROJECT-b",
+    },
+  },
+  {
+    name: "another installation",
+    route: {
+      adapter: "other-forge",
+    },
+    saved: {},
+  },
+  {
+    name: "another API root",
+    route: {
+      apiRoot: "https://git.example.test/api/v5",
+    },
+    saved: {},
+  },
+  {
+    name: "another repository",
+    route: {
+      repositoryId: "999",
+    },
+    saved: {},
+  },
+  {
+    name: "another account",
+    route: {
+      principalId: "99",
+    },
+    saved: {},
+  },
+])(
+  "not cover a write with $name",
+  /** The exact target is covered, and the one difference is not. */
+  function refuseOtherTarget({ route, saved }) {
+    expectCovered(coversTarget(enabledTarget, intent.projectId, intent.destination), true);
+
+    const otherRoute = {
+      ...enabledTarget,
+      ...route,
+    };
+
+    const moved = intentWith({
+      destination: {
+        ...destination,
+        ...saved,
+      },
+    });
+
+    expectCovered(coversTarget(otherRoute, intent.projectId, moved.destination), false);
+  },
+);
+
+/** The decision covers the write exactly as stated. */
+function expectCovered(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
 
 /** The read check answers for the original caller and repository exactly this. */
 function expectOriginal(observed: boolean, expected: boolean) {

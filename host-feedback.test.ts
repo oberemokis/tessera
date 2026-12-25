@@ -1,0 +1,1633 @@
+import { Effect, Exit, Result, Scope } from "effect";
+import { SqlClient } from "effect/sql";
+import { beforeEach, expect, onTestFinished, test } from "vitest";
+import type { FeedbackReason, FeedbackReceipt } from "./core/host-feedback.ts";
+import type { SavedIssue } from "./memory/repository-issue.ts";
+import {
+  feedbackPlan,
+  previewFeedback,
+  publishFeedback,
+  type ChangeComment,
+  type ChangeFinding,
+  type FeedbackServices,
+  type IssueUpdate,
+} from "./orchestration/host-feedback.ts";
+import {
+  approveWrite,
+  ownerServices,
+  projectId,
+  savedBinding,
+  type OwnerAuthority,
+  type OwnerFacts,
+} from "./owner-fixture.ts";
+import { AccessDenied } from "./policies/access.ts";
+import { isOwnEcho } from "./policies/host-feedback.ts";
+import { markerOf } from "./policies/review-request.ts";
+import {
+  changedPath,
+  feedbackChange,
+  feedbackHost,
+  feedbackIssue,
+  feedbackRevision,
+  unshownPath,
+} from "./runtime/host-feedback-fixture.ts";
+import { firstSite, repositoryServers, syntheticToken } from "./runtime/repository-host-fixture.ts";
+import { reviewTarget, type HostForm, type WriteMode } from "./runtime/review-request-fixture.ts";
+import { migrate } from "./state/migrations.ts";
+import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
+import { readFeedbackReceipts, recordFeedback } from "./state/postgres-feedback.ts";
+import { hostOperationStore } from "./state/postgres-host-operations.ts";
+
+/** Start the controlled servers. They close when the test ends. */
+function openServers() {
+  const scope = Effect.runSync(Scope.make());
+
+  /** Close the servers. */
+  function close() {
+    return Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+
+  onTestFinished(close);
+
+  return Effect.runPromise(Scope.provide(repositoryServers(), scope));
+}
+
+/** Build a host with an issue and a change, and save the binding of its repository. */
+async function openWorld(form: HostForm) {
+  const servers = await openServers();
+
+  const { host, forge, route } = feedbackHost(servers, form);
+
+  const facts: OwnerFacts = {
+    role: "implementer",
+    readable: new Set([reviewTarget.alias]),
+  };
+
+  const destination = await savedBinding(host, facts, {
+    alias: reviewTarget.alias,
+  });
+
+  return {
+    form,
+    servers,
+    host,
+    forge,
+    route,
+    facts,
+    destination,
+    webAddress: `${servers.first.origin}/${reviewTarget.path.join("/")}`,
+  };
+}
+
+/** Receive the host and the binding of one test. */
+type World = Awaited<ReturnType<typeof openWorld>>;
+
+/** Receive any request of a publication. */
+type Publication =
+  /** Report on the issue of the run. */
+  | IssueUpdate
+  /** Comment on a change as a whole. */
+  | ChangeComment
+  /** Comment on one line of a change. */
+  | ChangeFinding;
+
+/** Fill the fields that every request shares. */
+function commandFor({ destination }: World, name: string) {
+  return {
+    projectId,
+    actorId: "ACTOR-owner",
+    requestId: `REQUEST-${name}`,
+    runId: "RUN-a",
+    destination,
+    visibility: "private",
+  } as const;
+}
+
+/** Ask to report on the issue. */
+function issueUpdate(world: World, changes: Partial<IssueUpdate> = {}): IssueUpdate {
+  return {
+    ...commandFor(world, "update"),
+    kind: "issue.update",
+    executionId: "EXECUTION-a",
+    update: "progress",
+    issue: feedbackIssue,
+    revision: feedbackRevision(world.form).head,
+    text: "The journal reads entries.",
+    ...changes,
+  };
+}
+
+/** Ask to comment on the change. */
+function changeComment(world: World, changes: Partial<ChangeComment> = {}): ChangeComment {
+  return {
+    ...commandFor(world, "comment"),
+    kind: "change.comment",
+    change: feedbackChange,
+    revision: feedbackRevision(world.form),
+    text: "The change reads well.",
+    ...changes,
+  };
+}
+
+/** Ask to comment on the added line of the change. */
+function changeFinding(world: World, changes: Partial<ChangeFinding> = {}): ChangeFinding {
+  return {
+    ...commandFor(world, "finding"),
+    kind: "change.finding",
+    change: feedbackChange,
+    revision: feedbackRevision(world.form),
+    position: {
+      path: changedPath,
+      side: "new",
+      line: 5,
+    },
+    text: "The limit is unused.",
+    ...changes,
+  };
+}
+
+/** Receive the captured issue of one start. */
+type Captured = {
+  /** Name the actor who started the run. */
+  readonly actorId: string;
+
+  /** Hold the issue as the start stored it. */
+  readonly source: SavedIssue;
+};
+
+/** Capture the issue of the destination, as the start of the run stored it. */
+function capturedSource({ destination, webAddress }: World): Captured {
+  return {
+    actorId: "ACTOR-owner",
+    source: {
+      version: 1,
+      binding: destination,
+      issue: {
+        kind: "issue",
+        id: feedbackIssue.id,
+        number: feedbackIssue.number,
+        url: `${webAddress}/issues/${feedbackIssue.number}`,
+        state: "open",
+        confidential: false,
+      },
+      contentVersion: "d".repeat(64),
+      observedAt: 0,
+      coverage: {
+        restarted: false,
+        pages: 1,
+        comments: 0,
+      },
+      statements: [],
+    },
+  };
+}
+
+/** Supply the real store and the present facts, with some services replaced. */
+function servicesFor(
+  world: World,
+  authority: OwnerAuthority,
+  changes: Partial<FeedbackServices> = {},
+): FeedbackServices {
+  /** Supply the sound source of the run. */
+  function source() {
+    return Effect.succeed(capturedSource(world));
+  }
+
+  return {
+    ...ownerServices(world.facts, authority),
+    host: world.host,
+    routes: [world.route(projectId)],
+    source,
+    record: recordFeedback,
+    ...changes,
+  };
+}
+
+/** Replace the source that the services report. */
+function sourceOf(captured: Captured | null): Partial<FeedbackServices> {
+  /** Supply the replaced source. */
+  function source() {
+    return Effect.succeed(captured);
+  }
+
+  return {
+    source,
+  };
+}
+
+/** Revoke the approval right before the store checks the marked request again. */
+function revokingStore({ scope }: OwnerAuthority): FeedbackServices["store"] {
+  /** Revoke, then confirm in the real store. */
+  function confirmDispatched(
+    ...marked: Parameters<FeedbackServices["store"]["confirmDispatched"]>
+  ) {
+    return Effect.gen(
+      /** Run both steps one after the other. */
+      function* revokeThenConfirm() {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`update tessera_approvals set status='revoked'
+          where approval_id=${scope.approvalId}`;
+
+        return yield* hostOperationStore.confirmDispatched(...marked);
+      },
+    );
+  }
+
+  return {
+    ...hostOperationStore,
+    confirmDispatched,
+  };
+}
+
+/** Receive the database of the suite. */
+type Database = DatabaseFixture["database"];
+
+/** Approve the exact bytes that a request plans now. */
+function approve(database: Database, request: Publication) {
+  return approveWrite(database, Result.getOrThrow(feedbackPlan(request)).intent);
+}
+
+/** Publish with an approval and receive the result of the call. */
+function publish(
+  database: Database,
+  world: World,
+  request: Publication,
+  authority: OwnerAuthority,
+  changes: Partial<FeedbackServices> = {},
+) {
+  return database().runPromise(
+    Effect.result(publishFeedback(request, authority, servicesFor(world, authority, changes))),
+  );
+}
+
+/** Approve and publish one request, and receive its receipt. */
+async function publishApproved(database: Database, world: World, request: Publication) {
+  const authority = await approve(database, request);
+
+  return Result.getOrThrow(await publish(database, world, request, authority));
+}
+
+/** Preview one request with the facts of this moment. */
+function preview(
+  database: Database,
+  world: World,
+  request: Publication,
+  authority: OwnerAuthority,
+  changes: Partial<FeedbackServices> = {},
+) {
+  return database().runPromise(
+    Effect.result(previewFeedback(request, servicesFor(world, authority, changes))),
+  );
+}
+
+/** Read every row that a publication can write, as one text. */
+async function storedRows(database: Database) {
+  const rows = await database().runPromise(
+    Effect.gen(
+      /** Read the four tables. */
+      function* readTables() {
+        const sql = yield* SqlClient.SqlClient;
+
+        return {
+          operations: yield* sql`select * from tessera_host_operations`,
+          audit: yield* sql`select * from tessera_audit`,
+          approvals: yield* sql`select * from tessera_approvals order by 1,2`,
+          receipts: yield* sql`select * from tessera_feedback_receipts`,
+        };
+      },
+    ),
+  );
+
+  /** Write an integer of the database as text. */
+  function readable(_key: string, value: unknown) {
+    return typeof value === "bigint" ? String(value) : value;
+  }
+
+  return {
+    text: JSON.stringify(rows, readable),
+    operations: rows.operations.length,
+    approvals: JSON.stringify(rows.approvals, readable),
+  };
+}
+
+/** Require an exact value. */
+function expectEqual(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Require the listed fields of a value. */
+function expectFields(observed: unknown, expected: object) {
+  expect(observed).toMatchObject(expected);
+}
+
+/** Require values to be absent from a text. */
+function expectWithout(text: string, secrets: readonly string[]) {
+  for (const secret of secrets) {
+    expect(text).not.toContain(secret);
+  }
+}
+
+/** Require a call that published nothing. */
+function expectUnpublished(observed: unknown) {
+  expect(observed).not.toMatchObject({
+    success: {
+      result: "published",
+    },
+  });
+}
+
+/** Require a denied read. */
+function expectDenied(observed: unknown) {
+  expect(observed).toBeInstanceOf(AccessDenied);
+}
+
+/** Match an address that names one comment. */
+function expectAddress(id: string): unknown {
+  return expect.stringContaining(id);
+}
+
+/** Write the body as the host must hold it after an operation wrote it. */
+function markedBody(body: string, operationId: string | null) {
+  return `${body}\n\n<!-- tessera-operation:${markerOf(String(operationId))} -->`;
+}
+
+/** Read the body that a request plans, without a marker. */
+function plannedBody(request: Publication) {
+  return Result.getOrThrow(feedbackPlan(request)).body;
+}
+
+/** Read the first comment of the host. */
+function firstComment({ forge }: World) {
+  const [comment] = forge.comments();
+
+  if (!comment) {
+    throw Error("The host has no comment");
+  }
+
+  return comment;
+}
+
+/** Name both wire formats. */
+const forms: readonly {
+  /** Select the wire format. */
+  readonly form: HostForm;
+}[] = [
+  {
+    form: "github",
+  },
+  {
+    form: "gitlab",
+  },
+];
+
+/** Describe one kind in one wire format. */
+type KindCase = {
+  /** Select the wire format. */
+  readonly form: HostForm;
+
+  /** Name the kind. */
+  readonly kind: Publication["kind"];
+
+  /** Build the request. */
+  readonly build: (world: World) => Publication;
+
+  /** Receive whether the host shows the line as outdated. */
+  readonly outdated: boolean | null;
+};
+
+const kindCases: readonly KindCase[] = forms.flatMap(
+  /** Publish every kind in one format. */
+  function casesOf({ form }): readonly KindCase[] {
+    return [
+      {
+        form,
+        kind: "issue.update",
+        build: issueUpdate,
+        outdated: false,
+      },
+      {
+        form,
+        kind: "change.comment",
+        build: changeComment,
+        outdated: false,
+      },
+      {
+        form,
+        kind: "change.finding",
+        build: changeFinding,
+        outdated: form === "github" ? false : null,
+      },
+    ];
+  },
+);
+
+/** List the kinds other than the given one. */
+function kindsBeside(kind: Publication["kind"]) {
+  const kinds: readonly Publication["kind"][] = [
+    "issue.update",
+    "change.comment",
+    "change.finding",
+  ];
+
+  return kinds.filter(
+    /** Leave out the given kind. */
+    function isOther(other) {
+      return other !== kind;
+    },
+  );
+}
+
+/** List the cases of one wire format for the kinds other than the given one. */
+function casesBeside(form: HostForm, kind: Publication["kind"]) {
+  const others = kindsBeside(kind);
+
+  return kindCases.filter(
+    /** Keep the wire format and leave out the given kind. */
+    function isOtherCase(candidate) {
+      return candidate.form === form && others.includes(candidate.kind);
+    },
+  );
+}
+
+/** Repeat each row of a table for both wire formats. */
+function atBothHosts<Row>(rows: readonly Row[]) {
+  return rows.flatMap(
+    /** Add each wire format to one row. */
+    function repeatRow(row) {
+      return forms.map(
+        /** Add one wire format. */
+        function addForm({ form }) {
+          return {
+            ...row,
+            form,
+          };
+        },
+      );
+    },
+  );
+}
+
+/** Describe a cause that stops a publication before its write. */
+type Refusal = {
+  /** Name the cause in the title. */
+  readonly cause: string;
+
+  /** Select the wire format. */
+  readonly form: HostForm;
+
+  /** Name the reported reason. */
+  readonly reason: FeedbackReason;
+
+  /** Build the request with the fault or beside it. */
+  readonly build: (world: World) => Publication;
+
+  /** Introduce the cause on the host and return its removal. */
+  readonly arrange: (world: World) => () => void;
+
+  /** Build the replaced services. */
+  readonly services?: (world: World) => Partial<FeedbackServices>;
+
+  /** Build the accepted neighbour of a faulty request. */
+  readonly accepted?: (world: World) => Publication;
+};
+
+/** Leave the host as it is. */
+function keepHost() {
+  /** Restore nothing. */
+  return function restoreNothing() {};
+}
+
+/** Change the issue and restore it later. */
+function alterIssue(changes: Parameters<World["forge"]["changeIssue"]>[0]) {
+  /** Apply the change to one host. */
+  return function arrange({ forge }: World) {
+    forge.changeIssue(changes);
+
+    /** Put the issue back. */
+    return function restore() {
+      forge.changeIssue({
+        id: feedbackIssue.id,
+        state: "open",
+        locked: false,
+        confidential: false,
+      });
+    };
+  };
+}
+
+/** Change the change and restore it later. */
+function alterChange(changes: Parameters<World["forge"]["changeChange"]>[0]) {
+  /** Apply the change to one host. */
+  return function arrange({ forge, form }: World) {
+    forge.changeChange(changes);
+
+    /** Put the change back. */
+    return function restore() {
+      forge.changeChange({
+        id: feedbackChange.id,
+        state: "open",
+        locked: false,
+        revision: feedbackRevision(form),
+      });
+    };
+  };
+}
+
+/** Move one commit of the change. */
+function moveCommit(commit: "head" | "base") {
+  /** Apply the move to one host. */
+  return function arrange(world: World) {
+    const revision = {
+      ...feedbackRevision(world.form),
+      [commit]: "e".repeat(40),
+    };
+
+    return alterChange({
+      revision,
+    })(world);
+  };
+}
+
+/** Open the repository to everybody and close it again. */
+function publishRepository({ forge }: World) {
+  forge.setVisibility("public");
+
+  /** Make the repository private again. */
+  return function restore() {
+    forge.setVisibility("private");
+  };
+}
+
+/** Ask for a finding on one line. */
+function findingAt(path: string, side: "old" | "new", line: number) {
+  /** Build the request for one host. */
+  return function build(world: World) {
+    return changeFinding(world, {
+      position: {
+        path,
+        side,
+        line,
+      },
+    });
+  };
+}
+
+/** Report a source that differs from the sound one in one part. */
+function otherSource(alter: (captured: Captured) => Captured | null) {
+  /** Build the services of one host. */
+  return function services(world: World) {
+    return sourceOf(alter(capturedSource(world)));
+  };
+}
+
+const sourceFaults: readonly {
+  /** Name the difference. */
+  readonly cause: string;
+
+  /** Replace one part of the sound source. */
+  readonly alter: (captured: Captured) => Captured | null;
+}[] = [
+  {
+    cause: "another actor",
+    alter: /** Name another actor. */ function alterActor(captured) {
+      return {
+        ...captured,
+        actorId: "ACTOR-other",
+      };
+    },
+  },
+  {
+    cause: "another host",
+    alter: /** Name another host. */ function alterHost({ actorId, source }) {
+      return {
+        actorId,
+        source: {
+          ...source,
+          binding: {
+            ...source.binding,
+            apiRoot: "https://other.example.test/api/v4",
+          },
+        },
+      };
+    },
+  },
+  {
+    cause: "another repository",
+    alter: /** Name another repository. */ function alterRepository({ actorId, source }) {
+      return {
+        actorId,
+        source: {
+          ...source,
+          binding: {
+            ...source.binding,
+            repositoryId: "102",
+          },
+        },
+      };
+    },
+  },
+  {
+    cause: "another issue ID",
+    alter: /** Name another identifier. */ function alterId({ actorId, source }) {
+      return {
+        actorId,
+        source: {
+          ...source,
+          issue: {
+            ...source.issue,
+            id: "5008",
+          },
+        },
+      };
+    },
+  },
+  {
+    cause: "another issue number",
+    alter: /** Name another number. */ function alterNumber({ actorId, source }) {
+      return {
+        actorId,
+        source: {
+          ...source,
+          issue: {
+            ...source.issue,
+            number: 9,
+          },
+        },
+      };
+    },
+  },
+  {
+    cause: "an execution without a source",
+    alter: /** Report no source. */ function dropSource() {
+      return null;
+    },
+  },
+];
+
+/** List the causes of one wire format. */
+function refusalsOf({ form }: (typeof forms)[number]): readonly Refusal[] {
+  const common: readonly Refusal[] = [
+    ...sourceFaults.map(
+      /** Refuse one unsound source. */
+      function sourceRefusal({ cause, alter }): Refusal {
+        return {
+          cause,
+          form,
+          reason: "origin",
+          build: issueUpdate,
+          arrange: keepHost,
+          services: otherSource(alter),
+        };
+      },
+    ),
+    {
+      cause: "a locked issue",
+      form,
+      reason: "locked",
+      build: issueUpdate,
+      arrange: alterIssue({
+        locked: true,
+      }),
+    },
+    {
+      cause: "another issue behind the number",
+      form,
+      reason: "changed",
+      build: issueUpdate,
+      arrange: alterIssue({
+        id: "5008",
+      }),
+    },
+    {
+      cause: "a closed change",
+      form,
+      reason: "closed",
+      build: changeComment,
+      arrange: alterChange({
+        state: "closed",
+      }),
+    },
+    {
+      cause: "a merged change",
+      form,
+      reason: "closed",
+      build: changeFinding,
+      arrange: alterChange({
+        state: "merged",
+      }),
+    },
+    {
+      cause: "a locked change",
+      form,
+      reason: "locked",
+      build: changeComment,
+      arrange: alterChange({
+        locked: true,
+      }),
+    },
+    {
+      cause: "another change behind the number",
+      form,
+      reason: "changed",
+      build: changeComment,
+      arrange: alterChange({
+        id: "9032",
+      }),
+    },
+    {
+      cause: "readers who were not approved",
+      form,
+      reason: "audience",
+      build: issueUpdate,
+      arrange: publishRepository,
+    },
+    {
+      cause: "a moved head under a comment",
+      form,
+      reason: "head-moved",
+      build: changeComment,
+      arrange: moveCommit("head"),
+    },
+    {
+      cause: "a moved head under a finding",
+      form,
+      reason: "head-moved",
+      build: changeFinding,
+      arrange: moveCommit("head"),
+    },
+    {
+      cause: "a moved base under a finding",
+      form,
+      reason: "base-moved",
+      build: changeFinding,
+      arrange: moveCommit("base"),
+    },
+    {
+      cause: "a file outside the change",
+      form,
+      reason: "position",
+      build: findingAt("src/other.ts", "new", 5),
+      arrange: keepHost,
+      accepted: changeFinding,
+    },
+    {
+      cause: "a line outside the hunks",
+      form,
+      reason: "position",
+      build: findingAt(changedPath, "new", 40),
+      arrange: keepHost,
+      accepted: changeFinding,
+    },
+    {
+      cause: "a context line on the old side",
+      form,
+      reason: "position",
+      build: findingAt(changedPath, "old", 5),
+      arrange: keepHost,
+      accepted: findingAt(changedPath, "old", 4),
+    },
+    {
+      cause: "a file without a patch",
+      form,
+      reason: "precision",
+      build: findingAt(unshownPath, "new", 5),
+      arrange: keepHost,
+      accepted: changeFinding,
+    },
+    {
+      cause: "a link outside the destination",
+      form,
+      reason: "link",
+      build: /** Link elsewhere. */ function linkElsewhere(world) {
+        return changeComment(world, {
+          text: "See https://elsewhere.example.test/page",
+        });
+      },
+      arrange: keepHost,
+      accepted: /** Link to the repository. */ function linkHome(world) {
+        return changeComment(world, {
+          text: `See ${world.webAddress}`,
+        });
+      },
+    },
+  ];
+
+  const confidential: Refusal = {
+    cause: "a confidential issue",
+    form,
+    reason: "confidential",
+    build: issueUpdate,
+    arrange: alterIssue({
+      confidential: true,
+    }),
+  };
+
+  // Only GitLab has confidential issues.
+  return form === "github" ? common : [...common, confidential];
+}
+
+const refusals = forms.flatMap(refusalsOf);
+
+/** Require one write and the stored comment of an approved body. */
+function expectPublished(world: World, receipt: FeedbackReceipt, body: string) {
+  expect(world.forge.writes()).toHaveLength(1);
+
+  expect(world.forge.comments()).toHaveLength(1);
+
+  expect(firstComment(world).text).toBe(markedBody(body, receipt.operationId));
+}
+
+postgresSuite(
+  "feedback",
+  /** Publish through controlled hosts and the real store. */
+  function feedbackSuite({ database }: DatabaseFixture) {
+    beforeEach(
+      /** Create the tables. */
+      async function migrateDatabase() {
+        await database().runPromise(migrate);
+      },
+    );
+
+    /** Read the receipts of the run. */
+    function receipts() {
+      return database().runPromise(readFeedbackReceipts(projectId, "RUN-a"));
+    }
+
+    test.each(kindCases)(
+      "publishes one $kind at $form",
+      /** Write once, observe the comment and keep a receipt without text or path. */
+      async function publishKind({ form, kind, build, outdated }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const receipt = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectPublished(world, receipt, plannedBody(request));
+
+        expectFields(receipt, {
+          kind,
+          result: "published",
+          reason: null,
+          operationId: authority.grant,
+          visibility: "private",
+          observed: {
+            id: "7001",
+            url: expectAddress("7001"),
+            outdated,
+          },
+        });
+
+        const stored = await receipts();
+
+        expectFields(stored, [
+          {
+            receipt,
+          },
+        ]);
+
+        expectWithout(JSON.stringify(stored), [
+          request.text,
+          changedPath,
+          syntheticToken(firstSite.instance),
+        ]);
+
+        const rows = await storedRows(database);
+
+        expectWithout(rows.text, [syntheticToken(firstSite.instance)]);
+      },
+    );
+
+    test.each(forms)(
+      "sends the final result to the same issue with its own approval at $form",
+      /** Add a second comment and list both receipts. */
+      async function publishResult({ form }) {
+        const world = await openWorld(form);
+
+        const first = await publishApproved(database, world, issueUpdate(world));
+
+        const second = await publishApproved(
+          database,
+          world,
+          issueUpdate(world, {
+            requestId: "REQUEST-result",
+            update: "result",
+            text: "The journal is complete.",
+          }),
+        );
+
+        expectEqual(second.result, "published");
+
+        expectEqual(second.target, first.target);
+
+        expectEqual(new Set([first.operationId, second.operationId]).size, 2);
+
+        expectEqual((await receipts()).length, 2);
+      },
+    );
+
+    test.each(refusals)(
+      "refuses $cause at $form without a write",
+      /** Stop before the write, preview the same reason and accept the neighbour. */
+      async function refuseCause({ form, reason, build, arrange, services, accepted }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const before = await storedRows(database);
+
+        const restore = arrange(world);
+
+        const changes = services?.(world) ?? {};
+
+        const receipt = Result.getOrThrow(
+          await publish(database, world, request, authority, changes),
+        );
+
+        expectFields(receipt, {
+          result: "refused",
+          reason,
+          operationId: null,
+          observed: null,
+        });
+
+        const shown = Result.getOrThrow(
+          await preview(database, world, request, authority, changes),
+        );
+
+        expectEqual(shown.refusal, reason);
+
+        expectEqual(world.forge.writes(), []);
+
+        expectEqual((await storedRows(database)).approvals, before.approvals);
+
+        expectWithout(JSON.stringify(receipt), [syntheticToken(firstSite.instance)]);
+
+        restore();
+
+        const neighbour = {
+          ...(accepted ?? build)(world),
+          requestId: "REQUEST-neighbour",
+        };
+
+        const published = await publishApproved(database, world, neighbour);
+
+        expectEqual(published.result, "published");
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    test(
+      "refuses a pull request behind the issue number at github",
+      /** Keep an update off a change, even if a source names its number. */
+      async function refusePullRequest() {
+        const world = await openWorld("github");
+
+        const request = issueUpdate(world, {
+          issue: feedbackChange,
+        });
+
+        const authority = await approve(database, request);
+
+        const sound = capturedSource(world);
+
+        const receipt = Result.getOrThrow(
+          await publish(
+            database,
+            world,
+            request,
+            authority,
+            sourceOf({
+              ...sound,
+              source: {
+                ...sound.source,
+                issue: {
+                  ...sound.source.issue,
+                  ...feedbackChange,
+                },
+              },
+            }),
+          ),
+        );
+
+        expectFields(receipt, {
+          result: "refused",
+          reason: "changed",
+        });
+
+        expectEqual(world.forge.writes(), []);
+
+        const neighbour = issueUpdate(world, {
+          requestId: "REQUEST-neighbour",
+        });
+
+        expectEqual((await publishApproved(database, world, neighbour)).result, "published");
+      },
+    );
+
+    test.each(forms)(
+      "accepts an update on a closed issue and a comment over a moved base at $form",
+      /** Keep what does not change the meaning of a text. */
+      async function acceptHarmless({ form }) {
+        const world = await openWorld(form);
+
+        world.forge.changeIssue({
+          state: "closed",
+        });
+
+        const update = await publishApproved(database, world, issueUpdate(world));
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        moveCommit("base")(world);
+
+        const comment = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectEqual([update.result, comment.result], ["published", "published"]);
+      },
+    );
+
+    /** Describe an approval that is used for another kind of comment. */
+    type Misuse = {
+      /** Name the approved kind. */
+      readonly approved: string;
+
+      /** Name the kind that is tried. */
+      readonly tried: string;
+
+      /** Build the approved request. */
+      readonly own: (world: World) => Publication;
+
+      /** Build the request that the approval does not cover. */
+      readonly other: (world: World) => Publication;
+    };
+
+    const misuses: readonly Misuse[] = [
+      {
+        approved: "update",
+        tried: "comment",
+        own: issueUpdate,
+        other: changeComment,
+      },
+      {
+        approved: "comment",
+        tried: "update",
+        own: changeComment,
+        other: issueUpdate,
+      },
+      {
+        approved: "comment",
+        tried: "finding",
+        own: changeComment,
+        other: changeFinding,
+      },
+      {
+        approved: "finding",
+        tried: "comment",
+        own: changeFinding,
+        other: changeComment,
+      },
+    ];
+
+    test.each(misuses)(
+      "keeps the approval of the $approved from the $tried",
+      /** Write nothing for another kind and accept the approved one. */
+      async function keepApproval({ own, other }) {
+        const world = await openWorld("github");
+
+        const authority = await approve(database, own(world));
+
+        expectUnpublished(await publish(database, world, other(world), authority));
+
+        expectEqual(world.forge.writes(), []);
+
+        expectFields(await publish(database, world, own(world), authority), {
+          success: {
+            result: "published",
+          },
+        });
+      },
+    );
+
+    test.each(kindCases)(
+      "disables the $kind at $form without its decision",
+      /** Store no operation and keep the approval, while the other kinds stay enabled. */
+      async function disableKind({ form, kind, build }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const before = await storedRows(database);
+
+        const others = kindsBeside(kind);
+
+        const sound = world.route(projectId);
+
+        const routeFaults = [
+          world.route(projectId, others),
+          world.route("PROJECT-other"),
+          {
+            ...sound,
+            principalId: "999",
+          },
+          {
+            ...sound,
+            repositoryId: "999",
+          },
+          {
+            ...sound,
+            apiRoot: "https://other.example.test/api/v4",
+          },
+        ];
+
+        for (const fault of routeFaults) {
+          const receipt = Result.getOrThrow(
+            await publish(database, world, request, authority, {
+              routes: [fault],
+            }),
+          );
+
+          expectFields(receipt, {
+            result: "refused",
+            reason: "disabled",
+          });
+        }
+
+        const after = await storedRows(database);
+
+        expectEqual(
+          [after.operations, after.approvals, world.forge.writes()],
+          [before.operations, before.approvals, []],
+        );
+
+        const receipt = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectEqual(receipt.result, "published");
+
+        for (const other of casesBeside(form, kind)) {
+          const enabled = other.build(world);
+
+          const published = Result.getOrThrow(
+            await publish(database, world, enabled, await approve(database, enabled), {
+              routes: [world.route(projectId, others)],
+            }),
+          );
+
+          expectEqual(published.result, "published");
+        }
+      },
+    );
+
+    test.each(forms)(
+      "refuses a foreign link before any request to $form",
+      /** Decide on the saved address alone. */
+      async function refuseLinkFirst({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeComment(world, {
+          text: "See https://elsewhere.example.test/page",
+        });
+
+        const authority = await approve(database, request);
+
+        const before = world.servers.first.requests().length;
+
+        const receipt = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectEqual(receipt.reason, "link");
+
+        expectEqual(world.servers.first.requests().length, before);
+
+        const home = changeComment(world, {
+          requestId: "REQUEST-home",
+          text: `See ${world.webAddress}`,
+        });
+
+        expectEqual((await publishApproved(database, world, home)).result, "published");
+      },
+    );
+
+    /** Describe one answer of the host to the write. */
+    type WriteCase = {
+      /** Select the behavior of the host. */
+      readonly mode: WriteMode;
+
+      /** Name the result of the call. */
+      readonly result: FeedbackReceipt["result"];
+
+      /** Name the reported reason. */
+      readonly reason: FeedbackReason | null;
+    };
+
+    const writeCases: readonly WriteCase[] = [
+      {
+        mode: "lose",
+        result: "published",
+        reason: null,
+      },
+      {
+        mode: "garble",
+        result: "published",
+        reason: null,
+      },
+      {
+        mode: "drop",
+        result: "uncertain",
+        reason: null,
+      },
+      {
+        mode: "reject",
+        result: "refused",
+        reason: "rejected",
+      },
+    ];
+
+    test.each(atBothHosts(writeCases))(
+      "reports $result after the write mode $mode at $form",
+      /** Send one write and never a second one. */
+      async function reportWrite({ form, mode, result, reason }) {
+        const world = await openWorld(form);
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        world.forge.control(mode);
+
+        const first = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectFields(first, {
+          result,
+          reason,
+        });
+
+        world.forge.control("answer");
+
+        await publish(database, world, request, authority);
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    test.each(kindCases)(
+      "answers a repeated and a concurrent $kind at $form from one write",
+      /** Return the same operation from new services over the same database. */
+      async function repeatCommand({ form, build }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const both = await Promise.all([
+          publish(database, world, request, authority),
+          publish(database, world, request, authority),
+        ]);
+
+        const repeated = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectFields(repeated, {
+          result: "published",
+          operationId: authority.grant,
+          observed: {
+            id: "7001",
+          },
+        });
+
+        expectEqual(both.length, 2);
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    /** Describe what a person does to a comment after its answer was lost. */
+    type Interference = {
+      /** Name the action. */
+      readonly action: string;
+
+      /** Select the wire format. */
+      readonly form: HostForm;
+
+      /** Act on the comment. */
+      readonly interfere: (world: World, id: string) => void;
+    };
+
+    const interferences: readonly Interference[] = [
+      ...atBothHosts<Omit<Interference, "form">>([
+        {
+          action: "edits",
+          interfere: /** Replace the text. */ function editComment({ forge }, id) {
+            forge.edit(id, "A person rewrote this.");
+          },
+        },
+        {
+          action: "deletes",
+          interfere: /** Remove the comment. */ function removeComment({ forge }, id) {
+            forge.remove(id);
+          },
+        },
+        {
+          action: "copies and deletes",
+          interfere: /** Leave a copy of another account. */ function copyComment(world, id) {
+            world.forge.add({
+              text: firstComment(world).text,
+            });
+
+            world.forge.remove(id);
+          },
+        },
+      ]),
+      {
+        action: "hides",
+        form: "gitlab",
+        interfere: /** Limit the readers. */ function hideComment({ forge }, id) {
+          forge.makeInternal(id);
+        },
+      },
+    ];
+
+    test.each(interferences)(
+      "stays uncertain when a person $action the comment at $form",
+      /** Claim nothing and overwrite nothing. */
+      async function keepPersonsComment({ form, interfere }) {
+        const world = await openWorld(form);
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        world.forge.control("drop");
+
+        await publish(database, world, request, authority);
+
+        const id = world.forge.add({
+          authorId: world.servers.first.principalId,
+          text: markedBody(plannedBody(request), authority.grant),
+        });
+
+        interfere(world, id);
+
+        const left = world.forge.comments();
+
+        const receipt = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectEqual(receipt.result, "uncertain");
+
+        expectEqual(world.forge.writes().length, 1);
+
+        expectEqual(world.forge.comments(), left);
+      },
+    );
+
+    test.each(forms)(
+      "publishes for the approved head when a push meets the write at $form",
+      /** Keep the approved commit and report the line as the host shows it. */
+      async function publishDuringPush({ form }) {
+        const world = await openWorld(form);
+
+        world.forge.onWrite(
+          /** Remove the line. */ function pushAway() {
+            world.forge.push("e".repeat(40), "gone");
+          },
+        );
+
+        const receipt = await publishApproved(database, world, changeFinding(world));
+
+        expectFields(receipt, {
+          result: "published",
+          observed: {
+            outdated: form === "github" ? true : null,
+          },
+        });
+
+        expectFields(firstComment(world).position, {
+          head: feedbackRevision(form).head,
+        });
+      },
+    );
+
+    test.each(["role", "read"] as const)(
+      "writes nothing after the %s right ends behind a preview",
+      /** Check the rights again at publication. */
+      async function endRight(right) {
+        const world = await openWorld("github");
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        const shown = Result.getOrThrow(await preview(database, world, request, authority));
+
+        expectEqual(shown.refusal ?? null, null);
+
+        if (right === "role") {
+          world.facts.role = "reviewer";
+        } else {
+          world.facts.readable.delete(reviewTarget.alias);
+        }
+
+        expectUnpublished(await publish(database, world, request, authority));
+
+        expectEqual(world.forge.writes(), []);
+
+        world.facts.role = "implementer";
+
+        world.facts.readable.add(reviewTarget.alias);
+
+        const neighbour = issueUpdate(world, {
+          requestId: "REQUEST-neighbour",
+        });
+
+        expectEqual((await publishApproved(database, world, neighbour)).result, "published");
+      },
+    );
+
+    /** Describe one kind whose right ends during the last read before its write. */
+    type LateLoss = {
+      /** Name the kind in the title. */
+      readonly kind: Publication["kind"];
+
+      /** Build the request. */
+      readonly build: (world: World) => Publication;
+    };
+
+    const lateLosses: readonly LateLoss[] = [
+      {
+        kind: "issue.update",
+        build: issueUpdate,
+      },
+      {
+        kind: "change.finding",
+        build: changeFinding,
+      },
+    ];
+
+    test.each(atBothHosts(lateLosses))(
+      "writes no $kind at $form when the approval ends during the last read",
+      /** Keep the reserved operation and publish only with a new approval. */
+      async function endDuringRead({ form, build }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const receipt = Result.getOrThrow(
+          await publish(database, world, request, authority, {
+            store: revokingStore(authority),
+          }),
+        );
+
+        expectFields(receipt, {
+          result: "refused",
+          reason: "forbidden",
+          operationId: null,
+          observed: null,
+        });
+
+        expectEqual(world.forge.writes(), []);
+
+        expectEqual((await storedRows(database)).operations, 1);
+
+        const neighbour = {
+          ...build(world),
+          requestId: "REQUEST-neighbour",
+        };
+
+        expectEqual((await publishApproved(database, world, neighbour)).result, "published");
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    test.each(forms)(
+      "previews the exact comment and writes nothing at $form",
+      /** Show the body, its address and readers, and publish exactly that body. */
+      async function previewBody({ form }) {
+        const world = await openWorld(form);
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        const before = await storedRows(database);
+
+        const shown = Result.getOrThrow(await preview(database, world, request, authority));
+
+        expectFields(shown, {
+          body: plannedBody(request),
+          url: expectAddress(`issues/${feedbackIssue.number}`),
+          visibility: "private",
+          notices: ["unconditional", "version-of-issue"],
+        });
+
+        expectEqual(shown.refusal ?? null, null);
+
+        expectEqual(world.forge.writes(), []);
+
+        expectEqual((await storedRows(database)).text, before.text);
+
+        const receipt = Result.getOrThrow(await publish(database, world, request, authority));
+
+        expectPublished(world, receipt, shown.body ?? "");
+      },
+    );
+
+    test.each(forms)(
+      "denies a preview without the read right before any request to $form",
+      /** Reveal nothing of the host. */
+      async function denyPreview({ form }) {
+        const world = await openWorld(form);
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        const before = world.servers.first.requests().length;
+
+        world.facts.readable.delete(reviewTarget.alias);
+
+        const result = await preview(database, world, request, authority);
+
+        expectDenied(Result.isFailure(result) ? result.failure : result.success);
+
+        expectEqual(world.servers.first.requests().length, before);
+      },
+    );
+
+    test.each(forms)(
+      "sends nothing but reads and new comments to $form",
+      /** Change no comment, merge, approval or issue state. */
+      async function onlyCreate({ form }) {
+        const world = await openWorld(form);
+
+        for (const request of [issueUpdate(world), changeComment(world), changeFinding(world)]) {
+          await publishApproved(database, world, request);
+        }
+
+        const methods = world.servers.first.requests().map(
+          /** Read the method of one request. */
+          function methodOf(request) {
+            return request.method;
+          },
+        );
+
+        expectEqual([...new Set(methods)].sort(), ["GET", "POST"]);
+
+        expectEqual(world.forge.writes().length, 3);
+      },
+    );
+
+    test.each(forms)(
+      "recognizes its own comment and asks again for a second one at $form",
+      /** Keep a quoting answer apart from the echo. */
+      async function recognizeEcho({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        await publish(database, world, request, authority);
+
+        const own = firstComment(world);
+
+        const { principalId } = world.servers.first;
+
+        expectEqual(isOwnEcho(own, principalId), true);
+
+        expectEqual(
+          isOwnEcho(
+            {
+              authorId: "77",
+              text: `> ${own.text}\n\nI disagree.`,
+            },
+            principalId,
+          ),
+          false,
+        );
+
+        const again = {
+          ...request,
+          requestId: "REQUEST-echo",
+        };
+
+        expectUnpublished(await publish(database, world, again, authority));
+
+        expectEqual(world.forge.writes().length, 1);
+
+        expectEqual((await publishApproved(database, world, again)).result, "published");
+      },
+    );
+  },
+);

@@ -826,6 +826,7 @@ postgresSuite(
           [7, "host_operations"],
           [8, "run_sources"],
           [9, "review_requests"],
+          [10, "feedback_receipts"],
         ]);
 
         expectOriginalArtifactBytes(

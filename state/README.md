@@ -221,7 +221,7 @@ A start without an issue has no row either. To tell the two apart, the loaders l
 the command that started the execution in `tessera_client_commands`. The migration adds
 the index `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 9 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 10 for an upgrade.
 
 ## Review requests
 
@@ -232,3 +232,14 @@ the body. A repeated call adds a row and leaves the earlier ones. A request that
 refused for its form alone and a call that fails add none.
 [readReviewReceipts](postgres-review-requests.ts) returns the receipts of a run,
 oldest first.
+
+## Run updates and review feedback
+
+Migration `010_feedback_receipts` adds `tessera_feedback_receipts`, which keeps what
+each call learned about a
+[comment on an issue or a change](../orchestration/README.md#run-updates-and-review-feedback).
+A row holds the project, actor, request key, run and receipt, but never the text or the
+path of a line. A repeated call adds a row and leaves the earlier ones. A request that
+is refused for its form, a disabled route or a foreign address adds none. Neither does
+a call that fails. [readFeedbackReceipts](postgres-feedback.ts) returns the receipts of
+a run, oldest first.

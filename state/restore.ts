@@ -50,6 +50,7 @@ const migrations = [
   "host_operations",
   "run_sources",
   "review_requests",
+  "feedback_receipts",
 ];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */
