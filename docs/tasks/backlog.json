@@ -8149,10 +8149,28 @@
         "api/contract.ts",
         "api/operations.ts",
         "api/cli.ts",
-        "local-api.test.ts",
-        "local-cli.test.ts",
         "policies/ci-control.ts",
         "policies/ci-control.test.ts",
+        "api/cli-fixture.ts",
+        "api/http.ts",
+        "ci-control.test.ts",
+        "docs/decisions.md",
+        "local-access.ts",
+        "local-api.ts",
+        "local-ci.test.ts",
+        "local-ci.ts",
+        "local-mcp.test.ts",
+        "orchestration/README.md",
+        "orchestration/host-operation.ts",
+        "owner-fixture.ts",
+        "policies/access.test.ts",
+        "policies/access.ts",
+        "policies/approval.test.ts",
+        "policies/approval.ts",
+        "policies/host-write.ts",
+        "state/postgres-commands.ts",
+        "state/postgres-host-operations.test.ts",
+        "state/postgres-host-operations.ts",
         "docs/reports.json#/G-14"
       ],
       "acceptance": [
@@ -8220,7 +8238,45 @@
         "docs/specs/progress.json#/verification/6",
         "docs/specs/mcp.json#/verification/5"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-14:AC-01",
+          "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+          "result": "pass",
+          "check": "Start the adopted workflow live, show the support list with its reasons and read the state as a reviewer.",
+          "artifact": "docs/reports.json#/G-14/01"
+        },
+        {
+          "acceptance_id": "G-14:AC-02",
+          "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+          "result": "pass",
+          "check": "Offer another workflow, definition, branch, input, account and a change of a fork, and compare the bytes of an approval.",
+          "artifact": "docs/reports.json#/G-14/01"
+        },
+        {
+          "acceptance_id": "G-14:AC-03",
+          "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+          "result": "pass",
+          "check": "Ask for an exact commit, move the live branch after the approval and between the last check and the start, and change the workflow on the branch.",
+          "artifact": "docs/reports.json#/G-14/01"
+        },
+        {
+          "acceptance_id": "G-14:AC-04",
+          "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+          "result": "pass",
+          "check": "Send one request from two clients, discard a live answer, restart, repeat and end the rights during the start.",
+          "artifact": "docs/reports.json#/G-14/01"
+        },
+        {
+          "acceptance_id": "G-14:AC-05",
+          "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+          "result": "pass",
+          "check": "Ask for a cancellation and a retry, close the client during a start and read each phase of a run.",
+          "artifact": "docs/reports.json#/G-14/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-14/01",
+      "verified_revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
       "scope": "proposal",
       "area": "G"
     },

@@ -2009,5 +2009,34 @@
         }
       }
     }
+  },
+  "G-14": {
+    "01": {
+      "title": "One adopted GitHub workflow through an approved write",
+      "revision": "4fbc166afb00480026b898087cfdbe073597c6bc",
+      "context": "macOS arm64 (Darwin 27.2.0), Bun 1.5.0, OpenCode 2.5.1 and disposable PostgreSQL containers. The full check ran on 5469cc5, the last of the commits that were published together, and that commit also contains the other tasks. Of 4859 tests 4847 passed, 1307 of them on PostgreSQL, one failed, and 11 were skipped, because they need Windows, an installed Orca, a container image or a macOS sandbox. The failed one is a case of ci-control.test.ts: the start was refused instead of published after the test had stood still for about 19 seconds. A test with another database stood still at the same moment, so the likely cause is the rule that nothing is sent more than ten seconds after the operation was marked. The reason of the refusal was not recorded. That file passed completely when it ran alone on the same commit. Live is github.com with REST API version 2022-11-28 on 2026-12-25, with a classic personal access token of the owner. It used one disposable private repository, the small workflow inert.yml without secrets, and four starts, and it ran on 5469cc5, which contains this commit. The recorded decision covers this workflow, its digest, one synthetic branch and two inputs until the repository is deleted. The local API and the CLI can preview a start, start it and read its state. No installation has a decision, so each start there is refused as notAdopted. The owner decided on 2026-12-25 to publish a finished function without waiting for further reviews, so this version has no independent security review. G-24 (#104) asks for one before a route is enabled. Known limits: the branch can move between the last check and the start, and such a run uses other code before its gate rejects it. The digest does not cover what a workflow downloads. An uncertain start stays uncertain for good. The request is copied before its content is judged, so a later change by the caller has no effect; no test covers this copy. A started run costs minutes of the account. Another workflow, repository or account needs a decision of its own. GitLab has no provider here.",
+      "criteria": {
+        "G-14:AC-01": {
+          "result": "pass",
+          "observations": "On github.com the adopted workflow was started through one dispatch, and the receipt named the run, its first attempt and the commit. The support list showed the start without a reason. It showed the three kinds of a retry and the cancellation with the reason attemptUnbound, because G-13 found that GitHub cannot limit them to an approved attempt. Without a decision the start was refused as notAdopted. A reviewer who held an approved start could not send it, and could read the state of the run without causing a request that writes. The same start worked through the local API and the CLI on controlled servers."
+        },
+        "G-14:AC-02": {
+          "result": "pass",
+          "observations": "The approval covers the repository, the account, the actor, the workflow with its path and digest, the branch, its commit and each input. Another workflow, path, digest, branch, commit or input gave other approved bytes, and a decision for another repository or account did not count. Live, another workflow, another branch, a value outside of the decision, one more input, a change of a fork and a definition with another digest were refused without a request that writes. A definition that names the secrets of the repository was refused as secrets. A retry says in the support list whether it affects the whole run, the failed jobs with their dependents or one job with its dependents. These are separate entries, and none of them can be sent."
+        },
+        "G-14:AC-03": {
+          "result": "pass",
+          "observations": "A start for an exact commit was refused as exactCommit with no dispatch, live and through the CLI, because GitHub accepts only a branch. A branch that moved after the approval was refused as moved. A branch that moved between the last check and the start gave a run on the new commit. The receipt showed the commit of the run, and the gate of the run said mismatch. A workflow file that changed on the branch was refused as definition. Only a run of the approved attempt on the approved commit that finished with success gave eligible."
+        },
+        "G-14:AC-04": {
+          "result": "pass",
+          "observations": "The answer to a live start was discarded. One run existed on the host, the operation stayed uncertain, and the same call after a restart sent nothing. A run with the same title and the same inputs was not taken as the result, because a title proves nothing. Two clients with one request started one run, and two requests with their own approvals started two. The ID of the run and its attempt stay readable after a restart. A later attempt of the same run never counts for the approval. When the right to write ended during the last read, nothing was sent. When it ended after the start, the ID of the run was kept."
+        },
+        "G-14:AC-05": {
+          "result": "pass",
+          "observations": "A cancellation and a retry were withheld live as attemptUnbound. Nothing was sent, and the attempt on the host stayed the first one. No code can send them, and no decision can enable them. The state is read from the run and its attempt each time and tells queued, running, stopping and completed runs apart, with a canceled one as a completed run whose gate says failed. A client that closed its connection during a start did not end the operation, and a reader that was interrupted left the run alone. The live checks saw queued and completed runs. The other phases ran against the controlled server."
+        }
+      }
+    }
   }
 }
