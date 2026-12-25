@@ -80,7 +80,7 @@ These are design decisions, not a list of implemented features.
 | Which budgets are hard limits? | Observed usage is not an enforcement mechanism | Supported executor/provider controls and explicit limit semantics |
 | How are project MCP settings applied to worktrees? | Ownership and research flow are accepted in [Project MCP and agent context](mcp.md) | Define configuration and evidence schemas; prove activation, account isolation, permissions and recovery on a pinned service build with the remote `@opencode/client` |
 | How should GitLab pipeline control be dispatched? | [CI inspection and control](specs/mcp.json) have different permissions; control is proposed | Prove action-level enforcement, revision checks and reconciliation of ambiguous outcomes |
-| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted, and one [webhook ingress](#webhook-ingress) that is off by default. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
+| Which [host operations](specs/git-hosting.json) can an installation enable? | Read access, a head SHA guard and a signed notification each provide limited guarantees. Of the measured [GitHub Actions controls](#github-actions-controls) only [one start](#adopted-start) in a disposable repository is adopted, one [merge](#adopted-merge) into synthetic branches of a disposable fork, and one [webhook ingress](#webhook-ingress) that is off by default. | Prove provider-specific checks, account scope, recovery and event delivery. Record an explicit adoption decision before enabling each write route or external receiver. |
 
 The local installation and its verification limits are described in
 [Local server stack](development.md).
@@ -239,6 +239,71 @@ evidence for a start as follows:
   another token type has to repeat it.
 
 Items 4 and 6 concern only a re-run and a cancellation. They are not met.
+
+## GitHub merges
+
+**One route is adopted: the ordinary [merge commit](#adopted-merge) into a branch whose
+rules require an up-to-date base and that the account cannot bypass.** The merge request
+of GitHub names the approved head, but it has no field for the base. Only a rule of the
+branch can hold the base at the moment of the merge.
+
+The probes ran on 2026-12-25 on github.com with REST API version `2022-11-28`, on
+synthetic branches of a disposable public fork, repository ID `1511136049`.
+
+| Situation | Answer of GitHub to the merge request |
+| --- | --- |
+| Draft, or a conflict | `405` with the reason as text |
+| The required check is absent, pending or failed, an approval is missing or a discussion is open, under a ruleset | `405`, `Repository rule violations found` with the unmet rule |
+| The head is not the named one | `409`, `Head branch was modified` |
+| The base moved after a clean read, and the ruleset requires an up-to-date branch | `405`, and nothing was merged |
+| The base moved after a clean read, and the ruleset accepts an outdated branch | `200`. The change was merged into a base that nobody had checked. |
+| The account can bypass the ruleset | `200` without the required check and with an outdated head. The ruleset then reports `current_user_can_bypass: always`. |
+| The change is already merged | `200` with the commit of the earlier merge. The answer therefore does not prove who merged. |
+| A rule for a merge queue in this repository of a personal account | `422`, `Invalid rule 'merge_queue'`, when the rule is created |
+| Classic protection instead of a ruleset | It refused a merge without the check, unless administrators were exempt. The list of the active rules of the branch stayed empty. |
+
+A merge commit has two parents, the former tip of the base and the merged head, and its
+files were those of the head. Its message keeps the line that names the operation.
+
+### Adopted merge
+
+On 2026-12-25 the owner allowed the action `change.merge` for the live checks of
+[mergeChange](../orchestration/README.md#controlled-merges). The decision covers only this
+target:
+
+| Part | Value |
+| --- | --- |
+| Repository | ID `1511136049` on github.com, a disposable public fork, through the owner's account |
+| Branches | Synthetic branches of the fork, which the check creates and removes. Never `main`. |
+| Method | `merge`, which creates a merge commit |
+| Rules | A ruleset of the target requires a pull request, the checks and an up-to-date branch, and the account cannot bypass it |
+| End | The deletion of the fork |
+
+No installation has a recorded decision, so every merge there is refused as `notAdopted`.
+Another repository, branch, method or account needs a decision of its own.
+
+These routes stay disabled, each with its reason:
+
+- **Squash and rebase** are refused as `notAdopted`. They write new commits that do not
+  have the approved head as a parent, so the commit on the target cannot prove which head
+  was merged.
+- **A direct move of the branch** is refused as `notAdopted`. It is a push and not a merge
+  of the change, and its request has no condition for the reviews and the checks.
+- **The merge queue** is refused as `queue`. It was not available here, and an accepted
+  entry is no merge.
+- **A branch without an active ruleset**, also one with classic protection, is refused as
+  `targetUnpinned`, because the list of its rules does not show what holds the base.
+- **An account that can bypass a rule** is refused as `bypass`.
+
+The live check ran on the implementation commit `5450df3`. One approved change became a merge
+commit of the approved tip and the approved head after one request, and the same call again,
+also after a restart, sent nothing. A lost request stayed `uncertain`. A lost answer became
+`published` only after a new read had found the commit with the ID of the operation. When
+somebody else merged first, the receipt said `uncertain` with the reason `mergedElsewhere`,
+although GitHub answers such a request with `200`.
+
+GitHub does not tell Tessera whether a discussion is resolved. An open one passes the preview,
+and GitHub refuses the merge request itself, which the receipt reports as `rejected`.
 
 ## Webhook ingress
 

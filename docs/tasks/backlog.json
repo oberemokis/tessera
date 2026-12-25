@@ -8526,16 +8526,25 @@
       "goal": "Apply the shared merge decision to a GitHub PR and deliver a final provider receipt for a verified direct or queued merge. Reject mandatory conditions that the provider cannot enforce.",
       "rationale": "Approval must describe what may enter the target. A prior green build or an accepted queue entry alone cannot establish that result.",
       "outputs": [
+        "change-merge.test.ts",
         "runtime/change-merge.ts",
         "runtime/change-merge.test.ts",
         "runtime/change-merge-fixture.ts",
         "runtime/github-merge.ts",
+        "runtime/README.md",
         "evaluation/merge-decision.ts",
         "evaluation/merge-decision.test.ts",
+        "evaluation/README.md",
         "orchestration/change-merge.ts",
-        "orchestration/change-merge.test.ts",
+        "orchestration/README.md",
         "policies/change-merge.ts",
         "policies/change-merge.test.ts",
+        "policies/access.ts",
+        "policies/access.test.ts",
+        "policies/approval.ts",
+        "policies/approval.test.ts",
+        "policies/README.md",
+        "docs/decisions.md",
         "docs/reports.json#/G-16"
       ],
       "acceptance": [
@@ -8602,7 +8611,45 @@
         "docs/specs/tools.json#/verification/4",
         "docs/specs/progress.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-16:AC-01",
+          "revision": "5450df3334d4a2f034d661acafd536c3f8181968",
+          "result": "pass",
+          "check": "Probe rulesets, classic protection and the merge request on a disposable fork, merge one approved change through Tessera, and compare the parents, the tree and the message of the commit on the target.",
+          "artifact": "docs/reports.json#/G-16/01"
+        },
+        {
+          "acceptance_id": "G-16:AC-02",
+          "revision": "5450df3334d4a2f034d661acafd536c3f8181968",
+          "result": "pass",
+          "check": "Preview and merge a draft, a conflict, a failed or missing check, an unapproved change, an open discussion and a dismissed or replaced review, and let the account bypass a rule.",
+          "artifact": "docs/reports.json#/G-16/01"
+        },
+        {
+          "acceptance_id": "G-16:AC-03",
+          "revision": "5450df3334d4a2f034d661acafd536c3f8181968",
+          "result": "pass",
+          "check": "Move the head after the approval, advance the base after the approval and again right before the request, and offer a rule that accepts an outdated head.",
+          "artifact": "docs/reports.json#/G-16/01"
+        },
+        {
+          "acceptance_id": "G-16:AC-04",
+          "revision": "5450df3334d4a2f034d661acafd536c3f8181968",
+          "result": "pass",
+          "check": "Ask for the queue method, try to create a queue rule, and read rules that send every merge through a queue.",
+          "artifact": "docs/reports.json#/G-16/01"
+        },
+        {
+          "acceptance_id": "G-16:AC-05",
+          "revision": "5450df3334d4a2f034d661acafd536c3f8181968",
+          "result": "pass",
+          "check": "End the grant after the approval, lose the request and the answer, let somebody else merge first, and repeat each call.",
+          "artifact": "docs/reports.json#/G-16/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-16/01",
+      "verified_revision": "5450df3334d4a2f034d661acafd536c3f8181968",
       "scope": "proposal",
       "area": "G"
     },
