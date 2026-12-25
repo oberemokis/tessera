@@ -7606,6 +7606,15 @@
         "policies/branch-publication.test.ts",
         "orchestration/publication.ts",
         "orchestration/publication.test.ts",
+        "docs/git-hosting.md",
+        "host-operation.test.ts",
+        "orchestration/host-operation.ts",
+        "publication.test.ts",
+        "runtime/repository-host.test.ts",
+        "runtime/repository-host.ts",
+        "state/postgres-host-operations.test.ts",
+        "state/postgres-host-operations.ts",
+        "workspace/README.md",
         "docs/reports.json#/G-10"
       ],
       "acceptance": [
@@ -7673,7 +7682,45 @@
         "docs/specs/security.json#/verification/3",
         "docs/specs/progress.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-10:AC-01",
+          "revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
+          "result": "pass",
+          "check": "Create a branch in a live fork of another owner's repository and fast-forward it, then repeat both on a controlled GitHub and a controlled GitLab server with a checkout that has local edits.",
+          "artifact": "docs/reports.json#/G-10/01"
+        },
+        {
+          "acceptance_id": "G-10:AC-02",
+          "revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
+          "result": "pass",
+          "check": "Change the alias, the repository, the account, the push addresses, the ref, the values and the history after or before the approval, and count the requests of the servers.",
+          "artifact": "docs/reports.json#/G-10/01"
+        },
+        {
+          "acceptance_id": "G-10:AC-03",
+          "revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
+          "result": "pass",
+          "check": "Let a competitor move or create the branch after the write grant and after the refs were read, on the controlled servers and with the same push arguments on GitHub.",
+          "artifact": "docs/reports.json#/G-10/01"
+        },
+        {
+          "acceptance_id": "G-10:AC-04",
+          "revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
+          "result": "pass",
+          "check": "Protect a branch of the live fork, remove the write role and the approval on the controlled servers, and plant hooks, helpers, headers and push addresses in the project.",
+          "artifact": "docs/reports.json#/G-10/01"
+        },
+        {
+          "acceptance_id": "G-10:AC-05",
+          "revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
+          "result": "pass",
+          "check": "Drop, tear and forge the answer of the server, restart, let somebody else move the branch and repeat the command.",
+          "artifact": "docs/reports.json#/G-10/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-10/01",
+      "verified_revision": "06c8ad7ecaabcabad7a7f2c634468394c7f36c36",
       "scope": "proposal",
       "area": "G"
     },
