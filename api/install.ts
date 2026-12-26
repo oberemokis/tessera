@@ -24,6 +24,7 @@ const journal = [
   "webhook_inbox",
   "pending_decisions",
   "triggers",
+  "browser_checks",
 ];
 
 const tables = [
@@ -52,6 +53,7 @@ const tables = [
   "tessera_trigger_claims",
   "tessera_trigger_evidence",
   "tessera_trigger_decisions",
+  "tessera_browser_checks",
   "tessera_guided",
   "tessera_guided_steps",
   "tessera_harness",

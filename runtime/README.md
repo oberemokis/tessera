@@ -851,6 +851,109 @@ Limits:
   it only afterwards and then withholds the result.
 - Settings and instruction files above 1 MiB count as unreadable.
 
+## Browser checks
+
+A check stage of a harness can look at a page of the candidate in a real browser.
+This section is for the person who sets up the host. To write a check and read
+its result, see [Browser checks](../api/README.md#browser-checks) in the API.
+
+Four parties share the work:
+
+- **The tool** is what a stage calls, `browser-view` or `browser-check`. It reads
+  the candidate, claims the check in the database, stores the evidence and
+  returns the result.
+- **The runner** opens one page, waits for its marker, performs the steps, reads
+  the page once more, takes the picture and closes the page. It compares the page
+  with the saved one before and after each step. It repeats a failed reading
+  once and never repeats an action.
+- **The gate** stands between the browser and the candidate. It listens on the
+  loopback under a random name for each check, shows the candidate in a frame and
+  passes requests on to the candidate only.
+- **The adapter** connects one browser. It opens, reads, uses, captures and
+  closes a page by its ID. It has no operation for an upload or a second address.
+
+### Register a browser
+
+Get both tools from `browserTools` in [local-browser.ts](../local-browser.ts).
+It is an Effect that needs the database. This example registers Orca:
+
+```ts
+const adapter = orcaBrowser({ command, worktree, workspace, captureRoot });
+
+const { view, check } = yield* browserTools({
+  name: "orca",
+  adapter,
+  site: { candidate, serve },
+  outputs: orcaOutputs.implementation,
+  ownerId,
+  permit,
+  retentionSeconds: 86_400,
+});
+
+const registry = Result.getOrThrow(createRegistry([view, check]));
+```
+
+1. Run the migrations of the state first. The tools need
+   `014_browser_checks`.
+2. Let `site.candidate` read the project, the revision and the SHA-256 digest of
+   the inputs. The tool asks before the page opens and again after the last
+   reading. Another answer leaves the check open.
+3. Let `site.serve` start the candidate and return its origin. Only the form
+   `http://127.0.0.1:<port>` is accepted. Stop the candidate with the scope.
+4. Name the owner of the evidence in `ownerId`. `permit` decides on each file
+   before it is stored, and `retentionSeconds` is the shortest time to keep it.
+5. Set `captureRoot` to the real path of the directory in which Orca leaves its
+   pictures. An accepted picture is removed there after it was read. A refused
+   one stays.
+6. Pass the registry to the `operations` of the harness host. Grant
+   `browser.view` or `browser.act` in `operations.authorize`, which is asked
+   before and after each call. The right to look does not include the right to
+   act.
+7. Answer `operations.available` with `isBrowserReady(adapter)` for these tools.
+   For a preflight, pass the result of `unavailableTools` as
+   `Policy.unavailable`.
+
+With the seventh step a launch is refused as `Invalid` while the browser is
+missing or offers no isolated profile, and the refusal names the stage. During
+the run no agent gets a prompt while the browser of a later check is away.
+Without this step nobody asks, and the check ends as `inconclusive`.
+
+### Choose a browser
+
+A stage names its browser in `tool.adapter`. Otherwise the default of the host
+counts. If the chosen browser cannot be used, no other one takes its place.
+
+- **Orca** has the only adapter so far.
+- **OpenCode Desktop** has no adapter yet, so a check that needs it is refused
+  before the run starts.
+- **A headless browser** has no adapter either. A host that supplies one
+  registers it under a name of its own, such as `headless`. It then runs only
+  where a stage or the default of the host names it.
+
+### What the Orca adapter can prove
+
+Orca must run on the same machine, be ready and know the worktree. The adapter
+was checked with Orca 1.4.310 on macOS.
+
+| Question | Answer of Orca |
+| --- | --- |
+| Is it the same browser? | Yes. Orca names its version and its running process, so a restart ends the check. |
+| Is the profile isolated? | Yes. Each check gets a new profile, and it is deleted with the page. |
+| Is it the same page? | Yes. Every command names the page by its ID. |
+| Did the page leave its address? | Yes. Orca reports the address of the page. |
+| Was the page loaded again at the same address? | Unknown. |
+| Did the page have the focus? | Unknown. The picture is taken by the ID of the page and needs no focus. |
+| Did an action take effect? | Unknown. Only the reading after the steps shows it. |
+
+Orca describes a page as text, which has two effects on a check:
+
+- The roles `textbox`, `searchbox`, `spinbutton` and `combobox` have a value and
+  no text. All other elements have a text and no value.
+- A button that shows only an icon gets its name as its text.
+
+The [limits of a check](../api/README.md#limits-of-a-check) apply to every
+browser.
+
 ## Outbound research
 
 Use [openCodeResearch](research.ts) for one exact read per operation on a

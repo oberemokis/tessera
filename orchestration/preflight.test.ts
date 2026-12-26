@@ -606,6 +606,205 @@ test.each([
   },
 );
 
+/** Refuse a run for a tool that this host cannot run. */
+function unavailableRefusal(stage: string) {
+  return {
+    reason: "UnavailableTool",
+    stage,
+  };
+}
+
+/** Inspect a run on a host that reports these tool names as unavailable. */
+function inspectWithout(
+  run: ReturnType<typeof snapshot>,
+  names: readonly string[],
+  grants: Policy = policy,
+) {
+  return inspectRun(
+    run,
+    {
+      ...grants,
+      unavailable: new Set(names),
+    },
+    {},
+  );
+}
+
+/** Ask for these optional tools and no required one. */
+function optionalTools(names: readonly string[]) {
+  return {
+    tools: {
+      optional: names,
+    },
+  };
+}
+
+/** Compare the refusal and the named gaps of one inspection together. */
+function expectAvailability(report: ReturnType<typeof inspectRun>, expected: unknown) {
+  const observed = {
+    validation: report.validation,
+    gaps: report.gaps,
+  };
+
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Add one more registered tool beside the default one of the build stage. */
+function withSecondTool(): Policy {
+  const bindings = new Map(policy.bindings);
+
+  bindings.set("tool:other-compile", {
+    capabilities: ["write"],
+  });
+
+  return {
+    ...policy,
+    bindings,
+  };
+}
+
+test.each([
+  {
+    title: "a required tool",
+    settings: {
+      tools: {
+        required: ["compile"],
+      },
+    },
+    name: "compile",
+    stage: "tools",
+  },
+  {
+    title: "the tool of a stage",
+    settings: {},
+    name: "compile",
+    stage: "build",
+  },
+])(
+  "refuse a run when $title is unavailable",
+  /** The refusal names the place that asked for the tool. */
+  function refuseUnavailableTool({ settings, name, stage }) {
+    const report = inspectWithout(snapshot(stages, settings), [name]);
+
+    expectAvailability(report, {
+      validation: unavailableRefusal(stage),
+      gaps: [],
+    });
+  },
+);
+
+test(
+  "name an unavailable optional tool as a gap and change nothing else of the plan",
+  /** An optional tool that the host cannot run blocks nothing. */
+  function reportOptionalGap() {
+    const run = snapshot(stages, optionalTools(["screenshot"]));
+
+    const complete = inspectRun(run, policy, {});
+
+    const report = inspectWithout(run, ["screenshot"]);
+
+    expectWholeInspection(report, {
+      ...complete,
+      validation: null,
+      gaps: ["screenshot"],
+    });
+  },
+);
+
+/** The inspection is exactly this one. */
+function expectWholeInspection(observed: ReturnType<typeof inspectRun>, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+test(
+  "ignore an unavailable name that the run never asks for",
+  /** An unknown name neither refuses the run nor becomes a gap. */
+  function ignoreUnknownName() {
+    const report = inspectWithout(snapshot(), ["unknown"]);
+
+    expectAvailability(report, {
+      validation: null,
+      gaps: [],
+    });
+  },
+);
+
+test(
+  "refuse a required check whose only tool is a gap",
+  /** A tool that cannot run never satisfies a required check. */
+  function refuseUncheckedRun() {
+    const bindings = new Map(policy.bindings);
+
+    bindings.set("tool:screenshot", {
+      capabilities: [],
+      checks: ["visual"],
+    });
+
+    const run = snapshot(stages, optionalTools(["screenshot"]));
+
+    const report = inspectWithout(run, ["screenshot"], {
+      ...policy,
+      bindings,
+      requiredChecks: ["review", "visual"],
+    });
+
+    expectAvailability(report, {
+      validation: {
+        reason: "MandatoryCheck",
+        stage: "visual",
+      },
+      gaps: ["screenshot"],
+    });
+  },
+);
+
+test(
+  "report no gaps on a host that names no unavailable tool",
+  /** A policy without the field inspects as before. */
+  function reportNoGaps() {
+    const report = inspectRun(snapshot(stages, optionalTools(["screenshot"])), policy, {});
+
+    expectAvailability(report, {
+      validation: null,
+      gaps: [],
+    });
+  },
+);
+
+test(
+  "refuse an unavailable default tool although another registered tool is available",
+  /** No other registration replaces the tool that a stage resolves to. */
+  function refuseWithoutFallback() {
+    const report = inspectWithout(snapshot(), ["compile"], withSecondTool());
+
+    expectAvailability(report, {
+      validation: unavailableRefusal("build"),
+      gaps: [],
+    });
+  },
+);
+
+test(
+  "run another tool that a stage names while the first one is unavailable",
+  /** A stage that names its tool does not depend on the unavailable one. */
+  function acceptNamedTool() {
+    const route = [
+      {
+        ...build,
+        tool: "other-compile",
+      },
+      review,
+    ];
+
+    const report = inspectWithout(snapshot(route), ["compile"], withSecondTool());
+
+    expectAvailability(report, {
+      validation: null,
+      gaps: [],
+    });
+  },
+);
+
 test(
   "deny a directly selected tool even when all manifest capabilities are granted",
   /** Honor an explicit tool denial despite grants for all its capabilities. */

@@ -11,6 +11,17 @@ import {
   type Registration,
   type Registry,
 } from "../runtime/adapters.ts";
+import type { Target } from "../runtime/runtime.ts";
+
+/**
+ * Identify the attempt that a tool call serves, the same for every repetition of that attempt.
+ * It omits the workspace, because a check needs no place.
+ */
+export type AttemptOperation = Omit<
+  Target,
+  /** Only an executor is bound to a workspace. */
+  "workspace"
+>;
 
 /** Callers learn why a tool call or stage setup failed. */
 type Reason =
@@ -85,15 +96,21 @@ type Call = {
   readonly input: string;
 };
 
-/** Providers supply an implementation that accepts decoded input and produces output or fails. */
-type Adapter<I> = (value: I) => Effect.Effect<unknown, unknown>;
+/** Providers supply an implementation that accepts decoded input and any operation, then produces output or fails. */
+type Adapter<I> = (value: I, operation?: AttemptOperation) => Effect.Effect<unknown, unknown>;
+
+/** Providers supply a local implementation, which works from its decoded input alone. */
+type LocalAdapter<I> = (value: I) => Effect.Effect<unknown, unknown>;
 
 /** A guard accepts input and either succeeds silently or reports a tool failure. */
 type Guard = (input: unknown) => Effect.Effect<void, ToolFailure>;
 
 /** Callers receive tool metadata and an operation that enforces the tool contract. */
 export type Bound = Metadata & {
-  /** Callers supply input text, an authorization function, an optional cache, and a byte limit. */
+  /**
+   * Callers supply input text, an authorization function, an optional cache, a byte limit, and the
+   * operation when a run's attempt makes the call. Only an external tool learns the operation.
+   */
   execute: (
     raw: string,
     guard: Guard,
@@ -103,6 +120,7 @@ export type Bound = Metadata & {
       /** Omitting the cache disables both output lookup and storage. */
       | undefined,
     bytes: number,
+    operation?: AttemptOperation,
   ) => Effect.Effect<unknown, ToolFailure>;
 };
 
@@ -253,11 +271,10 @@ function adapterFailureReason(error: unknown): Reason {
   return error instanceof UnknownToolOutcome ? "Uncertain" : "Execution";
 }
 
-/** Run the adapter, reporting uncertain, execution, output, or byte budget failures. */
-function invokeAdapter<I>(
+/** Run the adapter's prepared call, reporting uncertain, execution, output, or byte budget failures. */
+function invokeAdapter(
   id: string,
-  adapter: Adapter<I>,
-  value: I,
+  call: Effect.Effect<unknown, unknown>,
   bytes: number,
   prepareOutput: typeof encode,
 ) {
@@ -271,7 +288,7 @@ function invokeAdapter<I>(
       });
     }
 
-    const result = yield* adapter(value).pipe(Effect.mapError(adapterExecutionFailure));
+    const result = yield* call.pipe(Effect.mapError(adapterExecutionFailure));
 
     return yield* prepareOutput(result, id, bytes);
   });
@@ -287,7 +304,7 @@ function bind<I, O>(
   const { id } = meta;
 
   /** Validate input and output, enforce byte limits, and recheck access before returning. */
-  const execute: Bound["execute"] = (raw, guard, cache, bytes) =>
+  const execute: Bound["execute"] = (raw, guard, cache, bytes, operation) =>
     Effect.gen(
       /** Authorize before cache lookup and again before storing or returning validated output. */
       function* runGuardedTool() {
@@ -309,7 +326,8 @@ function bind<I, O>(
 
         const cached = cache?.get(key);
 
-        const text = cached ?? (yield* invokeAdapter(id, adapter, value, bytes, prepareOutput));
+        const text =
+          cached ?? (yield* invokeAdapter(id, adapter(value, operation), bytes, prepareOutput));
 
         const validated = yield* decode(output, yield* parse(text, id, "Output"), id, "Output");
 
@@ -328,12 +346,22 @@ function bind<I, O>(
   });
 }
 
+/** Keep the operation from a local implementation, which would otherwise receive it as an extra argument. */
+function withInputAlone<I>(run: LocalAdapter<I>): Adapter<I> {
+  /** Pass the decoded input and nothing else. */
+  function callWithInput(value: I) {
+    return run(value);
+  }
+
+  return callWithInput;
+}
+
 /** Bind a trusted in-process implementation to its input and result schemas. */
 export function builtin<I, O>(
   contract: Contract<I, O>,
   run: (value: I) => Effect.Effect<O, unknown>,
 ) {
-  return bind(contract, run, encode);
+  return bind(contract, withInputAlone(run), encode);
 }
 
 /** Fixed script runner: caller owns isolation and interruption; stdout must be JSON. */
@@ -341,7 +369,7 @@ export function script<I, O>(
   contract: Contract<I, O>,
   run: (value: I) => Effect.Effect<string, unknown>,
 ) {
-  return bind(contract, run, boundedText);
+  return bind(contract, withInputAlone(run), boundedText);
 }
 
 /** Keep the original rejection so that a lost reply stays distinguishable from other errors. */
@@ -349,18 +377,23 @@ function originalRejection(error: unknown) {
   return error;
 }
 
-/** Pass cancellation to a fixed external operation, without automatic retries. */
+/**
+ * Pass cancellation to a fixed external operation, without automatic retries.
+ * @param contract Schemas and metadata that every call must satisfy.
+ * @param run Implementation, which also learns the operation when a run's attempt makes the call.
+ * @returns An immutable tool.
+ */
 export function external<I, O>(
   contract: Contract<I, O>,
-  run: (value: I, signal: AbortSignal) => Promise<unknown>,
+  run: (value: I, signal: AbortSignal, operation?: AttemptOperation) => Promise<unknown>,
 ) {
   return bind(
     contract,
     /** Prepare a cancellable external call with decoded input and no automatic retries. */
-    function prepareExternalCall(value) {
-      /** Pass the decoded input and cancellation signal to the external operation. */
+    function prepareExternalCall(value, operation) {
+      /** Pass the decoded input, cancellation signal and any operation to the external operation. */
       function forwardCancellationSignal(signal: AbortSignal) {
-        return run(value, signal);
+        return run(value, signal, operation);
       }
 
       return Effect.tryPromise({
@@ -425,8 +458,8 @@ function optionalToolCache(tool: Bound, cache: Map<string, string>) {
   return tool.cache === "pure" ? cache : undefined;
 }
 
-/** Create a stage runner with a shared call budget and private cache. */
-function runner(stage: Stage) {
+/** Create a stage runner with a shared call budget, a private cache and one operation for all its calls. */
+function runner(stage: Stage, operation?: AttemptOperation) {
   let remaining = stage.calls;
 
   const cache = new Map<string, string>();
@@ -482,7 +515,7 @@ function runner(stage: Stage) {
             return fail(id, "Deadline");
           }
 
-          return tool.execute(input, guard, store, stage.bytes).pipe(
+          return tool.execute(input, guard, store, stage.bytes, operation).pipe(
             Effect.timeoutOrElse({
               duration: Math.min(stage.timeoutMs, timeoutMs),
 
@@ -495,8 +528,18 @@ function runner(stage: Stage) {
   );
 }
 
-/** Run fresh mandatory checks before constructing the restricted agent interface. */
-export function startStage(sets: readonly (readonly Bound[])[], stage: Stage) {
+/**
+ * Run fresh mandatory checks before constructing the restricted agent interface.
+ * @param sets Tools that the stage may register, each identifier once.
+ * @param stage Limits, authorization and the mandatory and optional tools.
+ * @param operation Attempt that every call of this stage serves, omitted outside a run's attempt.
+ * @returns An effect yielding the check results and the optional tools, or the first failure.
+ */
+export function startStage(
+  sets: readonly (readonly Bound[])[],
+  stage: Stage,
+  operation?: AttemptOperation,
+) {
   /** Run mandatory calls without caching and expose optional tools only if all succeed. */
   return Effect.gen(function* () {
     /** Copy one mandatory call's tool identifier and raw input text. */
@@ -519,9 +562,11 @@ export function startStage(sets: readonly (readonly Bound[])[], stage: Stage) {
       required: checks,
     });
 
-    const execute = runner({
+    const limits = {
       ...stage,
-    });
+    };
+
+    const execute = runner(limits, operation);
 
     /** Return the tool identifier for one mandatory call. */
     function requiredToolId(call: NonNullable<typeof checks>[number]) {
@@ -626,6 +671,14 @@ export type Operations = {
    * `needs` and `tool`.
    */
   readonly authorize: Stage["authorize"];
+
+  /**
+   * Report whether the bound tool can run now, for example whether its program is installed.
+   * A harness asks at launch and before agent work whose later check calls the tool. A failure counts
+   * as `false`, and no other tool replaces the bound one. Without this answer every tool counts as
+   * available. The answer permits nothing: `authorize` still decides each call.
+   */
+  readonly available?: (binding: Binding) => Effect.Effect<boolean, unknown>;
 };
 
 /** Explain why a tool cannot be bound or recalled. No other implementation replaces it. */
@@ -780,12 +833,14 @@ const boundToolBytes = 12288;
  * @param operations Host operations that supply the live authorization.
  * @param tool Implementation returned by recall.
  * @param input JSON text that the tool's input contract validates.
+ * @param operation Attempt that this call serves, omitted when no attempt of a run makes it.
  * @returns An effect yielding the validated output or the tool's failure.
  */
 export const callTool = Effect.fn(function* (
   { authorize }: Operations,
   tool: Bound,
   input: string,
+  operation?: AttemptOperation,
 ) {
   const { id, timeoutMs } = tool;
 
@@ -794,14 +849,16 @@ export const callTool = Effect.fn(function* (
     input,
   };
 
-  const { results } = yield* startStage([[tool]], {
+  const stage = {
     required: [call],
     optional: [],
     calls: 1,
     timeoutMs,
     bytes: boundToolBytes,
     authorize,
-  });
+  };
+
+  const { results } = yield* startStage([[tool]], stage, operation);
 
   // The stage succeeds only after its required call, so the first result is always this one.
   return results[0]?.output;

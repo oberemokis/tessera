@@ -385,6 +385,26 @@ function* createTriggerTables() {
 
 const triggers = Effect.gen(createTriggerTables);
 
+/** Create the table that keeps who works on each browser check, its page and its one result. */
+function* createBrowserCheckTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // A stored JSON null would look like a missing value to a reader, so each document is an object.
+  yield* sql`create table tessera_browser_checks(
+    project_id text, operation_id text,
+    run_id text not null, execution_id text not null,
+    check_digest text not null, candidate jsonb not null check(jsonb_typeof(candidate)='object'),
+    owner uuid not null, lease_until timestamptz not null,
+    address text, target jsonb check(jsonb_typeof(target)='object'),
+    result jsonb check(jsonb_typeof(result)='object'),
+    created_at timestamptz not null default clock_timestamp(), settled_at timestamptz,
+    primary key(project_id,operation_id),
+    foreign key(project_id,run_id,execution_id) references tessera_executions,
+    check((result is null)=(settled_at is null)))`;
+}
+
+const browserChecks = Effect.gen(createBrowserCheckTable);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -500,11 +520,22 @@ export const beforeTriggers = run({
   loader: Migrator.fromRecord(withPendingDecisions),
 });
 
+const withTriggers = {
+  ...withPendingDecisions,
+  "013_triggers": triggers,
+};
+
+/** Restore the last schema without browser checks for upgrade tests. */
+export const beforeBrowserChecks = run({
+  table,
+  loader: Migrator.fromRecord(withTriggers),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withPendingDecisions,
-    "013_triggers": triggers,
+    ...withTriggers,
+    "014_browser_checks": browserChecks,
   }),
 });

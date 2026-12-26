@@ -25,6 +25,7 @@ import {
   callTool,
   chooseTool,
   recallTool,
+  type AttemptOperation,
   type Operations,
   type ToolFailure,
   type ToolRefusal,
@@ -665,6 +666,61 @@ const checkStores = Effect.fn(function* (
   }
 });
 
+/** Count a failed answer as an unavailable tool. */
+function answerUnavailable() {
+  return false;
+}
+
+/** Ask the host whether one saved tool can run now. A host that answers nothing holds no tool back. */
+function canRun(operations: Operations | undefined, binding: Binding | undefined) {
+  const available = operations?.available;
+
+  if (!available) {
+    return Effect.succeed(true);
+  }
+
+  // Recall refuses a check without a saved choice, so there is no tool to ask about.
+  if (!binding) {
+    return Effect.succeed(true);
+  }
+
+  return available(binding).pipe(Effect.orElseSucceed(answerUnavailable));
+}
+
+/** Find the first of these checks whose saved tool cannot run now, without looking for another tool. */
+const findUnavailable = Effect.fn(function* (
+  { operations }: HarnessHost,
+  checks: readonly ToolStage[],
+  bindings: readonly Binding[],
+) {
+  for (const check of checks) {
+    const runs = yield* canRun(operations, stageBinding(bindings, check.id));
+
+    if (!runs) {
+      return check;
+    }
+  }
+
+  return undefined;
+});
+
+/** List the checks with a tool that this run has yet to finish and has not ruled out. */
+function toolChecksAhead(run: HarnessRun): readonly ToolStage[] {
+  const { nodes } = projectHarness(run);
+
+  /** The stage's outcome is still open, so its tool can still be called. */
+  function isAhead({ id }: Stage) {
+    /** The node reports this stage as unsettled. */
+    function isUnsettled(node: (typeof nodes)[number]) {
+      return node.id === id && !node.settled;
+    }
+
+    return nodes.some(isUnsettled);
+  }
+
+  return run.plan.stages.filter(isToolStage).filter(isAhead);
+}
+
 /** Bind one validated harness to an existing execution. Replays reuse the exact plan. */
 export const startHarness = Effect.fn(function* (host: HarnessHost, input: unknown) {
   const plan = yield* S.decodeUnknownEffect(HarnessPlan, strict)(input);
@@ -689,6 +745,12 @@ export const startHarness = Effect.fn(function* (host: HarnessHost, input: unkno
   const bindings = yield* Effect.fromResult(bindStages(host, plan));
 
   yield* checkStores(host, plan, bindings).pipe(Effect.mapError(refuseLaunch));
+
+  const unavailable = yield* findUnavailable(host, plan.stages.filter(isToolStage), bindings);
+
+  if (unavailable) {
+    return yield* refuseStage(unavailable.id);
+  }
 
   const definition = {
     plan,
@@ -838,15 +900,20 @@ function moveGuard(host: HarnessHost): Guard {
  * Guard a submission claim, which must not outlive the grants its prompt was negotiated with.
  * @param host Host whose current authority and grants decide the claim.
  * @param negotiated Native names that policy granted when this step negotiated.
- * @returns A guard that also holds the claim once one of those optional names is withdrawn.
+ * @param toolsReady Answer that this step got about the tools of later checks. A guard cannot ask.
+ * @returns A guard that also holds the claim without those tools or once an optional name is withdrawn.
  */
-function claimGuard(host: HarnessHost, negotiated: readonly string[]): Guard {
+function claimGuard(host: HarnessHost, negotiated: readonly string[], toolsReady: boolean): Guard {
   /** Apply the usual authority first, so a stop or denial keeps its meaning. */
   function decideClaimAuthority(run: HarnessRun) {
     const decision = authority(host, run);
 
     if (decision !== "allow") {
       return decision;
+    }
+
+    if (!toolsReady) {
+      return "hold";
     }
 
     // The prompt already names what it may use, so only a new negotiation can drop a name.
@@ -938,6 +1005,24 @@ const requireOriginalOperation = Effect.fn(function* (
   }
 });
 
+/** Report whether this step prepares or sends a prompt, rather than watching or ending one. */
+function leadsToPrompt(run: HarnessRun, { _tag: phase }: AgentWork) {
+  const awaitsPrompt = phase === "open" || phase === "locate" || phase === "send";
+
+  return awaitsPrompt && !isStopping(run);
+}
+
+/** Report whether every tool of a later check can run now. Watching and stopping never ask the host. */
+const hasToolsAhead = Effect.fn(function* (host: HarnessHost, run: HarnessRun, work: AgentWork) {
+  if (!leadsToPrompt(run, work)) {
+    return true;
+  }
+
+  const unavailable = yield* findUnavailable(host, toolChecksAhead(run), run.bindings ?? []);
+
+  return unavailable === undefined;
+});
+
 /** Advance an agent attempt through the executor its run recorded, bound to the host's place. */
 const runAgent = Effect.fn(function* (
   host: HarnessHost,
@@ -953,12 +1038,22 @@ const runAgent = Effect.fn(function* (
 
   const sql = yield* SqlClient.SqlClient;
 
+  const toolsReady = yield* hasToolsAhead(host, run, work);
+
   // Negotiation and the claim share one reading, so the claim notices a name withdrawn in between.
   const nativeGrants = currentNativeGrants(host);
 
-  const guard = claimGuard(host, nativeGrants);
+  const guard = claimGuard(host, nativeGrants, toolsReady);
 
   const claim = writer(guard, run.ticket, sql);
+
+  // Let the guard refuse before negotiation: a refused submission would report an unknown outcome.
+  // A tick changes nothing itself, but still records a deadline that passed during the question.
+  if (!toolsReady) {
+    return yield* claim({
+      type: "tick",
+    });
+  }
 
   const runtime = executor.implementation.bind(place, permit(claim));
 
@@ -992,16 +1087,16 @@ function assignedTool(host: HarnessHost, { bindings = [] }: HarnessRun, stageId:
   return Result.mapError(Result.gen(recallAssigned), denyStep);
 }
 
-/** Call the tool recorded for a check stage once. A failure records nothing, so a later step may repeat it. */
+/** Call the tool recorded for the operation's stage once. A failure records nothing, so a later step may repeat it. */
 const callRecordedTool = Effect.fn(function* (
   host: HarnessHost,
   run: HarnessRun,
-  stageId: Stage["id"],
   input: string,
+  operation: AttemptOperation,
 ) {
-  const { operations, tool } = yield* Effect.fromResult(assignedTool(host, run, stageId));
+  const { operations, tool } = yield* Effect.fromResult(assignedTool(host, run, operation.stageId));
 
-  return yield* callTool(operations, tool, input).pipe(Effect.mapError(blockCall));
+  return yield* callTool(operations, tool, input, operation).pipe(Effect.mapError(blockCall));
 });
 
 /** Supply a pending attempt that only the evaluator decides. */
@@ -1015,8 +1110,8 @@ const runCheck = Effect.fn(function* (
   save: ReturnType<typeof writer>,
 ) {
   /** Keep the host and its registry out of evaluation, which needs only the output. */
-  function callStageTool({ input }: CheckTool) {
-    return callRecordedTool(host, run, work.stageId, input);
+  function callStageTool({ input }: CheckTool, operation: AttemptOperation) {
+    return callRecordedTool(host, run, input, operation);
   }
 
   const move = yield* evaluateCheck(run, work, host.evaluate, callStageTool);

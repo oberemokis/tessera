@@ -1111,6 +1111,168 @@ To withdraw a leaked key at once, remove it from `secrets`. Set `revoked` to
 
 The [tests](webhook.test.ts) send synthetic deliveries on the loopback.
 
+## Browser checks
+
+A check stage of a harness can open one page of the candidate in a browser, act
+on it and compare what it shows. This section is for the person who writes such
+a check. The host must have
+[registered a browser](../runtime/README.md#browser-checks) first. The code of
+the input and of the report is in [core/browser.ts](../core/browser.ts).
+
+Two tools take the same input. Both contracts have the version `1`:
+
+- `browser-view` only looks at the page, so its `steps` must be empty. It needs
+  the capability `browser.view`.
+- `browser-check` can click and fill in fields first. It needs `browser.act`.
+
+### Write a check
+
+This check fills in a field, expects the new value and a button, and asks for a
+picture:
+
+```json
+{
+  "path": "/settings?tab=profile",
+  "marker": { "role": "heading", "name": "Profile" },
+  "steps": [
+    {
+      "action": "fill",
+      "target": { "role": "textbox", "name": "City" },
+      "value": "Riga"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "city-filled",
+      "kind": "value",
+      "target": { "role": "textbox", "name": "City" },
+      "equals": "Riga"
+    },
+    {
+      "id": "save-offered",
+      "kind": "visible",
+      "target": { "role": "button", "name": "Save" }
+    }
+  ],
+  "capture": true
+}
+```
+
+Put it as JSON text into `tool.input` of the check stage and name the tool in
+`tool.contract`. All five fields are required, and any other field is refused:
+
+- `path` is a path of the candidate with one leading `/`. It can have a query and
+  a fragment. It cannot name a host or end with white space. A `..` segment, a
+  backslash and a control character are refused, also in percent-encoded form.
+- `marker` names an element that proves that the expected page is open. The check
+  waits up to 15 seconds for it.
+- `steps` lists up to 20 actions in their order: `click` with a `target`, or
+  `fill` with a `target` and a `value`. An empty `value` clears the field.
+- `assertions` lists 1 to 20 expectations about the page after the last step.
+  Each has an `id` of its own from lowercase letters, digits and hyphens, at most
+  64 characters long.
+- `capture` asks for a picture. Without the picture such a check cannot pass.
+
+An assertion has one of three kinds. `visible` expects that the element is there.
+`text` compares its rendered text and `value` the value of a form field, both
+with `equals`. An element without a text or a value never equals an empty
+`equals`.
+
+A marker, a target of a step and a target of an assertion are each a `role` and
+the whole accessible `name`. Both must match exactly, with the same case and
+spaces, and exactly one element may match. Each text has at most 2,048
+characters. The whole input may have 4,096 characters in the plan.
+
+### Read the result
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | Every assertion holds, and the picture is there if the check asked for it. |
+| `failed` | At least one assertion does not hold. |
+| `inconclusive` | The page or the browser did not allow a decision. |
+
+An assertion whose element is missing is `failed`. If several elements match, it
+is `inconclusive`. One `failed` assertion makes the whole check `failed`, even
+when another one is `inconclusive` or the picture is missing.
+
+Only an `inconclusive` check can have a `reason`. It has none if just an
+assertion was ambiguous. With the reasons `candidate` and `gate` the check is
+`inconclusive` whatever its assertions say:
+
+| Reason | Meaning |
+| --- | --- |
+| `unavailable` | The host offers no browser. |
+| `isolation` | The browser cannot guarantee an isolated profile. |
+| `lost` | The page or its browser is gone. |
+| `stale` | The browser, the profile or the page is not the saved one, or a step did not find exactly one element. |
+| `moved` | The page left its address. |
+| `unfocused` | The page did not have the focus that the picture needs. |
+| `refused` | The browser refused an operation, or the picture was not accepted. |
+| `uncertain` | The answer to the opening or to an action was lost, or the process that ran the check ended. Nobody knows what took effect. |
+| `marker` | The marker is missing or appears more than once. |
+| `profile` | A foreign cookie proved that the profile is shared. |
+| `candidate` | The candidate changed during the check, so no verdict counts. |
+| `gate` | Something was too large or there were too many requests, so the page is incomplete. |
+
+The result also names the candidate, the adapter and the build of the browser.
+`gate.refused` counts everything that the gate stopped. `cleanup` is `left` if
+the page may still be open, which changes no verdict. The result contains no text
+of the page.
+
+Nothing repeats an action whose outcome is unknown. A repeated call for the same
+attempt gets the saved result. After an `inconclusive` check, find the cause and
+start a new run. The evaluator of the host should judge the result with
+`judgeResult`. It accepts only a `passed` result for exactly the expected
+candidate.
+
+### What is stored
+
+- **The row.** `tessera_browser_checks` holds the result, the candidate, the
+  local address and the identity of the page, see
+  [Browser checks](../state/README.md#browser-checks) in the state. No code
+  removes it.
+- **The report.** It is a JSON file with the result and the digest of the check.
+- **The picture.** It is a PNG file of at most 5 MiB. It shows what the page
+  showed, so treat it as private if the candidate contains private data.
+
+The report and the picture are artifacts, and `report` and `capture` in the
+result name them. They belong to the owner that the host has set. The owner can
+read them. Any other actor of the project needs a grant from the owner. The host
+also sets how long they are kept at least. A check that was only cleaned up after
+a lost process has neither of them.
+
+The harness saves the result with its run. Everyone who may read the run can read
+the result, but not the two files.
+
+### Limits of a check
+
+- A call may take 120 seconds. It opens one page and works in no second one.
+- The browser reaches the candidate through a gate on the loopback. The gate
+  refuses a redirect to another origin, a download, another protocol, a request
+  body above 1 MiB, an answer above 10 MiB and every request after the first 500.
+- TLS, WebSocket and service workers do not work. Server-sent events arrive only
+  after their stream has ended.
+- The gate is no complete barrier for the network. `preconnect` links in the page
+  and WebRTC can still reach other addresses.
+- A script of the candidate controls its own page and can even empty it. A check
+  proves what the page showed, not how the candidate works inside.
+- The marker is checked only before the first step. Add an assertion for it if it
+  must still be there at the end.
+- The digest of the picture proves that the stored bytes are unchanged. It does
+  not prove who made the file, because every process of the same user can write
+  to the directory of the pictures.
+- If the answer to the opening is lost and no page is found, the page counts as
+  closed. It can still appear later.
+- If the process ends while the page opens and another browser process answers
+  later, the page of the old one is not found and counts as closed too.
+- A saved run knows its browser only by the registered name. Do not register
+  another browser under a name that a run still uses.
+- A repeated start of a saved run is also refused as `Invalid` while its browser
+  is away.
+- A guided run cannot use these tools. Its check calls a tool without an attempt,
+  and the call then fails without a result.
+- The checks ran on macOS only. Windows and Linux were not tried.
+
 ## Local installation and recovery
 
 Install from a reviewed source revision on a **single-user macOS or Linux**
@@ -1239,12 +1401,13 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 013, guided, harness,
+the [journal](../state/migrations.ts) through 014, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
-target, ordered migration names, table inventory and OpenCode read grant
-column. It does not validate every constraint, row or DBOS workflow.
+target, ordered migration names, table inventory with
+`tessera_browser_checks` and OpenCode read grant column. It does not validate
+every constraint, row or DBOS workflow.
 
 ### Diagnostics and stop
 
@@ -1304,7 +1467,7 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   prefixes from 001–004 through 001–012 and the full 001–013
+   prefixes from 001–004 through 001–013 and the full 001–014
    sequence. A failed transaction rolls back; a committed upgrade is
    forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and

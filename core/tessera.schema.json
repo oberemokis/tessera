@@ -116,6 +116,7 @@
       "properties": {
         "toolsets": { "$ref": "#/$defs/ListEdit" },
         "required": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "optional": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "agentAccessible": { "$ref": "#/$defs/ListEdit" },
         "limits": {
           "type": "object",
@@ -585,6 +586,7 @@
                 "properties": {
                   "toolsets": { "$ref": "#/$defs/ListEdit" },
                   "required": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                  "optional": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                   "agentAccessible": { "$ref": "#/$defs/ListEdit" },
                   "limits": {
                     "type": "object",

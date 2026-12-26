@@ -188,6 +188,9 @@ export const groups = {
       /** Optionally list required tools by nonempty name. */
       required: optional(names),
 
+      /** Optionally list tools whose absence is recorded instead of refused. */
+      optional: optional(names),
+
       /** Optionally replace or extend the list of tools agents can access. */
       agentAccessible: optional(list),
 

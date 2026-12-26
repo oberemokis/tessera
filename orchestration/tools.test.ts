@@ -3,9 +3,23 @@ import { promisify } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
 import { Deferred, Effect, Fiber, Result, Schema as S } from "effect";
 import { TestClock } from "effect/testing";
-import { createRegistry, resolveBinding } from "../runtime/adapters.ts";
+import { jsonDigest } from "../digest.ts";
+import { createRegistry, resolveBinding, type Registration } from "../runtime/adapters.ts";
+import { Target } from "../runtime/runtime.ts";
 import { builtinDigest, webCryptoDigest, type Exchange } from "./content-digest-fixture.ts";
-import { builtin, external, script, startStage, type Stage, type ToolFailure } from "./tools.ts";
+import {
+  bindTool,
+  builtin,
+  callTool,
+  external,
+  script,
+  startStage,
+  type AttemptOperation,
+  type Bound,
+  type Operations,
+  type Stage,
+  type ToolFailure,
+} from "./tools.ts";
 
 /** Callers supply text and receive an integer length from the summary tool. */
 const contract = {
@@ -797,6 +811,246 @@ describe.each([
     );
   },
 );
+
+/** Identify one pending attempt as a harness names it to a tool. */
+const operation = S.decodeUnknownSync(Target)({
+  projectId: "PROJECT-local",
+  runId: "RUN-one",
+  executionId: "EXEC-one",
+  stageId: "STAGE-check",
+  operationId: "OP-one",
+  attemptId: "ATTEMPT-OP-one",
+  snapshot: "a".repeat(64),
+  workspace: "WORKSPACE-one",
+});
+
+/** Record what each external call received beside its input. */
+function operationRecorder() {
+  const received: unknown[] = [];
+
+  const tool = external(
+    contract,
+
+    /** Keep the third argument and answer with a fixed length. */
+    async function recordOperation(
+      _value: unknown,
+      _signal: AbortSignal,
+      attempt?: AttemptOperation,
+    ) {
+      received.push(attempt);
+
+      return {
+        length: 3,
+      };
+    },
+  );
+
+  return {
+    tool,
+    received,
+  };
+}
+
+/** Supply the host operations that grant every call of one tool. */
+function grantingOperations(tool: Bound): Operations {
+  return {
+    registry: Result.getOrThrow(createRegistry([localTool(tool)])),
+    authorize: plan.authorize,
+  };
+}
+
+/** Name the sample service that identifies the local implementation. */
+function identifyLocalService() {
+  return ["local://summary"];
+}
+
+/** Register one tool as the only implementation of its contract. */
+function localTool(implementation: Bound): Registration<Bound> {
+  return {
+    adapter: "local",
+    contract: {
+      id: implementation.id,
+      version: implementation.version,
+    },
+    support: {
+      capabilities: [],
+      unverified: [],
+      preparation: "isolated",
+    },
+    implementation,
+    identity: identifyLocalService,
+  };
+}
+
+it.effect(
+  "hand the operation of a call to the function of an external tool",
+  /** The function receives exactly the value that the caller of the tool passed. */
+  function handOverOperation() {
+    return Effect.gen(
+      /** Call the tool once with an operation. */
+      function* callWithOperation() {
+        const { tool, received } = operationRecorder();
+
+        const output = yield* callTool(grantingOperations(tool), tool, input, operation);
+
+        expectReceivedOperations(
+          {
+            output,
+            received,
+          },
+          {
+            output: {
+              length: 3,
+            },
+            received: [operation],
+          },
+        );
+      },
+    );
+  },
+);
+
+it.effect(
+  "hand no operation to an external tool that is called without one",
+  /** A guided call and an agent stage give the function no operation. */
+  function handOverNothing() {
+    return Effect.gen(
+      /** Call the tool directly and through a stage, both without an operation. */
+      function* callWithoutOperation() {
+        const { tool, received } = operationRecorder();
+
+        yield* callTool(grantingOperations(tool), tool, input);
+
+        const stage = yield* startStage([[tool]], plan);
+
+        yield* stage.invoke("summary", input);
+
+        expectReceivedOperations(received, [undefined, undefined]);
+      },
+    );
+  },
+);
+
+/** The tool sees exactly these operations, in call order. */
+function expectReceivedOperations(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Answer a builtin call and keep every argument that the function received. */
+function recordingBuiltin(received: unknown[][]) {
+  return builtin(
+    contract,
+    /** Keep the arguments and answer with a fixed length. */
+    function recordBuiltinArguments(...values: [unknown, ...unknown[]]) {
+      received.push(values);
+
+      return Effect.succeed({
+        length: 3,
+      });
+    },
+  );
+}
+
+/** Answer a script call and keep every argument that the function received. */
+function recordingScript(received: unknown[][]) {
+  return script(
+    contract,
+    /** Keep the arguments and print a fixed length. */
+    function recordScriptArguments(...values: [unknown, ...unknown[]]) {
+      received.push(values);
+
+      return Effect.succeed('{"length":3}');
+    },
+  );
+}
+
+it.effect.each([
+  {
+    kind: "builtin",
+    record: recordingBuiltin,
+  },
+  {
+    kind: "script",
+    record: recordingScript,
+  },
+])(
+  "give the function of a $kind tool its input alone, also with an operation",
+  /** Only external tools learn the operation. */
+  function keepLocalArguments({ record }) {
+    return Effect.gen(
+      /** Call the tool once with an operation and compare all its arguments. */
+      function* callLocalTool() {
+        const received: unknown[][] = [];
+
+        const tool = record(received);
+
+        const output = yield* callTool(grantingOperations(tool), tool, input, operation);
+
+        expectReceivedOperations(
+          {
+            output,
+            received,
+          },
+          {
+            output: {
+              length: 3,
+            },
+            received: [
+              [
+                {
+                  text: "abc",
+                },
+              ],
+            ],
+          },
+        );
+      },
+    );
+  },
+);
+
+it(
+  "save the same identity for an external tool that reads the operation",
+  /** A binding saved by the base revision still matches, so no live run loses its tool. */
+  function keepSavedIdentity() {
+    const { tool } = operationRecorder();
+
+    const binding = bindTool(grantingOperations(tool), {
+      stage: "STAGE-check",
+      contract: {
+        id: "summary",
+        version: "1",
+      },
+      explicit: {
+        adapter: "local",
+        from: ["plan"],
+      },
+    });
+
+    expectSavedBinding(Result.getOrThrow(binding), {
+      stage: "STAGE-check",
+      contract: {
+        id: "summary",
+        version: "1",
+      },
+      adapter: "local",
+      origin: {
+        _tag: "stage",
+        from: ["plan"],
+      },
+      required: [],
+      optional: [],
+      gaps: [],
+      // The base revision hashed exactly this list: id, version, capability, then the service.
+      settings: jsonDigest(["summary", "1", "read", "local://summary"]),
+    });
+  },
+);
+
+/** The saved binding matches the literal of the base revision. */
+function expectSavedBinding(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
 /** The implementation returns the known digest after one call. */
 function expectDigestSuccess(observed: unknown, calls: number, expected: object) {

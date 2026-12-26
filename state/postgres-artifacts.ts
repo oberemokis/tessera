@@ -483,7 +483,7 @@ type StoredImport = ImportRecord & {
 };
 
 /** Answer at this moment whether exactly this import may be stored. */
-type ImportPermit = (request: StoredImport) => Effect.Effect<boolean>;
+export type ImportPermit = (request: StoredImport) => Effect.Effect<boolean>;
 
 /** Supply an output as its reader delivers it. */
 export type LoadedOutput = {

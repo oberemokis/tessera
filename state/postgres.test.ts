@@ -2,6 +2,7 @@ import { Effect, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import {
+  beforeBrowserChecks,
   beforeClientCommands,
   beforeDecisions,
   beforeFeedbackReceipts,
@@ -79,6 +80,7 @@ postgresSuite(
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
           [13, "triggers"],
+          [14, "browser_checks"],
         ]);
 
         expectOriginalRunVersion(
@@ -139,6 +141,7 @@ postgresSuite(
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
           [13, "triggers"],
+          [14, "browser_checks"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -351,6 +354,7 @@ postgresSuite(
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
           [13, "triggers"],
+          [14, "browser_checks"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -389,6 +393,7 @@ postgresSuite(
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
           [13, "triggers"],
+          [14, "browser_checks"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -445,6 +450,7 @@ postgresSuite(
               [11, "webhook_inbox"],
               [12, "pending_decisions"],
               [13, "triggers"],
+              [14, "browser_checks"],
             ],
             kept: before,
             added: [
@@ -495,6 +501,7 @@ postgresSuite(
             applied: [
               [12, "pending_decisions"],
               [13, "triggers"],
+              [14, "browser_checks"],
             ],
             kept: before,
             added: [
@@ -515,7 +522,7 @@ postgresSuite(
 
     test(
       "add the trigger store to a version 12 database and keep its rows",
-      /** The one later migration keeps the stored start, creates empty tables and runs once. */
+      /** The later migrations keep the stored start, create empty tables and run once. */
       async function addTriggers() {
         await database().runPromise(beforeTriggers);
 
@@ -541,7 +548,10 @@ postgresSuite(
             repeated: await database().runPromise(migrate),
           },
           {
-            applied: [[13, "triggers"]],
+            applied: [
+              [13, "triggers"],
+              [14, "browser_checks"],
+            ],
             kept: before,
             added: [
               {
@@ -557,8 +567,52 @@ postgresSuite(
       },
     );
 
-    /** The upgrade applies one migration once, keeps the start and leaves the store empty. */
+    /** The upgrade applies each migration once, keeps the start and leaves the store empty. */
     function expectTriggerUpgrade(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "add the browser checks to a version 13 database and keep its rows",
+      /** The one later migration keeps the stored start, creates an empty table and runs once. */
+      async function addBrowserChecks() {
+        await database().runPromise(beforeBrowserChecks);
+
+        Result.getOrThrow(await submit(start));
+
+        const before = await snapshot();
+
+        const applied = await database().runPromise(migrate);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        const added = await database().runPromise(
+          sql`select count(*)::int checks from tessera_browser_checks`,
+        );
+
+        expectBrowserUpgrade(
+          {
+            applied,
+            kept: await snapshot(),
+            added,
+            repeated: await database().runPromise(migrate),
+          },
+          {
+            applied: [[14, "browser_checks"]],
+            kept: before,
+            added: [
+              {
+                checks: 0,
+              },
+            ],
+            repeated: [],
+          },
+        );
+      },
+    );
+
+    /** The upgrade applies one migration once, keeps the start and leaves the table empty. */
+    function expectBrowserUpgrade(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -577,6 +631,7 @@ postgresSuite(
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
           [13, "triggers"],
+          [14, "browser_checks"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -779,7 +834,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 13);
+        expectEveryMigration(await database().runPromise(migrate), 14);
 
         const command = {
           ...start,

@@ -48,6 +48,9 @@ export type Policy = {
 
   /** Map each logical path name to its approved physical destination. */
   paths: ReadonlyMap<string, string>;
+
+  /** Optionally name the tools that this host cannot run now. Without it every tool counts as available. */
+  unavailable?: ReadonlySet<string>;
 };
 
 /** Accept only approved targets within canonical absolute roots, rejecting paths that fail resolution. */
@@ -351,6 +354,54 @@ function validateRequirements(run: Snapshot, policy: Policy) {
   return null;
 }
 
+/** Select the tools of a list that this host cannot run now, in list order. */
+function selectUnavailable(tools: readonly string[], { unavailable }: Policy) {
+  /** The host reports this tool as unavailable. */
+  function isUnavailable(tool: string) {
+    return unavailable?.has(tool) === true;
+  }
+
+  return tools.filter(isUnavailable);
+}
+
+/** Name the place that depends on a tool this host cannot run now. */
+function unavailableTool(stage: string) {
+  return {
+    reason: "UnavailableTool",
+    stage,
+  };
+}
+
+/** List the tool that a stage runs, or nothing when the stage is disabled or runs something else. */
+function stageTools(stage: Snapshot["profile"]["stages"][number]) {
+  const key = binding(stage);
+
+  /** Only an enabled stage bound to a tool depends on that tool. */
+  function runsTool() {
+    return stage.enabled !== false && key.startsWith("tool:");
+  }
+
+  return runsTool() ? [key.slice(5)] : [];
+}
+
+/**
+ * Reject a run that depends on a tool this host cannot run now, without trying another tool.
+ * The required list is judged first, because it names the tool whichever stage uses it.
+ */
+function validateAvailability(run: Snapshot, policy: Policy) {
+  if (selectUnavailable(list(run, "tools.required"), policy).length > 0) {
+    return unavailableTool("tools");
+  }
+
+  for (const stage of run.profile.stages) {
+    if (selectUnavailable(stageTools(stage), policy).length > 0) {
+      return unavailableTool(stage.id);
+    }
+  }
+
+  return null;
+}
+
 /** Reject an empty plan before scheduling any stage. */
 function emptyRoute() {
   return {
@@ -445,6 +496,8 @@ function validate(run: Snapshot, policy: Policy, attempts: Attempts) {
     checkBinding(run, policy, `orchestrator:${orchestrator.use}`, "orchestrator") ??
     validateStages(run, policy, attempts) ??
     validateRequirements(run, policy) ??
+    // A denied or unknown tool is refused above, so this refusal never reveals its availability.
+    validateAvailability(run, policy) ??
     validateApprovals(run) ??
     validateChecks(run, policy) ??
     validateSetup(run, policy)
@@ -512,7 +565,11 @@ export function inspectHostBudget(
   };
 }
 
-/** Inspect a frozen snapshot against fresh grants. No extension loading or execution authority. */
+/**
+ * Inspect a frozen snapshot against fresh grants. No extension loading or execution authority.
+ * `gaps` names the optional tools that this host cannot run now, in the order of the setting.
+ * A gap blocks nothing by itself and never satisfies a required check.
+ */
 export function inspectRun(
   snapshot: Snapshot,
   policy: Policy,
@@ -523,9 +580,12 @@ export function inspectRun(
 
   const changed = previous ? diff(previous, snapshot) : [];
 
+  const gaps = selectUnavailable(list(snapshot, "tools.optional"), policy);
+
   return {
     snapshot,
     validation,
     changed,
+    gaps,
   };
 }

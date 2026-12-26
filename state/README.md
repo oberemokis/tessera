@@ -421,3 +421,35 @@ whose number is not higher than the stored one, so a slow read cannot replace a 
 The store checks no grant, so call it only from the trusted host. Every step commits on its
 own and is `Blocked` inside a caller's transaction or on a restored copy. No code removes a
 row. Plan for this growth.
+
+## Browser checks
+
+Migration `014_browser_checks` adds one table for the
+[browser checks](../api/README.md#browser-checks).
+[postgres-browser.ts](postgres-browser.ts) holds every step on it.
+
+| Table | Content |
+| --- | --- |
+| `tessera_browser_checks` | One row for each project and operation: the run, the execution, the digest of the check, the candidate, the owner with its lease, the address, the opened page and the one result. |
+
+`beginCheck` decides what a call may do with its operation:
+
+- `new`: the call owns the check for 150 seconds by the clock of the database.
+- `running`: another call owns the check, and its lease is not over.
+- `abandoned`: the lease is over and there is no result. The call becomes the owner, but it
+  only cleans up and settles the check.
+- `settled`: the check has a result. The call gets this result again.
+- `conflict`: the operation belongs to another check, candidate, run or execution.
+
+`saveIntent` stores the address before the page opens, and `saveTarget` stores the page before
+the first action. With them the next owner can find a page that was left open. `settleCheck`
+stores the result once, and nothing changes it afterwards. A call that lost the check cannot
+write to the row any more.
+
+The row holds the local address of the gate and the identity of the page with the process and
+the profile of the browser. The result repeats none of them. No column holds text that was read
+from the page. The digest covers the input of the check, but the input itself is not here.
+
+The store checks no grant, so call it only from the trusted host. Every step commits on its
+own and is `Blocked` inside a caller's transaction or on a restored copy. No code removes a
+row. Plan for this growth.

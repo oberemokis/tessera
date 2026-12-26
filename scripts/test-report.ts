@@ -97,6 +97,78 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "Orca decides a passing check like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a failing assertion like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a missing marker like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a lost target like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a replaced page like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a switched active page like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a moved top page like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a lost answer like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a foreign cookie like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca decides a detached host like any other",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca browser tools: the whole way a pass on Orca completes the run",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca browser tools: the whole way a failure on Orca fails the run",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca keeps the check on its site after a link to another origin",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca keeps the check on its site after a redirect to another origin",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca keeps the check on its site after a download",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca keeps the cookie of another isolated profile away from the check",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca browser tools: a stopped client a client of Orca that stops after the first action repeats nothing and cleans up",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "Orca browser tools: availability an absent Orca refuses the launch before any record and is named unavailable",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
     "standalone run run the task on the installed Claude Code",
     "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
   ],

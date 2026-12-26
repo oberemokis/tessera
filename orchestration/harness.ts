@@ -1,4 +1,4 @@
-import { Effect, Option, Schema as S } from "effect";
+import { Effect, Option, Schema as S, Struct } from "effect";
 import {
   agentNeeds,
   HarnessBlocked,
@@ -15,6 +15,7 @@ import type { Move } from "../core/harness-moves.ts";
 import type { Support } from "../runtime/adapters.ts";
 import { Cancellation, Dispatch, Reconciliation, Sessions, Target } from "../runtime/runtime.ts";
 import { admitPreparation, negotiate } from "../runtime/negotiation.ts";
+import type { AttemptOperation } from "./tools.ts";
 
 const denied = new HarnessBlocked({
   reason: "Denied",
@@ -51,12 +52,11 @@ type Assigned = Extract<
   }
 >;
 
-/** Every attempt has a distinct operation; replay uses the original binding. */
-export function harnessTarget(run: HarnessRun, attempt: Pending, workspace: string) {
-  const { projectId, runId, executionId, digest } = run.ticket;
-  const { operationId, stageId } = attempt;
+/** List what identifies an attempt, leaving out the workspace that only an executor is bound to. */
+function attemptIdentity({ ticket }: HarnessRun, { operationId, stageId }: Pending) {
+  const { projectId, runId, executionId, digest } = ticket;
 
-  return S.decodeUnknownEffect(Target)({
+  return {
     projectId,
     runId,
     executionId,
@@ -64,8 +64,28 @@ export function harnessTarget(run: HarnessRun, attempt: Pending, workspace: stri
     operationId,
     attemptId: `ATTEMPT-${operationId}`,
     snapshot: digest,
+  };
+}
+
+/** Every attempt has a distinct operation; replay uses the original binding. */
+export function harnessTarget(run: HarnessRun, attempt: Pending, workspace: string) {
+  return S.decodeUnknownEffect(Target)({
+    ...attemptIdentity(run, attempt),
     workspace,
   });
+}
+
+/** Validate an attempt's operation by the rules of a runtime target, without its workspace. */
+const decodeOperation = S.decodeUnknownEffect(S.Struct(Struct.omit(Target.fields, ["workspace"])));
+
+/** Report an attempt whose identifiers cannot name an operation. */
+function refuseAttempt() {
+  return invalid;
+}
+
+/** Identify the attempt to a check's tool. A repeated call of the attempt gets the same operation. */
+function attemptOperation(run: HarnessRun, attempt: Pending) {
+  return decodeOperation(attemptIdentity(run, attempt)).pipe(Effect.mapError(refuseAttempt));
 }
 
 /** Record the lookup obligation before requesting a new session. */
@@ -259,8 +279,14 @@ function currentNeeds(work: Pending, stopping: boolean, needs: AgentNeeds) {
   return lifecycleNeeds("observe");
 }
 
-/** Call a check stage's tool for its validated output. The caller owns the choice of implementation. */
-type CallTool = (tool: CheckTool) => Effect.Effect<unknown, HarnessBlocked>;
+/**
+ * Call a check stage's tool for its validated output, under the operation of the pending attempt.
+ * The caller owns the choice of implementation.
+ */
+type CallTool = (
+  tool: CheckTool,
+  operation: AttemptOperation,
+) => Effect.Effect<unknown, HarnessBlocked>;
 
 /** Report output that cannot become a stored observation. */
 function refuseOutput() {
@@ -291,13 +317,20 @@ type CheckStage = Extract<
   }
 >;
 
-/** Observe the stage's tool, or nothing when the check calls none. */
-const observeTool = Effect.fn(function* ({ tool }: CheckStage, callTool: CallTool) {
+/** Observe the stage's tool for this attempt, or nothing when the check calls none. */
+const observeTool = Effect.fn(function* (
+  run: HarnessRun,
+  attempt: Pending,
+  { tool }: CheckStage,
+  callTool: CallTool,
+) {
   if (!tool) {
     return null;
   }
 
-  const output = yield* callTool(tool);
+  const operation = yield* attemptOperation(run, attempt);
+
+  const output = yield* callTool(tool, operation);
 
   return yield* observationText(output);
 });
@@ -335,7 +368,7 @@ export const evaluateCheck = Effect.fn(function* (
     return yield* invalid;
   }
 
-  const observation = yield* observeTool(stage, callTool);
+  const observation = yield* observeTool(run, attempt, stage, callTool);
 
   return decision(evaluate, {
     objective,

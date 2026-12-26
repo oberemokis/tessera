@@ -29,7 +29,14 @@ import {
   webCryptoDigest,
   type Exchange,
 } from "./orchestration/content-digest-fixture.ts";
-import { builtin, type Bound, type Operations } from "./orchestration/tools.ts";
+import {
+  builtin,
+  external,
+  type AttemptOperation,
+  type Bound,
+  type Operations,
+} from "./orchestration/tools.ts";
+import type { Binding } from "./core/binding.ts";
 import { client, revision } from "./harness-fixture.ts";
 import {
   cancelHarness,
@@ -1476,22 +1483,6 @@ function agentEvidence({ database, start, until }: HarnessContext) {
     },
     120000,
   );
-
-  /** Accept the observation returned by the corrected attempt. */
-  function correctedProof(reference: unknown) {
-    return {
-      status: "passed",
-      reference,
-    };
-  }
-
-  /** Ask the agent to supply the missing evidence on a fresh attempt. */
-  function requestProof() {
-    return {
-      status: "retry",
-      reference: "missing-proof",
-    };
-  }
 
   test(
     "correct a completed agent in a fresh session within its reservation",
@@ -6129,6 +6120,399 @@ function toolBindings({ database, start, read, step, cancel, drain, until }: Har
     },
     60000,
   );
+
+  test(
+    "pass the operation of the pending attempt to the tool of a check stage",
+    /** A repeated call keeps its operation, and a second attempt gets another one. */
+    async function handOverAttemptOperation() {
+      const digest = operationDigest(1);
+
+      const host = toolHost(retryingOnce(client()), [digest.registration], "recording-digest");
+
+      const stage = {
+        ...toolCheck(),
+        units: 2,
+        maxAttempts: 2,
+      };
+
+      await start(plan([stage]), host);
+
+      const first = await until(host, "check");
+
+      await expectHarnessRejection(step(first.ticket, host), {
+        reason: "Invalid",
+      });
+
+      await step(first.ticket, host);
+
+      const second = await until(host, "check");
+
+      await until(host, "succeeded");
+
+      expectRecorded(digest.operations.map(receivedOperation), [
+        pendingOperation(first),
+        pendingOperation(first),
+        pendingOperation(second),
+      ]);
+
+      expectNewOperation(pendingOperation(second), pendingOperation(first));
+    },
+  );
+
+  test.each(["unavailable", "failing"] as const)(
+    "refuse a launch before any record when the tool is %s",
+    /** A tool that cannot run now stores no run and is not called. */
+    async function refuseUnavailableLaunch(answer) {
+      const digest = countedDigest(builtinDigest);
+
+      const probe = availability();
+
+      const tools = toolHost(client(), [digest.registration], "builtin-digest");
+
+      const host = availableHost(tools, probe.available);
+
+      probe.answer(answer);
+
+      await expectHarnessRejection(start(plan([toolCheck()]), host), {
+        reason: "Invalid",
+      });
+
+      expectRecorded(await database().runPromise(storedDefinitions), []);
+
+      expectRecorded(digest.calls, []);
+    },
+  );
+
+  test(
+    "ask at launch about the bindings of tools only, then start",
+    /** The agent stage has a binding too, but the host is not asked about it. */
+    async function askAboutToolBindings() {
+      await fixture(
+        /** Launch a route with an agent and a check, and keep what was asked. */
+        async function launchWithAvailableTool(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const probe = availability();
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const tools = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          const host = availableHost(tools, probe.available);
+
+          await start(digestRoute(), host);
+
+          expectRecorded(probe.asked, [toolBinding("builtin-digest", hostToolOrigin)]);
+
+          await until(host, "succeeded");
+
+          expectRecorded(digest.calls, ["reply"]);
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each(["open", "locate", "send"] as const)(
+    "hold the step before %s while the later tool is unavailable",
+    /** No session and no prompt is created until the tool is available again. */
+    async function holdUntilAvailable(action) {
+      await fixture(
+        /** Reach the action, refuse it twice, then finish the run. */
+        async function holdThenContinue(service) {
+          const controlled = controlledRuntime();
+
+          const digest = countedDigest(builtinDigest);
+
+          const probe = availability();
+
+          const reduced = controlledHost(service.options, controlled.executor());
+
+          const tools = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          const host = availableHost(tools, probe.available);
+
+          await start(digestRoute(), host);
+
+          const pending = await until(host, action);
+
+          const effects = await database().runPromise(countEffects(controlled, service));
+
+          for (const answer of ["unavailable", "failing"] as const) {
+            probe.answer(answer);
+
+            await expectHarnessRejection(step(pending.ticket, host), {
+              reason: "Denied",
+            });
+
+            expectUnchangedSnapshot(await read(host), pending);
+
+            expectRecorded(await database().runPromise(countEffects(controlled, service)), effects);
+          }
+
+          probe.answer("available");
+
+          await until(host, "succeeded");
+
+          expectRecorded(digest.calls, ["reply"]);
+
+          expectEffects(
+            await database().runPromise(countEffects(controlled, service)),
+            controlledFinished,
+          );
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "never ask about availability for a sent prompt, an interruption or a stopping run",
+    /** Watching and stopping need no tool, so an unavailable one holds neither. */
+    async function stopWithoutAsking() {
+      await fixture(
+        /** Watch a running prompt, cancel it and drain while the tool is unavailable. */
+        async function watchAndCancel(service) {
+          const controlled = controlledRuntime();
+
+          const runtime = runningUntilCancelled(controlled.executor());
+
+          const digest = countedDigest(builtinDigest);
+
+          const probe = availability();
+
+          const reduced = controlledHost(service.options, runtime.registration);
+
+          const tools = toolHost(reduced, [digest.registration], "builtin-digest");
+
+          const host = availableHost(tools, probe.available);
+
+          await start(digestRoute(), host);
+
+          const observing = await until(host, "observe");
+
+          const askedBefore = probe.asked.length;
+
+          probe.answer("unavailable");
+
+          expectHarnessTicket(await step(observing.ticket, host), observing.ticket);
+
+          await cancel(observing.ticket, host);
+
+          await until(host, "cancelled");
+
+          expectRecorded(probe.asked.length, askedBefore);
+
+          expectServiceCount(runtime.interrupts(), 1);
+
+          expectRecorded(digest.calls, []);
+        },
+      );
+    },
+    60000,
+  );
+}
+
+/** Script what a host answers about its tools, and keep every binding it was asked about. */
+function availability() {
+  const asked: Binding[] = [];
+
+  let current: Availability = "available";
+
+  /** Set the answer to all later questions. */
+  function answer(next: Availability) {
+    current = next;
+  }
+
+  /** Answer at the moment of the question with the current script. */
+  function available(binding: Binding) {
+    return Effect.suspend(
+      /** Keep the binding, then answer or fail. */
+      function answerNow() {
+        asked.push(binding);
+
+        if (current === "failing") {
+          return Effect.fail("probe failed");
+        }
+
+        return Effect.succeed(current === "available");
+      },
+    );
+  }
+
+  return {
+    asked,
+    answer,
+    available,
+  };
+}
+
+/** Name what a scripted host answers about a tool. */
+type Availability =
+  /** The tool can run. */
+  | "available"
+  /** The tool cannot run. */
+  | "unavailable"
+  /** The question itself fails. */
+  | "failing";
+
+/** Add the availability answer to the operations of a host. */
+function availableHost(
+  host: HarnessHost,
+  available: ReturnType<typeof availability>["available"],
+): HarnessHost {
+  const { operations } = host;
+
+  if (!operations) {
+    throw new Error("Expected a host with operations");
+  }
+
+  return {
+    ...host,
+    operations: {
+      ...operations,
+      available,
+    },
+  };
+}
+
+/** Offer one external digest that keeps the operation of every call and fails the first ones. */
+function operationDigest(failures: number) {
+  const operations: (AttemptOperation | undefined)[] = [];
+
+  let remaining = failures;
+
+  /** Keep the operation, then fail while failures remain. */
+  async function digestWithOperation(
+    _value: unknown,
+    _signal: AbortSignal,
+    operation?: AttemptOperation,
+  ) {
+    operations.push(operation);
+
+    if (remaining-- > 0) {
+      throw new Error("The digest service is down");
+    }
+
+    return {
+      sha256: "a".repeat(64),
+    };
+  }
+
+  const implementation = external(
+    {
+      id: "content-digest",
+      version: "1",
+      description: "Compute the SHA-256 digest of text",
+      capability: "content-digest",
+      input: S.Struct({
+        /** Supply the text to hash. */
+        text: S.String,
+      }),
+      output: S.Struct({
+        /** Receive the digest as hexadecimal text. */
+        sha256: S.String,
+      }),
+      timeoutMs: 1000,
+      cache: "pure",
+    },
+    digestWithOperation,
+  );
+
+  /** The service has no settings, so its name is its whole identity. */
+  function identity() {
+    return ["recording-digest"];
+  }
+
+  const registration: Registration<Bound> = {
+    adapter: "recording-digest",
+    contract: digestContract,
+    support: {
+      capabilities: ["content-digest"],
+      unverified: [],
+      preparation: "isolated",
+    },
+    identity,
+    implementation,
+  };
+
+  return {
+    registration,
+    operations,
+  };
+}
+
+/** Accept the observation returned by the corrected attempt. */
+function correctedProof(reference: unknown) {
+  return {
+    status: "passed",
+    reference,
+  };
+}
+
+/** Ask the agent to supply the missing evidence on a fresh attempt. */
+function requestProof() {
+  return {
+    status: "retry",
+    reference: "missing-proof",
+  };
+}
+
+/** Ask once for a corrected result, then pass it, so a stage makes two attempts. */
+function retryingOnce(host: HarnessHost): HarnessHost {
+  /** Request proof until the attempt carries that feedback. */
+  function evaluate({ attempt, observation }: Evaluation) {
+    return attempt.feedback === "missing-proof" ? correctedProof(observation) : requestProof();
+  }
+
+  return {
+    ...host,
+    evaluate,
+  };
+}
+
+/** Name what identifies the last attempt of a saved run to a tool, without the host's place. */
+function pendingOperation({ ticket, progress }: Snapshot) {
+  const attempt = progress.attempts.at(-1);
+
+  return {
+    projectId: ticket.projectId,
+    runId: ticket.runId,
+    executionId: ticket.executionId,
+    stageId: attempt?.stageId,
+    operationId: attempt?.operationId,
+    attemptId: `ATTEMPT-${attempt?.operationId}`,
+    snapshot: ticket.digest,
+  };
+}
+
+/** Keep the same fields of a received operation, or nothing when the tool got none. */
+function receivedOperation(operation: AttemptOperation | undefined) {
+  if (!operation) {
+    return undefined;
+  }
+
+  const { projectId, runId, executionId, stageId, operationId, attemptId, snapshot } = operation;
+
+  return {
+    projectId,
+    runId,
+    executionId,
+    stageId,
+    operationId,
+    attemptId,
+    snapshot,
+  };
+}
+
+/** A second attempt runs under its own operation. */
+function expectNewOperation(
+  observed: ReturnType<typeof pendingOperation>,
+  previous: ReturnType<typeof pendingOperation>,
+) {
+  expect(observed.operationId).not.toBe(previous.operationId);
 }
 
 /** Reproduce the registration digest that predates adapter bindings. */
