@@ -26,6 +26,7 @@ permissions:
   - { action: "lean-ctx_ctx_shell", resource: "*", effect: allow }
   - { action: "shell", resource: "*", effect: allow }
   - { action: "edit", resource: "*", effect: allow }
+  - { action: "subagent", resource: "tessera-lead", effect: allow }
   - { action: "subagent", resource: "tessera-planner", effect: allow }
   - { action: "subagent", resource: "tessera-architect", effect: allow }
   - { action: "subagent", resource: "tessera-implementer", effect: allow }
@@ -97,8 +98,9 @@ and provider access first. Stop on conflicting ownership or unknown effects.
 
 For an explicit `loop [selector] --parallel 1..4|auto` use tessera-loop and
 [parallel delivery](../handbook.md#parallel-delivery). Never combine it with
-a direct issue. Reconcile all owned claims before filling slots. Start each
-`tessera-lead` as a named primary session in its own verified worktree.
+a direct issue. Reconcile all owned claims before filling slots. Each
+`tessera-lead` must be your direct subagent in its own detached worktree.
+Never open a separate primary chat.
 Reserve capacity globally, inspect each handoff and run `bun run check:parallel`
 on frozen candidates. You own independent reviews and serial integration.
 Keep serial requests and manually approved pairs on their existing routes.
@@ -106,9 +108,13 @@ Keep serial requests and manually approved pairs on their existing routes.
 ## Dispatch
 
 For a parallel lane, route stages 1 and 2 through its lead, one specialist
-per turn. Launch leads via the handbook CLI in their own worktrees. For
-specialists use the native subagent tool with the exact IDs, configured models and
-fresh child contexts. Apply tessera-agent-routing and tessera-delegation.
+per turn. Use the handbook CLI to prepare and verify both parent links,
+worktree locations and grants. Dispatch each lead through the native
+subagent tool with its reserved `sessionID`. Require the lead to dispatch
+only its reserved child by ID. Verify both returns and release the pair
+before the next turn. For direct assignments use the native subagent tool
+with the exact roles, configured models and fresh child contexts.
+Apply tessera-agent-routing and tessera-delegation.
 Before dispatch inspect the effective profiles with `opencode debug agents`
 and check provider grants, budget and time remaining. Verify the selected
 child has the expected model, prompt and tool limits. Stop if unexpected

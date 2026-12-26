@@ -38,7 +38,14 @@ permissions:
 Read `.opencode/handbook.md` before work. Follow its worker contract and
 AGENTS.md. Read only project skills by path from `.agents/skills/`.
 
-On entry and every resume, check lean-ctx availability and scope.
+When assigned by a parallel lead, require the controller, lead and child
+IDs, absolute worktree and exact file list. Work only in that worktree.
+Use native tools with absolute paths under the assigned worktree, including
+for instructions. Skip the following MCP procedure. Stop on a working
+directory override, mismatch, access denial or missing input.
+
+For direct assignments, check lean-ctx availability and scope on entry and
+every resume.
 Use permitted lean-ctx tools first without per-call confirmation. Check
 each argument, path and scan root against the assigned scope before use.
 Reserve native reads for instructions, exact checks or a scoped fallback.

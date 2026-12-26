@@ -1,15 +1,35 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
-  closeSync,
+  existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmdirSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
-import { basename, delimiter, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { sha256 } from "../digest.ts";
+import { grants, permissions, record, verifyFiles } from "./lead-permissions.ts";
+import {
+  type Child,
+  configure,
+  inactive,
+  metadata,
+  placeLead,
+  recoverLead,
+  registerSpecialist,
+  revokePair,
+  verifyController,
+  verifyDispatcher,
+  verifyFamily,
+  verifyIdle,
+  verifyProfiles,
+} from "./lead-sessions.ts";
 
 /** The pattern supplies four mandatory fields and an optional session. */
 function complete(
@@ -49,15 +69,18 @@ function parseAssignments(args: readonly string[]) {
   return args.map(assignment);
 }
 
-/** A single round cannot exceed the controller's maximum queue capacity. */
+// Three pairs leave space for the controller within the eight-agent budget.
+const maxPairs = 3;
+
+/** Limit a single invocation to the shared capacity. */
 function validRound(size: number) {
-  return size >= 1 && size <= 4;
+  return size >= 1 && size <= maxPairs;
 }
 
 /** A turn reserves one lead and one specialist within the eight-agent budget. */
 function assignments(args: readonly string[]) {
   if (!validRound(args.length)) {
-    throw Error("Expected one to four lead turns");
+    throw Error("Expected one to three lead turns");
   }
 
   const turns = parseAssignments(args);
@@ -83,11 +106,23 @@ function assignments(args: readonly string[]) {
   return turns;
 }
 
-/** Query the checkout directly, without accepting Git arguments from a packet. */
+/**
+ * Inspect Git without inheriting repository, index or worktree selectors.
+ * @param cwd Canonical checkout whose Git registration is being checked.
+ * @param args Git subcommand and arguments supplied by the controller.
+ * @returns Trimmed local Git output.
+ */
 function git(cwd: string, ...args: string[]) {
-  return execFileSync("git", args, {
+  return execFileSync("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd,
+    env: {
+      PATH: process.env.PATH,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_OPTIONAL_LOCKS: "0",
+    },
     encoding: "utf8",
+    timeout: 10_000,
   }).trim();
 }
 
@@ -109,25 +144,9 @@ function handoff(root: string) {
   return path;
 }
 
-/** A turn may only run with the delivery tools committed at its assigned base. */
-const profile = ".opencode/agents/tessera-lead.md";
-const required = [profile, "package.json", "scripts/parallel-check.ts"];
-
-/** Decode metadata without copying provider output into errors or logs.
- * @param text UTF-8 CLI output or file contents.
- * @returns Parsed data for validation at the boundary.
- */
-function metadata(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw Error("Invalid parallel delivery metadata");
-  }
-}
-
-/** Narrow external records before reading any field. */
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/** A validated role can only name a checked-in project profile. */
+function agentPath(name: string) {
+  return `.opencode/agents/${name}.md`;
 }
 
 /** Match the exact check entry point used during integration. */
@@ -150,8 +169,15 @@ function profilePrompt(source: string) {
   return prompt;
 }
 
+/** Require the same nested role definitions in both checkouts. */
+function matchingProfile(source: string, path: string) {
+  return source.includes("\nmode: subagent\n") && source === readFileSync(path, "utf8");
+}
+
 /** Reject old bases even if a global agent has the same name. */
-function checkedProfile(cwd: string) {
+function checkedProfile(cwd: string, worker: string) {
+  const profile = agentPath("tessera-lead");
+  const required = [profile, agentPath(worker), "package.json", "scripts/parallel-check.ts"];
   const paths = git(cwd, "ls-tree", "--name-only", "HEAD", "--", ...required).split("\n");
 
   for (const path of required) {
@@ -160,123 +186,53 @@ function checkedProfile(cwd: string) {
     }
   }
 
-  git(cwd, "diff", "--quiet", "HEAD", "--", ...required);
+  git(
+    cwd,
+    "diff",
+    "--quiet",
+    "HEAD",
+    "--",
+    profile,
+    agentPath(worker),
+    "scripts/parallel-check.ts",
+  );
+
+  // A dependency change can edit the manifest while preserving the original check command.
+  if (!supportsChecks(metadata(git(cwd, "show", "HEAD:package.json")))) {
+    throw Error("Missing parallel support: base checks");
+  }
 
   if (!supportsChecks(metadata(readFileSync(join(cwd, "package.json"), "utf8")))) {
     throw Error("Missing parallel support: check:parallel");
   }
 
+  for (const path of [profile, agentPath(worker)]) {
+    const source = readFileSync(join(cwd, path), "utf8");
+    if (!matchingProfile(source, path)) {
+      throw Error("Mismatched subagent profile");
+    }
+  }
+
   return profilePrompt(readFileSync(join(cwd, profile), "utf8"));
 }
 
-/** Bun links `node` to itself in a directory with this prefix while it runs a package script. */
-function isBunLink(directory: string) {
-  return basename(directory).startsWith("bun-node-");
-}
+/** Require the Git administration directory to point back to this exact checkout. */
+function verifyPointer(cwd: string, common: string) {
+  const admin = git(cwd, "rev-parse", "--absolute-git-dir");
+  const backPointer = join(admin, "gitdir");
 
-/** Tools that OpenCode starts in a worktree must not run on Bun, which would read its settings. */
-function openCodeEnvironment(): NodeJS.ProcessEnv {
-  /** Keep every directory that the developer chose. */
-  function isChosen(directory: string) {
-    return !isBunLink(directory);
-  }
-
-  return {
-    ...process.env,
-    PATH: (process.env.PATH ?? "").split(delimiter).filter(isChosen).join(delimiter),
-    // Bun names the same link here, and a tool may start Node.js through it.
-    NODE: undefined,
-    npm_node_execpath: undefined,
-  };
-}
-
-/** Query only local metadata. A missing page or unsupported CLI must stop dispatch. */
-function inspect(cwd: string, ...args: string[]): readonly unknown[] {
-  const lookup = spawnSync("opencode", args, {
-    cwd,
-    env: openCodeEnvironment(),
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 30_000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
-
-  // A raw CLI error may contain metadata about unrelated sessions.
-  if (lookup.status !== 0) {
-    throw Error("OpenCode lookup failed");
-  }
-
-  const result = metadata(lookup.stdout);
-
-  if (!Array.isArray(result)) {
-    throw Error("Invalid OpenCode metadata");
-  }
-
-  return result;
-}
-
-/** Reject provider overrides and an unexpected effort level. */
-function approvedModel(model: unknown) {
-  return (
-    record(model) &&
-    model.providerID === "claude-agent" &&
-    model.id === "sonnet" &&
-    model.variant === "high"
-  );
-}
-
-/** Verify OpenCode loaded the intended primary role in this worktree. */
-function verifyRole(cwd: string) {
-  const prompt = checkedProfile(cwd);
-  const agents = inspect(cwd, "debug", "agents");
-
-  /** Compare effective instructions with the local tracked profile. */
-  function matches(agent: unknown) {
+  /** Only a canonical worktree record in this repository can own the index. */
+  function ownsIndex() {
     return (
-      record(agent) &&
-      agent.name === "tessera-lead" &&
-      agent.mode === "primary" &&
-      approvedModel(agent.model) &&
-      typeof agent.system === "string" &&
-      agent.system.trim() === prompt
+      dirname(admin) === join(common, "worktrees") &&
+      realDirectory(admin) &&
+      privatePacket(backPointer) &&
+      resolve(admin, readFileSync(backPointer, "utf8").trimEnd()) === join(cwd, ".git")
     );
   }
 
-  /** Compare the requested role only with the effective agent list. */
-  function roleAvailable() {
-    return agents.some(matches);
-  }
-
-  if (!roleAvailable()) {
-    throw Error("Invalid effective lead");
-  }
-}
-
-/** OpenCode creates missing IDs on run, so verify the checkpoint against live primaries. */
-function verifySession(cwd: string, turn: ReturnType<typeof assignment>) {
-  if (!turn.session) {
-    return;
-  }
-
-  const sessions = inspect(cwd, "session", "list", "--format", "json", "--max-count", "1000");
-
-  /** The controller supplies the ID; neither title nor directory alone proves ownership. */
-  function matches(session: unknown) {
-    return (
-      record(session) &&
-      session.id === turn.session &&
-      session.title === turn.lead &&
-      session.directory === cwd
-    );
-  }
-
-  /** An incomplete session listing never grants permission to create a replacement. */
-  function sessionAvailable() {
-    return sessions.some(matches);
-  }
-
-  if (!sessionAvailable()) {
-    throw Error(`Unverified session for ${turn.lead}`);
+  if (!ownsIndex()) {
+    throw Error("Mismatched worktree");
   }
 }
 
@@ -310,11 +266,14 @@ function verifyCheckout(root: string, cwd: string, base: string) {
   if (!assignedCheckout()) {
     throw Error("Expected a detached worktree at the assigned base");
   }
+
+  // A copied .git file can pass the registry, HEAD and common directory checks.
+  verifyPointer(cwd, common);
 }
 
 /** Reject links, aliases and ordinary clones before asking Git for identity. */
 function isWorktree(cwd: string) {
-  return realpathSync(cwd) === cwd && lstatSync(join(cwd, ".git")).isFile();
+  return realpathSync(cwd) === cwd && privatePacket(join(cwd, ".git"));
 }
 
 /** Require a nonempty regular file with no other hard links. */
@@ -324,189 +283,523 @@ function privatePacket(packet: string) {
   return info.isFile() && info.nlink === 1 && info.size > 0;
 }
 
-/** Only hash a file after confirming it belongs to this worktree. */
-function matchesPacket(packet: string, digest: string) {
-  return privatePacket(packet) && sha256(readFileSync(packet)) === digest;
-}
+/** Hash the same bytes we decode, after checking ownership and file identity. */
+function readGrant(cwd: string, digest: string) {
+  const path = join(handoff(cwd), "turn.json");
+  git(cwd, "check-ignore", "-q", ".handoff/turn.json");
 
-/** Never attach an unverified packet to a session. */
-function verifyPacket(cwd: string, digest: string) {
-  const packet = join(handoff(cwd), "turn.md");
-
-  if (!matchesPacket(packet, digest)) {
+  if (!privatePacket(path)) {
     throw Error("Invalid turn packet");
   }
 
-  git(cwd, "check-ignore", "-q", ".handoff/turn.md");
+  const bytes = readFileSync(path);
+  if (sha256(bytes) !== digest) {
+    throw Error("Invalid turn packet");
+  }
+
+  return grants(metadata(bytes.toString("utf8")));
 }
 
-/** Verify checkout identity and the exact packet before any sibling can start. */
-function prepare(turn: ReturnType<typeof assignment>) {
+/** Build both controller-scoped session identities and their worktree and receipt paths. */
+function pairing(controller: string, turn: ReturnType<typeof assignment>) {
   const root = process.cwd();
   const cwd = join(root, ".worktrees", turn.lead);
-
   verifyCheckout(root, cwd, turn.base);
-  verifyPacket(cwd, turn.digest);
-  verifyRole(cwd);
-  verifySession(cwd, turn);
+
+  const grant = readGrant(cwd, turn.digest);
+  const scopes = permissions(grant);
+  const leadID = `ses_${sha256(`${controller}:${turn.lead}`).slice(0, 32)}`;
+  const childID = `ses_${sha256(`${leadID}:${turn.digest}`).slice(0, 32)}`;
+  const title = `${turn.lead.slice(5)}-${grant.turn}`;
+
+  const lead: Child = {
+    id: leadID,
+    agent: "tessera-lead",
+    parentID: controller,
+    title: turn.lead,
+    permissions: scopes.lead,
+  };
+  const child: Child = {
+    id: childID,
+    agent: grant.role,
+    parentID: leadID,
+    title,
+    permissions: scopes.child,
+  };
+
+  const binding = {
+    controller,
+    worktree: cwd,
+    lead: turn.lead,
+    leadID,
+    role: grant.role,
+    title,
+    childID,
+    base: turn.base,
+    digest: turn.digest,
+    resumed: turn.session !== undefined,
+  };
+
+  const directory = handoff(root);
+  const receipt = join(directory, `${turn.lead}-${turn.digest}`);
+  const history = join(directory, leadID);
 
   return {
-    ...turn,
+    binding,
+    grant,
+    registered: join(receipt, "registered"),
+    drift: join(receipt, "drift"),
+    lead,
+    child,
     cwd,
-    evidence: join(handoff(root), `${turn.lead}-${turn.digest}`),
+    receipt,
+    history,
+    attempt: join(history, grant.turn),
+    active: join(directory, "active-leads", turn.issue),
+    expectedSession: turn.session,
   };
 }
 
-/** Roll back only empty receipts from this round if a later reservation fails. */
-function reserve(turns: readonly ReturnType<typeof prepare>[]) {
-  const created: string[] = [];
+/** A checked assignment with explicit parent links, grants and private receipt paths. */
+type Pair = ReturnType<typeof pairing>;
 
-  try {
-    for (const { evidence } of turns) {
-      mkdirSync(evidence, {
-        mode: 0o700,
-      });
-      created.push(evidence);
-    }
-  } catch (error) {
-    for (const path of created) {
-      rmdirSync(path);
+/** Validate a historical binding before trusting its specialist ID. */
+function recordedChild(entry: unknown, leadID: string) {
+  if (!record(entry)) {
+    return;
+  }
+
+  if (entry.leadID !== leadID) {
+    return;
+  }
+
+  return typeof entry.childID === "string" ? entry.childID : undefined;
+}
+
+/** Read the recorded children, including released attempts, without following a link. */
+function recordedChildren(pair: Pair) {
+  if (!realDirectory(pair.history)) {
+    throw Error("Invalid lead history");
+  }
+
+  const children = new Set<string>();
+
+  for (const attempt of readdirSync(pair.history)) {
+    const path = join(pair.history, attempt);
+    if (!privatePacket(path)) {
+      throw Error("Invalid lead receipt");
     }
 
-    throw error;
+    const entry = metadata(readFileSync(path, "utf8"));
+    const childID = recordedChild(entry, pair.lead.id);
+    if (!childID) {
+      throw Error("Unverified lead history");
+    }
+
+    children.add(childID);
+  }
+
+  return children;
+}
+
+/** Reuse only the canonical history owned by the checkpointed lead. */
+function ownsHistory(pair: Pair) {
+  return realDirectory(pair.history) && pair.expectedSession === pair.lead.id;
+}
+
+/** Require an exact checkpoint match before reusing a lead for a new stage. */
+function checkResume(pair: Pair) {
+  if (existsSync(pair.history)) {
+    if (!ownsHistory(pair)) {
+      throw Error("Unverified lead session");
+    }
+
+    verifyIdle(pair.cwd, [inactive(pair.lead)]);
+    verifyFamily(pair.cwd, pair.lead, recordedChildren(pair));
+  } else if (pair.expectedSession) {
+    throw Error("Unknown lead session");
   }
 }
 
-/** Launch a single primary session with its own event and diagnostic streams. */
-function dispatch(turn: ReturnType<typeof prepare>, events: number, errors: number) {
-  const target = turn.session ? ["--session", turn.session] : ["--title", turn.lead];
-  const args = [
-    "run",
-    "--agent",
-    "tessera-lead",
-    ...target,
-    "--format",
-    "json",
-    "--file",
-    ".handoff/turn.md",
-    "Execute only the assigned turn and report back.",
-  ];
+/** Both pending and consumed attempts bar another registration. */
+function reserved(pair: Pair) {
+  return existsSync(pair.active) || existsSync(pair.receipt) || existsSync(pair.attempt);
+}
 
-  const child = spawn("opencode", args, {
-    cwd: turn.cwd,
-    env: openCodeEnvironment(),
-    stdio: ["ignore", events, errors],
+/** Check all siblings before reserving any server-side identity. */
+function checkFresh(pair: Pair) {
+  if (reserved(pair)) {
+    throw Error("Reconcile active issue or consumed turn");
+  }
+
+  checkResume(pair);
+}
+
+/** A resumed turn must identify this controller's lead. */
+function matchesResume(pair: Pair) {
+  return pair.expectedSession === undefined || pair.expectedSession === pair.lead.id;
+}
+
+/** Require exact ownership of the active issue, including the original resume suffix. */
+function checkReservation(pair: Pair) {
+  if (!matchesResume(pair)) {
+    throw Error("Unverified handoff receipt");
+  }
+
+  checkBinding(pair.active, pair);
+}
+
+/** Only the exact private record can authorize service changes. */
+function matchesBinding(path: string, pair: Pair) {
+  return privatePacket(path) && readFileSync(path, "utf8") === JSON.stringify(pair.binding);
+}
+
+/** Refuse altered, linked or unrelated records, even during recovery. */
+function checkBinding(path: string, pair: Pair) {
+  if (!matchesBinding(path, pair)) {
+    throw Error("Unverified handoff receipt");
+  }
+}
+
+/** Neither persistent directory may redirect an operation through a link. */
+function canonicalLedgers(pair: Pair) {
+  return realDirectory(pair.receipt) && realDirectory(pair.history);
+}
+
+/** Confirm all three durable copies of the assignment before using a session. */
+function checkReceipt(pair: Pair) {
+  checkReservation(pair);
+
+  if (!canonicalLedgers(pair)) {
+    throw Error("Unverified handoff receipt");
+  }
+
+  checkBinding(join(pair.receipt, "binding.json"), pair);
+  checkBinding(pair.attempt, pair);
+}
+
+/** A dangling link is an existing entry and must fail its normal ownership check. */
+function entryExists(path: string) {
+  const info = lstatSync(path, {
+    throwIfNoEntry: false,
   });
 
-  /** Process success still requires transcript and checkout reconciliation. */
-  function wait(resolve: (success: boolean) => void, reject: (error: Error) => void) {
-    /** Treat a signal as an uncertain effect, even if a partial reply exists. */
-    function finish(code: number | null, signal: NodeJS.Signals | null) {
-      console.log(`${turn.lead}: ${code === null ? signal : `exit ${code}`}`);
-      resolve(code === 0);
+  return info !== undefined;
+}
+
+/** Publish a complete record while holding the controller lock. */
+function saveBinding(path: string, pair: Pair) {
+  if (entryExists(path)) {
+    checkBinding(path, pair);
+    return;
+  }
+
+  // A crash before rename leaves only an ignored draft outside the active set and history.
+  const draft = join(dirname(pair.receipt), ".binding-" + randomUUID());
+  writeFileSync(draft, JSON.stringify(pair.binding), {
+    mode: 0o600,
+    flag: "wx",
+  });
+
+  renameSync(draft, path);
+}
+
+/** Create a missing ledger directory, rejecting links to another checkout. */
+function ensureLedger(path: string) {
+  if (!existsSync(path)) {
+    mkdirSync(path, privateDirectory);
+  }
+
+  if (!realDirectory(path)) {
+    throw Error("Invalid lead ledger");
+  }
+}
+
+/** Rebuild only missing records from the original active reservation, before registration. */
+function completeReservation(pair: Pair) {
+  checkReservation(pair);
+  ensureLedger(pair.receipt);
+  saveBinding(join(pair.receipt, "binding.json"), pair);
+
+  if (!pair.expectedSession) {
+    ensureLedger(pair.history);
+  }
+
+  if (!realDirectory(pair.history)) {
+    throw Error("Invalid lead history");
+  }
+
+  saveBinding(pair.attempt, pair);
+}
+
+/** Record the active issue first so any interruption has a single recovery key. */
+function reserve(pair: Pair) {
+  saveBinding(pair.active, pair);
+  completeReservation(pair);
+}
+
+/** Keep retries from treating a previous revocation as evidence of an intact turn. */
+function requireClearance(pair: Pair) {
+  if (entryExists(pair.drift)) {
+    throw Error("Owner audit required");
+  }
+}
+
+/** Check both parent links and every previous specialist before using a grant. */
+function checkActive(pair: Pair) {
+  checkReceipt(pair);
+  requireClearance(pair);
+  verifyIdle(pair.cwd, [pair.lead, pair.child]);
+  verifyFamily(pair.cwd, pair.lead, recordedChildren(pair), pair.child);
+}
+
+/** Complete a dormant registration with the exact reserved IDs. No grants or prompts. */
+function bindDormant(pair: Pair, locate: typeof placeLead) {
+  const lead = inactive(pair.lead);
+  const child = inactive(pair.child);
+
+  if (pair.expectedSession) {
+    verifyIdle(pair.cwd, [lead]);
+  } else {
+    locate(lead, pair.cwd);
+  }
+
+  registerSpecialist(child, pair.cwd);
+  verifyIdle(pair.cwd, [lead, child]);
+  verifyFamily(pair.cwd, lead, recordedChildren(pair), child);
+
+  // Once this marker exists, even recovery must never create or move either session.
+  mkdirSync(pair.registered, privateDirectory);
+}
+
+/** Consume this attempt immediately before its first service mutation. */
+function prepare(pair: Pair) {
+  reserve(pair);
+  bindDormant(pair, placeLead);
+
+  configure(pair.child);
+  configure(pair.lead);
+  checkActive(pair);
+}
+
+/** Revoke the recorded pair before inspecting siblings that could prevent its release. */
+function release(pair: Pair) {
+  /** Persist before either permission update can erase the original discrepancy. */
+  function recordDrift() {
+    console.error("Owner audit required");
+    if (!entryExists(pair.drift)) {
+      mkdirSync(pair.drift, privateDirectory);
+    }
+  }
+
+  revokePair(pair.cwd, pair.lead, pair.child, recordDrift);
+
+  verifyFamily(pair.cwd, pair.lead, recordedChildren(pair), inactive(pair.child));
+  requireClearance(pair);
+  unlinkSync(pair.active);
+}
+
+/** Close a registered pair without creating sessions, moving them or renewing grants. */
+function closeTurn(pair: Pair) {
+  checkReceipt(pair);
+
+  if (!existsSync(pair.registered)) {
+    throw Error("Reconcile incomplete registration");
+  }
+
+  if (!realDirectory(pair.registered)) {
+    throw Error("Invalid registration marker");
+  }
+
+  release(pair);
+}
+
+/** Complete an interrupted reservation and dormant registration, then revoke the pair. */
+function reconcile(pair: Pair) {
+  checkReservation(pair);
+  ensureLedger(pair.receipt);
+
+  if (!entryExists(pair.registered)) {
+    completeReservation(pair);
+    bindDormant(pair, recoverLead);
+  }
+
+  closeTurn(pair);
+}
+
+/** Keep the checkout exclusive to the controller with pending turns. */
+function ownedBy(binding: unknown, controller: string) {
+  return record(binding) && binding.controller === controller;
+}
+
+/** The active set spans calls and includes all outstanding and uncertain turns. */
+function checkCapacity(directory: string, controller: string, size: number) {
+  const active = readdirSync(directory);
+
+  if (active.length + size > maxPairs) {
+    throw Error("At most three reserved lead pairs");
+  }
+
+  for (const issue of active) {
+    const file = join(directory, issue);
+    if (!privatePacket(file)) {
+      throw Error("Invalid active lead");
     }
 
-    child.once("error", reject);
-    child.once("close", finish);
-  }
-
-  return new Promise<boolean>(wait);
-}
-
-/** The child inherits its descriptors; release the parent's copies immediately. */
-async function start(turn: ReturnType<typeof prepare>) {
-  const events = openSync(join(turn.evidence, "events.jsonl"), "wx", 0o600);
-
-  try {
-    const errors = openSync(join(turn.evidence, "stderr.log"), "wx", 0o600);
-
-    try {
-      return dispatch(turn, events, errors);
-    } finally {
-      closeSync(errors);
+    const binding = metadata(readFileSync(file, "utf8"));
+    if (!ownedBy(binding, controller)) {
+      throw Error("Foreign controller");
     }
-  } finally {
-    closeSync(events);
   }
 }
 
-/** Wait for a known exit and stop refilling on any uncertain launch. */
-async function executeTurn(turn: ReturnType<typeof prepare>) {
-  try {
-    if (await start(turn)) {
-      return true;
+/** Resolve every assignment independently before any server changes. */
+function checkBatch(controller: string, turns: ReturnType<typeof assignments>) {
+  /** Bind the submitted claim to the current controller checkout. */
+  function resolvePair(turn: ReturnType<typeof assignment>) {
+    return pairing(controller, turn);
+  }
+
+  return turns.map(resolvePair);
+}
+
+const privateDirectory = {
+  mode: 0o700,
+};
+
+/** Never follow a link to another controller's reservation ledger. */
+function activeDirectory(directory: string) {
+  const active = join(directory, "active-leads");
+  if (!existsSync(active)) {
+    mkdirSync(active, privateDirectory);
+  }
+
+  if (!realDirectory(active)) {
+    throw Error("Invalid active directory");
+  }
+
+  return active;
+}
+
+/** Operations that may bind, inspect or retire a single turn. */
+type Action =
+  /** Grant access for a new attempt. */
+  | "prepare"
+  /** Check live dispatch preconditions. */
+  | "verify"
+  /** Revoke a registered pair. */
+  | "release"
+  /** Close a turn even if dormant registration was interrupted. */
+  | "reconcile";
+
+/** Inspect the lead wherever it could start and the specialist in its own worktree. */
+function preflight(pair: Pair) {
+  verifyFiles(pair.cwd, pair.grant);
+
+  const leadPrompt = checkedProfile(pair.cwd, pair.child.agent);
+  const profiles = new Map<string, string>();
+  profiles.set(pair.lead.agent, leadPrompt);
+  verifyProfiles(process.cwd(), profiles);
+
+  const worker = join(pair.cwd, agentPath(pair.child.agent));
+  profiles.set(pair.child.agent, profilePrompt(readFileSync(worker, "utf8")));
+  verifyProfiles(pair.cwd, profiles);
+}
+
+/** Preflight the full batch before consuming the first attempt. */
+function prepareBatch(controller: string, pairs: readonly Pair[], active: string) {
+  checkCapacity(active, controller, pairs.length);
+
+  for (const pair of pairs) {
+    checkFresh(pair);
+  }
+
+  for (const pair of pairs) {
+    prepare(pair);
+  }
+}
+
+/** Dispatch depends on current inputs and effective profiles; revocation never does. */
+function forDispatch(action: Action) {
+  return action === "prepare" || action === "verify";
+}
+
+/** Never print a partial batch. On failure each active receipt identifies one recovery. */
+function execute(action: Action, controller: string, pairs: readonly Pair[], active: string) {
+  const owner = verifyController(process.cwd(), controller);
+
+  if (forDispatch(action)) {
+    verifyDispatcher(owner);
+    for (const pair of pairs) {
+      preflight(pair);
     }
-  } catch {
-    console.error(`Could not complete ${turn.lead}`);
   }
 
-  console.error(`Reconcile ${turn.lead} before any retry`);
-  process.exitCode = 1;
-  return false;
-}
-
-/** Release an unused reservation only while no process has received this packet. */
-function revalidate(waiting: ReturnType<typeof prepare>) {
-  try {
-    return prepare(waiting);
-  } catch (error) {
-    rmdirSync(waiting.evidence);
-    throw error;
-  }
-}
-
-/** Four assignments fit in one round; three pairs plus the controller can run at once. */
-async function runRound(turns: readonly ReturnType<typeof prepare>[]) {
-  reserve(turns);
-
-  /** Launch each admitted pair before awaiting the first vacancy. */
-  function initialTurns() {
-    return turns.slice(0, 3).map(executeTurn);
+  switch (action) {
+    case "prepare":
+      prepareBatch(controller, pairs, active);
+      break;
+    case "verify":
+      for (const pair of pairs) {
+        checkActive(pair);
+      }
+      break;
+    case "release":
+      for (const pair of pairs) {
+        closeTurn(pair);
+      }
+      break;
+    case "reconcile":
+      for (const pair of pairs) {
+        reconcile(pair);
+      }
+      break;
   }
 
-  const running = initialTurns();
-  const waiting = turns[3];
-
-  try {
-    if (!waiting) {
-      return;
-    }
-
-    const slotReleased = await Promise.race(running);
-
-    if (!slotReleased) {
-      rmdirSync(waiting.evidence);
-      return;
-    }
-
-    // The packet, HEAD or session may have changed while waiting for a slot.
-    await executeTurn(revalidate(waiting));
-  } finally {
-    await Promise.all(running);
+  for (const pair of pairs) {
+    console.log(JSON.stringify(pair.binding));
   }
 }
 
-/** Do not reserve a single receipt until all assignments have passed. */
-function preparedTurns(turns: readonly ReturnType<typeof assignment>[]) {
-  return turns.map(prepare);
+/** Reject unknown verbs before inspecting the service or touching receipts. */
+function validAction(value: string | undefined): value is Action {
+  return value === "prepare" || value === "verify" || value === "release" || value === "reconcile";
 }
 
-/** One round per controller checkout. An interrupted launcher leaves a lock for recovery. */
-async function main() {
-  const turns = assignments(process.argv.slice(2));
+/** Session IDs become a single API path segment. */
+function validController(value: string | undefined): value is string {
+  return value !== undefined && /^ses_[a-zA-Z0-9_-]+$/u.test(value);
+}
+
+/** Accept only known lifecycle commands with a controller-provided session ID. */
+function main() {
+  const [action, controller, ...args] = process.argv.slice(2);
+  if (!validAction(action)) {
+    throw Error("Expected leads prepare|verify|release|reconcile controller assignments");
+  }
+
+  if (!validController(controller)) {
+    throw Error("Expected controller session ID");
+  }
+
+  const owner = process.env.OPENCODE_SESSION_ID;
+  if (owner !== controller) {
+    throw Error("Controller session mismatch");
+  }
+
+  const turns = assignments(args);
   const root = process.cwd();
-  const lock = join(handoff(root), "leads.lock");
+  const directory = handoff(root);
+  const lock = join(directory, "leads.lock");
 
   git(root, "check-ignore", "-q", ".worktrees/");
-  mkdirSync(lock, {
-    mode: 0o700,
-  });
+  mkdirSync(lock, privateDirectory);
 
   try {
-    await runRound(preparedTurns(turns));
+    execute(action, controller, checkBatch(controller, turns), activeDirectory(directory));
   } finally {
     rmdirSync(lock);
   }
 }
 
-await main();
+main();

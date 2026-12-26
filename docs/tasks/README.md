@@ -165,6 +165,12 @@ argument compares numbers; it cannot establish ownership. Stop on any
 mismatch, filtered or blocked claim, or conflicting reservation. Never
 import a manually approved pair. A top-level `resume` can include new
 `ready` entries. Reconcile all resumed entries before claiming another.
+
+Keep one controller chat. Each named lead is a native subagent in its own
+detached Git worktree. Its specialist inherits that worktree. For example,
+`lead-api-42` can dispatch `api-42-tester-1` by its reserved child ID.
+The controller verifies both IDs and directories before dispatch. Up to
+three pairs can work at once; a fourth waits for a released slot.
 Follow the [parallel claims](../../.agents/skills/tessera-loop/SKILL.md#parallel-claims)
 and [lead handoff](../../.opencode/handbook.md#parallel-delivery) procedures.
 

@@ -20,7 +20,10 @@ the approved project paths and check every write path, including shell,
 plugins and MCP. Block further delegation except for the single reserved
 specialist in [parallel delivery](../../../.opencode/handbook.md#parallel-delivery).
 Verify the lead has no edit, shell, review or nested lead access, and the
-specialist cannot delegate. Reserve Git and issue mutations for
+specialist cannot delegate. Check both OpenCode locations against the
+same registered detached worktree and deny shell, MCP and paths outside
+the manifest and trusted instructions. Verify revocation before reuse.
+Reserve Git and issue mutations for
 the controller. If the role cannot be constrained, withhold dispatch. Recheck
 grants after a model change, resume or retry.
 

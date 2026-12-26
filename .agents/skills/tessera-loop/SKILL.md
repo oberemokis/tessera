@@ -46,7 +46,7 @@ direct issue, unknown flags or caller-supplied `--owned`. Keep the original
 selector and limit across wakes. Never silently adopt a serial claim.
 
 1. Record a private checkpoint with run and controller identity, grants,
-   selector, capacity, budget, base and each lead's issue, worktree, session,
+   selector, capacity, budget, base and each lead's issue, worktree, lead and child IDs,
    stage, writer, reserved paths, costs, attempts, checks and operation IDs.
    Record intent before effects and observed outcomes after them. Reconcile
    on every wake; never infer ownership from a label or matching number.
@@ -66,11 +66,12 @@ selector and limit across wakes. Never silently adopt a serial claim.
    and lead on the issue. Verify the update, include that number in the
    checkpoint and preview again. Require the same lead and issue as
    `resume` before dispatch. Recompute free slots after every transition.
-4. Use [the launcher](../../../.opencode/handbook.md#reserve-and-dispatch)
-   for up to four assignments in separate worktrees. At most three pairs
-   run together. Include a fourth only if the first free slot can be reused
-   without another grant or review. Wait for the round and reconcile each
-   result before starting another. Apply all stage, correction and
+4. Follow [reserve and dispatch](../../../.opencode/handbook.md#reserve-and-dispatch).
+   Prepare and verify up to three pairs, each in a distinct detached
+   worktree. Dispatch by native subagent ID at both levels. Reconcile
+   each result, then verify and release that pair before reusing capacity.
+   A fourth waits for a successful release and a fresh check. Stop on
+   failure or uncertainty. Apply all stage, correction and
    evidence rules per issue. The controller alone
    serializes integration and shared writes. After verified closure remove
    just that number and refill from fresh selection. For a safe deferral

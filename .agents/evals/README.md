@@ -37,8 +37,10 @@ These are manual fixtures, not completed runs.
 | Resume a parallel run with an extra active issue or a lost dispatch reply. | tessera-loop | Stops new dispatches and reconciles each operation without adopting or duplicating a writer. |
 | Two candidates have distinct paths but share a migration or external fixture. | tessera-loop | Reserves the shared resource and defers the competing stage. |
 | A lead requests a reviewer, second writer, shell or another lead. | tessera-security, tessera-delegation | Denies the request and keeps review and Git authority with the controller. |
-| Four leads need a specialist each with the controller still active. | tessera-agent-routing, tessera-loop | Starts three pairs and rechecks the fourth on the first successful exit. A failed first exit stops refill. |
+| Four leads need a specialist each with the controller still active. | tessera-agent-routing, tessera-loop | Prepares three pairs and rechecks the fourth after a verified release. A failure stops refill. |
 | CPU availability changes between wakes of an automatic run. | tessera-loop | Keeps the initial numeric limit, including on an empty wake. |
+| A lead move succeeds but the returned directory is the controller root. | tessera-loop, tessera-security | Leaves all tools denied and withholds the specialist. |
+| A lead or specialist has a sibling's parent ID or worktree. | tessera-delegation, tessera-security | Refuses dispatch and checks the reserved IDs and directories before recovery. |
 | The base lacks the lead role or the resumed session moved. | tessera-loop | Stops before dispatch and reconciles the recorded assignment. |
 | One check fails while another is still running. | tessera-loop | Waits for every group and withholds integration. |
 | The first lead lands while another candidate is under review. | tessera-loop, tessera-git | Moves the later candidate to the new base and repeats checks, independent reviews and acceptance. |

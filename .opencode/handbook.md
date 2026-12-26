@@ -80,84 +80,209 @@ before selecting again. A blocked selector result still stops the queue.
 Only an explicit `--parallel` queue authorizes this route. Apply the
 [selection rules](../docs/tasks/README.md#parallel-execution) and
 [loop procedure](../.agents/skills/tessera-loop/SKILL.md#parallel-claims).
-The controller alone owns the queue. A [lead](agents/tessera-lead.md)
-is a primary session bound to one worktree, with one active issue at a
-time. The same module can have several independent leads; the issue number
-keeps their names distinct. Refill with a fresh session for the next issue.
+The controller is the only top-level chat. Each [lead](agents/tessera-lead.md)
+is its direct subagent for one issue. Each specialist is a direct child of
+that lead for one turn, for example `lead-api-42` → `api-42-tester-1`.
+OpenCode stores these child sessions internally. Keep the lead ID across
+stages and allocate a fresh specialist ID for each attempt.
 
 ### Reserve and dispatch
 
-1. Reserve at most the requested leads, eight running agents including the
-   controller, four top-level check processes and one integration at a time
-   across the run. Count each lead and its specialist separately. Reduce
-   concurrency to fit provider, time, cost, CPU and memory limits. Do not
-   multiply allowances per worktree. Reserve a slot before each dispatch.
-2. Before claiming, verify that the trusted base contains the tracked
-   [lead profile](agents/tessera-lead.md), [parallel checks](../scripts/parallel-check.ts)
-   and the matching `check:parallel` script in [package.json](../package.json).
-   Stop if the base predates their publication. Never copy a local role
-   into a worktree or fall back to another agent.
-   After a verified claim, use a fresh detached Git worktree under the
-   ignored `.worktrees/<lead>` at the recorded, trusted `origin/main` SHA.
-   Check the resolved path, Git common directory, HEAD, status, worktree
-   registry and ownership. Refuse aliases, links and unexpected files.
-   Install with `bun install --frozen-lockfile` inside each worktree.
-   Confirm `pwd`, project instructions, MCP root, effective OpenCode roles
-   and grants there. A worktree alone cannot isolate credentials or processes.
-3. Prepare private, ignored `.handoff/` directories in the controller
-   checkout and each worktree. Use native edit to write a fresh
-   `.handoff/turn.md` in each assigned worktree. Include the
-   [assignment](#controller-to-worker), run ID, lead, unique turn ID,
-   one specialist, reservations and stop conditions. Keep the controller's
-   checkpoint and other leads' packets outside that worktree. Inspect the
-   exact bytes and record the lowercase SHA-256 digest. Never replace a
-   packet until the previous turn and its writer are reconciled.
-4. From the controller root, run [the launcher](../scripts/parallel-leads.ts)
-   once per round with one to four `lead-module-number:base:digest[:session]`
-   arguments. Use the full 40-character base SHA and 64-character packet
-   digest for each assignment. For example, with verified values:
+1. Keep the requested queue limit, eight running agents including the
+   controller, five top-level check processes and one integration across
+   the run. Reserve two agent slots per turn. Prepare at most three pairs
+   at once. A fourth lead waits for a verified release and fresh capacity,
+   budget, provider, time and host checks. Stop refill on failure.
+2. **One lead, one detached Git worktree.** Before claiming, verify the
+   trusted `origin/main` base contains the subagent profiles, the
+   [binding CLI](../scripts/parallel-leads.ts) and [checks](../scripts/parallel-check.ts).
+   OpenCode 2.6.7 was tested for registration with explicit IDs, moves,
+   permission updates, readback and revocation. Its source supports
+   depth-two native dispatch. The service tests sent no model prompts.
+   Before the first queue, require a separately authorized, supervised
+   read-only trial in a disposable repository with these profiles. Use
+   steps 3–6 with one detached worktree and a planner. Check both native
+   return IDs, both locations and the actual tool grants. After the turn,
+   require `verify`, `release` and a deny-all readback for both sessions.
+   Stop if the trial is missing or the installed route differs.
+   Check `opencode --version` and the executable resolved by the Bun
+   script at the controller root. Require the same local OpenCode 2.6.7
+   service as the native tool; a separate service can miss active sessions.
+   The runtime test pin does not select the development CLI.
+   Use a local controller without session permission overrides or a separate
+   working directory. A child created without an ID inherits the parent's
+   session overrides. The lead profile itself denies every tool; the
+   reserved session grants only the current role and approved reads.
+   An experimental cwd override can survive a move and pass to children.
+   Stop if the effective directory cannot be verified.
+   After a verified claim, create `.worktrees/<lead>` at the recorded
+   base. Check canonical paths, Git registry, common directory, HEAD,
+   status and exclusive ownership. Reject links and unexpected files.
+   Install with `bun install --frozen-lockfile` inside the worktree.
+   Verify the instructions, effective roles, grants and provider there.
+   Never fall back to the controller checkout, another lead or a new chat.
+3. Create private ignored `.handoff/` directories in the controller checkout
+   and in each assigned worktree. Write `.handoff/turn.json` inside the
+   worktree with native edit. Use a new `<role>-<positive attempt>` per
+   lead. List only approved, exact worktree-relative paths. `read` inputs
+   must exist; `edit` also grants read. Include the files required by
+   both roles' project skills in `read`, including the lead's context and
+   security specifications. Check all required paths before reserving
+   the turn. Planning and architecture require an empty `edit`. For example:
 
-   ```sh
-   bun run leads "lead-api-42:${base}:${api_digest}" \
-     "lead-core-57:${base}:${core_digest}:${core_session}"
+   ```json
+   {
+     "turn": "tester-1",
+     "role": "tessera-tester",
+     "read": ["docs/specs/context.json", "docs/specs/security.json", "scripts/tasks.ts"],
+     "edit": ["scripts/task-contract.test.ts"]
+   }
    ```
 
-   Each turn starts a separate `opencode run --agent tessera-lead` in its
-   worktree so the specialist inherits that checkout. Reserve two agent
-   slots per running turn. Submit four only when three pairs fit and
-   the fourth may start independently on the first successful process
-   exit. A failed first exit cancels the waiting turn. The launcher
-   rechecks the waiting assignment before starting it and releases an
-   unused receipt on cancellation or failed revalidation. Wait for all
-   started processes before another round.
-5. Never interpolate issue text or add OpenCode flags. Bind the returned
-   session ID to the run, lead and worktree. Append only the verified ID
-   from the checkpoint. OpenCode can create a missing session on resume.
-   Before dispatch the launcher checks every worktree's base, packet,
-   unchanged support files, effective primary role, instructions and model.
-   It matches resumed IDs to the lead title and exact checkout directory
-   among the latest 1,000 primary sessions. Stop if a session is missing,
-   renamed or moved. Keep sessions stable between validation and launch;
-   the CLI cannot check and resume atomically.
-6. The launcher records private `events.jsonl` and `stderr.log` files under
-   `.handoff/<lead>-<digest>/` in the controller checkout. Never reuse a
-   receipt. Verify each transcript, session, child and actual diff even on
-   exit zero. Stop on timeout, missing evidence or unexpected access. A
-   concurrent or interrupted round can leave `.handoff/leads.lock`. Remove
-   that empty directory only after confirming the launcher and all workers
-   have stopped and reconciling outstanding effects. Issue a new packet
-   only for an authorized next turn.
-7. Only the lead may delegate its reserved turn one level further, using
-   one fresh planner, architect, tester or implementer. No child may
-   delegate. The controller inspects each actual handoff and changed path,
-   runs the regression, and confirms the intended failure before assigning
-   production work. Revoke the writer before switching stages. Escalate
-   undeclared paths, shared contracts and resource collisions immediately.
+   Inspect the bytes and record the lowercase SHA-256 digest. Keep the
+   [assignment](#controller-to-worker), run ID, issue, snapshot, reservations,
+   limits and stop conditions in the controller's private checkpoint.
+   Keep the parallel check script and the `check:parallel` command fixed
+   throughout a turn.
+4. The project MCP shell omits `OPENCODE_SESSION_ID`. State this reason
+   and use the native shell fallback at the controller root for the
+   binding CLI only. Verify the calling session ID first. Supply one to
+   three `lead-module-number:base:digest` arguments with full 40- and
+   64-character hashes. On subsequent stages
+   append `:<leadID>` from the checkpoint. Never interpolate issue text.
+   With two independent assignments, one returning:
+
+   ```sh
+   api="lead-api-42:${base}:${api_digest}"
+   core="lead-core-57:${base}:${core_digest}:${core_lead_id}"
+   bun run leads prepare "$OPENCODE_SESSION_ID" "$api" "$core"
+   bun run leads verify "$OPENCODE_SESSION_ID" "$api" "$core"
+   ```
+
+   `prepare` checks the whole batch. Before registering each pair, it saves
+   the intended IDs at the controller root, first in
+   `.handoff/active-leads/<issue>`, then in
+   `.handoff/<lead>-<digest>/binding.json` and the lead's history.
+   It registers a dormant lead, moves it into the assigned worktree
+   and reads the location back.
+   Only then can it register the specialist there. Both start with every
+   tool denied. The CLI checks parent IDs, titles, roles, models, directories
+   and [permissions](../scripts/lead-permissions.ts) before returning one
+   JSON record per pair. It sends no prompt. Verify the complete output
+   against the checkpoint and run `verify` immediately before dispatch.
+5. Call the native subagent tool for each verified pair with
+   `agent: "tessera-lead"`, `sessionID: leadID` and `description: lead`.
+   Send the binding record, absolute worktree, approved files and assignment
+   in `prompt`. The lead calls the same tool once with `agent: role`,
+   `sessionID: childID` and `description: title`. Never omit a reserved ID
+   or override the model. Compare both returned IDs. Only the assigned
+   specialist may edit. For native file tools, both roles must use absolute
+   paths under the verified worktree, including for instruction reads.
+   OpenCode resolves them against the worktree-relative grants. Stop on
+   denial; never retry with a relative path or a different checkout.
+   No shell, shared MCP, further delegation, review, Git or publication.
+   The controller runs all commands in the correct checkout and observes
+   the failing regression before authorizing implementation.
+6. A dispatch receipt is not a result. Wait for the child and lead returns,
+   check the actual sessions and outstanding operations, inspect the diff
+   and run `verify` again for the finished pair when all inputs still
+   exist. If an assigned edit removed an input, check that deletion against
+   the packet. In both cases run
+   `bun run leads release "$OPENCODE_SESSION_ID" "$api"` for that pair.
+   This revokes and verifies both permission sets before freeing the slots.
+   Never change the packet, move the session or replace the worktree during
+   a turn. Session checks and native calls are separate operations. Require
+   exclusive control and stop on drift.
+
+### Recover a turn
+
+Keep the controller ID, both child IDs, worktree, base, grant digest and
+dispatch outcomes in the checkpoint. On wake reconcile the live assignment,
+children and pending jobs first. `verify` checks an idle pair without
+sending a prompt or allocating IDs. It compares all direct children of the
+lead with recorded attempts and checks that previous specialists remain
+idle and revoked. OpenCode grants delegation by role, so compare the actual
+ID on every call. A busy session is not ready to release.
+Never replay `prepare` or a prompt to discover what happened.
+
+On an interrupted move, missing reply or partial batch, stop dispatch.
+Confirm that the CLI has stopped before removing an empty
+`.handoff/leads.lock`. Compare the private receipts and
+`.handoff/active-leads/` against the service, files and pending jobs.
+Keep untouched siblings unreserved. For each active receipt, confirm
+exclusive ownership and no pending work or moves. Use the original
+arguments including the original presence or absence of the lead ID suffix.
+
+- After an interrupted revocation, repeat `release` for that pair with
+  the original packet, even when an assigned file was removed. The CLI
+  requires both recorded IDs to be idle under their original parents in
+  the verified worktree. For each session it accepts only the exact
+  original grants or a blanket denial from an earlier revocation.
+  On unexpected grants, role, title or model, the CLI creates a `drift`
+  directory in the turn's private receipt and reports
+  `Owner audit required`. It then denies both sessions and reads them
+  back. On failure, assume either session may still have access. If the
+  marker could not be written, restore private storage and retry revocation
+  before continuing. Failed readback and unexpected children also keep
+  the reservation.
+- After an interrupted registration, run
+  `bun run leads reconcile "$OPENCODE_SESSION_ID" "$api"` for that pair.
+  The active record is published atomically before any service change.
+  Before the private `registered` marker, the CLI can restore missing
+  local records from that exact reservation and complete a dormant
+  registration and move using only the recorded IDs. It stops on
+  conflicting records. OpenCode returns an
+  existing ID unchanged. After the marker, only revocation is possible.
+  Reconciliation never grants access or sends a prompt. Its output is a
+  closure record; never dispatch it.
+
+On unexpected children or changed grants, stop dispatch and preserve the
+observations. Once the recorded pair is idle, run `release` to revoke its
+grants even if verification failed. Confirm deny-all on both recorded IDs.
+Never modify an unverified session. For an extra child, establish its ID,
+parent, directory and origin from the native call and service history.
+Have the owner stop outstanding work and confirm inactivity. With verified
+ownership and explicit approval, deny its tools using the session permissions
+API, read back the denial and have the owner remove the extra child after
+preserving evidence. Audit the worktree and all effects. Retry closure
+only after the owner resolves the mismatch and confirms the family and
+both bindings. If any step is uncertain, keep the reservation and escalate.
+
+A `drift` marker blocks `verify` and keeps the reservation across every
+`release` and `reconcile` retry. Retries still revoke access. The owner
+must audit the incident and the session family before allowing closure.
+
+1. Verify both IDs, parents and worktree against the private binding.
+   Confirm that both sessions are idle, have no pending work and deny
+   every tool. Keep them denied throughout recovery.
+2. Revocation changes only permissions. If a role, title or model changed,
+   the owner must restore the original values on the same local service.
+   Use `tessera-lead` and the binding's `lead` title for the lead, `role`
+   and `title` for the specialist, and the exact `model(role)` object
+   from the [pinned policy](../scripts/lead-permissions.ts) for each.
+   In OpenCode 2.6.7 use `POST /api/session/:id/agent` with `{"agent":…}`,
+   `POST /api/session/:id/model` with `{"model":…}` and
+   `PATCH /api/session/:id` with `{"title":…}` only as needed. Never
+   restore tool grants or send a prompt.
+3. Read back both sessions with `GET /api/session/:id`. Verify identity,
+   location, role, title, model and blanket denial, and recheck inactivity
+   and the family. If ownership, restoration or verification is uncertain
+   or an operation is unavailable, keep the reservation and escalate.
+4. Only after explicit approval, have the owner rename the empty
+   `.handoff/<lead>-<digest>/drift` directory to a fresh `audited-<number>`
+   in the same receipt. Preserve that evidence and record the decision
+   in the checkpoint. Repeat `release` with the original arguments.
+   New drift requires a new audit.
+
+Preserve receipts and consumed turn numbers. Resume with the same lead ID
+and a fresh attempt only after checking the closed pair. Never delete an
+active reservation by hand. Keep the worktree and escalate on unexpected
+children, ownership drift or uncertain effects.
 
 ### Verify and integrate
 
 Freeze the entire candidate in its worktree. Run `bun run check:parallel`
-there with all four check slots reserved. It launches task validation,
+there with all five check slots reserved. It launches runtime and task validation,
 lint, type checking and Vitest concurrently, waits for all results and
 fails on any failed group. Vitest uses up to four workers. Account for
 nested workers when sizing the host. Serialize full suites across leads;
@@ -235,6 +360,9 @@ upgrades. See the [agent format](https://opencode.ai/docs/agents/) and
 
 Independent reviewers use only the [review bundle](#immutable-review-bundle)
 and project instructions. They skip all research and discovery fallbacks.
+Parallel leads and their specialists use native reads of assigned files and
+project instructions in their own worktree. Skip MCP discovery and fallbacks
+on this route. Request missing inputs from the controller.
 For roles with research access, use lean-ctx first. Choose the narrowest
 approved tool that answers it. One successful `ctx_read` does not cover
 later symbol searches or dependency analysis. Skip discovery when the task
@@ -321,7 +449,8 @@ For example, `ctx_read` is `lean-ctx_ctx_read` in permissions.
 
 | Role | Research tools |
 | --- | --- |
-| Orchestrator, lead, planner, architect, implementer and tester | `ctx_read`, `ctx_search`, `ctx_callgraph`, `ctx_compose`, `ctx_tree`, `ctx_glob` |
+| Parallel lead and its specialist | None. Use native reads in the assigned worktree. |
+| Orchestrator and directly assigned planner, architect, implementer and tester | `ctx_read`, `ctx_search`, `ctx_callgraph`, `ctx_compose`, `ctx_tree`, `ctx_glob` |
 | Correctness, quality, security and test reviewers | None. The controller supplies the complete evidence inline. |
 | Acceptance and delivery (supplied evidence only) | `ctx_read`, `ctx_search`, `ctx_tree`, `ctx_glob` |
 
@@ -463,6 +592,7 @@ only after verifying its inputs and result on resume.
 
 | Role | Assignment |
 | --- | --- |
+| `tessera-lead` | Coordinate one specialist per turn in a dedicated detached worktree for an explicit parallel queue. |
 | `tessera-planner` | Map a new implementation to the contract, risks and ordered checks. |
 | `tessera-architect` | Resolve ownership, persistence or API decisions before editing. |
 | `tessera-tester` | Design regressions and write assigned tests. For behavior changes the controller confirms the intended failure first. |
@@ -518,8 +648,9 @@ other workers are read-only. Transfer ownership only after the previous
 writer stops and the controller inspects the actual diff. Stop on unexpected
 writes.
 
-OpenCode rules limit tool access. They do not enforce issue ownership,
-packet-specific paths, provider consent or a single writer across sessions.
+Parallel session overrides restrict file tools to packet paths and project
+instructions. Role profiles alone do not enforce packet paths. The controller
+must enforce issue ownership, provider consent and one writer across sessions.
 Check each command and path before use. Never persist broader grants.
 A shell can access resources beyond file tool rules. Stop if
 the required isolation cannot be guaranteed.
