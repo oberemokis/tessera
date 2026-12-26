@@ -25,6 +25,7 @@ const journal = [
   "pending_decisions",
   "triggers",
   "browser_checks",
+  "source_bindings",
 ];
 
 const tables = [

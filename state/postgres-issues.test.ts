@@ -7,6 +7,7 @@ import type { SavedIssue } from "../memory/repository-issue.ts";
 import { beforeRunSources, migrate } from "./migrations.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import { listIssueRuns, loadRunSource, loadRunStart, recordRunSource } from "./postgres-issues.ts";
+import { removeRunSource } from "./postgres-source-removal.ts";
 
 /** Name the execution that a source belongs to. */
 type ExecutionKey = {
@@ -192,32 +193,41 @@ type StoredApproval = {
   /** Supply the content version that the answer recorded. */
   readonly version: string | null;
 
+  /** Supply the digest of the record that the answer recorded. */
+  readonly digest: string | null;
+
   /** Tell whether the answer was denied. */
   readonly denied: boolean;
 };
 
+/** Digest the record of the sample issue as the source table stores it. */
+const storedDigest = sha256(JSON.stringify(savedIssue()));
+
 const fittingApprovals: StoredApproval[] = [
   {
-    name: "an approval of the stored version",
+    name: "an approval of the stored record",
     version: savedIssue().contentVersion,
+    digest: storedDigest,
     denied: false,
   },
   {
     name: "an approval without a version",
     version: null,
+    digest: null,
     denied: false,
   },
   {
     name: "a denied approval of another version",
     version: sha256("another content"),
+    digest: sha256("another record"),
     denied: true,
   },
 ];
 
-/** Store one approval of an execution together with the version that it recorded. */
+/** Store one approval of an execution together with the content that it recorded. */
 function* insertApproval(
   { projectId, runId, executionId }: ExecutionKey,
-  { version, denied }: StoredApproval,
+  { version, digest, denied }: StoredApproval,
 ) {
   const sql = yield* SqlClient.SqlClient;
 
@@ -227,10 +237,145 @@ function* insertApproval(
 
   yield* sql`insert into tessera_client_commands(
       project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,
-      content_version)
+      content_version,source_digest)
     values(${projectId},'ACTOR-lead',${`REQUEST-answer-${executionId}`},
       ${sha256("synthetic approval")},${runId},${executionId},
-      ${command}::jsonb,'{}'::jsonb,${denied},${version})`;
+      ${command}::jsonb,'{}'::jsonb,${denied},${version},${digest})`;
+}
+
+/** Describe one request to remove the captured text of an execution. */
+type Removal = ExecutionKey & {
+  /** Name who removes the text. */
+  readonly actorId: string;
+
+  /** Name the request key of the removal. */
+  readonly requestId: string;
+
+  /** Say why the text is removed. */
+  readonly reason: string;
+};
+
+/** Build the removal of one run, with some parts replaced. */
+function removalOf(run: string, changes: Partial<Removal> = {}): Removal {
+  return {
+    ...keyFor(run),
+    actorId: "ACTOR-owner",
+    requestId: `REQUEST-remove-${run}`,
+    reason: "The issue quoted a private address.",
+    ...changes,
+  };
+}
+
+/** Name the facts of the start that a removal leaves readable. */
+function removalFreeStart(run: string) {
+  return {
+    actorId: "ACTOR-owner",
+    requestId: `REQUEST-${run}`,
+    profile: "default",
+  };
+}
+
+/** Describe the removal columns that one direct write leaves in a row. */
+type RemovalColumns = {
+  /** Tell whether the text stays. */
+  readonly keepsText: boolean;
+
+  /** Tell whether a time of removal is set. */
+  readonly timed: boolean;
+
+  /** Name who removed the text. */
+  readonly removedBy: string | null;
+
+  /** Name the request key of the removal. */
+  readonly request: string | null;
+
+  /** Say why the text was removed. */
+  readonly reason: string | null;
+};
+
+/** Hold every column of a removal, without the text. */
+const completeRemoval: RemovalColumns = {
+  keepsText: false,
+  timed: true,
+  removedBy: "ACTOR-owner",
+  request: "REQUEST-remove-a",
+  reason: "A reason.",
+};
+
+/** Change some columns of a complete removal. */
+function removalWith(changes: Partial<RemovalColumns>): RemovalColumns {
+  return {
+    ...completeRemoval,
+    ...changes,
+  };
+}
+
+const inconsistentRemovals = [
+  {
+    state: "a removed row that still has text",
+    columns: removalWith({
+      keepsText: true,
+    }),
+  },
+  {
+    state: "a missing text without a removal",
+    columns: removalWith({
+      timed: false,
+      removedBy: null,
+      request: null,
+      reason: null,
+    }),
+  },
+  {
+    state: "a removal without its time",
+    columns: removalWith({
+      timed: false,
+    }),
+  },
+  {
+    state: "a removal without its actor",
+    columns: removalWith({
+      removedBy: null,
+    }),
+  },
+  {
+    state: "a removal without its request",
+    columns: removalWith({
+      request: null,
+    }),
+  },
+  {
+    state: "a removal without its reason",
+    columns: removalWith({
+      reason: null,
+    }),
+  },
+  {
+    state: "an actor of a removal beside the text",
+    columns: removalWith({
+      keepsText: true,
+      timed: false,
+      request: null,
+      reason: null,
+    }),
+  },
+];
+
+/** Require a successful operation. */
+function expectSuccess(observed: Result.Result<unknown, unknown>) {
+  expect(observed).toMatchObject({
+    _tag: "Success",
+  });
+}
+
+/** Require the refusal of a request that differs from the stored one. */
+function expectConflict(observed: Result.Result<unknown, unknown>) {
+  expect(observed).toMatchObject({
+    _tag: "Failure",
+    failure: {
+      _tag: "RequestConflict",
+    },
+  });
 }
 
 /** Require the refusal of a source under one category. */
@@ -431,11 +576,108 @@ postgresSuite(
           Effect.fn(insertApproval)(keyFor("a"), {
             name: "an approval of another version",
             version: sha256("another content"),
+            digest: storedDigest,
             denied: false,
           }),
         );
 
         expectRefusedSource(await load(keyFor("a")), "Damaged");
+      },
+    );
+
+    /** Store one approval of the run. */
+    function approve(run: string, approval: StoredApproval) {
+      return database().runPromise(Effect.fn(insertApproval)(keyFor(run), approval));
+    }
+
+    /** Overwrite the record of one run with other bytes that carry their own digest. */
+    async function overwrite(run: string, record: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      await database().runPromise(
+        sql`update tessera_run_sources
+          set source=${Buffer.from(record)},source_digest=${sha256(record)}
+          where run_id=${`RUN-${run}`}`,
+      );
+    }
+
+    /** Approve the record of one run as it was captured. */
+    function approveStored(run: string) {
+      return approve(run, {
+        name: "an approval of the stored record",
+        version: savedIssue().contentVersion,
+        digest: storedDigest,
+        denied: false,
+      });
+    }
+
+    test(
+      "refuse a record replaced under its approved version and load an untouched one",
+      /** The replacement keeps the version and brings a digest of its own. */
+      async function refuseReplacedRecord() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await approveStored("a");
+
+        await approveStored("b");
+
+        expectEqual(await loadedSource(keyFor("a")), savedIssue());
+
+        await overwrite("a", JSON.stringify(quoting("Another requirement")));
+
+        expectRefusedSource(await load(keyFor("a")), "Damaged");
+
+        expectEqual(await loadedSource(keyFor("b")), savedIssue());
+      },
+    );
+
+    test(
+      "refuse a source whose approval names a version and no digest",
+      /** An approval of the version alone does not say which record it accepted. */
+      async function refuseApprovalWithoutDigest() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await approve("a", {
+          name: "an approval without a digest",
+          version: savedIssue().contentVersion,
+          digest: null,
+          denied: false,
+        });
+
+        await approveStored("b");
+
+        expectRefusedSource(await load(keyFor("a")), "Damaged");
+
+        expectEqual(await loadedSource(keyFor("b")), savedIssue());
+      },
+    );
+
+    test.each([
+      {
+        layout: "as recorded",
+        record: JSON.stringify(savedIssue()),
+      },
+      {
+        layout: "in another layout",
+        record: JSON.stringify(savedIssue(), null, 2),
+      },
+    ])(
+      "give the digest of the bytes stored $layout",
+      /** The digest is the stored one, not one of the decoded source written again. */
+      async function giveStoredDigest({ record }) {
+        await store(sourceFor("a"));
+
+        await overwrite("a", record);
+
+        const loaded = Result.getOrThrow(await load(keyFor("a")));
+
+        expectEqual(loaded.digest, sha256(record));
+
+        expectEqual(loaded.source, savedIssue());
       },
     );
 
@@ -608,6 +850,271 @@ postgresSuite(
           ),
           [keyFor("other-repository")],
         );
+      },
+    );
+
+    /** Ask to remove the text of one run, keeping the failure. */
+    function remove(removal: Removal) {
+      return database().runPromise(removeRunSource(removal).pipe(Effect.result));
+    }
+
+    /** Remove the text of a run where the removal must succeed. */
+    async function removed(removal: Removal) {
+      return Result.getOrThrow(await remove(removal));
+    }
+
+    /** Read what a removal writes into the row of one run. */
+    async function removalRecord(run: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      const rows = await database().runPromise(
+        sql`select source is null as emptied,removed_by,removal_request,removal_reason,
+            floor(extract(epoch from removed_at)*1000)::float8 as removed_at
+          from tessera_run_sources where run_id=${`RUN-${run}`}`,
+      );
+
+      return rows[0];
+    }
+
+    /** Read the columns that a removal must leave as they are. */
+    async function keptColumns(run: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select actor_id,request_id,profile,installation,repository_id,issue_id,
+            issue_number,content_version,source_digest,created_at
+          from tessera_run_sources where run_id=${`RUN-${run}`}`,
+      );
+    }
+
+    /** List the audit rows of removals. */
+    async function removalAudit() {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select project_id,request_id,actor_id,action,target,policy,event,result,reason
+          from tessera_audit where action='removeSource'`,
+      );
+    }
+
+    test(
+      "empty the captured text and keep its digest, version and issue",
+      /** The approved run reads as removed, and the other run keeps its text. */
+      async function removeApprovedSource() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await approveStored("a");
+
+        const kept = await keptColumns("a");
+
+        const receipt = await removed(removalOf("a"));
+
+        const record = await removalRecord("a");
+
+        expectEqual(receipt, {
+          runId: "RUN-a",
+          executionId: "EXEC-a",
+          contentVersion: savedIssue().contentVersion,
+          sourceDigest: storedDigest,
+          removedAt: record?.["removed_at"],
+        });
+
+        expectEqual(record, {
+          emptied: true,
+          removed_by: "ACTOR-owner",
+          removal_request: "REQUEST-remove-a",
+          removal_reason: removalOf("a").reason,
+          removed_at: expect.any(Number),
+        });
+
+        expectEqual(await keptColumns("a"), kept);
+
+        expectRefusedSource(await load(keyFor("a")), "Removed");
+
+        expectStart(await database().runPromise(loadRunStart(keyFor("a"))), removalFreeStart("a"));
+
+        expectEqual(await runsOf("PROJECT-a", targetWith()), [keyFor("a"), keyFor("b")]);
+
+        expectEqual(await loadedSource(keyFor("b")), savedIssue());
+      },
+    );
+
+    test(
+      "audit an allowed removal without its reason",
+      /** The one row names who removed the text of which execution. */
+      async function auditRemoval() {
+        await store(sourceFor("a"));
+
+        await removed(removalOf("a"));
+
+        expectEqual(await removalAudit(), [
+          {
+            project_id: "PROJECT-a",
+            request_id: "REQUEST-remove-a",
+            actor_id: "ACTOR-owner",
+            action: "removeSource",
+            target: "RUN-a:EXEC-a",
+            policy: "client-v1",
+            event: "write",
+            result: "allowed",
+            reason: "allow",
+          },
+        ]);
+      },
+    );
+
+    test(
+      "return the first receipt for a repeated removal",
+      /** A lost answer can be asked for again, and nothing is written over the record. */
+      async function repeatRemoval() {
+        await store(sourceFor("a"));
+
+        const first = await removed(removalOf("a"));
+
+        const record = await removalRecord("a");
+
+        const second = await removed(removalOf("a"));
+
+        expectEqual(second, first);
+
+        expectEqual(await removalRecord("a"), record);
+      },
+    );
+
+    test.each([
+      {
+        change: "another actor",
+        changes: {
+          actorId: "ACTOR-other",
+        },
+      },
+      {
+        change: "another request",
+        changes: {
+          requestId: "REQUEST-remove-again",
+        },
+      },
+      {
+        change: "another reason",
+        changes: {
+          reason: "Another reason.",
+        },
+      },
+    ])(
+      "refuse a second removal with $change",
+      /** The first removal stays, and its own repeat still gets the receipt. */
+      async function refuseOtherRemoval({ changes }) {
+        await store(sourceFor("a"));
+
+        const first = await removed(removalOf("a"));
+
+        const record = await removalRecord("a");
+
+        const other = await remove(removalOf("a", changes));
+
+        expectConflict(other);
+
+        expectEqual(await removed(removalOf("a")), first);
+
+        expectEqual(await removalRecord("a"), record);
+      },
+    );
+
+    test(
+      "keep one removal when two actors ask at once",
+      /** The row is locked, so the second removal sees the first one. */
+      async function removeTogether() {
+        await store(sourceFor("a"));
+
+        const results = await Promise.all([
+          remove(removalOf("a")),
+          remove(
+            removalOf("a", {
+              actorId: "ACTOR-other",
+              requestId: "REQUEST-remove-other",
+            }),
+          ),
+        ]);
+
+        expect(results.filter(Result.isSuccess)).toHaveLength(1);
+
+        expect(results.filter(Result.isFailure)).toMatchObject([
+          {
+            failure: {
+              _tag: "RequestConflict",
+            },
+          },
+        ]);
+      },
+    );
+
+    test(
+      "report no source to remove for a run started without an issue",
+      /** A run of the same project with a source can be removed. */
+      async function removeMissingSource() {
+        await database().runPromise(Effect.fn(insertExecution)(keyFor("a")));
+
+        await database().runPromise(Effect.fn(insertCommand)(keyFor("a"), {}));
+
+        await store(sourceFor("b"));
+
+        expectRefusedSource(await remove(removalOf("a")), "Absent");
+
+        await removed(removalOf("b"));
+      },
+    );
+
+    test(
+      "keep the text when the audit row of its removal cannot be written",
+      /** The removal and its audit row are one transaction. */
+      async function removeWithoutAudit() {
+        await store(sourceFor("a"));
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        await database().runPromise(
+          sql`alter table tessera_audit
+            add constraint refused_removal check(action<>'removeSource')`,
+        );
+
+        expectFailure(await remove(removalOf("a")));
+
+        expectEqual(await loadedSource(keyFor("a")), savedIssue());
+
+        await database().runPromise(sql`alter table tessera_audit drop constraint refused_removal`);
+
+        await removed(removalOf("a"));
+
+        expectRefusedSource(await load(keyFor("a")), "Removed");
+      },
+    );
+
+    /** Write the removal columns of one run directly, past the store. */
+    async function writeRemoval(run: string, columns: RemovalColumns) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      const { keepsText, timed, removedBy, request, reason } = columns;
+
+      return database().runPromise(
+        sql`update tessera_run_sources
+          set source=case when ${keepsText}::boolean then source end,
+            removed_at=case when ${timed}::boolean then now() end,
+            removed_by=${removedBy},removal_request=${request},removal_reason=${reason}
+          where run_id=${`RUN-${run}`}`.pipe(Effect.result),
+      );
+    }
+
+    test.each(inconsistentRemovals)(
+      "let the database refuse $state",
+      /** The same row accepts a complete removal without its text. */
+      async function refuseInconsistentRow({ columns }) {
+        await store(sourceFor("a"));
+
+        expectFailure(await writeRemoval("a", columns));
+
+        expectSuccess(await writeRemoval("a", completeRemoval));
       },
     );
   },

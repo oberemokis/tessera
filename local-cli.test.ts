@@ -62,7 +62,7 @@ import {
   type World,
 } from "./local-decisions-fixture.ts";
 import { listPending } from "./local-decisions.ts";
-import { issueServers } from "./memory/repository-issue-fixture.ts";
+import { issueServers, plainComment } from "./memory/repository-issue-fixture.ts";
 import { issueSource } from "./memory/repository-issue.ts";
 import { createRegistry, type Executor, type Registration } from "./runtime/adapters.ts";
 import { claudeInstallation } from "./runtime/claude-fixture.ts";
@@ -274,6 +274,215 @@ const verifyIssueCommands = Effect.gen(
     }
 
     expectIssueViews(listed, shown);
+  },
+);
+
+/** Serve a session that reads the sample issue of the GitHub server. */
+const serveIssues = Effect.fn(
+  /** Connect the issue source before the listener starts. */
+  function* connectAndServe() {
+    const session = yield* setup;
+
+    const servers = yield* issueServers();
+
+    const lookup = servers.lookup(servers.github.alias);
+
+    /** Read issues of the fixture host as the permitted caller. */
+    function issues() {
+      return issueSource(servers.host(), lookup);
+    }
+
+    Object.assign(session.guided, {
+      issues,
+    });
+
+    const api = yield* listen(session);
+
+    return {
+      api,
+      servers,
+      reference: lookup.reference,
+    };
+  },
+);
+
+/** Name the execution of the fixture start, as the API reads it. */
+const startedExecution = Struct.pick(start, ["projectId", "runId", "executionId"]);
+
+/**
+ * Hold a cursor sequence, a C1 control, a right-to-left override and a line separator between words
+ * of two scripts.
+ */
+const hostileText = "Keep \u001b[2J the \u009b31m widget \u202e colour \u2028 Цвет 色";
+
+/** Name each control character of the hostile text with its visible form. */
+const hostileForms = [
+  {
+    raw: "\u001b",
+    shown: "\\u001b",
+  },
+  {
+    raw: "\u009b",
+    shown: "\\u009b",
+  },
+  {
+    raw: "\u202e",
+    shown: "\\u202e",
+  },
+  {
+    raw: "\u2028",
+    shown: "\\u2028",
+  },
+];
+
+/** The printed line holds no control character, shows each escaped and keeps the letters. */
+function expectEscapedLine(line: string) {
+  for (const { raw, shown } of hostileForms) {
+    expect(line).not.toContain(raw);
+
+    expect(line).toContain(shown);
+  }
+
+  expect(line).toContain("colour");
+
+  expect(line).toContain("Цвет 色");
+}
+
+/** The API answer keeps the hostile title, description line and comment line unchanged. */
+function expectHostileQuotes(observed: unknown) {
+  expect(observed).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        part: "summary",
+        quote: hostileText,
+      }),
+      expect.objectContaining({
+        part: "description",
+        quote: hostileText,
+      }),
+      expect.objectContaining({
+        part: "comment",
+        quote: hostileText,
+      }),
+    ]),
+  );
+}
+
+/** The parsed line of the terminal is the answer of the API. */
+function expectParsedAnswer(line: string, answered: unknown) {
+  expect(JSON.parse(line)).toEqual(asJson(answered));
+}
+
+/** Print an issue whose texts try to change what the terminal shows. */
+const verifyTerminalEscaping = Effect.gen(
+  /** Compare the raw line of the CLI with the answer of the API. */
+  function* printHostileIssue() {
+    const { api, servers, reference } = yield* serveIssues();
+
+    servers.github.update({
+      title: hostileText,
+      description: hostileText,
+      comments: [plainComment(7101, hostileText)],
+    });
+
+    yield* invoke(api.server, [...begin, "--issue", reference]);
+
+    const directory = yield* workingDirectory;
+
+    const printed = yield* runIn(api.server, directory, ["source", ...execution]);
+
+    const answered = yield* api.runSource({
+      params: startedExecution,
+    });
+
+    expectEscapedLine(printed.stdout.trimEnd());
+
+    expectHostileQuotes(answered.brief.statements);
+
+    expectParsedAnswer(printed.stdout, answered);
+  },
+);
+
+/** Build the removal command for the execution of the fixture start. */
+function removal(requestId: string, reason: string) {
+  return ["remove-source", ...execution, "--request", requestId, "--reason", reason];
+}
+
+/** The receipt names the execution, the removed content and the time, and no reason. */
+function expectRemovalReceipt(
+  observed: unknown,
+  captured: {
+    /** Name the version that was shown before the removal. */
+    readonly version: string;
+  },
+) {
+  expect(observed).toStrictEqual({
+    runId: start.runId,
+    executionId: start.executionId,
+    contentVersion: captured.version,
+    sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/u),
+    removedAt: expect.any(Number),
+  });
+}
+
+/** Start from the sample issue and remove its captured text through the CLI. */
+const verifyRemovalCommand = Effect.gen(
+  /** Remove once, repeat the command, then ask with another reason. */
+  function* removeThroughCli() {
+    const { api, reference } = yield* serveIssues();
+
+    yield* invoke(api.server, [...begin, "--issue", reference]);
+
+    const captured = yield* api.runSource({
+      params: startedExecution,
+    });
+
+    const command = removal("REQUEST-removal", "The issue held a secret.");
+
+    const removed = yield* invoke(api.server, command);
+
+    yield* invoke(api.server, ["source", ...execution], 4, "missing");
+
+    const repeated = yield* invoke(api.server, command);
+
+    yield* invoke(api.server, removal("REQUEST-removal", "Another reason."), 5, "request");
+
+    expectRemovalReceipt(removed, captured);
+
+    expectPrinted(repeated, removed);
+  },
+);
+
+/** The refused commands removed nothing, so the source shows the captured version. */
+function expectKeptSource(observed: unknown, version: string) {
+  expect(observed).toMatchObject({
+    version,
+  });
+}
+
+/** Send a blank and an overlong reason, then the longest one that is accepted. */
+const verifyRemovalReason = Effect.gen(
+  /** Read the source between the refused commands and the accepted one. */
+  function* judgeReasons() {
+    const { api, reference } = yield* serveIssues();
+
+    yield* invoke(api.server, [...begin, "--issue", reference]);
+
+    const captured = yield* api.runSource({
+      params: startedExecution,
+    });
+
+    for (const reason of ["   ", "r".repeat(501)]) {
+      yield* invoke(api.server, removal("REQUEST-removal", reason), 2, "invalid");
+    }
+
+    const kept = yield* invoke(api.server, ["source", ...execution]);
+
+    const removed = yield* invoke(api.server, removal("REQUEST-removal", "r".repeat(500)));
+
+    expectKeptSource(kept, captured.version);
+
+    expectRemovalReceipt(removed, captured);
   },
 );
 
@@ -1284,6 +1493,36 @@ postgresSuite(
       /** The CLI carries the issue reference on start and reads both issue views. */
       function startAndReadIssue() {
         return check(verifyIssueCommands);
+      },
+      20000,
+    );
+
+    test(
+      "print control characters of an issue as escapes and keep its text in the answer",
+
+      /** The terminal line parses to the answer of the API. */
+      function escapeHostileIssue() {
+        return check(verifyTerminalEscaping);
+      },
+      20000,
+    );
+
+    test(
+      "remove the captured text once and answer a repeat with the same receipt",
+
+      /** The source is then missing, and another reason is a conflict. */
+      function removeCapturedText() {
+        return check(verifyRemovalCommand);
+      },
+      20000,
+    );
+
+    test(
+      "refuse a blank or overlong removal reason and keep the text",
+
+      /** A reason of 500 characters is still accepted afterwards. */
+      function limitRemovalReason() {
+        return check(verifyRemovalReason);
       },
       20000,
     );

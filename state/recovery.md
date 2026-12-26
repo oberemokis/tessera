@@ -85,9 +85,9 @@ and repeat on a new copy from a verified backup.
 
 - Use the [pinned stack](../docs/development.md). This rehearsal covers
   PostgreSQL 18.7 and the [journal migrations](migrations.ts) through
-  `014_browser_checks`. Compare every migration ID and name. On a verified
-  prefix from 001–004 through 001–013, apply `migrate` once to the held copy,
-  verify the sequence through 014 and repeat to check there is no further work.
+  `015_source_bindings`. Compare every migration ID and name. On a verified
+  prefix from 001–004 through 001–014, apply `migrate` once to the held copy,
+  verify the sequence through 015 and repeat to check there is no further work.
   This is a forward-only change: since 005, two operators can reuse a
   request ID. Never edit migration history or roll records back to the old
   uniqueness rule. The [journal test](postgres.test.ts) rehearses restored
@@ -95,7 +95,7 @@ and repeat on a new copy from a verified backup.
   database, keeps the rows and leaves the copy held. Today's migrations build
   these prefixes, not a historical release, so a dump of an old release can
   still differ.
-- The [inspector](restore.ts) requires the full 001–014 sequence, the guided
+- The [inspector](restore.ts) requires the full 001–015 sequence, the guided
   tables, the operation tables that the supplied readers query, DBOS 5.7.0
   schema version 136, `tessera-guided-v1`, application version `v1` and the
   matching `js_superjson` ticket envelope. Missing tables, conflicting inputs,
@@ -112,6 +112,41 @@ and repeat on a new copy from a verified backup.
   extracts files to a fresh directory, not into a live checkout. Files and
   evidence can be inspected elsewhere; moving them does not transfer a
   registration, lease, session or approval. Keep mismatches blocked.
+
+## Repeat the removals of captured texts
+
+A backup from before a [removal](../api/README.md#remove-the-captured-text) brings the
+text back, and the restored copy does not know about it. List the removals in the
+original store, with a time shortly before the dump began:
+
+```sql
+select project_id, run_id, execution_id, removed_by, removal_request,
+  removal_reason, removed_at
+from tessera_run_sources
+where removed_at >= timestamptz '<time before the dump>'
+order by removed_at, project_id, run_id, execution_id;
+```
+
+Run this query after each removal too, and keep the rows in the private inventory. If the
+original store is lost, take the list from there. If neither exists, any restored text may
+be one that was removed. Keep the copy closed until its owner decides.
+
+Repeat the removals before anybody reads a captured issue in the copy:
+
+1. Commit the [hold](#restore-under-a-hold) and keep every client offline.
+2. Apply `migrate` to the held copy. A copy from before 015 has no columns for a removal.
+3. Go through the list from the oldest removal to the newest. For each row call
+   [removeRunSource](postgres-source-removal.ts) from trusted code with the same actor,
+   request ID and reason. The function does not check the hold or a grant, so verify first
+   that the connection leads to the copy. A removal that the copy already holds returns its
+   receipt and changes nothing.
+4. If a call fails with the reason `Absent`, look for the run in the copy. A run that is
+   newer than the backup has no text there. Investigate every other failure.
+5. Run the query on the copy and compare the rows. Only `removed_at` may differ, because it
+   holds the time of the repeat.
+
+The archive itself still holds the text. Delete it as soon as a newer verified backup
+replaces it.
 
 ## Reconcile each invocation
 

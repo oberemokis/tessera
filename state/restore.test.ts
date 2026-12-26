@@ -30,9 +30,12 @@ import { guidedWorkerExit } from "../workflow-fixture.ts";
 
 import { provision } from "../workspace/roots.ts";
 import { beforeClientCommands, migrate } from "./migrations.ts";
+import { savedIssue } from "../memory/repository-issue-fixture.ts";
 import { readArtifact, storeArtifact } from "./postgres-artifacts.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 import { beginGuided, migrateGuided } from "./postgres-guided.ts";
+import { loadRunSource, recordRunSource } from "./postgres-issues.ts";
+import { removeRunSource } from "./postgres-source-removal.ts";
 import { readStatus, repairStatus } from "./postgres-status.ts";
 import { holdRestore } from "./restore-hold.ts";
 import { inspectRestore, type RecoveryPoint } from "./restore.ts";
@@ -1488,6 +1491,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectOriginalArtifactBytes(
@@ -1512,6 +1516,78 @@ postgresSuite(
 
     /** A second migration pass applies no changes. */
     function expectNoFurtherMigrations(observed: unknown, expected: readonly []) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Name the execution of one stored issue source. */
+    function sourceKey(run: string) {
+      return {
+        projectId: owner.projectId,
+        runId: `RUN-${run}`,
+        executionId: `EXEC-${run}`,
+      };
+    }
+
+    /** Store one execution and the captured issue that it started from. */
+    function* insertSource(run: string) {
+      const sql = yield* SqlClient.SqlClient;
+
+      const key = sourceKey(run);
+
+      yield* sql`insert into tessera_runs values(${key.projectId},${key.runId},1)`;
+
+      yield* sql`insert into tessera_executions
+        values(${key.projectId},${key.runId},${key.executionId},'running')`;
+
+      yield* recordRunSource({
+        ...key,
+        actorId: owner.actorId,
+        requestId: `REQUEST-${run}`,
+        profile: "default",
+        source: savedIssue(),
+      });
+    }
+
+    test(
+      "restore a backup made after a removal with the text still removed",
+      /** The other record of the same backup loads unchanged. */
+      async function restoreRemovedSource() {
+        await database().runPromise(migrate);
+
+        await database().runPromise(Effect.fn(insertSource)("a"));
+
+        await database().runPromise(Effect.fn(insertSource)("b"));
+
+        await database().runPromise(
+          removeRunSource({
+            ...sourceKey("a"),
+            actorId: owner.actorId,
+            requestId: "REQUEST-remove-a",
+            reason: "The issue quoted a private address.",
+          }),
+        );
+
+        await restore(backup());
+
+        await expectRemovedSource(database().runPromise(loadRunSource(sourceKey("a"))));
+
+        const kept = await database().runPromise(loadRunSource(sourceKey("b")));
+
+        expectKeptSource(kept.source, savedIssue());
+      },
+      30000,
+    );
+
+    /** The restored record says that its text was removed. */
+    async function expectRemovedSource(observed: Promise<unknown>) {
+      await expect(observed).rejects.toMatchObject({
+        _tag: "RunSourceRefused",
+        reason: "Removed",
+      });
+    }
+
+    /** A record that was not removed keeps its captured text. */
+    function expectKeptSource(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
 

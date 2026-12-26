@@ -150,6 +150,13 @@ const handlers = HttpApiBuilder.group(
             },
           )
           .handle(
+            "removeSource",
+            /** Remove a captured issue text and preserve a conflict with an earlier removal. */
+            function removeRunSource({ payload }) {
+              return operations.removeSource(payload).pipe(Effect.mapError(commandResponse));
+            },
+          )
+          .handle(
             "ciPreview",
             /** Check a workflow start and translate failures into HTTP errors. */
             function previewWorkflowStart({ payload }) {

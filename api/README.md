@@ -196,7 +196,8 @@ Under `/v1/projects/{projectId}` the following `GET` routes expose:
 - `/runs/{runId}/executions/{executionId}/source`: the captured issue of an
   execution with the start that named it, its version, the time of the capture
   and the brief with its quotes. `current` tells whether the host still holds
-  the captured content. An execution without an issue returns 404.
+  the captured content. An execution without an issue returns 404, and so does one
+  whose text was [removed](#remove-the-captured-text).
 
 Both issue routes check the caller's access to the repository on every call, and
 again after the audit row is written. If the access ended by then, the server
@@ -210,9 +211,13 @@ note. GitLab can hide single comments. There `/source` returns 503 once the issu
 has more comments than Tessera reads or became another object, because an unread
 comment may be internal. On GitHub such an issue is shown with `current: false`.
 
+`POST /v1/source-removals` [removes the captured text](#remove-the-captured-text) of
+one execution for good. It has fields and a receipt of its own.
+
 Invalid input returns 400, invalid credentials 401, denied access 403 and
 missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
-has reason `request` for key reuse with changed input, `version` for a
+has reason `request` for key reuse with changed input or for another removal of a
+text that is already removed, `version` for a
 stale ticket, wrong digest or invalid transition, `inputs` for a start whose
 [files](#images-and-documents) are too large together, or `source` for an approval
 that the [issue of the run](#runs-from-an-issue) blocks. A reply to a pending
@@ -247,9 +252,16 @@ is found only when the comments are read, so it blocks `/source` and `approve`, 
 not `resume` or a handoff. The same holds for comments that GitLab may hide and
 Tessera could not read: `/source` and `approve` return 503.
 
-An approval records the content version that it accepts. If the stored issue is
-replaced afterwards, it is no longer the approved one: `/plan`, `/source` and
-`resume` return 503, and the next step for the agent stops.
+An approval records the content version that it accepts and the digest of the stored
+record. If the stored issue is replaced afterwards, even under the same version, it is
+no longer the approved one: `/plan`, `/source` and `resume` return 503, and the next
+step for the agent stops.
+
+Approvals from before schema 015 recorded the version alone. The upgrade gives each of
+them the digest of the record that is stored at that moment, if it has the same version.
+Tessera therefore trusts that nobody replaced the record between such an approval and the
+upgrade. If no stored record has the approved version, the approval keeps no digest and
+its issue is refused like a replaced one. Cancel such a run and start a new one.
 
 A command without access returns 403, and one without an answer from the host
 returns 503. An approval or resumption also returns 503 if the stored issue is
@@ -280,6 +292,59 @@ Known limits:
   route switched off: register no reader for a GitLab installation.
 
 See the [issue tests](../local-issues.test.ts) for complete exchanges.
+
+### Remove the captured text
+
+A captured issue can hold text that must not stay, such as a password or personal data.
+Remove the text of one execution with the [terminal client](#terminal-client):
+
+```sh
+bun api/cli.ts remove-source --project PROJECT-a --run RUN-guided --execution EXEC-one \
+  --request REQUEST-removal --reason 'The issue named a customer'
+```
+
+This cannot be undone. The run, its journal, the identity of the issue, the version and the
+digest of the record stay.
+
+Other clients send `projectId`, `runId`, `executionId`, `requestId` and `reason` to
+`POST /v1/source-removals`. The session supplies the actor. The reason has 1 to 500
+characters and must not be blank. Tessera stores it beside the emptied record and does not
+check it for secrets, so never repeat the removed text there.
+
+`session.allow` must grant `removeSource`, and the guided host must grant to `read` the
+execution. No other grant includes `removeSource`. Without both the answer is 403, whether
+or not the run exists. With both, an unknown run and a run without an issue return 404.
+Tessera asks for both again after it wrote the audit entry. If one has ended by then, the
+text stays and the answer is 403.
+
+The receipt holds `runId`, `executionId`, `contentVersion`, `sourceDigest` and `removedAt`
+in milliseconds since the Unix epoch. Repeat an uncertain request with the same request ID
+and reason to get the same receipt. Any other request after the removal returns 409 with
+the reason `request`.
+
+Afterwards the readers and commands answer like this:
+
+| Reader or command | Answer |
+| --- | --- |
+| `/source` | 404 (`missing`) |
+| `/plan` | The plan with `issue: "withheld"`. The host of the issue is not asked. |
+| `/status` and `/issue-runs` | As before |
+| `approve`, `resume` and a repeated start | 503 (`unavailable`) |
+| `reject`, `pause` and `cancel` | As before |
+| The next step that hands work to the agent | It stops with `Uncertain`. |
+
+A damaged record is not a removed one: `/source` and `/plan` still return 503 for it.
+
+Limits of a removal:
+
+- Tessera removes a text only on request. There is no period after which it does so.
+- A removal does not stop an agent that already works. It stops the next handoff, so cancel
+  the run if it should not go on.
+- The history of the executor, such as an OpenCode session, is out of reach. So are the
+  files of the checkout, the output of a terminal and the issue at its host.
+- Backups are out of reach as well. A restore from before the removal brings the text back
+  until you [repeat the removal](../state/recovery.md#repeat-the-removals-of-captured-texts).
+- PostgreSQL can keep the old row on disk until a vacuum, and longer in archived logs.
 
 ## Images and documents
 
@@ -646,7 +711,16 @@ To start [from an issue](#runs-from-an-issue), add `--issue 'widgets-a#7'` to
 `start`. Quote the value, because a shell can interpret the number sign.
 `issue-runs` takes `--project` and `--issue` and lists the runs of that issue
 that you may read. `source` takes the project, run and execution IDs and prints
-the captured issue with its brief.
+the captured issue with its brief. `remove-source` takes the same IDs, a new
+`--request` and a `--reason`, and [removes that text](#remove-the-captured-text)
+for good. A blank or too long reason is `invalid`.
+
+An issue can contain characters that change what a terminal shows. The client
+prints control characters, marks that change the direction of text, and line and
+paragraph separators as JSON escapes such as `\u202e`, in results, progress and
+errors. Each line still parses to the original value, and letters of every script
+stay as they are. Look-alike letters and other invisible characters are not marked.
+A tool that prints a parsed value, such as `jq -r`, prints the original characters.
 
 `trigger list --project PROJECT-a` prints what the [trigger rules](#triggers)
 decided. `trigger refresh` has them judge one object now, for example after a
@@ -744,7 +818,8 @@ returns `-32700`; the next frame can still be processed.
 - Grant `start` explicitly to request approval for a new run. Supply `taskId`,
   `runId`, `executionId`, `requestId` and optional `profile` and `issue`. The host
   supplies the actor, project and initial version. Approval, run control, both
-  issue routes and [pending decisions](#pending-decisions) stay outside this tool set.
+  issue routes, the [removal of a captured text](#remove-the-captured-text) and
+  [pending decisions](#pending-decisions) stay outside this tool set.
 - `triggerState` reads what the [trigger rules](#triggers) of the session's project
   decided. It takes no arguments.
 - Grant `triggerRefresh` explicitly to have the rules judge one object. Supply
@@ -1476,7 +1551,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 014, guided, harness,
+the [journal](../state/migrations.ts) through 015, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -1542,7 +1617,7 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   prefixes from 001–004 through 001–013 and the full 001–014
+   prefixes from 001–004 through 001–014 and the full 001–015
    sequence. A failed transaction rolls back; a committed upgrade is
    forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and

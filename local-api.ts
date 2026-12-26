@@ -18,6 +18,7 @@ import type {
   CiReceipt,
   CiSelection,
   CiStart,
+  CommandFailure,
   Control,
   Decision,
   Failure,
@@ -26,6 +27,7 @@ import type {
   IssueSelection,
   RunSource,
   Selection,
+  SourceRemoval,
   Start,
   TriggerRefresh,
   TriggerSelection,
@@ -83,12 +85,14 @@ import { scopeFor } from "./state/guided-journal.ts";
 import { disclosure, loadGuided, RecordedDenial } from "./state/postgres-guided.ts";
 import { readArtifact, storeArtifact } from "./state/postgres-artifacts.ts";
 import {
+  type AcceptedContent,
   auditCommandGrant,
   auditInputImport,
   auditRead,
   denyAnswer,
   denyCiStart,
   denyCommand,
+  denySourceRemoval,
   type Previous,
   priorCommand,
   replayOutcome,
@@ -99,7 +103,9 @@ import {
   loadRunSource,
   loadRunStart,
   recordRunSource,
+  type RunSourceRefused,
 } from "./state/postgres-issues.ts";
+import { removeRunSource } from "./state/postgres-source-removal.ts";
 import { checkStartAccess } from "./state/postgres.ts";
 
 export type { ClientSession } from "./local-access.ts";
@@ -579,11 +585,28 @@ function findBrief(session: ClientSession, source: SavedIssue) {
   );
 }
 
-/** Load the captured issue of a run in the form that its plan shows, or nothing without one. */
+/** Withhold an issue whose text was removed on request. A damaged record still fails. */
+function withholdRemoved(
+  error: RunSourceRefused,
+): Effect.Effect<Extract<ShownIssue, string>, RunSourceRefused> {
+  return error.reason === "Removed" ? Effect.succeed("withheld") : Effect.fail(error);
+}
+
+/**
+ * Load the captured issue of a run in the form that its plan shows, or nothing without one. The rest
+ * of a plan does not need the text, so a removed text withholds the issue alone.
+ */
 const loadPlannedIssue = Effect.fn(function* (session: ClientSession, input: Key) {
-  const stored = yield* findRunSource(input).pipe(Effect.mapError(serviceFailure));
+  const stored = yield* findRunSource(input).pipe(
+    Effect.catchTag("RunSourceRefused", withholdRemoved),
+    Effect.mapError(serviceFailure),
+  );
   if (!stored) {
     return undefined;
+  }
+
+  if (stored === "withheld") {
+    return stored;
   }
 
   const { source } = stored;
@@ -597,7 +620,11 @@ const loadPlannedIssue = Effect.fn(function* (session: ClientSession, input: Key
 });
 
 /** The issue of a plan as it may be shown, beside the record that the check of its access needs. */
-type PlannedIssue = NonNullable<Effect.Success<ReturnType<typeof loadPlannedIssue>>>;
+type PlannedIssue = Exclude<
+  NonNullable<Effect.Success<ReturnType<typeof loadPlannedIssue>>>,
+  /** A removed text leaves no record whose access could be checked. */
+  string
+>;
 
 /** Load the committed run and the issue it rests on. The access to the issue is not checked yet. */
 const loadPlan = Effect.fn(function* (session: ClientSession, input: Key) {
@@ -614,9 +641,14 @@ const loadPlan = Effect.fn(function* (session: ClientSession, input: Key) {
 /** A committed run with its captured issue, which is absent if the start named none. */
 type LoadedPlan = Effect.Success<ReturnType<typeof loadPlan>>;
 
-/** Report a run that started without an issue as missing, and hide every other storage failure. */
+/** The run started without an issue, or the text of its issue was removed on request. */
+function hasNoText(reason: unknown) {
+  return reason === "Absent" || reason === "Removed";
+}
+
+/** Report a source without a text as missing, and hide every other storage failure. */
 function sourceFailure(error: ReadError): Failure {
-  return error.reason === "Absent" ? missing : unavailable;
+  return hasNoText(error.reason) ? missing : unavailable;
 }
 
 /** Tell a claim from a question and from background. */
@@ -645,9 +677,12 @@ function briefView({ statements }: SavedIssue, brief: IssueBrief): SourceView["b
 /** The captured issue of an execution together with its start, as the journal holds them. */
 type StoredSource = Effect.Success<ReturnType<typeof loadRunSource>>;
 
-/** Leave out the saved binding, which only a later read of the same target needs. */
+/**
+ * Leave out the saved binding, which only a later read of the same target needs, and the digest of
+ * the stored record, which only an approval needs.
+ */
 function sourceView(
-  { source, ...start }: StoredSource,
+  { source, actorId, requestId, profile }: StoredSource,
   current: boolean,
   brief: IssueBrief,
 ): SourceView {
@@ -656,7 +691,11 @@ function sourceView(
   const { installation, repositoryId } = issueTarget(binding, issue.number);
 
   return {
-    start,
+    start: {
+      actorId,
+      requestId,
+      profile,
+    },
     issue: {
       installation,
       repositoryId,
@@ -764,7 +803,7 @@ function confirmPlannedIssue(session: ClientSession, { view, source }: PlannedIs
   );
 }
 
-/** Release a plan after its audit. A run without an issue asks nobody. */
+/** Release a plan after its audit. A run without an issue or without its text asks nobody. */
 const releasePlan = Effect.fn(function* (
   access: SessionAccess,
   query: Query,
@@ -774,12 +813,108 @@ const releasePlan = Effect.fn(function* (
     return plan(run);
   }
 
+  // The text is removed, so the issue host has no record to confirm.
+  if (issue === "withheld") {
+    return plan(run, issue);
+  }
+
   const confirmation = confirmPlannedIssue(access.session, issue);
 
   // Only a lost read grant refuses the whole plan.
   const shown = yield* confirmAfterAudit(access, query, confirmation);
 
   return plan(run, shown);
+});
+
+/** Record that a session may not remove a captured text, then refuse without naming the run. */
+function refuseRemoval({ session }: SessionAccess): Load<never> {
+  return denySourceRemoval(session).pipe(
+    Effect.mapError(serviceFailure),
+    Effect.andThen(Effect.fail(denied)),
+  );
+}
+
+/** The grant ended during a removal. This failure undoes the removal and its audit entry. */
+class LostRemovalGrant extends Data.TaggedError("LostRemovalGrant") {}
+
+/** Private failure of a removal that changed nothing. */
+type RemovalError = Effect.Error<ReturnType<typeof removeRunSource>>;
+
+/** Report a run without an issue as missing, another request as a conflict and hide the rest. */
+function removalFailure(error: RemovalError): CommandFailure {
+  return error._tag === "RequestConflict" ? conflictFailure("request") : sourceFailure(error);
+}
+
+/**
+ * Remove a captured text inside the transaction of the caller, then ask for the grant again.
+ * @param session Session whose actor removes the text.
+ * @param input Validated request.
+ * @param isPermitted Asks for the grant again, because the audit entry can wait past it.
+ * @returns The receipt. A lost grant fails instead, so that the rollback puts the text back.
+ */
+const removeUnderGrant = Effect.fn(function* (
+  { actorId }: ClientSession,
+  input: typeof SourceRemoval.Type,
+  isPermitted: () => boolean,
+) {
+  const removal = removeRunSource({
+    ...input,
+    actorId,
+  });
+
+  const result = yield* Effect.result(removal);
+
+  // Losing access must hide a failure as well, because it also tells about the run.
+  if (!isPermitted()) {
+    return yield* new LostRemovalGrant();
+  }
+
+  const receipt = yield* Effect.fromResult(result);
+
+  // The store returns plain strings. The request holds the same identifiers in checked form.
+  return {
+    ...receipt,
+    runId: input.runId,
+    executionId: input.executionId,
+  };
+});
+
+/** Remove a captured text under a grant that is current before the lookup and after the audit. */
+const submitRemoval = Effect.fn(function* (
+  access: SessionAccess,
+  input: typeof SourceRemoval.Type,
+) {
+  const sql = yield* SqlClient.SqlClient;
+
+  /** Ask for the grant of the session and the read of the execution now. */
+  function isPermitted() {
+    return access.canRead({
+      operation: "removeSource",
+      input: executionKey(input),
+    });
+  }
+
+  /** Record a lost grant once the rollback is complete, and name every other failure. */
+  function onFailure(
+    error:
+      /** The removal changed nothing. */
+      | RemovalError
+      /** The removal was undone. */
+      | LostRemovalGrant,
+  ): Effect.Effect<never, CommandFailure, SqlClient.SqlClient> {
+    return error._tag === "LostRemovalGrant"
+      ? refuseRemoval(access)
+      : Effect.fail(removalFailure(error));
+  }
+
+  // Whether a run exists must not show in the answer to a caller without the grant.
+  if (!isPermitted()) {
+    return yield* refuseRemoval(access);
+  }
+
+  return yield* sql
+    .withTransaction(removeUnderGrant(access.session, input, isPermitted))
+    .pipe(Effect.catch(onFailure));
 });
 
 /** Name one run of an issue together with the command that started it. */
@@ -952,14 +1087,23 @@ const sourceConflict = {
   conflict: "source",
 } as const;
 
+/** The stored issue of a run, named by the digest of its bytes and not only by its version. */
+type JudgedSource = Pick<
+  StoredSource,
+  /** The captured issue that the host and the review were asked about. */
+  | "source"
+  /** The digest that the store holds and has verified. */
+  | "digest"
+>;
+
 /** What the preparation of a command hands to its transaction and to its release. */
 type Prepared = {
   /** The issue captured for a new run. */
   readonly captured?: SavedIssue;
-  /** The stored issue of a command that was accepted before. */
+  /** The issue to confirm again before the receipt of a new or a repeated command is released. */
   readonly stored?: SavedIssue;
   /** The stored issue that a new approval or resumption was allowed to rely on. */
-  readonly judged?: SavedIssue;
+  readonly judged?: JudgedSource;
   /** The audited conflict that ends the command before its transaction. */
   readonly blocked?: typeof sourceConflict;
 };
@@ -1015,6 +1159,8 @@ const prepareCapture = Effect.fn(function* (access: SessionAccess, input: IssueS
   return (
     captured && {
       captured,
+      // The access can end during the transaction, so the release asks about a new start too.
+      stored: captured,
     }
   );
 });
@@ -1409,20 +1555,21 @@ function isRefusal(error: unknown): error is Blocked {
 
 /**
  * The run holds an issue that the preparation did not judge. A grant can return, the start of the
- * run can commit or its record can change between the preparation and the lock.
+ * run can commit or its record can change between the preparation and the lock. The digest tells,
+ * because another record can carry the same version.
  */
-const lacksJudgement = Effect.fn(function* (input: PlanAction, judged?: SavedIssue) {
+const lacksJudgement = Effect.fn(function* (input: PlanAction, judged?: JudgedSource) {
   if (!reliesOnIssue(input)) {
     return false;
   }
 
   const stored = yield* findRunSource(input);
 
-  return stored !== undefined && stored.source.contentVersion !== judged?.contentVersion;
+  return stored !== undefined && stored.digest !== judged?.digest;
 });
 
 /** Fail a step on an issue that nobody judged, so that the rollback removes the step. */
-const requireJudgement = Effect.fn(function* (input: PlanAction, judged?: SavedIssue) {
+const requireJudgement = Effect.fn(function* (input: PlanAction, judged?: JudgedSource) {
   const unjudged = yield* lacksJudgement(input, judged);
   if (unjudged) {
     return yield* Effect.fail(unavailable);
@@ -1700,7 +1847,7 @@ function deniedReceipt(ticket: Ticket) {
   return {
     ticket,
     denied: true,
-    contentVersion: null,
+    accepted: null,
   };
 }
 
@@ -1732,22 +1879,29 @@ const declined = Effect.fn(function* (access: SessionAccess, input: Command, err
   return deniedReceipt(error.ticket);
 });
 
-/** Name the content that an approval accepts. Every other command accepts none. */
-function acceptedContent(input: Command, { judged }: Prepared) {
+/** Name the record that an approval accepts. Every other command accepts none. */
+function acceptedContent(input: Command, { judged }: Prepared): AcceptedContent | null {
   if (actionOf(input) !== "approve") {
     return null;
   }
 
   // A run without an issue has nothing to judge.
-  return judged?.contentVersion ?? null;
+  if (!judged) {
+    return null;
+  }
+
+  return {
+    contentVersion: judged.source.contentVersion,
+    sourceDigest: judged.digest,
+  };
 }
 
-/** Project only the cursor needed by a successful receipt, beside the content that it accepts. */
-function acceptedReceipt(run: Run, contentVersion: string | null) {
+/** Project only the cursor needed by a successful receipt, beside the record that it accepts. */
+function acceptedReceipt(run: Run, accepted: AcceptedContent | null) {
   return {
     ticket: run.ticket,
     denied: false,
-    contentVersion,
+    accepted,
   };
 }
 
@@ -1855,13 +2009,13 @@ function inspectSource(
 const applyVerdict = Effect.fn(function* (
   access: SessionAccess,
   input: IssueAction,
-  source: SavedIssue,
+  judged: JudgedSource,
   verdict: IssueVerdict,
 ) {
   switch (verdict) {
     case "allow":
       return {
-        judged: source,
+        judged,
       };
     case "denied":
       return yield* refuse(access, input, "forbidden");
@@ -1884,16 +2038,16 @@ const applyVerdict = Effect.fn(function* (
 const judgeAction = Effect.fn(function* (
   access: SessionAccess,
   input: IssueAction,
-  source: SavedIssue,
+  stored: JudgedSource,
 ) {
   const issues = yield* openIssues(access.session);
 
-  const standing = yield* inspectSource(input, issues, source);
+  const standing = yield* inspectSource(input, issues, stored.source);
 
-  return yield* applyVerdict(access, input, source, judgeIssueStep(input.action, standing));
+  return yield* applyVerdict(access, input, stored, judgeIssueStep(input.action, standing));
 });
 
-/** The start of the run named no issue. A damaged record still belongs to one. */
+/** The start of the run named no issue. A damaged or a removed record still belongs to one. */
 function startedWithoutIssue(stored: Result.Result<unknown, ReadError>) {
   return stored._tag === "Failure" && stored.failure.reason === "Absent";
 }
@@ -1918,11 +2072,11 @@ const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAc
     return false;
   }
 
-  const { source } = yield* Effect.fromResult(stored);
+  const record = yield* Effect.fromResult(stored);
 
   return outcome
-    ? yield* prepareRepeat(access, input, source)
-    : yield* judgeAction(access, input, source);
+    ? yield* prepareRepeat(access, input, record.source)
+    : yield* judgeAction(access, input, record);
 });
 
 /** A command that needs an answer about an issue before its transaction. */
@@ -1976,7 +2130,7 @@ function commitCommand(access: SessionAccess, input: Command, prepared: Prepared
 
 /**
  * Prepare and commit one command. Of two equal starts that race, the later one receives the stored
- * receipt, and its own capture is dropped.
+ * receipt. Its own capture is not saved and only serves the check before the release.
  */
 const settle = Effect.fn(function* (access: SessionAccess, input: Command) {
   const prepared: Prepared | false = yield* prepare(access, input);
@@ -1996,10 +2150,10 @@ const settle = Effect.fn(function* (access: SessionAccess, input: Command) {
   );
 });
 
-/** A settled command with the stored issue of a repeated one. */
+/** A settled command with the issue that its release has to confirm. */
 type SettledCommand = NonNullable<Effect.Success<ReturnType<typeof settle>>>;
 
-/** Release a repeated command only while the caller may still read its issue. */
+/** Release a new start or a repeated command only while the caller may still read its issue. */
 const mayDisclose = Effect.fn(function* (
   access: SessionAccess,
   input: Command,
@@ -2295,6 +2449,11 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     return provide(read(access, query, load).pipe(Effect.flatMap(release)));
   }
 
+  /** Remove a captured text for good. It is no read, so it has audit entries of its own. */
+  function removeSource(input: typeof SourceRemoval.Type) {
+    return provide(submitRemoval(access, input));
+  }
+
   /** Check a workflow start at its host without starting it. */
   function ciPreview(input: typeof CiStart.Type) {
     const load = forExecution(access, input, previewWorkflow(session, input));
@@ -2417,6 +2576,7 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     configuration,
     issueRuns,
     runSource,
+    removeSource,
     ciPreview,
     ciStart,
     ciState,

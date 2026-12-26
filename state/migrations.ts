@@ -405,6 +405,44 @@ function* createBrowserCheckTable() {
 
 const browserChecks = Effect.gen(createBrowserCheckTable);
 
+/** Let an approval record the digest of the record that it accepted, and fill in earlier ones. */
+function* bindApprovedRecords() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`alter table tessera_client_commands add column source_digest text`;
+
+  // An earlier approval named only a version, so the present record of that version stands for the
+  // accepted one. Any other approval with a version keeps no digest, and its source is refused.
+  yield* sql`update tessera_client_commands approval set source_digest=captured.source_digest
+    from tessera_run_sources captured
+    where approval.project_id=captured.project_id and approval.run_id=captured.run_id
+    and approval.execution_id=captured.execution_id
+    and approval.command->>'action'='approve' and not approval.denied
+    and approval.content_version=captured.content_version`;
+}
+
+/** Let the captured text of a run be removed while its row says who removed it, when and why. */
+function* allowSourceRemoval() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // The first check keeps a lost text from passing as a removed one.
+  yield* sql`alter table tessera_run_sources
+    alter column source drop not null,
+    add column removed_at timestamptz, add column removed_by text,
+    add column removal_request text, add column removal_reason text,
+    add check((source is null)=(removed_at is not null)),
+    add check(num_nulls(removed_at,removed_by,removal_request,removal_reason) in (0,4))`;
+}
+
+/** Bind approvals to exact records, and make room for the removal of a captured text. */
+function* bindSources() {
+  yield* bindApprovedRecords();
+
+  yield* allowSourceRemoval();
+}
+
+const sourceBindings = Effect.gen(bindSources);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -531,11 +569,22 @@ export const beforeBrowserChecks = run({
   loader: Migrator.fromRecord(withTriggers),
 });
 
+const withBrowserChecks = {
+  ...withTriggers,
+  "014_browser_checks": browserChecks,
+};
+
+/** Restore the last schema without digests of approved sources for upgrade tests. */
+export const beforeSourceBindings = run({
+  table,
+  loader: Migrator.fromRecord(withBrowserChecks),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withTriggers,
-    "014_browser_checks": browserChecks,
+    ...withBrowserChecks,
+    "015_source_bindings": sourceBindings,
   }),
 });

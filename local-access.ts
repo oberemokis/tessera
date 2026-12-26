@@ -159,6 +159,13 @@ type Resource =
         /** The project that receives the file. */
         "projectId"
       >;
+    }
+  /** Remove a captured issue text. The execution also needs a grant from the guided host. */
+  | {
+      /** Remove it for good. No other right includes this one. */
+      operation: "removeSource";
+      /** A single execution in this project. The grant does not depend on the stated reason. */
+      input: Key;
     };
 
 /** A single read whose grant and audit precede the release of its result. */
@@ -178,7 +185,9 @@ export type Query = Exclude<
       /** Check permission to decide about a tool call, which has its own audit entry. */
       | "answerPermission"
       /** Check permission to import a file, which has its own audit entry. */
-      | "importInput";
+      | "importInput"
+      /** Check permission to remove a captured text, which has its own audit entry. */
+      | "removeSource";
   }
 >;
 
@@ -197,7 +206,9 @@ type Disclosure =
           /** Select the answer to a question. */
           | "answerQuestion"
           /** Select the decision about a tool call. */
-          | "answerPermission";
+          | "answerPermission"
+          /** Select the removal of a captured text. */
+          | "removeSource";
       }
     >;
 
@@ -316,6 +327,7 @@ const executionOperations: ReadonlySet<Disclosure["operation"]> = new Set([
   "pending",
   "answerQuestion",
   "answerPermission",
+  "removeSource",
 ]);
 
 /** Only per-execution operations need a second check from the guided host. */

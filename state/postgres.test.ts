@@ -10,11 +10,15 @@ import {
   beforeImports,
   beforeReviewRequests,
   beforeRunSources,
+  beforeSourceBindings,
   beforeTriggers,
   beforeWebhookInbox,
   migrate,
   initialMigration,
 } from "./migrations.ts";
+import { sha256 } from "../digest.ts";
+import { savedIssue } from "../memory/repository-issue-fixture.ts";
+import { recordRunSource } from "./postgres-issues.ts";
 import { startExecution } from "./postgres.ts";
 import { holdRestore, requireDatabase } from "./restore-hold.ts";
 import { allowTestStart, denyTestStart } from "./start-fixture.ts";
@@ -148,6 +152,7 @@ postgresSuite(
       [12, "pending_decisions"],
       [13, "triggers"],
       [14, "browser_checks"],
+      [15, "source_bindings"],
     ];
 
     test.each<RestoredPrefix>([
@@ -228,6 +233,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectOriginalRunVersion(
@@ -289,6 +295,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -502,6 +509,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -541,6 +549,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -598,6 +607,7 @@ postgresSuite(
               [12, "pending_decisions"],
               [13, "triggers"],
               [14, "browser_checks"],
+              [15, "source_bindings"],
             ],
             kept: before,
             added: [
@@ -649,6 +659,7 @@ postgresSuite(
               [12, "pending_decisions"],
               [13, "triggers"],
               [14, "browser_checks"],
+              [15, "source_bindings"],
             ],
             kept: before,
             added: [
@@ -698,6 +709,7 @@ postgresSuite(
             applied: [
               [13, "triggers"],
               [14, "browser_checks"],
+              [15, "source_bindings"],
             ],
             kept: before,
             added: [
@@ -721,7 +733,7 @@ postgresSuite(
 
     test(
       "add the browser checks to a version 13 database and keep its rows",
-      /** The one later migration keeps the stored start, creates an empty table and runs once. */
+      /** The later migrations keep the stored start, create an empty table and run once. */
       async function addBrowserChecks() {
         await database().runPromise(beforeBrowserChecks);
 
@@ -745,7 +757,10 @@ postgresSuite(
             repeated: await database().runPromise(migrate),
           },
           {
-            applied: [[14, "browser_checks"]],
+            applied: [
+              [14, "browser_checks"],
+              [15, "source_bindings"],
+            ],
             kept: before,
             added: [
               {
@@ -758,7 +773,7 @@ postgresSuite(
       },
     );
 
-    /** The upgrade applies one migration once, keeps the start and leaves the table empty. */
+    /** The upgrade applies each migration once, keeps the start and leaves the table empty. */
     function expectBrowserUpgrade(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
@@ -779,6 +794,7 @@ postgresSuite(
           [12, "pending_decisions"],
           [13, "triggers"],
           [14, "browser_checks"],
+          [15, "source_bindings"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -800,6 +816,163 @@ postgresSuite(
 
     /** A start stored before the upgrade gets no feedback receipt. */
     function expectNoFeedbackReceipts(observed: readonly SqlConnection.Row[], expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Describe one stored approval command from before approvals recorded a digest. */
+    type StoredAnswer = {
+      /** Name the run that was answered. */
+      readonly run: string;
+
+      /** Name the request of the answer. */
+      readonly request: string;
+
+      /** Supply the content version that the answer recorded. */
+      readonly version: string | null;
+
+      /** Tell whether the answer was denied. */
+      readonly denied: boolean;
+    };
+
+    /** Store one execution and the captured issue that it started from. */
+    function* insertSourceExecution(run: string, source: ReturnType<typeof savedIssue>) {
+      const sql = yield* SqlClient.SqlClient;
+
+      const projectId = start.projectId;
+
+      const runId = `RUN-${run}`;
+
+      const executionId = `EXEC-${run}`;
+
+      yield* sql`insert into tessera_runs values(${projectId},${runId},1)`;
+
+      yield* sql`insert into tessera_executions
+        values(${projectId},${runId},${executionId},'running')`;
+
+      yield* recordRunSource({
+        projectId,
+        runId,
+        executionId,
+        actorId: start.actorId,
+        requestId: `REQUEST-${run}`,
+        profile: "default",
+        source,
+      });
+    }
+
+    /** Store one approval command with the columns of the previous schema. */
+    function* insertEarlierAnswer({ run, request, version, denied }: StoredAnswer) {
+      const sql = yield* SqlClient.SqlClient;
+
+      const command = JSON.stringify({
+        action: "approve",
+      });
+
+      yield* sql`insert into tessera_client_commands(
+          project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,
+          content_version)
+        values(${start.projectId},'ACTOR-lead',${request},${sha256("synthetic approval")},
+          ${`RUN-${run}`},${`EXEC-${run}`},${command}::jsonb,'{}'::jsonb,${denied},${version})`;
+    }
+
+    test(
+      "give earlier approvals the digest of the record whose version they accepted",
+      /** A denied answer, another version and a missing version leave the digest empty. */
+      async function backfillApprovalDigests() {
+        await database().runPromise(beforeSourceBindings);
+
+        const captured = savedIssue();
+
+        // The version is the same and the stored bytes differ, so each row needs its own digest.
+        const shorter = savedIssue({
+          statements: captured.statements.slice(0, 2),
+        });
+
+        for (const [run, source] of [
+          ["a", captured],
+          ["b", captured],
+          ["c", shorter],
+          ["d", captured],
+        ] as const) {
+          await database().runPromise(Effect.fn(insertSourceExecution)(run, source));
+        }
+
+        const version = captured.contentVersion;
+
+        const answers: readonly StoredAnswer[] = [
+          {
+            run: "a",
+            request: "REQUEST-approve-a",
+            version,
+            denied: false,
+          },
+          {
+            run: "a",
+            request: "REQUEST-denied-a",
+            version,
+            denied: true,
+          },
+          {
+            run: "b",
+            request: "REQUEST-approve-b",
+            version: sha256("another content"),
+            denied: false,
+          },
+          {
+            run: "c",
+            request: "REQUEST-approve-c",
+            version,
+            denied: false,
+          },
+          {
+            run: "d",
+            request: "REQUEST-approve-d",
+            version: null,
+            denied: false,
+          },
+        ];
+
+        for (const answer of answers) {
+          await database().runPromise(Effect.fn(insertEarlierAnswer)(answer));
+        }
+
+        expectLaterMigrations(await database().runPromise(migrate), [[15, "source_bindings"]]);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        expectBackfilledDigests(
+          await database().runPromise(
+            sql`select request_id,source_digest from tessera_client_commands
+              order by request_id collate "C"`,
+          ),
+          [
+            {
+              request_id: "REQUEST-approve-a",
+              source_digest: sha256(JSON.stringify(captured)),
+            },
+            {
+              request_id: "REQUEST-approve-b",
+              source_digest: null,
+            },
+            {
+              request_id: "REQUEST-approve-c",
+              source_digest: sha256(JSON.stringify(shorter)),
+            },
+            {
+              request_id: "REQUEST-approve-d",
+              source_digest: null,
+            },
+            {
+              request_id: "REQUEST-denied-a",
+              source_digest: null,
+            },
+          ],
+        );
+      },
+    );
+
+    /** Only an accepted approval of the present version names the record. */
+    function expectBackfilledDigests(observed: readonly SqlConnection.Row[], expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -981,7 +1154,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 14);
+        expectEveryMigration(await database().runPromise(migrate), 15);
 
         const command = {
           ...start,

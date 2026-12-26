@@ -291,6 +291,53 @@ export const auditInputImport = Effect.fn(function* (
  ${allowed ? "allow" : "forbidden"})`;
 });
 
+/** Name the removal of the captured text of one execution. */
+type SourceRemoval = typeof Key.Encoded & {
+  /** Name who removes the text. */
+  readonly actorId: string;
+
+  /** Name the request key of the removal. */
+  readonly requestId: string;
+};
+
+/**
+ * Record an allowed removal of a captured text. Call it in the transaction that removes the text. The
+ * stated reason is free text that can repeat what was removed, so the entry leaves it out.
+ */
+export const auditSourceRemoval = Effect.fn(function* (removal: SourceRemoval) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, runId, executionId, actorId, requestId } = removal;
+
+  const target = `${runId}:${executionId}`;
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${projectId},${requestId},${actorId},'removeSource',${target},'client-v1','write',
+ 'allowed','allow')`;
+});
+
+/**
+ * Record that a session may not remove a captured text, or lost its grant during the removal. Call it
+ * outside of the transaction that the refusal rolls back. The entry names neither the run nor the
+ * request, so that a guessed run leaves the same trace as a real one.
+ */
+export const denySourceRemoval = Effect.fn(function* (caller: {
+  /** The audit entry belongs to the project of the authenticated caller. */
+  readonly projectId: string;
+  /** The audit entry names the authenticated actor. */
+  readonly actorId: string;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, actorId } = caller;
+
+  const requestId = `REQUEST-${randomUUID()}`;
+
+  yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
+ values(${projectId},${requestId},${actorId},'removeSource','redacted','redacted','write',
+ 'denied','forbidden')`;
+});
+
 /** A journal start has no public receipt, but its original scope still protects the key. */
 export type Previous =
   /** A journal start supplies a reconstructed command and guided status without a ticket. */
@@ -414,14 +461,27 @@ export const priorCommand = Effect.fn(function* (
   return clientRecord(prior, digest, ticket);
 });
 
+/** Name the exact record of an issue that an approval accepts. Neither part is stored alone. */
+export type AcceptedContent = {
+  /** Name the version of the content on the host of the issue. */
+  readonly contentVersion: string;
+
+  /** Name the stored bytes, because another record can carry the same version. */
+  readonly sourceDigest: string;
+};
+
 /** A command outcome pairs an execution ticket with its denial status and the accepted content. */
 type Outcome = {
   /** The ticket identifies the run and execution for the command receipt. */
   ticket: Ticket;
   /** A denial prevents the caller from receiving the stored ticket. */
   denied: boolean;
-  /** An accepted approval names the content version of the issue. Every other command has null. */
-  contentVersion: string | null;
+  /** Name what the command accepts, so that a record replaced later is noticed. */
+  accepted:
+    /** An approval of a run with an issue accepts its stored record. */
+    | AcceptedContent
+    /** Every other command, and an approval without an issue, accepts none. */
+    | null;
 };
 
 /** A conflict signals incompatible request key reuse or a version mismatch. */
@@ -448,12 +508,14 @@ const remember = Effect.fn(function* (input: Identity, digest: string, outcome: 
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, actorId, requestId } = input;
-  const { ticket, denied, contentVersion } = outcome;
+  const { ticket, denied, accepted } = outcome;
 
   yield* sql`insert into tessera_client_commands(
- project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,content_version)
+ project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,
+ content_version,source_digest)
  values(${projectId},${actorId},${requestId},${digest},${ticket.runId},${ticket.executionId},
- ${JSON.stringify(input)}::jsonb,${JSON.stringify(ticket)}::jsonb,${denied},${contentVersion})`;
+ ${JSON.stringify(input)}::jsonb,${JSON.stringify(ticket)}::jsonb,${denied},
+ ${accepted?.contentVersion ?? null},${accepted?.sourceDigest ?? null})`;
 });
 
 /** Database work requires a SQL client and can return a value or fail. */

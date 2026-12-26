@@ -35,6 +35,8 @@ import {
   RunSource,
   RunTarget,
   Selection,
+  SourceRemoval,
+  SourceRemovalReceipt,
   Start,
   Status,
   Target,
@@ -208,6 +210,20 @@ const operations = HttpApiGroup.make("operations").add(
     params: Target,
     /** Return the captured quotes and whether they are still current. */
     success: RunSource,
+  }),
+  /** Remove the captured issue text of one execution for good. */
+  Endpoint.post("removeSource", "/v1/source-removals", {
+    /** Validate the execution, the request identifier and the stated reason. */
+    payload: SourceRemoval,
+    /** Return the record of the removal, including for a repeated request. */
+    success: SourceRemovalReceipt,
+    /** Distinguish another request after the removal from a refused body. */
+    error: [
+      /** Report a text that another request already removed with HTTP 409. */
+      Conflict.pipe(HttpApiSchema.status(409)),
+      /** Report a refused body like every other endpoint with one. */
+      ...bodyErrors,
+    ],
   }),
   /** Check a workflow start without starting it. */
   Endpoint.post("ciPreview", "/v1/ci/preview", {

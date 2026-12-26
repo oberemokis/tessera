@@ -8,6 +8,7 @@ import {
   type RunKey,
 } from "../events/progress.ts";
 import { client, disconnected, failure, invalidInput, progressHeaders } from "./client.ts";
+import { escapeTerminalText } from "./terminal-text.ts";
 
 /** Decode flags before path interpolation or submission with the server's input schemas. */
 export function input<A>(schema: S.ConstraintDecoder<A>, value: unknown) {
@@ -25,7 +26,7 @@ const write = Effect.fn(function* (
 ) {
   const io = yield* Stdio.Stdio;
 
-  const line = JSON.stringify(value) + "\n";
+  const line = escapeTerminalText(JSON.stringify(value)) + "\n";
 
   yield* Stream.run(Stream.succeed(line), io[channel]());
 });

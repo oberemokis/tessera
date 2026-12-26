@@ -210,27 +210,47 @@ digest. `recordRunSource` writes it in the transaction that creates the run, so
 both commit or neither does. [loadRunSource](postgres-issues.ts) refuses a record
 that does not match its digest or its form as `Damaged`.
 
-The migration also adds the column `content_version` to `tessera_client_commands`. An
-accepted approval of a run with an issue stores the version that it judged there, in
-its own transaction. Every other command leaves the column null. `loadRunSource`
-compares the record with that version and refuses another one as `Damaged`, even if
-its digest fits. Without an accepted approval that names a version, for example when a
-host approved the run without the local API, nothing is compared.
+The migration also adds the column `content_version` to `tessera_client_commands`, and
+migration `015_source_bindings` adds `source_digest` beside it. An accepted approval of
+a run with an issue stores the version and the digest of the record that it judged
+there, in its own transaction. Every other command leaves both columns null.
+`loadRunSource` compares the record with both and refuses another one as `Damaged`, even
+if the record fits its own digest. Without an accepted approval that names a version, for
+example when a host approved the run without the local API, nothing is compared.
 
-A source never changes and lives as long as its run. It quotes the issue, which can
-belong to a private repository, so protect it like the other private rows.
+Approvals from before migration 015 named only a version. The migration gives each of
+them the digest of the present record of the same version. If there is no such record,
+`source_digest` stays null, and the source is refused as `Damaged`.
 
-Never delete a row of `tessera_run_sources` while its run exists. If the row of a run
-that named an issue is missing, the source counts as `Damaged` and the run is blocked:
-approval, resumption, `/plan` and `/source` return 503, and the next step for the agent
-stops with `Uncertain`. Rejecting, pausing and cancelling still work. Removing the
-captured text while keeping the run is not supported yet.
+A source quotes the issue, which can belong to a private repository, so protect it like
+the other private rows. It lives as long as its run and changes in one way only: its text
+can be [removed on request](../api/README.md#remove-the-captured-text).
+[removeRunSource](postgres-source-removal.ts) sets `source` to null, fills four columns
+and writes the audit entry in one transaction:
+
+| Column | Content |
+| --- | --- |
+| `removed_at` | The time of the removal. |
+| `removed_by` | The actor who removed the text. |
+| `removal_request` | The request ID, which finds the receipt again. |
+| `removal_reason` | The stated reason. It is free text, and the audit entry does not repeat it. |
+
+The rest of the row stays, including the identity of the issue, `content_version` and
+`source_digest`. The table accepts a row only if all four columns are set and the text is
+null, or if none is set and the text is there. The loaders refuse a removed text as
+`Removed`, never as `Damaged`. The function checks no grant, so its caller must.
+
+Never delete a row of `tessera_run_sources` while its run exists, and never empty one by
+hand. If the row of a run that named an issue is missing, the source counts as `Damaged`
+and the run is blocked: approval, resumption, `/plan` and `/source` return 503, and the
+next step for the agent stops with `Uncertain`. Rejecting, pausing and cancelling still
+work.
 
 A start without an issue has no row either. To tell the two apart, the loaders look for
 the command that started the execution in `tessera_client_commands`. The migration adds
 the index `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 13 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 14 for an upgrade.
 
 ## Review requests
 

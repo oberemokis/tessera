@@ -11,6 +11,7 @@ import {
   beforeImports,
   beforeReviewRequests,
   beforeRunSources,
+  beforeSourceBindings,
   beforeTriggers,
   beforeWebhookInbox,
 } from "../state/migrations.ts";
@@ -315,7 +316,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 14);
+    retained(await db.runPromise(Effect.gen(storedState)), 15);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -358,7 +359,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 14);
+    retained(upgraded, 15);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -509,6 +510,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 13,
       schema: beforeBrowserChecks,
+    },
+    {
+      version: 14,
+      schema: beforeSourceBindings,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

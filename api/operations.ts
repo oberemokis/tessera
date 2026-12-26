@@ -553,6 +553,42 @@ export const RunSource = S.Struct({
   brief: Brief,
 });
 
+/** Bound the stated reason of a removal, which is kept for as long as the run. */
+const maxReasonLength = 500;
+
+/**
+ * Ask to remove the captured issue text of one execution for good. The host supplies the actor. The
+ * reason is stored as it is written, so it must not repeat what the removal takes away.
+ */
+export const SourceRemoval = S.Struct({
+  /** Identify the execution whose captured text is removed. */
+  ...Target.fields,
+
+  /** Identify the request. A repeated request with the same reason returns the first receipt. */
+  requestId,
+
+  /** Say why the text is removed, in 1 to 500 characters that are not all blank. */
+  reason: S.String.check(S.isPattern(/\S/u), S.isMaxLength(maxReasonLength)),
+});
+
+/** Receive the record of a removal. The link between the run and its issue stays. */
+export const SourceRemovalReceipt = S.Struct({
+  /** Receive the run identifier, limited to 128 characters. */
+  runId: Target.fields.runId,
+
+  /** Receive the execution identifier, limited to 128 characters. */
+  executionId: Target.fields.executionId,
+
+  /** Receive the version of the removed content. */
+  contentVersion: captured.contentVersion,
+
+  /** Receive the digest of the removed record, which an approval of the run names. */
+  sourceDigest: digest,
+
+  /** Receive the time of the removal in milliseconds since the Unix epoch. It never changes. */
+  removedAt: S.Int,
+});
+
 /** Name a configured repository with the same limit as every other identifier of a request. */
 const repository = RepositoryAlias.check(limit);
 
@@ -1241,6 +1277,13 @@ export class Operations extends Context.Service<
 
     /** Supply an execution key to read its captured issue. This asks the host of the issue. */
     runSource: Operation<Key, typeof RunSource.Type>;
+
+    /** Remove the captured issue text of an execution for good. A repeat returns the receipt. */
+    removeSource: Operation<
+      typeof SourceRemoval.Type,
+      typeof SourceRemovalReceipt.Type,
+      CommandFailure
+    >;
 
     /** Check a workflow start against its host without starting it. */
     ciPreview: Operation<typeof CiStart.Type, typeof CiPreview.Type>;

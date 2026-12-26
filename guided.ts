@@ -1497,6 +1497,25 @@ const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Wor
   }
 });
 
+/**
+ * Admit the handoff, and ask the current policy when that fails. The failure ends the step before
+ * its own policy check. A withdrawal that nobody saved by then would be forgotten as soon as the
+ * authority returns, and the old approval would count again. An error of the policy check replaces
+ * the first one.
+ */
+const admitHandoffUnderPolicy = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  grant: Work["grant"],
+) {
+  /** Save a withdrawal that happened while the issue could not be confirmed. */
+  function saveWithdrawal() {
+    return currentPolicy(host, run);
+  }
+
+  yield* admitHandoff(host, run, grant).pipe(Effect.tapError(saveWithdrawal));
+});
+
 /** Retire committed work or advance one authorized step at the current cursor. */
 const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ticket: Ticket) {
   const { progress } = run;
@@ -1516,7 +1535,7 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
   }
 
   // Ask before the step is admitted, because the issue host can answer slowly.
-  yield* admitHandoff(host, run, progress.grant);
+  yield* admitHandoffUnderPolicy(host, run, progress.grant);
 
   // Check before allocation: a run without its executor or tool must not gain a worktree.
   const current = yield* admitStep(host, run);

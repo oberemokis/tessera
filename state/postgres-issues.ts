@@ -37,10 +37,14 @@ type RunSource = ExecutionKey &
 
 /** Receive one stored source before it is checked. */
 type SourceRow = typeof RunStart.Encoded & {
-  /** Receive the bytes of the captured issue. The driver does not return a `Buffer`. */
-  readonly source: Uint8Array;
+  /** Receive the captured issue, whose text can be removed on request. */
+  readonly source:
+    /** The bytes as they were stored. The driver does not return a `Buffer`. */
+    | Uint8Array
+    /** The text was removed, and the rest of the row stays. */
+    | null;
 
-  /** Receive the digest that was stored with the bytes. */
+  /** Receive the digest that was stored with the bytes. A removal keeps it. */
   readonly digest: string;
 };
 
@@ -52,9 +56,11 @@ export class RunSourceRefused extends Data.TaggedError("RunSourceRefused")<{
     | "Absent"
     /**
      * The record is missing although the start named an issue, its digest or form is wrong, or the
-     * approval accepted another content.
+     * approval accepted another record.
      */
-    | "Damaged";
+    | "Damaged"
+    /** The text was removed on request. The start, the version and the digest are still stored. */
+    | "Removed";
 }> {}
 
 /** Validate the facts of a start, and reject fields that it does not declare. */
@@ -80,11 +86,22 @@ function damagedSource() {
   });
 }
 
+/** Report a text that was removed on request. */
+function removedSource() {
+  return new RunSourceRefused({
+    reason: "Removed",
+  });
+}
+
 /** Refuse an execution without a stored source: `Damaged` if its start named an issue. */
-const refuseMissingSource = Effect.fn(function* ({ projectId, runId, executionId }: ExecutionKey) {
+export const refuseMissingSource = Effect.fn(function* ({
+  projectId,
+  runId,
+  executionId,
+}: ExecutionKey) {
   const sql = yield* SqlClient.SqlClient;
 
-  // A removed row must not read as "no issue", or the run goes on without a check of its issue.
+  // A deleted row must not read as "no issue", or the run goes on without a check of its issue.
   // Only a start that named an issue has this text field in its stored command.
   const starts = yield* sql`
     select 1 from tessera_client_commands
@@ -100,8 +117,8 @@ const refuseMissingSource = Effect.fn(function* ({ projectId, runId, executionId
 });
 
 /** Detect bytes that are not the recorded ones. */
-function isAltered({ source, digest }: SourceRow) {
-  return sha256(source) !== digest;
+function isAltered(content: Uint8Array, digest: string) {
+  return sha256(content) !== digest;
 }
 
 /**
@@ -149,18 +166,21 @@ export const loadRunStart = Effect.fn(function* ({ projectId, runId, executionId
   return yield* decodeStart(row).pipe(Effect.mapError(damagedSource));
 });
 
-/** Require the content that the accepted approval of an execution names. Without one, any passes. */
+/** Require the record that the accepted approval of an execution names. Without one, any passes. */
 const requireApprovedContent = Effect.fn(function* (
   { projectId, runId, executionId }: ExecutionKey,
   { contentVersion }: SavedIssue,
+  digest: string,
 ) {
   const sql = yield* SqlClient.SqlClient;
 
-  // A missing version differs from nothing in SQL, so an approval without one refuses no source.
+  // An approval without a version accepted no issue, so it refuses no source. One with a version and
+  // no digest does not say which record it accepted, so it refuses every source.
   const others = yield* sql`
     select 1 from tessera_client_commands
     where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}
-    and command->>'action'='approve' and not denied and content_version<>${contentVersion}
+    and command->>'action'='approve' and not denied and content_version is not null
+    and (content_version<>${contentVersion} or source_digest is distinct from ${digest})
     limit 1`;
 
   if (others.length) {
@@ -169,9 +189,10 @@ const requireApprovedContent = Effect.fn(function* (
 });
 
 /**
- * Load the captured issue of an execution together with its start. An execution whose start named no
- * issue fails as `Absent`. A record that is missing although the start named an issue, that does
- * not match its digest or its form, or that is not the approved one fails as `Damaged`.
+ * Load the captured issue of an execution together with its start and the digest of its stored bytes.
+ * An execution whose start named no issue fails as `Absent`, and a text that was removed on request
+ * as `Removed`. A record that is missing although the start named an issue, that does not match its
+ * digest or its form, or that is not the approved one fails as `Damaged`.
  */
 export const loadRunSource = Effect.fn(function* ({ projectId, runId, executionId }: ExecutionKey) {
   const sql = yield* SqlClient.SqlClient;
@@ -189,11 +210,15 @@ export const loadRunSource = Effect.fn(function* ({ projectId, runId, executionI
     });
   }
 
-  if (isAltered(row)) {
-    return yield* damagedSource();
+  const { actorId, requestId, profile, source: content, digest } = row;
+
+  if (content === null) {
+    return yield* removedSource();
   }
 
-  const { actorId, requestId, profile } = row;
+  if (isAltered(content, digest)) {
+    return yield* damagedSource();
+  }
 
   const start = yield* decodeStart({
     actorId,
@@ -201,7 +226,7 @@ export const loadRunSource = Effect.fn(function* ({ projectId, runId, executionI
     profile,
   }).pipe(Effect.mapError(damagedSource));
 
-  const source = yield* decodeSource(Buffer.from(row.source).toString("utf8")).pipe(
+  const source = yield* decodeSource(Buffer.from(content).toString("utf8")).pipe(
     Effect.mapError(damagedSource),
   );
 
@@ -213,11 +238,13 @@ export const loadRunSource = Effect.fn(function* ({ projectId, runId, executionI
       executionId,
     },
     source,
+    digest,
   );
 
   return {
     ...start,
     source,
+    digest,
   };
 });
 

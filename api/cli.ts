@@ -17,6 +17,7 @@ import {
   IssueSelection,
   RunTarget,
   Selection,
+  SourceRemoval,
   Start,
   Target,
   TriggerRefresh,
@@ -307,6 +308,35 @@ const source = Command.make(
       yield* reply(
         api.runSource({
           params,
+        }),
+      );
+    },
+  ),
+);
+
+/** Remove the captured issue text of an execution for good. */
+const removeSource = Command.make(
+  "remove-source",
+  {
+    /** Select the execution whose captured text is removed. */
+    ...execution,
+    /** Reuse this identifier with the same reason when the receipt was lost. */
+    requestId: identity.requestId,
+    /** State why the text is removed. */
+    reason: Flag.String("reason").pipe(
+      Flag.withDescription("Reason in 1 to 500 characters. Do not repeat the removed text."),
+    ),
+  },
+  Effect.fn(
+    /** Validate the request, then remove the text and display the receipt. */
+    function* removeCapturedText(args) {
+      const payload = yield* input(SourceRemoval, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.removeSource({
+          payload,
         }),
       );
     },
@@ -933,6 +963,9 @@ const cli = Command.make("tessera").pipe(
     ),
     inspect("plan").pipe(Command.withDescription("Inspect the frozen plan before deciding.")),
     source.pipe(Command.withDescription("Show the captured issue of an execution.")),
+    removeSource.pipe(
+      Command.withDescription("Remove the captured issue text of an execution for good."),
+    ),
     issueRuns.pipe(Command.withDescription("List the runs that started from an issue.")),
     follow.pipe(Command.withDescription("Stream run progress as JSON Lines.")),
     decide.pipe(Command.withDescription("Approve or reject the exact plan ticket.")),
