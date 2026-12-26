@@ -2437,5 +2437,38 @@
         }
       }
     }
+  },
+  "A-12": {
+    "01": {
+      "title": "Keep an unreviewed release from leaving the machine",
+      "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+      "context": "Checked on 2026-12-26 with Bun 1.5.0, Git 2.55.0 and release-it 21.3.0 on macOS against local bare repositories and a controlled GitHub API. The full check on the implementation passed with 7215 tests, 0 failures and 54 platform tests skipped, with PostgreSQL enabled. No real Tessera release was created. No independent review was held: by decision of the owner of 2026-12-25 a finished function is published without waiting for another review. The live observation with the read-only token of the owner is partial: GitHub reported permissions.push as true for it on 2026-12-24 and again now, and an empty request to create a release was answered with 422, because GitHub checks the content before the permission. So the refusal with 403 was observed only at the controlled API, with the text that GitHub documents. Limits: a hook that pushes to an address of its own is not stopped, and hooks run with the rights of the user as before. A failed creation is attributed to the permission only by the error lines of release-it. A hook that replaces the saved notes with a directory ends the repetition with a system error. If somebody deletes the tag, or a hook rewrites the saved preview, after a part of the publication arrived, neither publish nor cancel leads out of that state, and the documentation describes the comparison by hand. No case reaches the release step with GIT_CONFIG_PARAMETERS set any more, because the command stops before it. A saved preview of an earlier version is not accepted. Windows and Linux were not run here.",
+      "criteria": {
+        "A-12:AC-01": {
+          "result": "pass",
+          "observations": "With another core.hooksPath in GIT_CONFIG_COUNT and in GIT_CONFIG_PARAMETERS the preview stopped, named the hooks directory in effect and the selected one, and changed nothing at the remote. With the variable set only after the preview the publication stopped before any push. The same requests without the variables succeeded. The effective value is compared before every step that runs hooks."
+        },
+        "A-12:AC-02": {
+          "result": "pass",
+          "observations": "A post-commit hook with git push, git push origin and a push to the address of origin ran while the preview was built. Afterwards the remote had the old main and no tag. The same preview was then confirmed and published with the hook still in place."
+        },
+        "A-12:AC-03": {
+          "result": "pass",
+          "observations": "A commit hook and a clean filter that changed CHANGELOG.md and a hook that moved a submodule hidden by its ignore setting were refused before the preview. A release commit that did not match the reviewed entry was refused again before the push. The committed bytes are compared with the previous changelog and the reviewed entry. A hook and a filter without a change were published."
+        },
+        "A-12:AC-04": {
+          "result": "pass",
+          "observations": "A hook replaced the saved notes while the creation of the release failed. The message named the difference and the repetition of the same approval. That repetition restored the approved notes and left one tag and one release with them. The same failure with unchanged notes did not mention them."
+        },
+        "A-12:AC-05": {
+          "result": "pass",
+          "observations": "The creation failed after the push, and main received a later commit. The repetition created only the missing release and returned a notice with the present commit of main and the commit of the release. Another repetition returned the same result, and without later commits there was no notice."
+        },
+        "A-12:AC-06": {
+          "result": "pass",
+          "observations": "Every preview shows the write permission as unproven, because GitHub describes the account and not the token. When the controlled API refused the creation with 403 after the push, the message named the permission Contents: write, and the same approval finished with another token. A creation that failed with status 500 did not name a permission."
+        }
+      }
+    }
   }
 }

@@ -11091,7 +11091,52 @@
       ],
       "review_focus": "Try to publish a changelog, push a commit or run a hook that the preview did not show. Check that every stopped state names a next step that works.",
       "verification_refs": [],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "A-12:AC-01",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Set another hooks directory through both variables before the preview and before the publication, then compare the remote and repeat without the variable.",
+          "artifact": "docs/reports.json#/A-12/01"
+        },
+        {
+          "acceptance_id": "A-12:AC-02",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Push from a post-commit hook in three forms during the preview, list the references of the remote, and publish the same preview.",
+          "artifact": "docs/reports.json#/A-12/01"
+        },
+        {
+          "acceptance_id": "A-12:AC-03",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Change the changelog with a hook and with a filter, move a hidden submodule, and publish a preview whose entry differs from the commit, each beside a harmless hook or filter.",
+          "artifact": "docs/reports.json#/A-12/01"
+        },
+        {
+          "acceptance_id": "A-12:AC-04",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Edit the notes in a hook while the creation fails, then repeat the approval and read the tag, the notes and the release.",
+          "artifact": "docs/reports.json#/A-12/01"
+        },
+        {
+          "acceptance_id": "A-12:AC-05",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Fail the creation, add a commit to main, and repeat the approval twice, with and without the later commit.",
+          "artifact": "docs/reports.json#/A-12/01"
+        },
+        {
+          "acceptance_id": "A-12:AC-06",
+          "revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
+          "result": "pass",
+          "check": "Refuse the creation with 403 and with 500, finish with another token, and read the permissions of the read-only token at GitHub.",
+          "artifact": "docs/reports.json#/A-12/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/A-12/01",
+      "verified_revision": "6849dbe9eb101ace9c35925016c60fbe739476ec",
       "scope": "proposal",
       "area": "A"
     }
