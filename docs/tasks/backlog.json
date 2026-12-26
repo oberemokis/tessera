@@ -10258,6 +10258,9 @@
         "state/postgres-host-operations.test.ts",
         "state/recovery.md",
         "state/postgres.test.ts",
+        "orchestration/host-delivery.ts",
+        "orchestration/publication.ts",
+        "state/postgres-host-attempts.ts",
         "docs/reports.json#/G-21"
       ],
       "acceptance": [
@@ -10335,7 +10338,52 @@
         "docs/specs/security.json#/verification/1",
         "docs/specs/progress.json#/verification/6"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-21:AC-01",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Change only the installation or the settings of the adapter, run and reconcile the write, and count lookups, rows, requests and entries.",
+          "artifact": "docs/reports.json#/G-21/01"
+        },
+        {
+          "acceptance_id": "G-21:AC-02",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Save the source or the destination under another project, let the confirmation accept it, and compare with repositories of the own project.",
+          "artifact": "docs/reports.json#/G-21/01"
+        },
+        {
+          "acceptance_id": "G-21:AC-03",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Ask as another actor, as a caller of another project and without access, with and without a stored operation, and read the audit rows.",
+          "artifact": "docs/reports.json#/G-21/01"
+        },
+        {
+          "acceptance_id": "G-21:AC-04",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Dispatch, settle, repeat and lose the place of attempts, read the entries in order, and reject one entry in the database.",
+          "artifact": "docs/reports.json#/G-21/01"
+        },
+        {
+          "acceptance_id": "G-21:AC-05",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Reserve with a foreign digest for a new and for a stored operation, then use the same approval for the correct write.",
+          "artifact": "docs/reports.json#/G-21/01"
+        },
+        {
+          "acceptance_id": "G-21:AC-06",
+          "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+          "result": "pass",
+          "check": "Restore the prefixes 5 and 6, apply the hold and the migrations twice, and compare the schema and the held rows with a new database.",
+          "artifact": "docs/reports.json#/G-21/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-21/01",
+      "verified_revision": "8f55619c355e23c06b33ea6e29357d412c280229",
       "scope": "proposal",
       "area": "G"
     },

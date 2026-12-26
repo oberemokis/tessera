@@ -2355,5 +2355,38 @@
         }
       }
     }
+  },
+  "G-21": {
+    "01": {
+      "title": "Tie a host write to its installation, saved project and verified caller",
+      "revision": "8f55619c355e23c06b33ea6e29357d412c280229",
+      "context": "Checked on 2026-12-26 with PostgreSQL 18.7 and Bun 1.5.0 on macOS. The writes ran against the controlled host of the tests and a disposable database, the restored prefixes in isolated databases. No real host was asked and no route is enabled. No independent review was held: by decision of the owner of 2026-12-25 a finished function is published without waiting for another review. Limits: a delivery adapter copies its installation and settings from the approved destination, and the comparison with the present registration happens where the saved binding is resolved for each request. A refusal without any confirmed caller stays in the project that the intent names, as unresolved. The attempt number of a stale mark is the one that it would have received, so the accepted attempt has the same number. The prefixes 5 and 6 were built with the published migrations of today and not with a backup of a historical release. Windows and Linux were not run here.",
+      "criteria": {
+        "G-21:AC-01": {
+          "result": "pass",
+          "observations": "An adapter that differed from the approved destination only in its installation, and one that differed only in the fingerprint of its settings, were refused as unapproved. Nothing was looked up, stored or sent, and the audit trail got one entry. The approved installation completed the same write."
+        },
+        "G-21:AC-02": {
+          "result": "pass",
+          "observations": "A source and a destination that were saved under another project were each refused before the reservation, although the alias led to the same repository and the injected confirmation accepted it. No row was stored and no request was sent. The same repositories saved under the project of the write were accepted."
+        },
+        "G-21:AC-03": {
+          "result": "pass",
+          "observations": "Another actor with a valid session, a caller of another project and a caller without any access were refused alike, with and without a stored operation. The entries named the confirmed caller. The entry of a caller of another project went into the caller's own project with a redacted target, and an entry stayed unresolved only if no check had confirmed anybody."
+        },
+        "G-21:AC-04": {
+          "result": "pass",
+          "observations": "Each accepted mark and settlement, each repetition and each stale mark, settlement and confirmation left one entry with the operation ID and the attempt number. An entry that the database rejected took the change of the operation back with it. The entries held no content, revision or identifier of the host."
+        },
+        "G-21:AC-05": {
+          "result": "pass",
+          "observations": "A reservation whose digest did not belong to its intent was refused inside the store with the same answer for a new and for a stored operation. No row stayed, and the approval served the correct write afterwards."
+        },
+        "G-21:AC-06": {
+          "result": "pass",
+          "observations": "Databases at migrations 5 and 6 with held rows were backed up, restored into isolated databases and upgraded by the documented steps. Columns, defaults, constraints and indexes equalled those of a new database, the held rows were unchanged, a second migration applied nothing, and the hold still blocked the copy."
+        }
+      }
+    }
   }
 }
