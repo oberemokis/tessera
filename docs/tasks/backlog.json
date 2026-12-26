@@ -10910,6 +10910,112 @@
       "area": "G"
     },
     {
+      "id": "G-25",
+      "title": "Correct the remaining review findings about approved host writes before a route is enabled",
+      "depends_on": ["G-24"],
+      "role": "implementer",
+      "problem": "Two rounds of four independent security reviews of G-24 found no way to change approved content, to send an uncertain write twice or to get a receipt after the read access had ended. They left one medium and fifteen low findings, some clarifications and two unproven effects open. The approval of a review request names no readers, so a target that becomes public after the approval receives the text without a refusal. A write can leave after its approval has ended, because the access facts are read once more after the last check and without a deadline. A lone carriage return can hide a part of a review text from its approver. A caller that is interrupted after an accepted workflow start loses the ID of the run. Nothing decodes a request at run time, and the preview of a comment names neither the file nor the line. Smaller gaps concern the audit entry of a missing decision, private paths in a comment, the reason after a lost race, a moved address of a push, a repository that is exchanged at the path of the destination after its identity was checked, an operation that stays recorded, the reason of a refused workflow start and two overlapping calls.",
+      "goal": "Refuse a write when its approval, its readers or its address changed before it leaves, show an approver everything that is written, and name the actual reason in the receipt and in the audit trail.",
+      "rationale": "No route is enabled, so no finding has an effect today. Each of them would count from the first enabled route on. The owner decided on 2026-12-26, for the findings of both rounds, to publish G-24 with them open and to enable no route until this task is closed.",
+      "outputs": [
+        "orchestration/host-delivery.ts",
+        "orchestration/host-delivery.test.ts",
+        "orchestration/host-operation.ts",
+        "orchestration/publication.ts",
+        "orchestration/review-request.ts",
+        "orchestration/ci-control.ts",
+        "orchestration/README.md",
+        "policies/review-request.ts",
+        "policies/review-request.test.ts",
+        "policies/host-feedback.ts",
+        "policies/host-feedback.test.ts",
+        "runtime/repository-host.ts",
+        "runtime/repository-host.test.ts",
+        "runtime/review-request.ts",
+        "state/postgres-host-operations.ts",
+        "publication.test.ts",
+        "review-request.test.ts",
+        "host-feedback.test.ts",
+        "ci-control.test.ts",
+        "core/review-request.ts",
+        "docs/git-hosting.md",
+        "orchestration/host-feedback.ts",
+        "core/host-feedback.ts",
+        "workspace/README.md",
+        "docs/reports.json#/G-25"
+      ],
+      "acceptance": [
+        "Approve the opening and the change of a review request, then make the target public. Refuse both without a write and name the changed readers. Send both with unchanged readers as the control.",
+        "Let the access facts answer slowly after the last check, and meanwhile end the approval, withdraw the decision or let 30 seconds pass. Send nothing and store the operation as absent. Send with prompt facts as the control.",
+        "Refuse a review text with a lone carriage return and a comment with a home directory behind a colon or below a volume name with a space. Accept a text with CR LF and a web address that contains a home segment.",
+        "Attempt a write without a decision and read one audit entry with the actor, the action and the alias of the repository. End the read access before the settlement of a lost race and get forbidden instead of stale.",
+        "Move the configured path of the destination between the preparation and the push. Refuse the push without a request to the Git server. Put another repository at the path of the destination between its identity check and a review request, and the same for a comment. Send nothing to it, or name the remaining window in the approved notices and in the conditions for enabling a route.",
+        "Withdraw a decision between the reservation and the mark, and change it during the last checks of a workflow start. The caller learns the reason of the decision and whether an operation is stored. A delay or a failure of the database during these checks has a reason of its own instead of forbidden. Start two overlapping sends of one delivery, once for a push and once for another write, and observe one write with a kept answer.",
+        "Name in the conditions for enabling a route that the caller owns the run of a workflow start, that the source of a push is the repository of the checkout, that both sources of read access use one policy, that arguments of Git are visible to other users of the machine, and that a review request or a comment can start workflows and other automation. The preview of a publication states which checks it leaves out. The comments on a withheld decision name the project, the repository and the account instead of an installation.",
+        "Interrupt the caller, and separately stop the process, while the run of an accepted workflow start is read. The operation keeps the ID of the run, and nothing is sent twice.",
+        "Pass a review change with an unknown field and a comment with an unknown kind of update as undecoded data. Refuse both before a payload exists. The preview of a comment names its file, side and line. Refuse a path with an invisible character, and leave out a page address with a line break."
+      ],
+      "acceptance_ids": [
+        "G-25:AC-01",
+        "G-25:AC-02",
+        "G-25:AC-03",
+        "G-25:AC-04",
+        "G-25:AC-05",
+        "G-25:AC-06",
+        "G-25:AC-07",
+        "G-25:AC-08",
+        "G-25:AC-09"
+      ],
+      "external_inputs": [
+        "Disposable PostgreSQL containers and the controlled Git and API servers of G-24 with synthetic accounts and repositories."
+      ],
+      "facts": [
+        {
+          "kind": "observation",
+          "statement": "Only a comment compares the readers of its target with the approved ones. The approved bytes and the preview of a review request do not contain them.",
+          "source_ref": "runtime/review-request.ts"
+        },
+        {
+          "kind": "observation",
+          "statement": "The connection of a write asks for the access facts after the last approval check, and this step has no deadline.",
+          "source_ref": "runtime/repository-host.ts"
+        },
+        {
+          "kind": "requirement",
+          "statement": "Authorize each operation against current policy at the execution boundary, including retries. Reject routes that cannot enforce mandatory controls across all available tools. A required approval cannot override a denial.",
+          "source_ref": "docs/specs/security.json#/requirements/enforcement"
+        }
+      ],
+      "assumptions": [
+        "The last approval check can move into the write of the connection, directly before its only request."
+      ],
+      "unknowns": [
+        {
+          "question": "Does an open review request from a fork let the maintainers of the target push to the source branch?",
+          "blocks": "Naming this effect in the approval or refusing it.",
+          "resolution": "Read maintainer_can_modify of an open review request on an approved test repository. A closed one from this code, whose branch was removed, showed false."
+        }
+      ],
+      "constraints": [
+        "Keep the reasons, the receipts and the order of the checks of G-24 for every other case. Enable no route.",
+        "Run bun run check with PostgreSQL and publish observations by criterion."
+      ],
+      "non_goals": [
+        "A live GitLab route, a check of the content for secrets and an enabled product route."
+      ],
+      "context_refs": [
+        "orchestration/host-delivery.ts",
+        "runtime/repository-host.ts",
+        "policies/review-request.ts",
+        "policies/host-feedback.ts"
+      ],
+      "review_focus": "Try to let a write leave after its approval, its readers or its address changed, and to hide a part of a text from its approver.",
+      "verification_refs": ["docs/specs/security.json#/verification/1"],
+      "evidence": [],
+      "scope": "proposal",
+      "area": "G"
+    },
+    {
       "id": "E-13",
       "title": "Harden restricted stages before a production route uses them",
       "depends_on": ["E-09"],

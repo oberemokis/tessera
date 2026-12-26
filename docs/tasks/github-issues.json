@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "279aa1749ac5776e3de4f245122bb85bdcd75cfff22041df248813921dba29fe",
+  "contract_sha256": "63a65ce082fe7d87bc44b8ae57f37db39f17a8120d36902e0f72bfb30d98f0b7",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1523,6 +1523,28 @@
       "parent_id": null,
       "acceptance_ids": ["G-24:AC-01", "G-24:AC-02", "G-24:AC-03", "G-24:AC-04", "G-24:AC-05"],
       "source_depends_on": ["G-10", "G-11", "G-12", "G-14"]
+    },
+    {
+      "id": "G-25",
+      "title": "Correct the remaining review findings about approved host writes before a route is enabled",
+      "area": "G",
+      "scope": "proposal",
+      "depends_on": ["G-24"],
+      "number": 106,
+      "url": "https://github.com/oberemokis/tessera/issues/106",
+      "parent_id": null,
+      "acceptance_ids": [
+        "G-25:AC-01",
+        "G-25:AC-02",
+        "G-25:AC-03",
+        "G-25:AC-04",
+        "G-25:AC-05",
+        "G-25:AC-06",
+        "G-25:AC-07",
+        "G-25:AC-08",
+        "G-25:AC-09"
+      ],
+      "source_depends_on": ["G-24"]
     },
     {
       "id": "E-13",
