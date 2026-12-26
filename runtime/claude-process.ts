@@ -5,7 +5,7 @@ import { type FileHandle, open, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
-import { type Duration, Effect } from "effect";
+import { type Duration, Effect, Schedule } from "effect";
 import { hasNodeCode } from "../node-error.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
@@ -76,6 +76,12 @@ const listDeadline = 10_000;
 
 /** Wait this long between two searches for an interrupted child. */
 const searchPause = "100 millis";
+
+/** Wait this long before another look at a started child that does not show its arguments yet. */
+const lookPause = "50 millis";
+
+/** Limit these further looks. Together they take a few seconds. */
+const lookLimit = 40;
 
 /** Report that the runtime cannot do this, without the cause, which can quote a path. */
 function unavailable() {
@@ -482,23 +488,58 @@ export function findChild(
   return searchChild(child, isSaved);
 }
 
+/** Tell whether a process of this account still runs. */
+function isRunning(pid: number) {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    // The process has ended, or its ID already belongs to somebody else.
+    return false;
+  }
+}
+
+/** Search a started child until it shows its arguments or ends. */
+function searchStarted(
+  spec: ChildSpec,
+  started: number,
+): Effect.Effect<ChildSearch, RuntimeFailure> {
+  /** Accept only the process that the launcher reported. */
+  function isStarted({ pid }: ChildIdentity) {
+    return pid === started;
+  }
+
+  /** Detect a running child without its arguments. macOS lists a starting script as `(env)`. */
+  function isHidden(found: ChildSearch) {
+    return found === "gone" && isRunning(started);
+  }
+
+  /** Refuse to call a child ended that still runs after the last look. */
+  function judgeLastLook(found: ChildSearch) {
+    return isHidden(found) ? Effect.fail(uncertain()) : Effect.succeed(found);
+  }
+
+  return searchChild(spec, isStarted).pipe(
+    Effect.repeat({
+      while: isHidden,
+      times: lookLimit,
+      schedule: Schedule.spaced(lookPause),
+    }),
+    Effect.flatMap(judgeLastLook),
+  );
+}
+
 /**
  * Start the child of a session once. It goes on when this process or its terminal ends.
  * @param spec The child. `savePrompt` has to run before.
  * @returns The identity, or `"gone"` if the child ended before it could be read. `Unavailable`
- * means that no child was started. `UnknownOutcome` means that one may exist, also from an earlier
- * start, whose event file blocks this one.
+ * means that no child was started. `UnknownOutcome` means that one may exist: this one, if its
+ * process could not be recognized, or one of an earlier start, whose event file blocks this one.
  */
 export function startChild(spec: ChildSpec): Effect.Effect<ChildSearch, RuntimeFailure> {
   /** Read the identity of the started process. */
   function identify(started: number) {
-    /** Accept only the process that the launcher reported. */
-    function isStarted({ pid }: ChildIdentity) {
-      return pid === started;
-    }
-
     // The child exists by now, so an unreadable list must not look like a refused start.
-    return searchChild(spec, isStarted).pipe(Effect.mapError(uncertain));
+    return searchStarted(spec, started).pipe(Effect.mapError(uncertain));
   }
 
   return launchChild(spec).pipe(Effect.flatMap(identify));

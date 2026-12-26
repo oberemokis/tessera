@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inspect } from "node:util";
-import { Effect } from "effect";
+import { Effect, Result } from "effect";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { readEnding } from "./claude-events.ts";
 import { type ClaudeBehavior, type ClaudeStart, claudeInstallation } from "./claude-fixture.ts";
@@ -977,6 +977,101 @@ test.each(listRows)(
       found: unreadable,
     });
   },
+);
+
+/** Hide the arguments in the first list only. The directory can be made once. */
+const firstList = "mkdir first-list 2> /dev/null";
+
+/** Hide the arguments in every list. */
+const everyList = "true";
+
+/** Tell that a child may run although its start was not confirmed. */
+const unknownStart = new RuntimeFailure({
+  reason: "UnknownOutcome",
+});
+
+/**
+ * Put a `ps` first in `PATH` that prints the child as `(env)`, as macOS does during its start.
+ * The shell condition selects the lists in which it does so.
+ */
+function hideArguments({ executable }: Installation, { session }: ChildSpec, condition: string) {
+  const programs = join(dirname(executable), "programs");
+
+  // Two numbers and 24 characters of the start time stand before the command.
+  const hiding = `s/^\\( *[0-9]* *[0-9]* .\\{24\\}\\) .*${session}$/\\1 (env)/`;
+
+  const commands = [
+    "#!/bin/sh",
+    `cd '${programs}' || exit 1`,
+    `if ${condition}; then /bin/ps "$@" | sed '${hiding}'; else exec /bin/ps "$@"; fi`,
+    "",
+  ];
+
+  mkdirSync(programs);
+
+  writeFileSync(join(programs, "ps"), commands.join("\n"), {
+    mode: 0o700,
+  });
+
+  vi.stubEnv("PATH", `${programs}:${process.env.PATH ?? ""}`);
+}
+
+/** Start a held child whose arguments are hidden, then list it with the real program. */
+async function startHidden(condition: string) {
+  const installation = installed({
+    holds: true,
+  });
+
+  const spec = childSpec(installation);
+
+  await Effect.runPromise(savePrompt(spec));
+
+  hideArguments(installation, spec, condition);
+
+  try {
+    const started = await Effect.runPromise(Effect.result(startChild(spec)));
+
+    return {
+      started,
+      spec,
+    };
+  } finally {
+    // The later search and the cleanup need the real program again.
+    vi.unstubAllEnvs();
+  }
+}
+
+test(
+  "waits for the arguments of a child that the first list hides",
+
+  /** The system lists a script without its arguments until its interpreter runs. */
+  async function awaitsArguments() {
+    const { started, spec } = await startHidden(firstList);
+
+    await awaitFirstEvent(spec);
+
+    const listed = await Effect.runPromise(findChild(spec));
+
+    expect(listed).not.toBe("gone");
+    expect(started).toEqual(Result.succeed(listed));
+  },
+);
+
+test(
+  "does not call a running child ended while every list hides its arguments",
+
+  /** The real list proves that the child runs all the time. */
+  async function admitsHiddenChild() {
+    const { started, spec } = await startHidden(everyList);
+
+    await awaitFirstEvent(spec);
+
+    const listed = await Effect.runPromise(findChild(spec));
+
+    expect(listed).not.toBe("gone");
+    expect(started).toEqual(Result.fail(unknownStart));
+  },
+  15_000,
 );
 
 test(
