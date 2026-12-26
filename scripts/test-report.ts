@@ -189,6 +189,94 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "Desktop decides a passing check like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a failing assertion like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a missing marker like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a lost target like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a replaced page like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a switched active page like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a moved top page like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a lost answer like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a foreign cookie like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop decides a detached host like any other",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop gives no pass when the decoy comes forward before the picture",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop gives no pass when the decoy comes forward during the picture",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop gives no pass when another session is shown before the picture",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop gives no pass when another session is shown during the picture",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop browser tools: the whole way Desktop pass completes the run",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop browser tools: the whole way Desktop failure fails the run",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop keeps the check on its site after a link to another origin",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop keeps the check on its site after a redirect to another origin",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop keeps the check on its site after a download",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop keeps the cookie of another desktop profile away from the check",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop browser tools: a stopped client Desktop client that stops after the first action repeats nothing and cleans up",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
+    "Desktop browser tools: availability Desktop that has ended refuses the launch before any record and is named unavailable",
+    "TESSERA_TEST_DESKTOP with the path of an installed OpenCode Desktop",
+  ],
+  [
     "standalone run run the task on the installed Claude Code",
     "TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
   ],

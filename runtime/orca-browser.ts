@@ -1,9 +1,7 @@
-import { constants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { Data, Effect, Result, Schema as S } from "effect";
 import type { Element } from "../core/browser.ts";
-import { sha256 } from "../digest.ts";
+import { claimPicture } from "./browser-picture.ts";
 import {
   BrowserFailure,
   type BrowserAdapter,
@@ -14,7 +12,6 @@ import {
   type PageState,
   type PageTarget,
 } from "./browser.ts";
-import { isOutsideRoot, type OutputClaim } from "./native-output.ts";
 import { readSnapshot } from "./orca-snapshot.ts";
 import type { OrcaCommand } from "./orca-work.ts";
 
@@ -689,108 +686,6 @@ function actOnPage(
   );
 }
 
-/** Accept pictures of at most 5 MiB, in bytes. The output reader has the same limit. */
-const pictureLimit = 5 * 1024 * 1024;
-
-/** Refuse a picture without its path and the message of the system. */
-function refusedPicture() {
-  return failure("refused");
-}
-
-/** Open a picture for reading. */
-function openPicture(path: string) {
-  /** Fail on a link, and return at once from a pipe that has no writer. */
-  function openWithoutFollowing() {
-    return open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  }
-
-  return Effect.tryPromise({
-    try: openWithoutFollowing,
-    catch: refusedPicture,
-  });
-}
-
-/** Close a picture. A failure refuses it, so that a leaked descriptor is noticed. */
-function closePicture(file: FileHandle) {
-  /** Release the descriptor. */
-  function closeDescriptor() {
-    return file.close();
-  }
-
-  return Effect.tryPromise({
-    try: closeDescriptor,
-    catch: refusedPicture,
-  });
-}
-
-/** Require a regular file within the limit, before any of its bytes is read. */
-function requirePictureSize(file: FileHandle): Effect.Effect<void, BrowserFailure> {
-  /** Ask the descriptor, because the path can name another file by now. */
-  function inspect() {
-    return file.stat();
-  }
-
-  return Effect.gen(
-    /** Refuse a directory, a pipe and a file that is too large. */
-    function* inspectAndJudge() {
-      const status = yield* Effect.tryPromise({
-        try: inspect,
-        catch: refusedPicture,
-      });
-
-      const isReadable = status.isFile() && status.size <= pictureLimit;
-
-      if (!isReadable) {
-        yield* refusedPicture();
-      }
-    },
-  );
-}
-
-/** Read an open picture and describe it for the output reader, which checks it again. */
-function claimOpened(file: FileHandle, name: string): Effect.Effect<OutputClaim, BrowserFailure> {
-  /** Read the whole file. */
-  function readBytes() {
-    return file.readFile();
-  }
-
-  return Effect.gen(
-    /** Take the size from the bytes, so that it always fits the digest. */
-    function* measureAndHash() {
-      yield* requirePictureSize(file);
-
-      const bytes = yield* Effect.tryPromise({
-        try: readBytes,
-        catch: refusedPicture,
-      });
-
-      const claim: OutputClaim = {
-        path: name,
-        size: bytes.byteLength,
-        digest: sha256(bytes),
-        type: "image/png",
-      };
-
-      return claim;
-    },
-  );
-}
-
-/** Claim the picture with this name directly below the capture root. */
-function claimPicture(root: string, name: string): Effect.Effect<OutputClaim, BrowserFailure> {
-  // The last segment of a path can still be empty or `..`.
-  if (isOutsideRoot(root, name)) {
-    return Effect.fail(refusedPicture());
-  }
-
-  /** Describe the picture while its descriptor is open. */
-  function claimNamed(file: FileHandle) {
-    return claimOpened(file, name);
-  }
-
-  return Effect.acquireUseRelease(openPicture(join(root, name)), claimNamed, closePicture);
-}
-
 /** Take a picture and claim its file. */
 function capturePage(
   commands: Commands,
@@ -804,6 +699,7 @@ function capturePage(
 
       const { result } = yield* commands.takeScreenshot(page).pipe(Effect.mapError(lostReading));
 
+      // The last segment of a path can still be empty or `..`, which the claim refuses.
       const claim = yield* claimPicture(captureRoot, basename(result.path));
 
       const picture: PageCapture = {

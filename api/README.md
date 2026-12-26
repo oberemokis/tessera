@@ -1280,9 +1280,9 @@ assertion was ambiguous. With the reasons `candidate` and `gate` the check is
 | `isolation` | The browser cannot guarantee an isolated profile. |
 | `lost` | The page or its browser is gone. |
 | `stale` | The browser, the profile or the page is not the saved one, or a step did not find exactly one element. |
-| `moved` | The page left its address. |
+| `moved` | The page left its address or was loaded again. Orca [cannot tell](../runtime/README.md#what-each-adapter-can-prove) a new load at the same address. |
 | `unfocused` | The page did not have the focus that the picture needs. |
-| `refused` | The browser refused an operation, or the picture was not accepted. |
+| `refused` | The browser refused an operation, the page was [too long to describe](../runtime/README.md#limits-of-opencode-desktop), or the picture was not accepted. |
 | `uncertain` | The answer to the opening or to an action was lost, or the process that ran the check ended. Nobody knows what took effect. |
 | `marker` | The marker is missing or appears more than once. |
 | `profile` | A foreign cookie proved that the profile is shared. |

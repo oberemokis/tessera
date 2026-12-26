@@ -1,5 +1,6 @@
 import { Result, Schema as S } from "effect";
 import type { Element } from "../core/browser.ts";
+import { toElements, type SnapshotNode } from "./snapshot-tree.ts";
 
 /** What Orca says about one element that it gave a handle. */
 export type SnapshotRef = Pick<
@@ -12,24 +13,6 @@ export type SnapshotRef = Pick<
 
 /** The handles that Orca lists beside the text. */
 type SnapshotRefs = Readonly<Record<string, SnapshotRef>>;
-
-/** One node of the text with everything below it. */
-type SnapshotNode = {
-  /** Supply the role as Orca prints it. */
-  readonly role: string;
-
-  /** Supply the accessible name, or an empty text without one. */
-  readonly name: string;
-
-  /** Supply the handle, or an empty text without one. */
-  readonly ref: string;
-
-  /** Hold the raw value. Lines that are no node extend it. */
-  value: string;
-
-  /** Hold the nodes one level below, in their order. */
-  readonly children: SnapshotNode[];
-};
 
 /** A node with its place in the text. */
 type NodeLine = {
@@ -48,15 +31,6 @@ const nodeForm = /^((?: {2})*)- ([\w-]+)(?: ("(?:[^"\\]|\\.)*"))?(?: \[([^\]]*)\
 
 /** Match the handle, which is always the last attribute. */
 const handleForm = /(?:^|, )ref=([^, ]+)$/u;
-
-/** List the roles that have a value in place of a text. */
-const fieldRoles: ReadonlySet<string> = new Set(["textbox", "searchbox", "spinbutton", "combobox"]);
-
-/** List the roles whose name is a piece of the rendered text. */
-const textRoles: ReadonlySet<string> = new Set(["StaticText", "LineBreak"]);
-
-/** Name the role of the sign before a list item. It is no part of any text. */
-const markerRole = "ListMarker";
 
 /** Read a name, and refuse one that is no JSON text. */
 const decodeName = S.decodeUnknownResult(S.fromJsonString(S.String));
@@ -108,7 +82,8 @@ function createCollector(refs: SnapshotRefs) {
       return false;
     }
 
-    last.value += `\n${line}`;
+    // Every node of Orca has a value, so the empty text only satisfies the shared type.
+    last.value = `${last.value ?? ""}\n${line}`;
 
     return true;
   }
@@ -171,51 +146,10 @@ function readNodes(text: string, refs: SnapshotRefs): readonly SnapshotNode[] | 
   return nodes;
 }
 
-/** Read what a node adds to the text of the nodes above it. */
-function contributionOf(node: SnapshotNode): string {
-  if (textRoles.has(node.role)) {
-    return node.name;
-  }
-
-  const addsNothing = node.role === markerRole || fieldRoles.has(node.role);
-
-  return addsNothing ? "" : textOf(node);
-}
-
-/** Read the rendered text of a node that is no field. */
-function textOf({ name, ref, children }: SnapshotNode): string {
-  if (children.length > 0) {
-    return children.map(contributionOf).join("");
-  }
-
+/** Read the rendered text of a node without children. */
+function textOfChildless({ name, ref }: SnapshotNode) {
   // Orca leaves out a text that equals the name, but only a node with a handle shows its name.
   return ref === "" ? "" : name;
-}
-
-/** The node is an element and not only a piece of a text. */
-function isElement({ role }: SnapshotNode) {
-  return role !== markerRole && !textRoles.has(role);
-}
-
-/** Describe a node by its value if it is a field, and by its text otherwise. */
-function toElement(node: SnapshotNode): Element {
-  const { role, name, ref, value } = node;
-
-  if (fieldRoles.has(role)) {
-    return {
-      role,
-      name,
-      ref,
-      value,
-    };
-  }
-
-  return {
-    role,
-    name,
-    ref,
-    text: textOf(node),
-  };
 }
 
 /**
@@ -236,5 +170,5 @@ export function readSnapshot(
 
   const nodes = readNodes(text, refs);
 
-  return nodes === null ? null : nodes.filter(isElement).map(toElement);
+  return nodes === null ? null : toElements(nodes, textOfChildless);
 }

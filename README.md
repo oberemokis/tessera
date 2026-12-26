@@ -33,10 +33,11 @@ TESSERA_TEST_POSTGRES=1 bun run check
 
 CI fails when a test is skipped without an accepted reason. The
 [list of accepted skips](scripts/test-report.ts) names each test and what it needs: an
-Orca executable (`TESSERA_TEST_ORCA`), an installed Claude Code with a login
-(`TESSERA_TEST_CLAUDE`), a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`),
-macOS (`TESSERA_TEST_SANDBOX=1`) or Windows. Each run summary lists the skipped tests
-with the test counts.
+Orca executable (`TESSERA_TEST_ORCA`), an installed OpenCode Desktop on macOS
+(`TESSERA_TEST_DESKTOP`), an installed Claude Code with a login (`TESSERA_TEST_CLAUDE`),
+a local `node:24-alpine` image (`TESSERA_TEST_CONTAINER=1`), macOS
+(`TESSERA_TEST_SANDBOX=1`) or Windows. Each run summary lists the skipped tests with the
+test counts.
 
 ## Git hooks
 

@@ -1,14 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { createServer } from "node:http";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Effect, Result, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { orca, temporary } from "./api/orca-fixture.ts";
-import type { BrowserCheck, Element } from "./core/browser.ts";
 import { sha256 } from "./digest.ts";
 import { startHarness } from "./harness.ts";
 import {
@@ -31,24 +28,23 @@ import {
   twoStepCheck,
 } from "./local-browser-fixture.ts";
 import { checkDefinition, isBrowserReady, unavailableTools } from "./local-browser.ts";
-import {
-  browserCases,
-  demo,
-  demoSite,
-  type CaseFaults,
-  type Moment,
-  type NamedCall,
-} from "./runtime/browser-fixture.ts";
+import { browserCases, demo, demoSite } from "./runtime/browser-fixture.ts";
 import { openGate } from "./runtime/browser-gate.ts";
-import {
-  BrowserFailure,
-  runCheck,
-  type BrowserAdapter,
-  type PageTarget,
-} from "./runtime/browser.ts";
+import { runCheck, type BrowserAdapter, type PageTarget } from "./runtime/browser.ts";
 import { orcaBrowser } from "./runtime/orca-browser.ts";
 import { readSnapshot } from "./runtime/orca-snapshot.ts";
 import { orcaCommand, type OrcaAnswer, type OrcaCommand } from "./runtime/orca-work.ts";
+import {
+  cookieCheck,
+  demoTraces,
+  faultyBrowser,
+  filesIn,
+  leavingCases,
+  leavingCheck,
+  openCanary,
+  shownBy,
+  untouchedDemo,
+} from "./runtime/real-browser-fixture.ts";
 import { readArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
 import { fixtureGit } from "./workspace/git-fixture.ts";
@@ -180,77 +176,6 @@ const disposableRepository = Effect.gen(function* createRepository() {
   return root;
 });
 
-/** Run a site on another loopback port that gives every visitor a cookie. */
-const openCanary = Effect.gen(function* startCanary() {
-  let requests = 0;
-
-  const server = createServer(
-    /** Count the request and set the cookie. */
-    function giveCookie(_request, response) {
-      requests += 1;
-
-      response.setHeader("set-cookie", "canary=1; Path=/");
-
-      response.end("canary");
-    },
-  );
-
-  /** Listen on a free port. */
-  async function listen() {
-    server.listen(0, "127.0.0.1");
-
-    await once(server, "listening");
-
-    const address = server.address();
-
-    const hasPort = typeof address === "object" && address !== null;
-
-    if (!hasPort) {
-      throw Error("The canary site has no TCP port");
-    }
-
-    return address.port;
-  }
-
-  /** Drop the connections and free the port. */
-  function close() {
-    return Effect.sync(
-      /** Close the server. */
-      function closeServer() {
-        server.close();
-
-        server.closeAllConnections();
-      },
-    );
-  }
-
-  const port = yield* Effect.acquireRelease(Effect.promise(listen), close);
-
-  /** Read the count as it is now. */
-  function received() {
-    return requests;
-  }
-
-  return {
-    port,
-    received,
-  };
-});
-
-/** A change to the real browser that waits for its moment. */
-type Plan = {
-  /** Supply the moment to wait for. */
-  readonly moment: Moment;
-
-  /** Make the change. */
-  readonly change: Effect.Effect<void>;
-};
-
-/** Both names mean the same call. */
-function isSameCall(left: NamedCall, right: NamedCall) {
-  return left.call === right.call && left.nth === right.nth;
-}
-
 /** Split the page of a target into its profile and its Orca page. */
 function partsOf({ page }: PageTarget) {
   const [profile = "", tab = ""] = page.split("/");
@@ -373,15 +298,7 @@ function plantCookie({ runtime, first, canary, gateName }: Scene, profile: strin
 function faultyOrca(scene: Scene) {
   const { runtime, first, second, decoy, captureRoot } = scene;
 
-  const calls: NamedCall["call"][] = [];
-
-  const plans: Plan[] = [];
-
-  const losses: NamedCall[] = [];
-
   const sent: (readonly string[])[] = [];
-
-  let own: PageTarget | undefined;
 
   let sharesCookie = false;
 
@@ -428,61 +345,45 @@ function faultyOrca(scene: Scene) {
     captureRoot,
   });
 
-  /** Read the page of the check, or fail a case that opened none. */
-  function ownPage() {
-    if (own === undefined) {
-      throw Error("This fault needs an open page of a check");
-    }
-
-    return own;
-  }
-
   /** Run a command about the page of the check in its worktree. */
-  function onOwnPage(...args: string[]) {
-    const { tab } = partsOf(ownPage());
+  function onPage(page: PageTarget, ...args: string[]) {
+    const { tab } = partsOf(page);
 
-    return mustSucceed(
-      runtime.command(done, ...args, "--page", tab, "--worktree", `path:${first}`),
+    const command = runtime.command(done, ...args, "--page", tab, "--worktree", `path:${first}`);
+
+    return Effect.asVoid(mustSucceed(command));
+  }
+
+  /** Close the page as its user would. */
+  function close(page: PageTarget) {
+    return onPage(page, "tab", "close");
+  }
+
+  /** Close the page and open the same address in the same profile. */
+  function replace(page: PageTarget) {
+    const { profile } = partsOf(page);
+
+    const create = runtime.command(
+      done,
+      "tab",
+      "create",
+      "--url",
+      page.address,
+      "--worktree",
+      `path:${first}`,
+      "--profile",
+      profile,
     );
+
+    return Effect.andThen(close(page), Effect.asVoid(mustSucceed(create)));
   }
 
-  /** Let a change wait for its moment. */
-  function plan(moment: Moment, change: Effect.Effect<void>) {
-    plans.push({
-      moment,
-      change,
-    });
+  /** Reload the page, or send it to an address. */
+  function move(page: PageTarget, address: string | undefined) {
+    const args = address === undefined ? ["reload"] : ["goto", "--url", address];
+
+    return onPage(page, ...args);
   }
-
-  const close = Effect.suspend(
-    /** Close the page as its user would. */
-    function closeOwnPage() {
-      return Effect.asVoid(onOwnPage("tab", "close"));
-    },
-  );
-
-  const replace = Effect.suspend(
-    /** Close the page and open the same address in the same profile. */
-    function replaceOwnPage() {
-      const { address } = ownPage();
-
-      const { profile } = partsOf(ownPage());
-
-      const create = runtime.command(
-        done,
-        "tab",
-        "create",
-        "--url",
-        address,
-        "--worktree",
-        `path:${first}`,
-        "--profile",
-        profile,
-      );
-
-      return Effect.andThen(close, Effect.asVoid(mustSucceed(create)));
-    },
-  );
 
   const activate = Effect.asVoid(
     mustSucceed(
@@ -499,168 +400,25 @@ function faultyOrca(scene: Scene) {
     ),
   );
 
-  const faults: CaseFaults = {
-    /** Lose the answer of a later call. */
-    loseAnswer: function lose(call) {
-      losses.push(call);
-    },
-
-    /** Close the page at the moment. */
-    closePage: function planClose(moment) {
-      plan(moment, close);
-    },
-
-    /** Replace the page at the moment. */
-    replacePage: function planReplacement(moment) {
-      plan(moment, replace);
-    },
-
-    /** Reload the top document, or send it to an address. */
-    moveTop: function planMove(moment, address) {
-      const move = Effect.suspend(
-        /** Find the page at the moment of the fault. */
-        function moveOwnPage() {
-          const args = address === undefined ? ["reload"] : ["goto", "--url", address];
-
-          return Effect.asVoid(onOwnPage(...args));
-        },
-      );
-
-      plan(moment, move);
-    },
-
-    /** Activate the decoy at the moment. */
-    switchActive: function planSwitch(moment) {
-      plan(moment, activate);
-    },
-
-    /** Share a cookie with the profile that the next `open` creates. */
-    foreignCookie: function planCookie() {
+  const share = Effect.sync(
+    /** Let the next new profile receive the cookie, because it does not exist yet. */
+    function shareCookie() {
       sharesCookie = true;
     },
+  );
 
-    /** Stop Orca at the moment. */
-    detach: function planDetach(moment) {
-      plan(moment, runtime.shutdown);
-    },
-  };
-
-  /** Run one call between its two moments. A lost answer comes after the effect. */
-  function perform<A>(call: NamedCall["call"], work: Effect.Effect<A, BrowserFailure>) {
-    return Effect.gen(
-      /** Count the call when it runs. */
-      function* runCall() {
-        calls.push(call);
-
-        const made: NamedCall = {
-          call,
-          nth: calls.filter(
-            /** Keep the calls of this operation. */
-            function isSameOperation(earlier) {
-              return earlier === call;
-            },
-          ).length,
-        };
-
-        /** Make every change that waits for this side of the call. */
-        function reach(when: Moment["when"]) {
-          const due = plans.filter(
-            /** The change waits for this call and this side. */
-            function isDue({ moment }) {
-              return moment.when === when && isSameCall(moment, made);
-            },
-          );
-
-          return Effect.forEach(
-            due,
-            /** Make one change. */
-            function strike({ change }) {
-              return change;
-            },
-          );
-        }
-
-        yield* reach("before");
-
-        const answer = yield* work;
-
-        yield* reach("after");
-
-        const isLost = losses.some(
-          /** The loss is meant for this call. */
-          function isMeant(loss) {
-            return isSameCall(loss, made);
-          },
-        );
-
-        if (isLost) {
-          return yield* new BrowserFailure({
-            reason: "uncertain",
-          });
-        }
-
-        return answer;
-      },
-    );
-  }
-
-  const adapter: BrowserAdapter = {
-    capabilities: real.capabilities,
-    captureNeeds: real.captureNeeds,
-    identify: perform("identify", real.identify),
-
-    /** Note the page of the check. */
-    open: function openAndNote(operationId, address) {
-      return perform(
-        "open",
-        Effect.tap(
-          real.open(operationId, address),
-          /** Keep the target for the faults and the assertions. */
-          function note(target) {
-            own = target;
-
-            return Effect.void;
-          },
-        ),
-      );
-    },
-
-    /** Read the state between the moments. */
-    state: function readState(target) {
-      return perform("state", real.state(target));
-    },
-
-    /** Read the page between the moments. */
-    read: function readPage(target) {
-      return perform("read", real.read(target));
-    },
-
-    /** Act between the moments. */
-    act: function actOnPage(target, ref, step) {
-      return perform("act", real.act(target, ref, step));
-    },
-
-    /** Capture between the moments. */
-    capture: function capturePage(target) {
-      return perform("capture", real.capture(target));
-    },
-
-    /** Search between the moments. */
-    find: function findPage(intent) {
-      return perform("find", real.find(intent));
-    },
-
-    /** Close between the moments. */
-    close: function closePage(target) {
-      return perform("close", real.close(target));
-    },
-  };
+  const browser = faultyBrowser(real, {
+    closePage: close,
+    replacePage: replace,
+    movePage: move,
+    activateDecoy: activate,
+    shareCookie: share,
+    detach: runtime.shutdown,
+  });
 
   return {
-    adapter,
-    faults,
+    ...browser,
     sent,
-    ownPage,
   };
 }
 
@@ -714,18 +472,6 @@ function elementsOf({ runtime }: Scene, root: string, page: string) {
   );
 }
 
-/** Read what an element with this name shows. */
-function shownBy(elements: readonly Element[], wanted: string) {
-  const element = elements.find(
-    /** The element has the name. */
-    function isWanted({ name }) {
-      return name === wanted;
-    },
-  );
-
-  return element?.value ?? element?.text;
-}
-
 /** Expect both pages of somebody else, and nothing done to the decoy. */
 function expectForeignPagesUntouched(scene: Scene) {
   return Effect.gen(
@@ -739,15 +485,7 @@ function expectForeignPagesUntouched(scene: Scene) {
 
       expect(ownTabs).toContain(scene.unrelated);
       expect(otherTabs).toContain(scene.decoy);
-      expect({
-        presses: shownBy(elements, demo.presses.name),
-        note: shownBy(elements, demo.field.name),
-        echo: shownBy(elements, demo.echo.name),
-      }).toStrictEqual({
-        presses: "0",
-        note: "",
-        echo: "",
-      });
+      expect(demoTraces(elements)).toStrictEqual(untouchedDemo);
     },
   );
 }
@@ -940,51 +678,7 @@ function clicksIn(sent: readonly (readonly string[])[]) {
   ).length;
 }
 
-/** Click one link, then ask for text that only the page before the click shows. */
-function leavingCheck(link: BrowserCheck["marker"]): BrowserCheck {
-  return {
-    path: "/",
-    marker: demo.marker,
-    steps: [
-      {
-        action: "click",
-        target: link,
-      },
-    ],
-    assertions: [
-      {
-        id: "not-pressed",
-        kind: "text",
-        target: demo.presses,
-        equals: "0",
-      },
-    ],
-    capture: false,
-  };
-}
-
-/** List the files of a directory, which may be missing. */
-function filesIn(directory: string) {
-  return existsSync(directory) ? readdirSync(directory) : [];
-}
-
-test.runIf(live).each([
-  {
-    name: "a link to another origin",
-    link: demo.outsideLink,
-    refusals: 0,
-  },
-  {
-    name: "a redirect to another origin",
-    link: demo.redirectLink,
-    refusals: 1,
-  },
-  {
-    name: "a download",
-    link: demo.downloadLink,
-    refusals: 1,
-  },
-])(
+test.runIf(live).each(leavingCases)(
   "Orca keeps the check on its site after $name",
   patient,
 
@@ -1039,22 +733,6 @@ test.runIf(live).each([
     await Effect.runPromise(Effect.scoped(scenario));
   },
 );
-
-/** Look at the cookies of the candidate and take no action. */
-const cookieCheck: BrowserCheck = {
-  path: "/cookie",
-  marker: demo.marker,
-  steps: [],
-  assertions: [
-    {
-      id: "no-cookie",
-      kind: "text",
-      target: demo.cookies,
-      equals: "none",
-    },
-  ],
-  capture: false,
-};
 
 test.runIf(live)(
   "Orca keeps the cookie of another isolated profile away from the check",

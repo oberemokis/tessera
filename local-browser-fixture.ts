@@ -133,6 +133,8 @@ export type ToolOptions = {
   readonly wrap?: (adapter: BrowserAdapter) => BrowserAdapter;
   /** Decide each import. */
   readonly permit?: ImportPermit;
+  /** Read the pictures of a host that keeps them in another way than Orca. */
+  readonly outputs?: typeof orcaOutputs.implementation;
   /** Replace the reading of the candidate. */
   readonly candidate?: Effect.Effect<typeof candidate>;
   /** Run when the site is asked for, before it is served. */
@@ -159,6 +161,7 @@ export function openTools<Browser extends HostedBrowser>(
       name = plainName,
       wrap,
       permit = permitAll,
+      outputs = orcaOutputs.implementation,
       beforeServe = Effect.void,
       candidate: readCandidate = Effect.succeed(candidate),
     } = options;
@@ -172,7 +175,7 @@ export function openTools<Browser extends HostedBrowser>(
         candidate: readCandidate,
         serve: Effect.andThen(beforeServe, demoSite()),
       },
-      outputs: orcaOutputs.implementation,
+      outputs,
       ownerId: owner.actorId,
       permit,
       retentionSeconds: 3600,
