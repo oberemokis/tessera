@@ -897,7 +897,7 @@ function replyOf(
 function pushAdapter(call: PushCall): HostAdapter {
   const { publication, delivery } = call;
 
-  const { apiRoot, principalId } = publication.plan.intent.destination;
+  const { apiRoot, principalId, binding } = publication.plan.intent.destination;
 
   /** Keep the reason of a failure, unless a check has named one before. */
   function keepReason(failure: ContactFailure) {
@@ -935,6 +935,10 @@ function pushAdapter(call: PushCall): HostAdapter {
 
   return {
     action: publishAction,
+    // Copying the saved values is sound, because every read and write of a delivery goes through
+    // `recallBinding`, which refuses another registration or changed settings.
+    installation: binding.adapter,
+    settings: binding.settings,
     apiRoot,
     principalId,
     idempotencyMs: null,

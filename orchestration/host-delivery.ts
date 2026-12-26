@@ -296,7 +296,7 @@ function observingPart(write: HostWrite<string>): Omit<
 > {
   const { action, destination } = write.intent;
 
-  const { apiRoot, principalId } = destination;
+  const { apiRoot, principalId, binding } = destination;
 
   /** List the present effects. The list never proves that a write had none. */
   function observe({ operationId }: HostAttempt) {
@@ -305,6 +305,10 @@ function observingPart(write: HostWrite<string>): Omit<
 
   return {
     action,
+    // Copying the saved values is sound, because every read and write of a delivery goes through
+    // `recallBinding`, which refuses another registration or changed settings.
+    installation: binding.adapter,
+    settings: binding.settings,
     apiRoot,
     principalId,
     idempotencyMs: null,

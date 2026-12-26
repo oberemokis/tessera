@@ -9,9 +9,13 @@ const refUpdate = "ref.update";
 /** Name the write that adds a comment without any condition. */
 const commentCreate = "comment.create";
 
-/** Name the host and the account that an adapter serves. */
+/** Name the installation, the host and the account that an adapter serves. */
 type Account = Pick<
   HostAdapter,
+  /** Name the installation. */
+  | "installation"
+  /** Supply the fingerprint of its registration. */
+  | "settings"
   /** Name the API address. */
   | "apiRoot"
   /** Identify the account at that host. */
@@ -20,7 +24,7 @@ type Account = Pick<
 
 /** Choose the account and the guarantees of the host. */
 export type ControlledHostOptions = {
-  /** Supply the address and the account that both adapters serve. */
+  /** Supply the installation, the address and the account that both adapters serve. */
   readonly account: Account;
 
   /** Supply the host's current time in milliseconds. The test decides when it advances. */
@@ -365,7 +369,7 @@ function loseReply(act: Act) {
 /** Build the adapter for one kind of write over the shared ledger. */
 function adapterFor(
   host: Host,
-  { apiRoot, principalId }: Account,
+  { installation, settings, apiRoot, principalId }: Account,
   action: string,
   idempotencyMs: HostAdapter["idempotencyMs"],
 ): HostAdapter {
@@ -410,6 +414,8 @@ function adapterFor(
 
   return {
     action,
+    installation,
+    settings,
     apiRoot,
     principalId,
     idempotencyMs,

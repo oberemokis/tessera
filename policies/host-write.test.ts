@@ -8,6 +8,7 @@ import {
   hostInputDigest,
   mayDispatch,
   readsOriginal,
+  savedInProject,
   type ReadAuthority,
   type RouteTarget,
 } from "./host-write.ts";
@@ -718,6 +719,62 @@ it(
     expectRepositories(boundRepositories(shared), [shared.destination, shared.destination]);
   },
 );
+
+it(
+  "accept repositories that were saved under the project of the write",
+  /** The source and the destination both name that project. */
+  function acceptOwnProject() {
+    const saved = boundRepositories(intent);
+
+    expectSavedInProject(savedInProject(intent.projectId, saved), true);
+  },
+);
+
+it.each<[string, object]>([
+  [
+    "source",
+    {
+      source: {
+        ...source,
+        projectId: "PROJECT-b",
+      },
+    },
+  ],
+  [
+    "destination",
+    {
+      destination: {
+        ...destination,
+        projectId: "PROJECT-b",
+      },
+    },
+  ],
+])(
+  "refuse a %s that was saved under another project",
+  /** The unchanged repositories pass, and the one saved project refuses them. */
+  function refuseOtherSavedProject(_name, change) {
+    const own = boundRepositories(intent);
+
+    const moved = boundRepositories(intentWith(change));
+
+    expectSavedInProject(savedInProject(intent.projectId, own), true);
+
+    expectSavedInProject(savedInProject(intent.projectId, moved), false);
+  },
+);
+
+it(
+  "accept an empty list, which names no other project",
+  /** The rule speaks about every listed repository only. */
+  function acceptEmptyList() {
+    expectSavedInProject(savedInProject(intent.projectId, []), true);
+  },
+);
+
+/** The repositories belong to the project of the write exactly as stated. */
+function expectSavedInProject(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
 
 /** The decision for exactly the project, the repository and the account of the destination. */
 const enabledTarget: RouteTarget = {

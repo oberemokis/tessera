@@ -11,9 +11,14 @@ import {
   type Ticket,
 } from "../core/host-operation.ts";
 import type { RepositoryBinding } from "../core/repository.ts";
-import { AccessDenied } from "../policies/access.ts";
 import { type Approval, decodeApproval } from "../policies/approval.ts";
-import type { HostAuthority, HostChecks } from "../policies/host-write.ts";
+import {
+  type ExpectedCaller,
+  type HostAuthority,
+  type HostChecks,
+  hostInputDigest,
+  ReadDenied,
+} from "../policies/host-write.ts";
 import { migrate } from "./migrations.ts";
 import { decideApproval } from "./postgres-approvals.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
@@ -26,12 +31,13 @@ import {
   settleOperation,
 } from "./postgres-host-operations.ts";
 
-// The store receives the digest, so these tests do not depend on the policy that computes it.
-const inputDigest = "a".repeat(64);
-
-const changedDigest = "b".repeat(64);
-
 const minute = 60_000;
+
+/** Name an actor who works in another project than the write. */
+const foreignCaller: ExpectedCaller = {
+  actorId: "ACTOR-other",
+  projectId: "PROJECT-b",
+};
 
 const receipt = {
   effectId: "effect-1",
@@ -111,7 +117,7 @@ function scopeFor(key: string, changes: object = {}) {
         target: "widgets",
         candidate: "rev-new",
         policy: "policy-1",
-        inputDigest,
+        inputDigest: hostInputDigest(intentFor(key)),
         expiresAt: Date.UTC(2099, 0, 1),
         ...changes,
       },
@@ -262,7 +268,7 @@ function recordedRow({ intent, scope, grant }: HostAuthority) {
     approval_id: scope.approvalId,
     operation_id: grant,
     intent,
-    input_digest: inputDigest,
+    input_digest: hostInputDigest(intent),
     state: "recorded",
     fence: 0,
     first_dispatched_at: null,
@@ -413,14 +419,20 @@ postgresSuite(
       terms: object = {},
       changes: object = {},
     ): Promise<HostAuthority> {
-      const scope = scopeFor(key, terms);
+      const intent = intentFor(key, changes);
+
+      // The terms name the digest of this intent, unless a case replaces it.
+      const scope = scopeFor(key, {
+        inputDigest: hostInputDigest(intent),
+        ...terms,
+      });
 
       await decide("request", scope);
 
       const decision = await decide("approve", scope);
 
       return {
-        intent: intentFor(key, changes),
+        intent,
         scope,
         grant: requireGrant(decision.operationId),
       };
@@ -429,7 +441,7 @@ postgresSuite(
     /** Reserve the command under current authority. */
     function reserve(
       command: HostAuthority,
-      digest = inputDigest,
+      digest = hostInputDigest(command.intent),
       write = writeFor(command.scope),
     ) {
       return database().runPromise(reserveOperation(command, digest, write));
@@ -634,7 +646,7 @@ postgresSuite(
           }),
         };
 
-        const conflict = await reserve(changed, changedDigest);
+        const conflict = await reserve(changed);
 
         expectValue(conflictRepositories(conflict), [namesOf(source), namesOf(destination)]);
 
@@ -697,9 +709,126 @@ postgresSuite(
 
         expectValue(await reserve(command), ticket);
 
-        const conflict = await reserve(command, changedDigest);
+        const changed = {
+          ...command,
+          intent: intentFor("first", {
+            source: destination,
+            locator: "refs/heads/other",
+          }),
+        };
+
+        const conflict = await reserve(changed);
 
         expectValue(conflictRepositories(conflict), [namesOf(destination), namesOf(destination)]);
+      },
+    );
+
+    /** Compute the digest of another write of the same request key. */
+    function foreignDigest(key: string) {
+      return hostInputDigest(
+        intentFor(key, {
+          locator: "refs/heads/other",
+        }),
+      );
+    }
+
+    /** Name the terms that the caller presents together with the foreign digest. */
+    function presentForeignTerms(command: HostAuthority, digest: string): HostAuthority {
+      return {
+        ...command,
+        scope: {
+          ...command.scope,
+          inputDigest: digest,
+        },
+      };
+    }
+
+    test(
+      "a foreign digest is refused by the store, keeps no row and leaves the approval usable",
+      /** The presented terms name the same digest, so the terms alone would accept it. */
+      async function refuseForeignDigest() {
+        const command = await approve("first");
+
+        const digest = foreignDigest("first");
+
+        await expectDenied(reserve(presentForeignTerms(command, digest), digest), "approval");
+
+        expectValue(await operations(), []);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "ACTOR-owner",
+            event: "write",
+            result: "denied",
+            reason: "approval",
+          },
+        ]);
+
+        // The grant is not checked, so no later check of the approval is recorded.
+        expectValue(await retries("first"), []);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        expectValue(await reserve(command), recordedTicket(command));
+
+        expectValue(await operations(), [recordedRow(command)]);
+      },
+    );
+
+    test(
+      "an approval given for a foreign digest stores no row",
+      /** The stored approval names the digest too, so only the store can notice it. */
+      async function refuseApprovedForeignDigest() {
+        const digest = foreignDigest("first");
+
+        const command = await approve("first", {
+          inputDigest: digest,
+        });
+
+        await expectDenied(reserve(command, digest), "approval");
+
+        expectValue(await operations(), []);
+
+        expectValue(await approvalStatus("first"), [
+          {
+            status: "consumed",
+          },
+        ]);
+
+        const own = await approve("second");
+
+        expectValue(await reserve(own), recordedTicket(own));
+      },
+    );
+
+    test(
+      "a foreign digest for a stored operation is refused and names no conflict",
+      /** The answer is the one without an operation, and the owner still replays. */
+      async function refuseForeignDigestOfStoredKey() {
+        const { command, ticket } = await reserved("first");
+
+        const before = await operations();
+
+        const digest = foreignDigest("first");
+
+        await expectDenied(reserve(presentForeignTerms(command, digest), digest), "approval");
+
+        expectValue(await operations(), before);
+
+        expectValue(await hostRefusals("first"), [
+          {
+            actor_id: "ACTOR-owner",
+            event: "write",
+            result: "denied",
+            reason: "approval",
+          },
+        ]);
+
+        expectValue(await reserve(command), ticket);
       },
     );
 
@@ -755,6 +884,7 @@ postgresSuite(
           scope: {
             ...command.scope,
             requestId: second.intent.requestId,
+            inputDigest: hostInputDigest(second.intent),
           },
         };
 
@@ -848,7 +978,7 @@ postgresSuite(
 
         const { command, write } = await end(approved);
 
-        await expectDenied(reserve(command, inputDigest, write), "approval");
+        await expectDenied(reserve(command, hostInputDigest(command.intent), write), "approval");
 
         expectValue(await operations(), [recordedRow(control.command)]);
 
@@ -1130,11 +1260,7 @@ postgresSuite(
       async function refuseMarkWithoutRead() {
         const { command, ticket } = await reserved("first");
 
-        const unreadable = Effect.fail(
-          new AccessDenied({
-            reason: "grant",
-          }),
-        );
+        const unreadable = unreadableBy(null);
 
         const refused = mark(ticket, command, null, writeFor(command.scope), unreadable);
 
@@ -1277,6 +1403,9 @@ postgresSuite(
           },
         ]);
 
+        // The entry of the refusal is the only one, because the attempt was not decided.
+        expectValue(await attemptRows(), []);
+
         expectValue(await mark(ticket, command), {
           ...ticket,
           fence: 1,
@@ -1366,11 +1495,7 @@ postgresSuite(
 
         const stored = await operations();
 
-        const unreadable = Effect.fail(
-          new AccessDenied({
-            reason: "grant",
-          }),
-        );
+        const unreadable = unreadableBy(null);
 
         const refused = await confirm(ticket, command, writeFor(command.scope), unreadable);
 
@@ -1431,6 +1556,11 @@ postgresSuite(
           },
         ]);
 
+        // The entry of the refusal is the only one, because the place was not lost.
+        expectValue(await attemptRows(), [
+          attemptRow(command, "dispatch", "accepted", "attempt 1"),
+        ]);
+
         expectValue(await confirm(ticket, command), true);
       },
     );
@@ -1439,6 +1569,9 @@ postgresSuite(
     type OutdatedTicket = {
       /** Name the case in the title. */
       readonly name: string;
+
+      /** Name the number that the audit entry records. */
+      readonly attempt: number;
 
       /** Bring a fresh operation to the point where the ticket is outdated. */
       readonly outdate: () => Promise<{
@@ -1488,31 +1621,37 @@ postgresSuite(
     test.each<OutdatedTicket>([
       {
         name: "from before the mark",
+        attempt: 0,
         outdate: keepUnmarked,
       },
       {
         name: "that a second mark replaced",
+        attempt: 1,
         outdate: keepReplaced,
       },
       {
         name: "after a settlement",
+        attempt: 2,
         outdate: keepSettled,
       },
     ])(
-      "a confirmation of a ticket $name is refused without an audit entry",
-      /** A stale ticket or another state is no decision about the authority. */
-      async function refuseOutdatedConfirmation({ outdate }) {
+      "a confirmation of a ticket $name is refused with one confirm entry",
+      /** The entry records the lost place and says nothing about the authority. */
+      async function refuseOutdatedConfirmation({ attempt, outdate }) {
         const { command, ticket } = await outdate();
 
         const stored = await operations();
 
-        const trail = await auditTrail("first");
+        const trail = await safeTrail("first");
 
         expectValue(await confirm(ticket, command), false);
 
         expectValue(await operations(), stored);
 
-        expectValue(await auditTrail("first"), trail);
+        expectValue(await safeTrail("first"), [
+          ...trail,
+          attemptRow(command, "confirm", "denied", `stale attempt ${attempt}`),
+        ]);
 
         expectValue(await approvalStatus("first"), [
           {
@@ -1699,7 +1838,7 @@ postgresSuite(
     async function prepareReservation() {
       const command = await approve("first");
 
-      return reserveOperation(command, inputDigest, writeFor(command.scope));
+      return reserveOperation(command, hostInputDigest(command.intent), writeFor(command.scope));
     }
 
     /** Prepare the mark of a recorded operation. */
@@ -1775,7 +1914,7 @@ postgresSuite(
 
     test.each<HostDenialEvent>(["write", "result"])(
       "auditHostDenial writes each reason of the event %s with safe fields only",
-      /** A forbidden caller stays unnamed, since no read check confirms that identity. */
+      /** An unconfirmed caller stays unnamed, and only a forbidden refusal uses a caller. */
       async function auditEveryReason(event) {
         const reasons: readonly HostDenialReason[] = [
           "forbidden",
@@ -1787,7 +1926,10 @@ postgresSuite(
         const intent = intentFor("first");
 
         for (const reason of reasons) {
-          await database().runPromise(auditHostDenial(intent, reason, event));
+          // Every other reason gets a foreign caller, which must change nothing in its entry.
+          const caller = reason === "forbidden" ? null : foreignCaller;
+
+          await database().runPromise(auditHostDenial(intent, reason, event, caller));
         }
 
         const entries = await auditTrail("first");
@@ -1822,6 +1964,603 @@ postgresSuite(
         ]);
       },
     );
+
+    /** Fail a read check after it confirmed this caller, or nobody. */
+    function unreadableBy(caller: ExpectedCaller | null): HostChecks["read"] {
+      return Effect.fail(
+        new ReadDenied({
+          caller,
+        }),
+      );
+    }
+
+    /** Read the entries of every refusal for missing access, in every project. */
+    async function forbiddenRows() {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select project_id,request_id,approval_id,actor_id,action,target,policy,event,result,
+          reason,operation_id from tessera_audit where reason='forbidden' order by id`,
+      );
+    }
+
+    /** Name what one confirmation of a caller lets the entry of a refusal show. */
+    type SeenCaller = {
+      /** Name the caller in the title. */
+      readonly name: string;
+
+      /** Supply what the check confirmed. */
+      readonly caller: ExpectedCaller | null;
+
+      /** Name the fields of the entry that depend on the caller. */
+      readonly shown: {
+        /** Name the project of the entry. */
+        readonly project_id: string;
+
+        /** Name the actor of the entry. */
+        readonly actor_id: string;
+
+        /** Name the alias, or say that it is withheld. */
+        readonly target: string;
+      };
+    };
+
+    const seenCallers: readonly SeenCaller[] = [
+      {
+        name: "a caller of the project",
+        caller: {
+          actorId: "ACTOR-other",
+          projectId: "PROJECT-a",
+        },
+        shown: {
+          project_id: "PROJECT-a",
+          actor_id: "ACTOR-other",
+          target: "widgets",
+        },
+      },
+      {
+        name: "a caller of another project",
+        caller: foreignCaller,
+        shown: {
+          project_id: "PROJECT-b",
+          actor_id: "ACTOR-other",
+          target: "redacted",
+        },
+      },
+      {
+        name: "an unconfirmed caller",
+        caller: null,
+        shown: {
+          project_id: "PROJECT-a",
+          actor_id: "unresolved",
+          target: "widgets",
+        },
+      },
+    ];
+
+    /** Describe the whole entry of a refusal for missing access. */
+    function forbiddenRow(shown: SeenCaller["shown"], event: HostDenialEvent) {
+      return {
+        ...shown,
+        request_id: "REQUEST-first",
+        approval_id: null,
+        action: "ref.update",
+        policy: "redacted",
+        event,
+        result: "denied",
+        reason: "forbidden",
+        operation_id: null,
+      };
+    }
+
+    test.each(seenCallers)(
+      "auditHostDenial records $name of a forbidden refusal",
+      /** An entry of a foreign caller stays out of the project of the write. */
+      async function auditSeenCaller({ caller, shown }) {
+        const intent = intentFor("first");
+
+        await database().runPromise(auditHostDenial(intent, "forbidden", "write", caller));
+
+        await database().runPromise(auditHostDenial(intent, "forbidden", "result", caller));
+
+        expectValue(await forbiddenRows(), [
+          forbiddenRow(shown, "write"),
+          forbiddenRow(shown, "result"),
+        ]);
+      },
+    );
+
+    test(
+      "auditHostDenial without a caller argument leaves the actor unresolved",
+      /** A call that names nobody records nobody. */
+      async function auditOmittedCaller() {
+        await database().runPromise(auditHostDenial(intentFor("first"), "forbidden", "write"));
+
+        expectValue(await forbiddenRows(), [
+          forbiddenRow(
+            {
+              project_id: "PROJECT-a",
+              actor_id: "unresolved",
+              target: "widgets",
+            },
+            "write",
+          ),
+        ]);
+      },
+    );
+
+    test.each(seenCallers)(
+      "a mark that $name cannot read records that caller",
+      /** The refusal keeps the operation, and the same ticket is marked afterwards. */
+      async function auditCallerOfMark({ caller, shown }) {
+        const { command, ticket } = await reserved("first");
+
+        const write = writeFor(command.scope);
+
+        const refused = mark(ticket, command, null, write, unreadableBy(caller));
+
+        await expectDenied(refused, "forbidden");
+
+        expectValue(await operations(), [recordedRow(command)]);
+
+        expectValue(await forbiddenRows(), [forbiddenRow(shown, "write")]);
+
+        expectValue(await attemptRows(), []);
+
+        expectFields(await mark(ticket, command), {
+          state: "dispatched",
+        });
+      },
+    );
+
+    test.each(seenCallers)(
+      "a confirmation that $name cannot read records that caller",
+      /** The request stays marked, and the same ticket is confirmed afterwards. */
+      async function auditCallerOfConfirmation({ caller, shown }) {
+        const { command, ticket } = await marked("first");
+
+        const stored = await operations();
+
+        const write = writeFor(command.scope);
+
+        expectValue(await confirm(ticket, command, write, unreadableBy(caller)), false);
+
+        expectValue(await operations(), stored);
+
+        expectValue(await forbiddenRows(), [forbiddenRow(shown, "write")]);
+
+        expectValue(await attemptRows(), [
+          attemptRow(command, "dispatch", "accepted", "attempt 1"),
+        ]);
+
+        expectValue(await confirm(ticket, command), true);
+      },
+    );
+
+    describe("attempt trail", declareAttemptTrail);
+
+    /** Read every column of the trail of one request key, except its number and time. */
+    async function safeTrail(key: string) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select project_id,request_id,approval_id,actor_id,action,target,policy,event,result,
+          reason,operation_id from tessera_audit where request_id=${`REQUEST-${key}`} order by id`,
+      );
+    }
+
+    /** Read the entries of the decisions about attempts. */
+    async function attemptRows() {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select project_id,request_id,approval_id,actor_id,action,target,policy,event,result,
+          reason,operation_id from tessera_audit
+          where event in ('dispatch','settle','confirm') order by id`,
+      );
+    }
+
+    /** Describe the whole entry of one decision about an attempt. */
+    function attemptRow(
+      { intent, grant }: HostAuthority,
+      event:
+        /** A mark was decided. */
+        | "dispatch"
+        /** An outcome was decided. */
+        | "settle"
+        /** A confirmation was refused. */
+        | "confirm",
+      result:
+        /** The mark was accepted. */
+        | "accepted"
+        /** The outcome names an effect. */
+        | "observed"
+        /** The outcome proves that there is no effect. */
+        | "absent"
+        /** The step lost its place. */
+        | "denied",
+      reason: string,
+    ) {
+      return {
+        project_id: intent.projectId,
+        request_id: intent.requestId,
+        approval_id: null,
+        actor_id: intent.actorId,
+        action: intent.action,
+        target: intent.destination.alias,
+        policy: "redacted",
+        event,
+        result,
+        reason,
+        operation_id: grant,
+      };
+    }
+
+    /** Declare the cases of the entries that each decision about an attempt leaves. */
+    function declareAttemptTrail() {
+      test(
+        "an accepted first mark records attempt 1",
+        /** The reservation alone records no attempt. */
+        async function recordFirstMark() {
+          const { command, ticket } = await reserved("first");
+
+          expectValue(await attemptRows(), []);
+
+          await mark(ticket, command);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+          ]);
+        },
+      );
+
+      test.each<
+        [
+          /** Name the result of the entry. */
+          string,
+          /** Supply the outcome. */
+          Parameters<typeof settleOperation>[1],
+          /** Name the expected result. */
+          "observed" | "absent",
+        ]
+      >([
+        ["observed", receipt, "observed"],
+        ["absent", "absent", "absent"],
+      ])(
+        "an accepted settlement %s records the attempt that it ends",
+        /** The number is the one of the mark. */
+        async function recordSettlement(_name, outcome, result) {
+          const { command, ticket } = await marked("first");
+
+          await settle(ticket, outcome);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "settle", result, "attempt 1"),
+          ]);
+        },
+      );
+
+      test(
+        "a mark after a proven absence records its own attempt number",
+        /** The number follows the stored version and not a count of marks. */
+        async function recordMarkAfterAbsence() {
+          const { command, ticket } = await marked("first");
+
+          const absent = await settle(ticket, "absent");
+
+          await mark(absent, command);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "settle", "absent", "attempt 1"),
+            attemptRow(command, "dispatch", "accepted", "attempt 3"),
+          ]);
+        },
+      );
+
+      test(
+        "a repeated mark within the lifetime records a second attempt",
+        /** Each request that may leave has its own entry. */
+        async function recordRepeatedMark() {
+          const { command, ticket } = await reserved("first");
+
+          const sent = sendingTicket(await mark(ticket, command, minute));
+
+          await mark(sent, command, minute);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "dispatch", "accepted", "attempt 2"),
+          ]);
+        },
+      );
+
+      test(
+        "a stale mark records the number that it would have received",
+        /** The entry names the stored write, even if the loser's command names another one. */
+        async function recordStaleMark() {
+          const { command, ticket } = await reserved("first");
+
+          await mark(ticket, command);
+
+          const other = {
+            ...command,
+            intent: intentFor("first", {
+              destination: {
+                ...destination,
+                alias: "sprockets",
+              },
+            }),
+          };
+
+          await expectDenied(mark(ticket, other), "stale");
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "dispatch", "denied", "stale attempt 1"),
+          ]);
+        },
+      );
+
+      test(
+        "a stale settlement records the attempt of its ticket",
+        /** The winner of the place can still settle. */
+        async function recordStaleSettlement() {
+          const { command, ticket } = await reserved("first");
+
+          const sent = sendingTicket(await mark(ticket, command, minute));
+
+          const repeated = sendingTicket(await mark(sent, command, minute));
+
+          await expectDenied(settle(sent, receipt), "stale");
+
+          await settle(repeated, receipt);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "dispatch", "accepted", "attempt 2"),
+            attemptRow(command, "settle", "denied", "stale attempt 1"),
+            attemptRow(command, "settle", "observed", "attempt 2"),
+          ]);
+        },
+      );
+
+      test(
+        "a settlement without an open request records the refusal",
+        /** The current ticket of an observed operation has no request left to settle. */
+        async function recordClosedSettlement() {
+          const { command, ticket } = await marked("first");
+
+          const observed = await settle(ticket, receipt);
+
+          await expectDenied(settle(observed, "absent"), "stale");
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "settle", "observed", "attempt 1"),
+            attemptRow(command, "settle", "denied", "stale attempt 2"),
+          ]);
+        },
+      );
+
+      test(
+        "a whole life of an operation is recorded in order without content or identifiers",
+        /** The trail names the operation and its attempts, and nothing of the write. */
+        async function recordWholeLife() {
+          const { command, ticket } = await reserved("first");
+
+          const first = sendingTicket(await mark(ticket, command, minute));
+
+          const absent = await settle(first, "absent");
+
+          const second = sendingTicket(await mark(absent, command, minute));
+
+          await confirm(second, command);
+
+          const third = sendingTicket(await mark(second, command, minute));
+
+          await expectDenied(settle(second, receipt), "stale");
+
+          await settle(third, receipt);
+
+          const rows = await attemptRows();
+
+          expectValue(rows, [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+            attemptRow(command, "settle", "absent", "attempt 1"),
+            attemptRow(command, "dispatch", "accepted", "attempt 3"),
+            attemptRow(command, "dispatch", "accepted", "attempt 4"),
+            attemptRow(command, "settle", "denied", "stale attempt 3"),
+            attemptRow(command, "settle", "observed", "attempt 4"),
+          ]);
+
+          expectOmitted(rows, [
+            command.intent.payloadDigest,
+            hostInputDigest(command.intent),
+            "rev-source",
+            "rev-old",
+            "rev-new",
+            receipt.effectId,
+            command.intent.destination.apiRoot,
+            command.intent.destination.repositoryId,
+            command.intent.source.repositoryId,
+            command.intent.destination.principalId,
+          ]);
+        },
+      );
+
+      test(
+        "an accepted confirmation and an unsafe mark add no attempt",
+        /** Neither of them decides about an attempt. */
+        async function recordNoDecision() {
+          const { command, ticket } = await marked("first");
+
+          const trail = await safeTrail("first");
+
+          expectValue(await confirm(ticket, command), true);
+
+          expectValue(await mark(ticket, command, null), "unsafe");
+
+          // The confirmation checks the grant, and that check leaves its own entry.
+          const grantCheck = expect.objectContaining({
+            event: "retry",
+            result: "valid",
+          });
+
+          expectValue(await safeTrail("first"), [...trail, grantCheck]);
+
+          expectValue(await attemptRows(), [
+            attemptRow(command, "dispatch", "accepted", "attempt 1"),
+          ]);
+        },
+      );
+
+      /** Describe a step of a ticket whose operation is not stored. */
+      type MissingStep = {
+        /** Name the step in the title. */
+        readonly name: string;
+
+        /** Name the event of the entry. */
+        readonly event: "dispatch" | "settle" | "confirm";
+
+        /** Name the reason of the entry. */
+        readonly reason: string;
+
+        /** Run the step and require its refusal. */
+        readonly refuse: (ticket: Ticket, command: HostAuthority) => Promise<void>;
+      };
+
+      /** Require that the mark of the ticket is stale. */
+      async function refuseMissingMark(ticket: Ticket, command: HostAuthority) {
+        await expectDenied(mark(ticket, command), "stale");
+      }
+
+      /** Require that the settlement of the ticket is stale. */
+      async function refuseMissingSettlement(ticket: Ticket) {
+        await expectDenied(settle(ticket, receipt), "stale");
+      }
+
+      /** Require that the confirmation of the ticket fails. */
+      async function refuseMissingConfirmation(ticket: Ticket, command: HostAuthority) {
+        expectValue(await confirm(ticket, command), false);
+      }
+
+      test.each<MissingStep>([
+        {
+          name: "mark",
+          event: "dispatch",
+          reason: "stale attempt 1",
+          refuse: refuseMissingMark,
+        },
+        {
+          name: "settlement",
+          event: "settle",
+          reason: "stale attempt 0",
+          refuse: refuseMissingSettlement,
+        },
+        {
+          name: "confirmation",
+          event: "confirm",
+          reason: "stale attempt 0",
+          refuse: refuseMissingConfirmation,
+        },
+      ])(
+        "a $name without a stored operation withholds the action and the target",
+        /** Nothing stored says what the ticket was for. */
+        async function withholdUnstoredWrite({ event, reason, refuse }) {
+          const { command, ticket } = await reserved("first");
+
+          const unstored = {
+            ...ticket,
+            requestId: intentFor("unstored").requestId,
+          };
+
+          await refuse(unstored, command);
+
+          expectValue(await attemptRows(), [
+            {
+              ...attemptRow(command, event, "denied", reason),
+              request_id: "REQUEST-unstored",
+              action: "redacted",
+              target: "redacted",
+            },
+          ]);
+
+          expectValue(await operations(), [recordedRow(command)]);
+        },
+      );
+
+      /** Describe a change whose entry the database rejects. */
+      type RejectedEntry = {
+        /** Name the event that the database rejects. */
+        readonly event: "dispatch" | "settle";
+
+        /** Prepare the operation and return the change without running it. */
+        readonly prepare: () => Promise<() => Promise<unknown>>;
+      };
+
+      /** Prepare the mark of a recorded operation. */
+      async function prepareRejectedMark() {
+        const { command, ticket } = await reserved("first");
+
+        /** Mark with the same ticket on each call. */
+        function change() {
+          return mark(ticket, command);
+        }
+
+        return change;
+      }
+
+      /** Prepare the settlement of a marked operation. */
+      async function prepareRejectedSettlement() {
+        const { ticket } = await marked("first");
+
+        /** Settle with the same ticket on each call. */
+        function change() {
+          return settle(ticket, receipt);
+        }
+
+        return change;
+      }
+
+      test.each<RejectedEntry>([
+        {
+          event: "dispatch",
+          prepare: prepareRejectedMark,
+        },
+        {
+          event: "settle",
+          prepare: prepareRejectedSettlement,
+        },
+      ])(
+        "a rejected $event entry rolls the change of the operation back",
+        /** The same ticket works once the entry can be stored. */
+        async function rollBackWithEntry({ event, prepare }) {
+          const change = await prepare();
+
+          const stored = await operations();
+
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          await database().runPromise(
+            sql.unsafe(
+              `alter table tessera_audit add constraint refused check(event <> '${event}')`,
+            ),
+          );
+
+          await expect(change()).rejects.toMatchObject({
+            _tag: "SqlError",
+          });
+
+          expectValue(await operations(), stored);
+
+          await database().runPromise(sql`alter table tessera_audit drop constraint refused`);
+
+          await expectAccepted(change());
+        },
+      );
+    }
 
     describe("readRunOperations(projectId, runId)", declareRunReads);
 

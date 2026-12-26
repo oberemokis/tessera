@@ -1,4 +1,4 @@
-import type { Effect } from "effect";
+import { Data, type Effect } from "effect";
 import type { HostEvidence, HostIntent, HostReceipt, HostState } from "../core/host-operation.ts";
 import type { RepositoryBinding } from "../core/repository.ts";
 import { jsonDigest } from "../digest.ts";
@@ -15,15 +15,6 @@ export type HostAuthority = {
 
   /** Supply the operation ID that the consumed approval created. */
   readonly grant: string;
-};
-
-/** Resolve the caller's current authority. Both checks run in a transaction without a network. */
-export type HostChecks = {
-  /** Check read access to the source and the destination of the write. */
-  readonly read: Effect.Effect<unknown, AccessDenied>;
-
-  /** Resolve the current facts for the approval. */
-  readonly write: Effect.Effect<unknown, AccessDenied>;
 };
 
 /** Report who reads now, and where the alias of a saved repository leads now. */
@@ -52,6 +43,25 @@ export type ExpectedCaller = Pick<
   /** Identify the project in which the actor may read. */
   | "projectId"
 >;
+
+/** Refuse a read of the source or the destination, and name the caller whom a check confirmed. */
+export class ReadDenied extends Data.TaggedError("ReadDenied")<{
+  /** Identify who asked. The value comes from an answer of a read check, never from the intent. */
+  readonly caller:
+    /** A check answered for this actor and project. */
+    | ExpectedCaller
+    /** No check answered, so nobody is confirmed. */
+    | null;
+}> {}
+
+/** Resolve the caller's current authority. Both checks run in a transaction without a network. */
+export type HostChecks = {
+  /** Check read access to the source and the destination of the write. */
+  readonly read: Effect.Effect<unknown, ReadDenied>;
+
+  /** Resolve the current facts for the approval. */
+  readonly write: Effect.Effect<unknown, AccessDenied>;
+};
 
 /** Compare the authenticated caller with the expected actor and project. */
 function isOriginalCaller(expected: ExpectedCaller, { actorId, projectId }: ReadAuthority) {
@@ -84,6 +94,24 @@ export function boundRepositories({
   destination,
 }: HostIntent): readonly RepositoryBinding[] {
   return [source, destination];
+}
+
+/**
+ * Say whether saved repositories belong to a project, such as those of a write to its own project.
+ * @param projectId Project that the repositories have to name.
+ * @param repositories Saved repositories, such as the source and the destination of a write.
+ * @returns Whether each repository names exactly this project. An empty list gives true.
+ */
+export function savedInProject(
+  projectId: string,
+  repositories: readonly RepositoryBinding[],
+): boolean {
+  /** Compare the project under which the repository was saved. */
+  function belongsToProject(saved: RepositoryBinding) {
+    return saved.projectId === projectId;
+  }
+
+  return repositories.every(belongsToProject);
 }
 
 /** Name the one project, saved repository and account that a recorded decision enables. */

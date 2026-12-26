@@ -6,6 +6,8 @@ import {
   beforeClientCommands,
   beforeDecisions,
   beforeFeedbackReceipts,
+  beforeHostOperations,
+  beforeImports,
   beforeReviewRequests,
   beforeRunSources,
   beforeTriggers,
@@ -14,6 +16,7 @@ import {
   initialMigration,
 } from "./migrations.ts";
 import { startExecution } from "./postgres.ts";
+import { holdRestore, requireDatabase } from "./restore-hold.ts";
 import { allowTestStart, denyTestStart } from "./start-fixture.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
 
@@ -22,7 +25,7 @@ import { auditHistory } from "./postgres-approvals.ts";
 postgresSuite(
   "PostgreSQL journal",
   /** Journal writes respect authorization, run versions, and request ownership across retries and migrations. */
-  function verifyPostgresJournal({ database, reconnect }) {
+  function verifyPostgresJournal({ database, reconnect, backup }) {
     const start = {
       _tag: "StartExecution",
       schemaVersion: 1,
@@ -56,6 +59,150 @@ postgresSuite(
           },
         ),
       );
+
+    /** Read the schema of the public tables by name, without the marker of a restored copy. */
+    function* selectSchema() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const columns = yield* sql`select table_name,column_name,data_type,udt_name,is_nullable,
+        column_default,identity_generation from information_schema.columns
+        where table_schema='public' and table_name<>'tessera_restore_hold'
+        order by table_name,column_name`;
+
+      const constraints = yield* sql`select c.conrelid::regclass::text as table_name,c.conname,
+        pg_get_constraintdef(c.oid) as definition
+        from pg_constraint c join pg_namespace n on n.oid=c.connamespace
+        where n.nspname='public' order by table_name,c.conname`;
+
+      const indexes = yield* sql`select tablename,indexname,indexdef from pg_indexes
+        where schemaname='public' order by tablename,indexname`;
+
+      return {
+        columns,
+        constraints,
+        indexes,
+      };
+    }
+
+    /** Read the complete rows that a restored copy of an earlier schema holds. */
+    function* selectHeldRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return {
+        runs: yield* sql`select * from tessera_runs`,
+        executions: yield* sql`select * from tessera_executions`,
+        journal: yield* sql`select * from tessera_journal`,
+        receipts: yield* sql`select * from tessera_receipts`,
+        outbox: yield* sql`select * from tessera_outbox`,
+        approvals: yield* sql`select * from tessera_approvals`,
+      };
+    }
+
+    /** Store a start and a pending approval in an earlier schema. */
+    async function seedHeldRows() {
+      Result.getOrThrow(await submit(start));
+
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      const scope = JSON.stringify({
+        actorId: start.actorId,
+      });
+
+      await database().runPromise(
+        sql`insert into tessera_approvals(project_id,approval_id,request_id,scope,status)
+          values(${start.projectId},'APPROVAL-held','REQUEST-held',${scope}::jsonb,'pending')`,
+      );
+    }
+
+    /** Require that the database refuses live use. */
+    async function expectHeld() {
+      await expect(database().runPromise(requireDatabase("live"))).rejects.toMatchObject({
+        _tag: "GuidedBlocked",
+        reason: "Uncertain",
+      });
+    }
+
+    /** The upgraded copy equals the expected observations. */
+    function expectRestored(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    /** Name one published prefix of the migrations and what its upgrade still applies. */
+    type RestoredPrefix = {
+      /** Name the number of the last migration of the prefix. */
+      readonly last: number;
+
+      /** Build the schema of the prefix. */
+      readonly build: typeof beforeImports;
+
+      /** List the migrations that the upgrade applies. */
+      readonly pending: readonly (readonly [number, string])[];
+    };
+
+    const afterHostOperations: RestoredPrefix["pending"] = [
+      [7, "host_operations"],
+      [8, "run_sources"],
+      [9, "review_requests"],
+      [10, "feedback_receipts"],
+      [11, "webhook_inbox"],
+      [12, "pending_decisions"],
+      [13, "triggers"],
+      [14, "browser_checks"],
+    ];
+
+    test.each<RestoredPrefix>([
+      {
+        last: 5,
+        build: beforeImports,
+        pending: [[6, "imports"], ...afterHostOperations],
+      },
+      {
+        last: 6,
+        build: beforeHostOperations,
+        pending: afterHostOperations,
+      },
+    ])(
+      "upgrade a restored backup at migration $last to the schema of a new database",
+      /** The held rows stay as they were, and the copy stays held after the upgrade. */
+      async function upgradeRestoredPrefix({ build, pending }) {
+        const restoreEmpty = backup();
+
+        await database().runPromise(migrate);
+
+        const fresh = await database().runPromise(Effect.gen(selectSchema));
+
+        await restoreEmpty();
+
+        await database().runPromise(build);
+
+        await seedHeldRows();
+
+        const held = await database().runPromise(Effect.gen(selectHeldRows));
+
+        const restore = backup();
+
+        await restore();
+
+        // The control of the refusal below: the copy is usable until it is held.
+        await database().runPromise(requireDatabase("live"));
+
+        await database().runPromise(holdRestore);
+
+        const applied = await database().runPromise(migrate);
+
+        const repeated = await database().runPromise(migrate);
+
+        expectRestored(applied, pending);
+
+        expectRestored(repeated, []);
+
+        expectRestored(await database().runPromise(Effect.gen(selectSchema)), fresh);
+
+        expectRestored(await database().runPromise(Effect.gen(selectHeldRows)), held);
+
+        await expectHeld();
+      },
+    );
 
     test(
       "preserve an existing run through the journal upgrade",

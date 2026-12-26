@@ -242,9 +242,18 @@ confirmation ends the call before that step.
 Read access to the source and the destination is checked before the lookup, in
 the transaction that permits a request, and before an outcome is returned.
 `read` reports who asks and where the alias leads now. Another actor, project,
-API address or repository is `forbidden`, even with access of its own. The audit
-trail then names the actor `unresolved`. The route that builds the intent must
-check that the run belongs to the project and the actor.
+API address or repository is `forbidden`, even with access of its own. Each check
+asks for both repositories, and the audit entry names the actor of the first
+answer. An actor of another project gets the entry in that project, without the
+alias. Without any answer the actor is `unresolved`, and the entry stays in the
+project that the intent names. The caller receives the same `forbidden` each time.
+The route that builds the intent must check that the run belongs to the project
+and the actor.
+
+A source or a destination that was saved for another project is refused with
+`approval` before anything is stored. The store also computes the digest of the
+intent itself. Another digest is refused with `approval`, whether or not an
+operation exists, and the approval stays usable.
 
 The stored state decides what a call may do:
 
@@ -271,11 +280,30 @@ the host refuses every attempt that it has reported as absent. A sender that nee
 ten seconds or more from the start of its mark sends nothing. That time is also
 subtracted from the period in which a repeat is allowed.
 
+The [attempt trail](../state/postgres-host-attempts.ts) records each decision about
+an attempt, in the transaction that makes it. If the entry cannot be stored, the
+change is undone as well. An attempt with an open outcome has no `settle` entry.
+
+| Event      | Result               | Reason              |
+| ---------- | -------------------- | ------------------- |
+| `dispatch` | `accepted`           | `attempt <n>`       |
+| `settle`   | `observed`, `absent` | `attempt <n>`       |
+| `dispatch` | `denied`             | `stale attempt <n>` |
+| `settle`   | `denied`             | `stale attempt <n>` |
+| `confirm`  | `denied`             | `stale attempt <n>` |
+
+A stale mark has the number that it would have received. The winner has the same
+number with `accepted`. An entry names the operation, the action and the alias,
+but no content, revision, effect or host identifier. An accepted confirmation and
+a mark that is unsafe to repeat leave no entry.
+
 An adapter must guarantee the following:
 
-- `action`, `apiRoot` and `principalId` name the only kind of write, API address and
-  account that it uses. A write that names another one is refused with `approval`
-  before anything is stored.
+- `installation` and `settings` name the installation that it was built for and
+  the fingerprint of the registration that it was built from. `action`, `apiRoot`
+  and `principalId` name the only kind of write, API address and account that it
+  uses. A write that names another one of these is refused with `approval` before
+  anything is stored.
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
@@ -289,7 +317,9 @@ An adapter must guarantee the following:
   if the host treats every request as new. The database measures it, so its clock
   must not be set back. An age below zero never permits a repeat.
 - Evidence has the declared shape. An answer with any other part counts as
-  missing. An observed effect carries an operation ID only if the host stored it.
+  missing. An observed effect carries an operation ID only if the host stored it
+  in a field that no other account can set. Without such a field the adapter
+  reports no operation ID, and the write stays `uncertain`.
 - A locator and a revision can start with `-`. An adapter that runs a command
   separates options from values.
 
@@ -300,6 +330,11 @@ covered only by the guarantees of the host. A call that ends with `stale` may
 have sent its request, and a later reconciliation returns the outcome. An
 `uncertain` write has no override. `recorded` in a restored older copy does not
 prove that nothing was sent.
+
+The adapters of a [delivery](host-delivery.ts) and a [publication](publication.ts)
+copy `installation` and `settings` from the approved destination, so comparing them
+with the intent proves nothing there. `recallBinding` compares the registration
+at every request instead, and refuses another one or changed settings.
 
 `approval` does not say that nothing was sent: a request before it may have acted.
 A revoked approval needs a new request ID, which can then repeat the effect, so

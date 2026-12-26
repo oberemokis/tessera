@@ -107,6 +107,9 @@ type RemoteWrite = {
 
   /** Name the repository that the write comes from. An absent key selects gadgets. */
   readonly source?: typeof destination;
+
+  /** Name the repository that the write changes. An absent key selects widgets. */
+  readonly destination?: typeof destination;
 };
 
 const refWrite: RemoteWrite = {
@@ -134,6 +137,9 @@ type Role =
 type World = {
   /** Identify the actor of the current session. */
   actorId: string;
+
+  /** Identify the project of the current session. */
+  projectId: string;
 
   /** List the actors who may read. */
   readonly readers: Set<string>;
@@ -232,7 +238,7 @@ function intentFor(key: string, write: RemoteWrite): HostIntent {
       action: write.action,
       source: write.source ?? source,
       sourceRevision: "rev-source",
-      destination,
+      destination: write.destination ?? destination,
       locator: write.locator,
       expected: write.expected,
       candidate: "rev-new",
@@ -329,7 +335,7 @@ function readFacts(world: World, alias: string): Effect.Effect<unknown, AccessDe
 
   const context = {
     actorId: world.actorId,
-    projectId,
+    projectId: world.projectId,
     stageId: "STAGE-publish",
     environment: "preview",
   };
@@ -338,7 +344,7 @@ function readFacts(world: World, alias: string): Effect.Effect<unknown, AccessDe
     ...context,
     action: "repository.read",
     resource: {
-      projectId,
+      projectId: world.projectId,
       target: alias,
     },
     lineage: [
@@ -380,7 +386,7 @@ function readAccess(world: World): HostServices["read"] {
   function read({ alias }: RepositoryBinding) {
     const scope = {
       actorId: world.actorId,
-      projectId,
+      projectId: world.projectId,
       alias,
     };
 
@@ -393,7 +399,7 @@ function readAccess(world: World): HostServices["read"] {
     function report(): ReadAuthority {
       return {
         actorId: scope.actorId,
-        projectId,
+        projectId: scope.projectId,
         repository: leadOf(world, alias),
       };
     }
@@ -719,6 +725,7 @@ function adapterOf(host: Scene["host"], action: string) {
 function sceneWith(guarantees: Guarantees = {}): Scene {
   const world: World = {
     actorId: owner,
+    projectId,
     readers: new Set([owner]),
     readable: new Set(["gadgets", "widgets", "sprockets"]),
     leads: new Map([
@@ -741,6 +748,8 @@ function sceneWith(guarantees: Guarantees = {}): Scene {
     account: {
       apiRoot: destination.apiRoot,
       principalId: destination.principalId,
+      installation: destination.binding.adapter,
+      settings: destination.binding.settings,
     },
     now,
   });
@@ -809,20 +818,66 @@ function digestsOf(scene: Scene, command: HostCommand) {
   return effectsOf(scene, command).map(digestOf);
 }
 
-/** Describe the audit entry of a call that no read check confirms. */
+/** Describe the audit entry of a call that the read checks refuse. */
 function forbiddenEntry(
   event:
     /** The call is refused before its work. */
     | "write"
     /** Only the outcome is withheld. */
     | "result",
+  actorId: string,
 ) {
   return {
-    actor_id: "unresolved",
+    actor_id: actorId,
     event,
     result: "denied",
     reason: "forbidden",
   };
+}
+
+/** Select the read access that a caller loses. */
+type LostRead = {
+  /** Name the lost access in the case title. */
+  readonly name: string;
+
+  /** List the aliases that the caller can no longer read. */
+  readonly aliases: readonly string[];
+
+  /** Name the actor whom the audit entry then shows. */
+  readonly actor: string;
+};
+
+/** One remaining alias still confirms who asks, and no remaining alias confirms nobody. */
+const lostReads: readonly LostRead[] = [
+  {
+    name: "gadgets",
+    aliases: ["gadgets"],
+    actor: owner,
+  },
+  {
+    name: "widgets",
+    aliases: ["widgets"],
+    actor: owner,
+  },
+  {
+    name: "both aliases",
+    aliases: ["gadgets", "widgets"],
+    actor: "unresolved",
+  },
+];
+
+/** Take the read access to each alias from the readers. */
+function loseReads({ readable }: World, aliases: readonly string[]) {
+  for (const alias of aliases) {
+    readable.delete(alias);
+  }
+}
+
+/** Give the read access to each alias back. */
+function restoreReads({ readable }: World, aliases: readonly string[]) {
+  for (const alias of aliases) {
+    readable.add(alias);
+  }
 }
 
 /** Describe the audit entry of a write that its approval or its adapter does not cover. */
@@ -1217,6 +1272,16 @@ function clientFor({ database }: DatabaseFixture) {
     );
   }
 
+  /** Read where the calls of one command are audited, whatever project their entries name. */
+  async function callerTrail({ intent }: HostCommand) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select project_id,actor_id,target,event,result,reason from tessera_audit
+        where request_id=${intent.requestId} and event in ('write','result') order by id`,
+    );
+  }
+
   /** Read every row of the database. */
   function everyRow() {
     return database().runPromise(Effect.gen(selectEveryRow));
@@ -1266,6 +1331,7 @@ function clientFor({ database }: DatabaseFixture) {
     auditRows,
     refusals,
     trail,
+    callerTrail,
     everyRow,
     expire,
     elapse,
@@ -1343,7 +1409,7 @@ function verifyRecord({ approve, run, operations, records, everyRow }: Client) {
 }
 
 /** Two participants never repeat an effect. */
-function verifyTwoClients({ approve, run, reconcile, operations, refusals }: Client) {
+function verifyTwoClients({ approve, run, reconcile, operations, refusals, trail }: Client) {
   it(
     "two racing runs of one command give one row, one request and one effect",
     /** The loser learns nothing false, and a later run returns the receipt. */
@@ -1584,13 +1650,15 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals }: Cli
 
       expectValue(await run(changed, services), refusedAs("forbidden"));
 
-      expectValue(await refusals(command), [
+      // The stored source alias still answers, so the forbidden call names its caller.
+      expectValue(await trail(command), [
         {
+          actor_id: owner,
+          event: "write",
+          result: "denied",
           reason: "conflict",
         },
-        {
-          reason: "forbidden",
-        },
+        forbiddenEntry("write", owner),
       ]);
 
       expectValue(trafficOf(scene), traffic(1, 1));
@@ -1952,10 +2020,22 @@ function verifyAuthority(client: Client) {
         principalId: "900999",
       },
     ],
+    [
+      "installation",
+      {
+        installation: "other-forge",
+      },
+    ],
+    [
+      "settings",
+      {
+        settings: "d".repeat(64),
+      },
+    ],
   ])(
     "an adapter of another %s gives approval without a row or a request",
-    /** The refusal is audited once, and the right adapter then sends the same command. */
-    async function refuseOtherAccount(_name, change) {
+    /** Both functions refuse and audit, and the right adapter then sends the same command. */
+    async function refuseOtherIdentity(_name, change) {
       const scene = sceneWith();
 
       const command = await approve("first");
@@ -1966,11 +2046,13 @@ function verifyAuthority(client: Client) {
 
       expectValue(await run(command, misused), refusedAs("approval"));
 
+      expectValue(await reconcile(command, misused), refusedAs("approval"));
+
       expectValue(trafficOf(scene), traffic(0, 0));
 
       expectValue(await operations(), []);
 
-      expectValue(await trail(command), [uncoveredEntry]);
+      expectValue(await trail(command), [uncoveredEntry, uncoveredEntry]);
 
       expectValue(await run(command, servicesFor(scene, command)), observedBy(scene, command));
 
@@ -1978,10 +2060,82 @@ function verifyAuthority(client: Client) {
     },
   );
 
-  it.each(["gadgets", "widgets"])(
-    "read access to %s lost during the request withholds the receipt",
+  it.each<[string, RemoteWrite]>([
+    [
+      "source",
+      {
+        ...commentWrite,
+        source: {
+          ...source,
+          projectId: "PROJECT-other",
+        },
+      },
+    ],
+    [
+      "destination",
+      {
+        ...commentWrite,
+        destination: {
+          ...destination,
+          projectId: "PROJECT-other",
+        },
+      },
+    ],
+  ])(
+    "a %s saved under another project gives approval without a row or a request",
+    /** The approval and the confirmation accept it, and only the saved project refuses. */
+    async function refuseOtherSavedProject(_name, write) {
+      const scene = sceneWith();
+
+      const control = await approve("control");
+
+      expectValue(await run(control, servicesFor(scene, control)), observedBy(scene, control));
+
+      // The terms follow the changed intent, so the approval covers exactly this write.
+      const command = await approve("moved", write);
+
+      expectValue(await run(command, servicesFor(scene, command)), refusedAs("approval"));
+
+      expectValue(await trail(command), [uncoveredEntry]);
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+
+      expectValue(await operations(), [observedRow(scene, control)]);
+    },
+  );
+
+  it.each<LostRead>(lostReads)(
+    "a call without read access to $name still asks both aliases in order",
+    /** A denial ends no check early, and the restored access then completes the write. */
+    async function askEveryAlias({ aliases }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const asked: string[] = [];
+
+      const services = servicesFor(scene, command, {
+        read: recordingAccess(scene.world, asked),
+      });
+
+      loseReads(scene.world, aliases);
+
+      expectValue(await run(command, services), refusedAs("forbidden"));
+
+      expectValue(asked.splice(0), ["gadgets", "widgets"]);
+
+      restoreReads(scene.world, aliases);
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(asked, ["gadgets", "widgets", "gadgets", "widgets", "gadgets", "widgets"]);
+    },
+  );
+
+  it.each<LostRead>(lostReads)(
+    "read access to $name lost during the request withholds the receipt",
     /** The effect is stored, and the receipt returns with the access. */
-    async function withholdReceipt(alias) {
+    async function withholdReceipt({ aliases, actor }) {
       const scene = sceneWith();
 
       const command = await approve("first");
@@ -1994,7 +2148,7 @@ function verifyAuthority(client: Client) {
 
       await heldAtHost(gate, call);
 
-      scene.world.readable.delete(alias);
+      loseReads(scene.world, aliases);
 
       await Effect.runPromise(gate.open);
 
@@ -2002,13 +2156,16 @@ function verifyAuthority(client: Client) {
 
       expectValue(await operations(), [observedRow(scene, command)]);
 
-      expectValue(await trail(command), [forbiddenEntry("result")]);
+      expectValue(await trail(command), [forbiddenEntry("result", actor)]);
 
       expectValue(await run(command, services), refusedAs("forbidden"));
 
-      expectValue(await trail(command), [forbiddenEntry("result"), forbiddenEntry("write")]);
+      expectValue(await trail(command), [
+        forbiddenEntry("result", actor),
+        forbiddenEntry("write", actor),
+      ]);
 
-      scene.world.readable.add(alias);
+      restoreReads(scene.world, aliases);
 
       expectValue(await run(command, services), observedBy(scene, command));
 
@@ -2278,7 +2435,7 @@ function verifyRepeatedTerms(client: Client) {
 
   const absentOperation: OpenOperation = {
     stop: stopAbsent,
-    entry: forbiddenEntry("write"),
+    entry: forbiddenEntry("write", owner),
     sent: [1],
     settled: [1, 3],
   };
@@ -2822,7 +2979,265 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
 }
 
 /** A receipt and a request need the original reader of the original repositories. */
-function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Client) {
+function verifyReadIdentity(client: Client) {
+  const { approve, run, reconcile, operations, trail, callerTrail } = client;
+
+  /** Describe a session that did not create the write. */
+  type Stranger = {
+    /** Name the session in the case title. */
+    readonly name: string;
+
+    /** Change who asks and what the session may read. */
+    readonly arrive: (world: World) => void;
+
+    /** Describe the audit entry of a refused call of this session. */
+    readonly entry: object;
+  };
+
+  /** Let another actor of the project read both aliases. */
+  function anotherReader(world: World) {
+    world.readers.add("ACTOR-other");
+
+    world.actorId = "ACTOR-other";
+  }
+
+  /** Let another actor read the same aliases from another project. */
+  function otherProjectReader(world: World) {
+    anotherReader(world);
+
+    world.projectId = "PROJECT-other";
+  }
+
+  /** Bring an actor whom every read check denies. */
+  function deniedActor(world: World) {
+    world.actorId = "ACTOR-other";
+  }
+
+  /** Give the session back to the owner in the project of the write. */
+  function returnToOwner(world: World) {
+    world.actorId = owner;
+
+    world.projectId = projectId;
+  }
+
+  const strangers: readonly Stranger[] = [
+    {
+      name: "another reader of both aliases",
+      arrive: anotherReader,
+      entry: {
+        project_id: projectId,
+        target: "widgets",
+        ...forbiddenEntry("write", "ACTOR-other"),
+      },
+    },
+    {
+      name: "a caller of another project",
+      arrive: otherProjectReader,
+      entry: {
+        project_id: "PROJECT-other",
+        target: "redacted",
+        ...forbiddenEntry("write", "ACTOR-other"),
+      },
+    },
+    {
+      name: "a caller without any read access",
+      arrive: deniedActor,
+      entry: {
+        project_id: projectId,
+        target: "widgets",
+        ...forbiddenEntry("write", "unresolved"),
+      },
+    },
+  ];
+
+  it.each<Stranger>(strangers)(
+    "$name is refused alike with and without a stored operation",
+    /** Only the audit entry shows who asked, and the owner still reads the receipt. */
+    async function refuseStranger({ arrive, entry }) {
+      const scene = sceneWith();
+
+      const stored = await approve("stored");
+
+      const unstored = await approve("unstored");
+
+      const services = servicesFor(scene, stored);
+
+      expectValue(await run(stored, services), observedBy(scene, stored));
+
+      arrive(scene.world);
+
+      expectValue(await run(stored, services), refusedAs("forbidden"));
+
+      expectValue(await reconcile(stored, services), refusedAs("forbidden"));
+
+      expectValue(await run(unstored, servicesFor(scene, unstored)), refusedAs("forbidden"));
+
+      expectValue(await reconcile(unstored, servicesFor(scene, unstored)), refusedAs("forbidden"));
+
+      expectValue(await callerTrail(stored), [entry, entry]);
+
+      expectValue(await callerTrail(unstored), [entry, entry]);
+
+      expectValue(trafficOf(scene), traffic(1, 1));
+
+      expectValue(await operations(), [observedRow(scene, stored)]);
+
+      returnToOwner(scene.world);
+
+      expectValue(await run(stored, services), observedBy(scene, stored));
+    },
+  );
+
+  it.each<Stranger>(strangers)(
+    "the mark audits what the checks confirm about $name",
+    /** The session changes during the confirmation, and the owner sends the write later. */
+    async function refuseStrangerAtMark({ arrive, entry }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      /** Change the session while the repositories are confirmed. */
+      function changeSession() {
+        arrive(scene.world);
+      }
+
+      const changing = servicesFor(scene, command, {
+        confirm: confirmingAfter(changeSession),
+      });
+
+      expectValue(await run(command, changing), refusedAs("forbidden"));
+
+      expectValue(await callerTrail(command), [entry]);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(await operations(), [rowOf(command, "recorded")]);
+
+      returnToOwner(scene.world);
+
+      expectValue(await run(command, servicesFor(scene, command)), observedBy(scene, command));
+    },
+  );
+
+  it.each<Stranger>(strangers)(
+    "the last check holds the request and audits $name",
+    /** The confirmation of the mark and then the withheld outcome each leave an entry. */
+    async function refuseStrangerBeforeRequest({ arrive, entry }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      /** Change the session while the adapter prepares. */
+      function changeSession() {
+        arrive(scene.world);
+      }
+
+      const preparing = servicesFor(scene, command, {
+        adapter: askingBefore(scene.host.comments, Effect.sync(changeSession)),
+      });
+
+      expectValue(await run(command, preparing), refusedAs("forbidden"));
+
+      expectValue(await callerTrail(command), [
+        entry,
+        {
+          ...entry,
+          event: "result",
+        },
+      ]);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(await operations(), [rowOf(command, "absent")]);
+
+      returnToOwner(scene.world);
+
+      expectValue(
+        await reconcile(command, servicesFor(scene, command)),
+        observedBy(scene, command),
+      );
+    },
+  );
+
+  /** Answer each listed alias as its actor, after the read check of the session. */
+  function answeringAs(world: World, actors: ReadonlyMap<string, string>): HostServices["read"] {
+    const read = readAccess(world);
+
+    /** Check the alias, then name the actor listed for it. */
+    function answer(saved: RepositoryBinding) {
+      /** Replace the actor of the answer. */
+      function rename(authority: ReadAuthority): ReadAuthority {
+        return {
+          ...authority,
+          actorId: actors.get(saved.alias) ?? authority.actorId,
+        };
+      }
+
+      return Effect.map(read(saved), rename);
+    }
+
+    return answer;
+  }
+
+  /** Name who answers for the source and who for the destination. */
+  function actorsOf(source: string, destination: string) {
+    return new Map([
+      ["gadgets", source],
+      ["widgets", destination],
+    ]);
+  }
+
+  /** Describe two aliases whose answers name two actors. */
+  type TwoAnswers = {
+    /** Name the actors in the title. */
+    readonly name: string;
+
+    /** Name the actor of the first answer, which is the one of the source. */
+    readonly first: string;
+
+    /** Name the actor of the second answer. */
+    readonly second: string;
+  };
+
+  it.each<TwoAnswers>([
+    {
+      name: "two strangers",
+      first: "ACTOR-other",
+      second: "ACTOR-third",
+    },
+    {
+      name: "the owner and then a stranger",
+      first: owner,
+      second: "ACTOR-other",
+    },
+  ])(
+    "answers of $name are audited under the first actor",
+    /** The owner sends the same write once both answers name the owner. */
+    async function auditFirstAnswer({ first, second }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const mixed = servicesFor(scene, command, {
+        read: answeringAs(scene.world, actorsOf(first, second)),
+      });
+
+      expectValue(await run(command, mixed), refusedAs("forbidden"));
+
+      expectValue(await trail(command), [forbiddenEntry("write", first)]);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
+
+      expectValue(await operations(), []);
+
+      const owned = servicesFor(scene, command, {
+        read: answeringAs(scene.world, actorsOf(owner, owner)),
+      });
+
+      expectValue(await run(command, owned), observedBy(scene, command));
+    },
+  );
+
   it(
     "another actor with read access is forbidden the owner's receipt",
     /** The command names the owner, but another session asks. */
@@ -2843,7 +3258,10 @@ function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Clie
 
       expectValue(await reconcile(command, services), refusedAs("forbidden"));
 
-      expectValue(await trail(command), [forbiddenEntry("write"), forbiddenEntry("write")]);
+      expectValue(await trail(command), [
+        forbiddenEntry("write", "ACTOR-other"),
+        forbiddenEntry("write", "ACTOR-other"),
+      ]);
 
       scene.world.actorId = owner;
 
@@ -2878,6 +3296,12 @@ function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Clie
 
       expectValue(await reconcile(command, services), refusedAs("forbidden"));
 
+      // An answer that does not match still shows who asked.
+      expectValue(await trail(command), [
+        forbiddenEntry("write", owner),
+        forbiddenEntry("write", owner),
+      ]);
+
       scene.world.leads.set(alias, original);
 
       expectValue(await run(command, services), observedBy(scene, command));
@@ -2890,17 +3314,17 @@ function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Clie
     },
   );
 
-  it.each(["gadgets", "widgets"])(
-    "read access to %s lost during the confirmation forbids the first send",
+  it.each<LostRead>(lostReads)(
+    "read access to $name lost during the confirmation forbids the first send",
     /** The approval stays usable, so the write is sent once the access is back. */
-    async function refuseFirstSend(alias) {
+    async function refuseFirstSend({ aliases, actor }) {
       const scene = sceneWith();
 
       const command = await approve("first");
 
       /** Withdraw the access while the repositories are confirmed. */
       function loseAccess() {
-        scene.world.readable.delete(alias);
+        loseReads(scene.world, aliases);
       }
 
       const losing = servicesFor(scene, command, {
@@ -2915,7 +3339,9 @@ function verifyReadIdentity({ approve, run, reconcile, operations, trail }: Clie
 
       expectValue(await operations(), [rowOf(command, "recorded")]);
 
-      scene.world.readable.add(alias);
+      expectValue(await trail(command), [forbiddenEntry("write", actor)]);
+
+      restoreReads(scene.world, aliases);
 
       const services = servicesFor(scene, command);
 

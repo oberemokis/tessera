@@ -23,7 +23,9 @@ import {
   attribute,
   boundRepositories,
   hostInputDigest,
+  ReadDenied,
   readsOriginal,
+  savedInProject,
   type ExpectedCaller,
   type HostAuthority,
   type HostChecks,
@@ -86,6 +88,12 @@ export type HostAttempt = {
 export type HostAdapter = {
   /** Name the action of the intents that this adapter accepts. */
   readonly action: string;
+
+  /** Name the installation that this adapter was built for. */
+  readonly installation: string;
+
+  /** Supply the fingerprint of the registration that this adapter was built from. */
+  readonly settings: string;
 
   /** Name the API address that every request and every observation of this adapter uses. */
   readonly apiRoot: string;
@@ -176,11 +184,19 @@ export type HostStore = {
       | "absent",
   ) => StoreStep<Ticket, HostDenied>;
 
-  /** Record a refusal that no other step records. */
+  /**
+   * Record a refusal that no other step records. The caller matters for "forbidden" only, and an
+   * omitted one counts as nobody. Every other reason names the actor of the intent.
+   */
   readonly auditHostDenial: (
     intent: HostIntent,
     reason: HostDenialReason,
     event: HostDenialEvent,
+    caller?:
+      /** A read check answered for this actor and project. */
+      | ExpectedCaller
+      /** No read check answered, so nobody is confirmed. */
+      | null,
   ) => StoreStep<void>;
 };
 
@@ -189,7 +205,7 @@ export type HostServices = {
   /** Supply the durable store of intents and outcomes. */
   readonly store: HostStore;
 
-  /** Supply the adapter for the action, the host and the account of the intent. */
+  /** Supply the adapter for the action, installation, host and account of the intent. */
   readonly adapter: HostAdapter;
 
   /** Ask the host whether a saved repository and account are still the same. */
@@ -300,8 +316,9 @@ const refuse = Effect.fn(function* (
   reason: AuditedRefusal,
   event: HostDenialEvent,
   { store }: HostServices,
+  caller?: ReadDenied["caller"],
 ) {
-  yield* store.auditHostDenial(intent, reason, event);
+  yield* store.auditHostDenial(intent, reason, event, caller);
 
   return yield* new HostDenied({
     reason,
@@ -334,9 +351,9 @@ const checkRead = Effect.fn(function* (
 });
 
 /**
- * Check that a caller, such as the one of a write, may read each repository now. It runs without a network and
- * audits nothing. The first denial ends the check. An answer for another actor, project or
- * repository is a denial as well.
+ * Check that a caller, such as the one of a preview, may read each repository now. It runs without
+ * a network and audits nothing. The first denial ends the check. An answer for another actor,
+ * project or repository is a denial as well.
  * @param caller Actor and project that the answers must name.
  * @param repositories Saved repositories in the order of the checks.
  * @param services Read check of the authenticated caller.
@@ -355,7 +372,80 @@ export function checkReads(
   return Effect.forEach(repositories, check);
 }
 
-/** Require read access to each repository now. The first refusal is audited as "forbidden". */
+/** Keep what the read check of one repository says. */
+type ReadFinding = {
+  /** Identify who asked, as far as the check answered. */
+  readonly caller: ReadDenied["caller"];
+
+  /** Say whether the answer names the expected caller and the saved repository. */
+  readonly original: boolean;
+};
+
+/** Keep a denied check as a finding, because it says nothing about who asked. */
+function findNobody() {
+  const finding: ReadFinding = {
+    caller: null,
+    original: false,
+  };
+
+  return Effect.succeed(finding);
+}
+
+/** Ask for one repository, and judge the answer without ending the check. */
+function findReader(
+  expected: ExpectedCaller,
+  saved: RepositoryBinding,
+  { read }: ReadServices,
+): Effect.Effect<ReadFinding> {
+  /** Name the caller of the answer, whether or not it is the expected one. */
+  function judge(authority: ReadAuthority): ReadFinding {
+    return {
+      caller: {
+        actorId: authority.actorId,
+        projectId: authority.projectId,
+      },
+      original: readsOriginal(expected, saved, authority),
+    };
+  }
+
+  return read(saved).pipe(Effect.map(judge), Effect.catchTag("AccessDenied", findNobody));
+}
+
+/** Detect a finding that permits the read. */
+function isOriginalReader({ original }: ReadFinding) {
+  return original;
+}
+
+/** Detect a finding that names who asked. */
+function namesCaller({ caller }: ReadFinding) {
+  return caller !== null;
+}
+
+/**
+ * Check that the caller of a write may read each repository now, and find out who asked.
+ * Every repository is asked for once, also after a denial, because a later answer can still name
+ * the caller. A refusal carries the caller of the first answer, or nobody without an answer.
+ */
+const confirmReads = Effect.fn(function* (
+  expected: ExpectedCaller,
+  repositories: readonly RepositoryBinding[],
+  services: ReadServices,
+) {
+  /** Ask for one repository on behalf of this caller. */
+  function find(saved: RepositoryBinding) {
+    return findReader(expected, saved, services);
+  }
+
+  const findings = yield* Effect.forEach(repositories, find);
+
+  if (!findings.every(isOriginalReader)) {
+    yield* new ReadDenied({
+      caller: findings.find(namesCaller)?.caller ?? null,
+    });
+  }
+});
+
+/** Require read access to each repository now. A refusal is audited once as "forbidden". */
 const requireRead = Effect.fn(function* (
   intent: HostIntent,
   repositories: readonly RepositoryBinding[],
@@ -363,12 +453,12 @@ const requireRead = Effect.fn(function* (
   services: HostServices,
 ) {
   /** Refuse each repository alike, so that the caller cannot tell which one is out of reach. */
-  function refuseRead() {
-    return refuse(intent, "forbidden", event, services);
+  function refuseRead({ caller }: ReadDenied) {
+    return refuse(intent, "forbidden", event, services, caller);
   }
 
-  yield* checkReads(intent, repositories, services).pipe(
-    Effect.catchTag("AccessDenied", refuseRead),
+  yield* confirmReads(intent, repositories, services).pipe(
+    Effect.catchTag("ReadDenied", refuseRead),
   );
 });
 
@@ -377,16 +467,26 @@ function hasIntendedBytes({ intent, payload }: HostCommand) {
   return sha256(payload) === intent.payloadDigest;
 }
 
-/** Compare the action, the host and the account of an adapter with the ones of a write. */
+/** Compare the installation and the registration of an adapter with the approved ones. */
+function isApprovedInstallation(
+  { installation, settings }: HostAdapter,
+  { binding }: RepositoryBinding,
+) {
+  // Two installations can share a host and an account, so neither of those tells them apart.
+  return installation === binding.adapter && settings === binding.settings;
+}
+
+/** Compare the action, the installation, the host and the account of an adapter with a write. */
 function servesIntent(adapter: HostAdapter, { action, destination }: HostIntent) {
   return (
     adapter.action === action &&
     adapter.apiRoot === destination.apiRoot &&
-    adapter.principalId === destination.principalId
+    adapter.principalId === destination.principalId &&
+    isApprovedInstallation(adapter, destination)
   );
 }
 
-/** Require the bytes and the adapter that the intent names. A difference is audited. */
+/** Require the bytes, the adapter and the project of the intent. A difference is audited. */
 const requireMatch = Effect.fn(function* (command: HostCommand, services: HostServices) {
   const { intent } = command;
 
@@ -396,6 +496,11 @@ const requireMatch = Effect.fn(function* (command: HostCommand, services: HostSe
 
   // The confirmation covers the saved host and account only, not the ones an adapter would use.
   if (!servesIntent(services.adapter, intent)) {
+    yield* refuse(intent, "approval", "write", services);
+  }
+
+  // A read check compares the caller's project only, not the one a repository was saved for.
+  if (!savedInProject(intent.projectId, boundRepositories(intent))) {
     yield* refuse(intent, "approval", "write", services);
   }
 });
@@ -551,7 +656,7 @@ const settle = Effect.fn(function* (ticket: Ticket, proof: Proof, { store }: Hos
 /** Bind the checks that the store repeats in the transaction of a mark. */
 function checksFor(intent: HostIntent, services: HostServices): HostChecks {
   return {
-    read: checkReads(intent, boundRepositories(intent), services),
+    read: confirmReads(intent, boundRepositories(intent), services),
     write: services.write,
   };
 }
@@ -784,10 +889,12 @@ const perform = Effect.fn(function* (
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
- * and the project of the intent, and for the saved repositories.
+ * and the project of the intent, and for the saved repositories. Both repositories are always
+ * asked for, so that the audit entry of a refusal can name the caller whom an answer confirmed.
  *
- * Other bytes than the intent names are refused with "approval" before the lookup, and so is an
- * adapter for another action, host or account.
+ * Other bytes than the intent names are refused with "approval" before the lookup. So is an
+ * adapter for another action, installation, registration, host or account, and so is a source or a
+ * destination that was saved for another project.
  *
  * An intent of another shape is a defect, and nothing is stored or audited for it.
  */
@@ -810,8 +917,9 @@ export function runHostOperation(
  * request, and also before an observation.
  *
  * Each request needs the same current authority as the first one, for the original destination.
- * Read access, the bytes, the adapter, both time limits and the shape of the intent are checked as
- * in `runHostOperation`, so read access is also checked in the transaction that commits each mark.
+ * Read access, the bytes, the adapter, the saved project, both time limits and the shape of the
+ * intent are checked as in `runHostOperation`, so read access is also checked in the transaction
+ * that commits each mark.
  */
 export function reconcileHostOperation(
   command: HostCommand,

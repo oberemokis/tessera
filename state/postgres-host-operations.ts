@@ -19,11 +19,19 @@ import {
   boundRepositories,
   hostInputDigest,
   mayDispatch,
+  type ExpectedCaller,
   type HostAuthority,
   type HostChecks,
+  type ReadDenied,
 } from "../policies/host-write.ts";
 import { verifyGrant } from "./postgres-approvals.ts";
 import { lockRequest } from "./postgres-commands.ts";
+import {
+  recordMark,
+  recordSettlement,
+  recordStale,
+  type AttemptStep,
+} from "./postgres-host-attempts.ts";
 import { recoveryClient, requireDatabase } from "./restore-hold.ts";
 
 /** Run one step in a transaction of its own. It is blocked inside a caller's transaction. */
@@ -97,9 +105,15 @@ export type StoredOperation = {
   readonly inputDigest: string;
 };
 
+/** Hold a locked operation together with its decoded write. */
+type LockedOperation = StoredOperation & {
+  /** Supply the stored write. */
+  readonly intent: HostIntent;
+};
+
 /** Describe a refusal with the only fields that the audit trail may show. */
 type Denial = {
-  /** Identify the project of the command. */
+  /** Identify the project of the command, or the one of a confirmed caller from elsewhere. */
   readonly projectId: string;
 
   /** Identify the request of the command. */
@@ -191,9 +205,61 @@ const insertDenial = Effect.fn(function* (denial: Denial) {
     'denied',${reason})`;
 });
 
-/** Name the actor of a refused write, or nobody if no check confirmed who asked. */
-function deniedActor({ actorId }: HostIntent, reason: HostDenialReason) {
-  return reason === "forbidden" ? unresolvedActor : actorId;
+/** Select the fields of a refusal that depend on who asked. */
+type DeniedParty = Pick<
+  Denial,
+  /** Select the project in which the refusal is recorded. */
+  | "projectId"
+  /** Select the actor, or nobody. */
+  | "actorId"
+  /** Select the alias, or its replacement. */
+  | "target"
+>;
+
+/** Name who asked without read access. Only a caller whom a check confirmed is named. */
+function forbiddenParty(
+  { projectId, destination }: HostIntent,
+  caller: ReadDenied["caller"],
+): DeniedParty {
+  if (caller === null) {
+    return {
+      projectId,
+      actorId: unresolvedActor,
+      target: destination.alias,
+    };
+  }
+
+  if (caller.projectId !== projectId) {
+    // The entry belongs to the caller's project, which must not learn an alias of this one.
+    return {
+      projectId: caller.projectId,
+      actorId: caller.actorId,
+      target: "redacted",
+    };
+  }
+
+  return {
+    projectId,
+    actorId: caller.actorId,
+    target: destination.alias,
+  };
+}
+
+/** Name who was refused. Every reason except "forbidden" follows a passed read check. */
+function deniedParty(
+  intent: HostIntent,
+  reason: HostDenialReason,
+  caller: ReadDenied["caller"],
+): DeniedParty {
+  if (reason === "forbidden") {
+    return forbiddenParty(intent, caller);
+  }
+
+  return {
+    projectId: intent.projectId,
+    actorId: intent.actorId,
+    target: intent.destination.alias,
+  };
 }
 
 /** Describe the refusal of a write without its content, its revisions or any host identifier. */
@@ -201,13 +267,12 @@ function writeDenial(
   intent: HostIntent,
   reason: HostDenialReason,
   event: HostDenialEvent = "write",
+  caller: ReadDenied["caller"] = null,
 ): Denial {
   return {
-    projectId: intent.projectId,
+    ...deniedParty(intent, reason, caller),
     requestId: intent.requestId,
-    actorId: deniedActor(intent, reason),
     action: intent.action,
-    target: intent.destination.alias,
     event,
     reason,
   };
@@ -258,11 +323,11 @@ const holdsGrant = Effect.fn(function* (
 /** Check read access now. A denial leaves an audit entry and is returned as a value. */
 const holdsRead = Effect.fn(function* (intent: HostIntent, read: HostChecks["read"]) {
   /** Audit the denial as a value, because a failure here would undo its entry. */
-  function denyRead() {
-    return Effect.as(insertDenial(writeDenial(intent, "forbidden")), false);
+  function denyRead({ caller }: ReadDenied) {
+    return Effect.as(insertDenial(writeDenial(intent, "forbidden", "write", caller)), false);
   }
 
-  return yield* Effect.as(read, true).pipe(Effect.catchTag("AccessDenied", denyRead));
+  return yield* Effect.as(read, true).pipe(Effect.catchTag("ReadDenied", denyRead));
 });
 
 /** Validate one version of an operation. A row of another shape is a defect and no refusal. */
@@ -306,15 +371,40 @@ function isCurrent(held: Ticket, stored: Ticket) {
   return held.operationId === stored.operationId && held.fence === stored.fence;
 }
 
-/** Lock an operation and return it, or nothing once another participant changed it. */
-const lockCurrent = Effect.fn(function* (held: Ticket) {
+/** Say whether a ticket still has its place. Only a mark can do without an open request. */
+function keepsPlace(held: Ticket, stored: Ticket, step: AttemptStep) {
+  if (!isCurrent(held, stored)) {
+    return false;
+  }
+
+  return step === "dispatch" || stored.state === "dispatched";
+}
+
+/** Lock the operation of a ticket for one step. A lost place leaves one entry and gives nothing. */
+const lockForStep = Effect.fn(function* (held: Ticket, step: AttemptStep) {
   const stored = yield* lockOperation(held);
 
   if (!stored) {
+    yield* recordStale(held, undefined, step);
+
     return undefined;
   }
 
-  return isCurrent(held, stored.ticket) ? stored : undefined;
+  // Decode before the comparison, because the entry of a lost place names the stored write too.
+  const intent = yield* intentFrom(stored.intent);
+
+  if (!keepsPlace(held, stored.ticket, step)) {
+    yield* recordStale(held, intent, step);
+
+    return undefined;
+  }
+
+  const locked: LockedOperation = {
+    ...stored,
+    intent,
+  };
+
+  return locked;
 });
 
 /** Encode a receipt for its column. A JSON null would count as a receipt. */
@@ -393,13 +483,20 @@ const replay = Effect.fn(function* (stored: StoredOperation, digest: string) {
   return conflict;
 });
 
-/** Look for the command first, and check the approval only for a new write. */
+/** Require the digest of the write itself, then look for the command before its approval. */
 const reserveLocked = Effect.fn(function* (
   command: HostAuthority,
   digest: string,
   write: Effect.Effect<unknown, AccessDenied>,
 ) {
   const { intent, grant } = command;
+
+  // Compare before the lookup, so that the answer does not tell whether an operation exists.
+  if (digest !== hostInputDigest(intent)) {
+    yield* insertDenial(writeDenial(intent, "approval"));
+
+    return refusal("approval");
+  }
 
   // No row exists before the first reservation, so the request key itself needs a lock.
   yield* lockRequest(intent);
@@ -421,8 +518,12 @@ const reserveLocked = Effect.fn(function* (
  * Store the intent before any request, or return the operation that the same command stored.
  * A new intent needs an approval that covers it and a valid grant. Otherwise it is denied with the
  * reason "approval", and the denial is audited.
+ *
+ * A digest of other inputs than the ones of the write is denied and audited in the same way,
+ * whether or not an operation is stored. The grant is not checked then, so the approval stays
+ * usable.
  * @param command Write with its approval and grant.
- * @param digest Digest of the write's inputs.
+ * @param digest Digest of the write's inputs. The store computes it again and compares both.
  * @param write Current authority of the caller. It runs inside the transaction without a network.
  */
 export function reserveOperation(
@@ -460,20 +561,18 @@ const dispatchAge = Effect.fn(function* ({ projectId, actorId, requestId }: Oper
 
 /** Compare the inputs of two writes. Parts that can change for the same target do not count. */
 function describesSameWrite(requested: HostIntent, stored: HostIntent) {
-  // The caller supplied the digest in the row, so only digests computed here prove a match.
+  // An older row can hold a digest that nobody compared, so only digests computed here count.
   return hostInputDigest(requested) === hostInputDigest(stored);
 }
 
 /** Require that a command describes the stored write. Another write is audited and gives false. */
-const matchesStored = Effect.fn(function* (requested: HostIntent, stored: StoredOperation) {
-  const storedIntent = yield* intentFrom(stored.intent);
-
-  if (describesSameWrite(requested, storedIntent)) {
+const matchesStored = Effect.fn(function* (requested: HostIntent, stored: HostIntent) {
+  if (describesSameWrite(requested, stored)) {
     return true;
   }
 
   // Name the stored write, because the ticket belongs to it and not to the one in the command.
-  yield* insertDenial(writeDenial(storedIntent, "approval"));
+  yield* insertDenial(writeDenial(stored, "approval"));
 
   return false;
 });
@@ -508,17 +607,17 @@ const markLocked = Effect.fn(function* (
     /** The host treats every request as a new one. */
     | null,
 ) {
-  const current = yield* lockCurrent(held);
+  const current = yield* lockForStep(held, "dispatch");
 
   if (!current) {
     return refusal("stale");
   }
 
-  if (!(yield* matchesStored(command.intent, current))) {
+  const { ticket, intent } = current;
+
+  if (!(yield* matchesStored(command.intent, intent))) {
     return refusal("approval");
   }
-
-  const { ticket } = current;
 
   // Read the age under the lock, because the wait for the lock counts as well.
   const elapsedMs = yield* dispatchAge(ticket);
@@ -533,10 +632,14 @@ const markLocked = Effect.fn(function* (
     return refusal(denied);
   }
 
-  return yield* advance({
+  const marked = yield* advance({
     ...ticket,
     state: "dispatched",
   });
+
+  yield* recordMark(held, intent);
+
+  return marked;
 });
 
 /**
@@ -548,7 +651,10 @@ const markLocked = Effect.fn(function* (
  * "forbidden". A command for another write, terms for another write and lost authority are denied
  * with "approval". Lost read access and another write in the command or the terms are audited, and
  * they change neither the operation nor the approval. For a command with another write, the entry
- * names the stored one.
+ * names the stored one. The entry of lost read access names the caller whom a check confirmed.
+ *
+ * An accepted mark and a stale one each leave one entry with the number of the attempt. If the
+ * entry cannot be stored, the mark is undone as well. An unsafe mark leaves no entry.
  * @param ticket Current version of the operation.
  * @param command Stored write with its approval and grant.
  * @param checks Current authority of the caller. Both run inside the transaction without a network.
@@ -579,14 +685,14 @@ const confirmLocked = Effect.fn(function* (
   command: HostAuthority,
   checks: HostChecks,
 ) {
-  const current = yield* lockCurrent(held);
+  const current = yield* lockForStep(held, "confirm");
 
   // Another participant moved the operation on, which says nothing about the authority.
-  if (current?.ticket.state !== "dispatched") {
+  if (!current) {
     return false;
   }
 
-  if (!(yield* matchesStored(command.intent, current))) {
+  if (!(yield* matchesStored(command.intent, current.intent))) {
     return false;
   }
 
@@ -601,8 +707,8 @@ const confirmLocked = Effect.fn(function* (
  * expiry are checked in one transaction, and every refusal is audited as for the mark. A failed
  * check of the grant can revoke the approval.
  *
- * A ticket that is no longer current, or one without an open request, gives false without an audit
- * entry.
+ * A ticket that is no longer current, or one without an open request, gives false and leaves one
+ * entry with the number of its attempt. An accepted confirmation leaves no entry of its own.
  * @param ticket Version of the operation that the mark returned.
  * @param command Stored write with its approval and grant.
  * @param checks Current authority of the caller. Both run inside the transaction without a network.
@@ -653,18 +759,23 @@ const settleLocked = Effect.fn(function* (
     /** No earlier request had an effect, and none can have one later. */
     | "absent",
 ) {
-  const current = yield* lockCurrent(held);
+  const current = yield* lockForStep(held, "settle");
 
-  if (current?.ticket.state !== "dispatched") {
+  if (!current) {
     return refusal("stale");
   }
 
-  return yield* advance(withOutcome(current.ticket, outcome));
+  const settled = yield* advance(withOutcome(current.ticket, outcome));
+
+  yield* recordSettlement(held, current.intent, outcome);
+
+  return settled;
 });
 
 /**
  * Store the outcome of a request. A ticket that is no longer current is denied as "stale", and so
- * is a ticket without an open request.
+ * is a ticket without an open request. Each decision leaves one entry with the number of the
+ * attempt and without the effect. If the entry cannot be stored, the outcome is undone as well.
  */
 export function settleOperation(
   ticket: Ticket,
@@ -726,13 +837,26 @@ export function readRunOperations(
   return commitStep(selectRunOperations(projectId, runId));
 }
 
-/** Record a refusal that no other step records, with safe metadata of the intent only. */
+/**
+ * Record a refusal that no other step records, with safe metadata only.
+ * @param intent Write that was refused.
+ * @param reason Category of the refusal.
+ * @param event Whether the write or its outcome was refused.
+ * @param caller Caller whom a read check confirmed. It matters for "forbidden" only, and an omitted
+ * one counts as nobody. A caller of another project gets the entry in that project, without the
+ * alias of the destination.
+ */
 export function auditHostDenial(
   intent: HostIntent,
   reason: HostDenialReason,
   event: HostDenialEvent,
+  caller?:
+    /** A read check answered for this actor and project. */
+    | ExpectedCaller
+    /** No read check answered, so nobody is confirmed. */
+    | null,
 ): StoreStep<void> {
-  return commitStep(insertDenial(writeDenial(intent, reason, event)));
+  return commitStep(insertDenial(writeDenial(intent, reason, event, caller)));
 }
 
 /** Offer the PostgreSQL steps as the store that a host operation asks for. */

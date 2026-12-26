@@ -90,7 +90,11 @@ and repeat on a new copy from a verified backup.
   verify the sequence through 014 and repeat to check there is no further work.
   This is a forward-only change: since 005, two operators can reuse a
   request ID. Never edit migration history or roll records back to the old
-  uniqueness rule.
+  uniqueness rule. The [journal test](postgres.test.ts) rehearses restored
+  copies at 001–005 and 001–006: the upgrade gives the schema of a new
+  database, keeps the rows and leaves the copy held. Today's migrations build
+  these prefixes, not a historical release, so a dump of an old release can
+  still differ.
 - The [inspector](restore.ts) requires the full 001–014 sequence, the guided
   tables, the operation tables that the supplied readers query, DBOS 5.7.0
   schema version 136, `tessera-guided-v1`, application version `v1` and the
@@ -167,3 +171,6 @@ repository root. The suite uses disposable databases, a real DBOS worker
 and a local model endpoint. It exercises a 004 upgrade, an empty operation
 ledger, snapshots around submission, incompatible versions, lost evidence
 and status repair. It does not certify external backup media or failover.
+
+Run `TESSERA_TEST_POSTGRES=1 bun run test state/postgres.test.ts` for the
+upgrades of restored copies at 001–005 and 001–006.
