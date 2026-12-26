@@ -10113,6 +10113,9 @@
         "docs/specs/tools.json",
         "runtime/README.md",
         "state/README.md",
+        "local-browser-fixture.ts",
+        "local-browser.test.ts",
+        "local-orca-browser.test.ts",
         "docs/reports.json#/E-12"
       ],
       "acceptance": [
@@ -10187,7 +10190,52 @@
       ],
       "review_focus": "Try to turn a failed run into a pass and a denial into silence. Check that no refusal reveals whether a record exists.",
       "verification_refs": ["docs/specs/tools.json#/verification/1"],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-12:AC-01",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Let the first operation fail or skip its check, repeat it with equal bytes, and evaluate before and after the first one is judged, with and without operations in the observations.",
+          "artifact": "docs/reports.json#/E-12/01"
+        },
+        {
+          "acceptance_id": "E-12:AC-02",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Damage the stored bytes with one update, import them under a new operation, and compare the records and the retention with those of an intact object.",
+          "artifact": "docs/reports.json#/E-12/01"
+        },
+        {
+          "acceptance_id": "E-12:AC-03",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Import inside an open transaction of the client, count the questions, loads and entries, and repeat the import outside.",
+          "artifact": "docs/reports.json#/E-12/01"
+        },
+        {
+          "acceptance_id": "E-12:AC-04",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Allow and deny imports under a named policy, read the audit rows, then lock the audit table and measure the time until the failure.",
+          "artifact": "docs/reports.json#/E-12/01"
+        },
+        {
+          "acceptance_id": "E-12:AC-05",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Withdraw the right during a conflict, a damaged or expired object and a load that does not match, and compare each refusal with an earlier withdrawal.",
+          "artifact": "docs/reports.json#/E-12/01"
+        },
+        {
+          "acceptance_id": "E-12:AC-06",
+          "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+          "result": "pass",
+          "check": "Evaluate equal imports of two projects, read the names in the verdict, and exchange outputs between OpenCode and an isolated Orca.",
+          "artifact": "docs/reports.json#/E-12/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-12/01",
+      "verified_revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
       "scope": "proposal",
       "area": "E"
     },

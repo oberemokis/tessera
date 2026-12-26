@@ -2322,5 +2322,38 @@
         }
       }
     }
+  },
+  "E-12": {
+    "01": {
+      "title": "Bind imported evidence to its operation, project and policy",
+      "revision": "8489fa1d9e04d8b3c155bac03446317c7bd84072",
+      "context": "Checked on 2026-12-26 with PostgreSQL 18.7 and Bun 1.5.0 on macOS. The storage cases ran on a disposable database, the evaluation cases on values in memory. One live case exchanged outputs between OpenCode 2.5.1 and an isolated Orca 1.4.310, and two live cases completed or failed a run with a browser check on that Orca. No model ran. In the full check, 20 of 156 files failed on a loaded machine, most of them because the PostgreSQL container did not start within its limit. They were repeated on their own: 15 files passed at once, and what still failed in the other five passed in a second repeat with one worker. Every case that needs no installed application passed at least once on this revision. No independent review was held: by decision of the owner of 2026-12-25 a finished function is published without waiting for another review. Limits: an open transaction is seen only on the same client, so a transaction of another client on the same database goes unnoticed. The policy name is a statement of the trusted caller, and nothing compares it with the rule in force. An observation without an operation keeps its earlier weakness for equal bytes, so a new host has to name the operation. A caller that receives the failure of the audit write must treat the import as refused, but a write that ends exactly at the limit can still appear. No production route imports outputs yet. Windows and Linux were not run here.",
+      "criteria": {
+        "E-12:AC-01": {
+          "result": "pass",
+          "observations": "A first run that failed or skipped its check and a passing repeat wrote reports with the same bytes. The criterion stayed inconclusive until the first run had a verdict of its own. An observation that names its operation was not supported by the equal report of another one, and an observation without an operation judged none beside a bound one. Records without an operation decoded and were judged as before."
+        },
+        "E-12:AC-02": {
+          "result": "pass",
+          "observations": "With one stored object damaged, an import of the same bytes under a new operation was refused as unavailable evidence. No record stayed, and the retention of the damaged object was the same as before. An intact object served the second import."
+        },
+        "E-12:AC-03": {
+          "result": "pass",
+          "observations": "An import inside an open transaction of the same client was refused as nested before the first permission question. Nothing was loaded or stored, no entry was written that a rollback could remove, and the outer transaction stayed usable. The same denied import outside a transaction asked once and left its entry in the audit trail."
+        },
+        "E-12:AC-04": {
+          "result": "pass",
+          "observations": "A denial and an accepted import under a named policy both recorded that name, and the outcome was passed on its own and not derived from another field. A blank name was refused before the first question. The audit write has a limit of five seconds: with the audit table locked by another session a denied and an allowed import each ended after four to nine seconds with a typed failure, and no import stayed."
+        },
+        "E-12:AC-05": {
+          "result": "pass",
+          "observations": "The right was taken away while a repeated import failed for another reason: a conflict, a damaged object, an expired one and a load that did not match. Each time the caller got the same refusal as for a right that had ended earlier, with one denial in the audit trail. With the right in place each original failure was returned."
+        },
+        "E-12:AC-06": {
+          "result": "pass",
+          "observations": "Two projects had imports with equal owners, operations and digests. Only those of the evaluated project counted. The verdict named the project, the definition of the check and the started operations whose own report had been judged. The live case with OpenCode and Orca returned the same names for the outputs that each client had read from the other."
+        }
+      }
+    }
   }
 }
