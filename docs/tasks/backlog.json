@@ -9137,7 +9137,6 @@
       "rationale": "Provider transport identifies deliveries. The workflow must separately identify logical commands, validate the current target and recover across restarts.",
       "outputs": [
         "core/trigger.ts",
-        "core/settings.ts",
         "core/tessera.schema.json",
         "orchestration/trigger.ts",
         "orchestration/trigger.test.ts",
@@ -9147,7 +9146,32 @@
         "state/postgres-triggers.test.ts",
         "api/contract.ts",
         "api/operations.ts",
-        "local-api.test.ts",
+        "api/README.md",
+        "api/cli.ts",
+        "api/http.ts",
+        "api/install.test.ts",
+        "api/install.ts",
+        "api/mcp.ts",
+        "api/webhook.test.ts",
+        "api/webhook.ts",
+        "core/README.md",
+        "core/configuration.ts",
+        "core/trigger.test.ts",
+        "local-access.ts",
+        "local-api.ts",
+        "local-mcp.test.ts",
+        "local-triggers.test.ts",
+        "local-triggers.ts",
+        "orchestration/README.md",
+        "runtime/repository-host-fixture.ts",
+        "runtime/trigger-facts.test.ts",
+        "runtime/trigger-facts.ts",
+        "state/README.md",
+        "state/postgres-commands.ts",
+        "state/postgres-inbox.ts",
+        "state/recovery.md",
+        "state/restore.test.ts",
+        "state/restore.ts",
         "docs/reports.json#/G-19"
       ],
       "acceptance": [
@@ -9215,7 +9239,45 @@
         "docs/specs/progress.json#/verification/7",
         "docs/specs/api.json#/verification/3"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-19:AC-01",
+          "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+          "result": "pass",
+          "check": "Deliver issue, change, push and workflow events through the receiver with the rules of both providers and with none, and compare the runs, claims and evidence.",
+          "artifact": "docs/reports.json#/G-19/01"
+        },
+        {
+          "acceptance_id": "G-19:AC-02",
+          "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+          "result": "pass",
+          "check": "Send a comment with commands and events of a foreign account, a fork, a closed issue and another repository, take the grants away one by one, and list the requests to the host.",
+          "artifact": "docs/reports.json#/G-19/01"
+        },
+        {
+          "acceptance_id": "G-19:AC-03",
+          "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+          "result": "pass",
+          "check": "Repeat a delivery with its ID and with another one, stop the flow after each step, race ten actors, and count runs, receipts and claims.",
+          "artifact": "docs/reports.json#/G-19/01"
+        },
+        {
+          "acceptance_id": "G-19:AC-04",
+          "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+          "result": "pass",
+          "check": "Let an older answer arrive last, send the events of an own issue and of another account, and fill the limits of a rule from two sides.",
+          "artifact": "docs/reports.json#/G-19/01"
+        },
+        {
+          "acceptance_id": "G-19:AC-05",
+          "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+          "result": "pass",
+          "check": "Miss a delivery, refresh by hand through the API, the command line and MCP, deliver it later, and edit, disable or remove the rule with a claim pending.",
+          "artifact": "docs/reports.json#/G-19/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-19/01",
+      "verified_revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
       "scope": "proposal",
       "area": "G"
     },

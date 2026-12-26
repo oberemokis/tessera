@@ -2293,5 +2293,34 @@
         }
       }
     }
+  },
+  "G-19": {
+    "01": {
+      "title": "Start or refresh a run once per authorized host event",
+      "revision": "d94d53d1ba7b9c2976c52d01999894bae45c60f5",
+      "context": "Checked on 2026-12-26 with PostgreSQL 18.7 and Bun 1.5.0 on macOS. GitHub was observed live on 2026-12-26 in a private lab repository of the owner with REST version 2022-11-28: a temporary webhook sent its deliveries through the forwarding relay of GitHub to the local receiver, which checked each signature. Afterwards the webhook and the branch were removed and the issues and the change were closed. GitLab deliveries are controlled: they pass the same receiver, inbox and flow against a loopback server with recorded answer shapes. The live GitLab route stays off until G-20 (#95). All issues, accounts and comments are synthetic and no model ran. No independent review was held: by a decision of the owner on 2026-12-25 open findings do not block a finished function. Limits: one drain looks at no more than 20 linked changes of a push; the others wait for the next event or a manual refresh. Tessera has no scheduler, so a deferred entry needs another delivery of the project, a redelivery at the host, a manual refresh or a new start of the worker. A start that failed as often as its rule allows holds one place of the rule until the owner changes the rule. A crash between the submission and the record of the decision leaves the run without its row start, and a refresh can leave its evidence without its row; the claim and the evidence still name the run. A removed rule leaves its pending claims behind, which act again only if the same rule comes back unchanged. An issue can change between the read of the trigger and the capture of the run; the run uses the capture. Spend is bounded by the number of runs, and each of them still waits for a human approval. A missed event is recovered by a manual refresh of one object; nothing scans a repository. Windows and Linux were not run by hand.",
+      "criteria": {
+        "G-19:AC-01": {
+          "result": "pass",
+          "observations": "With no rule a live event of a new issue left one stored reason, no-rule, and no run. With the rule a new issue started exactly one run, which waited for approval, although GitHub sent two events for it, opened and status_changed. A push to a linked change recorded its new head for the change and the push rule without a new run, and the finished workflow run of that head was added with its attempt and result. In the controlled checks of both providers an accepted issue event started exactly one run that waited for approval, and change, push and CI events recorded the new head for the run that Tessera had linked to the change, without a new run. Every fact came from a read with the account of the session, never from the delivery. The rules matched the repository by its installation and ID, the event kind, the selected workflow and the head: an event of another repository with the same number started nothing. With no rule nothing was read, submitted or refreshed."
+        },
+        "G-19:AC-02": {
+          "result": "pass",
+          "observations": "The flow never sees a text of the host: neither the facts nor a refusal repeat one, so a command in a comment cannot be read as a command. Live, a comment with the words /tessera start, /approve and a request to merge changed nothing: the counts of runs, receipts and claims stayed at one. An issue of an account that the rule does not name, an issue with the marker of Tessera and an issue under a disabled rule started nothing. With the grant for the project taken away the entries stayed open without a decision, and the run started after its return. All 95 requests to the host were GET, no write of a host was recorded, all three runs still waited for approval, and neither the token, the key of the webhook nor a title, body or comment was found in any table. A foreign account, a closed issue, a change from a fork, an unlinked change and a disabled rule started and refreshed nothing, and the reason was stored. Without the grant to read the repository the inbox stayed unread; without the grant to start, the task or the command grant nothing started, and the entry went on after the return of the first two. A host whose reader nobody has proven was asked nothing. The flow has no operation that writes to a host, its reads are GET requests, and a started run waited for the human approval like every other one."
+        },
+        "G-19:AC-03": {
+          "result": "pass",
+          "observations": "The request and run IDs follow from the project, the rule, the installation, the repository and the object, so a repeated delivery, the same event under another ID and a manual refresh named one command. A crash after each step from the claim to the settled entry was recovered with one run and one receipt, and the command that was saved with the claim was submitted again. Ten actors at once got one claim in PostgreSQL. Another object, rule or project gives another run, and a person can still start one by hand under an own request ID."
+        },
+        "G-19:AC-04": {
+          "result": "pass",
+          "observations": "Each read takes a number before it begins, so an answer that was older but arrived later did not replace the newer head, for both providers. What Tessera wrote itself, proven by its account and its marker, started nothing, also through a comment of somebody else on it. An account that the rule does not name, for example another bot, started nothing. One rule kept its limits for active runs, starts in a time window and attempts; two objects at once got the only free place once. Every decision was stored with the rule, the object, the outcome and one reason of a fixed list, without a text of the host."
+        },
+        "G-19:AC-05": {
+          "result": "pass",
+          "observations": "Live, a delivery that the receiver did not accept was unknown to the inbox. A manual refresh through the API started the run, and the delivery that came later added none. A manual refresh through the API, the command line and the MCP server used the same claim, so the later delivery of the missed event found its run and started nothing. A disabled or edited rule cancelled a claim that had not been submitted, a submitted one kept its run, and the rules and the grants were read again for each object. The state and the refresh name for each rule the outcome, the reason and the runs that the caller may see; a run whose status the caller may not read was hidden and not refreshed."
+        }
+      }
+    }
   }
 }
