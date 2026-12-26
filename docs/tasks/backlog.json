@@ -10783,18 +10783,35 @@
       "goal": "Let a recorded decision cover exactly one repository and one account, check the history on objects whose content was verified, and return a receipt only to a caller who may still read both sides. Have every kind of approved write reviewed independently before a route uses it.",
       "rationale": "No product route is enabled yet. The decisions of the owner about a route depend on what one entry covers.",
       "outputs": [
-        "workspace/publication.ts",
-        "workspace/publication.test.ts",
-        "workspace/README.md",
-        "orchestration/publication.ts",
-        "orchestration/publication.test.ts",
-        "orchestration/README.md",
-        "publication.test.ts",
+        "ci-control.test.ts",
+        "core/repository.ts",
         "docs/git-hosting.md",
-        "orchestration/review-request.ts",
-        "orchestration/host-feedback.ts",
-        "review-request.test.ts",
         "host-feedback.test.ts",
+        "host-operation.test.ts",
+        "orchestration/ci-control.ts",
+        "orchestration/host-delivery.test.ts",
+        "orchestration/host-delivery.ts",
+        "orchestration/host-feedback.ts",
+        "orchestration/host-operation-fixture.ts",
+        "orchestration/host-operation.ts",
+        "orchestration/publication.test.ts",
+        "orchestration/publication.ts",
+        "orchestration/README.md",
+        "orchestration/review-request.ts",
+        "policies/branch-publication.test.ts",
+        "policies/branch-publication.ts",
+        "policies/host-feedback.test.ts",
+        "policies/host-feedback.ts",
+        "policies/review-request.test.ts",
+        "policies/review-request.ts",
+        "policies/visible-text.ts",
+        "publication.test.ts",
+        "review-request.test.ts",
+        "runtime/repository-host.test.ts",
+        "runtime/repository-host.ts",
+        "workspace/publication.test.ts",
+        "workspace/publication.ts",
+        "workspace/README.md",
         "docs/reports.json#/G-24"
       ],
       "acceptance": [
@@ -10850,7 +10867,45 @@
       ],
       "review_focus": "Try to use a recorded decision for another repository or account, to hide a commit from the checks and to read a receipt after the access ended.",
       "verification_refs": ["docs/specs/security.json#/verification/1"],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-24:AC-01",
+          "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+          "result": "pass",
+          "check": "Publish with a decision for another repository, account, project and web origin, and count the requests to the Git server and to both API servers; then publish the recorded pair with the same approval. Repeat it for a review request, there also with another host address, and for a workflow start.",
+          "artifact": "docs/reports.json#/G-24/01"
+        },
+        {
+          "acceptance_id": "G-24:AC-02",
+          "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+          "result": "pass",
+          "check": "Replace a commit in the object store before the checks, plan its return before the push and compare the branch; copy a history with a replaced tip, tree and blob; publish an untouched history as the control.",
+          "artifact": "docs/reports.json#/G-24/01"
+        },
+        {
+          "acceptance_id": "G-24:AC-03",
+          "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+          "result": "pass",
+          "check": "End the read access to each side during the last look at a branch, a review request and a comment, then restore it and repeat the request.",
+          "artifact": "docs/reports.json#/G-24/01"
+        },
+        {
+          "acceptance_id": "G-24:AC-04",
+          "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+          "result": "pass",
+          "check": "Ask to publish under another run than the accepting one and look for a stored operation; publish under the accepting run as the control.",
+          "artifact": "docs/reports.json#/G-24/01"
+        },
+        {
+          "acceptance_id": "G-24:AC-05",
+          "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+          "result": "pass",
+          "check": "Give each of the four write paths with the shared engine to an independent security reviewer on one revision, and settle each finding or record the decision of the owner.",
+          "artifact": "docs/reports.json#/G-24/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-24/01",
+      "verified_revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
       "scope": "proposal",
       "area": "G"
     },

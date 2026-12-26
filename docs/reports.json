@@ -2503,5 +2503,34 @@
         }
       }
     }
+  },
+  "G-24": {
+    "01": {
+      "title": "Close the open findings about approved host writes",
+      "revision": "61b2449db9a11a41e41a8736bd12aa39db117f26",
+      "context": "Checked on 2026-12-26 on macOS arm64 with Bun 1.5.0, PostgreSQL 18.7 in disposable containers, the real Git and controlled servers for Git and for the API. bun run check with PostgreSQL passed on the revision: 7550 cases, 7471 passed, of them 2025 on PostgreSQL, 0 failed, 79 skipped, because they need external programs or hosts. All accounts, repositories and approvals are synthetic. No live host was used for this task: the observations on github.com in the reports of G-10, G-11, G-12 and G-14 were made before the route, the copy and the last read check changed. No route is enabled. Four independent security reviews judged this revision, one for each kind of write and all with the shared engine: the push, the workflow start and the comments were approved, and the review requests got a warning. No review found changed approved content, a second send of an uncertain write or a receipt after the read access had ended. A write other than a push can still leave after its approval has ended, a push does not compare an address that moved meanwhile, and a repository that is exchanged at the path of the destination after its identity was checked is not excluded. The same patch was reviewed before on an earlier commit of main. Both rounds together left one medium finding, fifteen low ones, six clarifications of documents and comments and two unproven effects open: they are the criteria of G-25 (#106). The second round rates one of the low ones, a write that can leave after its approval has ended, as medium. The owner decided on 2026-12-26 about all of them: publish with them and enable no route until G-25 is closed. Conditions that the owner confirms before a route is enabled, because no code checks them: the caller owns the run of a review, a comment or a workflow start, a review or a comment can start automation of the host, no process below the project can read the environment of Git, and the visibility of the target can still change after it was read. Limits: a damaged tip of the destination refuses the push, a shallow one cannot prove the base; a partial clone and a project of another account are refused; the copy needs the disk space of the history of one commit and ends after two minutes. A branch can move between the last check and a workflow start. A push can outlive its host process, and only a transfer without any byte ends after 60 seconds. Not observed: a real GitLab, Windows, rulesets and a 403 of a live host for a comment, a host process that stops between the record and the request.",
+      "criteria": {
+        "G-24:AC-01": {
+          "result": "pass",
+          "observations": "With a decision for another project, another repository of the same installation, another account or another web origin, and without a decision, a push was refused as disabled. The Git server received no request, no operation was stored, and the approval was not used up: the same approval then published the recorded pair. Neither API server received a further request. A review request was refused as disabled for another project, installation, host address, repository and account, without a write or a stored operation, and the same approval then published. A workflow start was refused as not adopted for another project, account and repository, without a request to the host or a stored operation; its control used a new approval."
+        },
+        "G-24:AC-02": {
+          "result": "pass",
+          "observations": "A middle commit that adds a private path was replaced by a clean one in the object store of the project before the checks, with its return planned directly before the push. The checks already refused the push as missing, so nothing was pushed and the branch stayed absent. The copy failed for a replaced tip, tree and blob, and a replaced tip of the destination did not prove the base. An untouched history of the same shape without a private path was published."
+        },
+        "G-24:AC-03": {
+          "result": "pass",
+          "observations": "The read access to the source, and in another case to the destination, ended during the last look at the branch and at a review request. For a comment both sides are one repository, and its grant ended. Each call ended as forbidden with one audit entry and no receipt, and the stored outcome stayed. After the access was back the same request returned that outcome, and the host received no second write. With a controlled adapter the access also ended while the confirmation before the write failed: the caller got forbidden instead of the original failure, and nothing was sent."
+        },
+        "G-24:AC-04": {
+          "result": "pass",
+          "observations": "A record that another run had accepted was refused as unaccepted, and no operation was stored. The run that accepted the commit published it."
+        },
+        "G-24:AC-05": {
+          "result": "pass",
+          "observations": "Four independent security reviewers assessed the push, the workflow start, the review request and the comment on this one revision, whose parent was the tip of main and which was published unchanged. Verdicts: three approvals and one warning for the review requests. No reviewer found changed approved content, a second send of an uncertain write or a receipt after the read access had ended. For everything that they and the round before left open, one medium finding, fifteen low ones, six clarifications and two unproven effects, the owner decided on 2026-12-26: publish, correct it in G-25 (#106), and enable no route before that task is closed. The medium one: the approval of a review request does not name the readers of its target, so a target that becomes public later is not refused. One of the low ones is rated medium by the last review of the review requests: the access facts are read again after the last approval check without a deadline, so a write other than a push can leave after its approval has ended. No route is enabled: nothing outside of tests supplies a recorded decision."
+        }
+      }
+    }
   }
 }
