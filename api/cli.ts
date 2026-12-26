@@ -19,6 +19,8 @@ import {
   Selection,
   Start,
   Target,
+  TriggerRefresh,
+  TriggerSelection,
 } from "./operations.ts";
 
 /** Project scope common to all project-bound commands. */
@@ -458,7 +460,7 @@ const evidence = Command.make(
   ),
 );
 
-/** Name the repository of a workflow. */
+/** Name the repository of a workflow or of an object that the triggers judge. */
 const repositoryFlag = Flag.String("repository").pipe(
   Flag.withDescription("Alias of a configured repository."),
 );
@@ -642,6 +644,68 @@ const ci = Command.make("ci").pipe(
     ),
     workflowCommand("run").pipe(Command.withDescription("Start an approved workflow once.")),
     workflowState.pipe(Command.withDescription("Show the CI operations of a run.")),
+  ]),
+);
+
+/** Show what the triggers of a project decided. Reading the decisions judges nothing again. */
+const listTriggers = Command.make(
+  "list",
+  project,
+  Effect.fn(
+    /** Validate the project and display its decisions with the evidence of their runs. */
+    function* showTriggerState(args) {
+      const params = yield* input(TriggerSelection, args);
+
+      const api = yield* client;
+
+      yield* reply(
+        api.triggerState({
+          params,
+        }),
+      );
+    },
+  ),
+);
+
+/** Ask the triggers to judge one object now, for example after a missed delivery. */
+const refreshTrigger = Command.make(
+  "refresh",
+  {
+    /** Select the project whose rules apply. */
+    ...project,
+    /** Name the repository that contains the object. */
+    repository: repositoryFlag,
+    /** Name the issue or the change to judge. */
+    object: Flag.String("object").pipe(
+      Flag.withDescription("Object as issue/<number> or change/<number>."),
+    ),
+  },
+  Effect.fn(
+    /** Validate the request and display the report. An ignored or deferred object is an answer. */
+    function* refreshObject(args) {
+      const payload = yield* input(TriggerRefresh, {
+        schemaVersion: 1,
+        ...args,
+      });
+
+      const api = yield* client;
+
+      yield* reply(
+        api.triggerRefresh({
+          payload,
+        }),
+      );
+    },
+  ),
+);
+
+/** Group the trigger commands. The rules have no command, because only the host supplies them. */
+const trigger = Command.make("trigger").pipe(
+  Command.withSubcommands([
+    listTriggers.pipe(Command.withDescription("Show what the trigger rules decided.")),
+    refreshTrigger.pipe(
+      Command.withDescription("Judge one issue or change by the present trigger rules."),
+    ),
   ]),
 );
 
@@ -877,6 +941,7 @@ const cli = Command.make("tessera").pipe(
     control("cancel").pipe(Command.withDescription("Cancel the execution at the given ticket.")),
     evidence.pipe(Command.withDescription("Retrieve evidence as base64 in JSON.")),
     ci.pipe(Command.withDescription("Preview, start and read workflow runs.")),
+    trigger.pipe(Command.withDescription("List trigger decisions and refresh one object.")),
     decision.pipe(Command.withDescription("List and answer what waits inside a run.")),
   ]),
 );

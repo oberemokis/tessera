@@ -13,9 +13,9 @@ import {
 } from "effect";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import { client, disconnected, failure, invalidInput, transport } from "./client.ts";
-import { Selection, Start, Target } from "./operations.ts";
+import { Selection, Start, Target, TriggerRefresh } from "./operations.ts";
 
-/** Callers choose a configuration lookup, status query, or guided execution start. */
+/** Callers choose a lookup, a guided execution start or a refresh through the trigger rules. */
 const names = S.Literals([
   /** Callers select configuration to inspect public task settings for an optional profile. */
   "configuration",
@@ -23,7 +23,14 @@ const names = S.Literals([
   "status",
   /** Callers select start to initiate a guided run for approval. */
   "start",
+  /** Callers select triggerState to read what the trigger rules of the project decided. */
+  "triggerState",
+  /** Callers select triggerRefresh to have one object judged, which can start or refresh a run. */
+  "triggerRefresh",
 ]);
+
+/** List the tools that can change something. Every other tool is announced as read-only. */
+const changingTools = new Set<typeof names.Type>(["start", "triggerRefresh"]);
 
 /** Bind one MCP session to an actor, a project and a nonempty allowlist of tools. */
 const binding = S.fromJsonString(
@@ -61,6 +68,12 @@ const start = S.Struct(
   ]),
 );
 
+/** Callers supply no argument. No value fits any key, so a project is refused like any key. */
+const triggerState = S.Record(S.String, S.Never);
+
+/** Callers name the repository and the object without the session's project or a wire version. */
+const triggerRefresh = S.Struct(Struct.omit(TriggerRefresh.fields, ["projectId", "schemaVersion"]));
+
 /** Return structured tool output alongside matching JSON text and an error flag. */
 function result(value: Readonly<Record<string, unknown>>, isError: boolean) {
   return McpSchema.CallToolResult.make({
@@ -75,7 +88,7 @@ function result(value: Readonly<Record<string, unknown>>, isError: boolean) {
   });
 }
 
-/** Describe strict tool inputs and mark every tool except start as read-only. */
+/** Describe strict tool inputs and mark every tool that changes nothing as read-only. */
 function descriptor<A>(name: typeof names.Type, description: string, schema: S.Decoder<A>) {
   const inputSchema = S.decodeUnknownSync(McpSchema.ToolJson)({
     ...S.toJsonSchemaDocument(schema).schema,
@@ -87,7 +100,7 @@ function descriptor<A>(name: typeof names.Type, description: string, schema: S.D
     description,
     inputSchema,
     annotations: {
-      readOnlyHint: name !== "start",
+      readOnlyHint: !changingTools.has(name),
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
@@ -209,6 +222,36 @@ function grantedTools(api: Effect.Success<typeof client>, scope: typeof binding.
       function startGuidedRun(args) {
         return api.start({
           payload: startCommand(scope, args),
+        });
+      },
+    ),
+    triggerState: tool(
+      "triggerState",
+      "Read the newest decisions of the trigger rules and the evidence of their runs.",
+      triggerState,
+
+      /** Fetch the decisions and the evidence of the scoped project. */
+      function readTriggerState() {
+        return api.triggerState({
+          params: {
+            projectId,
+          },
+        });
+      },
+    ),
+    triggerRefresh: tool(
+      "triggerRefresh",
+      "Judge one issue or change by the present trigger rules. A started run waits for approval.",
+      triggerRefresh,
+
+      /** Ask the rules of the scoped project about the named object. */
+      function refreshObject(args) {
+        return api.triggerRefresh({
+          payload: {
+            ...args,
+            projectId,
+            schemaVersion: 1,
+          },
         });
       },
     ),

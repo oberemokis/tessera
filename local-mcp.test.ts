@@ -1028,6 +1028,238 @@ const verifyNoInputsArgument = Effect.gen(function* () {
   expectAdapterExit(yield* child.finish, clean);
 });
 
+/** Name the tools of the triggers in the order of the grant. */
+const triggerTools = ["triggerState", "triggerRefresh"];
+
+/** Supply arguments of a refresh, which name no project. */
+const refreshArguments = {
+  repository: "app",
+  object: "issue/7",
+};
+
+/** Require exactly the two trigger tools, of which only the refresh may change something. */
+function expectTriggerListing(observed: unknown) {
+  expect(observed).toMatchObject({
+    tools: [
+      {
+        name: "triggerState",
+        annotations: {
+          readOnlyHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "triggerRefresh",
+        annotations: {
+          readOnlyHint: false,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            repository: {
+              type: "string",
+            },
+            object: {
+              type: "string",
+            },
+          },
+          required: expect.arrayContaining(["repository", "object"]),
+          additionalProperties: false,
+        },
+      },
+    ],
+  });
+
+  for (const index of [0, 1]) {
+    expect(observed).not.toHaveProperty(`tools.${index}.inputSchema.properties.projectId`);
+
+    expect(observed).not.toHaveProperty(`tools.${index}.inputSchema.properties.schemaVersion`);
+  }
+}
+
+/** Verify that the trigger tools exist only in a session that was granted them. */
+const verifyTriggerGrants = Effect.gen(
+  /** List the tools with the grant, then call them in a session without it. */
+  function* compareTriggerGrants() {
+    const { server } = yield* listen(yield* setup);
+
+    const granted = yield* connect(server, {
+      ...owner,
+      tools: triggerTools,
+    });
+
+    expectTriggerListing((yield* granted.request(1, "tools/list")).result);
+
+    expectAdapterExit(yield* granted.finish, clean);
+
+    const other = yield* connect(server, {
+      ...owner,
+      tools: ["configuration", "status", "start"],
+    });
+
+    expectUnknownTool((yield* other.call(1, "triggerState", {})).error);
+
+    expectUnknownTool((yield* other.call(2, "triggerRefresh", refreshArguments)).error);
+
+    expectOnlyRunTools((yield* other.request(3, "tools/list")).result);
+
+    expectAdapterExit(yield* other.finish, clean);
+  },
+);
+
+/** List calls that try to choose what the session or the adapter decides. */
+const overridingCalls = [
+  [
+    "triggerState",
+    {
+      projectId: owner.projectId,
+    },
+  ],
+  [
+    "triggerState",
+    {
+      projectId: "PROJECT-other",
+    },
+  ],
+  [
+    "triggerRefresh",
+    {
+      ...refreshArguments,
+      projectId: owner.projectId,
+    },
+  ],
+  [
+    "triggerRefresh",
+    {
+      ...refreshArguments,
+      projectId: "PROJECT-other",
+    },
+  ],
+  [
+    "triggerRefresh",
+    {
+      ...refreshArguments,
+      schemaVersion: 1,
+    },
+  ],
+] as const;
+
+/** Verify that a project in the arguments is refused before any request to the API. */
+const verifyTriggerArguments = Effect.gen(
+  /** Refuse each override, then send the calls without it. */
+  function* refuseOverrides() {
+    const binding = yield* setup;
+
+    let checks = 0;
+
+    const { server } = yield* listen({
+      ...binding,
+
+      /** Count the requests that reach authorization. */
+      allow() {
+        checks += 1;
+
+        return true;
+      },
+    });
+
+    const child = yield* connect(server, {
+      ...owner,
+      tools: triggerTools,
+    });
+
+    for (const [index, [tool, args]] of overridingCalls.entries()) {
+      expectRefusedArguments((yield* child.call(index + 1, tool, args)).result);
+    }
+
+    expect(checks).toBe(0);
+
+    // This session has no triggers, so a call that reaches the API finds nothing.
+    const state = yield* child.call("state", "triggerState", {});
+
+    expectToolResult(state.result, toolFailure("missing"));
+
+    const refresh = yield* child.call("refresh", "triggerRefresh", refreshArguments);
+
+    expectToolResult(refresh.result, toolFailure("missing"));
+
+    expect(checks).toBeGreaterThan(0);
+
+    expectNoCommandReceipts(yield* receipts, []);
+
+    expectAdapterExit(yield* child.finish, clean);
+  },
+);
+
+/** Decode the listed tools with everything that they publish. */
+const decodeDescriptors = S.decodeUnknownSync(
+  S.Struct({
+    /** Receive each listed tool as it is. */
+    tools: S.Array(S.Unknown),
+  }),
+);
+
+/** Require that two sessions answer the same call of another tool in the same way. */
+const expectSameAnswer = Effect.fn(
+  /** Call the tool in the plain session first. */
+  function* compareAnswers(plain: Peer, every: Peer, tool: string, args: unknown) {
+    const before = yield* plain.call(tool, tool, args);
+
+    expect(before.result).toMatchObject({
+      isError: false,
+    });
+
+    expectToolResult((yield* every.call(tool, tool, args)).result, before.result);
+  },
+);
+
+/** Verify that granting the trigger tools changes no other tool. */
+const verifyOtherTools = Effect.gen(
+  /** Compare a session without the trigger tools and one with every tool. */
+  function* compareSessions() {
+    const { server } = yield* listen(yield* setup);
+
+    const others = ["configuration", "status", "start"];
+
+    const plain = yield* connect(server, {
+      ...owner,
+      tools: others,
+    });
+
+    const every = yield* connect(server, {
+      ...owner,
+      tools: [...others, ...triggerTools],
+    });
+
+    const before = decodeDescriptors((yield* plain.request("list", "tools/list")).result);
+
+    const after = decodeDescriptors((yield* every.request("list", "tools/list")).result);
+
+    expect(after.tools).toEqual([
+      ...before.tools,
+      expect.objectContaining({
+        name: "triggerState",
+      }),
+      expect.objectContaining({
+        name: "triggerRefresh",
+      }),
+    ]);
+
+    yield* expectSameAnswer(plain, every, "configuration", selection);
+
+    yield* expectSameAnswer(plain, every, "start", input);
+
+    yield* expectSameAnswer(plain, every, "status", target);
+
+    expectAdapterExit(yield* plain.finish, clean);
+
+    expectAdapterExit(yield* every.finish, clean);
+  },
+);
+
 postgresSuite(
   "Incoming stdio MCP",
   /** Test incoming MCP tool calls over standard input and output against PostgreSQL. */
@@ -1102,6 +1334,36 @@ postgresSuite(
       /** A decision tool can be neither granted nor called, so only a person answers. */
       function hideDecisionTools() {
         return check(verifyNoDecisionTools);
+      },
+      30000,
+    );
+
+    test(
+      "list and call the trigger tools only with their grant",
+
+      /** Only the refresh of the two trigger tools is able to change something. */
+      function grantTriggerTools() {
+        return check(verifyTriggerGrants);
+      },
+      30000,
+    );
+
+    test(
+      "refuse a project in the arguments of a trigger tool",
+
+      /** The session supplies the project, so no request leaves with another one. */
+      function refuseTriggerProject() {
+        return check(verifyTriggerArguments);
+      },
+      15000,
+    );
+
+    test(
+      "keep the other tools as they are beside the trigger tools",
+
+      /** The descriptors and answers of the earlier tools stay equal. */
+      function keepOtherTools() {
+        return check(verifyOtherTools);
       },
       30000,
     );

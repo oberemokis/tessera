@@ -317,6 +317,74 @@ function* createDecisionTable() {
 
 const pendingDecisions = Effect.gen(createDecisionTable);
 
+/** Create the table that keeps one claimed start for each rule and object. */
+function* createTriggerClaimTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // No foreign key to tessera_runs, because a claim is committed before its run exists.
+  yield* sql`create table tessera_trigger_claims(
+    project_id text, rule_id text, api_root text, repository_id text, object text,
+    actor_id text not null, rule_digest text not null, command jsonb not null,
+    state text not null check(state in ('pending','started','cancelled')),
+    run_id text not null, execution_id text not null,
+    attempts integer not null check(attempts>0),
+    created_at timestamptz not null default clock_timestamp(), settled_at timestamptz,
+    primary key(project_id,rule_id,api_root,repository_id,object),
+    check((settled_at is null)=(state='pending')))`;
+}
+
+/** Create the numbers of the reads and the table that keeps the newest evidence of each run. */
+function* createTriggerEvidenceTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // A number is taken before the host is read, so it orders the reads and not their writes.
+  yield* sql`create sequence tessera_trigger_reads as bigint`;
+
+  yield* sql`create table tessera_trigger_evidence(
+    project_id text, rule_id text, api_root text, repository_id text, object text, run_id text,
+    head text not null, digest text not null, facts jsonb not null,
+    sequence bigint not null check(sequence>0),
+    observed_at timestamptz not null default clock_timestamp(),
+    read_at timestamptz not null default clock_timestamp(),
+    primary key(project_id,rule_id,api_root,repository_id,object,run_id))`;
+
+  yield* sql`create index tessera_trigger_evidence_run
+    on tessera_trigger_evidence(project_id,run_id)`;
+}
+
+/** Create the table that keeps what was decided about each object, without a text of the host. */
+function* createTriggerDecisionTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create table tessera_trigger_decisions(
+    id bigint generated always as identity primary key,
+    project_id text not null, rule_id text,
+    api_root text not null, repository_id text not null, object text,
+    outcome text not null check(outcome in ('start','refresh','ignore','defer')),
+    reason text check(reason in ('no-rule','disabled','unproven-reader','repository','own',
+      'actor','closed','untrusted-fork','workflow','unlinked','rule-changed',
+      'unreadable','denied','limit','claimed','attempts')),
+    run_id text, recorded_at timestamptz not null default clock_timestamp())`;
+
+  yield* sql`create index tessera_trigger_decisions_project
+    on tessera_trigger_decisions(project_id,id)`;
+
+  // The newest decision about a change takes part in the order in which changes are read again.
+  yield* sql`create index tessera_trigger_decisions_object
+    on tessera_trigger_decisions(project_id,api_root,repository_id,object,recorded_at)`;
+}
+
+/** Create everything that the triggers store. */
+function* createTriggerTables() {
+  yield* createTriggerClaimTable();
+
+  yield* createTriggerEvidenceTable();
+
+  yield* createTriggerDecisionTable();
+}
+
+const triggers = Effect.gen(createTriggerTables);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -421,11 +489,22 @@ export const beforeDecisions = run({
   loader: Migrator.fromRecord(withWebhookInbox),
 });
 
+const withPendingDecisions = {
+  ...withWebhookInbox,
+  "012_pending_decisions": pendingDecisions,
+};
+
+/** Restore the last schema without the store of the triggers for upgrade tests. */
+export const beforeTriggers = run({
+  table,
+  loader: Migrator.fromRecord(withPendingDecisions),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withWebhookInbox,
-    "012_pending_decisions": pendingDecisions,
+    ...withPendingDecisions,
+    "013_triggers": triggers,
   }),
 });

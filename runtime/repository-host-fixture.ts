@@ -400,14 +400,31 @@ function send(response: ServerResponse, { status, headers, body }: Answer) {
   response.end(typeof body === "string" ? body : JSON.stringify(body));
 }
 
+/** Send an answer once it is ready. A test can hold it, so that a later request overtakes it. */
+async function sendReady(
+  response: ServerResponse,
+  reply:
+    /** An answer that is known at once. */
+    | Answer
+    /** An answer that the test still holds. */
+    | Promise<Answer>,
+) {
+  send(response, await reply);
+}
+
 /** Hold the answers and the request log of one server. */
 function requestRecorder(identities: Identities) {
   const requests: ReceivedRequest[] = [];
 
-  const replies = new Map<string, (request: ReceivedRequest) => Answer>();
+  const replies = new Map<string, (request: ReceivedRequest) => Answer | Promise<Answer>>();
 
   /** Compute the answer when a read arrives, so that a test can change state in between. */
   function answerWith(route: string, reply: () => Answer) {
+    replies.set(`GET ${apiPath}${route}`, reply);
+  }
+
+  /** Let a test hold the answer to a read, so that a later request can overtake it. */
+  function answerLater(route: string, reply: () => Promise<Answer>) {
     replies.set(`GET ${apiPath}${route}`, reply);
   }
 
@@ -451,7 +468,7 @@ function requestRecorder(identities: Identities) {
 
       const reply = replies.get(`${received.method} ${received.path}`) ?? missingRoute;
 
-      send(response, reply(received));
+      void sendReady(response, reply(received));
     }
 
     request.on("data", keepChunk);
@@ -462,6 +479,7 @@ function requestRecorder(identities: Identities) {
   return {
     answer,
     answerWith,
+    answerLater,
     answerWrite,
     receive,
 

@@ -176,6 +176,20 @@ const handlers = HttpApiBuilder.group(
             },
           )
           .handle(
+            "triggerState",
+            /** Read what the triggers of a project did and translate failures into HTTP errors. */
+            function fetchTriggerState({ params }) {
+              return operations.triggerState(params).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
+            "triggerRefresh",
+            /** Judge one object now. A refusal of a rule is a part of the report, not an error. */
+            function refreshTrigger({ payload }) {
+              return operations.triggerRefresh(payload).pipe(Effect.mapError(response));
+            },
+          )
+          .handle(
             "pending",
             /** List the native requests of an execution and translate failures into HTTP errors. */
             function listPendingDecisions({ params }) {

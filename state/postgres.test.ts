@@ -7,6 +7,7 @@ import {
   beforeFeedbackReceipts,
   beforeReviewRequests,
   beforeRunSources,
+  beforeTriggers,
   beforeWebhookInbox,
   migrate,
   initialMigration,
@@ -77,6 +78,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectOriginalRunVersion(
@@ -136,6 +138,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -347,6 +350,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -384,6 +388,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -439,6 +444,7 @@ postgresSuite(
             applied: [
               [11, "webhook_inbox"],
               [12, "pending_decisions"],
+              [13, "triggers"],
             ],
             kept: before,
             added: [
@@ -462,7 +468,7 @@ postgresSuite(
 
     test(
       "add the pending decisions to a version 11 database and keep its rows",
-      /** The one later migration keeps the stored start, creates an empty table and runs once. */
+      /** The later migrations keep the stored start, create an empty table and run once. */
       async function addPendingDecisions() {
         await database().runPromise(beforeDecisions);
 
@@ -486,7 +492,10 @@ postgresSuite(
             repeated: await database().runPromise(migrate),
           },
           {
-            applied: [[12, "pending_decisions"]],
+            applied: [
+              [12, "pending_decisions"],
+              [13, "triggers"],
+            ],
             kept: before,
             added: [
               {
@@ -499,8 +508,57 @@ postgresSuite(
       },
     );
 
-    /** The upgrade applies one migration once, keeps the start and leaves the table empty. */
+    /** The upgrade applies each migration once, keeps the start and leaves the table empty. */
     function expectDecisionUpgrade(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
+    }
+
+    test(
+      "add the trigger store to a version 12 database and keep its rows",
+      /** The one later migration keeps the stored start, creates empty tables and runs once. */
+      async function addTriggers() {
+        await database().runPromise(beforeTriggers);
+
+        Result.getOrThrow(await submit(start));
+
+        const before = await snapshot();
+
+        const applied = await database().runPromise(migrate);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        const added = await database().runPromise(sql`select
+          (select count(*)::int from tessera_trigger_claims) claims,
+          (select count(*)::int from tessera_trigger_evidence) evidence,
+          (select count(*)::int from tessera_trigger_decisions) decisions,
+          (select is_called from tessera_trigger_reads) numbered`);
+
+        expectTriggerUpgrade(
+          {
+            applied,
+            kept: await snapshot(),
+            added,
+            repeated: await database().runPromise(migrate),
+          },
+          {
+            applied: [[13, "triggers"]],
+            kept: before,
+            added: [
+              {
+                claims: 0,
+                evidence: 0,
+                decisions: 0,
+                numbered: false,
+              },
+            ],
+            repeated: [],
+          },
+        );
+      },
+    );
+
+    /** The upgrade applies one migration once, keeps the start and leaves the store empty. */
+    function expectTriggerUpgrade(observed: unknown, expected: unknown) {
       expect(observed).toEqual(expected);
     }
 
@@ -518,6 +576,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -720,7 +779,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 12);
+        expectEveryMigration(await database().runPromise(migrate), 13);
 
         const command = {
           ...start,

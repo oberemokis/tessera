@@ -234,6 +234,10 @@ export const auditRead = Effect.fn(function* (
     | "ciPreview"
     /** The caller requests the CI operations of a run. */
     | "ciState"
+    /** The caller requests the decisions of the triggers and their evidence. */
+    | "triggerState"
+    /** The caller asks the triggers to judge one object now. */
+    | "triggerRefresh"
     /** The caller lists the pending decisions of an execution. */
     | "pending",
   target: string,

@@ -820,6 +820,121 @@
         },
         "additionalProperties": false
       }
+    },
+    "triggers": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+              "provider": { "type": "string", "enum": ["github", "gitlab"] },
+              "repository": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+              "enabled": { "type": "boolean" },
+              "initiators": {
+                "type": "array",
+                "prefixItems": [{ "type": "string", "pattern": "^[0-9]+$" }],
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[0-9]+$" },
+                "maxItems": 50
+              },
+              "event": { "type": "string", "enum": ["issue"] },
+              "taskId": { "type": "string", "pattern": "^TASK-[A-Za-z0-9][A-Za-z0-9_-]*$" },
+              "profile": { "type": "string", "pattern": "\\S" },
+              "limits": {
+                "type": "object",
+                "properties": {
+                  "active": { "type": "integer", "minimum": 1, "maximum": 10 },
+                  "starts": { "type": "integer", "minimum": 1, "maximum": 20 },
+                  "windowSeconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+                  "attempts": { "type": "integer", "minimum": 1, "maximum": 5 }
+                },
+                "required": ["active", "starts", "windowSeconds", "attempts"],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id",
+              "provider",
+              "repository",
+              "enabled",
+              "initiators",
+              "event",
+              "taskId",
+              "limits"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+              "provider": { "type": "string", "enum": ["github", "gitlab"] },
+              "repository": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+              "enabled": { "type": "boolean" },
+              "initiators": {
+                "type": "array",
+                "prefixItems": [{ "type": "string", "pattern": "^[0-9]+$" }],
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[0-9]+$" },
+                "maxItems": 50
+              },
+              "event": { "type": "string", "enum": ["change"] }
+            },
+            "required": ["id", "provider", "repository", "enabled", "initiators", "event"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+              "provider": { "type": "string", "enum": ["github", "gitlab"] },
+              "repository": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+              "enabled": { "type": "boolean" },
+              "initiators": {
+                "type": "array",
+                "prefixItems": [{ "type": "string", "pattern": "^[0-9]+$" }],
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[0-9]+$" },
+                "maxItems": 50
+              },
+              "event": { "type": "string", "enum": ["push"] }
+            },
+            "required": ["id", "provider", "repository", "enabled", "initiators", "event"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+              "provider": { "type": "string", "enum": ["github", "gitlab"] },
+              "repository": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+              "enabled": { "type": "boolean" },
+              "initiators": {
+                "type": "array",
+                "prefixItems": [{ "type": "string", "pattern": "^[0-9]+$" }],
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[0-9]+$" },
+                "maxItems": 50
+              },
+              "event": { "type": "string", "enum": ["ci"] },
+              "workflow": { "type": "string", "pattern": "\\S" }
+            },
+            "required": [
+              "id",
+              "provider",
+              "repository",
+              "enabled",
+              "initiators",
+              "event",
+              "workflow"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "maxItems": 50
     }
   },
   "required": ["version"],

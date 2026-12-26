@@ -38,6 +38,10 @@ import {
   Start,
   Status,
   Target,
+  TriggerRefresh,
+  TriggerReport,
+  TriggerSelection,
+  TriggerState,
 } from "./operations.ts";
 
 /** Both local transports authenticate and consume the bearer before dispatch. */
@@ -234,6 +238,22 @@ const operations = HttpApiGroup.make("operations").add(
     },
     /** Return the operations with their gates and the list of actions. */
     success: CiState,
+  }),
+  /** Read what the triggers of a project decided. */
+  Endpoint.get("triggerState", `${project}/triggers`, {
+    /** Address one project. */
+    params: TriggerSelection,
+    /** Return the newest decisions and the evidence of their runs. */
+    success: TriggerState,
+  }),
+  /** Judge one object with the present rules. */
+  Endpoint.post("triggerRefresh", "/v1/triggers/refresh", {
+    /** Validate the alias and the name of the object. */
+    payload: TriggerRefresh,
+    /** Return one outcome for each rule, including for a repeated request. */
+    success: TriggerReport,
+    /** Report only a refused body. An object without an effect is a part of the report. */
+    error: bodyErrors,
   }),
   /** List the native requests of one execution. */
   Endpoint.get("pending", `${execution}/decisions`, {

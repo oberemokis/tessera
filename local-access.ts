@@ -6,11 +6,14 @@ import type {
   InputSelection,
   IssueSelection,
   Selection,
+  TriggerRefresh,
+  TriggerSelection,
 } from "./api/operations.ts";
 import { Control, Decision, Start } from "./api/operations.ts";
 import { Blocked, type Key, type Run } from "./core/guided.ts";
 import type { HostIntent } from "./core/host-operation.ts";
 import type { RepositoryBinding } from "./core/repository.ts";
+import type { TriggerRule } from "./core/trigger.ts";
 import type { RunKey, Snapshot } from "./events/progress.ts";
 import type { GuidedHost } from "./guided.ts";
 import type { CiServices } from "./orchestration/ci-control.ts";
@@ -18,6 +21,8 @@ import { permitted } from "./orchestration/guided.ts";
 import type { AccessDenied } from "./policies/access.ts";
 import { decodeAuthority } from "./policies/approval.ts";
 import type { HostAuthority } from "./policies/host-write.ts";
+import type { Subscription } from "./policies/subscription.ts";
+import type { RepositoryHost } from "./runtime/repository-host.ts";
 import { bindStartAccess } from "./state/postgres.ts";
 
 /** Only public command shapes may be recovered from a receipt. */
@@ -108,6 +113,20 @@ type Resource =
       operation: "ciState";
       /** The execution and the alias of the repository. */
       input: typeof CiSelection.Type;
+    }
+  /** Read what the triggers did. Each named run also needs the grant to read its status. */
+  | {
+      /** List the decisions and the evidence of the whole project. */
+      operation: "triggerState";
+      /** The project alone. */
+      input: typeof TriggerSelection.Type;
+    }
+  /** Judge one object now. A start that follows also needs the grant for its command. */
+  | {
+      /** Ask the host for the object and apply the present rules. */
+      operation: "triggerRefresh";
+      /** The complete request, including the repository and the object. */
+      input: typeof TriggerRefresh.Type;
     }
   /** List pending decisions. The execution also needs a grant from the guided host. */
   | {
@@ -208,6 +227,39 @@ export type CiAccess = {
   readonly authority: (intent: HostIntent) => Effect.Effect<CiAuthority, AccessDenied>;
 };
 
+/** Describe one repository whose events may start or refresh runs. */
+export type TriggerSite = {
+  /** Supply the saved repository and account. Its alias is the name that a rule uses. */
+  readonly destination: RepositoryBinding;
+
+  /** Supply the host that reads the objects of the repository. */
+  readonly host: RepositoryHost;
+
+  /**
+   * Resolve the current access facts of the actor for this repository. Facts name one target, so
+   * each repository has its own. Every read of the host or the inbox asks again.
+   */
+  readonly facts: Effect.Effect<unknown, AccessDenied>;
+
+  /** State that a test controls the host, so that its reads count as proven. */
+  readonly controlled?: true;
+};
+
+/** Everything that a session needs for its triggers. No part of it comes from a request. */
+export type TriggerAccess = {
+  /** Read the rules that are active now. They are read again for every object. */
+  readonly rules: () => readonly TriggerRule[];
+
+  /** List the configured repositories. */
+  readonly sites: readonly TriggerSite[];
+
+  /** Read the subscriptions whose inbox a worker empties. They are read again for every drain. */
+  readonly subscriptions: () => readonly Subscription[];
+
+  /** Name the stage under which a host is read. */
+  readonly stage: string;
+};
+
 /** Trusted bindings for one credential. Check live grants even for an identical retry. */
 export type ClientSession = {
   /** Authenticated identity used for journal keys and audit attribution. */
@@ -222,6 +274,8 @@ export type ClientSession = {
   readonly prepare: (input: typeof Selection.Type) => Effect.Effect<unknown>;
   /** Supply the CI actions that the owner adopted. A session without it adopts none. */
   readonly ci?: CiAccess;
+  /** Supply the triggers of the project. A session without it has none, and no worker for them. */
+  readonly triggers?: TriggerAccess;
   /** Offer the pending decisions of native requests. A session without it has no such operation. */
   readonly decisions?: {
     /** Supply the seconds to reply, from 60 to 86400. They start when a request is stored. */

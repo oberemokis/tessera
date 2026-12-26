@@ -10,6 +10,7 @@ import {
   beforeImports,
   beforeReviewRequests,
   beforeRunSources,
+  beforeTriggers,
   beforeWebhookInbox,
 } from "../state/migrations.ts";
 import { readArtifact, setReader, storeArtifact } from "../state/postgres-artifacts.ts";
@@ -313,7 +314,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     ready(invoke(target, "upgrade"));
 
-    retained(await db.runPromise(Effect.gen(storedState)), 12);
+    retained(await db.runPromise(Effect.gen(storedState)), 13);
 
     const upgraded = await db.runPromise(Effect.gen(installedRecords));
 
@@ -356,7 +357,7 @@ function installation({ database, connection }: DatabaseFixture) {
 
     const upgraded = await db.runPromise(Effect.gen(storedState));
 
-    retained(upgraded, 12);
+    retained(upgraded, 13);
   }
 
   /** An isolated restore must remain on its original revision. */
@@ -453,6 +454,15 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       table: "tessera_decisions",
     },
+    {
+      table: "tessera_trigger_claims",
+    },
+    {
+      table: "tessera_trigger_evidence",
+    },
+    {
+      table: "tessera_trigger_decisions",
+    },
   ])("counts the table $table in the inventory", laterInventory, 30_000);
 
   test.each<PreviousSchema>([
@@ -487,6 +497,10 @@ function installation({ database, connection }: DatabaseFixture) {
     {
       version: 11,
       schema: beforeDecisions,
+    },
+    {
+      version: 12,
+      schema: beforeTriggers,
     },
   ])("upgrades version $version once, keeping stored artifacts and grants", preserve, 30_000);
 }

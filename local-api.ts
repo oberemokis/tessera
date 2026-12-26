@@ -1,4 +1,14 @@
-import { Cause, Data, Effect, Layer, Option, type Result, Schema as S, Struct } from "effect";
+import {
+  Cause,
+  Data,
+  Effect,
+  Layer,
+  Option,
+  type Result,
+  Schema as S,
+  type Scope,
+  Struct,
+} from "effect";
 import { SqlClient } from "effect/sql";
 import type {
   Answer,
@@ -17,6 +27,8 @@ import type {
   RunSource,
   Selection,
   Start,
+  TriggerRefresh,
+  TriggerSelection,
 } from "./api/operations.ts";
 import { Operations, Plan } from "./api/operations.ts";
 import { Blocked, type Key, LaunchInput, type Run, type Ticket } from "./core/guided.ts";
@@ -50,6 +62,7 @@ import {
 import { previewWorkflow, readWorkflows, startWorkflow } from "./local-ci.ts";
 import { answerPending, listPending } from "./local-decisions.ts";
 import { progressSource } from "./local-progress.ts";
+import { readTriggers, refreshObject, serveInbox, type TriggerWorker } from "./local-triggers.ts";
 import { plan, planIssue, publicSettings, type ShownIssue, status } from "./local-views.ts";
 import { detectInputType, type InputProblem, inspectInput } from "./memory/input-file.ts";
 import {
@@ -193,12 +206,29 @@ function readTarget({ input }: Query) {
     return input.issue;
   }
 
+  // Both parts passed the schema of the request, so they hold no free text.
+  if ("object" in input) {
+    return `${input.repository}:${input.object}`;
+  }
+
+  // Only the state of the triggers names nothing but its project.
+  if (!("runId" in input)) {
+    return "triggers";
+  }
+
   return `${input.runId}:${input.executionId}`;
 }
 
-/** Only non-artifact resources distinguish authorized absence in the audit. */
+/** Name the reads whose absence the audit does not record as an authorized answer. */
+const unreportedAbsences: ReadonlySet<Query["operation"]> = new Set([
+  "artifact",
+  "triggerState",
+  "triggerRefresh",
+]);
+
+/** Only the other resources distinguish authorized absence in the audit. */
 function mayReportAbsence(query: Query, failure: Failure) {
-  return failure._tag === "Missing" && query.operation !== "artifact";
+  return failure._tag === "Missing" && !unreportedAbsences.has(query.operation);
 }
 
 /** Keep an absent artifact indistinguishable from a hidden one. */
@@ -2302,6 +2332,38 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     );
   }
 
+  /** Show what the triggers of the project did, without asking a host. */
+  function triggerState(input: typeof TriggerSelection.Type) {
+    const load = readTriggers(access);
+
+    return provide(
+      read(
+        access,
+        {
+          operation: "triggerState",
+          input,
+        },
+        load,
+      ),
+    );
+  }
+
+  /** Judge one object now. A start that follows is audited as a command of its own. */
+  function triggerRefresh(input: typeof TriggerRefresh.Type) {
+    const load = refreshObject(access, submit, input);
+
+    return provide(
+      read(
+        access,
+        {
+          operation: "triggerRefresh",
+          input,
+        },
+        load,
+      ),
+    );
+  }
+
   /** List the native requests of an execution. A hidden execution looks like an unknown one. */
   function pending(key: Key) {
     const load = listPending(session, key);
@@ -2358,6 +2420,8 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
     ciPreview,
     ciStart,
     ciState,
+    triggerState,
+    triggerRefresh,
     pending,
     answer,
     importInput,
@@ -2368,6 +2432,23 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
 /** Keep host-only settings out of a configuration response. */
 function preview({ snapshot }: typeof Settings.Type) {
   return publicSettings(snapshot);
+}
+
+/**
+ * Empty the trigger inbox of a session in the scope of the caller, at the start and after each wake.
+ * Every start passes the same checks as a command of a client.
+ * @param session Authenticated session. One without triggers gets a worker that does nothing.
+ * @returns The way to wake the worker, which never waits and never fails.
+ */
+export function serveTriggers(session: ClientSession): Effect.Effect<
+  TriggerWorker,
+  never,
+  /** Supply the migrated journal. */
+  | SqlClient.SqlClient
+  /** Supply the lifetime of the worker. */
+  | Scope.Scope
+> {
+  return serveInbox(createSessionAccess(session), submit);
 }
 
 /** Bind client operations to the migrated journal and the host's guided workflow. */

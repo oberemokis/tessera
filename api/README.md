@@ -648,6 +648,17 @@ To start [from an issue](#runs-from-an-issue), add `--issue 'widgets-a#7'` to
 that you may read. `source` takes the project, run and execution IDs and prints
 the captured issue with its brief.
 
+`trigger list --project PROJECT-a` prints what the [trigger rules](#triggers)
+decided. `trigger refresh` has them judge one object now, for example after a
+missed delivery:
+
+```sh
+bun api/cli.ts trigger refresh --project PROJECT-a --repository widgets-a --object issue/7
+```
+
+An ignored or deferred object is an answer with exit code 0, so read `result` and
+`reason`.
+
 Successful commands print one JSON result to stdout. `watch` instead prints
 one JSON object per line with `event`, `data` and, for snapshots and progress,
 `id`. Resume with `--after PROJECT-a:RUN-guided:2` using the last applied
@@ -734,6 +745,11 @@ returns `-32700`; the next frame can still be processed.
   `runId`, `executionId`, `requestId` and optional `profile` and `issue`. The host
   supplies the actor, project and initial version. Approval, run control, both
   issue routes and [pending decisions](#pending-decisions) stay outside this tool set.
+- `triggerState` reads what the [trigger rules](#triggers) of the session's project
+  decided. It takes no arguments.
+- Grant `triggerRefresh` explicitly to have the rules judge one object. Supply
+  `repository` and `object`. The call can start a run, which waits for approval.
+  Only `start` and `triggerRefresh` are announced as tools that change something.
 
 The [shared client](client.ts) authenticates every call with the host's bearer.
 The API checks current access, including on replay. A successful call returns
@@ -857,15 +873,66 @@ The bridge supports the terminal CLI only. Native panels, remote or paired
 terminals, Orca-managed dispatch and creating or deleting worktrees through
 Orca are outside this integration.
 
+## Triggers
+
+[Trigger rules](../orchestration/README.md#triggers) can start a run for an issue
+or save new evidence for the runs of a change. The trusted host supplies them as
+`triggers` of the [client session](../local-access.ts), with the repositories, the
+webhook subscriptions and the stage of its reads. No client can send a rule. A
+session without `triggers` answers both operations with 404.
+
+- `GET /v1/projects/{projectId}/triggers` returns the newest 100 `decisions` and
+  the last `evidence` of the runs that they name. It asks no repository host.
+  Decisions about runs that the caller may not read, or about repositories that are
+  no longer configured, are left out of these 100.
+- `POST /v1/triggers/refresh` judges one object now:
+
+  ```json
+  { "schemaVersion": 1, "projectId": "PROJECT-a", "repository": "widgets-a", "object": "issue/7" }
+  ```
+
+  `object` is `issue/<number>` or `change/<number>`. An issue is judged by the rules
+  for issues, a change by those for changes, pushes and CI. An unknown alias
+  returns 404.
+
+The refresh returns one entry in `outcomes` for each rule, with its `ruleId`,
+`result`, `reason`, `runIds` and `changed`. If no rule fits, one entry has the
+reason `no-rule`. An ignored or deferred object is a normal answer. `changed` is
+`true` only if this call started a run or saved new evidence.
+
+`session.allow` decides about `triggerState` and `triggerRefresh` separately. A
+start that follows a refresh also needs the grants of an ordinary start. The refresh
+names the same run as a delivery would, so calling it again starts no second one. It
+settles no inbox entry.
+
+### Empty the inbox
+
+```ts
+const { wake } = yield* serveTriggers(session);
+```
+
+[serveTriggers](../local-api.ts) runs a worker in the calling scope. It drains the
+[inbox](../state/README.md#webhook-inbox) once at its start, which also picks up what
+waited since the last process ended, and once after each `wake()`. One drain runs at
+a time, and at most one more waits. A failed drain logs an error and leaves the rest
+of the entries open. The worker goes on with the next wake. For a session without
+`triggers` the worker does nothing.
+
+The receiver and the worker do not know each other. The trusted host connects them:
+let `accepted` of the [receiver](#open-the-listener) call `wake` of the worker for
+that project. "Redeliver" at the repository host then also retries a deferred object.
+
+See the [trigger tests](../local-triggers.test.ts) for complete exchanges.
+
 ## Webhook receiver
 
 [serveWebhooks](webhook.ts) opens a listener for the signed deliveries of a
 repository host. It is off by default. No command starts it, so only a trusted
 host process can open it. A public address and a tunnel are not adopted.
 
-An accepted delivery starts nothing. It is a hint that something changed. The
-consumer reads the [inbox](../state/README.md#webhook-inbox) and then asks an
-authorized service for the present state.
+The receiver itself starts nothing. An accepted delivery is a hint that something
+changed. The [triggers](#triggers) read the [inbox](../state/README.md#webhook-inbox)
+and then ask the repository host for the present state.
 
 ### Open the listener
 
@@ -895,6 +962,9 @@ The trusted host supplies these `services`:
   turn every error into `InboxFailure`.
 - `log` writes one line with the ID of a known subscription, the outcome and
   the number of bytes read.
+- `accepted` is optional. The receiver calls it with the project ID after the
+  outcomes `accepted` and `duplicate`, which can wake the [triggers](#empty-the-inbox).
+  It must return at once. An error that it throws does not change the answer.
 
 ### Adopt a subscription
 
@@ -1169,7 +1239,7 @@ local_bun api/install.ts check
 ```
 
 [Initialization](install.ts) requires an empty `public` schema. It installs
-the [journal](../state/migrations.ts) through 012, guided, harness,
+the [journal](../state/migrations.ts) through 013, guided, harness,
 OpenCode, continuity and knowledge tables in one transaction. Success prints
 `Tessera schema ready.` after cleanup. A nonzero exit is not permission to
 recreate the volume. `check` uses a read-only transaction to verify the live
@@ -1234,7 +1304,7 @@ To restart use `db up -d --wait postgres`, compare `identity` and run
    With PostgreSQL running, execute
    `local_bun api/install.ts upgrade` then `local_bun api/install.ts check`
    and the diagnostics above. The supported journal inputs are the exact
-   prefixes from 001–004 through 001–011 and the full 001–012
+   prefixes from 001–004 through 001–012 and the full 001–013
    sequence. A failed transaction rolls back; a committed upgrade is
    forward-only. Never downgrade a migrated store in place.
 2. **Interrupted setup:** inspect the private directory, Docker resources and

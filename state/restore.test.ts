@@ -1486,6 +1486,7 @@ postgresSuite(
           [10, "feedback_receipts"],
           [11, "webhook_inbox"],
           [12, "pending_decisions"],
+          [13, "triggers"],
         ]);
 
         expectOriginalArtifactBytes(

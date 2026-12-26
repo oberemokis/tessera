@@ -677,3 +677,101 @@ Known limits:
 - The first parent of a published merge can differ from the approved tip, as long as
   the files are those of the head.
 - Only GitHub has a provider.
+
+## Triggers
+
+A [webhook delivery](../api/README.md#webhook-receiver) only hints that an object
+changed. [The flow](trigger.ts) reads the issue or the change again with the account
+of the session, judges it by the [rules](../core/trigger.ts) of the trusted host and
+[records](../state/README.md#triggers) what it decided. It writes nothing to a
+repository host.
+
+Each rule gives one of four results:
+
+- `start`: the issue has its run. Only a rule for issues starts one, with the task and
+  the profile that the rule names. The run waits for its human approval.
+- `refresh`: the runs that published the change have its present head as evidence. A
+  rule for CI adds the runs of its workflow at this head. Rules for changes, pushes and
+  CI can only refresh.
+- `ignore`: nothing is done, and the inbox entries of the object are settled.
+- `defer`: the effect is not confirmed, and the entries stay open.
+
+A rule grants no permission. Reading the inbox and the object needs `repository.read`.
+A start passes the same checks as the start of a client. A refresh reaches only runs
+that the actor may read.
+
+The open entries of one object are judged together. An event that names no issue or
+change, such as a push or a workflow run, reaches up to 20 changes that Tessera
+published in the repository. Those that waited longest for a look come first. The rules
+are read again for each object, so a rule that is switched off stops even within a
+running drain.
+
+The run, execution and request of a start are named `RUN-trigger-`, `EXEC-trigger-` and
+`REQUEST-trigger-`, each with the first 40 digits of one SHA-256 digest. The digest
+covers the project, the rule ID, the API address, the repository ID and the object, but
+nothing of the delivery. A repeated delivery, an edit, a reopened issue and a manual
+refresh therefore find the same run. Two rules can each start a run for one issue, and
+so can one rule under a new ID. If you want a second run, use the ordinary start with
+IDs of your own.
+
+The first failed check names the reason of an `ignore`. The first three need no answer
+of the host:
+
+1. `no-rule`: no rule names this repository and event.
+2. `disabled`: the rule is switched off.
+3. `unproven-reader`: nothing proves that Tessera reads this host correctly.
+4. `repository`: the answer is about another repository or another kind of object.
+   Normally the read has already refused such an answer as `unreadable`.
+5. `own`: the account of the session wrote the issue and Tessera's marker ends its text.
+   Only a rule for issues checks this.
+6. `actor`: the rule does not list the author, or the host names none. For a push the
+   author of the change counts, because the delivery does not prove who pushed.
+7. `closed`: the issue or the change is not open.
+8. `untrusted-fork`: the commits come from another repository or an unknown one.
+9. `workflow`: the workflow of a CI rule has no run at the present head.
+10. `unlinked`: no run that the actor may read published the change.
+
+`unlinked` without an object means that an event found no published change in the
+repository. `rule-changed` means that a waiting start was ended, because its rule was
+switched off or edited. A run that exists by then stays.
+
+A `defer` has one of these reasons:
+
+- `unreadable`: the host gave no usable answer, or nothing confirmed the start. An
+  object that the host hides or no longer has also ends here, never as `closed`.
+- `denied`: the present permissions do not allow the read or the start.
+- `limit`: the rule has too many unfinished runs, or too many starts in its window.
+- `claimed`: another actor holds the waiting start.
+- `attempts`: the start was submitted as often as the rule permits.
+
+One `defer` keeps every entry of its object open. The next drain judges the object again
+with the rules and facts of that time. The command of a start is saved before it is
+submitted. After a crash the same actor submits the saved command again, which returns
+the first receipt instead of a second run.
+
+Known limits:
+
+- Tessera has no scheduler. Open entries wait for the next
+  [drain](../api/README.md#empty-the-inbox), which needs another delivery, a repeat of
+  an earlier one or a new start of the worker. Until then they count toward the
+  [backlog](../state/README.md#backlog-and-retention) and can expire.
+- If more than 20 published changes exist, the others wait for the next event or a
+  manual refresh.
+- Without `repository.read` the inbox is not read. The entries then stay open without a
+  recorded decision.
+- A start that used up its `attempts` keeps one place of the rule until the owner edits
+  the rule. The next look at the issue then ends the old start as `rule-changed`, and a
+  later one can start the run.
+- A removed rule leaves its waiting start behind. The start goes on only if the same
+  rule returns unchanged.
+- A crash can leave a run or evidence without its recorded decision. The saved start
+  still names the run.
+- An issue can change between this read and its
+  [capture](../api/README.md#runs-from-an-issue). The run uses the capture.
+- The limits of a rule bound the number of runs, not their cost.
+- Only GitHub's own service at an API version that Tessera observed live counts as
+  proven. GitLab was checked only against controlled answers, so its rules end as
+  `unproven-reader` until [G-20](https://github.com/oberemokis/tessera/issues/95).
+  `controlled` on a repository of the session lifts this for tests alone.
+
+See the [flow tests](trigger.test.ts) and the [local tests](../local-triggers.test.ts).

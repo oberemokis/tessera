@@ -150,6 +150,12 @@ export type WebhookServices = {
 
   /** Record one line for each delivery. */
   readonly log: (line: DeliveryLine) => void;
+
+  /**
+   * Learn that the inbox of a project holds a proven delivery, for a repeated one as well. This is a
+   * signal like the log: it returns at once, and the receiver ignores what it throws.
+   */
+  readonly accepted?: (projectId: string) => void;
 };
 
 /** Accept the number or the ID of a host. A text in its place could carry private words. */
@@ -529,14 +535,58 @@ const countRefusal = Effect.fn(function* (
   yield* inbox.refuse(subscriptionId, reason);
 });
 
-/** End a delivery: count a refusal, write the one line of the log and hand on the outcome. */
-const conclude = Effect.fn(function* (line: DeliveryLine, services: WebhookServices) {
-  const { subscriptionId, outcome } = line;
+/** Detect an outcome after which the inbox holds the delivery, from now or from before. */
+function isHeld(outcome: DeliveryOutcome) {
+  return outcome === "accepted" || outcome === "duplicate";
+}
+
+/** Signal a delivery that the inbox holds. */
+function signalHeld(subscription: Lookup, outcome: DeliveryOutcome, { accepted }: WebhookServices) {
+  const isSignalled = typeof subscription === "object" && isHeld(outcome);
+
+  if (!isSignalled) {
+    return;
+  }
+
+  try {
+    accepted?.(subscription.projectId);
+  } catch {
+    // The inbox has committed the delivery, so a broken signal must not change the answer.
+  }
+}
+
+/** Describe how a delivery ended, before its subscription is named. */
+type Ending = Omit<
+  DeliveryLine,
+  /** The lookup says whether the subscription may be named. */
+  "subscriptionId"
+>;
+
+/**
+ * End a delivery: count a refusal, signal a held delivery, write the one line of the log and hand
+ * on the outcome.
+ */
+const conclude = Effect.fn(function* (
+  subscription: Lookup,
+  ending: Ending,
+  services: WebhookServices,
+) {
+  const { outcome } = ending;
+
+  const subscriptionId = knownId(subscription);
 
   if (isRefusal(outcome)) {
     // The result stays unused, because a lost count must not change the answer.
     yield* orFailed(countRefusal(subscriptionId, outcome, services));
   }
+
+  // The signal comes before the line, because a log that throws does not undo the entry.
+  signalHeld(subscription, outcome, services);
+
+  const line: DeliveryLine = {
+    subscriptionId,
+    ...ending,
+  };
 
   /** Write the line. A log that throws fails the delivery like every other broken service. */
   function writeLine() {
@@ -563,8 +613,8 @@ export const receiveDelivery = Effect.fn(function* (
   const outcome = yield* orFailed(decide(delivery, subscription, services));
 
   return yield* conclude(
+    subscription,
     {
-      subscriptionId: knownId(subscription),
       outcome,
       bytes: delivery.body.byteLength,
     },
@@ -726,8 +776,8 @@ function readUpload(request: IncomingMessage, limit: number) {
 /** End a delivery whose body is too large. */
 function refuseOversized(subscription: Lookup, bytes: number, services: WebhookServices) {
   return conclude(
+    subscription,
     {
-      subscriptionId: knownId(subscription),
       outcome: "oversized",
       bytes,
     },
@@ -738,8 +788,8 @@ function refuseOversized(subscription: Lookup, bytes: number, services: WebhookS
 /** End a delivery whose subscription could not be read. Its body stays unread. */
 function failUnread(services: WebhookServices) {
   return conclude(
+    "failed",
     {
-      subscriptionId: null,
       outcome: "failed",
       bytes: 0,
     },

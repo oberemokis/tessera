@@ -827,6 +827,191 @@ export const CiState = S.Struct({
   support: S.Array(CiSupport),
 });
 
+/** Select the triggers of one project. */
+export const TriggerSelection = S.Struct({
+  /** Supply a project ID of at most 128 characters. Decisions of other projects are never listed. */
+  projectId,
+});
+
+/**
+ * Ask the triggers to judge one object now, as if a delivery had reported it. The request holds no
+ * rule and no fact, so it can cause nothing that a delivery could not cause.
+ */
+export const TriggerRefresh = S.Struct({
+  /** Require the same wire version as the other commands. */
+  schemaVersion,
+
+  /** Supply the project whose rules apply, using at most 128 characters. */
+  projectId,
+
+  /** Name the alias of the repository that contains the object. */
+  repository,
+
+  /** Name the object as `issue/N` or `change/N`, without a leading zero. */
+  object: S.String.check(S.isPattern(/^(?:issue|change)\/[1-9][0-9]*$/u), limit),
+});
+
+/** Name the rule behind an answer, or null if no rule was asked. */
+const ruleId = S.NullOr(S.String);
+
+/** Say what was done with an object. */
+const triggerResult = S.Literals([
+  /** The object has its run, which still waits for its approval. */
+  "start",
+  /** The linked runs of the change have the present evidence. */
+  "refresh",
+  /** The object is settled without any effect. */
+  "ignore",
+  /** The object waits for a later attempt. */
+  "defer",
+]);
+
+/** Say why nothing was done, or give null for a decision with an effect. */
+const triggerReason = S.NullOr(
+  S.Literals([
+    /** No rule matches the repository and the event. */
+    "no-rule",
+    /** The rule is switched off. */
+    "disabled",
+    /** Nothing proves that the provider is read correctly. */
+    "unproven-reader",
+    /** The object belongs to another repository, or its kind is not that of the rule. */
+    "repository",
+    /** Tessera wrote the issue itself. */
+    "own",
+    /** The rule does not list the author. */
+    "actor",
+    /** The object is not open. */
+    "closed",
+    /** The commits come from another repository. */
+    "untrusted-fork",
+    /** The named workflow has no run at the present head. */
+    "workflow",
+    /** No run is linked to the change. */
+    "unlinked",
+    /** The rule behind a waiting start is gone or changed. */
+    "rule-changed",
+    /** The host gave no usable answer, or the start was not confirmed. */
+    "unreadable",
+    /** The present permissions do not allow the read or the start. */
+    "denied",
+    /** The rule has reached a limit of its starts. */
+    "limit",
+    /** Another actor holds the waiting start. */
+    "claimed",
+    /** The start was submitted as often as the rule permits. */
+    "attempts",
+  ]),
+);
+
+/** Receive what the rules did with the object of one refresh. */
+export const TriggerReport = S.Struct({
+  /** Receive one outcome for each rule in the order of the rules, or one if no rule matches. */
+  outcomes: S.Array(
+    S.Struct({
+      /** Receive the ID of the rule, or null if no rule matches. */
+      ruleId,
+
+      /** Learn what was done. */
+      result: triggerResult,
+
+      /** Receive the reason if nothing was done, or null. */
+      reason: triggerReason,
+
+      /** Receive the started or refreshed runs. Runs without read access are left out. */
+      runIds: S.Array(Target.fields.runId),
+
+      /** Learn whether this call started a run or recorded new evidence. */
+      changed: S.Boolean,
+    }),
+  ),
+});
+
+/** Show what a host reported about one attempt of a workflow. */
+const TriggerWorkflow = S.Struct({
+  /** Receive the path of the workflow at GitHub, or the source of the pipeline at GitLab. */
+  workflow: S.String,
+
+  /** Receive the decimal ID that the host gave the run. */
+  runId: S.String,
+
+  /** Receive the commit that the run checks. */
+  sha: S.String,
+
+  /** Receive the number of the attempt. The first one is 1. */
+  attempt: S.Int,
+
+  /** Learn how far the attempt is. */
+  progress: S.Literals([
+    /** The attempt waits for its start. */
+    "queued",
+    /** The attempt has started and has not ended. */
+    "running",
+    /** The attempt has ended. */
+    "completed",
+  ]),
+
+  /** Receive the word of the host for the end of the attempt, or null before its end. */
+  conclusion: S.NullOr(S.String),
+});
+
+/** Show one recorded decision of a rule. */
+const TriggerDecision = S.Struct({
+  /** Receive the ID of the rule, or null if no rule was asked. */
+  ruleId,
+
+  /** Receive the alias of the repository. Its address is never shown. */
+  repository: S.String,
+
+  /** Receive the object, or null if the event reached none. */
+  object: S.NullOr(S.String),
+
+  /** Learn what was done. */
+  result: triggerResult,
+
+  /** Receive the reason if nothing was done, or null. */
+  reason: triggerReason,
+
+  /** Receive the started or refreshed run, or null. */
+  runId: S.NullOr(S.String),
+
+  /** Receive the time of the decision in milliseconds since the Unix epoch. */
+  recordedAt: S.Int,
+});
+
+/** Show the last evidence that one rule recorded for a run. It is no approval and no gate. */
+const TriggerEvidence = S.Struct({
+  /** Receive the ID of the rule. */
+  ruleId: S.String,
+
+  /** Receive the alias of the repository. Its address is never shown. */
+  repository: S.String,
+
+  /** Receive the change that the run published. */
+  object: S.String,
+
+  /** Receive the run that the evidence belongs to. */
+  runId: S.String,
+
+  /** Receive the head commit that the host showed. */
+  head: S.String,
+
+  /** Receive the attempts of the workflow at this head. Only a CI rule records any. */
+  runs: S.Array(TriggerWorkflow),
+
+  /** Receive the time of the first record of this evidence in milliseconds since the Unix epoch. */
+  observedAt: S.Int,
+});
+
+/** Show what the triggers of a project did. Decisions about hidden runs are left out. */
+export const TriggerState = S.Struct({
+  /** Receive up to 100 recorded decisions, the newest first. */
+  decisions: S.Array(TriggerDecision),
+
+  /** Receive the last evidence of the runs that the decisions name. */
+  evidence: S.Array(TriggerEvidence),
+});
+
 /** Name one pending decision in the form of every other identifier. */
 const decisionId = S.String.check(S.isPattern(/^DECISION-[A-Za-z0-9][A-Za-z0-9_-]*$/u), limit);
 
@@ -1065,6 +1250,12 @@ export class Operations extends Context.Service<
 
     /** Read the CI operations of a run and the actions of one repository. */
     ciState: Operation<typeof CiSelection.Type, typeof CiState.Type>;
+
+    /** Read what the triggers of a project decided. Decisions about hidden runs are left out. */
+    triggerState: Operation<typeof TriggerSelection.Type, typeof TriggerState.Type>;
+
+    /** Judge one object with the present rules. A repeat neither starts a second run nor fails. */
+    triggerRefresh: Operation<typeof TriggerRefresh.Type, typeof TriggerReport.Type>;
 
     /** Supply an execution key to list its native requests. Listing them answers nothing. */
     pending: Operation<Key, typeof PendingView.Type>;

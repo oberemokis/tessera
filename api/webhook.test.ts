@@ -1053,6 +1053,223 @@ function sha256(body: Uint8Array) {
   return createHash("sha256").update(body).digest("hex");
 }
 
+/** Keep the projects for which the receiver asked to handle the inbox. */
+function wakeRecorder() {
+  const projects: string[] = [];
+
+  /** Note one call of the receiver. */
+  function accepted(projectId: string) {
+    projects.push(projectId);
+  }
+
+  return {
+    projects,
+    accepted,
+  };
+}
+
+/** List the verdicts of the inbox that refuse a delivery. */
+const refusingVerdicts = ["conflict", "backlog"] as const;
+
+describe.each(hosts)(
+  "the wake after a delivery of $name",
+  /** The receiver only reports the project. It waits for nothing that happens afterwards. */
+  function describeWake(host) {
+    const { projectId } = subscriptionFor(host.provider);
+
+    it.effect(
+      "reports the project once for a new and once for a repeated delivery",
+      /** A repeat can follow a crash between the commit and the handling. */
+      function reportAccepted() {
+        return Effect.gen(
+          /** Deliver the same bytes twice. */
+          function* deliverTwice() {
+            const { services } = receiver();
+            const wake = wakeRecorder();
+            const delivery = host.delivery();
+
+            const woken: WebhookServices = {
+              ...services,
+              accepted: wake.accepted,
+            };
+
+            const first = yield* receive(delivery, woken);
+            const afterFirst = [...wake.projects];
+            const second = yield* receive(delivery, woken);
+
+            expect({
+              outcomes: [first, second],
+              afterFirst,
+              projects: wake.projects,
+            }).toEqual({
+              outcomes: ["accepted", "duplicate"],
+              afterFirst: [projectId],
+              projects: [projectId, projectId],
+            });
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "reports only after the inbox committed",
+      /** A worker that is woken earlier would not find the entry. */
+      function reportAfterCommit() {
+        return Effect.gen(
+          /** Note the order of the commit and the wake. */
+          function* noteOrder() {
+            const { services } = receiver();
+            const order: string[] = [];
+
+            /** Note the end of the write. */
+            function noteCommit() {
+              order.push("committed");
+            }
+
+            /** Note the end of the write as an effect. */
+            function noteCommitted() {
+              return Effect.sync(noteCommit);
+            }
+
+            /** Note the call of the receiver. */
+            function noteWake() {
+              order.push("woken");
+            }
+
+            yield* receive(host.delivery(), {
+              ...services,
+              inbox: {
+                ...services.inbox,
+                /** Finish the write one step later, as a database does. */
+                accept: (entry) =>
+                  Effect.yieldNow.pipe(
+                    Effect.andThen(services.inbox.accept(entry)),
+                    Effect.tap(noteCommitted),
+                  ),
+              },
+              accepted: noteWake,
+            });
+
+            expect(order).toEqual(["committed", "woken"]);
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "reports nothing for a forged delivery or a failed write",
+      /** The same services report the valid delivery that follows. */
+      function reportNoRefusal() {
+        return Effect.gen(
+          /** Refuse, fail and then accept. */
+          function* refuseThenAccept() {
+            const { services, inbox } = receiver();
+            const wake = wakeRecorder();
+
+            const woken: WebhookServices = {
+              ...services,
+              accepted: wake.accepted,
+            };
+
+            const forged = withHeaders(host, {
+              [host.signatureHeader]: null,
+            });
+
+            const refused = yield* receive(forged, woken);
+
+            inbox.control("fail");
+
+            const failed = yield* receive(host.delivery(), woken);
+            const before = [...wake.projects];
+            const accepted = yield* receive(host.delivery(), woken);
+
+            expect({
+              outcomes: [refused, failed, accepted],
+              before,
+              projects: wake.projects,
+            }).toEqual({
+              outcomes: ["unauthenticated", "failed", "accepted"],
+              before: [],
+              projects: [projectId],
+            });
+          },
+        );
+      },
+    );
+
+    it.effect.each(refusingVerdicts)(
+      "reports nothing for the verdict %s of the inbox",
+      /** The inbox stored no new entry, so nothing waits for a worker. */
+      function reportNoVerdict(verdict) {
+        return Effect.gen(
+          /** Let the inbox refuse the entry. */
+          function* refuseEntry() {
+            const { services } = receiver();
+            const wake = wakeRecorder();
+
+            const outcome = yield* receive(host.delivery(), {
+              ...services,
+              inbox: {
+                ...services.inbox,
+                /** Refuse every entry with this verdict. */
+                accept: () => Effect.succeed(verdict),
+              },
+              accepted: wake.accepted,
+            });
+
+            expect({
+              outcome,
+              projects: wake.projects,
+            }).toEqual({
+              outcome: verdict,
+              projects: [],
+            });
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "keeps every answer when the report throws",
+      /** The host must not deliver again what the inbox holds. */
+      function ignoreThrow() {
+        return Effect.gen(
+          /** Deliver twice with a report that always throws. */
+          function* deliverWithThrow() {
+            const { services, inbox } = receiver();
+            const delivery = host.delivery();
+            let calls = 0;
+
+            /** Count the call and fail. */
+            function accepted() {
+              calls += 1;
+
+              throw Error("The worker is gone");
+            }
+
+            const woken: WebhookServices = {
+              ...services,
+              accepted,
+            };
+
+            const outcomes = [yield* receive(delivery, woken), yield* receive(delivery, woken)];
+
+            expect({
+              outcomes,
+              calls,
+              entries: inbox.entries().length,
+            }).toEqual({
+              outcomes: ["accepted", "duplicate"],
+              calls: 2,
+              entries: 1,
+            });
+          },
+        );
+      },
+    );
+  },
+);
+
 describe.each(hosts)(
   "what gets through from $name",
   /** Keep only the fields of a received event. */

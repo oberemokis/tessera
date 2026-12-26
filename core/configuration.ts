@@ -1,5 +1,6 @@
 import { Schema as S } from "effect";
 import { groups, Profile } from "./settings.ts";
+import { Triggers } from "./trigger.ts";
 
 /** Configuration text must contain at least one character. */
 const text = S.NonEmptyString;
@@ -92,6 +93,12 @@ export const Configuration = S.Struct({
 
   /** Callers may map arbitrary harness names to harness settings. */
   harnesses: S.optionalKey(S.Record(S.String, harness)),
+
+  /**
+   * Callers may declare rules for the events of a repository host. Loading them activates none, and
+   * layers never merge them.
+   */
+  triggers: S.optionalKey(Triggers),
 });
 
 const strict = {

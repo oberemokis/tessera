@@ -49,3 +49,9 @@ shared files appear once and at most 128 files can be active on a path.
 Each layer retains a `locate` function for value paths (one-based line and
 UTF-16 column). Stop on failure before setup. Successful decoding provides
 ordered layers for later merging and preflight, never execution permission.
+
+The optional key `triggers` declares up to 50 [rules](trigger.ts) for the events
+of a repository host in a checked form. Loading a file activates none of them.
+The trusted host decides which rules are active and supplies them to the session.
+A rule is no preference, so a profile cannot carry one and layers never merge
+them. [Triggers](../orchestration/README.md#triggers) describes what a rule does.

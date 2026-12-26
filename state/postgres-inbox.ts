@@ -14,8 +14,7 @@ import type {
   ReceivedEvent,
   Subscription,
 } from "../policies/subscription.ts";
-import type { StoreStep } from "./host-receipts.ts";
-import { recoveryClient, requireDatabase } from "./restore-hold.ts";
+import { commitStep, type StoreStep } from "./host-receipts.ts";
 
 /** Supply who asks for the inbox of a subscription and what proves the permission. */
 export type InboxAccess = {
@@ -187,13 +186,6 @@ type Standing = {
   /** As many accepted rows wait as the subscription permits. */
   readonly full: boolean;
 };
-
-/** Commit a step on its own. A caller's transaction and a restored copy both block it. */
-const commitStep = Effect.fn(function* <A, E>(step: Effect.Effect<A, E, SqlClient.SqlClient>) {
-  const sql = yield* recoveryClient;
-
-  return yield* sql.withTransaction(Effect.andThen(requireDatabase("live"), step));
-});
 
 /** Serialize the writers of one subscription until the end of the transaction. */
 const lockSubscription = Effect.fn(function* ({ id }: Subscription) {

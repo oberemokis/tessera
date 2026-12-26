@@ -53,6 +53,7 @@ const migrations = [
   "feedback_receipts",
   "webhook_inbox",
   "pending_decisions",
+  "triggers",
 ];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */

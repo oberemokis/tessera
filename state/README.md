@@ -221,7 +221,7 @@ A start without an issue has no row either. To tell the two apart, the loaders l
 the command that started the execution in `tessera_client_commands`. The migration adds
 the index `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 12 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 13 for an upgrade.
 
 ## Review requests
 
@@ -398,3 +398,26 @@ repeat or a refused claim adds none in the store. A withdrawal keeps the row of 
 and adds none, so this row alone does not prove that a reply was sent.
 
 See the [store tests](postgres-decisions.test.ts) for each refusal and state.
+
+## Triggers
+
+Migration `013_triggers` adds three tables and the sequence `tessera_trigger_reads` for the
+[rules](../core/trigger.ts) that start or refresh a run.
+[postgres-triggers.ts](postgres-triggers.ts) holds every step on them.
+
+| Table | Content |
+| --- | --- |
+| `tessera_trigger_claims` | The one start that was claimed for a rule and an object, with its actor, command, state and number of attempts. |
+| `tessera_trigger_evidence` | The newest evidence that a rule saved for a linked run: the head commit, the workflow runs and the number of the read. |
+| `tessera_trigger_decisions` | What was decided about each object. A row holds IDs, words of fixed lists and a time, but no title, text or name. |
+
+`claimStart` commits the command before anybody submits it, so a repeated call after a crash
+gives the same command again. It refuses a new claim at a limit of the rule. `settleClaim`
+ends a claim as `started` if its run exists and as `cancelled` otherwise.
+
+Take a number with `nextRead` before each read of the host. `recordEvidence` ignores a write
+whose number is not higher than the stored one, so a slow read cannot replace a newer one.
+
+The store checks no grant, so call it only from the trusted host. Every step commits on its
+own and is `Blocked` inside a caller's transaction or on a restored copy. No code removes a
+row. Plan for this growth.

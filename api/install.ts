@@ -23,6 +23,7 @@ const journal = [
   "feedback_receipts",
   "webhook_inbox",
   "pending_decisions",
+  "triggers",
 ];
 
 const tables = [
@@ -48,6 +49,9 @@ const tables = [
   "tessera_webhook_gaps",
   "tessera_webhook_receivers",
   "tessera_decisions",
+  "tessera_trigger_claims",
+  "tessera_trigger_evidence",
+  "tessera_trigger_decisions",
   "tessera_guided",
   "tessera_guided_steps",
   "tessera_harness",
