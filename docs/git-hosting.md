@@ -112,19 +112,32 @@ to enable each route.
   fast-forward from the expected tip. Enforce the condition at the remote.
   Never infer push authority from local integration or review access.
   The [branch publication](../workspace/README.md#publishing-a-branch) does
-  this for one accepted commit. A caller lists the installations with a
-  recorded decision, and any other host answers `disabled`. The decision for
-  an installation states that its account cannot bypass branch protections or
-  rulesets, and that agents run as another user or in a container with its own
-  process namespace, where they cannot read the token of a running Git process
-  and cannot write to the object store of the project. It also states that the installation serves the smart HTTP protocol of Git.
-  Without it Git can fall back to WebDAV, which ignores the expected value.
+  this for one accepted commit, which it copies and verifies before the push.
+  A recorded decision enables it for one project, one repository, one
+  account and one web origin, which receives the token and the commits. Any
+  other target answers `disabled`, also after the configuration moves the
+  installation to another web origin. The decision states three facts. The
+  account cannot bypass branch protections or rulesets. Agents run as another
+  user or in a container with its own process namespace, where they can
+  neither read the token of a running Git process nor change the settings or
+  hooks in the Git directory of the project. The installation serves the
+  smart HTTP protocol of Git. Without it Git can fall back to WebDAV, which
+  ignores the expected value.
   No product workflow calls it yet, so no route is enabled.
 - A [review request](../orchestration/README.md#review-requests) is a write of
   its own with its own approval, never a consequence of a push. A recorded
   decision enables it for one repository and one account, and any other target
-  answers `disabled`. No product workflow calls it yet. GitLab stays off until
-  [G-20](https://github.com/oberemokis/tessera/issues/95).
+  answers `disabled`. The preview shows the approver the exact text of the
+  write. A text with a hidden character is refused, because nobody could
+  approve what it hides. No product workflow calls it yet. GitLab stays off
+  until [G-20](https://github.com/oberemokis/tessera/issues/95).
+- One delivery sends its write once. A second use of it sends nothing,
+  whatever the first answer was.
+- Three [conditions](../orchestration/README.md#host-writes) apply before a
+  route is enabled. The caller must own the run that a review or a comment
+  names. No process below the project may read the environment of Git, which
+  holds the token. The visibility of the target can still change after it was
+  read, so the owner has to accept that gap.
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,
   inspect the original target and receipts. If a matching result cannot be

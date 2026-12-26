@@ -633,6 +633,19 @@ function contentHeaders({ body }: Action): Record<string, string> {
   };
 }
 
+/** Choose the connection of a request. A read may reuse one that is already open. */
+function connectionOptions({ method }: Action): Pick<RequestInit, "keepalive"> {
+  if (method === "GET") {
+    return {};
+  }
+
+  // Bun repeats a PUT by itself when the server closes a reused connection without an answer. The
+  // header "Connection: close" does not prevent it, so a write never gets a reused connection.
+  return {
+    keepalive: false,
+  };
+}
+
 /** Build the only request that carries the credential. No other function reads the token. */
 function authorizedRequest(
   { target, provider, token }: Connection,
@@ -643,6 +656,7 @@ function authorizedRequest(
 
   return {
     ...action,
+    ...connectionOptions(action),
 
     // A followed redirect could deliver the credential to a host that nobody approved.
     redirect: "manual",

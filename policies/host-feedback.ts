@@ -11,6 +11,7 @@ import type { ReviewPhase } from "../core/review-request.ts";
 import { redactCredentials } from "../runtime/log-excerpt.ts";
 import { coversTarget, type RouteTarget } from "./host-write.ts";
 import { splitMarker } from "./review-request.ts";
+import { hidesCharacters } from "./visible-text.ts";
 
 /** Name the issue or the change that a text was approved for. */
 export type Selected = {
@@ -160,19 +161,27 @@ function firstReason<Subject>(rules: readonly Rule<Subject>[], subject: Subject)
 /** Limit an approved text, in UTF-16 units. */
 const longestText = 32_000;
 
-/**
- * Match a character that a reader cannot see, apart from a line break and a tab. This also refuses
- * an emoji that is joined with U+200D or styled with a variation selector. That is intended: the
- * same characters can hide a word or split a credential.
- */
-const hiddenCharacter = /(?![\n\t])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\p{DI}]/u;
+/** List the usual characters of a file name, in the form of a character class. */
+const nameCharacters = String.raw`\p{L}\p{M}\p{N}_.-`;
 
 /**
  * Refuse a start within a longer relative path, such as `docs/home/a.md`. Only the usual characters
  * of a file name continue a path. Behind any other one a wrong refusal costs a new wording, while a
  * missed path would publish a private name.
  */
-const pathStart = String.raw`(?<![\p{L}\p{M}\p{N}_.-])`;
+const pathStart = `(?<![${nameCharacters}])`;
+
+/**
+ * Accept only the first slash of an absolute path. A colon or another slash in front of it belongs
+ * to a web address, whose path can contain a folder called `home`.
+ */
+const absoluteStart = `(?<![:/${nameCharacters}])`;
+
+/**
+ * Match a home directory that is mounted deeper in the system, such as `/mnt/c/Users/ada`. Both
+ * limits bound the work at each slash, so the search of a long text stays linear.
+ */
+const nestedHome = String.raw`${absoluteStart}(?:/[^/\s]{1,64}){1,4}/(?:Users|home)/`;
 
 /** List the beginnings of the paths that name a person or a machine. */
 const privatePlaces = [
@@ -193,7 +202,7 @@ const privatePlaces = [
 ];
 
 /** Match the beginning of a private path. */
-const privatePath = new RegExp(`${pathStart}(?:${privatePlaces.join("|")})`, "u");
+const privatePath = new RegExp(`${pathStart}(?:${privatePlaces.join("|")})|${nestedHome}`, "u");
 
 /** Match a reference of Tessera, or a SHA-256 digest that is no part of a longer number. */
 const artifactReference = /artifact:|(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/u;
@@ -211,11 +220,6 @@ function isBlank(text: string) {
 /** Detect a text above the limit. */
 function isTooLong(text: string) {
   return text.length > longestText;
-}
-
-/** Detect a character that the approver could not see. */
-function hidesCharacters(text: string) {
-  return hiddenCharacter.test(text);
 }
 
 /** Detect every form of a credential that the logs are cleaned from. */

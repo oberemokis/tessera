@@ -212,6 +212,16 @@ const requireApproval = Effect.fn(function* (mayStillSend: Effect.Effect<boolean
   }
 });
 
+/** Require that this delivery has not started its write yet. It fails like a missing approval. */
+const requireUnsent = Effect.fn(function* ({ answer }: WriteProgress) {
+  // One approval covers one write, so also a refused or an unanswered one uses it up.
+  if (answer !== null) {
+    yield* new AccessDenied({
+      reason: "grant",
+    });
+  }
+});
+
 /** Read the effect from the body of an accepted write. */
 type EffectReader = (body: unknown) =>
   /** The body shows this effect. */
@@ -230,11 +240,12 @@ function learnedFrom(answer: WriteAnswer, learn: EffectReader): WriteProgress["a
 
 /**
  * Send a prepared request once if the approval still covers it, and keep what the answer proves.
- * A failure means that nothing was sent.
+ * A failure means that this call sent nothing. A second call for the same delivery always fails,
+ * asks for no approval, and leaves the answer of the first one in the progress.
  * @param api Verified destination that receives the request.
  * @param request Request that passed every other check.
  * @param mayStillSend Last check of the approval. For `false` nothing is sent.
- * @param progress Receives the answer to the write.
+ * @param progress Receives the answer to the write. One that already holds an answer ends the call.
  * @param learn Reads the effect from the body of an accepted write, or nothing for another form.
  * @returns Nothing, because the answer stands in the progress.
  */
@@ -245,7 +256,10 @@ export function sendPrepared(
   progress: WriteProgress,
   learn: EffectReader,
 ): Effect.Effect<void, ReadRefusal> {
-  /** Take the start back, because a write that fails was never sent. */
+  /**
+   * Take the start back, because a write that fails was never sent. Only the start of this call can
+   * stand here, since an earlier answer ends the call before its write.
+   */
   function takeBack(failure: ReadRefusal) {
     progress.answer = null;
 
@@ -255,6 +269,8 @@ export function sendPrepared(
   return Effect.gen(
     /** Ask for the approval, then write and keep the answer. */
     function* send() {
+      yield* requireUnsent(progress);
+
       // The authority can end while the host answers the checks, so nothing comes between it and
       // the write. A refused write does not ask, because a failed check can revoke the approval.
       yield* requireApproval(mayStillSend);
@@ -432,11 +448,17 @@ function writingServices<Reason extends string>(call: DeliveryCall<Reason>): Hos
 /** List every failure that ends a call although its write may have been sent. */
 type RecoveryFailure = Exclude<
   HostFailure,
-  /** A refusal only stops the look for the effect, so the outcome stays open. */
+  /**
+   * A refusal only stops the look for the effect, so the outcome stays open. The operation returns
+   * one only to a caller who may still read both repositories.
+   */
   RepositoryRefusal
 >;
 
-/** Look for the effect of a write whose outcome is open. It sends nothing. */
+/**
+ * Look for the effect of a write whose outcome is open. It sends nothing. A caller who lost access
+ * during the look receives the denial and not the open outcome.
+ */
 function recoverWrite(
   write: HostWrite<string>,
   command: HostCommand,
@@ -447,7 +469,8 @@ function recoverWrite(
     return Effect.succeed(open);
   }
 
-  // The return type names no refusal, so a new one does not compile until it is listed here.
+  // The return type names no refusal, so a new one does not compile until it is listed here. A
+  // `HostDenied` is left out on purpose, because it can report that the read access has ended.
   return reconcileHostOperation(
     command,
     operationServices(write.services, recoveringAdapter(write)),

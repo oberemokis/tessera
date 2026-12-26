@@ -79,11 +79,13 @@ const source = S.decodeUnknownSync(RepositoryBinding)({
 
 /** Ask for the accepted commit on a branch, with some fields replaced. */
 function requestFor(changes: Partial<PublicationRequest> = {}): PublicationRequest {
+  const engineering = evidence(base, revision);
+
   return {
     projectId: "PROJECT-journal",
     actorId: "ACTOR-owner",
     requestId: "REQUEST-publish",
-    runId: "RUN-a",
+    runId: engineering.plan.runId,
     project: {
       root: "/projects/journal",
       common: "/projects/journal/.git",
@@ -98,7 +100,7 @@ function requestFor(changes: Partial<PublicationRequest> = {}): PublicationReque
       expected: previous,
       revision,
     },
-    engineering: evidence(base, revision),
+    engineering,
     ...changes,
   };
 }
@@ -141,7 +143,7 @@ test(
       projectId: "PROJECT-journal",
       actorId: "ACTOR-owner",
       requestId: "REQUEST-publish",
-      runId: "RUN-a",
+      runId: "RUN-recovery",
       action: "ref.update",
       source,
       sourceRevision: revision,
@@ -225,6 +227,13 @@ const refusedPlans: readonly RefusedPlan[] = [
     cause: "a record of another project",
     changes: {
       projectId: "PROJECT-other",
+    },
+    reason: "unaccepted",
+  },
+  {
+    cause: "a record of another run",
+    changes: {
+      runId: "RUN-other",
     },
     reason: "unaccepted",
   },

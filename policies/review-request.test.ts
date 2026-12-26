@@ -146,6 +146,37 @@ function expectOmitted(observed: string, secret: string) {
   expect(observed).not.toContain(secret);
 }
 
+/** Name one character that a reader of an approval cannot see. */
+type UnseenCharacter = {
+  /** Name the character in the case title. */
+  readonly name: string;
+
+  /** Supply the character. */
+  readonly character: string;
+};
+
+const unseenCharacters: readonly UnseenCharacter[] = [
+  {
+    name: "a right-to-left override",
+    character: "\u202e",
+  },
+  {
+    name: "a zero-width space",
+    character: "\u200b",
+  },
+  {
+    name: "a soft hyphen",
+    character: "\u00ad",
+  },
+  {
+    name: "a tag character",
+    character: "\u{e0041}",
+  },
+];
+
+// The three kinds of white space that a body keeps.
+const spacedBody = "a\r\nb\tc\nd";
+
 /** Pair a refused opening with the nearest accepted one. */
 type OpeningCase = {
   /** Name the cause in the case title. */
@@ -207,6 +238,14 @@ function bodied(
       body: accepted,
     },
   };
+}
+
+/** Hide one character in the title and in the body of an opening. */
+function unseenInOpening({ name, character }: UnseenCharacter): readonly OpeningCase[] {
+  return [
+    titled(`a title with ${name}`, "text", `a${character}b`, "ab"),
+    bodied(`a body with ${name}`, "text", `a${character}b`, "ab"),
+  ];
 }
 
 describe(
@@ -284,6 +323,8 @@ describe(
       titled("a (draft) prefix", "draft-prefix", "(draft) x", "Fix draft: x"),
       titled("a WIP: prefix", "draft-prefix", "WIP: x", "wipe the cache"),
       titled("a [wip] prefix", "draft-prefix", "[wip] x", "Show <b> \ud83d\ude80"),
+      titled("a title of only a zero-width space", "text", "\u200b", "x"),
+      ...unseenCharacters.flatMap(unseenInOpening),
     ])(
       "refuses $name as $reason and accepts its neighbour",
       /** Only the one cause decides between the reason and no reason. */
@@ -292,6 +333,20 @@ describe(
           [openingRefusal(openingFor(refused)), openingRefusal(openingFor(accepted))],
           [reason, undefined],
         );
+      },
+    );
+
+    test(
+      "accept a body with CR LF, a tab and a line break",
+      /** A reader sees the effect of each of them. */
+      function acceptSpacedBody() {
+        const opening = openingFor({
+          body: spacedBody,
+        });
+
+        const refusal = openingRefusal(opening);
+
+        expectValue(refusal, undefined);
       },
     );
 
@@ -403,6 +458,24 @@ function newDraft(value: boolean): ReviewChange {
   };
 }
 
+/** Pair a change of one text that hides a character with the change that shows it all. */
+function unseenChange(name: string, refused: ReviewChange, accepted: ReviewChange): ChangeCase {
+  return {
+    name,
+    reason: "text",
+    refused,
+    accepted,
+  };
+}
+
+/** Hide one character in a new title and in a new body. */
+function unseenInChange({ name, character }: UnseenCharacter): readonly ChangeCase[] {
+  return [
+    unseenChange(`a new title with ${name}`, newTitle(`a${character}b`), newTitle("ab")),
+    unseenChange(`a new body with ${name}`, newBody(`a${character}b`), newBody("ab")),
+  ];
+}
+
 describe(
   "changeRefusal",
   /** Judge the form of a change. */ function describeChangeRefusal() {
@@ -443,11 +516,25 @@ describe(
         refused: newTitle("Draft: x"),
         accepted: newBody("Draft: x"),
       },
+      unseenChange("a new title of only a zero-width space", newTitle("\u200b"), newTitle("x")),
+      ...unseenCharacters.flatMap(unseenInChange),
     ])(
       "refuses $name as $reason and accepts its neighbour",
       /** Only the one cause decides between the reason and no reason. */
       function refuseChange({ reason, refused, accepted }) {
         expectValue([changeRefusal(refused), changeRefusal(accepted)], [reason, undefined]);
+      },
+    );
+
+    test(
+      "accept a new body with CR LF, a tab and a line break",
+      /** A reader sees the effect of each of them. */
+      function acceptSpacedChange() {
+        const change = newBody(spacedBody);
+
+        const refusal = changeRefusal(change);
+
+        expectValue(refusal, undefined);
       },
     );
 

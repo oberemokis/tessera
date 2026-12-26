@@ -2652,6 +2652,164 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Ask to open the review as the host allows it. */
+  async function openingAsApproved(world: World) {
+    return openRequest(world);
+  }
+
+  /** Change the body of a seeded review. */
+  function bodyChange(world: World) {
+    return commandFor(world, "update");
+  }
+
+  /** Change the draft state of a seeded review. */
+  function draftStateChange(world: World) {
+    seedReview(world);
+
+    return updateRequest(world, {
+      field: "draft",
+      value: true,
+    });
+  }
+
+  /** Ask to open a review whose source moves before the preview. */
+  async function openingWithMovedSource(world: World) {
+    const request = openRequest(world);
+
+    moveSource(world);
+
+    return request;
+  }
+
+  const openingText = {
+    kind: "open",
+    opening: {
+      title,
+      body,
+    },
+  };
+
+  /** Name the previews with the text that the write would give to the host. */
+  const previewTexts: readonly {
+    /** Name the write in the title. */
+    readonly write: string;
+
+    /** Select the wire format. */
+    readonly form: HostForm;
+
+    /** Build the request of the write. */
+    readonly arrange: (world: World) => Promise<ReviewRequest>;
+
+    /** Replace services for the preview. */
+    readonly changes: Partial<ReviewServices>;
+
+    /** Name the refusal, or null for an accepted write. */
+    readonly refusal: ReviewReason | null;
+
+    /** Supply the expected text. A change of the draft state has none. */
+    readonly text: object | null;
+  }[] = [
+    {
+      write: "an opening",
+      form: "github",
+      arrange: openingAsApproved,
+      changes: {},
+      refusal: null,
+      text: openingText,
+    },
+    {
+      write: "a change of the body",
+      form: "github",
+      arrange: bodyChange,
+      changes: {},
+      refusal: null,
+      text: {
+        kind: "update",
+        change: {
+          field: "body",
+          value: "Other line",
+        },
+      },
+    },
+    {
+      write: "a change of the title",
+      form: "github",
+      arrange: titleChange,
+      changes: {},
+      refusal: null,
+      text: {
+        kind: "update",
+        change: {
+          field: "title",
+          value: "Keep the journal",
+        },
+      },
+    },
+    {
+      write: "an opening refused for a moved source",
+      form: "github",
+      arrange: openingWithMovedSource,
+      changes: {},
+      refusal: "head-moved",
+      text: openingText,
+    },
+    {
+      write: "an opening refused before the host is read",
+      form: "gitlab",
+      arrange: openingWithQuickAction,
+      changes: {},
+      refusal: "text",
+      text: {
+        kind: "open",
+        opening: {
+          title,
+          body: "First line\n/target_branch release",
+        },
+      },
+    },
+    {
+      write: "an opening on a disabled route",
+      form: "github",
+      arrange: openingAsApproved,
+      changes: {
+        routes: [],
+      },
+      refusal: "disabled",
+      text: openingText,
+    },
+    {
+      write: "a change of the draft state",
+      form: "github",
+      arrange: draftStateChange,
+      changes: {},
+      refusal: "draft-change",
+      text: null,
+    },
+  ];
+
+  test.each(previewTexts)(
+    "previews the exact text of $write",
+    /** The preview shows what the approval would send, without the marker. */
+    async function previewText({ form, arrange, changes, refusal, text }) {
+      const world = await openWorld(form);
+
+      const request = await arrange(world);
+
+      // A refused request has no plan of its own, and a preview consumes no approval.
+      const authority = await approve(openRequest(world));
+
+      const shown = Result.getOrThrow(await preview(world, request, authority, changes));
+
+      expectEqual(
+        shown,
+        expect.objectContaining({
+          refusal,
+          text,
+        }),
+      );
+    },
+  );
+
   test(
     "names a disabled route before a quick action on gitlab",
     /** The route is judged before the text of the provider. */
@@ -2862,6 +3020,134 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       await finish(world, request, authority);
 
       expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  /** Run a step each time the host is asked for the target after the write arrived. */
+  function duringLaterLook({ servers, forge }: World, step: () => void) {
+    let looks = 0;
+
+    /** Run the step once the write arrived, then report the target as configured. */
+    function report() {
+      if (forge.writes().length > 0) {
+        looks += 1;
+
+        step();
+      }
+
+      return success({
+        id: Number(reviewTarget.repositoryId),
+        full_name: reviewTarget.path.join("/"),
+      });
+    }
+
+    servers.first.answerWith(hostRoutes.github.repository(reviewTarget.path), report);
+
+    /** Count the lookups after the write. */
+    function count() {
+      return looks;
+    }
+
+    return count;
+  }
+
+  /** Read the refused writes and outcomes of one request. */
+  async function hostRefusals({ requestId }: ReviewRequest) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select actor_id,event,result,reason from tessera_audit
+        where request_id=${requestId} and event in ('write','result') order by id`,
+    );
+  }
+
+  test.each([
+    {
+      side: "source",
+      alias: reviewFork.alias,
+    },
+    {
+      side: "target",
+      alias: reviewTarget.alias,
+    },
+  ])(
+    "denies the outcome when the $side grant ends in the look after the write",
+    /** Return the grant and receive the stored outcome without another write. */
+    async function denyEndedLook({ alias }) {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      /** End the read grant of one side. */
+      function revoke() {
+        world.facts.readable.delete(alias);
+      }
+
+      const countLooks = duringLaterLook(world, revoke);
+
+      expectEqual(await publish(world, request, authority), {
+        denied: "forbidden",
+      });
+
+      expectEqual(countLooks() > 0, true);
+
+      expectEqual(await hostRefusals(request), [
+        {
+          actor_id: "ACTOR-owner",
+          event: "result",
+          result: "denied",
+          reason: "forbidden",
+        },
+      ]);
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "observed",
+        },
+      ]);
+
+      expectEqual(await rowsOf("tessera_review_requests"), []);
+
+      // The later lookups keep the returned grant.
+      duringLaterLook(world, keepGrant);
+
+      world.facts.readable.add(alias);
+
+      expectFields(await publish(world, request, authority), {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
+  test(
+    "returns the receipt when the grants hold in the look after the write",
+    /** Notice the same lookup as the ended grants and change nothing. */
+    async function keepGrantsInLook() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const countLooks = duringLaterLook(world, keepGrant);
+
+      const returned = await publish(world, request, authority);
+
+      expectFields(returned, {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(countLooks() > 0, true);
+
+      expectEqual(await hostRefusals(request), []);
+
+      expectEqual(await storedReceipts(), [returned]);
     },
   );
 }

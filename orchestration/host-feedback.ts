@@ -1,11 +1,11 @@
-import { Data, Effect, Result, Schema as S } from "effect";
+import { Data, Effect, Option, Result, Schema as S } from "effect";
 import type { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
 import {
   DiffRevision,
   type FeedbackReason,
-  type FeedbackReceipt,
+  FeedbackReceipt,
   type LinePosition,
   type UpdateKind,
   type Visibility,
@@ -57,7 +57,13 @@ import {
   type HostWrite,
   type WriteProgress,
 } from "./host-delivery.ts";
-import type { HostAttempt, HostCommand, HostFailure, HostOutcome } from "./host-operation.ts";
+import {
+  requireResultReads,
+  type HostAttempt,
+  type HostCommand,
+  type HostFailure,
+  type HostOutcome,
+} from "./host-operation.ts";
 
 /** Identify the command, its destination and the approved text with its readers. */
 type Requested = {
@@ -1093,6 +1099,15 @@ function rememberedComment({ comment }: AnswerMemory, effectId: string) {
   return comment?.id === effectId ? describeComment(comment) : null;
 }
 
+/** Check a description of the host against the form that a receipt accepts. */
+const decodeObserved = S.decodeUnknownOption(FeedbackReceipt.fields.observed);
+
+/** Keep a description that a receipt can hold, and drop any other one as a whole. */
+function storableObservation(observed: FeedbackReceipt["observed"]): FeedbackReceipt["observed"] {
+  // The text of a host can be anything, and it must not cost the receipt of a sent write.
+  return Option.getOrNull(decodeObserved(observed));
+}
+
 /** Describe the comment behind a published text. A failed read never changes the result. */
 function observeOutcome(
   planned: PlannedFeedback,
@@ -1112,7 +1127,8 @@ function observeOutcome(
     );
   }
 
-  return lookAgain(planned, effectId).pipe(Effect.catch(fallBack));
+  // The remembered answer comes from the host too, so it is checked after the fallback.
+  return lookAgain(planned, effectId).pipe(Effect.catch(fallBack), Effect.map(storableObservation));
 }
 
 /** Describe the part of a receipt that every call knows. */
@@ -1165,6 +1181,9 @@ function refusedReceipt(
  * A refusal of the request alone stores nothing. Neither does a call that is denied, or one that
  * could not confirm the repository before it sent anything.
  *
+ * Read access is checked again after the comment is read. A caller who lost it is denied, also after
+ * a write, and the same command returns the stored outcome once the access is back.
+ *
  * A disabled route and a foreign link leave no operation and no receipt in the store, only an audit
  * entry, and the approval stays usable. An earlier write keeps its outcome, because its operation
  * is found before the route is judged.
@@ -1208,11 +1227,16 @@ export function publishFeedback(
         return refusedReceipt(planned.request, end.reason, payloadDigest);
       }
 
+      const observed = yield* observeOutcome(planned, end.outcome, memory);
+
+      // The caller can lose access while the host shows the comment.
+      yield* requireResultReads(planned.plan.intent, services);
+
       const receipt: FeedbackReceipt = {
         ...requestedFacts(planned.request),
         ...settledFacts(end),
         payloadDigest,
-        observed: yield* observeOutcome(planned, end.outcome, memory),
+        observed,
       };
 
       yield* services.record(receiptKey(planned.request), receipt);

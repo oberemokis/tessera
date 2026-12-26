@@ -10,7 +10,7 @@ import {
   type HostState,
   type Ticket,
 } from "../core/host-operation.ts";
-import type { RepositoryBinding } from "../core/repository.ts";
+import { identityOf, type RepositoryBinding } from "../core/repository.ts";
 import { sha256 } from "../digest.ts";
 import { AccessDenied } from "../policies/access.ts";
 import {
@@ -36,7 +36,6 @@ import { type ExpectedCaller, hostInputDigest } from "../policies/host-write.ts"
 import {
   ciPayload,
   type CiProvider,
-  type CiRepository,
   type CiTerms,
   type CiWorkflow,
   type WantedWorkflow,
@@ -278,6 +277,13 @@ type PlannedCi = {
   /** Supply what the approval covers. */
   readonly plan: CiPlan;
 
+  /** Keep the workflow that the plan names, because its decision can change during the call. */
+  readonly workflow:
+    /** The plan starts this workflow. */
+    | WantedWorkflow
+    /** The action starts no workflow. */
+    | null;
+
   /** Supply the trusted configuration, credentials, decisions and checks. */
   readonly services: CiServices;
 };
@@ -405,14 +411,6 @@ function recordedDecision(
   return Result.isSuccess(found) ? found.success : undefined;
 }
 
-/** Keep only what identifies a repository. */
-function identityOf({ apiRoot, repositoryId }: RepositoryBinding): CiRepository {
-  return {
-    apiRoot,
-    repositoryId,
-  };
-}
-
 /** Name the wanted workflow with the path and the digest of its decision. */
 function wantedWorkflow(request: CiStart, services: PlanServices): WantedWorkflow {
   const recorded = recordedDecision(request, services)?.workflow;
@@ -475,20 +473,11 @@ function actionFacts(request: CiRequest) {
   };
 }
 
-/**
- * Plan one CI action without a host. A plan is no permission: it also describes an action that no
- * decision enables, because a refusal is audited under its intent.
- * @param request Requested action.
- * @param services Recorded decisions and wire formats.
- * @returns What the approval covers, or `"inputs"` for a request that gives no valid intent.
- */
-export function ciPlan(
-  request: CiRequest,
-  services: PlanServices,
-): Result.Result<CiPlan, CiReason> {
+/** Plan an action whose bytes name the given terms. */
+function planTerms(request: CiRequest, terms: CiTerms): Result.Result<CiPlan, CiReason> {
   const { projectId, actorId, requestId, runId, action, destination } = request;
 
-  const payload = ciPayload(termsOf(request, services));
+  const payload = ciPayload(terms);
 
   const intent = decodeHostIntent({
     projectId,
@@ -516,26 +505,52 @@ export function ciPlan(
   return Result.succeed(plan);
 }
 
+/**
+ * Plan one CI action without a host. A plan is no permission: it also describes an action that no
+ * decision enables, because a refusal is audited under its intent.
+ * @param request Requested action.
+ * @param services Recorded decisions and wire formats.
+ * @returns What the approval covers, or `"inputs"` for a request that gives no valid intent.
+ */
+export function ciPlan(
+  request: CiRequest,
+  services: PlanServices,
+): Result.Result<CiPlan, CiReason> {
+  return planTerms(request, termsOf(request, services));
+}
+
 /** Plan a copy of a request together with the services that carry it out. */
 function planCi(requested: CiRequest, services: CiServices): Result.Result<PlannedCi, CiReason> {
   // The caller can change its object while a host answers, but the approved start must stay.
   const request = structuredClone(requested);
 
-  /** Add the request and the services to its plan. */
+  // Read the decision once, so that the bytes and the kept workflow cannot name different ones.
+  const terms = termsOf(request, services);
+
+  /** Add the request, its workflow and the services to its plan. */
   function withServices(plan: CiPlan): PlannedCi {
     return {
       request,
       plan,
+      workflow: terms.action === "ci.run" ? terms.workflow : null,
       services,
     };
   }
 
-  return Result.map(ciPlan(request, services), withServices);
+  return Result.map(planTerms(request, terms), withServices);
+}
+
+/** Detect a decision that still names the definition of the plan. */
+function isPlannedDefinition(
+  planned: PlannedCi["workflow"],
+  { workflow: { path, digest } }: CiDecision,
+) {
+  return planned !== null && planned.path === path && planned.digest === digest;
 }
 
 /** Collect what an accepted start needs. Every other request ends here at the latest. */
 function routedStart(
-  { request, plan, services }: PlannedCi,
+  { request, plan, workflow, services }: PlannedCi,
   provider: CiProvider,
 ): Result.Result<RoutedStart, CiReason> {
   // The policy refuses each of these cases already, but its type does not say so.
@@ -553,6 +568,11 @@ function routedStart(
 
   if (decision === undefined) {
     return Result.fail("workflow");
+  }
+
+  // The owner can replace the decision while a host answers, but the approval names the first one.
+  if (!isPlannedDefinition(workflow, decision)) {
+    return Result.fail("definition");
   }
 
   const routed: RoutedStart = {

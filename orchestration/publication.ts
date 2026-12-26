@@ -1,4 +1,4 @@
-import { Data, Effect, Result } from "effect";
+import { Data, Effect, Result, Scope } from "effect";
 import type { SqlClient } from "effect/sql";
 import {
   decodeHostIntent,
@@ -7,16 +7,24 @@ import {
   type HostEvidence,
   type HostIntent,
 } from "../core/host-operation.ts";
-import { parseReference, type Directory, type RepositoryBinding } from "../core/repository.ts";
+import {
+  identityOf,
+  parseReference,
+  type Directory,
+  type RepositoryBinding,
+  type RepositoryIdentity,
+} from "../core/repository.ts";
 import { sha256 } from "../digest.ts";
 import { AccessDenied } from "../policies/access.ts";
 import {
   destinationRefusal,
+  hasRoute,
   publicationAddress,
   publicationPayload,
   remoteState,
   updateRefusal,
   type PublicationReason,
+  type PublicationRoute,
   type PushTarget,
   type RefUpdate,
   type RemoteState,
@@ -35,9 +43,13 @@ import { engineeringRoute } from "../workflows/engineering.ts";
 import type { Project } from "../workspace/allocation.ts";
 import { hasPrivatePaths, isAncestor, isCommit, isReachable } from "../workspace/delivery-git.ts";
 import {
+  copyHistory,
+  heldCommits,
+  openStaging,
   probePush,
   pushRef,
   readBranches,
+  readDeadline,
   remoteAddresses,
   stagingRepository,
   withStaging,
@@ -48,6 +60,7 @@ import {
 } from "../workspace/publication.ts";
 import {
   checkReads,
+  requireResultReads,
   runHostOperation,
   type HostAdapter,
   type HostAttempt,
@@ -130,15 +143,23 @@ function acceptedRoute(engineering: EngineeringSnapshot) {
   return route.status === "accepted" ? route : undefined;
 }
 
-/** Return the reference of an acceptance that covers exactly this commit of this project. */
-function acceptanceReference({ projectId, update, engineering }: PublicationRequest) {
+/**
+ * Return the reference of an acceptance that covers exactly this commit in this project and run.
+ * The stored operation and its receipt belong to the run of the request. With the record of another
+ * run they would name a run that never accepted the commit.
+ */
+function acceptanceReference({ projectId, runId, update, engineering }: PublicationRequest) {
   const route = acceptedRoute(engineering);
 
   const { plan } = engineering;
 
-  /** Compare the accepted commit and the project of the record with the request. */
+  /** Compare the accepted commit, the project and the run of the record with the request. */
   function coversRequest() {
-    return route?.artifact.revision === update.revision && plan.projectId === projectId;
+    return (
+      route?.artifact.revision === update.revision &&
+      plan.projectId === projectId &&
+      plan.runId === runId
+    );
   }
 
   return coversRequest() ? route?.reference : undefined;
@@ -186,7 +207,8 @@ function intentFor(request: PublicationRequest, payload: Uint8Array): HostIntent
  * @param directory Configured installations and repositories.
  * @param request Requested publication.
  * @returns The plan to approve, or the first reason against it.
- * @throws If the project, actor, request or run ID has another form than a host operation accepts.
+ * @throws If the actor or request ID has another form than a host operation accepts. A project or
+ * run ID of another form cannot match an accepted record, so it is refused as "unaccepted".
  */
 export function publicationPlan(
   directory: Directory,
@@ -249,14 +271,18 @@ export type PublicationServices = Pick<
   readonly caller: (saved: RepositoryBinding) => RepositoryCaller;
 
   /**
-   * List the names of the installations whose push route has a recorded decision. The decision
-   * states three facts. The account of the installation cannot bypass branch protections or
-   * rulesets. Every agent runs as another user or in a container with its own process namespace,
-   * because any other agent could read the token from the environment of Git. The installation
-   * serves the smart HTTP protocol of Git. Without it Git can fall back to WebDAV, which ignores
-   * the expected value.
+   * List the recorded decisions. One entry enables the pushes of one project to one repository with
+   * one account, and nothing else at the same installation. It ends when the configuration moves
+   * the installation to another web origin. Without an entry a push is disabled.
+   *
+   * Each decision states three facts. The account cannot bypass branch protections or rulesets.
+   * Every agent runs as another user or in a container with its own process namespace, because any
+   * other agent could read the token from the environment of Git. For the same reason no agent can
+   * change the settings or hooks of the project, which name programs that Git starts. The
+   * installation serves the smart HTTP protocol of Git. Without it Git can fall back to WebDAV,
+   * which ignores the expected value.
    */
-  readonly routes: ReadonlySet<string>;
+  readonly routes: readonly PublicationRoute[];
 };
 
 /** Receive what a push would meet now. */
@@ -330,15 +356,26 @@ function failureReason({ step }: PublicationFailure): PublicationReason {
   return step === "remote" ? "remote" : "unreachable";
 }
 
+/** Turn a failed step into the refusal that a caller receives. */
+function refuseFailure(failure: PublicationFailure) {
+  return Effect.fail(
+    new PublicationRefused({
+      reason: failureReason(failure),
+    }),
+  );
+}
+
 /** Require that the configuration and the Git remote lead to the approved destination now. */
 const requireDestination = Effect.fn(function* ({ request, plan, services }: Publication) {
   const { host, routes } = services;
 
   const { directory } = host;
 
-  const { destination } = plan.intent;
+  const { projectId, destination } = plan.intent;
 
-  const addresses = yield* remoteAddresses(request.project, request.remote);
+  const addresses = yield* remoteAddresses(request.project, request.remote).pipe(
+    Effect.catch(refuseFailure),
+  );
 
   /** Select the configured repository behind one push address. */
   function selectPushed(address: string): PushTarget {
@@ -355,6 +392,7 @@ const requireDestination = Effect.fn(function* ({ request, plan, services }: Pub
 
   const reason = destinationRefusal({
     destination,
+    projectId,
     configured: selectConfigured(directory, destination.alias),
     pushed: addresses.map(selectPushed),
     routes,
@@ -369,59 +407,96 @@ const requireDestination = Effect.fn(function* ({ request, plan, services }: Pub
 
 /** List every expected failure of work with the destination. */
 type ContactFailure =
-  /** The work did not start, because the destination or the staging repository is not usable. */
+  /** The work did not start, because the destination or the private repository is not usable. */
   | PublicationRefused
   /** The host did not confirm the destination, or the access to it ended. */
   | RepositoryRefusal;
 
 /**
- * Work with the destination in a new staging repository. The check of the destination comes before
- * any request of Git, so Git never sends the token to a destination that a push may not reach. The
- * host operation looks up both repositories through the API before that.
+ * Work with the credential of the destination, after the host has confirmed the destination. The
+ * caller checks the destination before, so Git never sends the token to one that a push may not
+ * reach.
  * @param publication Planned publication.
- * @param work Work with the private repository, the address and the token.
+ * @param work Work with the address and the token.
  * @returns The result of the work. It is withheld if the access to the destination ended.
  */
-function contactDestination<A>(
-  publication: Publication,
-  work: (staging: Staging, access: PushAccess) => Effect.Effect<A>,
-): Effect.Effect<A, ContactFailure> {
-  const { request, plan, services } = publication;
-
+function useAccess<A>(
+  { plan, services }: Publication,
+  work: (access: PushAccess) => Effect.Effect<A>,
+): Effect.Effect<A, RepositoryRefusal> {
   const { host, caller } = services;
 
   const { destination } = plan.intent;
 
-  /** Verify the destination with the credential that the work receives. */
-  function openAccess(staging: Staging) {
-    /** Tie the token to the configured address. */
-    function start({ token }: SavedCredential) {
-      return work(staging, {
-        address: plan.address,
-        token,
-      });
-    }
-
-    return useSavedCredential(host, destination, caller(destination), start);
+  /** Tie the token to the configured address. */
+  function start({ token }: SavedCredential) {
+    return work({
+      address: plan.address,
+      token,
+    });
   }
 
-  /** Turn a failed step into the reason that a caller receives. */
-  function refuseFailure(failure: PublicationFailure) {
-    return Effect.fail(
-      new PublicationRefused({
-        reason: failureReason(failure),
-      }),
-    );
-  }
+  return useSavedCredential(host, destination, caller(destination), start);
+}
 
+/**
+ * Check the destination, then work in a private repository that ends with the work.
+ * @param publication Planned publication.
+ * @param work Work with the empty private repository.
+ * @returns The result of the work. A refused destination opens no repository.
+ */
+function contactDestination<A>(
+  publication: Publication,
+  work: (staging: Staging) => Effect.Effect<A, RepositoryRefusal>,
+): Effect.Effect<A, ContactFailure> {
   return Effect.gen(
-    /** Check the destination, then prepare the repository and the access. */
+    /** Start the work only for a destination that a push may reach. */
     function* contact() {
       yield* requireDestination(publication);
 
-      return yield* withStaging(request.project, openAccess);
+      return yield* withStaging(publication.request.project, work);
     },
   ).pipe(Effect.catchTag("PublicationFailure", refuseFailure));
+}
+
+/** Hold the private repository of one push and what the copy brought into it. */
+type CommitCopy = {
+  /** Supply the private repository in which Git runs. */
+  readonly staging: Staging;
+
+  /** Say whether the accepted commit arrived with its complete history. */
+  readonly holdsCommit: boolean;
+};
+
+/** Limit the copy of the accepted commit, which carries its whole history, in milliseconds. */
+const copyDeadline = 120_000;
+
+/**
+ * Copy the accepted commit into a private repository. This never fails. A check reports the missing
+ * commit later, so that a moved branch stays the first reason against the push.
+ */
+function copyCommit({ request, plan }: Publication, staging: Staging): Effect.Effect<CommitCopy> {
+  const { candidate } = plan.intent;
+
+  /** Look for the accepted commit among the copied ones. */
+  function describeCopy(arrived: ReadonlySet<string>): CommitCopy {
+    return {
+      staging,
+      holdsCommit: arrived.has(candidate),
+    };
+  }
+
+  /** Describe a private repository without the commit. */
+  function describeFailure() {
+    return describeCopy(new Set());
+  }
+
+  return copyHistory(request.project, staging, [candidate], copyDeadline).pipe(
+    Effect.match({
+      onFailure: describeFailure,
+      onSuccess: describeCopy,
+    }),
+  );
 }
 
 /** Receive what one check says about a push. */
@@ -434,8 +509,17 @@ type Check = Effect.Effect<
 
 /** Hold what the checks of one push compare. */
 type Comparison = {
-  /** Supply the bare repository in which Git runs. */
+  /** Supply the project, which the check of the base asks for the tips of the destination. */
+  readonly project: Project;
+
+  /** Supply the private repository that receives those tips. */
+  readonly staging: Staging;
+
+  /** Supply the bare repository in which the checks read. */
   readonly root: string;
+
+  /** Say whether the accepted commit arrived in the private repository. */
+  readonly holdsCommit: boolean;
 
   /** Describe the change of the branch. */
   readonly update: RefUpdate;
@@ -457,7 +541,7 @@ function checkTip({ update, branches }: Comparison): Check {
   return Effect.succeed(tipOf(branches, update) === update.expected ? null : "stale");
 }
 
-/** Ask the objects of the project one question, and refuse the push unless the answer is yes. */
+/** Ask the copied objects one question, and refuse the push unless the answer is yes. */
 function checkObjects(reason: PublicationReason, ask: () => Promise<boolean>): Check {
   /** Read the answer. */
   async function judge() {
@@ -472,14 +556,14 @@ function checkObjects(reason: PublicationReason, ask: () => Promise<boolean>): C
   return Effect.promise(judge);
 }
 
-/** Require that the project holds the commit. */
-function checkCommit({ root, update }: Comparison) {
-  /** Look for the commit. */
-  function holdsCommit() {
-    return isCommit(root, update.revision);
+/** Require that the commit was copied from the project. */
+function checkCommit({ root, update, holdsCommit }: Comparison) {
+  /** Look at the type as well, because an annotated tag can be copied like a commit. */
+  async function arrivedAsCommit() {
+    return holdsCommit && (await isCommit(root, update.revision));
   }
 
-  return checkObjects("missing", holdsCommit);
+  return checkObjects("missing", arrivedAsCommit);
 }
 
 /** Require that the commit contains the accepted base and the present value of the branch. */
@@ -506,14 +590,37 @@ function checkPaths({ root, update, base }: Comparison) {
   return checkObjects("private", hasPublicPaths);
 }
 
+/**
+ * Copy the tips of the destination that the project holds. The host names each tip by its content,
+ * so only a verified copy shows the same history as the host.
+ */
+const copyTips = Effect.fn(function* ({ project, staging, branches }: Comparison) {
+  // One tip that the project lacks would fail the whole copy.
+  const held = yield* heldCommits(project, staging, [...branches.values()]);
+
+  return yield* copyHistory(project, staging, held, readDeadline);
+});
+
 /** Require that the destination has the base, so that only the accepted change is published. */
-function checkBase({ root, base, branches }: Comparison) {
-  /** Search the branches of the destination. */
-  function reachesBase() {
-    return isReachable(root, base, [...branches.values()]);
+function checkBase(comparison: Comparison): Check {
+  const { root, base } = comparison;
+
+  /** Search the histories of the copied tips. */
+  function searchTips(arrived: ReadonlySet<string>) {
+    /** Look for the base below any of them. */
+    function reachesBase() {
+      return isReachable(root, base, [...arrived]);
+    }
+
+    return checkObjects("base", reachesBase);
   }
 
-  return checkObjects("base", reachesBase);
+  /** Refuse the push, because without the copy nothing proves the base. */
+  function refuseBase() {
+    return Effect.succeed("base" as const);
+  }
+
+  return copyTips(comparison).pipe(Effect.flatMap(searchTips), Effect.catch(refuseBase));
 }
 
 /** Name why a push with this answer did not move the branch, or null if it did. */
@@ -554,17 +661,20 @@ const firstRefusal = Effect.fn(function* (checks: readonly Check[]) {
 
 /** Read the branches and compare them, the commit and the host with the plan. */
 const runChecks = Effect.fn(function* (
-  staging: Staging,
+  { request, plan }: Publication,
+  { staging, holdsCommit }: CommitCopy,
   access: PushAccess,
-  plan: PublicationPlan,
 ) {
   const update = updateOf(plan);
 
   const branches = yield* readBranches(staging, access);
 
   const comparison: Comparison = {
+    project: request.project,
+    staging,
     // The staging directory itself is no repository. Git needs the bare one inside of it.
     root: stagingRepository(staging.directory),
+    holdsCommit,
     update,
     base: plan.base,
     branches,
@@ -597,22 +707,22 @@ function unreadPreview(refusal: PublicationReason): PublicationPreview {
 
 /**
  * Check a push up to the point where it would be sent. A preview and a push share these checks.
- * @param staging Private repository in which Git runs.
+ * @param publication Planned publication.
+ * @param copy Private repository to which the accepted commit was copied.
  * @param access Address and credential of the destination.
- * @param plan Planned publication.
  * @returns The present tip of the branch and the first reason against the push.
  */
 function inspectPush(
-  staging: Staging,
+  publication: Publication,
+  copy: CommitCopy,
   access: PushAccess,
-  plan: PublicationPlan,
 ): Effect.Effect<PublicationPreview> {
   /** Report branches that could not be read as a refusal. */
   function reportFailure(failure: PublicationFailure) {
     return Effect.succeed(unreadPreview(failureReason(failure)));
   }
 
-  return runChecks(staging, access, plan).pipe(Effect.catch(reportFailure));
+  return runChecks(publication, copy, access).pipe(Effect.catch(reportFailure));
 }
 
 /** Require that the caller may read the source and the destination now. */
@@ -625,11 +735,23 @@ function reportUnread({ reason }: PublicationRefused) {
   return Effect.succeed(unreadPreview(reason));
 }
 
+/** Copy the accepted commit as a push does, then check with the verified credential. */
+const inspectCopy = Effect.fn(function* (publication: Publication, staging: Staging) {
+  const copy = yield* copyCommit(publication, staging);
+
+  /** Run the checks on the copy. */
+  function inspect(access: PushAccess) {
+    return inspectPush(publication, copy, access);
+  }
+
+  return yield* useAccess(publication, inspect);
+});
+
 /** Run the checks of a push and stop where it would be sent. */
 function inspectDestination(publication: Publication) {
-  /** Check with the verified credential. */
-  function inspect(staging: Staging, access: PushAccess) {
-    return inspectPush(staging, access, publication.plan);
+  /** Copy and check in a repository that only this preview uses. */
+  function inspect(staging: Staging) {
+    return inspectCopy(publication, staging);
   }
 
   return contactDestination(publication, inspect).pipe(
@@ -637,18 +759,8 @@ function inspectDestination(publication: Publication) {
   );
 }
 
-/**
- * Check everything that a push would check except the approval, without a record and without an
- * update. A refusal of the plan alone comes first. Every later answer needs read access to the
- * source and the destination, before the checks and again after them. Without it the call fails
- * with `AccessDenied`, whatever the checks say.
- *
- * An ID of another form than a host operation accepts is a defect.
- * @param request Requested publication.
- * @param services Trusted configuration, credentials and checks.
- * @returns The present tip of the branch and the first reason against the push.
- */
-export function previewPublication(
+/** Preview a request that nobody else can change. */
+function previewRequest(
   request: PublicationRequest,
   services: PublicationServices,
 ): Effect.Effect<PublicationPreview, RepositoryRefusal> {
@@ -670,14 +782,29 @@ export function previewPublication(
   ).pipe(Effect.catchTag("PublicationRefused", reportUnread));
 }
 
-/** Identify a repository across all hosts, since two hosts can assign the same ID. */
-export type RepositoryIdentity = Pick<
-  RepositoryBinding,
-  /** Select the host. */
-  | "apiRoot"
-  /** Select the repository at that host. */
-  | "repositoryId"
->;
+/**
+ * Check everything that a push would check except the approval, without a record and without an
+ * update. A refusal of the plan alone comes first. Every later answer needs read access to the
+ * source and the destination, before the checks and again after them. Without it the call fails
+ * with `AccessDenied`, whatever the checks say.
+ *
+ * The call copies the request when it starts, so a later change of the object has no effect. An
+ * actor or request ID of another form than a host operation accepts is a defect.
+ * @param request Requested publication.
+ * @param services Trusted configuration, credentials and checks.
+ * @returns The present tip of the branch and the first reason against the push.
+ */
+export function previewPublication(
+  request: PublicationRequest,
+  services: PublicationServices,
+): Effect.Effect<PublicationPreview, RepositoryRefusal> {
+  /** Copy the request, so that the checks and the preview speak about the same update. */
+  function start() {
+    return previewRequest(structuredClone(request), services);
+  }
+
+  return Effect.suspend(start);
+}
 
 /** Receive the branch as it was read after the outcome of a push. */
 export type ObservedTip =
@@ -702,7 +829,12 @@ export type PublicationReceipt = {
   readonly result:
     /** The push of this operation moved the branch. */
     | "published"
-    /** The push of this operation did not move the branch. */
+    /**
+     * The push of this operation did not move the branch. A refusal from before the first request,
+     * such as `disabled` or `destination`, only says that this call sent nothing. It makes no claim
+     * about an earlier push of the same request. The stored operation of the request holds the
+     * outcome of that push, and the same request returns it once its plan is accepted again.
+     */
     | "refused"
     /** The branch may have moved. Nothing is sent again. */
     | "uncertain";
@@ -739,16 +871,11 @@ export type PublicationReceipt = {
     | "none";
 };
 
-/** Keep only what identifies a repository. */
-function identityOf({ apiRoot, repositoryId }: RepositoryBinding): RepositoryIdentity {
-  return {
-    apiRoot,
-    repositoryId,
-  };
-}
-
 /** Keep what one call learns, so that a failure after it cannot hide it. */
 type Delivery = {
+  /** Hold the copy of the accepted commit, or the reason why there is none. */
+  prepared: Result.Result<CommitCopy, PublicationRefused>;
+
   /** Hold the first reason against the push from before it started. */
   refusal:
     /** The push did not start for this reason. */
@@ -771,7 +898,23 @@ type PushCall = {
 
   /** Receive what the call learns. */
   readonly delivery: Delivery;
+
+  /** Own the private repository from its preparation to the end of the call. */
+  readonly lifetime: Scope.Scope;
 };
+
+/** Start a call that has learned nothing yet. A push without a preparation is refused. */
+function emptyDelivery(): Delivery {
+  return {
+    prepared: Result.fail(
+      new PublicationRefused({
+        reason: "unreachable",
+      }),
+    ),
+    refusal: null,
+    answer: null,
+  };
+}
 
 /** Ask whether the push may still leave. The reason does not say which check or limit failed. */
 const checkAuthority = Effect.fn(function* (mayStillSend: Effect.Effect<boolean>) {
@@ -828,13 +971,11 @@ function pushOnce(staging: Staging, access: PushAccess, update: RefUpdate) {
 /** Run all checks and push once if they pass. The delivery receives the outcome. */
 const pushChecked = Effect.fn(function* (
   { publication, delivery }: PushCall,
-  staging: Staging,
+  copy: CommitCopy,
   access: PushAccess,
   mayStillSend: Effect.Effect<boolean>,
 ) {
-  const { plan } = publication;
-
-  const { refusal } = yield* inspectPush(staging, access, plan);
+  const { refusal } = yield* inspectPush(publication, copy, access);
 
   // The authority can end while the host answers the checks, so nothing comes between it and the
   // push. A refused push does not ask, because a failed check can revoke the approval.
@@ -847,7 +988,41 @@ const pushChecked = Effect.fn(function* (
   // From here on, only an answer that the branch confirms can end in a refusal.
   delivery.answer = "unknown";
 
-  delivery.answer = yield* pushOnce(staging, access, updateOf(plan));
+  delivery.answer = yield* pushOnce(copy.staging, access, updateOf(publication.plan));
+});
+
+/** Copy the accepted commit into a private repository that lasts until the call ends. */
+const copyForCall = Effect.fn(function* ({ publication, lifetime }: PushCall) {
+  // A push that is refused for its destination needs no copy.
+  yield* requireDestination(publication);
+
+  const opened = openStaging(publication.request.project).pipe(Effect.catch(refuseFailure));
+
+  const staging = yield* Scope.provide(opened, lifetime);
+
+  return yield* copyCommit(publication, staging);
+});
+
+/** Prepare the copy before the mark of the request. A refusal waits until the push reports it. */
+const prepareCall = Effect.fn(function* (call: PushCall) {
+  call.delivery.prepared = yield* Effect.result(copyForCall(call));
+});
+
+/** Check the destination again, then push from the prepared copy with the verified credential. */
+const pushPrepared = Effect.fn(function* (call: PushCall, mayStillSend: Effect.Effect<boolean>) {
+  const { publication, delivery } = call;
+
+  // The remote or the configuration can change while the commit is copied.
+  yield* requireDestination(publication);
+
+  const copy = yield* Effect.fromResult(delivery.prepared);
+
+  /** Check and push from the copy, without another look at the commit in the project. */
+  function push(access: PushAccess) {
+    return pushChecked(call, copy, access, mayStillSend);
+  }
+
+  yield* useAccess(publication, push);
 });
 
 /** Name the reason behind a failure from before the push. */
@@ -912,20 +1087,12 @@ function pushAdapter(call: PushCall): HostAdapter {
     _payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
   ) {
-    /** Check and push with the verified credential. */
-    function push(staging: Staging, access: PushAccess) {
-      return pushChecked(call, staging, access, mayStillSend);
-    }
-
     /** Read the delivery only after the work has ended. */
     function reply() {
       return replyOf(attempt, delivery);
     }
 
-    return contactDestination(publication, push).pipe(
-      Effect.catch(keepReason),
-      Effect.flatMap(reply),
-    );
+    return pushPrepared(call, mayStillSend).pipe(Effect.catch(keepReason), Effect.flatMap(reply));
   }
 
   /** List no effect, because the tip of a branch never proves who moved it. */
@@ -942,17 +1109,26 @@ function pushAdapter(call: PushCall): HostAdapter {
     apiRoot,
     principalId,
     idempotencyMs: null,
+    prepare: prepareCall(call),
     dispatch,
     observe,
   };
 }
 
-/** Detect a destination whose installation has a recorded decision for its push route. */
+/** Detect a push whose project, repository, account and server have a recorded decision. */
 function hasEnabledRoute({ plan, services }: Publication) {
-  const { binding } = plan.intent.destination;
+  const { projectId, destination } = plan.intent;
 
-  // The adapter has the name of the installation, which is what the routes list.
-  return services.routes.has(binding.adapter);
+  const { host, routes } = services;
+
+  const configured = selectConfigured(host.directory, destination.alias);
+
+  // An alias that selects nothing has no origin, so no decision can be compared with it.
+  if (Result.isFailure(configured)) {
+    return false;
+  }
+
+  return hasRoute(routes, projectId, destination, configured.success.instance.webOrigin);
 }
 
 /** Supply the trusted services of the host operation for one call. */
@@ -1042,12 +1218,17 @@ function observeTip(publication: Publication): Effect.Effect<ObservedTip> {
     return Effect.succeed("unread" as const);
   }
 
-  /** Read the branches with the verified credential. */
-  function read(staging: Staging, access: PushAccess) {
-    return readBranches(staging, access).pipe(Effect.map(compare), Effect.catch(leaveUnread));
+  /** Look from an empty private repository, because a list of branches needs no commit. */
+  function look(staging: Staging) {
+    /** Read the branches with the verified credential. */
+    function read(access: PushAccess) {
+      return readBranches(staging, access).pipe(Effect.map(compare), Effect.catch(leaveUnread));
+    }
+
+    return useAccess(publication, read);
   }
 
-  return contactDestination(publication, read).pipe(Effect.catch(leaveUnread));
+  return contactDestination(publication, look).pipe(Effect.catch(leaveUnread));
 }
 
 /** Describe the part of a receipt that does not depend on the outcome. */
@@ -1122,28 +1303,19 @@ function receiptOf(
   };
 }
 
-/**
- * Publish one accepted commit to one branch, or return what is known about an earlier push.
- * It sends at most one push for an operation and never repeats a push without an answer.
- * A refusal of the plan leaves no record and sends no request. An ID of another form than a host
- * operation accepts is a defect.
- *
- * For a new command, a disabled route leaves no operation and sends no request. It leaves only an
- * audit entry, and the approval stays usable. An earlier push keeps its outcome.
- * @param request Requested publication.
- * @param authority Terms and grant of the approval.
- * @param services Trusted store, configuration, credentials and checks.
- * @returns A receipt that names the branch, both commits and the observed tip.
- */
-export function publishRevision(
+/** Hold what the consumed approval of a push supplies. */
+type PushAuthority = Pick<
+  HostCommand,
+  /** Supply the terms of the approval. */
+  | "scope"
+  /** Supply the operation ID that the consumed approval created. */
+  | "grant"
+>;
+
+/** Publish a request that nobody else can change. */
+function publishRequest(
   request: PublicationRequest,
-  authority: Pick<
-    HostCommand,
-    /** Supply the terms of the approval. */
-    | "scope"
-    /** Supply the operation ID that the consumed approval created. */
-    | "grant"
-  >,
+  authority: PushAuthority,
   services: PublicationServices,
 ): Effect.Effect<PublicationReceipt, HostFailure, SqlClient.SqlClient> {
   const { scope, grant } = authority;
@@ -1160,10 +1332,7 @@ export function publishRevision(
 
       const { intent, payload } = publication.plan;
 
-      const delivery: Delivery = {
-        refusal: null,
-        answer: null,
-      };
+      const delivery = emptyDelivery();
 
       const command: HostCommand = {
         intent,
@@ -1172,14 +1341,55 @@ export function publishRevision(
         payload,
       };
 
+      const lifetime = yield* Effect.scope;
+
       const outcome = yield* runPublication(command, {
         publication,
         delivery,
+        lifetime,
       });
 
       const observed = yield* observeTip(publication);
 
+      // The caller can lose access while the host shows the branch.
+      yield* requireResultReads(intent, services);
+
       return receiptOf(request, outcome, delivery, observed);
     },
-  ).pipe(Effect.catchTag("PublicationRefused", reportRefusal));
+  ).pipe(
+    Effect.catchTag("PublicationRefused", reportRefusal),
+    // The private repository of the push ends here, however the call ends.
+    Effect.scoped,
+  );
+}
+
+/**
+ * Publish one accepted commit to one branch, or return what is known about an earlier push.
+ * It sends at most one push for an operation and never repeats a push without an answer.
+ * A refusal of the plan leaves no record and sends no request. An actor or request ID of another
+ * form than a host operation accepts is a defect.
+ *
+ * For a new command, a disabled route leaves no operation and sends no request. It leaves only an
+ * audit entry, and the approval stays usable. An earlier push keeps its outcome.
+ *
+ * Read access is checked again after the branch is read. A caller who lost it is denied, also after
+ * a push, and the same command returns the stored outcome once the access is back.
+ *
+ * The call copies the request when it starts, so a later change of the object has no effect.
+ * @param request Requested publication.
+ * @param authority Terms and grant of the approval.
+ * @param services Trusted store, configuration, credentials and checks.
+ * @returns A receipt that names the branch, both commits and the observed tip.
+ */
+export function publishRevision(
+  request: PublicationRequest,
+  authority: PushAuthority,
+  services: PublicationServices,
+): Effect.Effect<PublicationReceipt, HostFailure, SqlClient.SqlClient> {
+  /** Copy the request, so that the receipt names the update that was approved and pushed. */
+  function start() {
+    return publishRequest(structuredClone(request), authority, services);
+  }
+
+  return Effect.suspend(start);
 }

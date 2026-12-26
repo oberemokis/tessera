@@ -169,6 +169,21 @@ export const RepositoryBinding = S.Struct({
 /** Receive the verified identities of one lookup. */
 export type RepositoryBinding = typeof RepositoryBinding.Type;
 
+/** Name one repository on one host. An identifier alone is unique within its host only. */
+export type RepositoryIdentity = Pick<RepositoryBinding, "apiRoot" | "repositoryId">;
+
+/**
+ * Reduce a saved record to the repository that it names.
+ * @param binding Record of an earlier lookup.
+ * @returns API address of the host and the identifier of the repository there.
+ */
+export function identityOf({ apiRoot, repositoryId }: RepositoryBinding): RepositoryIdentity {
+  return {
+    apiRoot,
+    repositoryId,
+  };
+}
+
 /** Name a repository in one of three forms. No form can add a target to the directory. */
 export const RepositoryReference = S.Union([
   /** Use the configured alias, optionally with one change. */

@@ -49,6 +49,9 @@ export type ControlledHostOptions = {
    * By default the host lists the visible effects instead and accepts every attempt.
    */
   readonly finalAbsence?: boolean;
+
+  /** Supply the step that both adapters take before a request. They have none by default. */
+  readonly prepare?: Effect.Effect<void>;
 };
 
 /** Name the object that an effect belongs to. */
@@ -115,7 +118,15 @@ type Delivery = (act: Act) => Effect.Effect<HostReply, HostUnknown>;
 /** Share one ledger between both adapters and the controls of a test. */
 type Host = {
   /** Supply the guarantees that the test chose. */
-  readonly rules: Required<Omit<ControlledHostOptions, "account">>;
+  readonly rules: Required<
+    Omit<
+      ControlledHostOptions,
+      /** The account belongs to the adapters. */
+      | "account"
+      /** The step before a request belongs to the adapters. */
+      | "prepare"
+    >
+  >;
 
   /** Supply the memory of the host. */
   readonly ledger: Ledger;
@@ -366,13 +377,30 @@ function loseReply(act: Act) {
   return Effect.andThen(act, missingReply());
 }
 
+/** Select the step before a request, and leave the field out if the test chose none. */
+function preparationOf({ prepare }: ControlledHostOptions): Pick<
+  HostAdapter,
+  /** Get ready for one request. */
+  "prepare"
+> {
+  if (prepare === undefined) {
+    return {};
+  }
+
+  return {
+    prepare,
+  };
+}
+
 /** Build the adapter for one kind of write over the shared ledger. */
 function adapterFor(
   host: Host,
-  { installation, settings, apiRoot, principalId }: Account,
+  options: ControlledHostOptions,
   action: string,
   idempotencyMs: HostAdapter["idempotencyMs"],
 ): HostAdapter {
+  const { installation, settings, apiRoot, principalId } = options.account;
+
   /** Send one request with the next queued fault. */
   function dispatch({ intent, operationId, attempt }: HostAttempt, payload: Uint8Array) {
     const request: SentRequest = {
@@ -419,6 +447,7 @@ function adapterFor(
     apiRoot,
     principalId,
     idempotencyMs,
+    ...preparationOf(options),
     dispatch,
     observe,
   };
@@ -512,13 +541,7 @@ function faultControls({ faults }: Host) {
  * Each queued fault applies to one request of either adapter, in the order of the calls.
  */
 export function controlledHost(options: ControlledHostOptions) {
-  const {
-    account,
-    now,
-    idempotencyMs = null,
-    storesOperation = false,
-    finalAbsence = false,
-  } = options;
+  const { now, idempotencyMs = null, storesOperation = false, finalAbsence = false } = options;
 
   const host: Host = {
     rules: {
@@ -567,10 +590,10 @@ export function controlledHost(options: ControlledHostOptions) {
     ...faultControls(host),
 
     /** Supply the adapter for "ref.update". It enforces the expected value. */
-    refs: adapterFor(host, account, refUpdate, idempotencyMs),
+    refs: adapterFor(host, options, refUpdate, idempotencyMs),
 
     /** Supply the adapter for "comment.create". It ignores the expected value. */
-    comments: adapterFor(host, account, commentCreate, null),
+    comments: adapterFor(host, options, commentCreate, null),
 
     addLookalike,
     moveRef,

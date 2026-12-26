@@ -1,6 +1,8 @@
+import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import { inspect } from "node:util";
 import { expect, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber, Redacted, Result, SchemaIssue } from "effect";
+import { Deferred, Effect, Fiber, Redacted, Result, SchemaIssue, type Scope } from "effect";
 import { TestClock } from "effect/testing";
 import {
   createDirectory,
@@ -77,7 +79,7 @@ const firstChange: RepositoryReference = {
 };
 
 /** Turn a scenario into a test body with fresh servers that close when it ends. */
-function onServers<E>(scenario: (servers: Servers) => Effect.Effect<void, E>) {
+function onServers<E>(scenario: (servers: Servers) => Effect.Effect<void, E, Scope.Scope>) {
   /** Open the servers for this run only. */
   return function run() {
     return Effect.scoped(Effect.flatMap(repositoryServers(), scenario));
@@ -3331,6 +3333,223 @@ it.live(
       },
     ),
   ),
+);
+
+/** Answer a read and keep its connection open for the next request. */
+const keptAnswer = [
+  "HTTP/1.1 200 OK",
+  "content-type: application/json",
+  "content-length: 2",
+  "connection: keep-alive",
+  "",
+  "{}",
+].join("\r\n");
+
+/** Read the method and the length of the first request, or null while it is incomplete. */
+function completeRequest(received: Buffer) {
+  const headEnd = received.indexOf("\r\n\r\n");
+
+  if (headEnd === -1) {
+    return null;
+  }
+
+  const head = received.subarray(0, headEnd).toString("latin1");
+
+  const declared = /\r\ncontent-length: *(\d+)/iu.exec(head);
+
+  const end = headEnd + 4 + Number(declared?.[1] ?? 0);
+
+  if (received.length < end) {
+    return null;
+  }
+
+  const [method] = head.split(" ");
+
+  return {
+    method,
+    end,
+  };
+}
+
+/** Listen with a server that answers reads and closes on a write without an answer. */
+async function listenRaw() {
+  const reads: number[] = [];
+
+  const writes: number[] = [];
+
+  const sockets = new Set<Socket>();
+
+  /** Number the connection and serve its requests. */
+  function serve(socket: Socket) {
+    sockets.add(socket);
+
+    const connection = sockets.size;
+
+    let received = Buffer.alloc(0);
+
+    /** Handle the request once all its bytes are here. */
+    function collect(chunk: Buffer) {
+      received = Buffer.concat([received, chunk]);
+
+      const request = completeRequest(received);
+
+      if (request === null) {
+        return;
+      }
+
+      received = received.subarray(request.end);
+
+      const isRead = request.method === "GET";
+
+      if (isRead) {
+        reads.push(connection);
+
+        socket.write(keptAnswer);
+
+        return;
+      }
+
+      writes.push(connection);
+
+      socket.destroy();
+    }
+
+    /** Accept a reset, because the client can drop the connection first. */
+    function acceptReset() {}
+
+    socket.on("data", collect);
+
+    socket.on("error", acceptReset);
+  }
+
+  const server = createServer(serve);
+
+  server.listen(0, "127.0.0.1");
+
+  await once(server, "listening");
+
+  const address = server.address();
+
+  const port = typeof address === "object" ? address?.port : undefined;
+
+  /** Drop every connection and stop listening. */
+  function close() {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+
+    server.close();
+  }
+
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    reads,
+    writes,
+    close,
+  };
+}
+
+/** Close the raw server when the scope of the test ends, also after a failure. */
+const rawServer = Effect.acquireRelease(
+  Effect.promise(listenRaw),
+  /** Release every socket of the server. */
+  function closeRaw({ close }) {
+    return Effect.sync(close);
+  },
+);
+
+/** Send each write to the raw server, over a connection that three reads used before. */
+function writingOverReused(host: RepositoryHost, origin: string): RepositoryHost {
+  /** Read three times, then hand over the write with its options unchanged. */
+  async function warmThenWrite(send: typeof globalThis.fetch, address: URL, options: RequestInit) {
+    for (let read = 0; read < 3; read += 1) {
+      const response = await send(`${origin}/warm`);
+
+      await response.text();
+    }
+
+    return send(`${origin}${address.pathname}`, options);
+  }
+
+  const fetch = new Proxy(host.fetch, {
+    /** Pass reads through and redirect writes. */
+    apply(target, self, parameters: [URL, RequestInit]) {
+      const [address, options] = parameters;
+
+      const isRead = options.method === "GET";
+
+      return isRead
+        ? Reflect.apply(target, self, parameters)
+        : warmThenWrite(target, address, options);
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+/** List every method that a write can have. */
+const writeMethods: readonly {
+  /** Select the method. */
+  readonly method: WriteRequest["method"];
+}[] = [
+  {
+    method: "PUT",
+  },
+  {
+    method: "POST",
+  },
+  {
+    method: "PATCH",
+  },
+];
+
+it.live.each(writeMethods)(
+  "send a $method once when a reused connection closes without an answer",
+  /** The client must not repeat a write that the host may have carried out. */
+  function sendWriteOnce({ method }) {
+    return onServers(
+      Effect.fn(
+        /** Write over the reused connection and count the arrivals. */
+        function* writeOverReused(servers) {
+          const raw = yield* rawServer;
+
+          const host = servers.host();
+
+          const saved = yield* savedTarget(host);
+
+          /** Send the sample write with the method of the case. */
+          function send({ api }: VerifiedWrite) {
+            return api.write({
+              ...sampleWrite,
+              method,
+            });
+          }
+
+          const answer = yield* accepted(
+            writeWithSaved(
+              writingOverReused(host, raw.origin),
+              saved,
+              callerFor(firstSite.alias),
+              githubWork(send),
+            ),
+          );
+
+          expectEqual(raw.reads.length, 3);
+
+          expectEqual(new Set(raw.reads).size, 1);
+
+          expectEqual(raw.writes.length, 1);
+
+          expectEqual(answer, {
+            outcome: "unknown",
+          });
+        },
+      ),
+    )();
+  },
 );
 
 /** Deliver a request, report the delivery and never pass on the answer. */

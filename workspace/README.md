@@ -198,10 +198,16 @@ A local integration never allows a push. [publishRevision](../orchestration/publ
 sends one accepted commit to one branch as a separate
 [host operation](../orchestration/host-operation.ts) with its own approval.
 The digest of that approval binds the address, the branch, its expected value,
-the commit, the base and the acceptance. Call `previewPublication` before
-asking for it. The preview runs every check except the approval, writes nothing
-and reports the present tip. It also needs read access to the source and the
-destination, and fails with `AccessDenied` without it.
+the commit, the base and the acceptance. The acceptance must belong to the
+project and the run of the request, otherwise the answer is `unaccepted`. Call
+`previewPublication` before asking for the approval. The preview runs every
+check except the approval, sends no update, stores no record and reports the
+present tip. It also needs read access to the source and the destination, and
+fails with `AccessDenied` without it.
+
+No push is enabled by default. `routes` lists the recorded decisions. Each one
+enables the pushes of one project to one repository with one account, and
+nothing else at the same installation. Any other push is refused as `disabled`.
 
 [The policy](../policies/branch-publication.ts) accepts one branch below
 `refs/heads/`, either an expected absence or the expected commit, and a complete
@@ -210,20 +216,38 @@ Git remote of the project must push to exactly one address, and that address
 must select the configured destination. The push goes to the configured HTTPS
 address.
 
-[Git](publication.ts) runs in a private bare repository that borrows the
-objects of the project. No setting, hook or credential helper of the project or
-the user takes part. The token is no argument and no output, and no file stores
-it. Git receives it in its environment, which the processes that it starts
-inherit.
+[Git](publication.ts) pushes from a private bare repository, which is removed
+when the call ends. No setting, hook or credential helper of the project or the
+user takes part in the push. The token is no argument and no output, and no file
+stores it. Only a Git command that reaches the host receives it, in its
+environment, which the processes that it starts inherit.
+
+The accepted commit is first copied into this repository with its complete
+history. Git names each copied object by its own content, so an object with
+other bytes than its name promises ends the copy. The checks and the push read
+only copied objects. A later change of the project therefore cannot alter what
+was checked or what is sent. A commit that did not arrive is refused as
+`missing`, unless the branch has moved, which is reported first as `stale`.
+
+The base must be below a branch of the destination. To check this, the branch
+tips that the project holds are copied in the same way. Without a copied tip that
+contains the base, the push is refused as `base`.
 
 The push names the expected value as a lease. Git counts a lease as a
 conditional force, so the push alone would accept a rewritten history. The
 check of the history comes before it and refuses everything that is no
 fast-forward: the commit must contain the accepted base and the expected tip.
-This check ignores the commit-graph file of the project, because Git trusts the
-parents that this file claims. A commit with a private path is refused, also if
-a later commit removes the path. Both checks hold only while nobody changes the
-object store of the project, see the known limits.
+This check reads the copied commits and no commit-graph file, because Git trusts
+the parents that such a file claims. A commit with a private path is refused,
+also if a later commit removes the path.
+
+Directly before the push, the read access to both repositories and the approval
+are checked once more. If one of them has ended, nothing is sent and the reason
+is `forbidden`.
+
+The read access is also checked after the last look at the branch. A caller who
+has lost it receives no receipt, even after a push. The same request returns the
+saved outcome once the access is back.
 
 - `published` names the operation that moved the branch.
 - `refused` gives the reason if this call saw one. No push was sent, or Git
@@ -254,42 +278,49 @@ Known limits:
   that read, the receipt says `refused` although the first copy arrived.
 - A push whose process was killed can still arrive, because Git runs on without
   it. The receipt `uncertain` can therefore change from `unchanged` to `matches`
-  later. A transfer without any byte ends after 60 seconds. The private staging
-  directory stays in the temporary directory of the system.
-- Git reads the borrowed objects without the bitmap files of the project. A
-  forged one could add objects to the upload that no check has seen.
+  later. A transfer without any byte ends after 60 seconds. The private
+  repository then stays in the temporary directory of the system, with the
+  copied history.
+- The copy needs the disk space of the complete history of the commit. It may
+  take two minutes, and a longer one ends in `missing`. Each preview makes a copy
+  of its own.
+- A shallow project or a partial clone that lacks a part of the history is
+  refused as `missing`. The remote of a partial clone is never asked for the
+  missing objects. Fetch the complete history first.
+- All branch tips are copied together. Damaged or shallow history below one of
+  them can therefore refuse the push as `base`, even if another branch contains
+  the base.
+- The setting `safe.directory` of the user does not apply, so a project that
+  belongs to another account of the machine is refused.
 - A change with more than 1 MiB of path names is refused as `private`.
 - A push address over SSH counts as the approved repository if its host is
   configured in `sshHosts`. The push still goes over HTTPS to the configured
   address. An unknown SSH host is refused as `destination`.
 - An account that may bypass the protection of a branch also passes it here,
-  and the receipt does not show that. Enable an installation in `routes` only
-  if its account has no right to bypass a protection or a ruleset.
-- An entry in `routes` covers every repository and account of its installation,
-  also one that is added later. Repeat the decision after such a change.
-- The checks of the history and the paths trust the objects of the project,
-  because Git does not hash an object again when it reads it. A process that can
-  write to the object store could show another history to the checks than the
-  push sends. The branch could then lose commits, although the lease holds.
-  Enable an installation in `routes` only if agents cannot write there.
+  and the receipt does not show that. Enable a route only if its account has no
+  right to bypass a protection or a ruleset.
 - The configured address can lead to another repository after its ID was checked.
   The lease then compares the branch of that other repository.
 - A push can start workflows of the host. Decide before a route is enabled
   whether its account may change workflow files.
-- The push must start within 30 seconds after its approval was checked. A
-  slower host ends in `refused` with `forbidden`. Continue with a new request.
-  Git then reads the branches again and uploads within 60 seconds more. An
-  approval or a grant that ends in that time does not stop the push.
+- The push must start within 30 seconds after the operation was marked as sent.
+  The copy of the commit comes before that and does not count, but the copy of the
+  branch tips does. A slower check ends in `refused` with `forbidden`. Continue
+  with a new request. Git then reads the branches again and uploads within 60
+  seconds more. An approval or a grant that ends in that time does not stop the
+  push.
 - The base is checked against the branches that the host listed before the push.
   A host that lists other branches during the push can receive commits below the
   base.
 - A process of the same user can read the token from the environment of Git
   while Git runs. Run agents as another user or in a container with its own
-  process namespace before an installation is enabled in `routes`. Give such a
-  container no access to the temporary directory of the host, which holds the
-  private repository. The `sandbox` route only denies writes, so it does not
-  protect the token.
+  process namespace before a route is enabled. Give such a container no access to
+  the temporary directory of the host, which holds the private repository. The
+  `sandbox` route only denies writes, so it does not protect the token.
+- While a route is enabled, agents must not be able to change the settings or
+  the hooks in the Git directory of the project. Git can start programs that
+  they name, as the user who runs Git, and such a program could read the token.
+  The object store needs no such rule, because every copied object is verified.
 - The caller must load the `engineering` record from trusted storage and never
   take it from a client. The publication replays the record, but cannot tell who
-  wrote it. It does not compare the run of the record with the run of the
-  request either.
+  wrote it.

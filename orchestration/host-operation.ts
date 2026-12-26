@@ -112,6 +112,12 @@ export type HostAdapter = {
     | null;
 
   /**
+   * Get ready for one request without asking the host. It has no time limit and never fails;
+   * `dispatch` reports what went wrong.
+   */
+  readonly prepare?: Effect.Effect<void>;
+
+  /**
    * Send one request. The host itself enforces the expected revision of the intent.
    * An adapter that asks the host anything first runs `mayStillSend` directly before its write.
    * For `false` it sends nothing and answers "refused".
@@ -310,12 +316,19 @@ const takeOver = Effect.fn(function* (command: HostCommand) {
   return own;
 });
 
+/** Select the store alone, because a refusal only adds an entry to the audit trail. */
+type AuditServices = Pick<
+  HostServices,
+  /** Supply the store that records the refusal. */
+  "store"
+>;
+
 /** Audit a refusal, then fail with its reason. A failed audit entry fails the call instead. */
 const refuse = Effect.fn(function* (
   intent: HostIntent,
   reason: AuditedRefusal,
   event: HostDenialEvent,
-  { store }: HostServices,
+  { store }: AuditServices,
   caller?: ReadDenied["caller"],
 ) {
   yield* store.auditHostDenial(intent, reason, event, caller);
@@ -445,12 +458,21 @@ const confirmReads = Effect.fn(function* (
   }
 });
 
+/** Select the read check and the store, because a refused read is audited. */
+type AuditedReadServices = Pick<
+  HostServices,
+  /** Check whether the authenticated caller may read a saved repository now. */
+  | "read"
+  /** Supply the store that records the refusal. */
+  | "store"
+>;
+
 /** Require read access to each repository now. A refusal is audited once as "forbidden". */
 const requireRead = Effect.fn(function* (
   intent: HostIntent,
   repositories: readonly RepositoryBinding[],
   event: HostDenialEvent,
-  services: HostServices,
+  services: AuditedReadServices,
 ) {
   /** Refuse each repository alike, so that the caller cannot tell which one is out of reach. */
   function refuseRead({ caller }: ReadDenied) {
@@ -461,6 +483,35 @@ const requireRead = Effect.fn(function* (
     Effect.catchTag("ReadDenied", refuseRead),
   );
 });
+
+/**
+ * Require that the caller of a write may still read its source and its destination.
+ *
+ * `runHostOperation` and `reconcileHostOperation` check this before they return an outcome or the
+ * refusal of a repository. A caller that asks the host again after that, for example to describe the
+ * outcome, needs this check directly before it stores or returns the answer, because access can end
+ * while the host works.
+ *
+ * A denial is audited once for the event "result" and fails with "forbidden". The operation stays
+ * as it is, so the same command gives its outcome after access returns.
+ * @param intent Write whose actor, project and repositories the answers must name.
+ * @param services Read check of the authenticated caller, and the store that audits a denial.
+ */
+export function requireResultReads(
+  intent: HostIntent,
+  services: AuditedReadServices,
+): Effect.Effect<
+  void,
+  /** The caller may not read one of the repositories now. */
+  | HostDenied
+  /** The database fails, so the denial may not be audited. */
+  | SqlError
+  /** The store cannot be used here, so the denial is not audited. */
+  | Blocked,
+  SqlClient.SqlClient
+> {
+  return requireRead(intent, boundRepositories(intent), "result", services);
+}
 
 /** Compare the bytes to send with the digest that the intent names. */
 function hasIntendedBytes({ intent, payload }: HostCommand) {
@@ -532,20 +583,31 @@ const reserve = Effect.fn(function* (command: HostCommand, services: HostService
   return reserved;
 });
 
-/** Ask the host for both repositories. A refusal is audited and returned unchanged. */
+/**
+ * Ask the host for both repositories. A refusal is audited and returned unchanged, but only to a
+ * caller who may still read them. Any other caller is refused with "forbidden" for the given event.
+ */
 const confirmRepositories = Effect.fn(function* (
   intent: HostIntent,
-  { store, confirm }: HostServices,
+  event: HostDenialEvent,
+  services: HostServices,
 ) {
-  /** Audit the refusal, then fail with the cause that the host lookup gave. */
-  function returnRefusal(refusal: RepositoryRefusal) {
-    return Effect.andThen(
-      store.auditHostDenial(intent, "repository", "write"),
-      Effect.fail(refusal),
-    );
-  }
+  const { store, confirm } = services;
 
-  yield* Effect.forEach(boundRepositories(intent), confirm).pipe(Effect.catch(returnRefusal));
+  const repositories = boundRepositories(intent);
+
+  /** Check the access, audit the refusal, then fail with the cause that the host lookup gave. */
+  const returnRefusal = Effect.fn(function* (refusal: RepositoryRefusal) {
+    // The cause shows what the host answered, so it needs the same access as an outcome. The check
+    // comes before the audit entry, because one refused call leaves one entry.
+    yield* requireRead(intent, repositories, event, services);
+
+    yield* store.auditHostDenial(intent, "repository", "write");
+
+    return yield* Effect.fail(refusal);
+  });
+
+  yield* Effect.forEach(repositories, confirm).pipe(Effect.catch(returnRefusal));
 });
 
 /** Keep a missing answer as a value of its own, so that nobody takes it for a proof. */
@@ -730,7 +792,15 @@ const sendInTime = Effect.fn(function* (
     .pipe(Effect.map(checkReply), Effect.catchTag("HostUnknown", missingAnswer));
 });
 
-/** Confirm both repositories, send one request if the store permits it, and store its proof. */
+/** Select the step that an adapter takes before a request. Without one it is always ready. */
+function preparationOf({ prepare = Effect.void }: HostAdapter) {
+  return prepare;
+}
+
+/**
+ * Prepare the adapter, confirm both repositories, send one request if the store permits it, and
+ * store its proof.
+ */
 const sendOnce = Effect.fn(function* (
   ticket: Ticket,
   command: HostCommand,
@@ -740,9 +810,12 @@ const sendOnce = Effect.fn(function* (
 
   const { store, adapter } = services;
 
+  // Prepare first, because it can take long and neither the confirmation nor the mark may age.
+  yield* preparationOf(adapter);
+
   // Confirm here, because the account can change during an observation, which has no time limit.
   // The clock is read afterwards, so a slow confirmation does not use up the send limit.
-  yield* confirmRepositories(intent, services);
+  yield* confirmRepositories(intent, "write", services);
 
   const checks = checksFor(intent, services);
 
@@ -791,7 +864,8 @@ const recoverOpen = Effect.fn(function* (
 ) {
   const { intent } = command;
 
-  yield* confirmRepositories(intent, services);
+  // The write left earlier, so a caller without access is denied its outcome only.
+  yield* confirmRepositories(intent, "result", services);
 
   const observation = yield* observeAttempts(intent, ticket, services);
 
@@ -859,10 +933,8 @@ const perform = Effect.fn(function* (
 
   const { intent } = command;
 
-  const repositories = boundRepositories(intent);
-
   // Every later answer depends on stored operations, so access comes before the lookup.
-  yield* requireRead(intent, repositories, "write", services);
+  yield* requireRead(intent, boundRepositories(intent), "write", services);
 
   yield* requireMatch(command, services);
 
@@ -871,7 +943,7 @@ const perform = Effect.fn(function* (
   const latest = yield* advance(reserved, command, services);
 
   // The caller can lose access while the host or the store works.
-  yield* requireRead(intent, repositories, "result", services);
+  yield* requireResultReads(intent, services);
 
   return outcomeOf(latest);
 });
@@ -883,14 +955,18 @@ const perform = Effect.fn(function* (
  * it sends nothing: "dispatched" gives "uncertain", "absent" gives "absent", and "observed" gives
  * the stored receipt.
  *
- * Both repositories are confirmed right before the request. A sender that needs `sendWithinMs` or
- * longer from the start of its mark sends nothing. An adapter that asks the host anything first
+ * An adapter with a `prepare` step runs it once before a request, outside of both time limits. Both
+ * repositories are confirmed after it, right before the request. A sender that needs `sendWithinMs`
+ * or longer from the start of its mark sends nothing. An adapter that asks the host anything first
  * checks the authority again before its write, which must leave within `prepareWithinMs`.
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
  * and the project of the intent, and for the saved repositories. Both repositories are always
  * asked for, so that the audit entry of a refusal can name the caller whom an answer confirmed.
+ *
+ * A `RepositoryRefusal` counts as such an outcome. A caller who lost access by then receives
+ * "forbidden" instead of it, and any other caller receives it unchanged.
  *
  * Other bytes than the intent names are refused with "approval" before the lookup. So is an
  * adapter for another action, installation, registration, host or account, and so is a source or a
@@ -919,7 +995,7 @@ export function runHostOperation(
  * Each request needs the same current authority as the first one, for the original destination.
  * Read access, the bytes, the adapter, the saved project, both time limits and the shape of the
  * intent are checked as in `runHostOperation`, so read access is also checked in the transaction
- * that commits each mark.
+ * that commits each mark, and before a `RepositoryRefusal` returns.
  */
 export function reconcileHostOperation(
   command: HostCommand,

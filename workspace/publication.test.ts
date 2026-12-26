@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
@@ -9,6 +18,7 @@ import type { RefUpdate } from "../policies/branch-publication.ts";
 import { hasPrivatePaths, isAncestor, isCommit, isReachable } from "./delivery-git.ts";
 import { gitServer, publicationProject, type ServerMode } from "./publication-fixture.ts";
 import {
+  copyHistory,
   parsePush,
   probePush,
   PublicationFailure,
@@ -32,6 +42,9 @@ const feature = "refs/heads/feature";
 const absentId = "1111111111111111111111111111111111111111";
 
 const wrongToken = "synthetic-wrong-token";
+
+/** Limit one copy of a test, in milliseconds. */
+const copyDeadline = 30_000;
 
 /** Run Git without the settings of this machine and return its trimmed output. */
 function runGit(cwd: string, ...args: string[]) {
@@ -115,9 +128,11 @@ type Publication = Awaited<ReturnType<typeof openPublication>>;
 
 /** Push one update from a fresh staging repository. */
 function push({ local, access }: Publication, update: RefUpdate) {
-  /** Push from the private repository. */
+  /** Copy the commit, then push from the private repository. */
   function use(staging: Staging) {
-    return pushRef(staging, access, update);
+    const copied = copyHistory(local.project, staging, [update.revision], copyDeadline);
+
+    return Effect.andThen(copied, pushRef(staging, access, update));
   }
 
   return withStaging(local.project, use);
@@ -125,9 +140,11 @@ function push({ local, access }: Publication, update: RefUpdate) {
 
 /** Try one push without an update from a fresh staging repository. */
 function probe({ local }: Publication, access: PushAccess, update: RefUpdate) {
-  /** Probe from the private repository. */
+  /** Copy the commit, then probe from the private repository. */
   function use(staging: Staging) {
-    return probePush(staging, access, update);
+    const copied = copyHistory(local.project, staging, [update.revision], copyDeadline);
+
+    return Effect.andThen(copied, probePush(staging, access, update));
   }
 
   return withStaging(local.project, use);
@@ -250,16 +267,37 @@ function expectParsed({ exitCode, text, answer }: ParseCase) {
 
 test.for(parseCases)("reads $output as $answer", expectParsed);
 
-/** Run a check in the bare staging repository of a project. */
-function inStaging<A>(local: LocalProject, check: (directory: string) => Promise<A>) {
-  /** Check while the staging repository exists. */
-  function use({ directory }: Staging) {
+/** Copy commits into a fresh private repository and name those that arrived. */
+function copy(local: LocalProject, commits: readonly string[]) {
+  /** Copy into the private repository. */
+  function use(staging: Staging) {
+    return copyHistory(local.project, staging, commits, copyDeadline);
+  }
+
+  return withStaging(local.project, use);
+}
+
+/** Copy commits into the bare staging repository of a project, then run a check in it. */
+function inStaging<A>(
+  local: LocalProject,
+  commits: readonly string[],
+  check: (directory: string, arrived: ReadonlySet<string>) => Promise<A>,
+) {
+  /** Copy and check while the staging repository exists. */
+  function use(staging: Staging) {
     /** Run the check in the bare repository. */
-    function run() {
-      return check(join(directory, "repo.git"));
+    function inspectCopy(arrived: ReadonlySet<string>) {
+      /** Hand over the repository and the commits that arrived. */
+      function run() {
+        return check(join(staging.directory, "repo.git"), arrived);
+      }
+
+      return Effect.promise(run);
     }
 
-    return Effect.promise(run);
+    const copied = copyHistory(local.project, staging, commits, copyDeadline);
+
+    return Effect.flatMap(copied, inspectCopy);
   }
 
   return Effect.runPromise(withStaging(local.project, use));
@@ -280,7 +318,7 @@ async function expectCommits() {
     ];
   }
 
-  expect(await inStaging(local, check)).toEqual([true, false, false]);
+  expect(await inStaging(local, [local.revision], check)).toEqual([true, false, false]);
 }
 
 test("recognizes only a held commit as a commit", expectCommits);
@@ -304,7 +342,7 @@ async function expectAncestry() {
     await expect(isAncestor(directory, absentId, revision)).rejects.toThrow();
   }
 
-  await inStaging(local, expectAnswers);
+  await inStaging(local, [revision, other], expectAnswers);
 }
 
 test("reports ancestry and rejects an unreadable commit", expectAncestry);
@@ -330,7 +368,7 @@ async function expectReachability() {
     expect(await isReachable(directory, base, [])).toBe(false);
   }
 
-  await inStaging(local, expectAnswers);
+  await inStaging(local, [revision], expectAnswers);
 }
 
 test("finds a commit only below a held tip", expectReachability);
@@ -366,7 +404,7 @@ async function expectPrivateHistory() {
     expect(await hasPrivatePaths(directory, local.base, dropped)).toBe(false);
   }
 
-  await inStaging(local, expectAnswers);
+  await inStaging(local, [removed, dropped, local.revision], expectAnswers);
 }
 
 test("detects a private file that a later commit removes", expectPrivateHistory);
@@ -399,10 +437,6 @@ const alterations = [
     alteration: "a graft",
     alter: graftCommit,
   },
-  {
-    alteration: "a shallow border",
-    alter: cutHistory,
-  },
 ];
 
 /** Expect the recorded history although the project shows another one. */
@@ -424,10 +458,164 @@ async function expectRecordedHistory({ alter }: (typeof alterations)[number]) {
     expect(await hasPrivatePaths(directory, local.base, local.revision)).toBe(false);
   }
 
-  await inStaging(local, expectAnswers);
+  await inStaging(local, [local.revision, local.other], expectAnswers);
 }
 
 test.for(alterations)("ignores $alteration of the project", expectRecordedHistory);
+
+/** Expect a commit that no branch names to arrive with its complete history. */
+async function expectCopiedHistory() {
+  const local = await openProject();
+
+  const first = local.commitOn(local.base, {
+    first: "first\n",
+  });
+
+  const second = local.commitOn(first, {
+    second: "second\n",
+  });
+
+  const recorded = runGit(local.root, "rev-list", "--objects", second);
+
+  /** Describe what the private repository holds after the copy. */
+  async function check(directory: string, arrived: ReadonlySet<string>) {
+    return {
+      arrived,
+      commit: await isCommit(directory, second),
+      objects: runGit(directory, "rev-list", "--objects", second),
+      oldest: runGit(directory, "cat-file", "blob", `${local.base}:specs/req.json`),
+    };
+  }
+
+  const found = await inStaging(local, [second], check);
+
+  expect(found).toEqual({
+    arrived: new Set([second]),
+    commit: true,
+    objects: recorded,
+    oldest: '{"title":"Original"}',
+  });
+}
+
+test("copies a commit without a branch with its complete history", expectCopiedHistory);
+
+/** Expect no commit from an empty list. */
+async function expectEmptyCopy() {
+  const local = await openProject();
+
+  const arrived = await Effect.runPromise(copy(local, []));
+
+  expect(arrived).toEqual(new Set());
+}
+
+test("copies nothing for an empty list", expectEmptyCopy);
+
+/** Expect a private repository that needs nothing from the project after the copy. */
+async function expectIndependentCopy() {
+  const local = await openProject();
+
+  /** Remove the objects of the project, then read the copy. */
+  async function check(directory: string) {
+    const recorded = runGit(directory, "rev-list", "--objects", local.revision);
+
+    rmSync(join(local.root, ".git/objects"), {
+      recursive: true,
+      force: true,
+    });
+
+    expect(existsSync(join(directory, "objects/info/alternates"))).toBe(false);
+
+    expect(runGit(directory, "rev-list", "--objects", local.revision)).toBe(recorded);
+
+    expect(runGit(directory, "cat-file", "blob", `${local.revision}:specs/req.json`)).toBe(
+      '{"title":"Verified"}',
+    );
+  }
+
+  await inStaging(local, [local.revision], check);
+}
+
+test("keeps the copy readable without the objects of the project", expectIndependentCopy);
+
+/** Locate the file of a loose object of a project. */
+function looseObject(root: string, id: string) {
+  return join(root, ".git/objects", id.slice(0, 2), id.slice(2));
+}
+
+/** Store the bytes of another object below the name of an object. Git keeps the name. */
+function replaceBytes(root: string, id: string, decoy: string) {
+  const path = looseObject(root, id);
+
+  // Git writes its object files without the right to change them.
+  chmodSync(path, 0o644);
+
+  writeFileSync(path, readFileSync(looseObject(root, decoy)));
+}
+
+const replacedObjects = [
+  {
+    object: "tip",
+    selector: "",
+  },
+  {
+    object: "tree",
+    selector: "^{tree}",
+  },
+  {
+    object: "blob",
+    selector: ":added",
+  },
+];
+
+/** Expect a copy to fail once one object holds other bytes than its name promises. */
+async function expectReplacedRefused({ selector }: (typeof replacedObjects)[number]) {
+  const local = await openProject();
+
+  const tip = local.commitOn(local.base, {
+    added: "original\n",
+  });
+
+  const decoy = local.commitOn(local.base, {
+    added: "decoy\n",
+  });
+
+  const whole = await Effect.runPromise(copy(local, [tip]));
+
+  replaceBytes(
+    local.root,
+    runGit(local.root, "rev-parse", `${tip}${selector}`),
+    runGit(local.root, "rev-parse", `${decoy}${selector}`),
+  );
+
+  const failure = await Effect.runPromise(Effect.flip(copy(local, [tip])));
+
+  expect(whole).toEqual(new Set([tip]));
+
+  expect(failure).toEqual(
+    new PublicationFailure({
+      step: "copy",
+    }),
+  );
+}
+
+test.for(replacedObjects)("refuses to copy a replaced $object", expectReplacedRefused);
+
+/** Expect a commit below a shallow border not to arrive, although Git ends without an error. */
+async function expectShallowRefused() {
+  const local = await openProject();
+
+  const whole = await Effect.runPromise(copy(local, [local.revision]));
+
+  cutHistory(local);
+
+  const cut = await Effect.runPromise(copy(local, [local.revision]));
+
+  expect(whole).toEqual(new Set([local.revision]));
+
+  expect(cut).toEqual(new Set());
+}
+
+test("leaves out a commit of a shallow project", expectShallowRefused);
 
 const fetchUrl = "https://git.example.invalid/acme/widgets.git";
 

@@ -1,16 +1,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Readable } from "node:stream";
-import { Data, Effect, Redacted, Result } from "effect";
+import type { Readable, Writable } from "node:stream";
+import { Data, Effect, Redacted, Result, type Scope } from "effect";
 import { isLoopbackAddress } from "../core/repository.ts";
 import { hasNodeCode } from "../node-error.ts";
 import type { RefUpdate } from "../policies/branch-publication.ts";
 import type { Project } from "./allocation.ts";
 import { git, verifyCheckout } from "./git-root.ts";
 
-/** Receive a private bare repository that borrows the objects of a project. */
+/** Receive a private bare repository. It holds only the commits that were copied into it. */
 export type Staging = {
   /** Supply the temporary directory that holds the repository and an empty home. */
   readonly directory: string;
@@ -33,6 +33,8 @@ export class PublicationFailure extends Data.TaggedError("PublicationFailure")<{
     | "remote"
     /** The private repository could not be prepared. */
     | "staging"
+    /** The commits of the project could not be named, copied or verified. */
+    | "copy"
     /** The branches of the destination could not be read. */
     | "read"
     /** The push could not be tried without an update. */
@@ -133,42 +135,18 @@ function stagingHome(directory: string) {
   return join(directory, "home");
 }
 
-/** Match the object format and the object directory, each on a line of its own. */
-const storePattern = /^([a-z0-9]+)\n([^\n]+)\n$/u;
+/** Read the format in which the project names its objects. */
+async function readObjectFormat(root: string) {
+  const output = await git(root, "rev-parse", "--show-object-format");
 
-/** Read where the project keeps its objects and in which format. */
-async function readObjectStore(root: string) {
-  const output = await git(
-    root,
-    "rev-parse",
-    "--path-format=absolute",
-    "--show-object-format",
-    "--git-path",
-    "objects",
-  );
-
-  const match = storePattern.exec(output);
-
-  // A path with a line break would make Git borrow the objects of another directory.
-  if (!match) {
-    throw Error("Ambiguous object directory");
-  }
-
-  const [, format = "", objects = ""] = match;
-
-  return {
-    format,
-    objects,
-  };
+  return output.trimEnd();
 }
 
-/** Create a bare repository that borrows the objects of the project, and an empty home. */
+/** Create an empty bare repository and an empty home. */
 async function createStaging(root: string, directory: string) {
-  const { format, objects } = await readObjectStore(root);
+  const format = await readObjectFormat(root);
 
-  const repository = stagingRepository(directory);
-
-  // Git cannot borrow objects of another format.
+  // Git cannot copy objects into a repository of another format.
   await git(
     directory,
     "init",
@@ -176,17 +154,8 @@ async function createStaging(root: string, directory: string) {
     "--bare",
     "--template=",
     `--object-format=${format}`,
-    repository,
+    stagingRepository(directory),
   );
-
-  const info = join(repository, "objects", "info");
-
-  // Only some versions of Git create this directory without a template.
-  await mkdir(info, {
-    recursive: true,
-  });
-
-  await writeFile(join(info, "alternates"), `${objects}\n`);
 
   await mkdir(stagingHome(directory));
 }
@@ -201,7 +170,7 @@ function makeDirectory() {
   return mkdtemp(join(tmpdir(), "tessera-publication-"));
 }
 
-/** Fill a staging directory from the project. */
+/** Create the repository of a staging directory in the object format of the project. */
 function prepareStaging({ root }: Project, directory: string) {
   /** Create the repository and the home. */
   function create() {
@@ -235,9 +204,37 @@ function removeStaging(directory: string) {
 }
 
 /**
- * Run work with a private repository, and remove the repository when the work ends in any way.
- * No setting, hook or credential helper of the project takes part.
- * @param project Registered checkout that holds the commits. It is only read.
+ * Open an empty private repository that is removed when the present scope closes. No setting, hook
+ * or credential helper of the project takes part.
+ * @param project Registered checkout whose object format the repository gets. It is only read.
+ * @returns The repository, or a failure if it could not be prepared.
+ */
+export function openStaging(
+  project: Project,
+): Effect.Effect<Staging, PublicationFailure, Scope.Scope> {
+  const directoryCreation = Effect.tryPromise({
+    try: makeDirectory,
+    catch: stagingFailure,
+  });
+
+  return Effect.gen(
+    /** Own the directory before it is filled, so that a failure in between removes it too. */
+    function* open() {
+      const directory = yield* Effect.acquireRelease(directoryCreation, removeStaging);
+
+      yield* prepareStaging(project, directory);
+
+      return {
+        directory,
+      };
+    },
+  );
+}
+
+/**
+ * Run work with an empty private repository, and remove the repository when the work ends in any
+ * way.
+ * @param project Registered checkout whose object format the repository gets. It is only read.
  * @param use Work that needs the repository.
  * @returns The outcome of the work, or a failure before the work starts.
  */
@@ -250,33 +247,16 @@ export function withStaging<A, E, R>(
   | E
   /** The private repository could not be prepared. */
   | PublicationFailure,
-  R
+  Exclude<R, Scope.Scope>
 > {
-  const directoryCreation = Effect.tryPromise({
-    try: makeDirectory,
-    catch: stagingFailure,
-  });
-
-  /** Prepare the directory as part of the work, so that a failure here removes it too. */
-  function prepareAndUse(directory: string) {
-    /** Start the work with the prepared repository. */
-    function start() {
-      return use({
-        directory,
-      });
-    }
-
-    return Effect.flatMap(prepareStaging(project, directory), start);
-  }
-
-  return Effect.acquireUseRelease(directoryCreation, prepareAndUse, removeStaging);
+  return Effect.scoped(Effect.flatMap(openStaging(project), use));
 }
 
-/** Limit the standard output of one network command, in bytes. */
+/** Limit the standard output of one command, in bytes. */
 const outputLimit = 8 * 1024 * 1024;
 
 /** Limit a command that changes nothing at the host, in milliseconds. */
-const readDeadline = 20_000;
+export const readDeadline = 20_000;
 
 /** Limit a push, which also uploads the objects, in milliseconds. */
 const pushDeadline = 60_000;
@@ -291,11 +271,10 @@ const networkSettings = [
   "http.followRedirects=false",
   "-c",
   "push.gpgSign=false",
-  // Git trusts the parents that a commit-graph file of the project claims, even if they are forged.
+  // Git trusts what these two kinds of files claim about the objects. The private repository has
+  // neither, so a push reads only the objects that were verified when they were copied.
   "-c",
   "core.commitGraph=false",
-  // Git trusts a bitmap file of the project, so a forged one could add objects to the upload that
-  // no check has seen.
   "-c",
   "pack.useBitmaps=false",
   // The header that closes a connection has this meaning only in HTTP/1.1.
@@ -309,19 +288,34 @@ const networkSettings = [
   "http.lowSpeedTime=60",
 ];
 
-/** Describe one command of Git that reaches the host. */
-type NetworkCommand = {
+/** Describe one command of Git. */
+type GitCommand = {
   /** Name the step that a failure reports. */
   readonly step: PublicationFailure["step"];
 
-  /** List the subcommand and its arguments. */
+  /** List the arguments of this command. A network command adds its own ones before them. */
   readonly args: readonly string[];
+
+  /** Supply the standard input. Without it, Git reads an empty one. */
+  readonly input?: string;
 
   /** Limit the duration in milliseconds. */
   readonly deadline: number;
 };
 
-/** Receive how one network command ended. */
+/** Supply what a process of Git starts with. */
+type GitStart = {
+  /** Supply the directory in which Git runs. */
+  readonly cwd: string;
+
+  /** List all arguments. Other users of the machine can read them. */
+  readonly args: readonly string[];
+
+  /** Supply the whole environment. Nothing else of this process reaches Git. */
+  readonly env: NodeJS.ProcessEnv;
+};
+
+/** Receive how one command ended. */
 type CommandEnd = {
   /** Receive the exit code. */
   readonly exitCode:
@@ -334,22 +328,17 @@ type CommandEnd = {
   readonly output: string;
 };
 
-/** Receive the end of a network command, or the step that failed. */
+/** Receive the end of a command, or the step that failed. */
 type CommandResult = Effect.Effect<CommandEnd, PublicationFailure>;
 
-/** Build the arguments of a network command. Other users can read them, so no token is here. */
-function networkArguments({ directory }: Staging, args: readonly string[]) {
-  return [`--git-dir=${stagingRepository(directory)}`, ...networkSettings, ...args];
+/** Select the private repository for a command. */
+function repositoryOption({ directory }: Staging) {
+  return `--git-dir=${stagingRepository(directory)}`;
 }
 
-/** Build the whole environment of a network command. Nothing else of this process reaches Git. */
-function networkEnvironment({ directory }: Staging, { address, token }: PushAccess) {
+/** Build the environment that every command gets. It hides the settings of the account. */
+function isolatedEnvironment({ directory }: Staging) {
   const home = stagingHome(directory);
-
-  // The key ties both headers to the origin, so no other host receives the credential.
-  const headerKey = `http.${new URL(address).origin}/.extraHeader`;
-
-  const credential = Buffer.from(`x-access-token:${Redacted.value(token)}`).toString("base64");
 
   return {
     PATH: process.env.PATH,
@@ -360,6 +349,30 @@ function networkEnvironment({ directory }: Staging, { address, token }: PushAcce
     GIT_TERMINAL_PROMPT: "0",
     GIT_ASKPASS: "",
     LC_ALL: "C",
+  };
+}
+
+/** Build the environment of a command that reads the project. It holds no credential. */
+function localEnvironment(staging: Staging) {
+  return {
+    ...isolatedEnvironment(staging),
+    GIT_ALLOW_PROTOCOL: "file",
+    // A replace ref would show other content below the name of an object.
+    GIT_NO_REPLACE_OBJECTS: "1",
+    // Git would otherwise ask the remote of a partial clone for every object that is absent.
+    GIT_NO_LAZY_FETCH: "1",
+  };
+}
+
+/** Build the environment of a command that reaches the host. Only this kind gets the token. */
+function networkEnvironment(staging: Staging, { address, token }: PushAccess) {
+  // The key ties both headers to the origin, so no other host receives the credential.
+  const headerKey = `http.${new URL(address).origin}/.extraHeader`;
+
+  const credential = Buffer.from(`x-access-token:${Redacted.value(token)}`).toString("base64");
+
+  return {
+    ...isolatedEnvironment(staging),
     GIT_PROTOCOL_FROM_USER: "0",
     GIT_ALLOW_PROTOCOL: isLoopbackAddress(address) ? "http:https" : "https",
     GIT_CONFIG_COUNT: "2",
@@ -372,15 +385,25 @@ function networkEnvironment({ directory }: Staging, { address, token }: PushAcce
   };
 }
 
-/** Start Git as the leader of a process group, because it sends through a process of its own. */
-function startGit(staging: Staging, access: PushAccess, args: readonly string[]) {
-  return spawn("git", networkArguments(staging, args), {
-    cwd: staging.directory,
+/** Start Git as the leader of a process group, because it works through processes of its own. */
+function startGit({ cwd, args, env }: GitStart) {
+  return spawn("git", args, {
+    cwd,
     detached: true,
-    // The standard error can quote the address and texts of the host, so it is never read.
-    stdio: ["ignore", "pipe", "ignore"],
-    env: networkEnvironment(staging, access),
+    // The standard error can quote paths, the address and texts of the host, so it is never read.
+    stdio: ["pipe", "pipe", "ignore"],
+    env,
   });
+}
+
+/** Write the whole standard input of a process and close it. */
+function sendInput(stdin: Writable, input: string) {
+  /** Ignore a closed pipe. Git ended before it read everything, and its exit code says why. */
+  function ignoreClosedPipe() {}
+
+  stdin.on("error", ignoreClosedPipe);
+
+  stdin.end(input);
 }
 
 /** Detect a group without a live process. macOS denies the signal while a process is unreaped. */
@@ -413,7 +436,7 @@ function killTree(child: ChildProcess, pid: number) {
   killer.on("error", killParent);
 }
 
-/** Kill Git with every process that it started. Git alone would leave its sender running. */
+/** Kill Git with every process that it started. Git alone would leave its helpers running. */
 function killProcesses(child: ChildProcess) {
   const { pid } = child;
 
@@ -474,16 +497,14 @@ function collectOutput(stdout: Readable, stop: () => void) {
 }
 
 /**
- * Run one command of Git against the host.
- * @param staging Private repository in which Git runs.
- * @param access Address and credential of the destination.
- * @param command Subcommand with its arguments, its deadline and the step that a failure names.
+ * Run one command of Git.
+ * @param command Input, deadline and the step that a failure names.
+ * @param describeStart Builds the arguments and the environment. It may throw for an invalid value.
  * @returns The end of the command. An interruption or the deadline first ends all its processes.
  */
-function runNetworkCommand(
-  staging: Staging,
-  access: PushAccess,
-  { step, args, deadline }: NetworkCommand,
+function runGit(
+  { step, input = "", deadline }: GitCommand,
+  describeStart: () => GitStart,
 ): CommandResult {
   /** Fail with the step alone. */
   function fail() {
@@ -492,7 +513,7 @@ function runNetworkCommand(
 
   /** Start the command. An invalid value throws an error that can quote it. */
   function start() {
-    return startGit(staging, access, args);
+    return startGit(describeStart());
   }
 
   /** Start Git, report its end once, and return the effect that an interruption runs. */
@@ -525,6 +546,8 @@ function runNetworkCommand(
     }
 
     const readOutput = collectOutput(child.stdout, kill);
+
+    sendInput(child.stdin, input);
 
     const ended = Promise.withResolvers<void>();
 
@@ -567,6 +590,197 @@ function runNetworkCommand(
       orElse: fail,
     }),
   );
+}
+
+/** Run one command against the host, with the credential of the destination. */
+function runNetworkCommand(
+  staging: Staging,
+  access: PushAccess,
+  command: GitCommand,
+): CommandResult {
+  /** Keep the token out of the arguments, because only the environment is private. */
+  function describeStart(): GitStart {
+    return {
+      cwd: staging.directory,
+      args: [repositoryOption(staging), ...networkSettings, ...command.args],
+      env: networkEnvironment(staging, access),
+    };
+  }
+
+  return runGit(command, describeStart);
+}
+
+/** Run one command on this machine without a credential, and read its output if it succeeds. */
+function readLocalCommand(
+  staging: Staging,
+  command: GitCommand,
+): Effect.Effect<string, PublicationFailure> {
+  /** Let the command name the repository that it works in. */
+  function describeStart(): GitStart {
+    return {
+      cwd: staging.directory,
+      args: command.args,
+      env: localEnvironment(staging),
+    };
+  }
+
+  /** Accept the output of a successful command only. */
+  function acceptOutput({
+    exitCode,
+    output,
+  }: CommandEnd): Effect.Effect<string, PublicationFailure> {
+    return exitCode === 0 ? Effect.succeed(output) : Effect.fail(publicationFailure(command.step));
+  }
+
+  return Effect.flatMap(runGit(command, describeStart), acceptOutput);
+}
+
+/** Keep hooks, derived files and maintenance away from the copy. */
+const copySettings = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  // Git trusts the parents that a commit-graph file claims, so none is read or added here.
+  "-c",
+  "core.commitGraph=false",
+  "-c",
+  "fetch.writeCommitGraph=false",
+  // A maintenance process in the background could outlive the private repository.
+  "-c",
+  "gc.auto=0",
+  // This version of the protocol serves a commit that no branch names. An older one needs a
+  // setting of the project for that.
+  "-c",
+  "protocol.version=2",
+];
+
+/**
+ * Build the copy as a fetch from the project. Git names every received object by its own content
+ * and then requires the complete history, so an object with other bytes than its name promises ends
+ * the copy.
+ */
+function copyArguments(staging: Staging, { root }: Project) {
+  return [
+    repositoryOption(staging),
+    ...copySettings,
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--no-write-fetch-head",
+    "--no-recurse-submodules",
+    "--no-auto-maintenance",
+    "--stdin",
+    root,
+  ];
+}
+
+/** Name the ref that holds a copied commit in the private repository. */
+function heldRef(id: string) {
+  return `refs/held/${id}`;
+}
+
+/** Ask for one commit under a ref of its own. */
+function copyLine(id: string) {
+  return `${id}:${heldRef(id)}\n`;
+}
+
+/** List the refs of all copied commits in the private repository. */
+function readHeldRefs(staging: Staging) {
+  return readLocalCommand(staging, {
+    step: "copy",
+    args: [repositoryOption(staging), "for-each-ref", "--format=%(refname)", "refs/held"],
+    deadline: readDeadline,
+  });
+}
+
+/**
+ * Copy commits with their complete history from the project, so that later changes of the project
+ * reach neither the checks nor the push.
+ * @param project Registered checkout that holds the commits. It is only read.
+ * @param staging Private repository that receives them.
+ * @param commits Complete object IDs. An empty list runs no command.
+ * @param deadline Limit of the copy in milliseconds.
+ * @returns The IDs that arrived. A shallow project leaves out a commit whose history it cuts off.
+ * One absent or damaged object fails the whole copy. An annotated tag can arrive like a commit.
+ */
+export function copyHistory(
+  project: Project,
+  staging: Staging,
+  commits: readonly string[],
+  deadline: number,
+): Effect.Effect<ReadonlySet<string>, PublicationFailure> {
+  // Several branches can have the same tip.
+  const wanted = new Set(commits);
+
+  if (wanted.size === 0) {
+    return Effect.succeed(wanted);
+  }
+
+  /** Look for the refs, because Git leaves out a commit of a shallow project without an error. */
+  function lookForRefs() {
+    return readHeldRefs(staging);
+  }
+
+  /** Keep the IDs whose refs exist now. */
+  function keepArrived(output: string) {
+    const refs = new Set(output.split("\n"));
+
+    /** Look for the ref of one commit. */
+    function hasArrived(id: string) {
+      return refs.has(heldRef(id));
+    }
+
+    return new Set([...wanted].filter(hasArrived));
+  }
+
+  const copied = readLocalCommand(staging, {
+    step: "copy",
+    args: copyArguments(staging, project),
+    // A host can have more branches than the arguments of a process can hold.
+    input: [...wanted].map(copyLine).join(""),
+    deadline,
+  });
+
+  return copied.pipe(Effect.flatMap(lookForRefs), Effect.map(keepArrived));
+}
+
+/**
+ * Select the commits among object IDs that the project holds. An absent ID is no failure here,
+ * while one absent ID would fail a whole copy.
+ * @param project Registered checkout that is asked. It is only read.
+ * @param staging Private repository whose empty home the command uses.
+ * @param ids Complete object IDs.
+ * @returns The IDs that Git lists as commits. Their content is not verified.
+ */
+export function heldCommits(
+  project: Project,
+  staging: Staging,
+  ids: readonly string[],
+): Effect.Effect<readonly string[], PublicationFailure> {
+  /** Write one ID on a line of its own. */
+  function idLine(id: string) {
+    return `${id}\n`;
+  }
+
+  /** Drop every ID that Git reports as missing or as an object of another type. */
+  function keepCommits(output: string) {
+    const lines = new Set(output.split("\n"));
+
+    /** Look for the line of a commit with exactly this ID. */
+    function isListed(id: string) {
+      return lines.has(`${id} commit`);
+    }
+
+    return ids.filter(isListed);
+  }
+
+  const listing = readLocalCommand(staging, {
+    step: "copy",
+    args: ["-C", project.root, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    input: ids.map(idLine).join(""),
+    deadline: readDeadline,
+  });
+
+  return Effect.map(listing, keepCommits);
 }
 
 /** Match one line of the branch list: a complete object ID and the full name of a branch. */
@@ -656,7 +870,7 @@ function runPush(
   staging: Staging,
   access: PushAccess,
   update: RefUpdate,
-  command: NetworkCommand,
+  command: GitCommand,
 ): Effect.Effect<PushAnswer, PublicationFailure> {
   /** Tell a push that was never opened from every other end. */
   function readAnswer({

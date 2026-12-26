@@ -281,6 +281,123 @@ function preview(
   );
 }
 
+/** Run a step with each read of the host that follows the write. */
+function duringLaterLook({ host, forge }: World, step: () => void) {
+  let looks = 0;
+
+  const fetch = new Proxy(host.fetch, {
+    /** Run the step before a read that follows the write, then send the request. */
+    apply(target, self, parameters: [URL, RequestInit]) {
+      const [, { method }] = parameters;
+
+      const written = forge.writes().length > 0;
+
+      const later = written && method !== "POST";
+
+      if (later) {
+        looks += 1;
+
+        step();
+      }
+
+      return Reflect.apply(target, self, parameters);
+    },
+  });
+
+  /** Count the reads after the write. */
+  function count() {
+    return looks;
+  }
+
+  return {
+    services: {
+      host: {
+        ...host,
+        fetch,
+      },
+    },
+    count,
+  };
+}
+
+/** Show the address of every general comment with a space in it. */
+function spacingAddresses({ host }: World) {
+  let spaced = 0;
+
+  const fetch = new Proxy(host.fetch, {
+    /** Send the request and put the space into its answer. */
+    async apply(target, self, parameters: [URL, RequestInit]) {
+      const response: Response = await Reflect.apply(target, self, parameters);
+
+      const text = await response.text();
+
+      const distorted = text.replaceAll("#issuecomment-", " #issuecomment-");
+
+      const changed = distorted !== text;
+
+      if (changed) {
+        spaced += 1;
+      }
+
+      const headers = new Headers(response.headers);
+
+      headers.delete("content-length");
+
+      return new Response(distorted, {
+        status: response.status,
+        headers,
+      });
+    },
+  });
+
+  /** Count the answers that showed a spaced address. */
+  function count() {
+    return spaced;
+  }
+
+  return {
+    services: {
+      host: {
+        ...host,
+        fetch,
+      },
+    },
+    count,
+  };
+}
+
+/** Read the refused writes and outcomes of one request. */
+function hostRefusals(database: Database, { requestId }: Publication) {
+  return database().runPromise(
+    Effect.gen(
+      /** Read the audit entries of the request. */
+      function* readEntries() {
+        const sql = yield* SqlClient.SqlClient;
+
+        return yield* sql`select actor_id,event,result,reason from tessera_audit
+          where request_id=${requestId} and event in ('write','result') order by id`;
+      },
+    ),
+  );
+}
+
+/** Read the state of each operation and every stored receipt of feedback. */
+function storedOutcomes(database: Database) {
+  return database().runPromise(
+    Effect.gen(
+      /** Read both tables. */
+      function* readOutcomes() {
+        const sql = yield* SqlClient.SqlClient;
+
+        return {
+          states: yield* sql`select state from tessera_host_operations`,
+          receipts: yield* sql`select * from tessera_feedback_receipts`,
+        };
+      },
+    ),
+  );
+}
+
 /** Read every row that a publication can write, as one text. */
 async function storedRows(database: Database) {
   const rows = await database().runPromise(
@@ -926,6 +1043,48 @@ postgresSuite(
         expectEqual(new Set([first.operationId, second.operationId]).size, 2);
 
         expectEqual((await receipts()).length, 2);
+      },
+    );
+
+    test(
+      "keeps the receipt of a comment whose address github shows with a space",
+      /** An address that a receipt cannot hold leaves only the description out. */
+      async function keepSpacedAddress() {
+        const world = await openWorld("github");
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        const { services, count } = spacingAddresses(world);
+
+        const first = await publish(database, world, request, authority, services);
+
+        const repeated = await publish(database, world, request, authority, services);
+
+        const receipt = Result.getOrThrow(first);
+
+        expectFields(receipt, {
+          result: "published",
+          operationId: authority.grant,
+          observed: null,
+        });
+
+        expectEqual(Result.getOrThrow(repeated), receipt);
+
+        // Every call adds its own receipt, and both describe the one comment.
+        expectFields(await receipts(), [
+          {
+            receipt,
+          },
+          {
+            receipt,
+          },
+        ]);
+
+        expectEqual(world.forge.writes().length, 1);
+
+        expect(count()).toBeGreaterThan(0);
       },
     );
 
@@ -1627,6 +1786,94 @@ postgresSuite(
         expectEqual(world.forge.writes().length, 1);
 
         expectEqual((await publishApproved(database, world, again)).result, "published");
+      },
+    );
+
+    test.each(forms)(
+      "denies the outcome when the read grant ends in the look after the write at $form",
+      /** Return the grant and receive the stored outcome without another write. */
+      async function denyEndedLook({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        /** End the read grant of the repository. */
+        function revoke() {
+          world.facts.readable.delete(reviewTarget.alias);
+        }
+
+        const look = duringLaterLook(world, revoke);
+
+        expectFields(await publish(database, world, request, authority, look.services), {
+          failure: {
+            _tag: "HostDenied",
+            reason: "forbidden",
+          },
+        });
+
+        expectEqual(look.count() > 0, true);
+
+        // A comment has one repository, so no answer is left that names the caller.
+        expectEqual(await hostRefusals(database, request), [
+          {
+            actor_id: "unresolved",
+            event: "result",
+            result: "denied",
+            reason: "forbidden",
+          },
+        ]);
+
+        expectEqual(await storedOutcomes(database), {
+          states: [
+            {
+              state: "observed",
+            },
+          ],
+          receipts: [],
+        });
+
+        world.facts.readable.add(reviewTarget.alias);
+
+        expectFields(await publish(database, world, request, authority), {
+          success: {
+            result: "published",
+            operationId: authority.grant,
+          },
+        });
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    test.each(forms)(
+      "returns the receipt when the read grant holds in the look after the write at $form",
+      /** Notice the same reads as the ended grant and change nothing. */
+      async function keepGrantInLook({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        /** Leave the grant as it is. */
+        function keepGrant() {}
+
+        const look = duringLaterLook(world, keepGrant);
+
+        expectFields(await publish(database, world, request, authority, look.services), {
+          success: {
+            result: "published",
+            operationId: authority.grant,
+          },
+        });
+
+        expectEqual(look.count() > 0, true);
+
+        expectEqual(await hostRefusals(database, request), []);
+
+        expectEqual((await storedOutcomes(database)).receipts.length, 1);
       },
     );
   },

@@ -1,6 +1,7 @@
 import type { ReviewPhase, ReviewReason, SideName, Tips } from "../core/review-request.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
 import { namesBranch } from "./branch-publication.ts";
+import { hidesCharacters } from "./visible-text.ts";
 
 /** Name one side of a review as an approval covers it. */
 export type ReviewSide = {
@@ -170,11 +171,8 @@ const longestTitle = 256;
 /** Limit a body without its marker, in UTF-16 units. */
 const longestBody = 60_000;
 
-/** Match a character that does not belong in the single line of a title. */
-const titleBreaker = /[\p{Cc}\u2028\u2029]/u;
-
-/** Match a control character other than a tab or a line break. */
-const bodyBreaker = /(?![\t\n\r])\p{Cc}/u;
+/** Match the white space that a text can keep, but that does not belong in a title. */
+const titleBreaker = /[\t\n]/u;
 
 /** Match the words that GitLab turns into the draft state. */
 const draftPrefix = /^\s*(?:draft:|\[draft\]|\(draft\)|wip:|\[wip\])/iu;
@@ -240,19 +238,25 @@ function requiresFixedHead({ head }: ReviewOpening) {
   return head === "immutable";
 }
 
-/** Detect a title that a host would change or refuse. */
+/** Detect a title that a host would change or refuse, or that hides a part from its approver. */
 function isUnusableTitle(title: string) {
   return (
     title.length > longestTitle ||
     title.trim() === "" ||
     titleBreaker.test(title) ||
-    !title.isWellFormed()
+    hidesCharacters(title)
   );
 }
 
-/** Detect a body that a host would change or refuse. */
+/** Detect a character of a body that the approver could not see. */
+function hidesInBody(body: string) {
+  // A host returns its line breaks as CR LF, so a carriage return counts as one of them here.
+  return hidesCharacters(body.replaceAll("\r", "\n"));
+}
+
+/** Detect a body that a host would change or refuse, or that hides a part from its approver. */
 function isUnusableBody(body: string) {
-  return body.length > longestBody || bodyBreaker.test(body) || !body.isWellFormed();
+  return body.length > longestBody || hidesInBody(body);
 }
 
 /** Detect a body that could be mistaken for the result of an operation. */

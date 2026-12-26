@@ -32,7 +32,7 @@ import { RepositoryFailure } from "./runtime/repository-host.ts";
 import { migrate } from "./state/migrations.ts";
 import { decideApproval } from "./state/postgres-approvals.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
-import { readRunOperations } from "./state/postgres-host-operations.ts";
+import { hostOperationStore, readRunOperations } from "./state/postgres-host-operations.ts";
 
 const moved = "e".repeat(40);
 
@@ -898,6 +898,371 @@ function testCiControl({ database, reconnect }: DatabaseFixture) {
       });
 
       expectEqual(world.ci.forge.requests().length, requests);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Receive one recorded decision. */
+  type Decision = ReturnType<World["ci"]["decision"]>;
+
+  /** Change the host together with the decision, and give the decision that replaces it. */
+  type LateChange = (world: World, decision: Decision) => Decision;
+
+  /** Start while the list of decisions changes as the host answers the first read. */
+  async function startAcrossChange(form: CiForm, change: LateChange) {
+    const world = await openWorld(form);
+
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    const decision = world.ci.decision(projectId);
+
+    const decisions = [decision];
+
+    let changed = false;
+
+    const fetch = new Proxy(world.ci.host.fetch, {
+      /** Replace the decision once, before the first read is sent. */
+      apply(target, self, parameters: Parameters<typeof globalThis.fetch>) {
+        if (!changed) {
+          changed = true;
+
+          decisions.splice(0, 1, change(world, decision));
+        }
+
+        return Reflect.apply(target, self, parameters);
+      },
+    });
+
+    /** Serve the only definition of the host under each path. */
+    function definition(...asked: Parameters<World["ci"]["provider"]["definition"]>) {
+      const [api, path, , revision] = asked;
+
+      const file = ".github/workflows/inert.yml";
+
+      return world.ci.provider.definition(api, path, file, revision);
+    }
+
+    const providers = new Map([
+      [
+        world.destination.binding.adapter,
+        {
+          ...world.ci.provider,
+          definition,
+        },
+      ],
+    ]);
+
+    const receipt = await receiptOf(world, request, authority, {
+      decisions,
+      providers,
+      host: {
+        ...world.ci.host,
+        fetch,
+      },
+    });
+
+    return {
+      world,
+      receipt,
+    };
+  }
+
+  /** Record another definition and put it at the approved commit. */
+  function withOtherDigest({ ci }: World, decision: Decision): Decision {
+    const text = `${ciDefinition}# changed\n`;
+
+    ci.forge.define(ciRevisions.main, text);
+
+    return {
+      ...decision,
+      workflow: {
+        ...decision.workflow,
+        digest: sha256(text),
+      },
+    };
+  }
+
+  /** Record another path and show the workflow at it. */
+  function withOtherPath({ ci }: World, decision: Decision): Decision {
+    const path = ".github/workflows/other.yml";
+
+    ci.forge.changeWorkflow({
+      path,
+    });
+
+    return {
+      ...decision,
+      workflow: {
+        ...decision.workflow,
+        path,
+      },
+    };
+  }
+
+  /** Record the same decision again. */
+  function withEqualCopy(_world: World, decision: Decision): Decision {
+    return {
+      ...decision,
+      workflow: {
+        ...decision.workflow,
+      },
+    };
+  }
+
+  const lateChanges = [
+    {
+      part: "digest",
+      change: withOtherDigest,
+    },
+    {
+      part: "path",
+      change: withOtherPath,
+    },
+  ];
+
+  test.each(inEveryForm(lateChanges))(
+    "refuses a start whose decision gets another $part during a read on the $form host",
+    /** The host follows the new decision, but the approval names the earlier one. */
+    async function refuseLateChange({ form, change }) {
+      const { world, receipt } = await startAcrossChange(form, change);
+
+      expectFields(receipt, {
+        result: "refused",
+        reason: "definition",
+        hostRun: null,
+      });
+
+      expectEqual(world.ci.forge.launches(), []);
+    },
+  );
+
+  test.each(forms)(
+    "starts once on the %s host when an equal decision replaces the recorded one",
+    /** The replacement happens at the same moment as a changed one. */
+    async function startWithEqualCopy(form) {
+      const { world, receipt } = await startAcrossChange(form, withEqualCopy);
+
+      expectFields(receipt, {
+        result: "published",
+        reason: null,
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Take the read access to the repository away. */
+  function endRead({ facts }: World) {
+    facts.readable.delete(ciSite.alias);
+  }
+
+  /** Detect the second reservation, with which the look for a lost start begins. */
+  function watchLook({ ci }: World) {
+    let looking = false;
+
+    /** Note whether a start has arrived at the host already, then reserve. */
+    function reserveOperation(...asked: Parameters<CiServices["store"]["reserveOperation"]>) {
+      looking = ci.forge.launches().length > 0;
+
+      return hostOperationStore.reserveOperation(...asked);
+    }
+
+    /** Report whether the call looks for the effect now. */
+    function isLooking() {
+      return looking;
+    }
+
+    const store: CiServices["store"] = {
+      ...hostOperationStore,
+      reserveOperation,
+    };
+
+    return {
+      store,
+      isLooking,
+    };
+  }
+
+  /** Run a step when the look asks for the facts of its confirmation. */
+  function lookingCaller(
+    world: World,
+    authority: OwnerAuthority,
+    isLooking: () => boolean,
+    step: () => void,
+  ): CiServices["caller"] {
+    const { caller } = ownerServices(world.facts, authority);
+
+    /** Put the step before the facts of one saved repository. */
+    return function confirmingCaller(saved) {
+      const present = caller(saved);
+
+      /** Run the step only for the look. */
+      function stepInLook() {
+        if (isLooking()) {
+          step();
+        }
+      }
+
+      return {
+        ...present,
+        facts: Effect.andThen(Effect.sync(stepInLook), present.facts),
+      };
+    };
+  }
+
+  /** Answer every request of the look with an outage, after a step of the test. */
+  function failingHost(
+    { ci }: World,
+    isLooking: () => boolean,
+    step: () => void,
+  ): CiServices["host"] {
+    const fetch = new Proxy(ci.host.fetch, {
+      /** Send every request from before the look. */
+      apply(target, self, parameters: Parameters<typeof globalThis.fetch>) {
+        if (!isLooking()) {
+          return Reflect.apply(target, self, parameters);
+        }
+
+        step();
+
+        const unavailable = new Response(null, {
+          status: 502,
+        });
+
+        return Promise.resolve(unavailable);
+      },
+    });
+
+    return {
+      ...ci.host,
+      fetch,
+    };
+  }
+
+  /** Lose the answer to a start and return the approval that the start used. */
+  async function lostStart(world: World) {
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    world.ci.forge.control("drop");
+
+    return {
+      request,
+      authority,
+    };
+  }
+
+  /** Read every denial in the audit trail. */
+  async function denials() {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select event, reason from tessera_audit where result = 'denied'`,
+    );
+  }
+
+  /** Require the refusal of a look whose caller may no longer read, and an open operation. */
+  async function expectForbiddenLook(world: World, answer: Awaited<ReturnType<typeof start>>) {
+    expectFields(answer, {
+      failure: {
+        _tag: "HostDenied",
+        reason: "forbidden",
+      },
+    });
+
+    expectEqual(await denials(), [
+      {
+        event: "result",
+        reason: "forbidden",
+      },
+    ]);
+
+    expectFields(await rowsOf("tessera_host_operations"), [
+      {
+        state: "dispatched",
+        receipt: null,
+      },
+    ]);
+
+    expectEqual(world.ci.forge.launches().length, 1);
+  }
+
+  test.each(forms)(
+    "forbids a lost start on the %s host when access ends in a denied confirmation",
+    /** The confirmation of the look fails because the grant is gone. */
+    async function forbidDeniedLook(form) {
+      const world = await openWorld(form);
+
+      const { request, authority } = await lostStart(world);
+
+      const { store, isLooking } = watchLook(world);
+
+      /** End the read access. */
+      function loseAccess() {
+        endRead(world);
+      }
+
+      const answer = await start(world, request, authority, {
+        store,
+        caller: lookingCaller(world, authority, isLooking, loseAccess),
+      });
+
+      await expectForbiddenLook(world, answer);
+    },
+  );
+
+  test.each(forms)(
+    "forbids a lost start on the %s host when read access ends as the host fails",
+    /** The host fails the confirmation of the look. */
+    async function forbidFailedLook(form) {
+      const world = await openWorld(form);
+
+      const { request, authority } = await lostStart(world);
+
+      const { store, isLooking } = watchLook(world);
+
+      /** End the read access. */
+      function loseAccess() {
+        endRead(world);
+      }
+
+      const answer = await start(world, request, authority, {
+        store,
+        host: failingHost(world, isLooking, loseAccess),
+      });
+
+      await expectForbiddenLook(world, answer);
+    },
+  );
+
+  test.each(forms)(
+    "keeps a lost start uncertain on the %s host when the look meets a host failure",
+    /** The access stays, so the failure of the look changes nothing. */
+    async function keepOpenAfterFailure(form) {
+      const world = await openWorld(form);
+
+      const { request, authority } = await lostStart(world);
+
+      const { store, isLooking } = watchLook(world);
+
+      /** Keep the access. */
+      function keepAccess() {}
+
+      const answer = await start(world, request, authority, {
+        store,
+        host: failingHost(world, isLooking, keepAccess),
+      });
+
+      expectFields(answer, {
+        success: {
+          result: "uncertain",
+          hostRun: null,
+        },
+      });
 
       expectEqual(world.ci.forge.launches().length, 1);
     },

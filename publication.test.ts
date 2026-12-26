@@ -23,7 +23,11 @@ import {
   savedBinding,
 } from "./owner-fixture.ts";
 import { AccessDenied } from "./policies/access.ts";
-import type { PublicationReason, RefUpdate } from "./policies/branch-publication.ts";
+import type {
+  PublicationReason,
+  PublicationRoute,
+  RefUpdate,
+} from "./policies/branch-publication.ts";
 import { createRegistry } from "./runtime/adapters.ts";
 import { github } from "./runtime/github.ts";
 import { gitlab } from "./runtime/gitlab.ts";
@@ -151,6 +155,15 @@ function serveUpstream({ first }: ApiServers) {
   first.answer(routes.gitlab.repository(path), report);
 }
 
+/** Describe a repository as both wire formats report it. */
+function identityReport(segments: readonly string[], repositoryId: string) {
+  return success({
+    id: Number(repositoryId),
+    full_name: segments.join("/"),
+    path_with_namespace: segments.join("/"),
+  });
+}
+
 /** Answer one repository route of the first API server with an ID, in both wire formats. */
 function serveRepository(
   { first }: ApiServers,
@@ -158,13 +171,7 @@ function serveRepository(
   segments: readonly string[],
   repositoryId: string,
 ) {
-  const report = success({
-    id: Number(repositoryId),
-    full_name: segments.join("/"),
-    path_with_namespace: segments.join("/"),
-  });
-
-  first.answer(routes[form].repository(segments), report);
+  first.answer(routes[form].repository(segments), identityReport(segments, repositoryId));
 }
 
 /**
@@ -268,11 +275,13 @@ function requestFor(
   { project, source, destination }: World,
   changes: Partial<PublicationRequest> = {},
 ): PublicationRequest {
+  const engineering = evidence(project.base, project.revision);
+
   return {
     projectId,
     actorId: owner,
     requestId: "REQUEST-publish",
-    runId: "RUN-a",
+    runId: engineering.plan.runId,
     project: project.project,
     remote,
     source,
@@ -282,21 +291,35 @@ function requestFor(
       expected: null,
       revision: project.revision,
     },
-    engineering: evidence(project.base, project.revision),
+    engineering,
     ...changes,
+  };
+}
+
+/** Describe the decision that enables exactly the saved destination of the world. */
+function routeTo({ destination, git }: World): PublicationRoute {
+  return {
+    projectId,
+    adapter: destination.binding.adapter,
+    apiRoot: destination.apiRoot,
+    repositoryId: destination.repositoryId,
+    principalId: destination.principalId,
+    webOrigin: git.origin,
   };
 }
 
 /** Supply the real store and the facts of the world, with some services replaced. */
 function servicesFor(
-  { host, facts }: World,
+  world: World,
   authority: OwnerAuthority,
   changes: Partial<PublicationServices> = {},
 ): PublicationServices {
+  const { host, facts } = world;
+
   return {
     ...ownerServices(facts, authority),
     host,
-    routes: new Set([firstSite.instance]),
+    routes: [routeTo(world)],
     ...changes,
   };
 }
@@ -1069,6 +1092,91 @@ const strangerPreviews: readonly StrangerPreview[] = [
   },
 ];
 
+/** Describe one request that the record of the change does not accept. */
+type Unaccepted = {
+  /** Name the request in the title. */
+  readonly cause: string;
+
+  /** Replace the fields of the accepted request that hold the cause. */
+  readonly changes: (world: World) => Partial<PublicationRequest>;
+};
+
+const unacceptedRequests: readonly Unaccepted[] = [
+  {
+    cause: "a commit that nobody accepted",
+    /** Supply a record without any output. */
+    changes: ({ project }) => ({
+      engineering: start({
+        base: project.base,
+      }),
+    }),
+  },
+  {
+    cause: "the run of another plan",
+    /** Keep the accepting record and name another run. */
+    changes: () => ({
+      runId: "RUN-other",
+    }),
+  },
+];
+
+/** Describe the recorded decisions that do not enable the destination of a publication. */
+type UnenabledRoute = {
+  /** Name the decisions in the title. */
+  readonly cause: string;
+
+  /** Supply the decisions of the call. */
+  readonly routes: (world: World) => readonly PublicationRoute[];
+};
+
+const unenabledRoutes: readonly UnenabledRoute[] = [
+  {
+    cause: "no recorded decision",
+    /** Record nothing. */
+    routes: () => [],
+  },
+  {
+    cause: "a decision for another project",
+    /** Enable the same repository and account for another project. */
+    routes: (world) => [
+      {
+        ...routeTo(world),
+        projectId: "PROJECT-other",
+      },
+    ],
+  },
+  {
+    cause: "a decision for another repository",
+    /** Enable another repository of the same installation. */
+    routes: (world) => [
+      {
+        ...routeTo(world),
+        repositoryId: upstream.repositoryId,
+      },
+    ],
+  },
+  {
+    cause: "a decision for another account",
+    /** Enable another account at the same repository. */
+    routes: (world) => [
+      {
+        ...routeTo(world),
+        principalId: "12",
+      },
+    ],
+  },
+  {
+    cause: "a decision for another web origin",
+    /** Keep every identifier and name the origin of another installation. */
+    routes: (world) => [
+      {
+        ...routeTo(world),
+        webOrigin: "https://git.other.invalid",
+      },
+    ],
+  },
+];
+
 /** Require that a text contains no part of a secret. */
 function expectWithout(text: string, secrets: readonly string[]) {
   for (const secret of secrets) {
@@ -1084,6 +1192,108 @@ function expectContaining(observed: readonly unknown[], expected: unknown) {
 /** Require a failed result. */
 function expectFailure(observed: Result.Result<unknown, unknown>) {
   expect(Result.isFailure(observed)).toBe(true);
+}
+
+/** Locate the file of a loose object of a project. */
+function looseObject(root: string, id: string) {
+  return join(root, ".git/objects", id.slice(0, 2), id.slice(2));
+}
+
+/**
+ * Store the bytes of another object below the name of an object. Git keeps the name.
+ * @returns A step that stores the original bytes again.
+ */
+function replaceBytes(root: string, id: string, decoy: string) {
+  const path = looseObject(root, id);
+
+  const original = readFileSync(path);
+
+  // Git writes its object files without the right to change them.
+  chmodSync(path, 0o644);
+
+  writeFileSync(path, readFileSync(looseObject(root, decoy)));
+
+  /** Store the original bytes again. */
+  function restore() {
+    writeFileSync(path, original);
+  }
+
+  return restore;
+}
+
+/** Commit three steps on the base. The middle one adds a file, and the tip removes it. */
+function addThenRemove({ project }: World, path: string) {
+  const first = project.commitOn(project.base, {
+    first: "Synthetic first step\n",
+  });
+
+  const middle = project.commitOn(first, {
+    [path]: "synthetic-content\n",
+  });
+
+  const tip = project.commitOn(middle, {
+    [path]: null,
+  });
+
+  return {
+    first,
+    middle,
+    tip,
+  };
+}
+
+/** Ask for another accepted commit on the absent branch. */
+function newBranchChanges(base: string, revision: string) {
+  return {
+    update: {
+      ref: feature,
+      expected: null,
+      revision,
+    },
+    engineering: evidence(base, revision),
+  };
+}
+
+/** Accept a change on a commit that the fork lacks, and put another commit on a second branch. */
+function acceptOnUnpublishedBase({ project }: World) {
+  const child = project.commitOn(project.revision, {
+    added: "Synthetic addition\n",
+  });
+
+  const descendant = project.commitOn(project.revision, {
+    descendant: "Synthetic descendant\n",
+  });
+
+  return {
+    changes: newBranchChanges(project.revision, child),
+    child,
+    descendant,
+  };
+}
+
+/** Run a step each time the host is asked for the destination after the push arrived. */
+function duringLaterLook({ servers, git }: World, step: () => void) {
+  let looks = 0;
+
+  /** Run the step once a push arrived, then report the destination as configured. */
+  function report() {
+    if (git.pushes() > 0) {
+      looks += 1;
+
+      step();
+    }
+
+    return identityReport(samplePath, servers.first.repositoryId);
+  }
+
+  servers.first.answerWith(routes.github.repository(samplePath), report);
+
+  /** Count the lookups after the push. */
+  function count() {
+    return looks;
+  }
+
+  return count;
 }
 
 /** Receive the database and test publications against it. */
@@ -1180,21 +1390,17 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  test(
-    "refuses a commit that nobody accepted without a record and without a request",
+  test.each(unacceptedRequests)(
+    "refuses $cause without a record and without a request",
     /** Use the authority of the accepted request, which then still publishes. */
-    async function refuseUnaccepted() {
+    async function refuseUnaccepted({ changes }) {
       const world = await openWorld();
 
       const accepted = requestFor(world);
 
       const authority = await approve(world, accepted);
 
-      const unaccepted = requestFor(world, {
-        engineering: start({
-          base: world.project.base,
-        }),
-      });
+      const unaccepted = requestFor(world, changes(world));
 
       expectEqual(await publish(world, unaccepted, authority), {
         result: "refused",
@@ -1489,10 +1695,10 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  test(
-    "uses nothing up when the route has no recorded decision",
+  test.each(unenabledRoutes)(
+    "uses nothing up when the route has $cause",
     /** Publish on the disabled route, then publish the same command on the enabled one. */
-    async function publishAfterDisabledRoute() {
+    async function publishAfterDisabledRoute({ routes: recorded }) {
       const world = await openWorld();
 
       const { servers, git } = world;
@@ -1507,7 +1713,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(
         await publish(world, request, authority, {
-          routes: new Set<string>(),
+          routes: recorded(world),
         }),
         {
           result: "refused",
@@ -1553,7 +1759,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(
         await publish(world, request, authority, {
-          routes: new Set<string>(),
+          routes: [],
         }),
         {
           ...earlier,
@@ -1562,6 +1768,48 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
       );
 
       expectEqual(world.git.pushes(), 1);
+    },
+  );
+
+  test(
+    "names the approved branch and commit after the caller changes the request",
+    /** Change the request in place while the Git server handles the push. */
+    async function keepApprovedNames() {
+      const world = await openWorld();
+
+      const { git, path, project } = world;
+
+      const request = requestFor(world);
+
+      const approved = {
+        ...request.update,
+      };
+
+      const authority = await approve(world, request);
+
+      /** Name another branch and another commit in the object of the caller. */
+      function rewriteRequest() {
+        Object.assign(request.update, {
+          ref: "refs/heads/rewritten",
+          revision: project.other,
+        });
+      }
+
+      git.beforePush(rewriteRequest);
+
+      const answer = await publish(world, request, authority);
+
+      expectEqual(request.update.ref, "refs/heads/rewritten");
+
+      expectEqual(answer, publishedReceipt(world, approved, authority.grant));
+
+      expectEqual(git.tip(path, approved.ref), project.revision);
+
+      // The stored intent still answers the command with the approved values.
+      expectEqual(
+        await publish(world, requestFor(world), authority),
+        publishedReceipt(world, approved, authority.grant),
+      );
     },
   );
 
@@ -2573,6 +2821,255 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
           refusal: null,
         }),
       );
+    },
+  );
+
+  test(
+    "publishes three steps whose middle one adds a file that the tip removes",
+    /** The same shape without a private path and without other bytes is the control. */
+    async function publishCleanSteps() {
+      const world = await openWorld();
+
+      const { tip } = addThenRemove(world, "scratch");
+
+      const request = requestFor(world, newBranchChanges(world.project.base, tip));
+
+      const authority = await approve(world, request);
+
+      expectEqual(
+        await publish(world, request, authority),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(world.git.tip(world.path, feature), tip);
+    },
+  );
+
+  test(
+    "sends nothing when other bytes hide a private file until the push",
+    /** Show clean bytes for the middle commit while it is checked, and the real ones to Git. */
+    async function refuseHiddenPrivateFile() {
+      const world = await openWorld();
+
+      const { first, middle, tip } = addThenRemove(world, ".tessera/local/token.txt");
+
+      const clean = world.project.commitOn(first, {
+        second: "Synthetic second step\n",
+      });
+
+      const request = requestFor(world, newBranchChanges(world.project.base, tip));
+
+      const authority = await approve(world, request);
+
+      const restore = replaceBytes(world.project.project.root, middle, clean);
+
+      /** Store the real bytes again and keep the approval. */
+      function restoreAndApprove() {
+        restore();
+
+        return approvalFacts(authority.scope, "operator");
+      }
+
+      const { write } = writeAfterProbe(world, authority, Effect.sync(restoreAndApprove));
+
+      expectFields(
+        await publish(world, request, authority, {
+          write,
+        }),
+        {
+          result: "refused",
+          reason: "missing",
+          attribution: "none",
+        },
+      );
+
+      expectEqual(world.git.pushes(), 0);
+
+      expectEqual(world.git.tip(world.path, feature), null);
+    },
+  );
+
+  test(
+    "publishes a change whose base another branch of the fork contains",
+    /** The branch has a real descendant of the base. */
+    async function publishOnContainedBase() {
+      const world = await openWorld();
+
+      const { git, path, project } = world;
+
+      const { changes, child, descendant } = acceptOnUnpublishedBase(world);
+
+      git.seed(path, project.project.root, descendant, "refs/heads/other");
+
+      const request = requestFor(world, changes);
+
+      const authority = await approve(world, request);
+
+      expectEqual(
+        await publish(world, request, authority),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(git.tip(path, feature), child);
+    },
+  );
+
+  test(
+    "sends nothing when a replaced branch tip makes the base seem published",
+    /** The project shows a descendant of the base where the fork has an unrelated commit. */
+    async function refuseReplacedTip() {
+      const world = await openWorld();
+
+      const { git, path, project } = world;
+
+      const { root } = project.project;
+
+      const { changes, descendant } = acceptOnUnpublishedBase(world);
+
+      git.seed(path, root, project.other, "refs/heads/other");
+
+      const request = requestFor(world, changes);
+
+      const authority = await approve(world, request);
+
+      replaceBytes(root, project.other, descendant);
+
+      expectFields(await publish(world, request, authority), {
+        result: "refused",
+        reason: "base",
+        attribution: "none",
+      });
+
+      expectEqual(git.pushes(), 0);
+
+      expectEqual(git.tip(path, feature), null);
+    },
+  );
+
+  test(
+    "sends the approved commit although the project replaces it after the copy",
+    /** The first lookup of the destination comes after the copy and before the branches. */
+    async function publishCopiedCommit() {
+      const world = await openWorld();
+
+      const { servers, git, path, project } = world;
+
+      const { root } = project.project;
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      /** Replace the commit in the project, then report the destination as configured. */
+      function replaceThenReport() {
+        replaceBytes(root, project.revision, project.other);
+
+        return identityReport(samplePath, servers.first.repositoryId);
+      }
+
+      servers.first.answerWith(routes.github.repository(samplePath), replaceThenReport);
+
+      expectEqual(
+        await publish(world, request, authority),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(git.tip(path, feature), project.revision);
+
+      expectEqual(
+        readFileSync(looseObject(root, project.revision)),
+        readFileSync(looseObject(root, project.other)),
+      );
+    },
+  );
+
+  /** Read the refused writes and outcomes of one request. */
+  async function hostRefusals({ requestId }: PublicationRequest) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select actor_id,event,result,reason from tessera_audit
+        where request_id=${requestId} and event in ('write','result') order by id`,
+    );
+  }
+
+  test.each(sides)(
+    "denies the outcome when the $side grant ends in the look after the push",
+    /** Return the grant and receive the stored outcome without another push. */
+    async function denyEndedLook({ alias }) {
+      const world = await openWorld();
+
+      const { servers, git, facts } = world;
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      /** End the read grant of one side. */
+      function revoke() {
+        facts.readable.delete(alias);
+      }
+
+      const countLooks = duringLaterLook(world, revoke);
+
+      expectEqual(await publish(world, request, authority), {
+        denied: "forbidden",
+      });
+
+      expectEqual(countLooks() > 0, true);
+
+      expectEqual(await hostRefusals(request), [
+        {
+          actor_id: owner,
+          event: "result",
+          result: "denied",
+          reason: "forbidden",
+        },
+      ]);
+
+      expectFields(await storedRows(), [
+        {
+          state: "observed",
+        },
+      ]);
+
+      // The later lookups keep the returned grant.
+      serveRepository(servers, "github", samplePath, servers.first.repositoryId);
+
+      facts.readable.add(alias);
+
+      expectEqual(
+        await publish(world, request, authority),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(git.pushes(), 1);
+    },
+  );
+
+  test(
+    "returns the receipt when the grants hold in the look after the push",
+    /** Notice the same lookup as the ended grants and change nothing. */
+    async function keepGrantsInLook() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      /** Leave the grants as they are. */
+      function keepGrants() {}
+
+      const countLooks = duringLaterLook(world, keepGrants);
+
+      expectEqual(
+        await publish(world, request, authority),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(countLooks() > 0, true);
+
+      expectEqual(await hostRefusals(request), []);
     },
   );
 }

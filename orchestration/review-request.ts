@@ -3,7 +3,7 @@ import type { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
 import { decodeHostIntent, type HostEvidence, type HostIntent } from "../core/host-operation.ts";
-import type { RepositoryBinding } from "../core/repository.ts";
+import { identityOf, type RepositoryBinding } from "../core/repository.ts";
 import {
   ReviewReceipt,
   type ObservedReview,
@@ -29,6 +29,7 @@ import {
   type ReviewState,
   type ShownSide,
   type TextChange,
+  type WrittenText,
 } from "../policies/review-request.ts";
 import {
   readWithSaved,
@@ -60,7 +61,13 @@ import {
   type HostWrite,
   type WriteProgress,
 } from "./host-delivery.ts";
-import type { HostAttempt, HostCommand, HostFailure, HostOutcome } from "./host-operation.ts";
+import {
+  requireResultReads,
+  type HostAttempt,
+  type HostCommand,
+  type HostFailure,
+  type HostOutcome,
+} from "./host-operation.ts";
 
 /** Identify the command and the two repositories of a review. */
 type Requested = {
@@ -188,6 +195,16 @@ export type ReviewPreview = {
     /** The host shows this review. */
     | ObservedReview
     /** No review was read or found. */
+    | null;
+
+  /**
+   * Receive the exact text that an approval of the write covers, also for a refused write. The
+   * marker of the operation is not part of it, because the operation does not exist yet.
+   */
+  readonly text:
+    /** The write gives this text to the host. */
+    | WrittenText
+    /** The request changes the draft state, which has no text. */
     | null;
 
   /** List what the host cannot prevent. */
@@ -1260,14 +1277,6 @@ function observeOutcome(
   );
 }
 
-/** Keep only what identifies a repository. */
-function identityOf({ apiRoot, repositoryId }: RepositoryBinding) {
-  return {
-    apiRoot,
-    repositoryId,
-  };
-}
-
 /** Describe the part of a receipt that every call knows. */
 function requestedFacts({ kind, source, destination }: ReviewRequest) {
   return {
@@ -1308,6 +1317,9 @@ function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewRec
  * The receipt of a planned write is stored before the call returns it, also if the outcome is open.
  * A refusal of the request alone stores nothing. Neither does a call that is denied, or one that
  * could not confirm a repository before it sent anything.
+ *
+ * Read access is checked again after the host is read. A caller who lost it is denied, also after a
+ * write, and the same command returns the stored outcome once the access is back.
  *
  * A disabled route, a source that the provider cannot name and a text that GitLab would not keep as
  * approved leave no operation and no receipt in the store, only an audit entry, and the approval
@@ -1351,11 +1363,16 @@ export function publishReviewRequest(
         return refusedReceipt(planned.request, end.reason);
       }
 
+      const observed = yield* observeOutcome(planned, end.outcome, answered);
+
+      // The caller can lose access while the host shows the review.
+      yield* requireResultReads(planned.plan.intent, services);
+
       const receipt: ReviewReceipt = {
         ...requestedFacts(planned.request),
         ...settledFacts(end),
         approved: approvedCommits(planned.request),
-        observed: yield* observeOutcome(planned, end.outcome, answered),
+        observed,
       };
 
       yield* services.record(receiptKey(planned.request), receipt);
@@ -1363,6 +1380,32 @@ export function publishReviewRequest(
       return receipt;
     },
   ).pipe(Effect.catchTag("ReviewRefused", reportRefusal));
+}
+
+/** Read the text of a request as it is, so that an approver sees also what the policy refuses. */
+function writtenText(request: ReviewRequest): ReviewPreview["text"] {
+  if (request.kind === "open") {
+    const { title, body } = request.opening;
+
+    return {
+      kind: "open",
+      opening: {
+        title,
+        body,
+      },
+    };
+  }
+
+  const { change } = request;
+
+  if (change.field === "draft") {
+    return null;
+  }
+
+  return {
+    kind: "update",
+    change,
+  };
 }
 
 /** Check an opening against the present host without a write. */
@@ -1380,6 +1423,7 @@ const inspectOpening = Effect.fn(function* (routed: RoutedReview, terms: Opening
     refusal: openRefusal(opening, tips, reviews) ?? null,
     tips,
     review: describeReview(reviews.find(isDuplicate)),
+    text: writtenText(routed.request),
     notices: routed.plan.notices,
   };
 
@@ -1420,6 +1464,7 @@ const inspectChange = Effect.fn(function* (routed: RoutedReview, terms: ChangeTe
     refusal: presentRefusal(routed, terms, review) ?? null,
     tips,
     review: describeReview(review),
+    text: writtenText(routed.request),
     notices: routed.plan.notices,
   };
 
@@ -1446,6 +1491,7 @@ function unreadPreview(request: ReviewRequest, refusal: ReviewReason): ReviewPre
     refusal,
     tips: null,
     review: null,
+    text: writtenText(request),
     notices: noticesOf(request),
   };
 }
@@ -1477,7 +1523,7 @@ function previewOwnRequest(
  * to the source and the destination, before the checks and again after them.
  * @param request Requested write. The call works on a copy, so a later change has no effect.
  * @param services Trusted configuration, credentials and checks.
- * @returns The first reason against the write and what the host shows now.
+ * @returns The first reason against the write, its exact text and what the host shows now.
  */
 export function previewReviewRequest(
   request: ReviewRequest,

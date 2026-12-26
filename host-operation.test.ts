@@ -38,6 +38,7 @@ import { AccessDenied } from "./policies/access.ts";
 import { decodeApproval, type Approval } from "./policies/approval.ts";
 import { hostInputDigest, type ReadAuthority } from "./policies/host-write.ts";
 import { authorizeScope, RepositoryDenied } from "./policies/repository-access.ts";
+import { RepositoryFailure } from "./runtime/repository-host.ts";
 import { migrate } from "./state/migrations.ts";
 import { decideApproval } from "./state/postgres-approvals.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
@@ -461,6 +462,45 @@ function confirmingAfter(act: () => void): HostServices["confirm"] {
   return confirm;
 }
 
+/** Select a failure that a confirmation raises by itself. */
+type OwnFailure = {
+  /** Name the failure in the case title. */
+  readonly name: string;
+
+  /** Supply the failure. */
+  readonly failure: RepositoryFailure | AccessDenied;
+};
+
+/** A host that does not answer and a denied grant fail alike for a lost access. */
+const ownFailures: readonly OwnFailure[] = [
+  {
+    name: "RepositoryFailure",
+    failure: new RepositoryFailure({
+      instance: "forge",
+      reason: "Unavailable",
+    }),
+  },
+  {
+    name: "AccessDenied",
+    failure: new AccessDenied({
+      reason: "grant",
+    }),
+  },
+];
+
+/** Change nothing while the repositories are confirmed. */
+function noAction() {}
+
+/** Act while the repositories are confirmed, then fail the confirmation. */
+function failingAfter(act: () => void, failure: OwnFailure["failure"]): HostServices["confirm"] {
+  /** Act, then report the failure of the case. */
+  function confirm() {
+    return Effect.andThen(Effect.sync(act), Effect.fail(failure));
+  }
+
+  return confirm;
+}
+
 /** Refuse to confirm one repository and confirm every other one. */
 function refusingAlias(alias: string, refusal: RepositoryDenied): HostServices["confirm"] {
   /** Compare the alias of the saved binding. */
@@ -543,6 +583,24 @@ function askingBefore(adapter: HostAdapter, before: Effect.Effect<void>): HostAd
     ...adapter,
     dispatch,
   };
+}
+
+/** Give an adapter a step that it takes before a new write. */
+function preparingWith(adapter: HostAdapter, prepare: Effect.Effect<void>): HostAdapter {
+  return {
+    ...adapter,
+    prepare,
+  };
+}
+
+/** Note each preparation in a log. */
+function preparationIn(log: string[]): Effect.Effect<void> {
+  /** Add the preparation to the log. */
+  function note() {
+    log.push("prepare");
+  }
+
+  return Effect.sync(note);
 }
 
 /** Change each effect that an observation lists. */
@@ -2765,6 +2823,176 @@ function verifyPreparingSenders({ approve, run, runOn, operations, revocationOf 
   );
 }
 
+/** An adapter prepares a new write before its time limits start, and no other call. */
+function verifyWritePreparation({ approve, run, reconcile, runOn, operations }: Client) {
+  it(
+    "an adapter prepares a new write once, before the host lookups and the mark",
+    /** The log holds each step in the order of its start. */
+    async function prepareFirst() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const log: string[] = [];
+
+      /** Note the committed mark. */
+      function noteMark() {
+        log.push("mark");
+      }
+
+      const services = servicesFor(scene, command, {
+        adapter: preparingWith(recordingCalls(scene.host.comments, log), preparationIn(log)),
+        confirm: recordingConfirmations(log),
+        store: markingThen(Effect.sync(noteMark)),
+      });
+
+      const observed = await run(command, services);
+
+      expectValue(observed, observedBy(scene, command));
+
+      expectValue(log, ["prepare", "gadgets", "widgets", "mark", "request"]);
+    },
+  );
+
+  it(
+    "a stored outcome returns without another preparation",
+    /** Only the first call has something to send. */
+    async function skipStoredOutcome() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const log: string[] = [];
+
+      const services = servicesFor(scene, command, {
+        adapter: preparingWith(scene.host.comments, preparationIn(log)),
+      });
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(log.splice(0), ["prepare"]);
+
+      expectValue(await run(command, services), observedBy(scene, command));
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      expectValue(log, []);
+    },
+  );
+
+  it(
+    "a denied approval prepares nothing",
+    /** Another approved write of the same adapter prepares once. */
+    async function skipDeniedWrite() {
+      const scene = sceneWith();
+
+      const denied = await approve("first");
+
+      const allowed = await approve("second");
+
+      const log: string[] = [];
+
+      const adapter = preparingWith(scene.host.comments, preparationIn(log));
+
+      scene.world.role = "reviewer";
+
+      const refused = await run(
+        denied,
+        servicesFor(scene, denied, {
+          adapter,
+        }),
+      );
+
+      expectValue(refused, refusedAs("approval"));
+
+      expectValue(log, []);
+
+      scene.world.role = "implementer";
+
+      const observed = await run(
+        allowed,
+        servicesFor(scene, allowed, {
+          adapter,
+        }),
+      );
+
+      expectValue(observed, observedBy(scene, allowed));
+
+      expectValue(log, ["prepare"]);
+    },
+  );
+
+  it(
+    "an uncertain operation that is only observed prepares nothing again",
+    /** The reply is lost and the host answers no observation. */
+    async function skipObservedOnly() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const log: string[] = [];
+
+      const services = servicesFor(scene, command, {
+        adapter: preparingWith(unobservable(scene.host.comments), preparationIn(log)),
+      });
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      expectValue(log.splice(0), ["prepare"]);
+
+      expectValue(await reconcile(command, services), uncertain);
+
+      expectValue(await run(command, services), uncertain);
+
+      expectValue(log, []);
+    },
+  );
+
+  it(
+    "five minutes of preparation leave the write its complete time",
+    /** After the mark the adapter still spends all but one millisecond of its limit. */
+    async function keepCompleteTime() {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const frozen = await Effect.runPromise(Effect.gen(buildFrozenClock));
+
+      const log: string[] = [];
+
+      /** Spend five minutes on both clocks before the write starts. */
+      function spendFiveMinutes() {
+        log.push("prepare");
+
+        frozen.move(5 * minute, 5 * minute);
+      }
+
+      /** Spend all but one millisecond of the limit before the adapter asks. */
+      function spendAlmostAll() {
+        frozen.move(prepareWithinMs - 1, prepareWithinMs - 1);
+      }
+
+      const asking = askingBefore(scene.host.comments, Effect.sync(spendAlmostAll));
+
+      const services = servicesFor(scene, command, {
+        adapter: preparingWith(asking, Effect.sync(spendFiveMinutes)),
+      });
+
+      const observed = await runOn(frozen, command, services);
+
+      expectValue(log, ["prepare"]);
+
+      expectValue(observed, observedBy(scene, command));
+
+      expectValue(scene.host.requests(), requestsOf(command, [1]));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+}
+
 /** A sender that stops between its mark and its request never adds a second effect. */
 function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elapse }: Client) {
   it(
@@ -3352,6 +3580,47 @@ function verifyReadIdentity(client: Client) {
       expectValue(scene.host.effects().length, 1);
 
       expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
+  it.each<OwnFailure>(ownFailures)(
+    "read access lost in a confirmation that fails with $name is forbidden",
+    /** The same failure with the access in place is the control. */
+    async function forbidFailedConfirmation({ failure }) {
+      const scene = sceneWith();
+
+      const command = await approve("first");
+
+      const failing = servicesFor(scene, command, {
+        confirm: failingAfter(noAction, failure),
+      });
+
+      const inPlace = await run(command, failing);
+
+      expectValue(inPlace, {
+        failed: failure,
+      });
+
+      expectValue(await trail(command), [unconfirmedEntry]);
+
+      /** Withdraw the access before the confirmation fails. */
+      function loseAccess() {
+        loseReads(scene.world, ["widgets"]);
+      }
+
+      const losing = servicesFor(scene, command, {
+        confirm: failingAfter(loseAccess, failure),
+      });
+
+      const lost = await run(command, losing);
+
+      expectValue(lost, refusedAs("forbidden"));
+
+      expectValue(await trail(command), [unconfirmedEntry, forbiddenEntry("write", owner)]);
+
+      expectValue(await operations(), [rowOf(command, "recorded")]);
+
+      expectValue(trafficOf(scene), traffic(0, 0));
     },
   );
 
@@ -4348,6 +4617,8 @@ postgresSuite(
     verifyPausedSenders(client);
 
     verifyPreparingSenders(client);
+
+    verifyWritePreparation(client);
 
     verifyReadIdentity(client);
 

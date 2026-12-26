@@ -5,6 +5,7 @@ import {
   type RepositoryBinding,
   type SelectedRepository,
 } from "../core/repository.ts";
+import { coversTarget, type RouteTarget } from "./host-write.ts";
 
 /** Describe one conditional change of one branch. */
 export type RefUpdate = {
@@ -32,9 +33,9 @@ export type PublicationReason =
   | "deletion"
   /** The branch would keep its value. */
   | "unchanged"
-  /** The commit is not the accepted result of this project. */
+  /** The commit is not the accepted result of this project and run. */
   | "unaccepted"
-  /** No recorded decision enables a push to this installation. */
+  /** No recorded decision enables a push of this project to this repository with this account. */
   | "disabled"
   /** The connection could expose the credential. */
   | "transport"
@@ -161,20 +162,24 @@ export function updateRefusal(update: RefUpdate):
 /** Receive the configured repository that an alias or a push address selects. */
 export type PushTarget = Result.Result<SelectedRepository, ReferenceRejected>;
 
+/**
+ * Record the decision that enables the pushes of one project to one repository with one account at
+ * one server.
+ */
+export type PublicationRoute = RouteTarget & {
+  /**
+   * Name the web origin of the server. The token and the commits go there and not to the API
+   * address, so the facts behind the decision must be true for this server.
+   */
+  readonly webOrigin: string;
+};
+
 /** Accept a configuration that still leads to the approved repository and account. */
-function selectsApproved({ repositoryId, principalId }: RepositoryBinding, target: PushTarget) {
-  if (Result.isFailure(target)) {
-    return false;
-  }
-
-  const { mapping } = target.success;
-
+function selectsApproved(
+  { repositoryId, principalId }: RepositoryBinding,
+  { mapping }: SelectedRepository,
+) {
   return mapping.repositoryId === repositoryId && mapping.principalId === principalId;
-}
-
-/** Accept a configuration whose connection keeps the credential from other machines. */
-function isProtectedTarget(configured: PushTarget) {
-  return Result.isSuccess(configured) && isProtectedAddress(configured.success.instance.webOrigin);
 }
 
 /** Judge the push addresses of the Git remote. A push must have exactly one destination. */
@@ -197,15 +202,41 @@ function pushedRefusal({ alias }: RepositoryBinding, pushed: readonly PushTarget
 }
 
 /**
+ * Say whether a recorded decision enables a push. A repository or an account that is added to an
+ * installation later needs a decision of its own, and so does an installation that moves.
+ * @param routes Recorded decisions. Without one every push is disabled.
+ * @param projectId Project of the push.
+ * @param destination Approved record of the destination.
+ * @param webOrigin Web origin of the installation in the configuration of the call.
+ * @returns Whether one decision names exactly this project, repository, account and origin.
+ */
+export function hasRoute(
+  routes: readonly PublicationRoute[],
+  projectId: string,
+  destination: RepositoryBinding,
+  webOrigin: string,
+): boolean {
+  /** Accept a decision that names exactly this destination at this server. */
+  function enablesPush(route: PublicationRoute) {
+    return route.webOrigin === webOrigin && coversTarget(route, projectId, destination);
+  }
+
+  return routes.some(enablesPush);
+}
+
+/**
  * Compare the approved destination with the configuration and with the Git remote of the project.
- * The recorded decision behind a route states that the account of the installation cannot bypass
- * branch protections or rulesets, because nothing here can detect such a right.
- * @param check Approved record, current configuration, push addresses and enabled routes.
+ * The recorded decision behind a route states that its account cannot bypass branch protections or
+ * rulesets, because nothing here can detect such a right.
+ * @param check Approved record, project, current configuration, push addresses and enabled routes.
  * @returns The first reason against the destination, or nothing if a push may go there.
  */
 export function destinationRefusal(check: {
   /** Supply the approved record of the destination. */
   readonly destination: RepositoryBinding;
+
+  /** Identify the project whose policy governs the push. */
+  readonly projectId: string;
 
   /** Supply what the alias of the destination selects now. */
   readonly configured: PushTarget;
@@ -213,24 +244,31 @@ export function destinationRefusal(check: {
   /** List what each push address of the Git remote selects. */
   readonly pushed: readonly PushTarget[];
 
-  /** List the installations whose push route has a recorded decision. */
-  readonly routes: ReadonlySet<string>;
+  /** List the recorded decisions. Each one enables one project, repository, account and origin. */
+  readonly routes: readonly PublicationRoute[];
 }):
   /** The destination is refused for this reason. */
   | PublicationReason
   /** A push may go to the destination. */
   | undefined {
-  const { destination, configured, pushed, routes } = check;
+  const { destination, projectId, configured, pushed, routes } = check;
 
-  if (!routes.has(destination.binding.adapter)) {
-    return "disabled";
-  }
-
-  if (!selectsApproved(destination, configured)) {
+  // An alias that selects nothing has no origin, so no decision can be compared with it.
+  if (Result.isFailure(configured)) {
     return "destination";
   }
 
-  if (!isProtectedTarget(configured)) {
+  const { webOrigin } = configured.success.instance;
+
+  if (!hasRoute(routes, projectId, destination, webOrigin)) {
+    return "disabled";
+  }
+
+  if (!selectsApproved(destination, configured.success)) {
+    return "destination";
+  }
+
+  if (!isProtectedAddress(webOrigin)) {
     return "transport";
   }
 

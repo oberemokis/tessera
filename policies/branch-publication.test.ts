@@ -8,12 +8,14 @@ import {
 } from "../core/repository.ts";
 import {
   destinationRefusal,
+  hasRoute,
   publicationAddress,
   publicationPayload,
   remoteState,
   updateRefusal,
   type PublicationBasis,
   type PublicationReason,
+  type PublicationRoute,
   type PushTarget,
   type RefUpdate,
   type RemoteState,
@@ -344,6 +346,35 @@ function destinationCase(
   };
 }
 
+/** Name the decision that enables exactly the approved destination. */
+const approvedRoute: PublicationRoute = {
+  projectId: "PROJECT-a",
+  adapter: "host-a",
+  apiRoot: "https://git.example.invalid/api/v3",
+  repositoryId: "101",
+  principalId: "7",
+  webOrigin: "https://git.example.invalid",
+};
+
+/** Describe a decision that differs from the approved one in the given parts. */
+function routeWith(differences: Partial<PublicationRoute>): PublicationRoute {
+  return {
+    ...approvedRoute,
+    ...differences,
+  };
+}
+
+/** Describe a check whose only decision differs from the approved one. */
+function routeCase(change: string, differences: Partial<PublicationRoute>): DestinationCase {
+  return destinationCase(
+    change,
+    {
+      routes: [routeWith(differences)],
+    },
+    "disabled",
+  );
+}
+
 /** Describe a configuration and a matching push address on another web origin. */
 function originCase(
   change: string,
@@ -355,6 +386,11 @@ function originCase(
     {
       configured: target({}, webOrigin),
       pushed: [target({}, webOrigin)],
+      routes: [
+        routeWith({
+          webOrigin,
+        }),
+      ],
     },
     reason,
   );
@@ -365,9 +401,62 @@ const destinationCases: readonly DestinationCase[] = [
   destinationCase(
     "no route decision",
     {
-      routes: new Set(["host-b"]),
+      routes: [],
     },
     "disabled",
+  ),
+  routeCase("a decision for another project", {
+    projectId: "PROJECT-b",
+  }),
+  routeCase("a decision for another installation", {
+    adapter: "host-b",
+  }),
+  routeCase("a decision for another API address", {
+    apiRoot: "https://git.example.invalid/api/v4",
+  }),
+  routeCase("a decision for another repository", {
+    repositoryId: "102",
+  }),
+  routeCase("a decision for another account", {
+    principalId: "8",
+  }),
+  routeCase("a decision for another web origin", {
+    webOrigin: "https://git.other.invalid",
+  }),
+  destinationCase(
+    "a configuration that moved to another web origin",
+    {
+      configured: target({}, "https://git.other.invalid"),
+      pushed: [target({}, "https://git.other.invalid")],
+    },
+    "disabled",
+  ),
+  destinationCase(
+    "a destination saved for another project",
+    {
+      projectId: "PROJECT-b",
+      routes: [
+        routeWith({
+          projectId: "PROJECT-b",
+        }),
+      ],
+    },
+    "disabled",
+  ),
+  destinationCase(
+    "the right decision between wrong ones",
+    {
+      routes: [
+        routeWith({
+          repositoryId: "102",
+        }),
+        approvedRoute,
+        routeWith({
+          principalId: "8",
+        }),
+      ],
+    },
+    undefined,
   ),
   destinationCase(
     "an alias that selects nothing",
@@ -444,7 +533,7 @@ const destinationCases: readonly DestinationCase[] = [
   destinationCase(
     "no route and no push address",
     {
-      routes: new Set(),
+      routes: [],
       pushed: [],
     },
     "disabled",
@@ -458,6 +547,11 @@ const destinationCases: readonly DestinationCase[] = [
         },
         "http://git.example.invalid",
       ),
+      routes: [
+        routeWith({
+          webOrigin: "http://git.example.invalid",
+        }),
+      ],
     },
     "destination",
   ),
@@ -466,6 +560,11 @@ const destinationCases: readonly DestinationCase[] = [
     {
       configured: target({}, "http://git.example.invalid"),
       pushed: [],
+      routes: [
+        routeWith({
+          webOrigin: "http://git.example.invalid",
+        }),
+      ],
     },
     "transport",
   ),
@@ -475,9 +574,10 @@ const destinationCases: readonly DestinationCase[] = [
 function expectDestinationRefusal({ differences, reason }: DestinationCase) {
   const check: DestinationCheck = {
     destination: approvedDestination,
+    projectId: "PROJECT-a",
     configured: target(),
     pushed: [target()],
-    routes: new Set(["host-a"]),
+    routes: [approvedRoute],
     ...differences,
   };
 
@@ -485,6 +585,19 @@ function expectDestinationRefusal({ differences, reason }: DestinationCase) {
 }
 
 test.for(destinationCases)("judges $change as $reason", expectDestinationRefusal);
+
+/** Expect that a decision enables a push for its own web origin only. */
+function expectOriginBoundRoute() {
+  const routes = [approvedRoute];
+
+  const equal = hasRoute(routes, "PROJECT-a", approvedDestination, "https://git.example.invalid");
+
+  const moved = hasRoute(routes, "PROJECT-a", approvedDestination, "https://git.other.invalid");
+
+  expect([equal, moved]).toEqual([true, false]);
+}
+
+test("enables a push for the web origin of its decision only", expectOriginBoundRoute);
 
 /** Expect encoded path segments below a web origin that keeps its port. */
 function expectEncodedAddress() {

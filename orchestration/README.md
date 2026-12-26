@@ -237,7 +237,9 @@ one whose outcome is open. The trusted caller supplies the
 [store](../state/postgres-host-operations.ts), the adapter, the confirmation
 of both repositories and the current authority checks. The repositories are
 confirmed right before each request, and also before an observation. A refused
-confirmation ends the call before that step.
+confirmation ends the call before that step. Its cause is returned only to a
+caller who may still read both repositories. Any other caller gets `forbidden`,
+and the audit then holds that one entry for the call.
 
 Read access to the source and the destination is checked before the lookup, in
 the transaction that permits a request, and before an outcome is returned.
@@ -272,12 +274,15 @@ not match the write, stays `uncertain` and sends nothing. A refused repeat stays
 `uncertain`, because the refusal says nothing about the first request. An existing
 effect can be attributed without a valid approval. Access, the policy and the
 expiry are checked in the transaction that permits a request. A change after that
-commit can miss a request that leaves within ten seconds.
+commit can miss a request that leaves within ten seconds. An adapter that asks the
+host anything before its write, as a push does, checks all of them once more
+directly before the write. If one has ended, it sends nothing.
 
 A sender can stop between its mark and its request. Two rules keep a late request
 from causing a second effect. Each request carries the number of its attempt, and
 the host refuses every attempt that it has reported as absent. A sender that needs
-ten seconds or more from the start of its mark sends nothing. That time is also
+ten seconds or more from the start of its mark sends nothing. A write behind the
+second check must start within 30 seconds of that mark. This longer time is
 subtracted from the period in which a repeat is allowed.
 
 The [attempt trail](../state/postgres-host-attempts.ts) records each decision about
@@ -304,6 +309,11 @@ An adapter must guarantee the following:
   and `principalId` name the only kind of write, API address and account that it
   uses. A write that names another one of these is refused with `approval` before
   anything is stored.
+- `prepare` is optional and does slow work on this machine before a request. It
+  runs before the repositories are confirmed and before the mark, so it does not
+  use up the time limits. It asks no host and never fails. `dispatch` reports what
+  went wrong. The adapter of a [publication](../workspace/README.md#publishing-a-branch)
+  copies the accepted commit here.
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
@@ -336,9 +346,29 @@ copy `installation` and `settings` from the approved destination, so comparing t
 with the intent proves nothing there. `recallBinding` compares the registration
 at every request instead, and refuses another one or changed settings.
 
+One delivery sends its write once, whatever the answer was. A second use of the
+same delivery fails like an ended approval and keeps the first answer. Each write
+also gets a connection of its own, because Bun repeats a `PUT` by itself if the
+server closes a reused connection without an answer.
+
 `approval` does not say that nothing was sent: a request before it may have acted.
 A revoked approval needs a new request ID, which can then repeat the effect, so
 somebody has to check the target first.
+
+A recorded decision enables a route for one project, one repository and one
+account. The route of a [publication](publication.ts) also names the web origin of
+the server, because the token and the commits go there and not to the API address.
+If the configuration moves the installation to another web origin, a new push is
+refused as `disabled` until a decision names that origin.
+
+Check three conditions before you enable a route. The code does not enforce them:
+
+- The caller owns the run that a review or a comment names. The operation compares
+  the actor and the project, but not the owner of the run.
+- No process below the project can read the environment of Git, which holds the
+  token during a push. This covers every agent, hook and script of the project.
+- The owner accepts that the visibility of the target can change after it was read.
+  A text or a commit can then reach more readers than the approval names.
 
 ## Review requests
 
@@ -351,6 +381,11 @@ runs every check except the approval, writes nothing and reports the review and
 the present commits of both branches. It also needs read access to the source
 and the destination, and fails with `AccessDenied` without it.
 
+`text` in the preview is the exact title and body of an opening, or the exact new
+title or body of a change. Show it to the approver. A refused preview has it too.
+It leaves out the marker of the operation, and it is `null` for a change of the
+draft state.
+
 An opening names the source repository, branch and commit, the target branch and
 commit, the title, the body and the draft state. [The policy](../policies/review-request.ts)
 refuses it if a branch is not at its approved commit or if an open review
@@ -361,6 +396,13 @@ or one new body. It is allowed only if the account of the operation opened the
 review, the review is open, its target branch is the approved one and its
 version is unchanged. The version covers the title, the body, the draft state,
 whether the review is open, and both branches. A push does not change it.
+
+A title or a body with a [hidden character](../policies/visible-text.ts) is refused
+as `text`, because the approver could not see it. Hidden are control and format
+characters, private and unassigned ones, half of a surrogate pair, the line and
+paragraph separators of Unicode, and every character that Unicode ignores by
+default. This includes an emoji that is joined with U+200D or styled with a
+variation selector. A body can have line breaks and tabs, but a title cannot.
 
 `routes` lists the recorded decisions. Each one names one project, one
 installation, one repository and one account, and nothing in it is a wildcard. A
@@ -474,8 +516,10 @@ and the present readers. It needs read access to the destination and fails with
 The body names the run and the commit in its first line. The text follows in a
 fence, so a mention, a reference or HTML in it has no effect.
 [The policy](../policies/host-feedback.ts) refuses a text with a credential, a
-private path, a reference to an artifact, a hidden character, an HTML comment or a
-line that looks like a command. An address must lead to the destination.
+private path, a reference to an artifact, an HTML comment or a line that looks like a
+command. It also refuses the same hidden characters as in a
+[review request](#review-requests), here as `hidden`. An address must lead to the
+destination.
 
 These checks come right before the write:
 
@@ -508,8 +552,9 @@ The receipt says what is known about the comment:
 
 `observed` gives the ID and the address of a published comment, read again after the
 outcome. If that read fails, they come from the answer to this call. `null` means
-that the comment is not published, was not found or could not be read. `outdated` is
-`true` if the change no longer shows the line, and `null` if the host does not say.
+that the comment is not published, was not found or could not be read, or that a value
+of the host does not fit the receipt. `outdated` is `true` if the change no longer
+shows the line, and `null` if the host does not say.
 
 A denied call fails with `HostDenied` and returns no receipt, as for a
 [review request](#review-requests). Each receipt is recorded in
