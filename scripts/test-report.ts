@@ -300,6 +300,18 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "Orca client handoff switch clients during a Claude session (external tree)",
     "TESSERA_TEST_ORCA with the path of an installed Orca executable and TESSERA_TEST_CLAUDE with the path of an installed and logged-in Claude Code",
   ],
+  [
+    "lean-ctx exposes the pinned catalog and a foreground checkout shell",
+    "TESSERA_TEST_LEAN_CTX=1 and lean-ctx 3.12.25 installed at ~/.local/bin/lean-ctx",
+  ],
+  [
+    "lean-ctx rebuilds reads, symbols and caller indexes on one connection",
+    "TESSERA_TEST_LEAN_CTX=1 and lean-ctx 3.12.25 installed at ~/.local/bin/lean-ctx",
+  ],
+  [
+    "lean-ctx excludes private bytes from every research surface",
+    "TESSERA_TEST_LEAN_CTX=1 and lean-ctx 3.12.25 installed at ~/.local/bin/lean-ctx",
+  ],
 ]);
 
 /** Read the fields that show whether a test ran and which database it used. */

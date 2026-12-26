@@ -14,6 +14,7 @@
     "policies/**/*.ts",
     "runtime/**/*.ts",
     "state/**/*.ts",
+    "tools/**/*.ts",
     "workflows/**/*.ts",
     "workspace/**/*.ts"
   ]

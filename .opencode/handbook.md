@@ -407,23 +407,32 @@ cannot be confirmed, follow the fallback below.
 ### Project server
 
 The [project configuration](../opencode.jsonc) starts the
-[local launcher](lean-ctx.py) with Python 3.10+ on POSIX. Review both
-files before trusting a checkout. Start OpenCode at its root. Verify
-`~/.local/bin/lean-ctx` is the trusted 3.12.25 binary and `python3` and
-`git` resolve to trusted executables. Reconnect after changes. Check
-`opencode debug config` locally for the project command, then run
-`python3 -I -B .opencode/test_lean_ctx.py`. Never paste private settings.
-A global connection alone does not establish these boundaries.
+[local launcher](../tools/lean-ctx/server.ts) with the Bun version pinned in
+[package.json](../package.json). Review the configuration, launcher,
+[file policy](../tools/lean-ctx/policy.ts) and [snapshot code](../tools/lean-ctx/snapshot.ts)
+before trusting a checkout. Research requires macOS or Linux with
+`/proc/self/fd`. Verify that `bun` and `git` resolve to trusted executables
+and `~/.local/bin/lean-ctx` is the trusted 3.12.25 binary.
+
+Start OpenCode at the checkout root and reconnect the project server after
+changes. Check the command locally with `opencode debug config`. Never paste
+private settings. A global connection alone does not establish these
+boundaries. Run the [launcher tests](../tools/lean-ctx/server.test.ts)
+with the installed binary:
+
+```sh
+TESSERA_TEST_LEAN_CTX=1 bun run test tools/lean-ctx/server.test.ts
+```
 
 - Each research request gets a new `LEAN_CTX_WORKSPACE_FILE`, process,
   index and state directory. No other session's memory, jobs or archives
   are available. The only root is a temporary copy. Use checkout-relative
   paths. A missing file may have been filtered; verify exact evidence
   separately. Do not retry a blocked path with a different tool.
-- `MODULES`, `PUBLIC_FILES` and `admitted` define the corpus. It includes
+- `modules`, `publicFiles` and `admitted` define the corpus. It includes
   non-ignored tracked and untracked source, selected manifests
   and public docs. Hidden paths, private settings, credential files, links,
-  other projects and dependencies are excluded. No external dependency
+  `tools/`, other projects and dependencies are excluded. No external dependency
   is approved. Extending the corpus needs explicit approval and tests.
   Never store secrets in ordinary source files. File selection cannot
   recognize arbitrary sensitive content.

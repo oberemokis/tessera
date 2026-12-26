@@ -3,7 +3,7 @@
     "servers": {
       "lean-ctx": {
         "type": "local",
-        "command": ["python3", "-I", "-B", ".opencode/lean-ctx.py"],
+        "command": ["bun", "--no-env-file", "--no-install", "tools/lean-ctx/server.ts"],
         "codemode": false,
       },
     },
