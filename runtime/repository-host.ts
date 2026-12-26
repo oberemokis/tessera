@@ -595,8 +595,15 @@ type Connection = Access & {
   /** Supply the token, which only the function that builds a request may read. */
   readonly token: Redacted.Redacted<string>;
 
-  /** Limit the number of requests. Infinity means that the stage sets no limit. */
+  /** Limit the number of requests. Infinity means that neither the stage nor the work sets one. */
   readonly callLimit: number;
+
+  /** Report each admitted request to the work. */
+  readonly onCall:
+    /** The work counts its requests. */
+    | (() => void)
+    /** The work does not count them. */
+    | undefined;
 
   /** List the host name suffixes that a download may be redirected to. */
   readonly downloadHosts: readonly string[];
@@ -1147,7 +1154,7 @@ type Session = {
 
 /** Open the requests of one run, which share a single call limit. Only one of them may write. */
 function connect(connection: Connection): Session {
-  const { target, provider, environment, callLimit } = connection;
+  const { target, provider, environment, callLimit, onCall } = connection;
 
   const { instance } = target;
 
@@ -1182,6 +1189,8 @@ function connect(connection: Connection): Session {
 
     sent += 1;
 
+    onCall?.();
+
     return Result.succeed(undefined);
   }
 
@@ -1194,6 +1203,9 @@ function connect(connection: Connection): Session {
 
     // The right can end during such a wait too. A refusal sends nothing and counts no call.
     yield* confirmAccess();
+
+    // Reading the access facts takes time as well, so the process can have changed once more.
+    yield* Effect.fromResult(requireTransport(instance, environment, provider));
 
     yield* Effect.fromResult(claimCall());
   });
@@ -1559,6 +1571,12 @@ type Requirements = {
 
   /** List the host name suffixes that a download may be redirected to. */
   readonly downloadHosts: readonly string[];
+
+  /** Limit the requests of the run, including those of the verification. Omit it for no limit. */
+  readonly callLimit?: number;
+
+  /** Receive a report of every request directly before it is sent. */
+  readonly onCall?: () => void;
 };
 
 /** Supply the work of one run. A run that only verifies its target has work without requests. */
@@ -1704,6 +1722,11 @@ const verifyThenWrite = Effect.fn(function* <A>(
   return yield* Effect.fromResult(outcome);
 });
 
+/** Take the smaller limit of the stage and the work, so that neither one can raise the other. */
+function smallerCallLimit({ budget }: RepositoryCaller, { callLimit }: Requirements) {
+  return Math.min(budget?.limits.calls ?? Infinity, callLimit ?? Infinity);
+}
+
 /** Check a permitted target and its bound adapter, then run with the token of its installation. */
 const runWithTarget = Effect.fn(function* <A, E>(
   host: RepositoryHost,
@@ -1737,7 +1760,8 @@ const runWithTarget = Effect.fn(function* <A, E>(
       environment: host.environment,
       provider,
       token,
-      callLimit: caller.budget?.limits.calls ?? Infinity,
+      callLimit: smallerCallLimit(caller, requirements),
+      onCall: requirements.onCall,
       downloadHosts: requirements.downloadHosts,
     };
 
@@ -1937,6 +1961,23 @@ const openRecord = Effect.fn(function* (
 });
 
 /**
+ * Check without a request that the caller may still use a saved lookup. It compares the project,
+ * the current access and the configured target, as `confirmRepository` does before it contacts the
+ * host. It reads no secret and proves nothing about the present answers of the host.
+ * @param host Trusted configuration of the lookup.
+ * @param saved Untrusted form of a saved lookup.
+ * @param caller Identity, project and access of the caller.
+ * @returns Nothing, or the refusal that `confirmRepository` would give before its first request.
+ */
+export function confirmSavedAccess(
+  host: RepositoryHost,
+  saved: unknown,
+  caller: RepositoryCaller,
+): Effect.Effect<void, RepositoryRefusal> {
+  return Effect.asVoid(openRecord(host, saved, caller));
+}
+
+/**
  * Verify that a saved lookup still names the same target. It accepts no reference, so a new
  * remote, link or default cannot redirect the saved operation.
  * The caller loads the record from trusted storage. The project, addresses, repository, account and
@@ -1983,6 +2024,18 @@ export type RepositoryRead<A> = {
    * The loopback is accepted only for a controlled adapter.
    */
   readonly downloadHosts: readonly string[];
+
+  /**
+   * Limit the requests of the verification and the work together. The budget of the caller still
+   * applies, and the smaller limit counts. Omit it to use that budget alone.
+   */
+  readonly callLimit?: number;
+
+  /**
+   * Receive a report of every request directly before it is sent, including both requests of a
+   * download. It lets the caller count the requests of an operation that fails.
+   */
+  readonly onCall?: () => void;
 
   /** Read the evidence. A refusal that the work does not handle ends the whole operation. */
   readonly read: (verified: VerifiedRead) => Effect.Effect<A, ReadRefusal>;

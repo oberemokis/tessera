@@ -1283,7 +1283,17 @@ it.effect(
 
         expectEqual([jobExcerpt(late.value), logRequests(servers)], [unread("unavailable"), 1]);
 
-        expectEqual(listCoverage(late.value), Array(8).fill("complete"));
+        // The three lists of discussions end after 40 seconds, and every other list stays complete.
+        expectEqual(listCoverage(late.value), [
+          "complete",
+          "unavailable",
+          "unavailable",
+          "unavailable",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+        ]);
       },
     ),
   ),

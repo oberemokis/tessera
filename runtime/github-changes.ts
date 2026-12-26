@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { ReadableStream } from "node:stream/web";
 import { isDeepStrictEqual } from "node:util";
 import { Effect, Schema as S } from "effect";
@@ -20,9 +21,12 @@ import {
   type Review,
   type RunAttempt,
   type RunPart,
+  type SiblingChange,
   type ThreadPart,
   type ThreadPosition,
+  type WorkflowBlob,
 } from "./change-inspection.ts";
+import { citedDigest } from "./cited-digest.ts";
 import { excerptOf, type ExcerptLimits } from "./log-excerpt.ts";
 import {
   HostId,
@@ -31,6 +35,7 @@ import {
   type RepositoryQuery,
   type VerifiedRead,
 } from "./repository-host.ts";
+import type { Written } from "./text-limits.ts";
 
 /** Supply text containing at least one character other than whitespace. */
 const text = S.String.check(S.isPattern(/\S/u));
@@ -55,6 +60,9 @@ const Identified = S.Struct({
   id: HostId,
 });
 
+/** Decode the repository behind a path. */
+const decodeRepository = S.decodeUnknownEffect(Identified);
+
 /** Receive an account that wrote something. */
 const User = S.Struct({
   /** Receive the identifier, which survives a renamed login. */
@@ -73,6 +81,9 @@ const NamedCommit = S.Struct({
 /** Decode the state of a pull request. */
 const decodePull = S.decodeUnknownEffect(
   S.Struct({
+    /** Receive the time at which the pull request was opened. */
+    created_at: HostTime,
+
     /** Receive the time of the last change of the pull request or its discussion. */
     updated_at: HostTime,
 
@@ -89,12 +100,21 @@ const decodePull = S.decodeUnknownEffect(
 
       /** Receive the source repository. GitHub reports null for a deleted fork, which is refused. */
       repo: Identified,
+
+      /** Receive the owner and the branch, by which GitHub searches the pull requests. */
+      label: S.optionalKey(S.NullOr(text)),
+
+      /** Receive the name of the source branch. */
+      ref: S.optionalKey(S.NullOr(text)),
     }),
 
     /** Receive the side that would accept the commits. */
     base: S.Struct({
       /** Receive the name of the target branch. The branch itself supplies its newest commit. */
       ref: text,
+
+      /** Receive the target repository, which another one can replace behind the same path. */
+      repo: Identified,
 
       /**
        * Receive the target commit that GitHub compares the files with. It can be older than the
@@ -287,6 +307,14 @@ const decodeChecks = S.decodeUnknownEffect(
   }),
 );
 
+/** Receive the account that created a status. */
+const StatusCreator = S.Struct({
+  ...Identified.fields,
+
+  /** Receive the present login if GitHub names one. */
+  login: S.optionalKey(S.String),
+});
+
 /** Receive one commit status. */
 const StatusEntry = S.Struct({
   /** Receive the identifier of the status. */
@@ -308,11 +336,33 @@ const StatusEntry = S.Struct({
   ]),
 
   /** Receive the account that created the status, or null for a deleted account. */
-  creator: S.NullOr(Identified),
+  creator: S.NullOr(StatusCreator),
 
   /** Receive the time of creation. */
   created_at: HostTime,
 });
+
+/** Name the account with which the workflows of every repository write statuses. */
+const actionsLogin = "github-actions[bot]";
+
+/** Mark a status whose creator several producers share. Another login proves nothing. */
+function creatorMark({ creator }: typeof StatusEntry.Type): Pick<CommitStatus, "sharedCreator"> {
+  return creator?.login === actionsLogin
+    ? {
+        sharedCreator: true,
+      }
+    : {};
+}
+
+/** Select what the digest of a status covers. A renamed account leaves the status as it is. */
+function citedStatus({ creator, ...entry }: typeof StatusEntry.Type) {
+  return {
+    ...entry,
+    creator: creator && {
+      id: creator.id,
+    },
+  };
+}
 
 /** Decode one page of statuses. */
 const decodeStatuses = S.decodeUnknownEffect(S.Array(StatusEntry));
@@ -342,6 +392,15 @@ const RunEntry = S.Struct({
 
   /** Receive the suite that contains the check runs of every attempt. */
   check_suite_id: S.optionalKey(HostId),
+
+  /** Receive the time at which GitHub created the run. A later attempt keeps it. */
+  created_at: S.optionalKey(S.NullOr(HostTime)),
+
+  /** Receive the branch that the run was started for. */
+  head_branch: S.optionalKey(S.NullOr(text)),
+
+  /** Receive the repository that holds this branch. */
+  head_repository: S.optionalKey(S.NullOr(Identified)),
 });
 
 /** Decode one page of workflow runs. */
@@ -389,6 +448,58 @@ const decodeJobs = S.decodeUnknownEffect(
     jobs: S.Array(JobEntry),
   }),
 );
+
+/** Receive one entry of a directory. */
+const DirectoryEntry = S.Struct({
+  /** Receive the kind of the entry, such as `file` or `dir`. */
+  type: S.String,
+
+  /** Receive the path from the root of the repository. */
+  path: text,
+
+  /** Receive the identifier of the content. */
+  sha: Revision,
+});
+
+/** Name the number of entries at which GitHub cuts a directory off without a notice. */
+const directoryLimit = 1000;
+
+/** Accept only a directory that GitHub cannot have cut off. */
+function isWholeDirectory(entries: readonly (typeof DirectoryEntry.Type)[]) {
+  return entries.length < directoryLimit;
+}
+
+/** Decode a directory. A longer one is refused, because a missing file would look absent. */
+const decodeDirectory = S.decodeUnknownEffect(
+  S.Array(DirectoryEntry).check(S.makeFilter(isWholeDirectory)),
+);
+
+/** Receive one event of a pull request. */
+const EventEntry = S.Struct({
+  /** Receive the kind of the event. */
+  event: S.String,
+
+  /** Receive the time of the event. */
+  created_at: HostTime,
+});
+
+/** Decode one page of events. */
+const decodeEvents = S.decodeUnknownEffect(S.Array(EventEntry));
+
+/** Receive one pull request of a source branch. */
+const SiblingEntry = S.Struct({
+  /** Receive the number of the pull request. */
+  number: position,
+
+  /** Receive the side with the proposed commits. */
+  head: NamedCommit,
+
+  /** Receive the time at which it was closed or merged, or null while it is open. */
+  closed_at: S.NullOr(HostTime),
+});
+
+/** Decode one page of pull requests. */
+const decodeSiblings = S.decodeUnknownEffect(S.Array(SiblingEntry));
 
 /** Receive a value that GitHub can leave out. */
 type Reported<T> =
@@ -439,6 +550,20 @@ function cite(origin: Origin, { kind, id, revision, entry }: CitedEntry): Citati
     id,
     revision,
     digest: jsonDigest(entry),
+  };
+}
+
+/** Supply what a citation says about one item with a text that someone wrote. */
+type CitedText = CitedEntry & {
+  /** Supply the decoded fields, including the original text. */
+  readonly entry: Written;
+};
+
+/** Point to one item with a text. The key enters the digest only if the text hides a credential. */
+function citeText(origin: Origin, cited: CitedText, key: Uint8Array): Citation {
+  return {
+    ...cite(origin, cited),
+    digest: citedDigest(cited.entry, cited.entry.body, key),
   };
 }
 
@@ -502,14 +627,20 @@ const decisions: Readonly<Record<(typeof ReviewEntry.Type)["state"], Review["dec
 };
 
 /** Translate one review. The citation names the reviewed commit. */
-function toReview(origin: Origin, entry: typeof ReviewEntry.Type): Omit<Review, "stale"> {
+function toReview(
+  origin: Origin,
+  entry: typeof ReviewEntry.Type,
+  key: Uint8Array,
+): Omit<Review, "stale"> {
+  const cited: CitedText = {
+    kind: "review",
+    id: String(entry.id),
+    revision: entry.commit_id,
+    entry,
+  };
+
   return {
-    citation: cite(origin, {
-      kind: "review",
-      id: String(entry.id),
-      revision: entry.commit_id,
-      entry,
-    }),
+    citation: citeText(origin, cited, key),
     author: accountOf(entry.user),
     decision: decisions[entry.state],
     submittedAt: timeOf(entry.submitted_at),
@@ -533,14 +664,16 @@ function contentOf({
 }
 
 /** Translate one comment of the general conversation, which concerns no commit. */
-function toComment(origin: Origin, entry: typeof CommentEntry.Type): Comment {
+function toComment(origin: Origin, entry: typeof CommentEntry.Type, key: Uint8Array): Comment {
+  const cited: CitedText = {
+    kind: "comment",
+    id: String(entry.id),
+    revision: null,
+    entry,
+  };
+
   return {
-    citation: cite(origin, {
-      kind: "comment",
-      id: String(entry.id),
-      revision: null,
-      entry,
-    }),
+    citation: citeText(origin, cited, key),
     ...contentOf(entry),
   };
 }
@@ -578,16 +711,18 @@ function positionOf(entry: typeof ThreadEntry.Type): ThreadPosition {
 }
 
 /** Translate one comment on the changed files together with its place in a discussion. */
-function toThreadPart(origin: Origin, entry: typeof ThreadEntry.Type): ThreadPart {
+function toThreadPart(origin: Origin, entry: typeof ThreadEntry.Type, key: Uint8Array): ThreadPart {
   const { in_reply_to_id: replyTo } = entry;
 
+  const cited: CitedText = {
+    kind: "threadComment",
+    id: String(entry.id),
+    revision: entry.commit_id,
+    entry,
+  };
+
   return {
-    citation: cite(origin, {
-      kind: "threadComment",
-      id: String(entry.id),
-      revision: entry.commit_id,
-      entry,
-    }),
+    citation: citeText(origin, cited, key),
     ...contentOf(entry),
     position: positionOf(entry),
     replyTo: replyTo ? String(replyTo) : null,
@@ -661,24 +796,106 @@ function toCheck(origin: Origin, entry: typeof CheckEntry.Type): CheckPart {
 /** List the events whose runs test the commit that GitHub lists them under. */
 const directEvents = new Set(["push", "merge_group", "workflow_dispatch", "schedule"]);
 
-/** Translate the newest attempt of one workflow run together with its suite. */
+/** Receive what GitHub reports about the origin of a run. */
+type RunSource = {
+  /** Receive the time at which GitHub created the run. */
+  readonly created: Reported<string>;
+
+  /** Receive the branch that the run was started for. */
+  readonly branch: Reported<string>;
+
+  /** Receive the repository that holds this branch. */
+  readonly repository: Reported<typeof Identified.Type>;
+};
+
+/** Translate where a run comes from. A field that GitHub leaves out or empty stays absent. */
+function sourceOf({
+  created,
+  branch,
+  repository,
+}: RunSource): Pick<RunPart, "createdAt" | "headBranch" | "headRepositoryId"> {
+  return {
+    ...(created
+      ? {
+          createdAt: Date.parse(created),
+        }
+      : {}),
+    ...(branch
+      ? {
+          headBranch: branch,
+        }
+      : {}),
+    ...(repository
+      ? {
+          headRepositoryId: String(repository.id),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Translate the newest attempt of one workflow run together with its suite. The citation leaves the
+ * origin of the run out, so that its digest stays comparable with that of an earlier record.
+ */
 function toRun(origin: Origin, entry: typeof RunEntry.Type): RunPart {
-  const { check_suite_id: suite } = entry;
+  const { created_at: created, head_branch: branch, head_repository: repository, ...cited } = entry;
+
+  const { check_suite_id: suite } = cited;
 
   return {
     citation: cite(origin, {
       kind: "run",
-      id: String(entry.id),
-      revision: entry.head_sha,
-      entry,
+      id: String(cited.id),
+      revision: cited.head_sha,
+      entry: cited,
     }),
-    workflowPath: entry.path,
-    event: entry.event,
-    sha: entry.head_sha,
-    attempt: entry.run_attempt,
-    ...outcomeOf(entry),
+    workflowPath: cited.path,
+    event: cited.event,
+    sha: cited.head_sha,
+    attempt: cited.run_attempt,
+    ...outcomeOf(cited),
     suiteId: suite ? String(suite) : null,
-    testsListedCommit: directEvents.has(entry.event),
+    testsListedCommit: directEvents.has(cited.event),
+    ...sourceOf({
+      created,
+      branch,
+      repository,
+    }),
+  };
+}
+
+/** Detect an entry with a content of its own. A subdirectory runs no workflow. */
+function isFile({ type }: typeof DirectoryEntry.Type) {
+  return type === "file";
+}
+
+/** Translate one file of the directory of the workflow files. */
+function toWorkflowBlob({ path, sha }: typeof DirectoryEntry.Type): WorkflowBlob {
+  return {
+    path,
+    blob: sha,
+  };
+}
+
+/** List the events after which a pull request has another target branch. */
+const retargetEvents = new Set(["base_ref_changed", "automatic_base_change_succeeded"]);
+
+/** Detect an event that replaced the target branch. A push to the same branch is none. */
+function isRetarget({ event }: typeof EventEntry.Type) {
+  return retargetEvents.has(event);
+}
+
+/** Read the time of an event in milliseconds since the Unix epoch. */
+function eventTimeOf({ created_at: createdAt }: typeof EventEntry.Type) {
+  return Date.parse(createdAt);
+}
+
+/** Translate one pull request of a source branch. */
+function toSibling({ number, head, closed_at: closedAt }: typeof SiblingEntry.Type): SiblingChange {
+  return {
+    number,
+    head: head.sha,
+    closedAt: timeOf(closedAt),
   };
 }
 
@@ -800,8 +1017,18 @@ function hasParents({ parents }: typeof ParentedCommit.Type, expected: readonly 
   return isDeepStrictEqual(parents.map(shaOf), expected);
 }
 
-/** Read the commits that a pull request consists of. */
+/** Read the repository of the target and the commits that a pull request consists of. */
 function candidateReads(read: ReadAnswer) {
+  /** Read the identifier of the repository that the path of the target leads to now. */
+  const repository = Effect.fn(function* (source: VerifiedRead) {
+    const { content } = yield* read(source, {
+      segments: [],
+      decode: decodeRepository,
+    });
+
+    return String(content.id);
+  });
+
   /** Name the prepared merge, or null if there is none, it is another one or it is unreadable. */
   const preparedMerge = Effect.fn(function* (
     source: VerifiedRead,
@@ -846,7 +1073,7 @@ function candidateReads(read: ReadAnswer) {
     const mergeSha = yield* preparedMerge(source, pull.merge_commit_sha, [targetTip, head]);
 
     const state: ChangeState = {
-      targetRepositoryId: source.binding.repositoryId,
+      targetRepositoryId: String(pull.base.repo.id),
       sourceRepositoryId: String(pull.head.repo.id),
       head,
       targetBranch: pull.base.ref,
@@ -855,6 +1082,9 @@ function candidateReads(read: ReadAnswer) {
       listedTarget: pull.base.sha,
       changedFiles: pull.changed_files,
       updatedAt: Date.parse(pull.updated_at),
+      openedAt: Date.parse(pull.created_at),
+      sourceLabel: pull.head.label ?? null,
+      sourceBranch: pull.head.ref ?? null,
     };
 
     return state;
@@ -881,13 +1111,32 @@ function candidateReads(read: ReadAnswer) {
   });
 
   return {
+    repository,
     change,
     comparisonBase,
   };
 }
 
-/** Read the files and the discussions of a pull request. None of these lists reports a count. */
-function discussionReads(read: ReadAnswer) {
+/**
+ * Read the files and the discussions of a pull request. None of these lists reports a count. The
+ * key enters the digest of every text that hides a credential.
+ */
+function discussionReads(read: ReadAnswer, digestKey: Uint8Array) {
+  /** Translate one review with the key of this reader. */
+  function translateReview(origin: Origin, entry: typeof ReviewEntry.Type) {
+    return toReview(origin, entry, digestKey);
+  }
+
+  /** Translate one comment on the changed files with the key of this reader. */
+  function translateThreadPart(origin: Origin, entry: typeof ThreadEntry.Type) {
+    return toThreadPart(origin, entry, digestKey);
+  }
+
+  /** Translate one comment of the general conversation with the key of this reader. */
+  function translateComment(origin: Origin, entry: typeof CommentEntry.Type) {
+    return toComment(origin, entry, digestKey);
+  }
+
   /** Read one page of changed files. A list that reaches the limit of GitHub can lack files. */
   const files = Effect.fn(function* (source: VerifiedRead, number: number, page: number) {
     const { content: entries, more } = yield* read(source, {
@@ -922,7 +1171,7 @@ function discussionReads(read: ReadAnswer) {
         more,
         total: null,
       },
-      toReview,
+      translateReview,
     );
   });
 
@@ -941,7 +1190,7 @@ function discussionReads(read: ReadAnswer) {
         more,
         total: null,
       },
-      toThreadPart,
+      translateThreadPart,
     );
   });
 
@@ -960,7 +1209,7 @@ function discussionReads(read: ReadAnswer) {
         more,
         total: null,
       },
-      toComment,
+      translateComment,
     );
   });
 
@@ -1013,13 +1262,14 @@ function workReads(read: ReadAnswer) {
           kind: "status",
           id: String(entry.id),
           revision: sha,
-          entry,
+          entry: citedStatus(entry),
         }),
         context: entry.context,
         creatorId: idOf(entry.creator),
         sha,
         state: entry.state,
         createdAt: Date.parse(entry.created_at),
+        ...creatorMark(entry),
       };
     }
 
@@ -1087,6 +1337,68 @@ function workReads(read: ReadAnswer) {
   };
 }
 
+/** Read what ties a workflow run to a pull request and to the target of the pull request. */
+function originReads(read: ReadAnswer) {
+  /** Read the files directly in the directory of the workflow files, all with one request. */
+  const workflowFiles = Effect.fn(function* (source: VerifiedRead, commit: string) {
+    const { content: entries } = yield* read(source, {
+      segments: ["contents", ".github", "workflows"],
+      query: {
+        ref: commit,
+      },
+      decode: decodeDirectory,
+    });
+
+    return entries.filter(isFile).map(toWorkflowBlob);
+  });
+
+  /** Read one page of events and keep the times at which the target branch was replaced. */
+  const retargets = Effect.fn(function* (source: VerifiedRead, number: number, page: number) {
+    const { content: entries, more } = yield* read(source, {
+      segments: ["issues", String(number), "events"],
+      query: pageQuery(page),
+      decode: decodeEvents,
+    });
+
+    const times: Page<number> = {
+      items: entries.filter(isRetarget).map(eventTimeOf),
+      more,
+      total: null,
+    };
+
+    return times;
+  });
+
+  /** Read one page of the open and closed pull requests of a source branch. */
+  const sameSource = Effect.fn(function* (source: VerifiedRead, label: string, page: number) {
+    const { content: entries, more } = yield* read(source, {
+      segments: ["pulls"],
+      query: {
+        ...pageQuery(page),
+        head: label,
+
+        // GitHub lists only the open pull requests by default.
+        state: "all",
+      },
+      decode: decodeSiblings,
+    });
+
+    const siblings: Page<SiblingChange> = {
+      items: entries.map(toSibling),
+      more,
+      total: null,
+    };
+
+    return siblings;
+  });
+
+  return {
+    workflowFiles,
+    retargets,
+    sameSource,
+  };
+}
+
 /** Limit one log to 200 lines and 16 KiB, taken from its first 10 MiB. */
 const excerptLimits: ExcerptLimits = {
   marker: "##[error]",
@@ -1105,14 +1417,34 @@ function readJobLog({ api, path }: VerifiedRead, jobId: string) {
   return api.download(["repos", ...path, "actions", "jobs", jobId, "logs"], readExcerpt);
 }
 
+/** Size the key of a reader in bytes, as large as the digest that it protects. */
+const digestKeyBytes = 32;
+
+/** Configure what a reader of pull requests does not take from GitHub. */
+export type GithubChangesOptions = {
+  /**
+   * Optionally supply the secret key for the digest of every text that hides a credential. Digests
+   * of such a text are comparable only under the same key. Without it each reader has a random one.
+   */
+  readonly digestKey?: Uint8Array;
+};
+
 /**
- * Read pull requests and their checks from GitHub or GitHub Enterprise Server. It reads the pull
- * request with its files, reviews and comments, the comparison with the target branch, and the
- * check runs, statuses, workflow runs and jobs of a commit. Of a job log it returns only a redacted
- * excerpt. An answer that is missing or has another form fails with a typed refusal, which the
- * inspection records as coverage. It never sends a request that changes something.
+ * Read pull requests and their checks from GitHub or GitHub Enterprise Server. It reads the
+ * identity of the repository, the pull request with its files, reviews and comments, the comparison
+ * with the target branch, and the check runs, statuses, workflow runs, jobs and workflow files of a
+ * commit. It also reads the times at which the target branch was replaced and the other pull
+ * requests of the source branch. Of a job log it returns only a redacted excerpt. An answer that is
+ * missing or has another form fails with a typed refusal, which the inspection records as missing
+ * evidence. It never sends a request that changes something.
+ * @param instance Installation that a failure names.
+ * @param options Key for the digests of texts that hide a credential.
+ * @returns The translation of GitHub for an inspection.
  */
-export function githubChanges(instance: RepositoryInstance): ChangeReader {
+export function githubChanges(
+  instance: RepositoryInstance,
+  { digestKey = randomBytes(digestKeyBytes) }: GithubChangesOptions = {},
+): ChangeReader {
   /** Drop the decoding error, which can quote the body. */
   function invalidReport() {
     return repositoryFailure(instance, "InvalidReport");
@@ -1145,8 +1477,9 @@ export function githubChanges(instance: RepositoryInstance): ChangeReader {
     provider: "github",
     logHosts: [".blob.core.windows.net"],
     ...candidateReads(read),
-    ...discussionReads(read),
+    ...discussionReads(read, digestKey),
     ...workReads(read),
+    ...originReads(read),
     excerpt: readJobLog,
   };
 }

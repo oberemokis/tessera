@@ -1,8 +1,21 @@
 import type { ReadableStream } from "node:stream/web";
 import { isDeepStrictEqual } from "node:util";
-import { Clock, Effect, Result, Schema as S } from "effect";
+import { Clock, Effect, Option, Result, Schema as S } from "effect";
 import { ReferenceRejected, type RepositoryReference } from "../core/repository.ts";
 import { Revision } from "../evaluation/change-gate.ts";
+import { readSameChange, readSameRepository } from "./change-identity.ts";
+import {
+  failedExtent,
+  isIncomplete,
+  joinSections,
+  limited,
+  recordFailure,
+  replaceItems,
+  truncate,
+  unanswered,
+  whole,
+  type Extent,
+} from "./coverage.ts";
 import { redactCredentials } from "./log-excerpt.ts";
 import {
   readWithLookup,
@@ -15,6 +28,9 @@ import {
   type RepositoryRefusal,
   type VerifiedRead,
 } from "./repository-host.ts";
+import { readOrigin } from "./run-origin.ts";
+import { limitTexts, totalTextLimit, type Written } from "./text-limits.ts";
+import { readWorkflowFiles } from "./workflow-files.ts";
 
 /** Supply text containing at least one character other than whitespace. */
 const text = S.String.check(S.isPattern(/\S/u));
@@ -443,6 +459,12 @@ export const CommitStatus = S.Struct({
 
   /** Record the time of creation in milliseconds since the Unix epoch. The newest status counts. */
   createdAt: count,
+
+  /**
+   * State that several producers write statuses with this account, so the creator does not name one
+   * of them. Omit it when the host shows no such sharing, which proves no single producer.
+   */
+  sharedCreator: S.optionalKey(S.Literal(true)),
 });
 
 /** Receive one commit status. */
@@ -470,6 +492,18 @@ export const Run = S.Struct({
 
   /** Record the conclusion of that attempt, or null before it completed. */
   conclusion: S.NullOr(Conclusion),
+
+  /**
+   * Record the creation of the run in milliseconds since the Unix epoch. A later attempt keeps it.
+   * Omit it when the host names none.
+   */
+  createdAt: S.optionalKey(count),
+
+  /** Name the branch that the run was started for. Omit it when the host names none. */
+  headBranch: S.optionalKey(text),
+
+  /** Identify the repository that holds this branch. Omit it when the host names none. */
+  headRepositoryId: S.optionalKey(text),
 });
 
 /** Receive one workflow run. */
@@ -520,6 +554,45 @@ export const Job = S.Struct({
 /** Receive one job. */
 export type Job = typeof Job.Type;
 
+/** Record the content of one workflow file at one commit of the candidate. */
+export const WorkflowFile = S.Struct({
+  /** Supply the path of the workflow file. */
+  path: text,
+
+  /** Record the commit that the file was read at. */
+  commit: Revision,
+
+  /** Identify the content of the file, or null when the commit does not contain the file. */
+  blob: S.NullOr(Revision),
+});
+
+/** Receive the content of one workflow file at one commit. */
+export type WorkflowFile = typeof WorkflowFile.Type;
+
+/** Record what ties a workflow run to one change and to its present target. */
+export const ChangeOrigin = S.Struct({
+  /** Supply the number of the change in the target repository. */
+  change: position,
+
+  /** Name the branch of the proposed commits in the source repository. */
+  headBranch: text,
+
+  /** Record the time at which the change was opened, in milliseconds since the Unix epoch. */
+  openedAt: count,
+
+  /**
+   * Record the last change of the target branch in milliseconds since the Unix epoch, or null when
+   * the target never changed.
+   */
+  retargetedAt: S.NullOr(count),
+
+  /** List the numbers of the other changes that have the same head. */
+  otherChanges: S.Array(position),
+});
+
+/** Receive what ties a workflow run to one change. */
+export type ChangeOrigin = typeof ChangeOrigin.Type;
+
 /** Record the evidence about one change or revision at one time, for any provider. */
 export const ChangeInspection = S.Struct({
   /** Select version 1 of this record. */
@@ -554,6 +627,21 @@ export const ChangeInspection = S.Struct({
 
   /** Record the jobs of every attempt. */
   jobs: sectionOf(Job),
+
+  /**
+   * Record the workflow files at the commits of the candidate. Without this part nobody compared
+   * the file that ran with the one at the target tip.
+   */
+  workflows: S.optionalKey(sectionOf(WorkflowFile)),
+
+  /** Record what ties a run to the change. Omit it for a revision and when it is unknown. */
+  origin: S.optionalKey(ChangeOrigin),
+
+  /**
+   * Record the time directly before the second look at the candidate, in milliseconds since the Unix
+   * epoch. Nothing that happened later was compared.
+   */
+  comparedAt: S.optionalKey(count),
 });
 
 /** Receive the evidence about one change or revision. */
@@ -610,6 +698,48 @@ export type ChangeState = Omit<Candidate, "comparisonBase"> & {
    * Unix epoch. It also moves with a push, so a head that moved and returned leaves a trace.
    */
   readonly updatedAt: number;
+
+  /** Receive the time at which the change was opened, in milliseconds since the Unix epoch. */
+  readonly openedAt: number;
+
+  /** Receive the label by which the host finds the changes of the same source branch. */
+  readonly sourceLabel:
+    /** The host names this label. */
+    | string
+    /** The host names no label. */
+    | null;
+
+  /** Receive the name of the branch with the proposed commits. */
+  readonly sourceBranch:
+    /** The host names this branch. */
+    | string
+    /** The host names no branch. */
+    | null;
+};
+
+/** Receive one file of the directory that holds the workflow files. */
+export type WorkflowBlob = {
+  /** Receive the path of the file. */
+  readonly path: string;
+
+  /** Receive the identifier of its content. */
+  readonly blob: string;
+};
+
+/** Receive one change of a source branch, which can be the inspected one. */
+export type SiblingChange = {
+  /** Receive the number of the change. */
+  readonly number: number;
+
+  /** Receive its newest commit. */
+  readonly head: string;
+
+  /** Receive the time at which it was closed, in milliseconds since the Unix epoch. */
+  readonly closedAt:
+    /** The change was closed or merged at this time. */
+    | number
+    /** The change is open. */
+    | null;
 };
 
 /** Receive one comment on the changed files before the comments are joined to discussions. */
@@ -665,7 +795,13 @@ export type ChangeReader = {
   /** List the host name suffixes that serve job logs, each with its leading dot. */
   readonly logHosts: readonly string[];
 
-  /** Read the present state of a change by its number. */
+  /** Read the identifier of the repository that the path of the target leads to now. */
+  readonly repository: (source: VerifiedRead) => Effect.Effect<string, ReadRefusal>;
+
+  /**
+   * Read the present state of a change by its number. Both repositories in it come from the answer
+   * of the host and not from the verified target, so that the inspection can compare them.
+   */
   readonly change: (
     source: VerifiedRead,
     number: number,
@@ -701,6 +837,24 @@ export type ChangeReader = {
 
   /** Read the jobs of one attempt, without their logs. */
   readonly jobs: ReadPage<RunAttempt, Job>;
+
+  /**
+   * Read every file directly in the directory of the workflow files at a commit. A directory that
+   * the host can have cut off is a failure.
+   */
+  readonly workflowFiles: (
+    source: VerifiedRead,
+    commit: string,
+  ) => Effect.Effect<readonly WorkflowBlob[], ReadRefusal>;
+
+  /**
+   * Read the times at which the target branch of a change number was replaced, in milliseconds since
+   * the Unix epoch. A page without such a time can be followed by one that has it.
+   */
+  readonly retargets: ReadPage<number, number>;
+
+  /** Read every open or closed change of a source branch by the label of that branch. */
+  readonly sameSource: ReadPage<string, SiblingChange>;
 
   /** Read the relevant part of a job's log by the identifier of the job. */
   readonly excerpt: (source: VerifiedRead, jobId: string) => Effect.Effect<Excerpt, ReadRefusal>;
@@ -758,29 +912,10 @@ function checkRequest({
   return Result.succeed(undefined);
 }
 
-/** Describe how much of a part was read, without its items. */
-type Extent = Omit<Section<unknown>, "items">;
-
-/** Describe a part that a limit of this inspection ended. */
-const limited: Extent = {
-  coverage: "truncated",
-  reason: "limit",
-};
-
 /** Describe a part whose items do not match the count of the host. */
 const miscounted: Extent = {
   coverage: "truncated",
   reason: "count",
-};
-
-/** Describe a part that was read completely. */
-const whole: Extent = {
-  coverage: "complete",
-};
-
-/** Describe a part without a usable answer and without a known reason. */
-const unanswered: Extent = {
-  coverage: "unavailable",
 };
 
 /** Replace a part whose items could belong to two states. */
@@ -789,69 +924,6 @@ const discarded: Section<never> = {
   reason: "changed",
   items: [],
 };
-
-/** Translate the failures that have a reason of their own. Any other one is unanswered. */
-const failedExtents = new Map<RepositoryFailure["reason"], Extent>([
-  [
-    "Refused",
-    {
-      coverage: "forbidden",
-      reason: "refused",
-    },
-  ],
-  [
-    "RateLimited",
-    {
-      coverage: "unavailable",
-      reason: "rateLimited",
-    },
-  ],
-  [
-    "InvalidReport",
-    {
-      coverage: "unavailable",
-      reason: "invalid",
-    },
-  ],
-  ["Exhausted", limited],
-]);
-
-/** Translate the failure of a read into the extent of a part without items. */
-function failedExtent({ reason }: RepositoryFailure) {
-  return failedExtents.get(reason) ?? unanswered;
-}
-
-/** Keep the reason of an extent, but state that some items were read. */
-function truncate(extent: Extent): Extent {
-  return {
-    ...extent,
-    coverage: "truncated",
-  };
-}
-
-/**
- * Return a failure of the host as a value, so that it can become coverage. A withdrawn access and
- * an unsafe connection stay failures, because no later read is permitted either.
- */
-function recordFailure<A>(
-  read: Effect.Effect<A, ReadRefusal>,
-): Effect.Effect<Result.Result<A, RepositoryFailure>, ReadRefusal> {
-  /** Keep the answer. */
-  function accept(answer: A): Result.Result<A, RepositoryFailure> {
-    return Result.succeed(answer);
-  }
-
-  /** Record every failure except an unsafe connection. */
-  function record(
-    failure: RepositoryFailure,
-  ): Effect.Effect<Result.Result<A, RepositoryFailure>, RepositoryFailure> {
-    return failure.reason === "UnsafeTransport"
-      ? Effect.fail(failure)
-      : Effect.succeed(Result.fail(failure));
-  }
-
-  return read.pipe(Effect.map(accept), Effect.catchTag("RepositoryFailure", record));
-}
 
 /**
  * Read a single value whose absence the record permits.
@@ -1074,47 +1146,6 @@ const readList = Effect.fn(function* <Subject, T extends Evidence>(
   return finish(limited);
 });
 
-/** Select the items of a part. */
-function itemsOf<T>({ items }: Section<T>) {
-  return items;
-}
-
-/** List the items of several parts in order. */
-function joinItems<T>(sections: readonly Section<T>[]): readonly T[] {
-  return sections.flatMap(itemsOf);
-}
-
-/** Detect a part that lacks something. */
-function isIncomplete({ coverage }: Extent) {
-  return coverage !== "complete";
-}
-
-/** Find the first part that lacks something. */
-function findGap(extents: readonly Extent[]) {
-  return extents.find(isIncomplete);
-}
-
-/** Join several lists to one part, which is complete only if every list is. */
-function joinSections<T>(sections: readonly Section<T>[]): Section<T> {
-  const items = joinItems(sections);
-
-  const gap = findGap(sections);
-
-  if (!gap) {
-    return {
-      ...whole,
-      items,
-    };
-  }
-
-  const extent = items.length > 0 ? truncate(gap) : gap;
-
-  return {
-    ...extent,
-    items,
-  };
-}
-
 /** Read the lists of every subject one after another and join them to one part. */
 const readLists = Effect.fn(function* <Subject, T extends Evidence>(
   source: VerifiedRead,
@@ -1140,16 +1171,8 @@ const readLists = Effect.fn(function* <Subject, T extends Evidence>(
   return joined;
 });
 
-/** Keep the coverage of a part whose items were translated. */
-function replaceItems<T>(extent: Extent, items: readonly T[]): Section<T> {
-  return {
-    ...extent,
-    items,
-  };
-}
-
 /** Hold the change that an inspection concerns. */
-type OpenedChange = {
+export type OpenedChange = {
   /** Supply the number of the change. */
   readonly number: number;
 
@@ -1214,7 +1237,7 @@ const openChange = Effect.fn(function* (
   reader: ChangeReader,
   number: number,
 ) {
-  const state = yield* reader.change(source, number);
+  const state = yield* readSameChange(source, reader, number);
 
   const comparisonBase = yield* readComparisonBase(source, reader, state);
 
@@ -1330,11 +1353,8 @@ function joinThreads(parts: readonly ThreadPart[]): readonly Thread[] {
   return groupComments(parts).map(toThread);
 }
 
-/** Hold the parts that only a change has. */
-type ChangeParts = {
-  /** Hold the changed files. */
-  readonly files: Section<ChangedFile>;
-
+/** Hold what people wrote about a change. */
+type Discussions = {
   /** Hold the reviews. */
   readonly reviews: Section<Review>;
 
@@ -1521,8 +1541,35 @@ function joinChecks(
   return checks.map(joinCheck);
 }
 
+/** Take the fields that show where a run comes from, as far as the host names them. */
+function sourceFields({
+  createdAt,
+  headBranch,
+  headRepositoryId,
+}: RunPart): Pick<Run, "createdAt" | "headBranch" | "headRepositoryId"> {
+  return {
+    ...(createdAt === undefined
+      ? {}
+      : {
+          createdAt,
+        }),
+    ...(headBranch === undefined
+      ? {}
+      : {
+          headBranch,
+        }),
+    ...(headRepositoryId === undefined
+      ? {}
+      : {
+          headRepositoryId,
+        }),
+  };
+}
+
 /** Drop the fields that only the join needs. */
-function toRun({ citation, workflowPath, event, sha, attempt, status, conclusion }: RunPart): Run {
+function toRun(run: RunPart): Run {
+  const { citation, workflowPath, event, sha, attempt, status, conclusion } = run;
+
   return {
     citation,
     workflowPath,
@@ -1531,6 +1578,7 @@ function toRun({ citation, workflowPath, event, sha, attempt, status, conclusion
     attempt,
     status,
     conclusion,
+    ...sourceFields(run),
   };
 }
 
@@ -1579,8 +1627,21 @@ type SecondLook = {
   /** List what moved. */
   readonly moved: ReadonlySet<Movement>;
 
-  /** Receive the failure that kept the look from comparing everything. */
-  readonly failure: Reading<unknown>["failure"];
+  /**
+   * Receive the failure that left the repositories of the candidate unconfirmed. Nothing that the
+   * look should confirm is known to belong to them, so it empties every such part.
+   */
+  readonly identityFailure: Reading<unknown>["failure"];
+
+  /** Receive the failure of a list that was read again. The items that it should confirm stay. */
+  readonly listFailure: Reading<unknown>["failure"];
+};
+
+/** Describe a look that found nothing. */
+const unmoved: SecondLook = {
+  moved: new Set(),
+  identityFailure: null,
+  listFailure: null,
 };
 
 /** Detect another target branch, even one with the same tip. */
@@ -1660,34 +1721,39 @@ const compareLists = Effect.fn(function* <Subject, T extends Evidence>(
   };
 });
 
-/** Read the change again. A revision cannot move. */
+/** Describe a look that could not confirm the repositories of the candidate. */
+function unconfirmedLook(identityFailure: RepositoryFailure): SecondLook {
+  return {
+    ...unmoved,
+    identityFailure,
+  };
+}
+
+/** Read the change again and compare it with its first state. */
 const compareChange = Effect.fn(function* (
   source: VerifiedRead,
   reader: ChangeReader,
-  change: InspectedSubject["change"],
+  { number, state }: OpenedChange,
 ) {
-  const unmoved: SecondLook = {
-    moved: new Set(),
-    failure: null,
-  };
-
-  if (!change) {
-    return unmoved;
-  }
-
-  const second = yield* recordFailure(reader.change(source, change.number));
+  const second = yield* recordFailure(readSameChange(source, reader, number));
 
   if (Result.isFailure(second)) {
-    return {
-      ...unmoved,
-      failure: second.failure,
-    };
+    return unconfirmedLook(second.failure);
   }
 
-  return {
+  const look: SecondLook = {
     ...unmoved,
-    moved: compareStates(change.state, second.success),
+    moved: compareStates(state, second.success),
   };
+
+  return look;
+});
+
+/** Confirm the repository of a revision. The commit itself cannot move. */
+const confirmRepository = Effect.fn(function* (source: VerifiedRead, reader: ChangeReader) {
+  const answer = yield* recordFailure(readSameRepository(source, reader));
+
+  return Result.isFailure(answer) ? unconfirmedLook(answer.failure) : unmoved;
 });
 
 /** Read the checks, the statuses and the runs again. */
@@ -1716,8 +1782,9 @@ const compareWork = Effect.fn(function* (
   }
 
   const look: SecondLook = {
+    ...unmoved,
     moved,
-    failure: checks.failure ?? statuses.failure ?? runs.failure,
+    listFailure: checks.failure ?? statuses.failure ?? runs.failure,
   };
 
   return look;
@@ -1736,28 +1803,32 @@ type FirstLook = {
 };
 
 /**
- * Look once more at everything that can move. No list is read a third time. The change itself is,
- * because a complete list of files is confirmed by a read of its own.
+ * Look once more at everything that was read so far and can move. It starts with the read that names
+ * the repositories, which is that of the change or, for a revision, that of the target itself. No
+ * list is read a third time. The change is, because its files and its discussions are each confirmed
+ * by a read of their own.
  */
 const lookAgain = Effect.fn(function* (
   source: VerifiedRead,
   reader: ChangeReader,
   { change, lists, work }: FirstLook,
 ) {
-  const changeLook: SecondLook = yield* compareChange(source, reader, change);
+  const identityLook: SecondLook = change
+    ? yield* compareChange(source, reader, change)
+    : yield* confirmRepository(source, reader);
 
-  // No other comparison could save or doubt a part after either result.
-  const isSettled = changeLook.failure !== null || changeLook.moved.has("head");
+  // No other comparison could save a part after either result.
+  const isSettled = identityLook.identityFailure !== null || identityLook.moved.has("head");
 
   if (isSettled) {
-    return changeLook;
+    return identityLook;
   }
 
   const workLook = yield* compareWork(source, lists, work);
 
   const look: SecondLook = {
-    moved: new Set([...changeLook.moved, ...workLook.moved]),
-    failure: workLook.failure,
+    ...workLook,
+    moved: new Set([...identityLook.moved, ...workLook.moved]),
   };
 
   return look;
@@ -1810,7 +1881,8 @@ function canHaveOtherFiles({ moved }: SecondLook) {
 /**
  * Read the change again directly after its files, because their list names no commit. If the change
  * moved meanwhile, the list can belong to another head, even when the first head returns later. An
- * incomplete list permits no conclusion anyway, so it causes no request.
+ * incomplete list permits no conclusion anyway, so it causes no request. A failed read keeps the
+ * files, because the second look confirms the repositories for them too.
  */
 const confirmFiles = Effect.fn(function* (
   source: VerifiedRead,
@@ -1824,22 +1896,17 @@ const confirmFiles = Effect.fn(function* (
 
   const look: SecondLook = yield* compareChange(source, reader, change);
 
-  if (look.failure) {
-    return doubt(files, failedExtent(look.failure));
+  if (look.identityFailure) {
+    return doubt(files, failedExtent(look.identityFailure));
   }
 
   return canHaveOtherFiles(look) ? doubt(files, discarded) : files;
 });
 
-/** Receive any item with a text that someone wrote. */
-type Written = {
-  /** Receive the untrusted text. */
-  readonly body: string;
-};
-
 /**
  * Replace known forms of credentials in the text of every item. The citation keeps the digest of
- * the original entry, so a later edit stays visible.
+ * the original entry, so a later edit stays visible. If the text hides a credential, that digest is
+ * comparable only under the same key.
  */
 function redactBodies<T extends Written>(section: Section<T>): Section<T> {
   /** Replace the text of one item. */
@@ -1853,68 +1920,255 @@ function redactBodies<T extends Written>(section: Section<T>): Section<T> {
   return replaceItems(section, section.items.map(redactBody));
 }
 
-/**
- * Read the files, confirm them, and read the discussions of a change one after another. No text of
- * a discussion leaves this step before its credentials are replaced.
- */
-const readChangeParts = Effect.fn(function* (
+/** Read the files of a change and confirm that they belong to its first state. */
+const readChangedFiles = Effect.fn(function* (
   source: VerifiedRead,
   reader: ChangeReader,
   change: OpenedChange,
 ) {
-  const { number, state } = change;
-
-  const subjects = [number];
-
-  const files = yield* readLists(source, {
+  const { section } = yield* readLists(source, {
     read: reader.files,
     pages: pageLimits.files,
-    subjects,
-    expected: state.changedFiles,
+    subjects: [change.number],
+    expected: change.state.changedFiles,
   });
 
-  const confirmedFiles = yield* confirmFiles(source, reader, change, files.section);
+  return yield* confirmFiles(source, reader, change, section);
+});
 
-  const reviews = yield* readLists(source, {
-    read: reader.reviews,
-    pages: pageLimits.reviews,
-    subjects,
+/**
+ * End every list of the discussions this many milliseconds after the start of the collection. The
+ * rest of the time belongs to the read that confirms them and to the logs.
+ */
+const discussionTimeLimit = 40_000;
+
+/** Read lists until a common time. A part that is not whole by then is unanswered. */
+const readListsUntil = Effect.fn(function* <Subject, T extends Evidence>(
+  source: VerifiedRead,
+  list: HostList<Subject, T>,
+  end: number,
+) {
+  const expired: Section<T> = replaceItems(unanswered, []);
+
+  const now = yield* Clock.currentTimeMillis;
+
+  const remaining = end - now;
+
+  // Without this check a list without any time left would still send its first request.
+  if (remaining <= 0) {
+    return expired;
+  }
+
+  const answer = yield* readLists(source, list).pipe(Effect.timeoutOption(remaining));
+
+  return Option.isSome(answer) ? answer.value.section : expired;
+});
+
+/** Hold the discussions as the host lists them, with their original texts. */
+type DiscussionLists = {
+  /** Hold the reviews. */
+  readonly reviews: Section<Omit<Review, "stale">>;
+
+  /** Hold the comments on the files, which are not joined yet. */
+  readonly threadParts: Section<ThreadPart>;
+
+  /** Hold the general conversation. */
+  readonly comments: Section<Comment>;
+};
+
+/**
+ * Prepare the texts of the discussions for the record. Credentials are replaced before a text is
+ * cut, because a form that lost its end is not recognized. All three parts share one total.
+ */
+function prepareTexts({ reviews, threadParts, comments }: DiscussionLists): DiscussionLists {
+  const limitedReviews = limitTexts(redactBodies(reviews), totalTextLimit);
+
+  const limitedParts = limitTexts(redactBodies(threadParts), limitedReviews.left);
+
+  const limitedComments = limitTexts(redactBodies(comments), limitedParts.left);
+
+  return {
+    reviews: limitedReviews.section,
+    threadParts: limitedParts.section,
+    comments: limitedComments.section,
+  };
+}
+
+/** Mark the stale reviews and join the comments on the files to discussions. */
+function joinDiscussions(
+  { reviews, threadParts, comments }: DiscussionLists,
+  head: string,
+): Discussions {
+  return {
+    reviews: replaceItems(reviews, markStale(reviews.items, head)),
+    threads: replaceItems(threadParts, joinThreads(threadParts.items)),
+    comments,
+  };
+}
+
+/**
+ * Read the reviews, the discussions and the conversation of a change one after another until a
+ * common time. No text leaves this step before its credentials are replaced and its size is
+ * limited.
+ */
+const readDiscussions = Effect.fn(function* (
+  source: VerifiedRead,
+  reader: ChangeReader,
+  { number, state }: OpenedChange,
+  end: number,
+) {
+  const subjects = [number];
+
+  const reviews = yield* readListsUntil(
+    source,
+    {
+      read: reader.reviews,
+      pages: pageLimits.reviews,
+      subjects,
+    },
+    end,
+  );
+
+  const threadParts = yield* readListsUntil(
+    source,
+    {
+      read: reader.threadParts,
+      pages: pageLimits.threadParts,
+      subjects,
+    },
+    end,
+  );
+
+  const comments = yield* readListsUntil(
+    source,
+    {
+      read: reader.comments,
+      pages: pageLimits.comments,
+      subjects,
+    },
+    end,
+  );
+
+  const lists = prepareTexts({
+    reviews,
+    threadParts,
+    comments,
   });
 
-  const threadParts = yield* readLists(source, {
-    read: reader.threadParts,
-    pages: pageLimits.threadParts,
-    subjects,
-  });
+  return joinDiscussions(lists, state.head);
+});
 
-  const comments = yield* readLists(source, {
-    read: reader.comments,
-    pages: pageLimits.comments,
-    subjects,
-  });
+/** Hold everything that is read before the second look. */
+type FirstParts = {
+  /** Hold the changed files. */
+  readonly files:
+    /** The candidate comes from a change. */
+    | Section<ChangedFile>
+    /** The candidate is a revision. */
+    | null;
 
-  const redactedReviews = redactBodies(reviews.section);
+  /** Describe the lists that the second look reads again. */
+  readonly lists: WorkLists;
 
-  const redactedParts = redactBodies(threadParts.section);
+  /** Hold the checks, the statuses and the runs. */
+  readonly work: WorkReadings;
 
-  const parts: ChangeParts = {
-    files: confirmedFiles,
-    reviews: replaceItems(redactedReviews, markStale(redactedReviews.items, state.head)),
-    threads: replaceItems(redactedParts, joinThreads(redactedParts.items)),
-    comments: redactBodies(comments.section),
+  /** Hold the jobs of the runs. */
+  readonly jobs: Section<Job>;
+
+  /** Hold the workflow files at the commits of the candidate. */
+  readonly workflows:
+    /** The candidate comes from a change. */
+    | Section<WorkflowFile>
+    /** The candidate is a revision. */
+    | null;
+
+  /** Hold what ties a run to the change. */
+  readonly origin:
+    /** Every read of the origin succeeded. */
+    | ChangeOrigin
+    /** No run needs the origin, it is unknown, or the candidate is a revision. */
+    | null;
+};
+
+/**
+ * Read everything that the second look can compare one after another. The files come first, so that
+ * their own confirmation follows them directly.
+ */
+const readFirstParts = Effect.fn(function* (
+  source: VerifiedRead,
+  reader: ChangeReader,
+  { candidate, change }: InspectedSubject,
+) {
+  const files = change ? yield* readChangedFiles(source, reader, change) : null;
+
+  const lists = describeWork(reader, candidate);
+
+  const work = yield* readWork(source, lists);
+
+  const runs = work.runs.section;
+
+  const jobs = yield* readJobs(source, reader, runs);
+
+  const workflows = change ? yield* readWorkflowFiles(source, reader, candidate, runs) : null;
+
+  const origin = change ? yield* readOrigin(source, reader, change, runs.items) : null;
+
+  const parts: FirstParts = {
+    files,
+    lists,
+    work,
+    jobs,
+    workflows,
+    origin,
   };
 
   return parts;
 });
 
-/** Empty or doubt one part after the second look. Another head empties every part. */
+/** Hold both later looks after the moves of each one were given to the other. */
+type FinalLooks = {
+  /** Settle everything that was read before the second look. */
+  readonly work: SecondLook;
+
+  /** Settle the discussions, which were read after it. */
+  readonly discussions: SecondLook;
+};
+
+/**
+ * Join the moves of the second look and of the read after the discussions. Every move spoils its
+ * parts, whichever look saw it. A failure counts only for the parts that its look should confirm.
+ */
+function joinLooks(second: SecondLook, last: SecondLook): FinalLooks {
+  const moved = new Set([...second.moved, ...last.moved]);
+
+  return {
+    work: {
+      ...second,
+      moved,
+    },
+    discussions: {
+      ...last,
+      moved,
+    },
+  };
+}
+
+/**
+ * Empty or doubt one part after the later looks. Another head and unconfirmed repositories empty
+ * every part, because its items can belong to something else.
+ */
 function settlePart<T>(
   section: Section<T>,
-  { moved, failure }: SecondLook,
+  { moved, identityFailure, listFailure }: SecondLook,
   cause: Movement,
 ): Section<T> {
   if (moved.has("head")) {
     return discarded;
+  }
+
+  if (identityFailure) {
+    return replaceItems(failedExtent(identityFailure), []);
   }
 
   if (moved.has(cause)) {
@@ -1922,16 +2176,66 @@ function settlePart<T>(
     return cause === "discussion" ? doubt(section, discarded) : discarded;
   }
 
-  return failure ? doubt(section, failedExtent(failure)) : section;
+  return listFailure ? doubt(section, failedExtent(listFailure)) : section;
 }
 
-/** Settle the parts that only a change has. */
-function settleChangeParts(
-  { files, reviews, threads, comments }: ChangeParts,
+/** Settle the changed files. A revision has none. */
+function settleFiles(
+  files: FirstParts["files"],
   look: SecondLook,
-): ChangeParts {
+): Pick<ChangeInspection, "files"> {
+  if (!files) {
+    return {};
+  }
+
   return {
     files: settlePart(files, look, "target"),
+  };
+}
+
+/** Settle the workflow files. They name the merge too, so another merge empties them. */
+function settleWorkflows(
+  workflows: FirstParts["workflows"],
+  look: SecondLook,
+): Pick<ChangeInspection, "workflows"> {
+  if (!workflows) {
+    return {};
+  }
+
+  return {
+    workflows: look.moved.has("merge") ? discarded : settlePart(workflows, look, "target"),
+  };
+}
+
+/**
+ * Keep the origin only if the second look succeeded and neither later look found another head or
+ * target.
+ */
+function settleOrigin(
+  origin: FirstParts["origin"],
+  { moved, identityFailure, listFailure }: SecondLook,
+): Pick<ChangeInspection, "origin"> {
+  const isUnconfirmed = identityFailure !== null || listFailure !== null;
+
+  const isOutdated = moved.has("head") || moved.has("target");
+
+  const isUnknown = origin === null || isUnconfirmed || isOutdated;
+
+  if (isUnknown) {
+    return {};
+  }
+
+  return {
+    origin,
+  };
+}
+
+/** Settle what people wrote about the change. */
+function settleDiscussions(
+  { reviews, threads, comments }: Discussions,
+  look: SecondLook,
+): Discussions {
+  return {
     reviews: settlePart(reviews, look, "discussion"),
     threads: settlePart(threads, look, "discussion"),
     comments: settlePart(comments, look, "discussion"),
@@ -2050,11 +2354,16 @@ export type Collection = {
 };
 
 /**
- * Collect the evidence about a verified target. It reads every part one after another and the
- * change again after a complete list of files. It then looks at the moving parts once more and
- * reads the logs of failed jobs last, so that no log uses a call that a list needs. It sends
- * nothing more after a rate limit. Known forms of credentials are replaced in the logs and in the
- * text of every review and comment, but an unknown form can remain.
+ * Collect the evidence about a verified target. It reads every part one after another: the files,
+ * the checks, statuses, runs and jobs, the workflow files, and what ties a run to the change. It
+ * then looks at the moving parts once more, so that nothing which decides a gate waits for the
+ * discussions. These follow until 40 seconds after the start, and the logs of failed jobs come
+ * last, so that no log uses a call that a list needs. The change is read again after a complete list
+ * of files and after the discussions. Each of these reads and the second look must name the verified
+ * repositories, and any other one fails the collection. It sends nothing more after a rate limit.
+ * Known forms of credentials are replaced in the logs and in the text of every review and comment,
+ * but an unknown form can remain. A text of a review or comment has at most 16 KiB, and all of them
+ * together have at most 256 KiB.
  * @param verified Verified target with its API.
  * @param reader Translation of the provider that serves the target.
  * @param revision Commit to inspect, or nothing for the change that the target names.
@@ -2069,23 +2378,31 @@ export const collectEvidence = Effect.fn(function* (
 
   const { source, knownLimit } = stopAfterRateLimit(verified);
 
-  const { candidate, change } = yield* openSubject(source, reader, revision);
+  const subject = yield* openSubject(source, reader, revision);
 
-  const changeParts = change ? yield* readChangeParts(source, reader, change) : null;
+  const { candidate, change } = subject;
 
-  const lists = describeWork(reader, candidate);
+  const parts = yield* readFirstParts(source, reader, subject);
 
-  const work = yield* readWork(source, lists);
+  // Nothing after this time is known to be compared, so it is taken before the look and not after.
+  const comparedAt = yield* Clock.currentTimeMillis;
 
-  const jobs = yield* readJobs(source, reader, work.runs.section);
-
-  const look = yield* lookAgain(source, reader, {
+  const secondLook = yield* lookAgain(source, reader, {
     change,
-    lists,
-    work,
+    lists: parts.lists,
+    work: parts.work,
   });
 
-  const workParts = settleWorkParts(joinWork(work, jobs), look);
+  const discussions = change
+    ? yield* readDiscussions(source, reader, change, started + discussionTimeLimit)
+    : null;
+
+  // A revision has no discussions to confirm, and its second look read the repository already.
+  const lastLook = change ? yield* compareChange(source, reader, change) : unmoved;
+
+  const looks = joinLooks(secondLook, lastLook);
+
+  const workParts = settleWorkParts(joinWork(parts.work, parts.jobs), looks.work);
 
   // A discarded part lists no job, so the log of an outdated job is never asked for.
   const quotedJobs = yield* quoteFailures(
@@ -2100,10 +2417,14 @@ export const collectEvidence = Effect.fn(function* (
   const inspection: ChangeInspection = {
     version: 1,
     observedAt: yield* Clock.currentTimeMillis,
-    candidate: settleCandidate(candidate, look),
-    ...(changeParts ? settleChangeParts(changeParts, look) : {}),
+    candidate: settleCandidate(candidate, looks.work),
+    ...settleFiles(parts.files, looks.work),
+    ...(discussions ? settleDiscussions(discussions, looks.discussions) : {}),
     ...workParts,
     jobs: quotedJobs,
+    ...settleWorkflows(parts.workflows, looks.work),
+    ...settleOrigin(parts.origin, looks.work),
+    comparedAt,
   };
 
   const collection: Collection = {
@@ -2120,14 +2441,18 @@ function inspectionOf({ inspection }: Collection) {
 }
 
 /**
- * Collect the evidence about one change or revision. It reads the change, its files, reviews,
- * discussions and comments, and the checks, statuses, runs and jobs of the candidate. The files are
- * complete only if a read directly after them finds the same change. It then reads the moving parts
- * again and discards what no longer belongs together. Last it quotes the logs of at most five
- * failed or timed out jobs, redacted and starting with the latest attempt. Missing
- * evidence is recorded as the coverage of its part, and an unreadable log as the coverage of its
- * excerpt. A rejected request, a refused target, an unreadable change, a withdrawn access or an
- * unsafe connection fails the whole call. It never sends a request that changes something.
+ * Collect the evidence about one change or revision. It reads the change and its files, and the
+ * checks, statuses, runs and jobs of the candidate. For a change it adds the workflow files at the
+ * commits of the candidate and what ties a run to the change. The files are complete only if a read
+ * directly after them finds the same change. It then reads the moving parts again, and after them
+ * the reviews, discussions and comments, which one more read of the change confirms. It discards
+ * what no longer belongs together or could not be confirmed. Last it quotes the logs of at most
+ * five failed or timed out jobs, redacted and starting with the latest attempt. Missing evidence is
+ * recorded as the coverage of its part, an unknown origin as a missing field, and an unreadable log
+ * as the coverage of its excerpt. A rejected request, a refused target, an unreadable change, a
+ * withdrawn access or an unsafe connection fails the whole call. So does another repository behind
+ * the target or the source of the change, with the reason `Changed`. It never sends a request that
+ * changes something.
  * @param host Trusted configuration of the lookup.
  * @param reader Translation of the provider that serves the target.
  * @param request Caller, reference and optional revision. It names either a change or a revision.

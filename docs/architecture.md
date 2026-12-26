@@ -236,50 +236,98 @@ production workflow calls either of them yet.
   stay, so a retry does not hide the failure before it.
 - **Moving targets.** The list of files names no commit, so the change is read again right
   after it. If the head, the target branch or the time of the last update moved, the files are
-  `truncated`, even if the head has returned. After all lists the change, checks, statuses and
-  runs are read once more. A new head empties every part, and a new target branch or tip
-  empties the files. After a change of the target branch the record names no target, and the
+  `truncated`, even if the head has returned. Once everything that the gate judges is read, the
+  change, checks, statuses and runs are read once more. `comparedAt` records the time directly
+  before this second look, and a check or run that moves after it is not noticed. The
+  discussions follow until 40 seconds after the start of the collection, and one more read of
+  the change confirms them. A new head empties every part. A new target branch or tip empties
+  the files and the workflow files and removes the origin. Another prepared merge empties only
+  the workflow files. After a change of the target branch the record names no target, and the
   gate judges nothing. A new attempt or conclusion empties checks, runs and jobs. An edited
   discussion lowers its coverage. No list is collected a third time.
+- **Workflow files and origin.** For a change the record has two more parts. `workflows` holds
+  the content identifier of each workflow file that a listed run used, at the head, at the
+  target tip and at the prepared merge if it is known. `origin` holds what ties a run to the
+  change: its number, its source branch, the time it was opened, the last change of its target
+  branch and the other changes with the same head. It is read only if a run can have tested
+  another commit than the listed one, and it is absent if one of its reads fails.
 - **Gate.** A project declares the candidate (`head`, `merge` or one merge group), and each
   required check with its app or account, its name and optionally its workflow and event. A
   result counts only for the exact commit. Checks, runs and jobs must be complete for every
   required check run, and the files too if it names a workflow. A requirement without a
   workflow accepts only checks that no run produced. A check of GitHub Actions whose run is
-  not listed counts for nothing. Every run of a named workflow has to
-  supply its check in the newest attempt, also a run that has just started. Anything missing,
-  pending, skipped or not completely read gives `inconclusive`, never a pass.
+  not listed leaves the evidence incomplete. Every run of a named workflow has to supply its
+  check in the newest attempt, also a run that has just started. Anything missing, pending,
+  skipped, contradictory or not completely read gives `inconclusive`, never a pass. A policy
+  without checks gives `missing`.
+- **Reasons of the workflow and the run.** `workflowDiffers` means that two commits of the
+  candidate have different versions of the required workflow file, or that only one has it. A
+  success is `contradictory` if its job completed with another conclusion, and `wrongWorkflow`
+  if a named workflow has to supply it but the check names no run. A run that can have tested
+  another commit, such as one of `pull_request`, counts for a change only with a proven origin:
+  - `runOriginUnknown`: the origin of the change or of the run is not known.
+  - `otherChange`: the run is older than the change or has another source branch, or another
+    change has the same head.
+  - `targetChanged`: the run is not newer than the last change of the target branch. A rerun
+    keeps the creation time of its run, so it does not help.
+
+  Runs with one of the last two reasons are ignored if a run without any of the three supplies
+  the check. A run of unknown origin is never ignored.
+- **Caveats.** They name known limits of the counted evidence and do not change the status.
+  `testedCommitUnknown` means that a run is not known to have tested the listed commit.
+  `workflowUnverified` stays until a complete record shows the same file of the required
+  workflow at the head, at the target tip and at the prepared merge if it is known.
+  `producerUnproven` means that a commit status does not prove who produced it.
+- **Producers.** A check names its app. A commit status names only an account, and whoever holds
+  its credential can write one. The account proves its producer only if one producer alone holds
+  the credential. No host confirms that, so the policy promises it with `exclusiveCreator`. The
+  promise does not count for a status that the record marks with `sharedCreator`. The GitHub
+  adapter sets this mark for `github-actions[bot]`, because the workflows of every repository
+  share this account. It recognizes no other shared account.
 - **Logs.** The logs of at most five failed jobs are read last, up to 10 MiB each, and shortened
   to 200 lines and 16 KiB around the lines that report an error. The download follows one
   redirect to the storage without the token. No log starts later than 50 seconds after the
   collection, so the lists are never lost to a slow log. The gate never reads a log.
 - **Waiting.** The [observation](../runtime/change-observation.ts) is a record that the caller
-  stores between polls. It is bound to one head, one target branch, one deadline and 60 polls.
-  Each step and each release of a stored record checks access and identity again. If the
-  host gives no answer, a step returns the earlier inspection unconfirmed, so a caller shows
-  it only after a release. The policy and the awaited subject come from the rules of the
-  caller. A record about another repository, change, head or target branch is refused before
-  any request. Only an inspection of the same step can pass. After the last poll the result is
-  unknown, whatever the record contains.
+  stores between polls. It is bound to one head, one target branch, one deadline and 60 polls,
+  and it counts the requests of its polls. The policy, the awaited subject and two limits come
+  from the rules of the caller and never from the record. `waitLimit` limits how far the
+  deadline and the next poll can lie after the start of a step. `callLimit` limits the requests
+  of all polls together.
+
+  A record about another repository, change, head or target branch is refused before any
+  request. A step checks the access before its sleep and after it, also without a request. Each
+  poll and each release of a stored record then verifies the identity again. If the host gives
+  no answer or the requests run out, a step can return the earlier inspection unconfirmed, so a
+  caller shows it only after a release. Only an inspection of the same step can pass. A step
+  without a poll left has no result, whatever the record contains, and one without a request
+  left sends none.
 - **Text from outside.** [Sources](../memory/change-source.ts) made from an inspection are
   quoted data without authority. They cannot give an instruction or a right. Known forms of
   credentials are replaced in reviews, discussions and comments before they enter the
-  inspection, as in logs. The digest of a citation covers the original text.
+  inspection, as in logs. Each of these texts is then limited to 16 KiB, and all of them share
+  256 KiB in the order reviews, discussions and comments. A cut text makes its part `truncated`
+  with the reason `limit`, but no entry disappears. The digest of a citation covers the original
+  text. If that text hides a known credential, the digest needs a secret key, so that nobody can
+  confirm a guess with it.
 - **Limits.**
   - GitHub does not say which commit a run of `pull_request` checked out. Such a run usually
-    tests a merge, but its check names the head. The merge can belong to an earlier target
-    branch of the change, or to another change with the same head, and neither is detected. The
-    gate counts the run for the head if the project names this event, and adds the caveat
+    tests a merge, but its check names the head. The origin excludes another change and an
+    earlier target branch, but the merge can still contain an earlier tip of the same branch.
+    The gate counts the run for the head if the project names this event, and adds the caveat
     `testedCommitUnknown`. A project that needs proof of the tested merge has to select `merge`.
   - The files show what the change edits since it left the target commit that the change names.
-    That commit can be older than the target tip. The files cannot show that a head behind its
-    target still has an older workflow file. The gate adds the caveat `workflowUnverified`
-    unless the files are compared with the target tip and the run tested the listed commit.
-    Every run of `pull_request` therefore has it.
+    That commit can be older than the target tip, so they cannot show that a head behind its
+    target still has an older workflow file. Only the comparison of the workflow files does.
   - GitHub lists at most 3,000 files of a change. A list of that size counts as incomplete.
-  - A commit without a change has no list of files, and the same holds for a merge group. The
-    gate adds the same caveat. It also does not prove that the commit belongs to the target
-    repository, because GitHub serves commits of forks there too.
+  - A commit without a change has no list of files, no workflow files and no origin, and the
+    same holds for a merge group. A check of a named workflow therefore has the caveat
+    `workflowUnverified`, and the origin of its run is not judged. The gate also does not prove
+    that the commit belongs to the target repository, because GitHub serves commits of forks
+    there too.
+  - Whoever can alter a stored wait can lower its counts and move its deadline, which renews the
+    wait. Each step still keeps to the limits of the rules. The requests of a step that fails,
+    and those that verify the target after the last poll, are not counted.
   - Jobs of one workflow should have different names. The gate counts equal names of earlier
     attempts, but it cannot know a job that has not been created yet.
   - GitHub's REST interface does not tell whether a discussion is resolved. The record says
@@ -290,7 +338,8 @@ production workflow calls either of them yet.
     and the excerpt is `unavailable`.
   - Access is checked before and after each request. If it ends right after the first check,
     that one request can still leave, but its answer is discarded.
-  - Workflows and scripts that a required workflow calls are not compared with the target.
+  - Only the file of the required workflow is compared with the target. Scripts, local actions
+    and reusable workflows that it calls are not.
   - The fork itself is not read. Its files come from the target repository.
     A change whose fork was deleted is refused, because its source cannot be identified.
   - Rules of the host such as branch protection are not read. The declared policy is the only

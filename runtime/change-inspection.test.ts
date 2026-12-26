@@ -1,26 +1,33 @@
 import { expect, it } from "@effect/vitest";
-import { Effect, Result, Schema as S } from "effect";
+import { Clock, Effect, Result, Schema as S } from "effect";
+import { jsonDigest } from "../digest.ts";
 import { judgeChange, type GatePolicy } from "../evaluation/change-gate.ts";
 import { inspectHostBudget } from "../orchestration/preflight.ts";
 import { AccessDenied } from "../policies/access.ts";
 import {
   accounts,
   apps,
+  changeIdentities,
   changeReference,
   changeRoutes,
   changeServers,
   checkBody,
   commits,
+  eventBody,
+  failedJobId,
   fileCount,
   jobBody,
   logSecretMarker,
   moment,
   otherBranch,
   revisionReference,
+  siblingBody,
+  sourceBranch,
   syntheticCommit,
   targetBranch,
   tokenMarker,
   workflow,
+  workflowBlobs,
   type ChangeServers,
   type Reply,
   type ServedRequest,
@@ -30,14 +37,16 @@ import {
   inspectChange,
   type Check,
   type Citation,
+  type CommitStatus,
   type InspectionRequest,
   type Job,
   type Review,
   type Section,
   type Thread,
+  type WorkflowFile,
 } from "./change-inspection.ts";
 import { githubChanges } from "./github-changes.ts";
-import { firstSite, success, type Answer } from "./repository-host-fixture.ts";
+import { firstSite, sampleNumber, success, type Answer } from "./repository-host-fixture.ts";
 import { repositoryMeasures, type RepositoryHost } from "./repository-host.ts";
 
 /** Describe any item that names its source. */
@@ -297,22 +306,19 @@ function emptyParts(coverage: string, reason: string) {
   };
 }
 
-/** Describe the complete sample after the second look failed. */
-function doubtedParts(reason: string) {
-  /** Keep the number of items of one part. */
-  function doubted(count: number) {
-    return ["truncated", reason, count];
-  }
+/** Describe a sample without items, because no second look proved whose evidence was read. */
+function unprovenParts(coverage: string, reason: string) {
+  const empty = [coverage, reason, 0];
 
   return {
-    files: doubted(fileCount),
-    reviews: doubted(2),
-    threads: doubted(2),
-    comments: doubted(2),
-    checks: doubted(5),
-    statuses: doubted(2),
-    runs: doubted(1),
-    jobs: doubted(4),
+    files: empty,
+    reviews: empty,
+    threads: empty,
+    comments: empty,
+    checks: empty,
+    statuses: empty,
+    runs: empty,
+    jobs: empty,
   };
 }
 
@@ -462,12 +468,12 @@ function fileThreadBody() {
 }
 
 /** Write one commit status. */
-function statusBody(id: number, state: string) {
+function statusBody(id: number, state: string, creator: object | null = accounts.automation) {
   return {
     id,
     context: "deploy/preview",
     state,
-    creator: accounts.automation,
+    creator,
     created_at: moment(26),
     updated_at: moment(26),
   };
@@ -563,8 +569,10 @@ function revisionCandidate() {
 function unchangedChangeBody() {
   return {
     ...deletedForkBody(),
+    created_at: moment(10),
     head: {
       sha: commits.head,
+      ...sourceBranch,
       repo: {
         id: 702,
       },
@@ -888,16 +896,31 @@ function expectPushPass(record: ChangeInspection, caveats: readonly string[]) {
 }
 
 it.live(
-  "report an unverified workflow for files of an older target commit",
+  "report an unverified workflow only while its file is unread at the target tip",
   onServers(
     Effect.fn(
-      /** The head contains the tip, but the files are compared with what the change names. */
+      /** The files are compared with an older target, which the workflow files do not depend on. */
       function* judgeOlderTarget(servers) {
         serveRuns(servers, [runBody(workflow.runId, 2, "push")]);
 
+        servers.update({
+          workflowBlobs: {
+            [commits.head]: workflowBlobs.present,
+            [commits.merge]: workflowBlobs.present,
+          },
+        });
+
+        const unread = yield* inspected(servers);
+
+        expectPushPass(unread, ["workflowUnverified"]);
+
+        servers.update({
+          workflowBlobs: blobsAt(workflowBlobs.present),
+        });
+
         const older = yield* inspected(servers);
 
-        expectPushPass(older, ["workflowUnverified"]);
+        expectPushPass(older, []);
 
         servers.update({
           listedTarget: commits.targetTip,
@@ -1427,7 +1450,7 @@ function callsBeforeSecondPage({ api }: ChangeServers) {
 }
 
 it.live(
-  "keep earlier pages when the call limit ends a list",
+  "keep no item when the call limit leaves no confirming read",
   onServers(
     Effect.fn(
       /** The limit allows every request before the second page of files. */
@@ -1438,7 +1461,7 @@ it.live(
 
         expectEqual(partOf(sound.files), whole(fileCount));
 
-        expectEqual(partOf(limited.files), ["truncated", "limit", 100]);
+        expectEqual(partOf(limited.files), ["truncated", "limit", 0]);
 
         expectEqual(partOf(limited.checks), ["truncated", "limit", 0]);
       },
@@ -2308,7 +2331,7 @@ function expectGate(record: ChangeInspection) {
   expectFields(judgeChange(record, requiredPolicy), {
     status: "passed",
     sha: commits.head,
-    caveats: ["testedCommitUnknown", "workflowUnverified"],
+    caveats: ["testedCommitUnknown", "producerUnproven"],
   });
 
   expectFields(
@@ -2355,7 +2378,7 @@ it.live(
           });
         }
 
-        servers.api.runStepAt(changeRoutes.reviews, 1, push);
+        servers.api.runStepAt(changeRoutes.jobs(2), 1, push);
 
         const record = yield* inspected(servers);
 
@@ -2387,7 +2410,7 @@ it.live(
           });
         }
 
-        servers.api.runStepAt(changeRoutes.reviews, 1, advance);
+        servers.api.runStepAt(changeRoutes.jobs(2), 1, advance);
 
         const record = yield* inspected(servers);
 
@@ -2420,7 +2443,7 @@ it.live(
           });
         }
 
-        servers.api.runStepAt(changeRoutes.reviews, 1, rename);
+        servers.api.runStepAt(changeRoutes.jobs(2), 1, rename);
 
         const record = yield* inspected(servers);
 
@@ -2462,7 +2485,7 @@ it.live(
           });
         }
 
-        servers.api.runStepAt(changeRoutes.reviews, 1, withdraw);
+        servers.api.runStepAt(changeRoutes.jobs(2), 1, withdraw);
 
         const record = yield* inspected(servers);
 
@@ -2514,7 +2537,7 @@ it.live(
 
         expectEqual(timesAsked(servers, changeRoutes.statuses(commits.head)), 2);
 
-        expectEqual(timesAsked(servers, changeRoutes.branch), 3);
+        expectEqual(timesAsked(servers, changeRoutes.branch), 4);
 
         expectEqual(timesAsked(servers, changeRoutes.jobs(1)), 1);
       },
@@ -2577,6 +2600,133 @@ it.live(
   ),
 );
 
+/** Name the account with which the workflows of every repository write statuses. */
+const actionsAccount = {
+  id: 41898282,
+  login: "github-actions[bot]",
+};
+
+/** Read the mark of one status, and tell a missing key apart from an empty value. */
+function sharedMarkOf(record: ChangeInspection, id: string) {
+  /** Select the status by its citation. */
+  function hasId({ citation }: CommitStatus) {
+    return citation.id === id;
+  }
+
+  const status = record.statuses?.items.find(hasId);
+
+  if (status === undefined) {
+    return "no status";
+  }
+
+  return Object.hasOwn(status, "sharedCreator") ? status.sharedCreator : "no key";
+}
+
+it.live(
+  "mark only the status that the shared account of GitHub Actions wrote",
+  onServers(
+    Effect.fn(
+      /** Both statuses of the head exist from the start, each in a context of its own. */
+      function* markSharedCreator(servers) {
+        serveItems(servers, changeRoutes.statuses(commits.head), [
+          statusBody(6401, "success", actionsAccount),
+          {
+            ...statusBody(6402, "success"),
+            context: "lint",
+          },
+        ]);
+
+        const record = yield* inspected(servers);
+
+        expectEqual([sharedMarkOf(record, "6401"), sharedMarkOf(record, "6402")], [true, "no key"]);
+      },
+    ),
+  ),
+);
+
+it.live.each<[string, object | null, string | null]>([
+  [
+    "the shared identifier with another login",
+    {
+      ...actionsAccount,
+      login: accounts.automation.login,
+    },
+    String(actionsAccount.id),
+  ],
+  [
+    "an account without a login",
+    {
+      id: actionsAccount.id,
+    },
+    String(actionsAccount.id),
+  ],
+  ["a deleted account", null, null],
+])(
+  "leave the status of %s unmarked",
+  /** The status is read completely, so only the mark is missing. */
+  function keepUnmarked([, creator, creatorId]) {
+    return onServers(
+      Effect.fn(
+        /** Serve one status of this creator. */
+        function* inspectUnmarked(servers) {
+          serveItems(servers, changeRoutes.statuses(commits.head), [
+            statusBody(6401, "success", creator),
+          ]);
+
+          const record = yield* inspected(servers);
+
+          expectEqual(partOf(record.statuses), whole(1));
+
+          expectFields(record.statuses?.items.at(0), {
+            creatorId,
+          });
+
+          expectEqual(sharedMarkOf(record, "6401"), "no key");
+        },
+      ),
+    )();
+  },
+);
+
+/** Inspect a head whose only status has this state and creator, and return its digest. */
+function statusDigest(servers: ChangeServers, state: string, creator: object) {
+  /** Take the digest of the only status. */
+  function digestOf(record: ChangeInspection) {
+    expectEqual(partOf(record.statuses), whole(1));
+
+    return record.statuses?.items.at(0)?.citation.digest;
+  }
+
+  serveItems(servers, changeRoutes.statuses(commits.head), [statusBody(6401, state, creator)]);
+
+  return Effect.map(inspected(servers), digestOf);
+}
+
+it.live(
+  "keep the digest of a status when only the login of its creator differs",
+  onServers(
+    Effect.fn(
+      /** Another state under the same login is the control. */
+      function* compareStatusDigests(servers) {
+        const renamedAccount = {
+          ...actionsAccount,
+          login: accounts.automation.login,
+        };
+
+        const shared = yield* statusDigest(servers, "success", actionsAccount);
+
+        const renamed = yield* statusDigest(servers, "success", renamedAccount);
+
+        const failed = yield* statusDigest(servers, "failure", renamedAccount);
+
+        expectEqual(renamed, shared);
+
+        expect(failed).not.toBe(renamed);
+      },
+    ),
+  ),
+);
+
 it.live(
   "doubt the discussions after another change of them",
   onServers(
@@ -2605,13 +2755,13 @@ it.live(
   ),
 );
 
-it.live.each<[string, number, string]>([
-  ["refused", 403, "refused"],
-  ["limited", 429, "rateLimited"],
+it.live.each<[string, number, string, string]>([
+  ["refused", 403, "forbidden", "refused"],
+  ["limited", 429, "unavailable", "rateLimited"],
 ])(
-  "keep the items when the second look is %s",
-  /** The complete parts become doubtful and do not pass. */
-  function failSecondLook([, status, reason]) {
+  "keep no item when the second look is %s",
+  /** Nothing proves that the path still leads to the verified repository. */
+  function failSecondLook([, status, coverage, reason]) {
     return onServers(
       Effect.fn(
         /** Fail the change after the last lists. */
@@ -2625,7 +2775,7 @@ it.live.each<[string, number, string]>([
 
           const record = yield* inspected(servers);
 
-          expectEqual(partsOf(record), doubtedParts(reason));
+          expectEqual(partsOf(record), unprovenParts(coverage, reason));
 
           expectFields(judgeChange(record, requiredPolicy), {
             status: "inconclusive",
@@ -2697,7 +2847,8 @@ it.live(
 
         servers.api.runStepAt(changeRoutes.files, 3, push);
 
-        servers.api.runStepAt(changeRoutes.reviews, 2, revert);
+        // The first request for checks of the second inspection, before its second look.
+        servers.api.runStepAt(changeRoutes.checks(commits.head), 3, revert);
 
         const sound = yield* inspected(servers);
 
@@ -2731,7 +2882,7 @@ it.live(
 
         servers.api.runStepAt(changeRoutes.files, 4, refuse);
 
-        servers.api.runStepAt(changeRoutes.reviews, 2, restore);
+        servers.api.runStepAt(changeRoutes.checks(commits.head), 3, restore);
 
         const sound = yield* inspected(servers);
 
@@ -2783,7 +2934,7 @@ it.live(
           });
         }
 
-        servers.api.runStepAt(changeRoutes.reviews, 2, move);
+        servers.api.runStepAt(changeRoutes.jobs(2), 2, move);
 
         const sound = yield* inspected(servers);
 
@@ -2823,3 +2974,1573 @@ it.live(
     ),
   ),
 );
+
+/** Write the content of one workflow file at one commit, as the record names it. */
+function workflowEntry(
+  commit: string,
+  blob: string | null = workflowBlobs.present,
+  path = workflow.path,
+) {
+  return {
+    path,
+    commit,
+    blob,
+  };
+}
+
+/** Order two workflow entries by their file and then by their commit. */
+function compareEntries(left: WorkflowFile, right: WorkflowFile) {
+  return `${left.path} ${left.commit}`.localeCompare(`${right.path} ${right.commit}`);
+}
+
+/** List the workflow entries of a record in a stable order. */
+function entriesOf({ workflows }: ChangeInspection) {
+  return workflows?.items.toSorted(compareEntries);
+}
+
+/** Name one file at the head, the target tip and the merge, in the stable order. */
+function entriesWith(tip: string | null = workflowBlobs.present, path = workflow.path) {
+  return [
+    workflowEntry(commits.head, workflowBlobs.present, path),
+    workflowEntry(commits.targetTip, tip, path),
+    workflowEntry(commits.merge, workflowBlobs.present, path),
+  ];
+}
+
+/** Describe the origin of the unchanged sample. */
+function sampleOrigin() {
+  return {
+    change: sampleNumber,
+    headBranch: sourceBranch.ref,
+    openedAt: Date.parse(moment(10)),
+    retargetedAt: null,
+    otherChanges: [],
+  };
+}
+
+/** Require a pass whose workflow file and run origin are both proven. */
+function expectProvenPass(record: ChangeInspection) {
+  expectFields(judgeChange(record, requiredPolicy), {
+    status: "passed",
+    sha: commits.head,
+    caveats: ["testedCommitUnknown", "producerUnproven"],
+  });
+}
+
+/** Require a judgement that does not pass for this one reason. */
+function expectDoubt(record: ChangeInspection, code: string) {
+  expectFields(judgeChange(record, requiredPolicy), {
+    status: "inconclusive",
+    reasons: [
+      {
+        code,
+      },
+    ],
+  });
+}
+
+/** List the commits whose workflow files were asked, in a stable order. */
+function workflowCommitsAsked(servers: ChangeServers) {
+  /** Read the asked commit. */
+  function commitOf({ query }: ServedRequest) {
+    return query.ref;
+  }
+
+  return requestsFor(servers, changeRoutes.workflowFiles).map(commitOf).toSorted();
+}
+
+it.live(
+  "record the workflow files, the origin and the compared time of a change",
+  onServers(
+    Effect.fn(
+      /** The gate then passes without an unverified workflow. */
+      function* proveSample(servers) {
+        const times = {
+          jobs: Infinity,
+          reviews: -Infinity,
+        };
+
+        /** Note a request of the first look. */
+        function noteJobs() {
+          times.jobs = Date.now();
+        }
+
+        /** Note the first request of the discussions. */
+        function noteReviews() {
+          times.reviews = Date.now();
+        }
+
+        servers.api.runStepAt(changeRoutes.jobs(1), 1, noteJobs);
+
+        servers.api.runStepAt(changeRoutes.reviews, 1, noteReviews);
+
+        const started = yield* Clock.currentTimeMillis;
+
+        const record = yield* inspected(servers);
+
+        expectDecodable(record);
+
+        expectEqual(partOf(record.workflows), whole(3));
+
+        expectEqual(entriesOf(record), entriesWith());
+
+        expectEqual(record.origin, sampleOrigin());
+
+        expectFields(record.runs.items, [
+          {
+            createdAt: Date.parse(moment(14)),
+            headBranch: sourceBranch.ref,
+            headRepositoryId: changeIdentities.forkId,
+          },
+        ]);
+
+        expect(record.comparedAt).toBeGreaterThanOrEqual(Math.max(started, times.jobs));
+
+        expect(record.comparedAt).toBeLessThanOrEqual(Math.min(record.observedAt, times.reviews));
+
+        expectProvenPass(record);
+
+        expectEqual(
+          workflowCommitsAsked(servers),
+          [commits.head, commits.targetTip, commits.merge].toSorted(),
+        );
+
+        expectFields(requestsFor(servers, changeRoutes.events).at(0)?.query, {
+          per_page: "100",
+        });
+
+        expectFields(requestsFor(servers, changeRoutes.changes).at(0)?.query, {
+          head: sourceBranch.label,
+          state: "all",
+          per_page: "100",
+        });
+      },
+    ),
+  ),
+);
+
+/** Hold the present workflow file at the head and the merge, and this content at the target tip. */
+function blobsAt(tip: string | null) {
+  return {
+    [commits.head]: workflowBlobs.present,
+    [commits.targetTip]: tip,
+    [commits.merge]: workflowBlobs.present,
+  };
+}
+
+it.live.each<[string, string | null]>([
+  ["has another content", workflowBlobs.earlier],
+  ["is missing", null],
+])(
+  "report a difference when the workflow file at the target tip %s",
+  /** The equal file passes first. */
+  function reportDifference([, tip]) {
+    return onServers(
+      Effect.fn(
+        /** Change the file at the target tip alone. */
+        function* changeTipFile(servers) {
+          const sound = yield* inspected(servers);
+
+          expectProvenPass(sound);
+
+          servers.update({
+            workflowBlobs: blobsAt(tip),
+          });
+
+          const record = yield* inspected(servers);
+
+          expectEqual(partOf(record.workflows), whole(3));
+
+          expectEqual(entriesOf(record), entriesWith(tip));
+
+          expectDoubt(record, "workflowDiffers");
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "read each commit once for two workflow paths and never list a subdirectory",
+  onServers(
+    Effect.fn(
+      /** The second run names a path at which the directory holds only a directory. */
+      function* readTwoPaths(servers) {
+        const shared = ".github/workflows/shared";
+
+        serveRuns(servers, [
+          runBody(),
+          {
+            ...runBody(8009),
+            path: shared,
+          },
+        ]);
+
+        serveItems(servers, attemptRoute(8009, 1), [], "jobs");
+
+        serveItems(servers, attemptRoute(8009, 2), [], "jobs");
+
+        const record = yield* inspected(servers);
+
+        expectEqual(entriesOf(record), [
+          ...entriesWith(),
+          workflowEntry(commits.head, null, shared),
+          workflowEntry(commits.targetTip, null, shared),
+          workflowEntry(commits.merge, null, shared),
+        ]);
+
+        expectEqual(timesAsked(servers, changeRoutes.workflowFiles), 3);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "read no workflow file for a run outside their directory or for a revision",
+  onServers(
+    Effect.fn(
+      /** The sample run below the directory is read first. */
+      function* skipWorkflows(servers) {
+        yield* inspected(servers);
+
+        const revision = yield* inspected(servers, revisionRequest(commits.head));
+
+        const afterRevision = timesAsked(servers, changeRoutes.workflowFiles);
+
+        serveRuns(servers, [
+          {
+            ...runBody(),
+            path: "dynamic/pages/pages-build-deployment",
+          },
+        ]);
+
+        const outside = yield* inspected(servers);
+
+        expectEqual([afterRevision, timesAsked(servers, changeRoutes.workflowFiles)], [3, 3]);
+
+        expectEqual(Object.hasOwn(revision, "workflows"), false);
+
+        expectEqual(outside.workflows?.items ?? [], []);
+      },
+    ),
+  ),
+);
+
+/** Write one file of the workflow directory in the host's form. */
+function directoryFile(path: string = workflow.path) {
+  return {
+    type: "file",
+    path,
+    sha: workflowBlobs.present,
+  };
+}
+
+/** Write the file at a numbered path. */
+function otherFile(_item: unknown, index: number) {
+  return directoryFile(`.github/workflows/other-${index}.yml`);
+}
+
+/** List the given number of workflow files, among them the one of the sample run. */
+function directoryOf(length: number) {
+  const others = Array.from(
+    {
+      length: length - 1,
+    },
+    otherFile,
+  );
+
+  return [directoryFile(), ...others];
+}
+
+/** Answer the read of the merge with the given answer and every other commit soundly. */
+function faultyMergeFiles(fault: Answer): Reply {
+  /** Fail the merge alone, which is read last. */
+  return function reply({ query }: ServedRequest) {
+    return query.ref === commits.merge ? fault : success(directoryOf(1));
+  };
+}
+
+/** Name the entries that remain without the read of the merge. */
+function entriesBeforeMerge() {
+  return entriesWith().slice(0, 2);
+}
+
+/** Describe a pass that states that the workflow file is unverified. */
+const unverifiedPass = {
+  status: "passed",
+  caveats: ["testedCommitUnknown", "workflowUnverified", "producerUnproven"],
+};
+
+it.live.each<[string, Answer, string | undefined]>([
+  ["not found", failing(404), "refused"],
+  ["refused", failing(403), "refused"],
+  ["broken", failing(500), undefined],
+  ["malformed", success({}), "invalid"],
+])(
+  "claim no equal workflow file when one read is %s",
+  /** All three reads succeed first and prove equality. */
+  function failOneRead([, fault, reason]) {
+    return onServers(
+      Effect.fn(
+        /** Fail the read of the merge. */
+        function* failMergeRead(servers) {
+          const sound = yield* inspected(servers);
+
+          expectProvenPass(sound);
+
+          servers.api.answerWith(changeRoutes.workflowFiles, faultyMergeFiles(fault));
+
+          const record = yield* inspected(servers);
+
+          expectEqual(partOf(record.workflows), ["truncated", reason, 2]);
+
+          expectEqual(entriesOf(record), entriesBeforeMerge());
+
+          expectFields(judgeChange(record, requiredPolicy), unverifiedPass);
+        },
+      ),
+    )();
+  },
+);
+
+/** Require a record without a workflow file and a gate that does not pass. */
+function expectNoWorkflowFile(record: ChangeInspection, coverage: string, reason: string) {
+  expectEqual(partOf(record.workflows), [coverage, reason, 0]);
+
+  expectFields(judgeChange(record, requiredPolicy), {
+    status: "inconclusive",
+  });
+}
+
+it.live(
+  "keep no workflow file when a rate limit ends their reads",
+  onServers(
+    Effect.fn(
+      /** Nothing is sent after a rate limit, so the second look does not take place. */
+      function* limitMergeRead(servers) {
+        const sound = yield* inspected(servers);
+
+        servers.api.answerWith(changeRoutes.workflowFiles, faultyMergeFiles(failing(429)));
+
+        const limited = yield* inspected(servers);
+
+        expectProvenPass(sound);
+
+        expectNoWorkflowFile(limited, "unavailable", "rateLimited");
+      },
+    ),
+  ),
+);
+
+it.live(
+  "accept 999 entries of the workflow directory and refuse 1000",
+  onServers(
+    Effect.fn(
+      /** The host can cut a directory off at 1000 entries. */
+      function* limitDirectory(servers) {
+        servers.api.answer(changeRoutes.workflowFiles, success(directoryOf(999)));
+
+        const below = yield* inspected(servers);
+
+        servers.api.answer(changeRoutes.workflowFiles, success(directoryOf(1000)));
+
+        const atLimit = yield* inspected(servers);
+
+        expectEqual(partOf(below.workflows), whole(3));
+
+        expectProvenPass(below);
+
+        expectEqual(partOf(atLimit.workflows), ["unavailable", "invalid", 0]);
+
+        expectFields(judgeChange(atLimit, requiredPolicy), unverifiedPass);
+      },
+    ),
+  ),
+);
+
+/** Detect the read of the workflow files of the merge. */
+function isMergeWorkflowRead({ route, query }: ServedRequest) {
+  return route === changeRoutes.workflowFiles && query.ref === commits.merge;
+}
+
+it.live(
+  "keep no workflow file when the call limit ends their reads",
+  onServers(
+    Effect.fn(
+      /** The limit allows every request before the read of the merge. */
+      function* exhaustBeforeMerge(servers) {
+        const sound = yield* inspected(servers);
+
+        const calls = servers.api.requests().findIndex(isMergeWorkflowRead);
+
+        const limited = yield* inspected(servers, limitedRequest(calls));
+
+        expectProvenPass(sound);
+
+        expectNoWorkflowFile(limited, "truncated", "limit");
+      },
+    ),
+  ),
+);
+
+/** Advance the target branch. */
+function moveTargetTip(servers: ChangeServers) {
+  servers.update({
+    targetTip: commits.movedTip,
+  });
+}
+
+/** Prepare another merge. */
+function replaceMerge(servers: ChangeServers) {
+  servers.update({
+    merge: syntheticCommit("e6"),
+  });
+}
+
+/** Push another commit. */
+function moveHeadAway(servers: ChangeServers) {
+  servers.update({
+    head: commits.movedHead,
+  });
+}
+
+/** Refuse every later read of the change. */
+function refuseChange(servers: ChangeServers) {
+  servers.api.answer(changeRoutes.change, failing(403));
+}
+
+it.live.each<[string, (servers: ChangeServers) => void, unknown[], object | undefined]>([
+  ["the target tip moves", moveTargetTip, ["unavailable", "changed", 0], undefined],
+  ["another merge replaces the first", replaceMerge, ["unavailable", "changed", 0], sampleOrigin()],
+  ["the head moves", moveHeadAway, ["unavailable", "changed", 0], undefined],
+  ["the second look is refused", refuseChange, ["forbidden", "refused", 0], undefined],
+])(
+  "settle the workflow files and the origin when %s",
+  /** The move happens after the workflow files were read. */
+  function settleMove([, move, workflows, origin]) {
+    return onServers(
+      Effect.fn(
+        /** Move while the origin is read. */
+        function* moveDuringOrigin(servers) {
+          const sound = yield* inspected(servers);
+
+          /** Apply the move of this case. */
+          function apply() {
+            move(servers);
+          }
+
+          const next = timesAsked(servers, changeRoutes.events) + 1;
+
+          servers.api.runStepAt(changeRoutes.events, next, apply);
+
+          const record = yield* inspected(servers);
+
+          expectEqual([partOf(sound.workflows), sound.origin], [whole(3), sampleOrigin()]);
+
+          expectEqual(partOf(record.workflows), workflows);
+
+          expectEqual(Object.hasOwn(record, "origin"), origin !== undefined);
+
+          expectEqual(record.origin, origin);
+        },
+      ),
+    )();
+  },
+);
+
+/** Describe a judgement that passes, whatever its caveats are. */
+const anyPass = {
+  status: "passed",
+};
+
+/** Describe a judgement that one finding keeps from passing. */
+function doubtFor(code: string) {
+  return {
+    status: "inconclusive",
+    reasons: [
+      {
+        code,
+      },
+    ],
+  };
+}
+
+it.live.each<[string, unknown[], number | null, object]>([
+  ["a change of the target", [eventBody("base_ref_changed", 12)], Date.parse(moment(12)), anyPass],
+  [
+    "an automatic change of the target",
+    [eventBody("automatic_base_change_succeeded", 13)],
+    Date.parse(moment(13)),
+    anyPass,
+  ],
+  [
+    "the newest of two changes",
+    [eventBody("base_ref_changed", 18), eventBody("automatic_base_change_succeeded", 12)],
+    Date.parse(moment(18)),
+    doubtFor("targetChanged"),
+  ],
+  [
+    "no change for other events",
+    [eventBody("labeled", 30), eventBody("base_ref_force_pushed", 31)],
+    null,
+    anyPass,
+  ],
+])(
+  "record %s from the events",
+  /** The run is created at minute 14. */
+  function recordRetarget([, events, retargetedAt, judgement]) {
+    return onServers(
+      Effect.fn(
+        /** Serve these events. */
+        function* readEvents(servers) {
+          servers.update({
+            events,
+          });
+
+          const record = yield* inspected(servers);
+
+          expectEqual(record.origin, {
+            ...sampleOrigin(),
+            retargetedAt,
+          });
+
+          expectFields(judgeChange(record, requiredPolicy), judgement);
+        },
+      ),
+    )();
+  },
+);
+
+/** Write an event that does not concern the target. */
+function labelEvent() {
+  return eventBody("labeled", 20);
+}
+
+/** List the given number of events that do not concern the target. */
+function labelEvents(length: number) {
+  return Array.from(
+    {
+      length,
+    },
+    labelEvent,
+  );
+}
+
+it.live(
+  "count a change of the target on the second page of events",
+  onServers(
+    Effect.fn(
+      /** The first page alone shows no change. */
+      function* readSecondPage(servers) {
+        servers.update({
+          events: labelEvents(100),
+        });
+
+        const without = yield* inspected(servers);
+
+        servers.update({
+          events: [...labelEvents(100), eventBody("base_ref_changed", 12)],
+        });
+
+        const record = yield* inspected(servers);
+
+        expectEqual(without.origin?.retargetedAt, null);
+
+        expectEqual(record.origin?.retargetedAt, Date.parse(moment(12)));
+
+        expectEqual(pagesOf(servers, changeRoutes.events), ["1", "1", "2"]);
+      },
+    ),
+  ),
+);
+
+/** Describe a change that was closed before the inspected one was opened. */
+function closedEarlierBody() {
+  return {
+    ...siblingBody({
+      number: 8,
+      closedAt: "2026-01-05T09:59:00Z",
+    }),
+    created_at: "2026-01-05T09:00:00Z",
+  };
+}
+
+it.live.each<[string, unknown, number[]]>([
+  [
+    "an open change",
+    siblingBody({
+      number: 8,
+      closedAt: null,
+    }),
+    [8],
+  ],
+  [
+    "a change closed after the opening",
+    siblingBody({
+      number: 8,
+      closedAt: moment(12),
+    }),
+    [8],
+  ],
+  [
+    "a change closed at the opening",
+    siblingBody({
+      number: 8,
+      closedAt: moment(10),
+    }),
+    [8],
+  ],
+  ["a change closed before the opening", closedEarlierBody(), []],
+  [
+    "a change of another head",
+    siblingBody({
+      number: 8,
+      head: commits.previousHead,
+      closedAt: null,
+    }),
+    [],
+  ],
+])(
+  "judge %s with the same source branch",
+  /** Only a change that can share the runs of the head is listed. */
+  function judgeSibling([, sibling, otherChanges]) {
+    return onServers(
+      Effect.fn(
+        /** Serve this change beside the inspected one. */
+        function* readSibling(servers) {
+          servers.update({
+            siblings: [sibling],
+          });
+
+          const record = yield* inspected(servers);
+
+          expectEqual(record.origin, {
+            ...sampleOrigin(),
+            otherChanges,
+          });
+
+          const judgement = otherChanges.length === 0 ? anyPass : doubtFor("otherChange");
+
+          expectFields(judgeChange(record, requiredPolicy), judgement);
+        },
+      ),
+    )();
+  },
+);
+
+/** Count the reads of both lists that show the origin. */
+function originReads(servers: ChangeServers) {
+  return [timesAsked(servers, changeRoutes.events), timesAsked(servers, changeRoutes.changes)];
+}
+
+it.live(
+  "read neither list of the origin when every run tested the listed commit",
+  onServers(
+    Effect.fn(
+      /** The pull request run is inspected first and needs both lists. */
+      function* skipOrigin(servers) {
+        yield* inspected(servers);
+
+        const needed = originReads(servers);
+
+        serveRuns(servers, [runBody(workflow.runId, 2, "push")]);
+
+        const record = yield* inspected(servers);
+
+        expectEqual(
+          [needed, originReads(servers)],
+          [
+            [1, 1],
+            [1, 1],
+          ],
+        );
+
+        expectEqual(Object.hasOwn(record, "origin"), false);
+      },
+    ),
+  ),
+);
+
+/** Change nothing, so that the sample stays within every limit. */
+function keepSample() {}
+
+/** Refuse the events of the change. */
+function refuseEvents(servers: ChangeServers) {
+  servers.api.answer(changeRoutes.events, failing(403));
+}
+
+/** Refuse the list of changes. */
+function refuseChanges(servers: ChangeServers) {
+  servers.api.answer(changeRoutes.changes, failing(403));
+}
+
+/** Serve as many events as five pages hold. */
+function fillEventPages(servers: ChangeServers) {
+  servers.update({
+    events: labelEvents(500),
+  });
+}
+
+/** Serve one event more than five pages hold. */
+function overflowEventPages(servers: ChangeServers) {
+  servers.update({
+    events: labelEvents(501),
+  });
+}
+
+/** Write a change of another head under a number of its own. */
+function unrelatedChange(_item: unknown, index: number) {
+  return siblingBody({
+    number: index + 8,
+    head: commits.previousHead,
+    closedAt: null,
+  });
+}
+
+/** Serve this many other changes beside the inspected one. */
+function serveOtherChanges(servers: ChangeServers, length: number) {
+  servers.update({
+    siblings: Array.from(
+      {
+        length,
+      },
+      unrelatedChange,
+    ),
+  });
+}
+
+/** Serve as many changes as two pages hold. */
+function fillChangePages(servers: ChangeServers) {
+  serveOtherChanges(servers, 199);
+}
+
+/** Serve one change more than two pages hold. */
+function overflowChangePages(servers: ChangeServers) {
+  serveOtherChanges(servers, 200);
+}
+
+/** Serve a list of changes that lacks the inspected one. */
+function omitOwnChange(servers: ChangeServers) {
+  serveItems(servers, changeRoutes.changes, []);
+}
+
+/** Serve the change with its source branch and without the label of that branch. */
+function omitSourceLabel(servers: ChangeServers) {
+  servers.api.answer(
+    changeRoutes.change,
+    success({
+      ...unchangedChangeBody(),
+      head: {
+        sha: commits.head,
+        ref: sourceBranch.ref,
+        repo: {
+          id: 702,
+        },
+      },
+    }),
+  );
+}
+
+it.live.each<[string, (servers: ChangeServers) => void, (servers: ChangeServers) => void]>([
+  ["the events are refused", keepSample, refuseEvents],
+  ["the list of changes is refused", keepSample, refuseChanges],
+  ["the events exceed five pages", fillEventPages, overflowEventPages],
+  ["the changes exceed two pages", fillChangePages, overflowChangePages],
+  ["the list lacks this change", keepSample, omitOwnChange],
+  ["the source label is unknown", keepSample, omitSourceLabel],
+])(
+  "leave the origin unknown when %s",
+  /** The origin is known directly within the limit. */
+  function leaveUnknown([, within, beyond]) {
+    return onServers(
+      Effect.fn(
+        /** Inspect on both sides of the limit. */
+        function* crossLimit(servers) {
+          within(servers);
+
+          const sound = yield* inspected(servers);
+
+          beyond(servers);
+
+          const record = yield* inspected(servers);
+
+          expectEqual(sound.origin, sampleOrigin());
+
+          expectProvenPass(sound);
+
+          expectEqual(Object.hasOwn(record, "origin"), false);
+
+          expectDoubt(record, "runOriginUnknown");
+        },
+      ),
+    )();
+  },
+);
+
+/** Find the places of the requests for some routes among all requests. */
+function placesOf({ api }: ChangeServers, routes: readonly string[]) {
+  const places: number[] = [];
+
+  for (const [place, { route }] of api.requests().entries()) {
+    if (routes.includes(route)) {
+      places.push(place);
+    }
+  }
+
+  return places;
+}
+
+/** Require that each group of routes was asked, and completely before the next one. */
+function expectOrder(servers: ChangeServers, groups: readonly (readonly string[])[]) {
+  let previous = -1;
+
+  for (const routes of groups) {
+    const places = placesOf(servers, routes);
+
+    expect(places).not.toEqual([]);
+
+    expect(Math.min(...places)).toBeGreaterThan(previous);
+
+    previous = Math.max(...places);
+  }
+}
+
+it.live(
+  "read the work before the discussions and the logs last",
+  onServers(
+    Effect.fn(
+      /** The second look at the work ends before the first discussion is asked. */
+      function* orderReads(servers) {
+        yield* inspected(servers);
+
+        const work = [
+          changeRoutes.checks(commits.head),
+          changeRoutes.statuses(commits.head),
+          changeRoutes.runs,
+          changeRoutes.jobs(1),
+          changeRoutes.jobs(2),
+        ];
+
+        const discussions = [
+          changeRoutes.reviews,
+          changeRoutes.threadComments,
+          changeRoutes.comments,
+        ];
+
+        const log = changeRoutes.log(failedJobId);
+
+        expectOrder(servers, [[changeRoutes.files], work, discussions, [log]]);
+
+        const jobs = placesOf(servers, [changeRoutes.jobs(1), changeRoutes.jobs(2)]);
+
+        const workflows = placesOf(servers, [changeRoutes.workflowFiles]);
+
+        const origin = placesOf(servers, [changeRoutes.events, changeRoutes.changes]);
+
+        const lastChange = placesOf(servers, [changeRoutes.change]).at(-1);
+
+        expect(Math.min(...workflows)).toBeGreaterThan(Math.max(...jobs));
+
+        expect(Math.min(...origin)).toBeGreaterThan(Math.max(...workflows));
+
+        expect(lastChange).toBeGreaterThan(Math.max(...placesOf(servers, discussions)));
+
+        expectEqual(servers.api.requests().at(-1)?.route, log);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "keep the compared time before the logs when the head moves during one",
+  onServers(
+    Effect.fn(
+      /** Nothing is compared after the log, so the record must not claim it. */
+      function* moveDuringLog(servers) {
+        const times = {
+          log: -Infinity,
+        };
+
+        /** Push another commit and note the time. */
+        function push() {
+          times.log = Date.now();
+
+          moveHeadAway(servers);
+        }
+
+        servers.api.runStepAt(changeRoutes.log(failedJobId), 1, push);
+
+        const record = yield* inspected(servers);
+
+        expect(record.comparedAt).toBeLessThanOrEqual(times.log);
+
+        expectEqual(record.candidate, sampleCandidate());
+
+        expectEqual(partsOf(record), sampleParts());
+
+        expectEqual(servers.api.requests().at(-1)?.route, changeRoutes.log(failedJobId));
+      },
+    ),
+  ),
+);
+
+/** Name the largest number of items that the pages of each list of a discussion hold. */
+const fullLists = {
+  reviews: 500,
+  threadComments: 1000,
+  comments: 500,
+};
+
+/** Write as many items as a list holds, the first with a text of its own. */
+function fullList<T>(length: number, write: (id: number, body: string) => T, texts: LongTexts) {
+  /** Number the items. */
+  function writeItem(_item: unknown, index: number) {
+    return write(10_000 + index, index === 0 ? texts.first : texts.other);
+  }
+
+  return Array.from(
+    {
+      length,
+    },
+    writeItem,
+  );
+}
+
+/** Name the texts of a full list. */
+type LongTexts = {
+  /** Hold the text of the first item. */
+  readonly first: string;
+
+  /** Hold the text of every other item. */
+  readonly other: string;
+};
+
+/** Write one review with a text. */
+function writtenReview(id: number, body: string) {
+  return {
+    ...reviewBody(id),
+    body,
+  };
+}
+
+/** Write one comment on a line with a text. */
+function writtenThread(id: number, body: string) {
+  return {
+    ...threadBody(id, 11),
+    body,
+  };
+}
+
+/** Fill every list of the discussions up to its page limit with these texts. */
+function fillDiscussions(servers: ChangeServers, texts: LongTexts) {
+  const reviews = fullList(fullLists.reviews, writtenReview, texts);
+
+  const threads = fullList(fullLists.threadComments, writtenThread, texts);
+
+  const comments = fullList(fullLists.comments, commentBody, texts);
+
+  serveItems(servers, changeRoutes.reviews, reviews);
+
+  serveItems(servers, changeRoutes.threadComments, threads);
+
+  serveItems(servers, changeRoutes.comments, comments);
+}
+
+/** Describe any item with a text. */
+type Textual = {
+  /** Hold the text. */
+  readonly body: string;
+};
+
+/** Read the text of one item. */
+function textOf({ body }: Textual) {
+  return body;
+}
+
+/** Read the texts of one discussion. */
+function textsOfThread({ comments }: Thread) {
+  return comments.map(textOf);
+}
+
+/** List every text of the discussions of a record. */
+function discussionTexts({ reviews, threads, comments }: ChangeInspection) {
+  return [
+    ...(reviews?.items.map(textOf) ?? []),
+    ...(threads?.items.flatMap(textsOfThread) ?? []),
+    ...(comments?.items.map(textOf) ?? []),
+  ];
+}
+
+/** Count the bytes of a text. */
+function bytesOf(text: string) {
+  return Buffer.byteLength(text);
+}
+
+/** Add two numbers of bytes. */
+function addBytes(total: number, bytes: number) {
+  return total + bytes;
+}
+
+/** Describe the sample with full lists of discussions in the given coverage. */
+function fullParts(coverage: string, reason: string | undefined) {
+  return {
+    ...sampleParts(),
+    reviews: [coverage, reason, fullLists.reviews],
+    threads: [coverage, reason, fullLists.threadComments],
+    comments: [coverage, reason, fullLists.comments],
+  };
+}
+
+it.live(
+  "cut long discussions to their limits and keep every item and all the work",
+  onServers(
+    Effect.fn(
+      /** Short texts in lists of the same length stay complete. */
+      function* limitDiscussions(servers) {
+        fillDiscussions(servers, {
+          first: "word ".repeat(4000),
+          other: "word ".repeat(200),
+        });
+
+        const long = yield* inspected(servers);
+
+        fillDiscussions(servers, {
+          first: "short",
+          other: "short",
+        });
+
+        const short = yield* inspected(servers);
+
+        const sizes = discussionTexts(long).map(bytesOf);
+
+        expectEqual(partsOf(short), fullParts("complete", undefined));
+
+        expectEqual(partsOf(long), fullParts("truncated", "limit"));
+
+        expect(Math.max(...sizes)).toBe(16 * 1024);
+
+        expect(sizes.reduce(addBytes, 0)).toBe(256 * 1024);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "leave no part of a credential that crosses the border of the cut",
+  onServers(
+    Effect.fn(
+      /** The same token far from the border is replaced as a whole. */
+      function* cutCredential(servers) {
+        const token = `ghp_${"Z".repeat(36)}`;
+
+        const filler = `${"a".repeat(16 * 1024 - 11)} `;
+
+        serveItems(servers, changeRoutes.comments, [
+          commentBody(6301, `${filler}${token} end`),
+          commentBody(6302, `near ${token} end`),
+        ]);
+
+        const record = yield* inspected(servers);
+
+        const crossing = commentOf(record, "6301")?.body ?? "";
+
+        expectFields(commentOf(record, "6302"), {
+          body: "near [redacted] end",
+        });
+
+        expect(crossing.startsWith(filler)).toBe(true);
+
+        expect(bytesOf(crossing)).toBeLessThanOrEqual(16 * 1024);
+
+        expect(JSON.stringify(record)).not.toContain("ghp_");
+      },
+    ),
+  ),
+);
+
+/** Inspect soundly, then again with a move at the first request for this route. */
+const inspectedAround = Effect.fn(function* (
+  servers: ChangeServers,
+  route: string,
+  move: (servers: ChangeServers) => void,
+) {
+  const sound = yield* inspected(servers);
+
+  const next = timesAsked(servers, route) + 1;
+
+  /** Apply the move. */
+  function apply() {
+    move(servers);
+  }
+
+  servers.api.runStepAt(route, next, apply);
+
+  const record = yield* inspected(servers);
+
+  return {
+    sound,
+    record,
+  };
+});
+
+it.live(
+  "discard every part when the head moves during the discussions",
+  onServers(
+    Effect.fn(
+      /** The inspection before the move is complete. */
+      function* moveDuringReviews(servers) {
+        const { sound, record } = yield* inspectedAround(
+          servers,
+          changeRoutes.reviews,
+          moveHeadAway,
+        );
+
+        expectEqual(partsOf(sound), sampleParts());
+
+        expectEqual(partsOf(record), emptyParts("unavailable", "changed"));
+
+        expectEqual(partOf(record.workflows), ["unavailable", "changed", 0]);
+
+        expectEqual(Object.hasOwn(record, "origin"), false);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "discard files and workflow files when the tip moves during the discussions",
+  onServers(
+    Effect.fn(
+      /** The parts of the head stay. */
+      function* advanceDuringReviews(servers) {
+        const { sound, record } = yield* inspectedAround(
+          servers,
+          changeRoutes.reviews,
+          moveTargetTip,
+        );
+
+        expectEqual(partsOf(sound), sampleParts());
+
+        expectEqual(partsOf(record), {
+          ...sampleParts(),
+          files: ["unavailable", "changed", 0],
+        });
+
+        expectEqual(partOf(record.workflows), ["unavailable", "changed", 0]);
+
+        expectEqual(record.candidate, {
+          ...sampleCandidate(),
+          targetTip: null,
+          comparisonBase: null,
+          mergeSha: null,
+        });
+      },
+    ),
+  ),
+);
+
+it.live.each<[string, number, unknown[]]>([
+  ["refused", 403, ["forbidden", "refused", 0]],
+  ["broken", 500, ["unavailable", undefined, 0]],
+])(
+  "empty the discussions alone when the read after them is %s",
+  /** The second look before them succeeded, so every other part stays. */
+  function failConfirmation([, status, discussion]) {
+    return onServers(
+      Effect.fn(
+        /** Fail the read of the change from the first discussion on. */
+        function* failAfterReviews(servers) {
+          /** Fail every later read of the change. */
+          function fail() {
+            servers.api.answer(changeRoutes.change, failing(status));
+          }
+
+          const { sound, record } = yield* inspectedAround(servers, changeRoutes.reviews, fail);
+
+          expectEqual(partsOf(sound), sampleParts());
+
+          expectEqual(partsOf(record), {
+            ...sampleParts(),
+            reviews: discussion,
+            threads: discussion,
+            comments: discussion,
+          });
+
+          expectEqual(record.candidate, sampleCandidate());
+
+          expectEqual([partOf(record.workflows), record.origin], [whole(3), sampleOrigin()]);
+        },
+      ),
+    )();
+  },
+);
+
+/** Give the path of the target to another repository. */
+function replaceTarget(servers: ChangeServers) {
+  servers.update({
+    targetId: "799",
+  });
+}
+
+/** Let the change come from another repository. */
+function replaceSource(servers: ChangeServers) {
+  servers.update({
+    sourceId: "798",
+  });
+}
+
+/** Name the outcome of a call whose repositories are not the verified ones. */
+const otherRepository = {
+  _tag: "RepositoryFailure",
+  reason: "Changed",
+};
+
+/** Count the reads of the change before the first list of files, of which the last opens it. */
+function readsBeforeFiles({ api }: ChangeServers) {
+  const requests = api.requests();
+
+  /** Detect the list of files. */
+  function asksFiles({ route }: ServedRequest) {
+    return route === changeRoutes.files;
+  }
+
+  /** Detect a read of the change. */
+  function asksChange({ route }: ServedRequest) {
+    return route === changeRoutes.change;
+  }
+
+  return requests.slice(0, requests.findIndex(asksFiles)).filter(asksChange).length;
+}
+
+/** Choose the request at which a repository changes, from the log of one sound inspection. */
+type RequestChoice = (servers: ChangeServers) => readonly [string, number];
+
+/** Choose the read of the change that opens it in the next inspection. */
+function atOpening(servers: ChangeServers): readonly [string, number] {
+  const next = timesAsked(servers, changeRoutes.change) + readsBeforeFiles(servers);
+
+  return [changeRoutes.change, next];
+}
+
+/** Choose the first request of a route in the next inspection. */
+function atRoute(route: string): RequestChoice {
+  /** Count from the requests of the sound inspection. */
+  return function choose(servers) {
+    return [route, timesAsked(servers, route) + 1];
+  };
+}
+
+const repositoryMoves: readonly [string, (servers: ChangeServers) => void][] = [
+  ["target", replaceTarget],
+  ["source", replaceSource],
+];
+
+const changeMoments: readonly [string, RequestChoice][] = [
+  ["at the opening", atOpening],
+  ["during the files", atRoute(changeRoutes.files)],
+  ["before the second look", atRoute(changeRoutes.jobs(2))],
+  ["during the discussions", atRoute(changeRoutes.reviews)],
+];
+
+/** Pair each replaced repository with each time of the replacement. */
+function replacementCases() {
+  const cases: [string, string, (servers: ChangeServers) => void, RequestChoice][] = [];
+
+  for (const [side, replace] of repositoryMoves) {
+    for (const [time, choose] of changeMoments) {
+      cases.push([side, time, replace, choose]);
+    }
+  }
+
+  return cases;
+}
+
+it.live.each(replacementCases())(
+  "fail the whole call when the %s repository changes %s",
+  /** The inspection before it names both verified repositories. */
+  function replaceRepository([, , replace, choose]) {
+    return onServers(
+      Effect.fn(
+        /** Replace the repository at the chosen request. */
+        function* replaceDuringCall(servers) {
+          const sound = yield* inspected(servers);
+
+          const [route, time] = choose(servers);
+
+          /** Replace the repository. */
+          function apply() {
+            replace(servers);
+          }
+
+          servers.api.runStepAt(route, time, apply);
+
+          expectFields(sound.candidate, {
+            targetRepositoryId: changeIdentities.repositoryId,
+            sourceRepositoryId: changeIdentities.forkId,
+          });
+
+          yield* refused(inspection(servers), otherRepository);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "fail a revision when another repository takes its path before the second look",
+  onServers(
+    Effect.fn(
+      /** The inspection before it names the verified repository. */
+      function* replaceForRevision(servers) {
+        const request = revisionRequest(commits.head);
+
+        const sound = yield* inspected(servers, request);
+
+        const next = timesAsked(servers, changeRoutes.jobs(2)) + 1;
+
+        /** Replace the repository. */
+        function apply() {
+          replaceTarget(servers);
+        }
+
+        servers.api.runStepAt(changeRoutes.jobs(2), next, apply);
+
+        expectFields(sound.candidate, {
+          targetRepositoryId: changeIdentities.repositoryId,
+        });
+
+        yield* refused(inspection(servers, request), otherRepository);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "empty every part of a revision when the read of its identity fails",
+  onServers(
+    Effect.fn(
+      /** The repository is read soundly for the target and fails afterwards. */
+      function* failIdentityRead(servers) {
+        const request = revisionRequest(commits.head);
+
+        const sound = yield* inspected(servers, request);
+
+        const next = timesAsked(servers, changeRoutes.jobs(2)) + 1;
+
+        /** Fail every later read of the repository. */
+        function fail() {
+          servers.api.answer(changeRoutes.repository, failing(500));
+        }
+
+        servers.api.runStepAt(changeRoutes.jobs(2), next, fail);
+
+        const record = yield* inspected(servers, request);
+
+        const empty = ["unavailable", undefined, 0];
+
+        expectEqual(partOf(sound.checks), whole(5));
+
+        expectEqual(partsOf(record), {
+          checks: empty,
+          statuses: empty,
+          runs: empty,
+          jobs: empty,
+        });
+      },
+    ),
+  ),
+);
+
+/** Fill a digest key of 32 equal bytes. */
+function digestKeyOf(byte: number) {
+  return new Uint8Array(32).fill(byte);
+}
+
+/** Run an inspection whose reader digests hidden texts with this key, or with its own one. */
+function inspectedWithKey(servers: ChangeServers, digestKey?: Uint8Array) {
+  const options = digestKey
+    ? {
+        digestKey,
+      }
+    : {};
+
+  const reader = githubChanges(servers.instance, options);
+
+  /** Take the record without the binding. */
+  function recordOf({ value }: Effect.Success<ReturnType<typeof inspection>>) {
+    return value;
+  }
+
+  return inspectChange(servers.host(), reader, changeRequest()).pipe(
+    Effect.map(recordOf),
+    Effect.result,
+    Effect.map(expectAccepted),
+  );
+}
+
+/** Write a comment whose text hides this password. */
+function secretComment(password: string) {
+  return commentBody(6301, `API_TOKEN=${password}`);
+}
+
+/** Read the digest of the first comment. */
+function commentDigest({ comments }: ChangeInspection) {
+  return comments?.items.at(0)?.citation.digest;
+}
+
+it.live(
+  "cite a hidden text by a digest that only its key and its original text give",
+  onServers(
+    Effect.fn(
+      /** An equal text under the same key is the control for an edit and for another key. */
+      function* digestHiddenText(servers) {
+        const key = digestKeyOf(1);
+
+        serveItems(servers, changeRoutes.comments, [secretComment("first-password")]);
+
+        const first = yield* inspectedWithKey(servers, key);
+
+        const again = yield* inspectedWithKey(servers, key);
+
+        const otherKey = yield* inspectedWithKey(servers, digestKeyOf(2));
+
+        serveItems(servers, changeRoutes.comments, [secretComment("second-password")]);
+
+        const edited = yield* inspectedWithKey(servers, key);
+
+        expectEqual(commentDigest(again), commentDigest(first));
+
+        expect(commentDigest(edited)).not.toBe(commentDigest(first));
+
+        expect(commentDigest(otherKey)).not.toBe(commentDigest(first));
+
+        // The plain digest of the right guess would confirm the password.
+        expect(commentDigest(first)).not.toBe(jsonDigest(secretComment("first-password")));
+      },
+    ),
+  ),
+);
+
+/** Write a comment on a line with its fields in the order of the decoded entry. */
+function orderedThread(id: number, body: string) {
+  const { user, path, line, original_line, commit_id, original_commit_id, created_at, updated_at } =
+    threadBody(id, 11);
+
+  return {
+    id,
+    user,
+    body,
+    created_at,
+    updated_at,
+    path,
+    line,
+    original_line,
+    commit_id,
+    original_commit_id,
+  };
+}
+
+/** Write one review, comment on a line and comment with the same text. */
+function writtenEntries(body: string) {
+  return [writtenReview(6101, body), orderedThread(6201, body), commentBody(6301, body)];
+}
+
+/** Serve one item of each kind of discussion. */
+function serveEntries(servers: ChangeServers, body: string) {
+  const [review, thread, comment] = writtenEntries(body);
+
+  serveItems(servers, changeRoutes.reviews, [review]);
+
+  serveItems(servers, changeRoutes.threadComments, [thread]);
+
+  serveItems(servers, changeRoutes.comments, [comment]);
+}
+
+/** List the digests of the discussions in the order of the written entries. */
+function discussionDigests({ reviews, threads, comments }: ChangeInspection) {
+  return [reviews, threads, comments].map(firstDigest);
+}
+
+/** Read the digest of the first item of a part. */
+function firstDigest(section: Section<Cited> | undefined) {
+  return section?.items.at(0)?.citation.digest;
+}
+
+it.live(
+  "key the digest of each kind of hidden text and keep that of an open one",
+  onServers(
+    Effect.fn(
+      /** An open text has the plain digest with a given key and without one. */
+      function* digestEachKind(servers) {
+        const open = "No credential here";
+
+        const hidden = "API_TOKEN=first-password";
+
+        serveEntries(servers, open);
+
+        const keyed = yield* inspectedWithKey(servers, digestKeyOf(1));
+
+        const unkeyed = yield* inspectedWithKey(servers);
+
+        serveEntries(servers, hidden);
+
+        const secret = yield* inspectedWithKey(servers, digestKeyOf(1));
+
+        const plainOpen = writtenEntries(open).map(jsonDigest);
+
+        const plainHidden = writtenEntries(hidden).map(jsonDigest);
+
+        expectEqual(discussionDigests(keyed), plainOpen);
+
+        expectEqual(discussionDigests(unkeyed), plainOpen);
+
+        for (const [kind, digest] of discussionDigests(secret).entries()) {
+          expect(digest).not.toBe(plainHidden[kind]);
+        }
+      },
+    ),
+  ),
+);
+
+it.live.each<[string, string]>([
+  ["head", commits.head],
+  ["target tip", commits.targetTip],
+])(
+  "claim no equal workflow file when the read of the %s fails",
+  /** All reads succeed first and prove equality. */
+  function failCommitRead([, failed]) {
+    return onServers(
+      Effect.fn(
+        /** Fail the read of this commit alone. */
+        function* failWorkflowRead(servers) {
+          const sound = yield* inspected(servers);
+
+          /** Answer the failed commit with an error and every other one soundly. */
+          function reply({ query }: ServedRequest) {
+            return query.ref === failed ? failing(500) : success(directoryOf(1));
+          }
+
+          servers.api.answerWith(changeRoutes.workflowFiles, reply);
+
+          const record = yield* inspected(servers);
+
+          expectProvenPass(sound);
+
+          expect(record.workflows?.items.map(commitOfEntry)).not.toContain(failed);
+
+          expect(record.workflows?.coverage).not.toBe("complete");
+
+          expect(judgeChange(record, requiredPolicy)).not.toMatchObject({
+            status: "passed",
+            caveats: expect.not.arrayContaining(["workflowUnverified"]),
+          });
+        },
+      ),
+    )();
+  },
+);
+
+/** Read the commit of one workflow entry. */
+function commitOfEntry({ commit }: WorkflowFile) {
+  return commit;
+}

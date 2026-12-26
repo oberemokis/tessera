@@ -1,12 +1,14 @@
 import { expect, it } from "@effect/vitest";
-import { Clock, Effect, Fiber, Result } from "effect";
+import { Clock, Effect, Fiber, Queue, Result } from "effect";
 import { TestClock } from "effect/testing";
 import type { RepositoryMapping } from "../core/repository.ts";
 import type { GatePolicy } from "../evaluation/change-gate.ts";
+import { inspectHostBudget } from "../orchestration/preflight.ts";
 import { AccessDenied } from "../policies/access.ts";
 import {
   accounts,
   apps,
+  changeIdentities,
   changeReference,
   changeRoutes,
   changeServers,
@@ -17,8 +19,10 @@ import {
   otherBranch,
   refusal,
   revisionReference,
+  sourceBranch,
   targetBranch,
   workflow,
+  workflowBlobs,
   type ChangeServers,
   type ServedRequest,
 } from "./change-inspection-fixture.ts";
@@ -33,7 +37,7 @@ import {
 } from "./change-observation.ts";
 import { githubChanges } from "./github-changes.ts";
 import { firstSite, sampleNumber } from "./repository-host-fixture.ts";
-import { lookupRepository, type RepositoryHost } from "./repository-host.ts";
+import { lookupRepository, repositoryMeasures, type RepositoryHost } from "./repository-host.ts";
 
 const stage = "STAGE-review";
 
@@ -201,6 +205,21 @@ function revisionSubject(): Subject {
   };
 }
 
+/** Bound a wait in time and in the requests of all its polls. */
+type Limits = {
+  /** Supply the longest time that a stored time can lie ahead, in milliseconds. */
+  readonly waitLimit: number;
+
+  /** Supply the number of requests that all polls of one wait can send. */
+  readonly callLimit: number;
+};
+
+/** Stay above every time and request count of a case that does not test a limit. */
+const generous: Limits = {
+  waitLimit: 24 * hour,
+  callLimit: 10_000,
+};
+
 /** Take one step of a stored wait. */
 function step(
   servers: ChangeServers,
@@ -209,14 +228,36 @@ function step(
   host: RepositoryHost = servers.host(),
   waitPolicy: GatePolicy = policy,
   subject: Subject = sampleSubject(),
+  limits: Limits = generous,
 ) {
   const settings = {
     reader: githubChanges(servers.instance),
     policy: waitPolicy,
     subject,
+    ...limits,
   };
 
   return observeChange(host, settings, observation, request);
+}
+
+/** Take one step of a stored wait under its own limits. */
+function limitedStep(
+  servers: ChangeServers,
+  observation: unknown,
+  changes: Partial<Limits>,
+  request: InspectionRequest = caller(),
+) {
+  const limits = {
+    ...generous,
+    ...changes,
+  };
+
+  return step(servers, observation, request, servers.host(), policy, sampleSubject(), limits);
+}
+
+/** Count the requests that both servers received. */
+function sentRequests({ api, storage }: ChangeServers) {
+  return api.requests().length + storage.requests().length;
 }
 
 /** Take one step and advance the clock until it is due. */
@@ -272,6 +313,11 @@ function serveRun(servers: ChangeServers, event: string) {
     status: "completed",
     conclusion: "success",
     check_suite_id: apps.actions.suiteId,
+    created_at: moment(14),
+    head_branch: sourceBranch.ref,
+    head_repository: {
+      id: Number(changeIdentities.forkId),
+    },
   };
 
   /** Return the run for its own commit alone, as the host does. */
@@ -1297,6 +1343,732 @@ it.effect(
   ),
 );
 
+/** Lie far beyond every wait limit of a case. */
+const farTime = 10_000 * hour;
+
+it.effect(
+  "limit a stored deadline from the time of each step",
+  onServers(
+    Effect.fn(
+      /** The second step has a shorter limit and starts later, so its own time counts. */
+      function* limitDeadline(servers) {
+        serveScan(servers, null);
+
+        const stored = yield* started(servers, {
+          deadline: farTime,
+        });
+
+        const first = yield* limitedStep(servers, stored, {
+          waitLimit: 30_000,
+        });
+
+        yield* TestClock.adjust(20_000);
+
+        const second = yield* limitedStep(servers, first.observation, {
+          waitLimit: 5000,
+        });
+
+        expectFields(first, {
+          state: "waiting",
+          observation: {
+            deadline: 30_000,
+            notBefore: 15_000,
+          },
+        });
+
+        expectFields(second, {
+          state: "waiting",
+          observation: {
+            deadline: 25_000,
+            polls: 2,
+          },
+        });
+      },
+    ),
+  ),
+);
+
+it.effect(
+  "end the sleep for a far poll time at the wait limit",
+  onServers(
+    Effect.fn(
+      /** The wait expires once the clock reaches the limit, not the stored time. */
+      function* limitSleep(servers) {
+        const stored = yield* started(servers, {
+          notBefore: farTime,
+        });
+
+        const fiber = yield* Effect.forkChild(
+          limitedStep(servers, stored, {
+            waitLimit: 10_000,
+          }),
+        );
+
+        yield* TestClock.adjust(9999);
+
+        expectEqual(fiber.pollUnsafe(), undefined);
+
+        yield* TestClock.adjust(1);
+
+        const ended = yield* Fiber.join(fiber);
+
+        expectFields(ended, {
+          state: "expired",
+          result: null,
+          observation: {
+            deadline: 10_000,
+            notBefore: 10_000,
+          },
+        });
+      },
+    ),
+  ),
+);
+
+it.effect(
+  "keep stored times below the wait limit as they are",
+  onServers(
+    Effect.fn(
+      /** The step is due at its stored time, and the deadline stays. */
+      function* keepTimes(servers) {
+        const stored = yield* started(servers, {
+          deadline: 40_000,
+          notBefore: 10_000,
+        });
+
+        const fiber = yield* Effect.forkChild(
+          limitedStep(servers, stored, {
+            waitLimit: 50_000,
+          }),
+        );
+
+        yield* TestClock.adjust(10_000);
+
+        const polled = yield* Fiber.join(fiber);
+
+        expectFields(polled, {
+          state: "settled",
+          observation: {
+            deadline: 40_000,
+            notBefore: 25_000,
+          },
+        });
+      },
+    ),
+  ),
+);
+
+it.effect.each<[string, InspectionRequest, (host: RepositoryHost) => RepositoryHost, object]>([
+  [
+    "a withdrawn grant",
+    withdrawn(),
+    unchanged,
+    {
+      _tag: "AccessDenied",
+    },
+  ],
+  [
+    "another project",
+    {
+      ...caller(),
+      projectId: "PROJECT-b",
+    },
+    unchanged,
+    {
+      _tag: "AccessDenied",
+    },
+  ],
+  [
+    "a changed target",
+    caller(),
+    remapped,
+    {
+      reason: "Changed",
+    },
+  ],
+])(
+  "refuse %s before the sleep and without a request",
+  /** The owner completes the same wait afterwards. */
+  function refuseBeforeSleep([, request, change, expected]) {
+    return onServers(
+      Effect.fn(
+        /** The clock stands still until the step has ended. */
+        function* refuseAtOnce(servers) {
+          const observation = yield* inspectedWait(servers);
+
+          const stored = {
+            ...observation,
+            notBefore: 10_000,
+          };
+
+          const before = sentRequests(servers);
+
+          const fiber = yield* Effect.forkChild(
+            step(servers, stored, request, change(servers.host())),
+          );
+
+          yield* TestClock.adjust(0);
+
+          expectEnded(fiber);
+
+          const observed = yield* Effect.result(Fiber.join(fiber));
+
+          expectSilentRefusal(observed, expected);
+
+          expectEqual(sentRequests(servers), before);
+
+          const sound = yield* poll(servers, stored);
+
+          expectFields(sound, {
+            state: "settled",
+            result: {
+              status: "passed",
+            },
+          });
+        },
+      ),
+    )();
+  },
+);
+
+/** Hold a grant that a test can withdraw, and count how often it is read. */
+function countedGrant() {
+  let granted = true;
+
+  let reads = 0;
+
+  /** Read the present grant. */
+  function currentFacts() {
+    reads += 1;
+
+    return granted
+      ? Effect.succeed(grantedFacts())
+      : Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+  }
+
+  /** Withdraw the grant for every later read. */
+  function revoke() {
+    granted = false;
+  }
+
+  /** Count the reads so far. */
+  function timesRead() {
+    return reads;
+  }
+
+  const request: InspectionRequest = {
+    ...caller(),
+    facts: Effect.suspend(currentFacts),
+  };
+
+  return {
+    request,
+    revoke,
+    timesRead,
+  };
+}
+
+it.effect.each<[string, boolean]>([
+  ["refuse a grant that ends during the sleep and send nothing", true],
+  ["complete the poll of a grant that lasts through the sleep", false],
+])(
+  "%s",
+  /** A grant that lasts completes the poll. */
+  function checkAroundSleep([, isWithdrawn]) {
+    return onServers(
+      Effect.fn(
+        /** Change the grant while the step sleeps. */
+        function* sleepWithGrant(servers) {
+          const observation = yield* inspectedWait(servers);
+
+          const stored = {
+            ...observation,
+            notBefore: 10_000,
+          };
+
+          const grant = countedGrant();
+
+          const before = sentRequests(servers);
+
+          const fiber = yield* Effect.forkChild(step(servers, stored, grant.request));
+
+          yield* TestClock.adjust(0);
+
+          const readBeforeSleep = grant.timesRead() > 0;
+
+          if (isWithdrawn) {
+            grant.revoke();
+          }
+
+          yield* TestClock.adjust(10_000);
+
+          const observed = yield* Effect.result(Fiber.join(fiber));
+
+          expectEqual(readBeforeSleep, true);
+
+          if (isWithdrawn) {
+            expectSilentRefusal(observed, {
+              _tag: "AccessDenied",
+            });
+
+            expectEqual(sentRequests(servers), before);
+
+            return;
+          }
+
+          expectFields(observed, {
+            _tag: "Success",
+            success: {
+              state: "settled",
+            },
+          });
+        },
+      ),
+    )();
+  },
+);
+
+it.effect(
+  "count every request of each poll in the stored wait",
+  onServers(
+    Effect.fn(
+      /** The first record has no count, which stands for none. */
+      function* countCalls(servers) {
+        serveScan(servers, null);
+
+        const stored = yield* started(servers);
+
+        const before = sentRequests(servers);
+
+        const first = yield* poll(servers, stored);
+
+        const firstCalls = sentRequests(servers) - before;
+
+        const second = yield* poll(servers, first.observation);
+
+        const allCalls = sentRequests(servers) - before;
+
+        expect(firstCalls).toBeGreaterThan(0);
+
+        expect(allCalls).toBeGreaterThan(firstCalls);
+
+        expectFields(first.observation, {
+          calls: firstCalls,
+        });
+
+        expectFields(second.observation, {
+          calls: allCalls,
+        });
+      },
+    ),
+  ),
+);
+
+it.effect.each<[string, string, number]>([
+  ["an outage of the verification", changeRoutes.principal, 500],
+  ["a rate limit of the verification", changeRoutes.principal, 429],
+  ["a rate limit of the files", changeRoutes.files, 429],
+])(
+  "count the requests of a poll with %s",
+  /** The count adds to the one of the record. */
+  function countFailedPoll([, route, status]) {
+    return onServers(
+      Effect.fn(
+        /** The record already holds five requests. */
+        function* countFailure(servers) {
+          const observation = yield* started(servers);
+
+          const stored = {
+            ...observation,
+            calls: 5,
+          };
+
+          servers.api.answer(route, refusal(status));
+
+          const before = sentRequests(servers);
+
+          const polled = yield* poll(servers, stored);
+
+          const sent = sentRequests(servers) - before;
+
+          expect(sent).toBeGreaterThan(0);
+
+          expectFields(polled, {
+            state: "waiting",
+            observation: {
+              calls: 5 + sent,
+            },
+          });
+        },
+      ),
+    )();
+  },
+);
+
+/** Poll a stored wait once under a limit of requests and count what was sent. */
+const pollWithin = Effect.fn(
+  /** A step that is due at once needs no clock change. */
+  function* sendWithin(servers: ChangeServers, stored: unknown, callLimit: number) {
+    const before = sentRequests(servers);
+
+    const polled = yield* limitedStep(servers, stored, {
+      callLimit,
+    });
+
+    return {
+      polled,
+      sent: sentRequests(servers) - before,
+    };
+  },
+);
+
+it.effect.each<[string, number]>([
+  ["inside the verification", 2],
+  ["inside the inspection", 6],
+])(
+  "expire without a pass at a call limit %s",
+  /** The limit that equals the need of one poll passes. */
+  function stopAtCallLimit([, callLimit]) {
+    return onServers(
+      Effect.fn(
+        /** Measure the need of one poll first. */
+        function* limitCalls(servers) {
+          const stored = yield* started(servers);
+
+          const sound = yield* pollWithin(servers, stored, generous.callLimit);
+
+          const enough = yield* pollWithin(servers, stored, sound.sent);
+
+          const short = yield* pollWithin(servers, stored, callLimit);
+
+          expectFields(enough.polled, {
+            state: "settled",
+            result: {
+              status: "passed",
+            },
+            observation: {
+              calls: sound.sent,
+            },
+          });
+
+          expectEqual(short.sent, callLimit);
+
+          expectFields(short.polled, {
+            state: "expired",
+            observation: {
+              calls: callLimit,
+            },
+          });
+
+          expect(short.polled.result?.status).not.toBe("passed");
+        },
+      ),
+    )();
+  },
+);
+
+it.effect.each<[string, number]>([
+  ["at the limit", 500],
+  ["far above the limit", 1_000_000],
+])(
+  "expire a wait with its calls %s without a request",
+  /** One call below the limit the step still sends a request, and a stranger is refused. */
+  function expireSpent([, calls]) {
+    return onServers(
+      Effect.fn(
+        /** The stored inspection is green. */
+        function* expireWithoutRequest(servers) {
+          const observation = yield* inspectedWait(servers);
+
+          const spent = {
+            ...observation,
+            calls,
+          };
+
+          const almostSpent = {
+            ...observation,
+            calls: 499,
+          };
+
+          const ended = yield* pollWithin(servers, spent, 500);
+
+          const refused = yield* Effect.result(
+            limitedStep(
+              servers,
+              spent,
+              {
+                callLimit: 500,
+              },
+              withdrawn(),
+            ),
+          );
+
+          const open = yield* pollWithin(servers, almostSpent, 500);
+
+          expectEqual(ended.sent, 0);
+
+          expectFields(ended.polled, {
+            state: "expired",
+            result: null,
+            observation: {
+              calls,
+              polls: 1,
+            },
+          });
+
+          expectSilentRefusal(refused, {
+            _tag: "AccessDenied",
+          });
+
+          expectEqual(open.sent, 1);
+        },
+      ),
+    )();
+  },
+);
+
+/** Ask with a budget of requests that the caller sets for itself. */
+function budgetedCaller(calls: number): InspectionRequest {
+  const limits = {
+    calls,
+  };
+
+  return {
+    ...caller(),
+    budget: {
+      limits,
+      problem: inspectHostBudget(limits, stage, repositoryMeasures),
+    },
+  };
+}
+
+it.effect(
+  "stop at a smaller budget of the caller and fail the step",
+  onServers(
+    Effect.fn(
+      /** A budget that covers the poll passes under the same call limit. */
+      function* keepBudget(servers) {
+        const stored = yield* started(servers);
+
+        const before = sentRequests(servers);
+
+        const failed = yield* Effect.result(
+          limitedStep(
+            servers,
+            stored,
+            {
+              callLimit: 1000,
+            },
+            budgetedCaller(2),
+          ),
+        );
+
+        const sent = sentRequests(servers) - before;
+
+        const sound = yield* limitedStep(
+          servers,
+          stored,
+          {
+            callLimit: 1000,
+          },
+          budgetedCaller(1000),
+        );
+
+        expectEqual(sent, 2);
+
+        expectSilentRefusal(failed, {
+          _tag: "RepositoryFailure",
+          reason: "Exhausted",
+        });
+
+        expectFields(sound, {
+          state: "settled",
+          result: {
+            status: "passed",
+          },
+        });
+      },
+    ),
+  ),
+);
+
+/** Give the workflow file another content at the tip of the target branch. */
+function serveOtherWorkflowAtTip(servers: ChangeServers) {
+  servers.update({
+    workflowBlobs: {
+      [commits.head]: workflowBlobs.present,
+      [commits.targetTip]: workflowBlobs.earlier,
+      [commits.merge]: workflowBlobs.present,
+    },
+  });
+}
+
+it.effect(
+  "settle at once on another workflow file at the target tip",
+  onServers(
+    Effect.fn(
+      /** The same wait passes while both files are equal. */
+      function* differAtTip(servers) {
+        const observation = yield* started(servers);
+
+        const sound = yield* poll(servers, observation);
+
+        serveOtherWorkflowAtTip(servers);
+
+        const differing = yield* poll(servers, observation);
+
+        expectPassed(sound, 0);
+
+        expectFields(differing, {
+          state: "settled",
+          result: {
+            status: "inconclusive",
+            reasons: [
+              {
+                code: "workflowDiffers",
+              },
+            ],
+          },
+        });
+      },
+    ),
+  ),
+);
+
+it.effect(
+  "keep the wait open while the origin of a run is unknown",
+  onServers(
+    Effect.fn(
+      /** The events of the change cannot be read, then they can. */
+      function* awaitOrigin(servers) {
+        const observation = yield* started(servers);
+
+        const sound = yield* poll(servers, observation);
+
+        servers.api.answer(changeRoutes.events, refusal(404));
+
+        const unknown = yield* poll(servers, observation);
+
+        expectPassed(sound, 0);
+
+        expectFields(unknown, {
+          state: "waiting",
+          result: {
+            status: "inconclusive",
+            reasons: [
+              {
+                code: "runOriginUnknown",
+              },
+            ],
+          },
+        });
+      },
+    ),
+  ),
+);
+
+/** Leave every request for the discussions pending and report each one. */
+function silentDiscussions(host: RepositoryHost, calls: Queue.Queue<string>): RepositoryHost {
+  const routes = [changeRoutes.reviews, changeRoutes.threadComments, changeRoutes.comments];
+
+  const fetch = new Proxy(host.fetch, {
+    /** Answer everything except the three lists. */
+    apply(target, self, parameters: Parameters<typeof globalThis.fetch>) {
+      const { pathname } = new URL(String(parameters[0]));
+
+      /** Detect the list that the request asks for. */
+      function asks(route: string) {
+        return pathname.endsWith(route);
+      }
+
+      const isDiscussion = routes.some(asks);
+
+      if (!isDiscussion) {
+        return Reflect.apply(target, self, parameters);
+      }
+
+      Effect.runSync(Queue.offer(calls, pathname));
+
+      return new Promise<Response>(
+        /** Neither resolve nor reject. */
+        function keepPending() {},
+      );
+    },
+  });
+
+  return {
+    ...host,
+    fetch,
+  };
+}
+
+/** Wait for the next silent request, or fail when the step ends before it. */
+function nextSilent<A, E>(calls: Queue.Queue<string>, fiber: Fiber.Fiber<A, E>) {
+  const endedEarly = Effect.andThen(
+    Fiber.join(fiber),
+    Effect.die(Error("The step ended without the expected request")),
+  );
+
+  return Effect.raceFirst(Queue.take(calls), endedEarly);
+}
+
+it.effect(
+  "end silent discussion lists 40 seconds after the start",
+  onServers(
+    Effect.fn(
+      /** The same wait reads the reviews while the host answers. */
+      function* limitDiscussions(servers) {
+        const observation = yield* started(servers);
+
+        const sound = yield* poll(servers, observation);
+
+        const calls = yield* Queue.unbounded<string>();
+
+        const host = silentDiscussions(servers.host(), calls);
+
+        const fiber = yield* Effect.forkChild(step(servers, observation, caller(), host));
+
+        yield* nextSilent(calls, fiber);
+
+        // The first list ends with the deadline of its request.
+        yield* TestClock.adjust(30_000);
+
+        yield* nextSilent(calls, fiber);
+
+        // The second list ends at the common limit, and the third gets no time.
+        yield* TestClock.adjust(10_000);
+
+        const polled = yield* Fiber.join(fiber);
+
+        expectFields(sound.observation.last, {
+          reviews: {
+            coverage: "complete",
+          },
+        });
+
+        expectFields(polled.observation.last, {
+          checks: {
+            coverage: "complete",
+          },
+          reviews: {
+            coverage: "unavailable",
+          },
+          threads: {
+            coverage: "unavailable",
+          },
+          comments: {
+            coverage: "unavailable",
+          },
+        });
+      },
+    ),
+  ),
+);
+
 it.effect(
   "inspect a saved target without a change by its head",
   onServers(
@@ -1317,7 +2089,7 @@ it.effect(
           result: {
             status: "passed",
             sha: commits.head,
-            caveats: ["testedCommitUnknown", "workflowUnverified"],
+            caveats: ["testedCommitUnknown", "workflowUnverified", "producerUnproven"],
           },
         });
 

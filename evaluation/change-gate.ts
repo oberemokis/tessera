@@ -5,10 +5,13 @@ import type {
   Check,
   Citation,
   CommitStatus,
+  Job,
   Run,
   Section,
 } from "../runtime/change-inspection.ts";
 import type { CheckStatus } from "./evidence.ts";
+import { judgeRunOrigin, type OriginProblem } from "./run-origin.ts";
+import { compareWorkflowFile } from "./workflow-identity.ts";
 
 /** Supply text containing at least one character other than whitespace. */
 const text = S.String.check(S.isPattern(/\S/u));
@@ -53,6 +56,13 @@ const RequiredStatus = S.Struct({
 
   /** Identify the account that must have created the status. */
   creatorId: text,
+
+  /**
+   * Optionally promise that one producer alone holds the credential of this account. No host can
+   * confirm that, so declare it only for an account that the project controls. Without it a counted
+   * status carries the caveat `producerUnproven`.
+   */
+  exclusiveCreator: S.optionalKey(S.Literal(true)),
 });
 
 /** Name one check that the candidate needs, together with its only accepted producer. */
@@ -107,7 +117,10 @@ export type GatePolicy = typeof GatePolicy.Type;
 export type GateReason = {
   /** Receive a stable category of the finding. */
   readonly code:
-    /** No result exists for the required check, or a completed run ended without it. */
+    /**
+     * No result exists for the required check, or a completed run ended without it. Without a check
+     * the policy requires nothing, so nothing could prove the candidate.
+     */
     | "missing"
     /** The result belongs to another revision. */
     | "wrongRevision"
@@ -124,12 +137,25 @@ export type GateReason = {
     /** The inspection does not name the selected revision. */
     | "candidateUnresolved"
     /**
-     * Another workflow file or event produced the check, or a workflow run did although the
-     * requirement declares none.
+     * Another workflow file or event produced the check, a workflow run did although the
+     * requirement declares none, or the check of a declared workflow names no run.
      */
     | "wrongWorkflow"
     /** The change edits, adds, renames or deletes the required workflow file. */
-    | "workflowChanged";
+    | "workflowChanged"
+    /**
+     * Two commits of the candidate contain different versions of the required workflow file. The
+     * finding cites a counted check, because either version could have produced it.
+     */
+    | "workflowDiffers"
+    /** The check succeeded, but its job completed with another conclusion. The job is cited. */
+    | "contradictory"
+    /**
+     * The run of a counted check may have tested another commit, and nothing proves that it belongs
+     * to the change (`runOriginUnknown`), it can belong to another change (`otherChange`) or to an
+     * earlier target of this one (`targetChanged`). The run is cited.
+     */
+    | OriginProblem;
 
   /** Receive the required check, unless the finding concerns the whole candidate. */
   readonly check?: RequiredCheck;
@@ -141,19 +167,24 @@ export type GateReason = {
 /** Name a known limit of the evidence that does not change the status. */
 export type GateCaveat =
   /**
-   * A counted check comes from a run that is not known to have tested the listed commit. Such a run
-   * usually tests a merge of the head with its target, and the host does not report which one. The
-   * merge can belong to an earlier target branch of the change or to another change with the same
-   * head, which is not detected.
+   * A counted check comes from a run that is not known to have tested the listed commit, or that
+   * does not say so. Such a run usually tests a merge of the head with its target, and the host does
+   * not report which one. For a change a run that says so also needs a proven origin, or the result
+   * has a finding. An earlier tip of the same target stays possible.
    */
   | "testedCommitUnknown"
   /**
-   * A counted check belongs to a declared workflow, but nobody compared the workflow file that ran
-   * with the one at the target tip. The inspection has no list of files, the files were compared
-   * with another commit than the target tip, or a run is not known to have tested the listed commit.
-   * The file which ran can then come from the other target that `testedCommitUnknown` describes.
+   * A counted check belongs to a declared workflow, but the inspection does not prove that the
+   * workflow file is the same at the head, the target tip and the prepared merge. A file was not
+   * read, no commit contains it, the target tip is unknown, or the versions differ, which is a
+   * finding too.
    */
-  | "workflowUnverified";
+  | "workflowUnverified"
+  /**
+   * A counted status names its account, but not the producer behind it. The policy does not promise
+   * that one producer alone holds the credential, or the host shows that several share the account.
+   */
+  | "producerUnproven";
 
 /** Receive the judgement of one candidate. */
 export type GateResult = {
@@ -203,7 +234,7 @@ type Judgement = {
   /** List the findings against the required check. */
   readonly reasons: readonly GateReason[];
 
-  /** List the known limits of the counted evidence. A status has none. */
+  /** List the known limits of the counted evidence. */
   readonly caveats: readonly GateCaveat[];
 };
 
@@ -488,6 +519,101 @@ function runsOf(checks: readonly Check[]) {
   return new Set(checks.map(runOf));
 }
 
+/** Select the checks that one run produced in any attempt. */
+function checksOfRun(checks: readonly Check[], id: string) {
+  /** Detect a check of the run. */
+  function isOfRun({ runId }: Check) {
+    return runId === id;
+  }
+
+  return checks.filter(isOfRun);
+}
+
+/** Hold the checks that match one requirement and the runs that can supply them. */
+type Evidence = {
+  /** List the matching checks of every attempt. */
+  readonly matching: readonly Check[];
+
+  /** Look up the listed runs. */
+  readonly runs: ListedRuns;
+};
+
+/** Look up the problem of each run whose origin is not proven by the identifier of the run. */
+type OriginProblems = ReadonlyMap<string, OriginProblem>;
+
+/** Detect a check whose run states that it may have tested another commit than the listed one. */
+function mayTestOtherCommit({ testedListedCommit }: Check) {
+  return testedListedCommit === false;
+}
+
+/**
+ * Detect a run that the listed commit does not tie to the change, so that its origin matters. Its
+ * checks tell that. All matching checks share one workflow and event, so they also speak for a run
+ * without a check.
+ */
+function needsOrigin(matching: readonly Check[], id: string) {
+  const own = checksOfRun(matching, id);
+
+  const witnesses = own.length > 0 ? own : matching;
+
+  return witnesses.some(mayTestOtherCommit);
+}
+
+/** Judge the origin of every run that needs one. */
+function findOriginProblems(
+  inspection: ChangeInspection,
+  { matching, runs }: Evidence,
+): OriginProblems {
+  const problems = new Map<string, OriginProblem>();
+
+  for (const [id, run] of runs) {
+    const problem = needsOrigin(matching, id) ? judgeRunOrigin(inspection, run) : undefined;
+
+    if (problem) {
+      problems.set(id, problem);
+    }
+  }
+
+  return problems;
+}
+
+/** Detect a run of another change or target. A run of unknown origin could be the right one. */
+function isForeign(problem: OriginProblem | undefined) {
+  return problem === "otherChange" || problem === "targetChanged";
+}
+
+/**
+ * Drop the foreign runs with their checks if another run without a problem supplies the check in
+ * any attempt. Otherwise keep them, because they explain why the candidate does not pass.
+ */
+function dropForeignRuns(evidence: Evidence, problems: OriginProblems): Evidence {
+  const { matching, runs } = evidence;
+
+  /** Detect a check of a run whose origin has no problem. */
+  function hasSoundRun({ runId }: Check) {
+    return runId !== undefined && !problems.has(runId);
+  }
+
+  if (!matching.some(hasSoundRun)) {
+    return evidence;
+  }
+
+  /** Detect a check that no foreign run produced. */
+  function isOwnCheck({ runId }: Check) {
+    return runId === undefined || !isForeign(problems.get(runId));
+  }
+
+  /** Detect a listed run that is not foreign. */
+  function isOwnRun([id]: readonly [string, Run]) {
+    return !isForeign(problems.get(id));
+  }
+
+  return {
+    matching: matching.filter(isOwnCheck),
+    runs: new Map([...runs].filter(isOwnRun)),
+  };
+}
+
 /**
  * Name the commits that can list a run of the judged one. A provider can list the run of a merge
  * under the head.
@@ -532,12 +658,7 @@ function concernedRuns(
 function countByAttempt(matching: readonly Check[], id: string): ReadonlyMap<number, number> {
   const counts = new Map<number, number>();
 
-  /** Detect a check that the run produced. */
-  function isOfRun({ runId }: Check) {
-    return runId === id;
-  }
-
-  for (const { attempt } of matching.filter(isOfRun)) {
+  for (const { attempt } of checksOfRun(matching, id)) {
     if (attempt !== undefined) {
       counts.set(attempt, (counts.get(attempt) ?? 0) + 1);
     }
@@ -588,6 +709,28 @@ function reportRuns(
   return reasons;
 }
 
+/** Report the run of every counted check whose origin is not proven, in the order of the runs. */
+function reportOrigins(
+  required: RequiredCheckRun,
+  counted: readonly Check[],
+  runs: ListedRuns,
+  problems: OriginProblems,
+): readonly GateReason[] {
+  const suppliers = runsOf(counted);
+
+  const reasons: GateReason[] = [];
+
+  for (const [id, run] of runs) {
+    const code = suppliers.has(id) ? problems.get(id) : undefined;
+
+    if (code) {
+      reasons.push(citedReason(code, required, run));
+    }
+  }
+
+  return reasons;
+}
+
 /** Detect a conclusion that proves a problem. The others only fail to prove a success. */
 function provesProblem(conclusion: Check["conclusion"]) {
   return conclusion === "failure" || conclusion === "timedOut";
@@ -606,18 +749,60 @@ function checkProblem({ status, conclusion }: Check) {
   return provesProblem(conclusion) ? "failed" : "notSucceeded";
 }
 
-/** Report every counted check that did not succeed. */
+/** Find the job behind a successful check that completed without a success. */
+function contradictingJob({ jobs }: ChangeInspection, check: Check) {
+  /** Detect such a job. A check and its job share their identifier. */
+  function isContradicting({ citation, status, conclusion }: Job) {
+    const isUnsuccessful = status === "completed" && conclusion !== "success";
+
+    return isUnsuccessful && citation.id === check.citation.id;
+  }
+
+  return jobs.items.find(isContradicting);
+}
+
+/** Explain why the record refutes a successful check, or return nothing when it does not. */
+function explainSuccess(
+  inspection: ChangeInspection,
+  required: RequiredCheckRun,
+  check: Check,
+): GateReason | undefined {
+  const lacksRun = required.workflow !== undefined && hasNoRun(check);
+
+  // Without a run nothing confirms the workflow that the check names.
+  if (lacksRun) {
+    return citedReason("wrongWorkflow", required, check);
+  }
+
+  const job = contradictingJob(inspection, check);
+
+  return job ? citedReason("contradictory", required, job) : undefined;
+}
+
+/** Explain why a counted check proves no success, or return nothing when it does. */
+function explainCheck(
+  inspection: ChangeInspection,
+  required: RequiredCheckRun,
+  check: Check,
+): GateReason | undefined {
+  const code = checkProblem(check);
+
+  return code ? citedReason(code, required, check) : explainSuccess(inspection, required, check);
+}
+
+/** Report every counted check that did not succeed or whose success the record refutes. */
 function reportChecks(
+  inspection: ChangeInspection,
   required: RequiredCheckRun,
   counted: readonly Check[],
 ): readonly GateReason[] {
   const reasons: GateReason[] = [];
 
   for (const check of counted) {
-    const code = checkProblem(check);
+    const reason = explainCheck(inspection, required, check);
 
-    if (code) {
-      reasons.push(citedReason(code, required, check));
+    if (reason) {
+      reasons.push(reason);
     }
   }
 
@@ -655,43 +840,56 @@ function reportWorkflowEdits(
   return reasons;
 }
 
-/** Detect a check whose run is not known to have tested the listed commit. */
-function isUncertain({ testedListedCommit }: Check) {
-  return testedListedCommit === false;
-}
-
 /**
- * Detect a list of files that shows every difference to the present target. An older or unknown
- * comparison base hides what the target itself has changed since then.
+ * Compare the file of the declared workflow between the commits of the candidate. Return nothing
+ * without a declared workflow or a counted check, because no file concerns the result then.
  */
-function isComparedWithTarget({ files, candidate }: ChangeInspection) {
-  const { targetTip, comparisonBase } = candidate;
-
-  return files !== undefined && targetTip !== null && comparisonBase === targetTip;
-}
-
-/**
- * Detect counted checks of a declared workflow for which nobody compared the file that ran with the
- * one at the target tip. A run that may have tested another commit can have used another file.
- */
-function isUnverified(
+function compareRequiredWorkflow(
   inspection: ChangeInspection,
   { workflow }: RequiredCheckRun,
   counted: readonly Check[],
 ) {
   if (!workflow) {
-    return false;
+    return undefined;
   }
 
-  if (counted.length === 0) {
-    return false;
+  return counted.length > 0 ? compareWorkflowFile(inspection, workflow.path) : undefined;
+}
+
+/** Report different versions of the declared workflow file once, with the newest counted check. */
+function reportWorkflowDifference(
+  inspection: ChangeInspection,
+  required: RequiredCheckRun,
+  counted: readonly Check[],
+): readonly GateReason[] {
+  const [newest] = newestChecks(counted);
+
+  if (!newest) {
+    return [];
   }
 
-  if (!isComparedWithTarget(inspection)) {
-    return true;
-  }
+  const comparison = compareRequiredWorkflow(inspection, required, counted);
 
-  return counted.some(isUncertain);
+  return comparison === "different" ? [citedReason("workflowDiffers", required, newest)] : [];
+}
+
+/** Detect a declared workflow whose file is not proven to be the same at every commit. */
+function isUnverified(
+  inspection: ChangeInspection,
+  required: RequiredCheckRun,
+  counted: readonly Check[],
+) {
+  const comparison = compareRequiredWorkflow(inspection, required, counted);
+
+  return comparison !== undefined && comparison !== "equal";
+}
+
+/** Detect a check whose run is not known to have tested the listed commit. */
+function isUncertain(check: Check) {
+  // Only a check without a run may leave the statement out.
+  const isTested = check.testedListedCommit ?? hasNoRun(check);
+
+  return !isTested;
 }
 
 /** List the known limits of the counted checks. */
@@ -713,13 +911,41 @@ function listCaveats(
   return caveats;
 }
 
+/** Judge the matching checks and their runs once the foreign runs beside a sound one are gone. */
+function judgeEvidence(
+  inspection: ChangeInspection,
+  sha: string,
+  required: RequiredCheckRun,
+  found: Evidence,
+): Judgement {
+  const problems = findOriginProblems(inspection, found);
+
+  const { matching, runs } = dropForeignRuns(found, problems);
+
+  const concerned = concernedRuns(required, listingCommits(inspection, sha), matching, runs);
+
+  const counted = countedChecks(matching, runs);
+
+  return {
+    reasons: [
+      ...reportRuns(required, concerned, matching),
+      ...reportOrigins(required, counted, runs, problems),
+      ...reportChecks(inspection, required, counted),
+      ...reportWorkflowEdits(inspection, required),
+      ...reportWorkflowDifference(inspection, required, counted),
+    ],
+    caveats: listCaveats(inspection, required, counted),
+  };
+}
+
 /**
  * Judge one required check run for the commit. A matching check always leads to a counted check or
- * to a finding, so a pass never lacks evidence. A check of a run needs a listed run whose newest
- * attempt is not older than the check, or the coverage is incomplete. That attempt either contains
- * a counted check or is reported. The coverage is also incomplete if a check of the required name,
- * app and commit expects a run that is not listed, whatever its conclusion is and whether or not a
- * workflow is declared. Without runs the newest check counts.
+ * to a finding, unless its run is foreign and a sound run supplies the check, so a pass never lacks
+ * evidence. A check of a run needs a listed run whose newest attempt is not older than the check,
+ * or the coverage is incomplete. That attempt either contains a counted check or is reported. The
+ * coverage is also incomplete if a check of the required name, app and commit expects a run that is
+ * not listed, whatever its conclusion is and whether or not a workflow is declared. Without runs
+ * the newest check counts.
  */
 function judgeCheckRun(
   inspection: ChangeInspection,
@@ -742,27 +968,20 @@ function judgeCheckRun(
     return incompleteJudgement(required);
   }
 
-  const edits = reportWorkflowEdits(inspection, required);
-
   if (matching.length === 0) {
     return {
-      reasons: [explainMissingCheck(inspection, sha, required), ...edits],
+      reasons: [
+        explainMissingCheck(inspection, sha, required),
+        ...reportWorkflowEdits(inspection, required),
+      ],
       caveats: [],
     };
   }
 
-  const concerned = concernedRuns(required, listingCommits(inspection, sha), matching, runs);
-
-  const counted = countedChecks(matching, runs);
-
-  return {
-    reasons: [
-      ...reportRuns(required, concerned, matching),
-      ...reportChecks(required, counted),
-      ...edits,
-    ],
-    caveats: listCaveats(inspection, required, counted),
-  };
+  return judgeEvidence(inspection, sha, required, {
+    matching,
+    runs,
+  });
 }
 
 /** Select the statuses that the requirement describes, whatever their state is. */
@@ -833,6 +1052,22 @@ function reportStatuses(
   return reasons;
 }
 
+/** Detect a status whose account several producers are known to share. */
+function hasSharedCreator({ sharedCreator }: CommitStatus) {
+  return sharedCreator === true;
+}
+
+/** List the known limits of the counted statuses. */
+function listStatusCaveats(
+  { exclusiveCreator }: RequiredStatus,
+  counted: readonly CommitStatus[],
+): readonly GateCaveat[] {
+  // What the host shows outranks the promise of the policy.
+  const isProven = exclusiveCreator === true && !counted.some(hasSharedCreator);
+
+  return isProven ? [] : ["producerUnproven"];
+}
+
 /** Judge one required commit status for the commit. */
 function judgeStatus(
   inspection: ChangeInspection,
@@ -854,7 +1089,7 @@ function judgeStatus(
 
   return {
     reasons: reportStatuses(required, counted),
-    caveats: [],
+    caveats: listStatusCaveats(required, counted),
   };
 }
 
@@ -922,8 +1157,17 @@ function reasonsOf({ reasons }: Judgement) {
   return reasons;
 }
 
-/** Join the findings in the order of the policy. */
+/** Join the findings in the order of the policy. A policy without checks lacks all evidence. */
 function joinReasons(judgements: readonly Judgement[]): readonly GateReason[] {
+  // The schema refuses an empty policy, but a caller can skip the decoding.
+  if (judgements.length === 0) {
+    return [
+      {
+        code: "missing",
+      },
+    ];
+  }
+
   return judgements.flatMap(reasonsOf);
 }
 
@@ -942,7 +1186,11 @@ function combineReasons(reasons: readonly GateReason[]): CheckStatus {
 }
 
 /** Fix the order in which a result lists the known limits. */
-const caveatOrder: readonly GateCaveat[] = ["testedCommitUnknown", "workflowUnverified"];
+const caveatOrder: readonly GateCaveat[] = [
+  "testedCommitUnknown",
+  "workflowUnverified",
+  "producerUnproven",
+];
 
 /** Read the known limits of one judgement. */
 function caveatsOf({ caveats }: Judgement) {
@@ -968,11 +1216,12 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
 
 /**
  * Judge whether the inspected evidence satisfies the policy, without any request of its own. It
- * reads the candidate, the files, the checks, the commit statuses, the runs and the coverage of the
- * jobs, but never the text of a job log, a review or a comment. It passes only if every required
- * check succeeded for the exact revision and from the declared producer. Missing or incomplete
- * evidence returns `inconclusive` with its reason, never a pass. A change whose target branch is
- * unknown returns `candidateUnresolved` before any check or status is judged.
+ * reads the candidate, the files, the checks, the commit statuses, the runs, the jobs, the workflow
+ * files and the origin of the change, but never the text of a job log, a review or a comment. It
+ * passes only if every required check succeeded for the exact revision and from the declared
+ * producer. Missing, incomplete or contradictory evidence returns `inconclusive` with its reason,
+ * never a pass, and so does a policy without checks. A change whose target branch is unknown
+ * returns `candidateUnresolved` before any check or status is judged.
  *
  * A required check run needs complete checks, runs and jobs. With a declared workflow it also needs
  * complete files, unless the inspection has none. A check that a workflow run produced counts only
@@ -980,11 +1229,17 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
  * coverage incomplete. Every listed run of the workflow must contain the check in its newest
  * attempt, as often as in any earlier one.
  *
- * A counted check of a declared workflow carries `workflowUnverified` unless the files were compared
- * with the target tip and every counted run tested the listed commit. Otherwise nobody compared the
- * workflow file that ran with the one at the target tip. The status stays the same. A run that is
- * not known to have tested the listed commit can belong to an earlier target branch or to another
- * change with the same head, which is not detected.
+ * A counted check of a declared workflow carries `workflowUnverified` unless the workflow file is
+ * proven to be the same at the head, the target tip and the prepared merge. Different versions are
+ * the finding `workflowDiffers`.
+ *
+ * For a change, a run that may have tested another commit counts only if it provably belongs to this
+ * change and to its present target. Its origin is a finding otherwise. A run of another change or an
+ * earlier target is ignored with its checks if a run without such a finding supplies the check. A
+ * run of unknown origin is never ignored. Such a check always carries `testedCommitUnknown`.
+ *
+ * A counted status carries `producerUnproven` unless the policy promises an exclusive account and
+ * the host does not show that producers share it. No caveat changes the status.
  */
 export function judgeChange(inspection: ChangeInspection, policy: GatePolicy): GateResult {
   const sha = selectCommit(inspection, policy);

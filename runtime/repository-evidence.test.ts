@@ -713,6 +713,159 @@ it.live(
   ),
 );
 
+/** Read twice under a call limit of the work and count every report of a sent request. */
+function countedReads(limit: number) {
+  let calls = 0;
+
+  /** Count one sent request. */
+  function onCall() {
+    calls += 1;
+  }
+
+  /** Read twice and report both outcomes. */
+  function readTwice(verified: VerifiedRead) {
+    return Effect.all([outcomeOf(verified, ["user"]), outcomeOf(verified, ["user"])]);
+  }
+
+  const work = {
+    ...workOf(readTwice),
+    callLimit: limit,
+    onCall,
+  };
+
+  /** Count the reports so far. */
+  function reported() {
+    return calls;
+  }
+
+  return {
+    work,
+    reported,
+  };
+}
+
+it.live.each<[string, number, number]>([
+  ["the limit of the work", 1000, 5],
+  ["the budget of the caller", 5, 1000],
+])(
+  "stop at %s when it is the smaller one",
+  /** Verification takes four requests, so one of the two reads is sent. */
+  function takeSmallerLimit([, budget, limit]) {
+    return onServers(
+      Effect.fn(
+        /** Every sent request is reported, and the refused one is not. */
+        function* limitWork(servers) {
+          const counted = countedReads(limit);
+
+          const reading = yield* accepted(
+            readWithLookup(servers.host(), limitedLookup(budget), counted.work),
+          );
+
+          expectEqual(reading.value, ["accepted", "Exhausted"]);
+
+          expectEqual([servers.api.requests().length, counted.reported()], [5, 5]);
+        },
+      ),
+    )();
+  },
+);
+
+it.live(
+  "report every sent request once when no limit is reached",
+  onServers(
+    Effect.fn(
+      /** Verification takes four requests and the work two. */
+      function* reportCalls(servers) {
+        const counted = countedReads(1000);
+
+        const reading = yield* accepted(
+          readWithLookup(servers.host(), limitedLookup(1000), counted.work),
+        );
+
+        expectEqual(reading.value, ["accepted", "accepted"]);
+
+        expectEqual([servers.api.requests().length, counted.reported()], [6, 6]);
+      },
+    ),
+  ),
+);
+
+/** Set a proxy while the caller's facts are read for one request. */
+function proxiedDuringCheck(environment: Record<string, string>, isSet: boolean) {
+  let armed = false;
+
+  /** Read the present facts, and add the proxy at the first read after arming. */
+  function currentFacts() {
+    if (armed) {
+      environment.HTTPS_PROXY = proxyAddress;
+    }
+
+    return Effect.succeed(grantedFacts());
+  }
+
+  /** Let the next read of the facts set the proxy. */
+  function arm() {
+    armed = isSet;
+  }
+
+  const request: RepositoryLookup = {
+    ...lookup(),
+    facts: Effect.suspend(currentFacts),
+  };
+
+  return {
+    request,
+    arm,
+  };
+}
+
+it.live.each<[string, boolean, string, number]>([
+  ["refuse a proxy that appears while access is checked", true, "UnsafeTransport", 5],
+  ["send the second read when the same checks set no proxy", false, "accepted", 6],
+])(
+  "%s",
+  /** The first read arms the change, so it falls into the check before the second read. */
+  function checkTransportAfterAccess([, isSet, outcome, requests]) {
+    return onServers(
+      Effect.fn(
+        /** The facts are read after the first answer and again before the second request. */
+        function* addProxyDuringCheck(servers) {
+          const environment: Record<string, string> = {};
+
+          const host = {
+            ...servers.host(),
+            environment,
+          };
+
+          const proxy = proxiedDuringCheck(environment, isSet);
+
+          /** Read, arm the change and read again. */
+          const readAroundCheck = Effect.fn(
+            /** Report both outcomes. */
+            function* (verified: VerifiedRead) {
+              const first = yield* outcomeOf(verified, ["user"]);
+
+              proxy.arm();
+
+              const second = yield* outcomeOf(verified, ["user"]);
+
+              return [first, second];
+            },
+          );
+
+          const reading = yield* accepted(
+            readWithLookup(host, proxy.request, workOf(readAroundCheck)),
+          );
+
+          expectEqual(reading.value, ["accepted", outcome]);
+
+          expectEqual(servers.api.requests().length, requests);
+        },
+      ),
+    )();
+  },
+);
+
 /** Report the category and the wait of a limited read. */
 function limitOf({ api }: VerifiedRead) {
   /** Report a successful read. */

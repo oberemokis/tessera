@@ -82,6 +82,18 @@ export const commits = {
   movedTip: syntheticCommit("07"),
 };
 
+/** Name two versions of the workflow file by the identifiers that Git gives their content. */
+export const workflowBlobs = {
+  present: syntheticCommit("4b"),
+  earlier: syntheticCommit("4c"),
+};
+
+/** Name the source branch of the change and the label by which the host searches it. */
+export const sourceBranch = {
+  ref: "topic",
+  label: "sample-author:topic",
+};
+
 /** Name the accounts that write reviews, comments and statuses. */
 export const accounts = {
   author: {
@@ -134,6 +146,9 @@ export const workflow = {
 
 /** Identify the job that failed in the first attempt. Only this job has a log. */
 export const failedJobId = 8101;
+
+/** Name the minute at which the change was opened. */
+const openedMinute = 10;
 
 /** Count the changed files. They fill more than one page of the largest size. */
 export const fileCount = 120;
@@ -585,6 +600,9 @@ export const changeRoutes = {
   branch: branchRoute(targetBranch),
   otherBranch: branchRoute(otherBranch),
   comparison: comparisonRoute,
+  workflowFiles: `${repositoryRoute}/contents/.github/workflows`,
+  events: `${repositoryRoute}/issues/${sampleNumber}/events`,
+  changes: `${repositoryRoute}/pulls`,
   checks: checksRoute,
   statuses: statusesRoute,
   jobs: jobsRoute,
@@ -626,7 +644,36 @@ export type ChangeFacts = {
 
   /** Supply the newest attempt of the workflow run. The third one is running. */
   readonly runAttempt: number;
+
+  /** Supply the time at which the host created the workflow run. A rerun keeps it. */
+  readonly runCreatedAt: string;
+
+  /**
+   * Supply the content of the workflow file at each commit. Null stands for a directory without the
+   * file. The host knows no commit that is absent here.
+   */
+  readonly workflowBlobs: Readonly<Record<string, string | null>>;
+
+  /** List the events of the change in the host's form, the oldest first. */
+  readonly events: readonly unknown[];
+
+  /** List the other changes with the same source branch in the host's form. */
+  readonly siblings: readonly unknown[];
+
+  /** Supply the identifier of the repository that now has the target's path. */
+  readonly targetId: string;
+
+  /** Supply the identifier of the repository from which the change now comes. */
+  readonly sourceId: string;
 };
+
+/** Pair a commit with the present version of the workflow file. */
+function presentWorkflow(commit: string): readonly [string, string] {
+  return [commit, workflowBlobs.present];
+}
+
+/** Hold the same workflow file at every commit of the scenario. */
+const equalWorkflows = Object.fromEntries(Object.values(commits).map(presentWorkflow));
 
 /** Hold the present facts of one test. */
 function changeState() {
@@ -640,6 +687,12 @@ function changeState() {
     changedFiles: fileCount,
     updatedAt: moment(40),
     runAttempt: 2,
+    runCreatedAt: moment(14),
+    workflowBlobs: equalWorkflows,
+    events: [],
+    siblings: [],
+    targetId: changeIdentities.repositoryId,
+    sourceId: changeIdentities.forkId,
   };
 
   /** Replace the given facts for every later answer. */
@@ -682,12 +735,12 @@ function accountReply() {
   );
 }
 
-/** Answer with the target repository. */
-function repositoryReply() {
-  return success({
-    id: Number(changeIdentities.repositoryId),
+/** Write the repository that now has the target's path. */
+function repositoryBody({ targetId }: ChangeFacts) {
+  return {
+    id: Number(targetId),
     full_name: samplePath.join("/"),
-  });
+  };
 }
 
 /** Write the change in GitHub's form. */
@@ -697,6 +750,7 @@ function changeBody(facts: ChangeFacts) {
   return {
     number: sampleNumber,
     state: "open",
+    created_at: moment(openedMinute),
     updated_at: updatedAt,
     mergeable: merge === null ? null : true,
     merge_commit_sha: merge,
@@ -704,18 +758,79 @@ function changeBody(facts: ChangeFacts) {
     review_comments: threadComments.length,
     head: {
       sha: head,
+      ...sourceBranch,
       repo: {
-        id: Number(changeIdentities.forkId),
+        id: Number(facts.sourceId),
       },
     },
     base: {
       ref: branch,
       sha: listedTarget,
       repo: {
-        id: Number(changeIdentities.repositoryId),
+        id: Number(facts.targetId),
       },
     },
   };
+}
+
+/** Describe another change of the source branch. */
+export type SiblingFacts = {
+  /** Supply the number of the other change. */
+  readonly number: number;
+
+  /** Supply its newest commit. It is the head of the inspected change by default. */
+  readonly head?: string;
+
+  /** Supply the time at which it was closed, or null while it is open. */
+  readonly closedAt: string | null;
+};
+
+/**
+ * Write one change as the list of changes contains it.
+ * @param facts Number, newest commit and end of the change.
+ * @returns An entry for the list of changes.
+ */
+export function siblingBody({ number, head = commits.head, closedAt }: SiblingFacts) {
+  return {
+    number,
+    state: closedAt === null ? "open" : "closed",
+    created_at: moment(openedMinute),
+    closed_at: closedAt,
+    head: {
+      sha: head,
+      ...sourceBranch,
+    },
+  };
+}
+
+/**
+ * Write one event of the change. The host names neither branch in it.
+ * @param event Kind of the event, such as `base_ref_changed` or `labeled`.
+ * @param minute Minute of the event.
+ * @returns An entry for the list of events.
+ */
+export function eventBody(event: string, minute: number) {
+  return {
+    event,
+    created_at: moment(minute),
+  };
+}
+
+/** Write the directory of the workflow files with one version of the file and a subdirectory. */
+function workflowDirectory(blob: string | null) {
+  const directory = {
+    type: "dir",
+    path: ".github/workflows/shared",
+    sha: syntheticCommit("4d"),
+  };
+
+  const file = {
+    type: "file",
+    path: workflow.path,
+    sha: blob,
+  };
+
+  return blob === null ? [directory] : [directory, file];
 }
 
 /** Write the target branch with its present tip. */
@@ -769,6 +884,18 @@ function identityReplies(current: CurrentFacts): readonly RouteReply[] {
     return success(changeBody(current()));
   }
 
+  /** Answer with the repository that has the path now. */
+  function repositoryReply() {
+    return success(repositoryBody(current()));
+  }
+
+  /** Answer with the workflow files at the commit that the request names. */
+  function workflowReply({ query }: ServedRequest) {
+    const blob = current().workflowBlobs[query.ref ?? ""];
+
+    return blob === undefined ? refusal(404) : success(workflowDirectory(blob));
+  }
+
   /** Answer with the target branch as it is now. */
   function branchReply() {
     return success(branchBody(current()));
@@ -783,6 +910,7 @@ function identityReplies(current: CurrentFacts): readonly RouteReply[] {
     [changeRoutes.principal, accountReply],
     [changeRoutes.repository, repositoryReply],
     [changeRoutes.change, changeReply],
+    [changeRoutes.workflowFiles, workflowReply],
     [changeRoutes.branch, branchReply],
     [changeRoutes.otherBranch, branchReply],
     [changeRoutes.commit(commits.merge), mergeReply],
@@ -959,6 +1087,42 @@ function headStatuses() {
 /** List nothing. */
 function noItems() {
   return [];
+}
+
+/** Serve the events of the change and every change of its source branch. */
+function originLists(current: CurrentFacts): readonly RouteList[] {
+  /** List the events of the change. */
+  function presentEvents() {
+    return current().events;
+  }
+
+  /** List the inspected change before the others, but only for its own source branch. */
+  function presentChanges({ query }: ServedRequest) {
+    const { head, siblings } = current();
+
+    const own = siblingBody({
+      number: sampleNumber,
+      head,
+      closedAt: null,
+    });
+
+    return query.head === sourceBranch.label ? [own, ...siblings] : [];
+  }
+
+  return [
+    [
+      changeRoutes.events,
+      {
+        items: presentEvents,
+      },
+    ],
+    [
+      changeRoutes.changes,
+      {
+        items: presentChanges,
+      },
+    ],
+  ];
 }
 
 /** Serve the files and discussions, which report no count of their own. */
@@ -1232,13 +1396,18 @@ function commitLists(current: CurrentFacts): readonly RouteList[] {
 }
 
 /** Write the workflow run with its newest attempt only, as the host does. */
-function runBody({ runAttempt }: ChangeFacts) {
+function runBody({ runAttempt, runCreatedAt, sourceId }: ChangeFacts) {
   return {
     id: workflow.runId,
     workflow_id: workflow.id,
     path: workflow.path,
     event: workflow.event,
     head_sha: commits.head,
+    head_branch: sourceBranch.ref,
+    head_repository: {
+      id: Number(sourceId),
+    },
+    created_at: runCreatedAt,
     run_attempt: runAttempt,
     ...progressOf(attempts[runAttempt - 1]?.conclusion ?? null),
     check_suite_id: apps.actions.suiteId,
@@ -1408,7 +1577,12 @@ export const changeServers = Effect.fn(function* () {
     api.answerWith(route, reply);
   }
 
-  const lists = [...discussionLists(), ...commitLists(current), ...workflowLists(current)];
+  const lists = [
+    ...discussionLists(),
+    ...originLists(current),
+    ...commitLists(current),
+    ...workflowLists(current),
+  ];
 
   for (const [route, source] of lists) {
     list(route, source);

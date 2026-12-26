@@ -111,6 +111,7 @@ function withInspectedChange(servers: Servers): Servers {
         ...answer,
         body: {
           ...Object(answer.body),
+          created_at: moment(10),
           updated_at: moment(40),
           changed_files: 1,
           review_comments: 0,

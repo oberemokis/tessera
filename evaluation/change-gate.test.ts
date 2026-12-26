@@ -12,10 +12,13 @@ import {
 } from "../runtime/change-inspection.ts";
 import {
   apps,
+  changeIdentities,
   commits,
+  sourceBranch,
   syntheticCommit,
   targetBranch,
   workflow,
+  workflowBlobs,
 } from "../runtime/change-inspection-fixture.ts";
 import {
   judgeChange,
@@ -53,6 +56,28 @@ const previewStatus: RequiredCheck = {
   kind: "status",
   context: "deploy/preview",
   creatorId: "5003",
+  exclusiveCreator: true,
+};
+
+/** Receive one version of a workflow file. */
+type WorkflowFile = NonNullable<ChangeInspection["workflows"]>["items"][number];
+
+/** Receive what the host tells about the origin of the change. */
+type Origin = NonNullable<ChangeInspection["origin"]>;
+
+/** Time at which the change of the sample was opened. */
+const openedAt = 500;
+
+/** Time at which the host created the runs of the sample, after the change was opened. */
+const runCreatedAt = 900;
+
+/** Prove a change that kept its target and shares its head with no other change. */
+const sampleOrigin: Origin = {
+  change: 12,
+  headBranch: sourceBranch.ref,
+  openedAt,
+  retargetedAt: null,
+  otherChanges: [],
 };
 
 const headPolicy: GatePolicy = {
@@ -176,6 +201,9 @@ function sampleRun(sha: string): Run {
     attempt: 2,
     status: "completed",
     conclusion: "success",
+    createdAt: runCreatedAt,
+    headBranch: sourceBranch.ref,
+    headRepositoryId: changeIdentities.forkId,
   };
 }
 
@@ -204,21 +232,49 @@ function complete<T>(items: readonly T[]) {
   };
 }
 
+/** Record the workflow file at one commit. */
+function workflowAt(commit: string, blob: string | null = workflowBlobs.present): WorkflowFile {
+  return {
+    path: workflow.path,
+    commit,
+    blob,
+  };
+}
+
+/** Record the present workflow file at one commit. */
+function presentAt(commit: string): WorkflowFile {
+  return workflowAt(commit);
+}
+
+/** Detect a commit that the candidate names. */
+function isKnown(commit: string | null): commit is string {
+  return commit !== null;
+}
+
+/** Record the same workflow file at every known commit of the candidate. */
+function workflowsOf({ head, targetTip, mergeSha }: Candidate): readonly WorkflowFile[] {
+  return [head, targetTip, mergeSha].filter(isKnown).map(presentAt);
+}
+
 /** Build a complete inspection whose required checks all succeeded for one commit. */
 function inspectionAt(sha: string, candidate: Partial<Candidate> = {}): ChangeInspection {
+  const fixed: Candidate = {
+    targetRepositoryId: "701",
+    sourceRepositoryId: changeIdentities.forkId,
+    head: commits.head,
+    targetBranch,
+    targetTip: commits.targetTip,
+    comparisonBase: commits.targetTip,
+    mergeSha: commits.merge,
+    ...candidate,
+  };
+
   return {
     version: 1,
     observedAt: 5000,
-    candidate: {
-      targetRepositoryId: "701",
-      sourceRepositoryId: "702",
-      head: commits.head,
-      targetBranch,
-      targetTip: commits.targetTip,
-      comparisonBase: commits.targetTip,
-      mergeSha: commits.merge,
-      ...candidate,
-    },
+    candidate: fixed,
+    workflows: complete(workflowsOf(fixed)),
+    origin: sampleOrigin,
     files: complete([
       {
         citation: citationOf("file", "src/file-0.ts", commits.head),
@@ -428,7 +484,10 @@ function covered(
 }
 
 /** Add one changed file with the given paths. */
-function touching(path: string, previousPath: string | null): ChangeInspection {
+function touching(
+  path: string,
+  previousPath: string | null,
+): ChangeInspection & Required<Pick<ChangeInspection, "files">> {
   return {
     ...passing,
     files: complete([
@@ -444,9 +503,23 @@ function touching(path: string, previousPath: string | null): ChangeInspection {
   };
 }
 
-/** Remove the changed files, as for a revision without a change. */
+/** Remove the record of the workflow files. */
+function withoutWorkflows(inspection: ChangeInspection): ChangeInspection {
+  const { workflows: _workflows, ...rest } = inspection;
+
+  return rest;
+}
+
+/** Remove the origin of the change. */
+function withoutOrigin(inspection: ChangeInspection): ChangeInspection {
+  const { origin: _origin, ...rest } = inspection;
+
+  return rest;
+}
+
+/** Remove what only a change has, as for a revision without one. */
 function withoutFiles(): ChangeInspection {
-  const { files: _files, ...rest } = passing;
+  const { files: _files, ...rest } = withoutOrigin(withoutWorkflows(passing));
 
   return rest;
 }
@@ -971,7 +1044,185 @@ const coverageRows: FindingRow[] = [
   ],
 ];
 
-it.each([...checkRows, ...statusRows, ...coverageRows])(
+/** Name the candidates whose list of files can hide a change of the target. */
+const staleBases: [string, Partial<Candidate>][] = [
+  [
+    "a comparison base that differs from the target tip",
+    {
+      comparisonBase: commits.comparisonBase,
+    },
+  ],
+  [
+    "an unknown comparison base",
+    {
+      comparisonBase: null,
+    },
+  ],
+];
+
+/** Replace the record of the workflow files. */
+function withWorkflows(
+  items: readonly WorkflowFile[],
+  coverage: Coverage = "complete",
+): ChangeInspection {
+  return {
+    ...passing,
+    workflows: {
+      coverage,
+      items,
+    },
+  };
+}
+
+/** Replace the version of the workflow file at one commit of the sample. */
+function withWorkflowAt(commit: string, blob: string | null): ChangeInspection {
+  /** Keep the version of every other commit. */
+  function replace(file: WorkflowFile): WorkflowFile {
+    return file.commit === commit ? workflowAt(commit, blob) : file;
+  }
+
+  return withWorkflows(workflowsOf(passing.candidate).map(replace));
+}
+
+/** Leave one commit of the sample without an entry. */
+function lackingWorkflowAt(commit: string): ChangeInspection {
+  /** Keep the entry of every other commit. */
+  function isOtherCommit(file: WorkflowFile) {
+    return file.commit !== commit;
+  }
+
+  return withWorkflows(workflowsOf(passing.candidate).filter(isOtherCommit));
+}
+
+/** Record that the directory of a commit has no workflow file. */
+function absentAt({ commit }: WorkflowFile): WorkflowFile {
+  return workflowAt(commit, null);
+}
+
+/** Move an entry to a workflow that the policy does not declare. */
+function atOtherPath(file: WorkflowFile): WorkflowFile {
+  return {
+    ...file,
+    path: ".github/workflows/other.yml",
+  };
+}
+
+const workflowRows: FindingRow[] = [
+  [
+    "another workflow file at the target tip",
+    withWorkflowAt(commits.targetTip, workflowBlobs.earlier),
+    "inconclusive",
+    onTest("workflowDiffers", "8201"),
+  ],
+  [
+    "another workflow file at the prepared merge",
+    withWorkflowAt(commits.merge, workflowBlobs.earlier),
+    "inconclusive",
+    onTest("workflowDiffers", "8201"),
+  ],
+  [
+    "no workflow file at the head",
+    withWorkflowAt(commits.head, null),
+    "inconclusive",
+    onTest("workflowDiffers", "8201"),
+  ],
+  [
+    "no workflow file at the target tip",
+    withWorkflowAt(commits.targetTip, null),
+    "inconclusive",
+    onTest("workflowDiffers", "8201"),
+  ],
+  [
+    "read files that differ in a truncated record",
+    withWorkflows(
+      [workflowAt(commits.head), workflowAt(commits.targetTip, workflowBlobs.earlier)],
+      "truncated",
+    ),
+    "inconclusive",
+    onTest("workflowDiffers", "8201"),
+  ],
+];
+
+it.each<[string, ChangeInspection]>([
+  ["no record of the workflow files", withoutWorkflows(passing)],
+  ["a truncated record of equal files", withWorkflows(workflowsOf(passing.candidate), "truncated")],
+  ["a record that the host refused", withWorkflows([], "forbidden")],
+  ["no entry for the head", lackingWorkflowAt(commits.head)],
+  ["no entry for the target tip", lackingWorkflowAt(commits.targetTip)],
+  ["no entry for the prepared merge", lackingWorkflowAt(commits.merge)],
+  ["no workflow file at any commit", withWorkflows(workflowsOf(passing.candidate).map(absentAt))],
+  ["only another workflow path", withWorkflows(workflowsOf(passing.candidate).map(atOtherPath))],
+  [
+    "no known target tip",
+    inspectionAt(commits.head, {
+      targetTip: null,
+    }),
+  ],
+])(
+  "keep the caveat for an unverified workflow with %s",
+  /** An unread file never counts as equal. The complete sample has no caveat. */
+  function keepUnverified(_name, inspection) {
+    expectResult(judgeChange(passing, headPolicy), passedWith([]));
+
+    expectResult(judgeChange(inspection, headPolicy), passedWith(["workflowUnverified"]));
+  },
+);
+
+it.each(staleBases)(
+  "pass equal workflow files with %s",
+  /** The files at the commits themselves replace the comparison base as the proof. */
+  function trustEqualFiles(_name, candidate) {
+    const inspection = inspectionAt(commits.head, candidate);
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith([]));
+  },
+);
+
+it(
+  "keep only the untested commit when the workflow files are equal",
+  /** Equal files do not show which commit a run tested. */
+  function keepUntestedCommit() {
+    const inspection = withUntestedChecks(passing);
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith(["testedCommitUnknown"]));
+  },
+);
+
+it(
+  "list a differing workflow file after the edit of it and after a failed check",
+  /** A policy without a workflow is not concerned by the files. */
+  function orderDifferingFile() {
+    const edited: ChangeInspection = {
+      ...withWorkflowAt(commits.head, workflowBlobs.earlier),
+      files: touching(workflow.path, null).files,
+    };
+
+    const failed: ChangeInspection = {
+      ...withWorkflowAt(commits.targetTip, workflowBlobs.earlier),
+      checks: amendingTest({
+        conclusion: "failure",
+      }).checks,
+    };
+
+    expectJudgement(judgeChange(edited, headPolicy), "inconclusive", [
+      onTest("workflowChanged", workflow.path),
+      onTest("workflowDiffers", "8201"),
+    ]);
+
+    expectJudgement(judgeChange(failed, headPolicy), "failed", [
+      onTest("failed", "8201"),
+      onTest("workflowDiffers", "8201"),
+    ]);
+
+    expectResult(judgeChange(edited, workflowFreePolicy), passedWith([]));
+  },
+);
+
+it.each([...checkRows, ...statusRows, ...coverageRows, ...workflowRows])(
   "do not pass with %s",
   /** One change of the passing sample leads to exactly one finding. */
   function reportFinding(_name, inspection, status, finding) {
@@ -1288,7 +1539,7 @@ it(
   "record once that a counted run may have tested another commit",
   /** The caveats do not change the status, and two such checks report each of them once. */
   function addCaveat() {
-    const inspection = withUntestedChecks(withSecondRun("success"));
+    const inspection = withUntestedChecks(withoutWorkflows(withSecondRun("success")));
 
     expectResult(
       judgeChange(inspection, headPolicy),
@@ -1298,18 +1549,7 @@ it(
 );
 
 it.each<[string, Partial<Candidate>]>([
-  [
-    "a comparison base that differs from the target tip",
-    {
-      comparisonBase: commits.comparisonBase,
-    },
-  ],
-  [
-    "an unknown comparison base",
-    {
-      comparisonBase: null,
-    },
-  ],
+  ...staleBases,
   [
     "an unknown target tip",
     {
@@ -1318,9 +1558,9 @@ it.each<[string, Partial<Candidate>]>([
   ],
 ])(
   "pass, but report an unverified workflow with %s",
-  /** The files do not show every difference to the target. A free policy has no such limit. */
+  /** Without the workflow files nothing was compared. A free policy has no such limit. */
   function reportUnverifiedBase(_name, candidate) {
-    const inspection = inspectionAt(commits.head, candidate);
+    const inspection = withoutWorkflows(inspectionAt(commits.head, candidate));
 
     expectResult(judgeChange(passing, headPolicy), passedWith([]));
 
@@ -1368,5 +1608,538 @@ it(
       judgeChange(withUntestedChecks(withoutFiles()), headPolicy),
       passedWith(["testedCommitUnknown", "workflowUnverified"]),
     );
+  },
+);
+
+/** Build the run of the sample with the given differences. */
+function amendedRun(changes: Partial<Run>): Run {
+  return {
+    ...sampleRun(commits.head),
+    ...changes,
+  };
+}
+
+/** Name the fields of a run that show where it comes from. */
+type OriginField =
+  /** Time at which the host created the run. */
+  | "createdAt"
+  /** Branch that the run was started for. */
+  | "headBranch"
+  /** Repository that holds this branch. */
+  | "headRepositoryId";
+
+/** Remove one field of the origin from a run. */
+function runWithout(field: OriginField, source: Run = sampleRun(commits.head)): Run {
+  const run = {
+    ...source,
+  };
+
+  delete run[field];
+
+  return run;
+}
+
+/** Judge a run that may have tested another commit, with differences of the change's origin. */
+function untestedRun(
+  run: Run = sampleRun(commits.head),
+  origin: Partial<Origin> = {},
+): ChangeInspection {
+  return withUntestedChecks({
+    ...passing,
+    runs: complete([run]),
+    origin: {
+      ...sampleOrigin,
+      ...origin,
+    },
+  });
+}
+
+const originRows: FindingRow[] = [
+  [
+    "an untested run and no origin of the change",
+    withoutOrigin(untestedRun()),
+    "inconclusive",
+    onTest("runOriginUnknown", runId),
+  ],
+  [
+    "an untested run without its time of creation",
+    untestedRun(runWithout("createdAt")),
+    "inconclusive",
+    onTest("runOriginUnknown", runId),
+  ],
+  [
+    "an untested run without its branch",
+    untestedRun(runWithout("headBranch")),
+    "inconclusive",
+    onTest("runOriginUnknown", runId),
+  ],
+  [
+    "an untested run without its source repository",
+    untestedRun(runWithout("headRepositoryId")),
+    "inconclusive",
+    onTest("runOriginUnknown", runId),
+  ],
+  [
+    "a run created before the change was opened",
+    untestedRun(
+      amendedRun({
+        createdAt: openedAt - 1,
+      }),
+    ),
+    "inconclusive",
+    onTest("otherChange", runId),
+  ],
+  [
+    "a run of another branch",
+    untestedRun(
+      amendedRun({
+        headBranch: "other-topic",
+      }),
+    ),
+    "inconclusive",
+    onTest("otherChange", runId),
+  ],
+  [
+    "a run of another source repository",
+    untestedRun(
+      amendedRun({
+        headRepositoryId: "703",
+      }),
+    ),
+    "inconclusive",
+    onTest("otherChange", runId),
+  ],
+  [
+    "a run of a head that another change has",
+    untestedRun(undefined, {
+      otherChanges: [13],
+    }),
+    "inconclusive",
+    onTest("otherChange", runId),
+  ],
+  [
+    "a run created at the last change of the target",
+    untestedRun(undefined, {
+      retargetedAt: runCreatedAt,
+    }),
+    "inconclusive",
+    onTest("targetChanged", runId),
+  ],
+  [
+    // The checks of the second attempt start after this change, but the run keeps its creation.
+    "a run that was rerun after a change of the target",
+    untestedRun(undefined, {
+      retargetedAt: 1500,
+    }),
+    "inconclusive",
+    onTest("targetChanged", runId),
+  ],
+  [
+    "a run of another branch from before a change of the target",
+    untestedRun(
+      amendedRun({
+        headBranch: "other-topic",
+      }),
+      {
+        retargetedAt: 1500,
+      },
+    ),
+    "inconclusive",
+    onTest("otherChange", runId),
+  ],
+];
+
+it.each(originRows)(
+  "do not pass with %s",
+  /** A run counts only if it provably belongs to this change and its present target. */
+  function reportOrigin(_name, inspection, status, finding) {
+    expectJudgement(judgeChange(inspection, headPolicy), status, [finding]);
+  },
+);
+
+it.each<[string, ChangeInspection]>([
+  ["a run of the change", untestedRun()],
+  [
+    "a run created after the last change of the target",
+    untestedRun(undefined, {
+      retargetedAt: runCreatedAt - 1,
+    }),
+  ],
+  [
+    "a run created when the change was opened",
+    untestedRun(
+      amendedRun({
+        createdAt: openedAt,
+      }),
+    ),
+  ],
+])(
+  "pass an untested run of proven origin: %s",
+  /** Only the tested commit stays unknown. */
+  function acceptProvenRun(_name, inspection) {
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith(["testedCommitUnknown"]));
+  },
+);
+
+it.each<[string, ChangeInspection]>([
+  ["no origin of the change", withoutOrigin(passing)],
+  [
+    "another change and a later target",
+    {
+      ...passing,
+      origin: {
+        ...sampleOrigin,
+        retargetedAt: 1500,
+        otherChanges: [13],
+      },
+    },
+  ],
+  [
+    "a run without its time of creation",
+    {
+      ...passing,
+      runs: complete([runWithout("createdAt")]),
+    },
+  ],
+])(
+  "judge no origin of a run of the listed commit, with %s",
+  /** The commit itself ties such a run to the change. */
+  function ignoreOriginOfTestedRun(_name, inspection) {
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith([]));
+  },
+);
+
+it(
+  "judge no origin of a run for a revision",
+  /** A revision belongs to no change, so a run of any branch counts. */
+  function ignoreOriginOfRevision() {
+    const inspection = withUntestedChecks({
+      ...revisionSample(),
+      runs: complete([
+        amendedRun({
+          headBranch: "other-topic",
+        }),
+      ]),
+    });
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith(["testedCommitUnknown", "workflowUnverified"]));
+  },
+);
+
+it(
+  "list the origin of a run before the finding of its failed check",
+  /** A failure still decides the status. */
+  function orderOriginFinding() {
+    const inspection: ChangeInspection = {
+      ...untestedRun(undefined, {
+        otherChanges: [13],
+      }),
+      checks: withUntestedChecks(
+        amendingTest({
+          conclusion: "failure",
+        }),
+      ).checks,
+    };
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectJudgement(result, "failed", [onTest("otherChange", runId), onTest("failed", "8201")]);
+  },
+);
+
+/** Build a second run of the workflow with the given differences. */
+function otherRun(changes: Partial<Run>): Run {
+  return amendedRun({
+    citation: citationOf("run", "8002", commits.head),
+    ...changes,
+  });
+}
+
+/** Add a second run with its check. Neither run is known to have tested the listed commit. */
+function withOtherRun(conclusion: Check["conclusion"], run: Run): ChangeInspection {
+  return withUntestedChecks({
+    ...withSecondRun(conclusion),
+    runs: complete([sampleRun(commits.head), run]),
+  });
+}
+
+it.each<[string, ChangeInspection]>([
+  [
+    "a failed run of another branch",
+    withOtherRun(
+      "failure",
+      otherRun({
+        headBranch: "other-topic",
+      }),
+    ),
+  ],
+  [
+    "a failed run from before a change of the target",
+    {
+      ...withOtherRun(
+        "failure",
+        otherRun({
+          createdAt: 700,
+        }),
+      ),
+      origin: {
+        ...sampleOrigin,
+        retargetedAt: 800,
+      },
+    },
+  ],
+  [
+    "a queued run without a check from before the change",
+    addingQueuedRun(
+      {
+        createdAt: openedAt - 1,
+      },
+      untestedRun(),
+    ),
+  ],
+])(
+  "pass a proven run beside %s",
+  /** An earlier or foreign run does not block the run of this change. */
+  function dropForeignRun(_name, inspection) {
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith(["testedCommitUnknown"]));
+  },
+);
+
+it(
+  "report a proven failure beside a green run of another change",
+  /** The foreign run alone does not pass, and beside a proven one it hides nothing. */
+  function keepProvenFailure() {
+    const foreign = amendedRun({
+      headBranch: "other-topic",
+    });
+
+    const inspection: ChangeInspection = {
+      ...withOtherRun("failure", otherRun({})),
+      runs: complete([foreign, otherRun({})]),
+    };
+
+    expectJudgement(judgeChange(untestedRun(foreign), headPolicy), "inconclusive", [
+      onTest("otherChange", runId),
+    ]);
+
+    expectJudgement(judgeChange(inspection, headPolicy), "failed", [onTest("failed", "8401")]);
+  },
+);
+
+it(
+  "keep a run of unknown origin beside a proven green one",
+  /** Nothing shows that the unknown run is foreign, so it is not dropped. */
+  function keepUnknownRun() {
+    const proven = withOtherRun("success", otherRun({}));
+
+    const unknown = withOtherRun("success", runWithout("createdAt", otherRun({})));
+
+    expectResult(judgeChange(proven, headPolicy), passedWith(["testedCommitUnknown"]));
+
+    expectJudgement(judgeChange(unknown, headPolicy), "inconclusive", [
+      onTest("runOriginUnknown", "8002"),
+    ]);
+  },
+);
+
+/** Require the preview status without a promise about who holds its account. */
+const unprovenStatus: RequiredCheck = {
+  kind: "status",
+  context: "deploy/preview",
+  creatorId: "5003",
+};
+
+const unprovenPolicy: GatePolicy = {
+  ...headPolicy,
+  checks: [testCheck, scanCheck, unprovenStatus],
+};
+
+/** Build a preview status of an account that several workflows share. */
+function sharedState(id: string, state: CommitStatus["state"], createdAt: number): CommitStatus {
+  return {
+    ...previewState(id, state, createdAt),
+    sharedCreator: true,
+  };
+}
+
+it.each<[string, GatePolicy, ChangeInspection]>([
+  ["a requirement without an exclusive creator", unprovenPolicy, passing],
+  [
+    "a status of a shared account",
+    headPolicy,
+    withStatuses([sharedState("6402", "success", 2000)]),
+  ],
+  [
+    "one of two newest statuses of a shared account",
+    headPolicy,
+    addingStatus(sharedState("6403", "success", 2000)),
+  ],
+])(
+  "report an unproven producer for %s",
+  /** The exclusive creator of the complete sample has no such limit. */
+  function reportUnprovenProducer(_name, policy, inspection) {
+    expectResult(judgeChange(passing, headPolicy), passedWith([]));
+
+    expectResult(judgeChange(inspection, policy), passedWith(["producerUnproven"]));
+  },
+);
+
+it(
+  "report no unproven producer for a replaced status of a shared account",
+  /** Only the counted status names the producer. */
+  function ignoreReplacedProducer() {
+    const inspection = addingStatus(sharedState("6401", "success", 1000));
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectResult(result, passedWith([]));
+  },
+);
+
+it(
+  "keep the failure of a status whose producer is unproven",
+  /** The caveat does not replace the finding. */
+  function keepFailedStatus() {
+    const inspection = withStatuses([sharedState("6403", "failure", 3000)]);
+
+    const result = judgeChange(inspection, headPolicy);
+
+    expectJudgement(result, "failed", [onPreview("failed", "6403")]);
+
+    expect(result.caveats).toEqual(["producerUnproven"]);
+  },
+);
+
+it(
+  "list the unproven producer after the other limits",
+  /** All limits of one judgement are reported in a fixed order. */
+  function orderProducerCaveat() {
+    const inspection = withUntestedChecks(withoutWorkflows(passing));
+
+    const result = judgeChange(inspection, unprovenPolicy);
+
+    expectResult(
+      result,
+      passedWith(["testedCommitUnknown", "workflowUnverified", "producerUnproven"]),
+    );
+  },
+);
+
+/** Keep the run of the counted check, but not what it says about the tested commit. */
+function withoutCommitFlag(): ChangeInspection {
+  const { testedListedCommit: _tested, ...check } = attemptCheck(
+    "8201",
+    2,
+    "success",
+    commits.head,
+  );
+
+  return withChecks([check, scannerCheck("9001", "success", 3000)]);
+}
+
+it(
+  "report an unknown commit for a check of a run that does not name one",
+  /** A missing statement is not a tested commit. Only an explicit one asks for an origin. */
+  function doubtSilentCheck() {
+    const inspection = withoutOrigin(withoutCommitFlag());
+
+    expectResult(judgeChange(onlyTest({}), headPolicy), passedWith([]));
+
+    expectResult(judgeChange(inspection, headPolicy), passedWith(["testedCommitUnknown"]));
+  },
+);
+
+it(
+  "refuse a check of a declared workflow that names no run",
+  /** The same check with its listed run passes. */
+  function refuseRunlessCheck() {
+    const {
+      runId: _runId,
+      attempt: _attempt,
+      ...check
+    } = attemptCheck("8201", 2, "success", commits.head);
+
+    const inspection: ChangeInspection = {
+      ...withChecks([
+        {
+          ...check,
+          expectsRun: false,
+        },
+        scannerCheck("9001", "success", 3000),
+      ]),
+      runs: complete<Run>([]),
+    };
+
+    expectJudgement(judgeChange(onlyTest({}), headPolicy), "passed", []);
+
+    expectJudgement(judgeChange(inspection, headPolicy), "inconclusive", [
+      onTest("wrongWorkflow", "8201"),
+    ]);
+  },
+);
+
+it(
+  "judge a policy without checks as missing evidence",
+  /** Only a policy that skipped decoding can be empty, and it never passes. */
+  function refuseEmptyPolicy() {
+    const noChecks: readonly RequiredCheck[] = [];
+
+    const emptyPolicy = {
+      ...headPolicy,
+      checks: noChecks,
+    } as GatePolicy;
+
+    expectResult(judgeChange(passing, headPolicy), passedWith([]));
+
+    expectResult(judgeChange(passing, emptyPolicy), {
+      status: "inconclusive",
+      sha: commits.head,
+      reasons: [
+        {
+          code: "missing",
+        },
+      ],
+      caveats: [],
+    });
+  },
+);
+
+it.each<[string, Job["conclusion"]]>([
+  ["failed", "failure"],
+  ["was skipped", "skipped"],
+])(
+  "refuse a successful check whose job %s",
+  /** The check and its job contradict each other. With a successful job the sample passes. */
+  function refuseContradiction(_name, conclusion) {
+    const inspection: ChangeInspection = {
+      ...passing,
+      jobs: complete([
+        sampleJob("8101", 1, "failure", commits.head),
+        sampleJob("8201", 2, conclusion, commits.head),
+      ]),
+    };
+
+    expectResult(judgeChange(passing, headPolicy), passedWith([]));
+
+    expectResult(judgeChange(inspection, headPolicy), {
+      status: "inconclusive",
+      sha: commits.head,
+      reasons: [
+        {
+          code: "contradictory",
+          check: testCheck,
+          citation: citationOf("job", "8201", commits.head),
+        },
+      ],
+      caveats: [],
+    });
   },
 );

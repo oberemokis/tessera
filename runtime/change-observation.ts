@@ -16,6 +16,7 @@ import {
 } from "./change-inspection.ts";
 import {
   confirmRepository,
+  confirmSavedAccess,
   readWithSaved,
   type RepositoryCaller,
   type RepositoryFailure,
@@ -33,8 +34,9 @@ const text = S.String.check(S.isPattern(/\S/u));
 
 /**
  * Keep a bounded wait for one head and its target branch, so that a restarted process can continue
- * it. It holds no requirements, because whoever can write the record could then choose them. For
- * the same reason a step compares its subject with the one that the stage awaits.
+ * it. It holds no requirements and no limits, because whoever can write the record could then
+ * choose them. For the same reason a step compares its subject with the one that the stage awaits,
+ * and limits both of its times.
  */
 export const ChangeObservation = S.Struct({
   /** Select version 1 of this record. */
@@ -52,13 +54,25 @@ export const ChangeObservation = S.Struct({
    */
   targetBranch: S.NullOr(text),
 
-  /** Record the end of the wait in milliseconds since the Unix epoch. */
+  /**
+   * Record the end of the wait in milliseconds since the Unix epoch. Every step brings a time
+   * beyond the wait limit of its rules down to that limit.
+   */
   deadline: count,
 
   /** Count the finished polls, including those that got no inspection from the host. */
   polls: count,
 
-  /** Record the earliest time of the next poll in milliseconds since the Unix epoch. */
+  /**
+   * Count the requests of all finished polls, including those that got no inspection. A record
+   * without this count has sent none.
+   */
+  calls: S.optionalKey(count),
+
+  /**
+   * Record the earliest time of the next poll in milliseconds since the Unix epoch. Every step
+   * limits it like the deadline.
+   */
   notBefore: count,
 
   /**
@@ -105,6 +119,15 @@ export type ObservationRules = {
 
   /** Supply what the stage waits for. A stored wait for anything else is refused. */
   readonly subject: AwaitedSubject;
+
+  /**
+   * Limit in milliseconds how far the stored times can lie ahead of a step. It is a whole number,
+   * because the record holds whole times.
+   */
+  readonly waitLimit: number;
+
+  /** Limit the requests of all polls of the wait together, including their verifications. */
+  readonly callLimit: number;
 };
 
 /** Decode a stored wait, returning a schema failure for missing, malformed or extra fields. */
@@ -120,7 +143,7 @@ export type ObservationStep = {
     | "waiting"
     /** The checks ended, or the change moved to another head or target branch. */
     | "settled"
-    /** The deadline or the limit of polls was reached. */
+    /** The deadline, the limit of polls or the limit of requests was reached. */
     | "expired";
 
   /** Receive the wait to store before the next poll. It replaces the earlier one. */
@@ -150,11 +173,17 @@ const longestSleep = 86_400_000;
 const passingFailures = new Set<RepositoryFailure["reason"]>(["RateLimited", "Unavailable"]);
 
 /**
- * List the findings that no later poll can remove, because the check has ended or the head itself
- * changes the workflow. A check of another workflow is not one, because the right run can still
- * start.
+ * List the findings that waiting does not remove. The check has ended, the head itself changes the
+ * workflow, or two commits of the candidate contain different versions of it. Only another commit
+ * could make the versions equal, and the wait is not for one. A check of another workflow is not
+ * listed, because the right run can still start, and neither is an unknown origin of a run, because
+ * a later poll can read it.
  */
-const lastingFindings = new Set<GateReason["code"]>(["notSucceeded", "workflowChanged"]);
+const lastingFindings = new Set<GateReason["code"]>([
+  "notSucceeded",
+  "workflowChanged",
+  "workflowDiffers",
+]);
 
 /** Decode a stored wait, or refuse it without repeating what it contains. */
 function readObservation(stored: unknown): Result.Result<ChangeObservation, ReferenceRejected> {
@@ -186,9 +215,63 @@ function hasSubject(observation: ChangeObservation, subject: AwaitedSubject) {
   return isDeepStrictEqual(subjectOf(observation), subject);
 }
 
-/** Detect a wait that permits no further poll. */
-function isOver({ deadline, polls }: ChangeObservation, now: number) {
-  return now >= deadline || polls >= pollLimit;
+/**
+ * Bring both stored times down to the wait limit, counted from now. An altered record could
+ * otherwise let a step sleep or keep a wait open for years.
+ */
+function limitTimes(
+  observation: ChangeObservation,
+  waitLimit: number,
+  now: number,
+): ChangeObservation {
+  const latest = now + waitLimit;
+
+  return {
+    ...observation,
+    deadline: Math.min(observation.deadline, latest),
+    notBefore: Math.min(observation.notBefore, latest),
+  };
+}
+
+/** Decode a stored wait, compare its subject and limit its times, all without a request. */
+const openObservation = Effect.fn(function* (
+  { subject, waitLimit }: ObservationRules,
+  stored: unknown,
+) {
+  const observation = yield* Effect.fromResult(readObservation(stored));
+
+  // Otherwise a rewritten record could pass with the green checks of another candidate.
+  if (!hasSubject(observation, subject)) {
+    return yield* Effect.fail(
+      new ReferenceRejected({
+        reason: "Conflict",
+      }),
+    );
+  }
+
+  const now = yield* Clock.currentTimeMillis;
+
+  return limitTimes(observation, waitLimit, now);
+});
+
+/** Read how many requests the finished polls sent. A record without a count has sent none. */
+function callsOf({ calls }: ChangeObservation) {
+  return calls ?? 0;
+}
+
+/** Detect a wait whose polls have sent every permitted request. */
+function hasSpentCalls(observation: ChangeObservation, callLimit: number) {
+  return callsOf(observation) >= callLimit;
+}
+
+/** Detect a wait that permits no further poll, however much time is left. */
+function hasNoPollLeft(observation: ChangeObservation, callLimit: number) {
+  return observation.polls >= pollLimit || hasSpentCalls(observation, callLimit);
+}
+
+/** Detect a wait that permits no further poll at this time. */
+function isOver(observation: ChangeObservation, callLimit: number, now: number) {
+  return now >= observation.deadline || hasNoPollLeft(observation, callLimit);
 }
 
 /** Sleep until a time. The loop reads the clock again, because a timer can end early. */
@@ -203,12 +286,12 @@ const sleepUntil = Effect.fn(function* (time: number) {
 });
 
 /** Sleep until the next poll is due, or until the deadline. Without a poll left it returns. */
-function sleepUntilDue({ polls, notBefore, deadline }: ChangeObservation): Effect.Effect<void> {
-  if (polls >= pollLimit) {
+function sleepUntilDue(observation: ChangeObservation, callLimit: number): Effect.Effect<void> {
+  if (hasNoPollLeft(observation, callLimit)) {
     return Effect.void;
   }
 
-  return sleepUntil(Math.min(notBefore, deadline));
+  return sleepUntil(Math.min(observation.notBefore, observation.deadline));
 }
 
 /** Receive the judgement of one poll. */
@@ -302,8 +385,8 @@ function expiredStep(observation: ChangeObservation): ObservationStep {
   };
 }
 
-/** Receive what one poll got from the host. */
-type Poll = {
+/** Receive what the host gave to one poll. */
+type PollEvidence = {
   /** Receive the inspection, or null when the host gave none. */
   readonly inspection: ChangeObservation["last"];
 
@@ -311,14 +394,34 @@ type Poll = {
   readonly retryAfterSeconds: Collection["retryAfterSeconds"];
 };
 
+/** Receive a finished poll. */
+type Poll = PollEvidence & {
+  /** Receive the number of requests that the poll sent, including those of its verification. */
+  readonly calls: number;
+};
+
 /** Take the evidence of a poll without the verified identities. */
-function pollOf({ value }: RepositoryReading<Collection>): Poll {
+function evidenceOf({ value }: RepositoryReading<Collection>): PollEvidence {
   return value;
 }
 
-/** Turn a failure that can pass into a poll without an inspection. Any other one stays. */
-function acceptPassingFailure(failure: RepositoryFailure): Effect.Effect<Poll, RepositoryFailure> {
-  if (!passingFailures.has(failure.reason)) {
+/**
+ * Detect a failure that counts as a poll without an inspection. A reached call limit is one only if
+ * it is the limit of the rules, which then ends the wait. A smaller budget of the caller fails the
+ * step, because the next caller can have a larger one.
+ */
+function isAcceptable({ reason }: RepositoryFailure, isLimitReached: boolean) {
+  const isOwnLimit = reason === "Exhausted" && isLimitReached;
+
+  return isOwnLimit || passingFailures.has(reason);
+}
+
+/** Turn an acceptable failure into a poll without an inspection. Any other one stays. */
+function acceptFailure(
+  failure: RepositoryFailure,
+  isLimitReached: boolean,
+): Effect.Effect<PollEvidence, RepositoryFailure> {
+  if (!isAcceptable(failure, isLimitReached)) {
     return Effect.fail(failure);
   }
 
@@ -328,26 +431,54 @@ function acceptPassingFailure(failure: RepositoryFailure): Effect.Effect<Poll, R
   });
 }
 
-/** Verify the saved target and inspect it. A target without a change is inspected by the head. */
-function inspectSaved(
+/**
+ * Verify the saved target and inspect it with the requests that the earlier polls left. A target
+ * without a change is inspected by the head.
+ */
+const inspectSaved = Effect.fn(function* (
   host: RepositoryHost,
-  reader: ChangeReader,
-  { saved, head }: ChangeObservation,
+  { reader, callLimit }: ObservationRules,
+  observation: ChangeObservation,
   caller: RepositoryCaller,
-): Effect.Effect<Poll, RepositoryRefusal> {
+) {
+  const { saved, head } = observation;
+
   const revision = saved.object ? undefined : head;
+
+  const callsLeft = callLimit - callsOf(observation);
+
+  let calls = 0;
+
+  /** Count each request as it is sent, because a failure reports no count. */
+  function onCall() {
+    calls += 1;
+  }
 
   /** Collect the evidence while the credential is available. */
   function read(verified: VerifiedRead) {
     return collectEvidence(verified, reader, revision);
   }
 
-  return readWithSaved(host, saved, caller, {
+  /** Judge a failure by the requests that were sent before it. */
+  function recover(failure: RepositoryFailure) {
+    return acceptFailure(failure, calls >= callsLeft);
+  }
+
+  const evidence = yield* readWithSaved(host, saved, caller, {
     provider: reader.provider,
     downloadHosts: reader.logHosts,
+    callLimit: callsLeft,
+    onCall,
     read,
-  }).pipe(Effect.map(pollOf), Effect.catchTag("RepositoryFailure", acceptPassingFailure));
-}
+  }).pipe(Effect.map(evidenceOf), Effect.catchTag("RepositoryFailure", recover));
+
+  const poll: Poll = {
+    ...evidence,
+    calls,
+  };
+
+  return poll;
+});
 
 /** Choose the time of the next poll. The host can delay it, but never beyond the deadline. */
 function nextPollTime(
@@ -362,11 +493,12 @@ function nextPollTime(
   return Math.min(now + Math.max(usualWait, requestedWait), deadline);
 }
 
-/** Count a finished poll. Without an inspection the earlier one stays. */
+/** Count a finished poll and its requests. Without an inspection the earlier one stays. */
 function recordPoll(observation: ChangeObservation, poll: Poll, now: number): ChangeObservation {
   return {
     ...observation,
     polls: observation.polls + 1,
+    calls: callsOf(observation) + poll.calls,
     notBefore: nextPollTime(observation, poll, now),
     last: poll.inspection ?? observation.last,
   };
@@ -374,7 +506,7 @@ function recordPoll(observation: ChangeObservation, poll: Poll, now: number): Ch
 
 /** Record a finished poll and judge what it got. Only such a live inspection can pass. */
 function finishPoll(
-  policy: GatePolicy,
+  { policy, callLimit }: ObservationRules,
   earlier: ChangeObservation,
   poll: Poll,
   now: number,
@@ -384,7 +516,7 @@ function finishPoll(
   const { result, isFinal } = judgePoll(policy, observation, poll);
 
   return {
-    state: stateOf(isFinal, isOver(observation, now)),
+    state: stateOf(isFinal, isOver(observation, callLimit, now)),
     observation,
     result,
   };
@@ -406,16 +538,27 @@ const confirmObservation = Effect.fn(function* (
  * deadline, and holds no credential meanwhile. Then it verifies the saved target, inspects it and
  * judges the result for the awaited head and target branch. A rate limit or an outage of the host
  * counts as a poll without a result, and the next poll respects the wait that the host asks for.
- * Missing evidence keeps the wait open and never passes. A step that starts at the deadline or
- * after 60 polls only verifies the target and expires without a result. It never judges the stored
- * inspection. Any other refusal fails the call and contains nothing of the stored evidence. It
- * never sends a request that changes something. A stored wait for another subject than the awaited
- * one is refused before the sleep and without a request.
+ * Missing evidence keeps the wait open and never passes. It never judges the stored inspection. Any
+ * other refusal fails the call and contains nothing of the stored evidence. It never sends a
+ * request that changes something.
  *
- * A step whose poll gets a rate limit or an outage returns the earlier `last`, although the host
- * confirmed nothing in this step. A caller shows `last` only after `releaseObservation`.
+ * Before the sleep and without a request it refuses a stored wait for another subject than the
+ * awaited one, and a caller who may not read the target now. It checks this access again after the
+ * sleep.
+ *
+ * The rules limit the wait, whatever the record contains. The deadline and the time of the next
+ * poll lie at most `waitLimit` after the start of the step, and the returned wait holds these
+ * times. All polls together send at most `callLimit` requests. A poll that reaches this limit ends
+ * the wait, but a final result still settles it. A step without a request left expires without
+ * sending one. A step that starts at the deadline or after 60 polls verifies the target once more
+ * and expires without a result. The requests of this verification are not counted. A step that
+ * fails returns no record, so its requests are not counted either.
+ *
+ * A step whose poll gets a rate limit or an outage or reaches the call limit can return the earlier
+ * `last`, although the host confirmed nothing in this step. The same holds for a step that expires
+ * without a request. A caller shows `last` only after `releaseObservation`.
  * @param host Trusted configuration of the lookup.
- * @param rules Trusted reader, requirements and subject. The stored wait cannot replace them.
+ * @param rules Trusted reader, requirements, subject and limits. The record cannot replace them.
  * @param stored Untrusted form of a wait. A malformed one is refused before a request.
  * @param caller Identity, project and access of the caller, which are checked again.
  * @returns The state, the result and the wait that the caller stores in place of the earlier one.
@@ -426,37 +569,38 @@ export function observeChange(
   stored: unknown,
   caller: RepositoryCaller,
 ): Effect.Effect<ObservationStep, RepositoryRefusal> {
-  const { reader, policy, subject } = rules;
+  const { callLimit } = rules;
 
   return Effect.gen(
-    /** Decode and compare first, then sleep, and contact the host only when the step is due. */
+    /** Check the record and the access first, and contact the host only when the step is due. */
     function* takeStep() {
-      const observation = yield* Effect.fromResult(readObservation(stored));
+      const observation = yield* openObservation(rules, stored);
 
-      // Otherwise a rewritten record could pass with the green checks of another candidate.
-      if (!hasSubject(observation, subject)) {
-        return yield* Effect.fail(
-          new ReferenceRejected({
-            reason: "Conflict",
-          }),
-        );
+      // A caller without access must not hold a step open until the poll is due.
+      yield* confirmSavedAccess(host, observation.saved, caller);
+
+      yield* sleepUntilDue(observation, callLimit);
+
+      // The access can end during the sleep, and a step without a request left checks it only here.
+      yield* confirmSavedAccess(host, observation.saved, caller);
+
+      if (hasSpentCalls(observation, callLimit)) {
+        return expiredStep(observation);
       }
-
-      yield* sleepUntilDue(observation);
 
       const due = yield* Clock.currentTimeMillis;
 
-      if (isOver(observation, due)) {
+      if (isOver(observation, callLimit, due)) {
         const confirmed = yield* confirmObservation(host, observation, caller);
 
         return expiredStep(confirmed);
       }
 
-      const poll = yield* inspectSaved(host, reader, observation, caller);
+      const poll = yield* inspectSaved(host, rules, observation, caller);
 
       const now = yield* Clock.currentTimeMillis;
 
-      return finishPoll(policy, observation, poll, now);
+      return finishPoll(rules, observation, poll, now);
     },
   );
 }
