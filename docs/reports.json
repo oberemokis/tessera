@@ -2470,5 +2470,38 @@
         }
       }
     }
+  },
+  "F-11": {
+    "01": {
+      "title": "Verify browser checks in OpenCode Desktop and Orca worktrees",
+      "revision": "72221d63b3008dcd19004570f6508f2ec410dadc",
+      "context": "Checked on 2026-12-26 with PostgreSQL 18.7, Bun 1.5.0 and Orca 1.4.310 on macOS. Each live case started its own Orca with a disposable home, two disposable repositories and a synthetic site on loopback; the Orca and the desktop of the owner were not touched. The live cases of OpenCode Desktop ran on macOS with a disposable copy of the installed application 2.6.4, a service 2.5.1 of the test, a temporary home and its own browser profile; the application, the service and the profile of the owner were not used. No model ran in any case. No independent review was held: by a decision of the owner on 2026-12-25 open findings do not block a finished function. Limits: a script of the candidate can empty its own frame, which is only seen as a missing element. The gate serves loopback HTTP without TLS, WebSocket or service workers, and an answer arrives as a whole. A hostile candidate can still open a connection with WebRTC or a preconnect link. A capture digest proves the bytes and not their maker, and every process of the same user can write into the capture directory. The marker is looked for before the steps only. A page whose opening was not answered and that the browser does not list counts as closed and could still appear later. Orca reports no reload of the top document: a page that left its address is seen as moved, and after a reload the old handles fail. Orca leaves out a text that equals the name of its element, so an icon without text reads like its name, and a field value with line breaks can imitate a row of the page text. Orca tells no focus. Orca keeps the row of a closed page in its list for some seconds. The moment between the import of both files and the settlement of the check has no test. Guided runs have no browser check yet. Windows and Linux were not run.",
+      "criteria": {
+        "F-11:AC-01": {
+          "result": "pass",
+          "observations": "In a live Orca a harness run opened the chosen page of the first worktree beside a decoy page in the second, found the marker, pressed the button, compared both texts and imported the picture and the report; the digest and the size of the stored PNG matched the report, and the report named the tested candidate. The same check with one wrong expected text ended as failed and failed the run. A live OpenCode Desktop ran the same site and the same two checks in a tab beside a decoy tab of the same site. The passing check completed its run and the failing one failed it. Both imported a PNG whose digest and size matched the report, the report named the tested candidate, and the file of the service was removed after the import."
+        },
+        "F-11:AC-02": {
+          "result": "pass",
+          "observations": "In a live OpenCode Desktop the decoy tab came forward, or another session was shown, after the last action or directly after the picture was taken. All four checks ended as inconclusive and unfocused without a picture. A closed tab ended as lost, one that was closed and opened again as stale and one that was sent elsewhere as moved. The decoy showed zero presses and an empty field after each of these cases. In a live Orca a decoy page in another worktree became the active one during a check: the check went on in its own page, and the decoy still showed zero presses and an empty field. A closed page ended as lost, a replaced one as stale and one that was sent elsewhere as moved, each without a further action. The reader refused a picture above 5 MiB, a picture outside the capture directory, a symbolic link and a file that another command had left."
+        },
+        "F-11:AC-03": {
+          "result": "pass",
+          "observations": "In a live Orca another isolated profile held a cookie of the same host name. The check saw no cookie. The control shared that cookie with the profile of the check: the gate noticed it, and the check ended as inconclusive before its first step. A link and a redirect to another origin and a download were clicked: the other site received no request, no file was saved, and the check failed because the expected text was gone. The contract has no upload and no control of the desktop. A live OpenCode Desktop gave the same results: the cookie of another desktop with its own home did not reach the check, a cookie from the shared profile ended the check as inconclusive, and the link, the redirect and the download left no request outside, no file and one click each. The isolation of a Desktop profile is stated by its host, and Tessera cannot verify it. A browser that does not declare an isolated profile is refused before a page opens."
+        },
+        "F-11:AC-04": {
+          "result": "pass",
+          "observations": "A client stopped after the first action of a two-step check in a live Orca. Its successor waited for the end of the lease, sent no second click, closed the page and removed the profile, and settled the check as inconclusive with the reason uncertain. The page showed one press, and the unrelated page stayed open. In a live OpenCode Desktop a client stopped at the same moment: its successor sent no second click, closed the tab of the check, settled it as inconclusive with the reason uncertain and left the decoy and the unrelated tab open. A lost answer of an action ended the same way in both browsers. A successor that met another host, page or operation blocked."
+        },
+        "F-11:AC-05": {
+          "result": "pass",
+          "observations": "With Orca stopped, a launch that required the browser failed before any record or stage. A plan that names the tool as optional started without it and listed it as a gap. With a live OpenCode Desktop that had ended, a launch that required it was refused before any record, the tool was named unavailable and no model was called. No headless route is configured by Tessera; a controlled one ran only under its own name in a plan and got the same verdict. A check that did not run is never a pass."
+        },
+        "F-11:AC-06": {
+          "result": "pass",
+          "observations": "One table of ten cases ran with a live OpenCode Desktop, with a live Orca and with a controlled third adapter without a change to the runner, the assertions or the report. It holds a passing check, a failing assertion and a lost target, and every expected verdict was the same. No case needed an agent stage."
+        }
+      }
+    }
   }
 }
