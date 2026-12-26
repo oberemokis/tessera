@@ -1,4 +1,7 @@
-import { fixtureGit } from "./workspace/git-fixture.ts";
+import { fixtureGit, repositoryGit } from "./workspace/git-fixture.ts";
+import { fixture as deliveryFixture, temporaryRoot } from "./workspace/delivery-fixture.ts";
+import { integrate } from "./workspace/delivery.ts";
+import { provision } from "./workspace/roots.ts";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -7,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -32,6 +36,8 @@ import {
   orcaOutput,
   orcaService,
   orcaTerminal,
+  quote,
+  type Runtime,
   terminalService,
 } from "./api/orca-fixture.ts";
 import { type ControlledWorker, supervisedOrca } from "./api/orca-worker-fixture.ts";
@@ -81,6 +87,7 @@ import { negotiate } from "./runtime/negotiation.ts";
 import { openCode as openCodeAdapter } from "./runtime/opencode.ts";
 import {
   observeWorker,
+  type OrcaCommand,
   orcaCommand,
   OrcaWorker,
   releaseWorker,
@@ -5211,6 +5218,700 @@ postgresSuite(
         );
       },
       180000,
+    );
+  },
+);
+
+/** Receive a successful answer that names a new terminal of Orca. */
+const openedTerminal = S.Struct({
+  /** Orca sets this to true only for a successful command. */
+  ok: S.Literal(true),
+
+  /** Receive the outcome of the creation. */
+  result: S.Struct({
+    /** Receive the new terminal. */
+    terminal: S.Struct({
+      /** Receive the handle that closes the terminal later. */
+      handle: S.NonEmptyString,
+    }),
+  }),
+});
+
+/** Receive the confirmation of a command whose result the test does not read. */
+const confirmed = S.Struct({
+  /** Orca sets this to true only for a successful command. */
+  ok: S.Literal(true),
+});
+
+/** Keep a temporary delivery repository with its checked lease for the lifetime of the scope. */
+function openCheckedDelivery() {
+  /** Register the removal first, so that everything started later stops before it. */
+  function* prepareDelivery() {
+    const root = yield* Effect.acquireRelease(
+      Effect.sync(temporaryRoot),
+
+      /** Remove the repository together with its leased worktree. */
+      function removeDelivery(path) {
+        return Effect.sync(
+          /** Delete the temporary directory. */
+          function removeDirectory() {
+            rmSync(path, {
+              recursive: true,
+              force: true,
+            });
+          },
+        );
+      },
+    );
+
+    const context = yield* Effect.promise(
+      /** Commit, lease, check and approve the work. */
+      function buildDelivery() {
+        return deliveryFixture(root);
+      },
+    );
+
+    return {
+      root,
+      context,
+    };
+  }
+
+  return Effect.gen(prepareDelivery);
+}
+
+/** Open an Orca terminal in a checkout and wait until its shell has run one line there. */
+function runInCheckout(runtime: Runtime, checkout: string, line: string) {
+  const marker = join(runtime.home, "line-ran");
+
+  // The shell stays, so that the terminal is still open when the scope closes it.
+  const script = line + " && printf ready > " + quote(marker) + "; exec /bin/sh";
+
+  /** Tell whether the shell has not yet finished the line. */
+  function isUnfinished(finished: boolean) {
+    return !finished;
+  }
+
+  /** Create the terminal, close it with the scope and wait for the marker. */
+  function* openShell() {
+    yield* Effect.acquireRelease(
+      runtime.command(
+        openedTerminal,
+        "terminal",
+        "create",
+        "--worktree",
+        "path:" + checkout,
+        "--command",
+        script,
+      ),
+
+      /** Close the terminal by its handle. */
+      function closeShell({ result }) {
+        return runtime
+          .command(confirmed, "terminal", "close", "--terminal", result.terminal.handle)
+          .pipe(Effect.orDie);
+      },
+    );
+
+    const finished = yield* Effect.sync(
+      /** Look for the file that the shell writes after the line. */
+      function findMarker() {
+        return existsSync(marker);
+      },
+    ).pipe(
+      Effect.repeat({
+        while: isUnfinished,
+        times: 100,
+        schedule: Schedule.spaced(100),
+      }),
+    );
+
+    expectFinishedLine(finished);
+  }
+
+  return Effect.gen(openShell);
+}
+
+/** The shell of the terminal ran the whole line. */
+function expectFinishedLine(observed: boolean) {
+  expect(observed).toBe(true);
+}
+
+/** Let an Orca terminal run one line in the checked checkout and deliver the work afterwards. */
+function deliverAfterTerminal(line: string) {
+  /** Read the receipt, the target branch and the leased file after the delivery. */
+  function* deliverChecked() {
+    const { root, context } = yield* openCheckedDelivery();
+
+    const { project, request, grant, verified } = context;
+
+    const runtime = yield* orca(root);
+
+    yield* runInCheckout(runtime, verified.lease.path, line);
+
+    const receipt = yield* integrate(
+      project,
+      request,
+      /** Return the grant of the fixture for both phases of the delivery. */
+      function supplyGrant() {
+        return Effect.succeed(grant);
+      },
+      verified,
+    );
+
+    return {
+      context,
+      observed: {
+        receipt,
+        target: repositoryGit(root, "rev-parse", "delivery"),
+        head: repositoryGit(verified.lease.path, "rev-parse", "HEAD"),
+        source: readFileSync(join(verified.lease.path, "source"), "utf8"),
+      },
+    };
+  }
+
+  return Effect.gen(deliverChecked);
+}
+
+/** The delivery, the target branch and the leased checkout are exactly these. */
+function expectDelivery(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** An edit from a terminal of Orca after the checkpoint blocks the delivery and stays. */
+function blockEditedCheckout() {
+  /** HEAD stays at the checked commit, so only the content differs. */
+  function* judgeEdit() {
+    const { context, observed } = yield* deliverAfterTerminal("printf 'edited in Orca' > source");
+
+    const { base, revision, grant } = context;
+
+    expectDelivery(observed, {
+      receipt: {
+        status: "blocked",
+        reason: "Changed",
+        observed: base,
+        operationId: grant.decision.operationId,
+      },
+      target: base,
+      head: revision,
+      source: "edited in Orca",
+    });
+  }
+
+  return Effect.gen(judgeEdit);
+}
+
+/** A terminal of Orca that only reads the checkout leaves the delivery possible. */
+function deliverReadCheckout() {
+  /** The control differs from the edit only in the line of the terminal. */
+  function* judgeRead() {
+    const { context, observed } = yield* deliverAfterTerminal("cat source");
+
+    const { revision, grant } = context;
+
+    expectDelivery(observed, {
+      receipt: {
+        status: "integrated",
+        revision,
+        observed: revision,
+        operationId: grant.decision.operationId,
+      },
+      target: revision,
+      head: revision,
+      source: "verified",
+    });
+  }
+
+  return Effect.gen(judgeRead);
+}
+
+test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+  "block the delivery of a checkout that an Orca terminal edited",
+  /** The lock of the lease excludes no editor, so the content is compared before the delivery. */
+  async function refuseEditedDelivery() {
+    await Effect.runPromise(Effect.scoped(blockEditedCheckout()));
+  },
+  120000,
+);
+
+test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+  "deliver a checkout that an Orca terminal only read",
+  /** The same setup passes without the edit. */
+  async function acceptReadDelivery() {
+    await Effect.runPromise(Effect.scoped(deliverReadCheckout()));
+  },
+  120000,
+);
+
+/** Run one command of a temporary Orca and decode its successful answer. */
+function askOrca<A>(command: OrcaCommand, schema: S.ConstraintDecoder<A>, ...args: string[]) {
+  /** Require exit code 0, because a failed command can still write a whole answer. */
+  function* readAnswer() {
+    const { exitCode, stdout } = yield* command([...args, "--json"]);
+
+    if (exitCode !== 0) {
+      return yield* Effect.die(Error("Orca " + args.slice(0, 2).join(" ") + " failed"));
+    }
+
+    return S.decodeUnknownSync(schema)(JSON.parse(stdout));
+  }
+
+  return Effect.gen(readAnswer);
+}
+
+const paneTitle = "tessera-worker";
+
+/** Close the pane of a worker and open a new terminal with the same title in its worktree. */
+function replacePane({ root, command }: Supervision, worker: ControlledWorker) {
+  const { terminal } = worker.identities;
+
+  /** Name the pane first, so that both terminals carry a known title. */
+  function* swapTerminals() {
+    yield* askOrca(
+      command,
+      confirmed,
+      "terminal",
+      "rename",
+      "--terminal",
+      terminal,
+      "--title",
+      paneTitle,
+    );
+
+    yield* askOrca(command, confirmed, "terminal", "close", "--terminal", terminal);
+
+    yield* awaitEnd(worker);
+
+    const { result } = yield* Effect.acquireRelease(
+      askOrca(
+        command,
+        openedTerminal,
+        "terminal",
+        "create",
+        "--worktree",
+        "path:" + root,
+        "--title",
+        paneTitle,
+        "--command",
+        "/bin/sh",
+      ),
+
+      /** Close the replacement by its handle. */
+      function closeReplacement({ result }) {
+        return askOrca(
+          command,
+          confirmed,
+          "terminal",
+          "close",
+          "--terminal",
+          result.terminal.handle,
+        ).pipe(Effect.orDie);
+      },
+    );
+
+    return result.terminal.handle;
+  }
+
+  return Effect.gen(swapTerminals);
+}
+
+/** Let a second worker succeed and offer it to the attempt in place of the enrolled one. */
+function offerSecondWorker({ supervisor, command }: Supervision) {
+  /** Return what the attempt answers and what Orca says about the second worker. */
+  function* reportSecondWorker() {
+    const second = yield* supervisor.startWorker("Take over the task.");
+
+    const store = yield* buildStore();
+
+    const enrollment = yield* store.enroll(workerTarget, workerUnit(second.identities, "check"), 1);
+
+    yield* second.report("succeeded");
+
+    const facts = yield* observeWorker(command, second.identities);
+
+    return {
+      enrollment,
+      outcome: facts.outcome,
+      record: yield* store.record(workerTarget, facts),
+    };
+  }
+
+  return Effect.gen(reportSecondWorker);
+}
+
+/** Lose the pane of the enrolled worker and offer a second dispatch for the same attempt. */
+function losePane() {
+  /** Only what Orca proves about the enrolled worker ends the attempt, and never as a success. */
+  function* judgeLostPane() {
+    const supervision = yield* superviseWork();
+
+    const worker = yield* supervision.supervisor.startWorker("Wait for a client.");
+
+    yield* enrollWorker(worker);
+
+    yield* observeAndRecord(supervision, worker);
+
+    const replacement = yield* replacePane(supervision, worker);
+
+    const second = yield* offerSecondWorker(supervision);
+
+    // Tessera has not asked about the enrolled worker since its pane was closed.
+    const releasedEarly = releasesLease(yield* judgeAttempt());
+
+    const end = yield* observeAndRecord(supervision, worker);
+
+    expectPaneOutcome(
+      {
+        sameTerminal: replacement === worker.identities.terminal,
+        second,
+        releasedEarly,
+        end,
+        decision: yield* judgeAttempt(),
+      },
+      {
+        sameTerminal: false,
+        second: {
+          enrollment: "refused",
+          outcome: "succeeded",
+          record: "unassociated",
+        },
+        releasedEarly: false,
+        end: {
+          key: worker.identities.dispatchId,
+          outcome: "failed",
+          process: "exited",
+          // Nobody asked Orca to release the closed terminal. The proven exit is what counts.
+          release: "held",
+        },
+        decision: {
+          decision: "advance",
+          result: "failed",
+          check: "inconclusive",
+        },
+      },
+    );
+  }
+
+  return Effect.gen(judgeLostPane);
+}
+
+/** The attempt judged the worker, a second dispatch and its lease exactly so. */
+function expectPaneOutcome(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Let the enrolled worker keep its pane, report its end and be released. */
+function keepPane() {
+  /** The same attempt accepts the report and gives up the lease. */
+  function* judgeKeptPane() {
+    const supervision = yield* superviseWork();
+
+    const worker = yield* supervision.supervisor.startWorker("Finish the task.");
+
+    yield* enrollWorker(worker);
+
+    yield* observeAndRecord(supervision, worker);
+
+    yield* worker.report("succeeded");
+
+    const { outcome } = yield* observeAndRecord(supervision, worker);
+
+    yield* releaseAndRecord(supervision, worker);
+
+    yield* awaitEnd(worker);
+
+    expectPaneOutcome(
+      {
+        outcome,
+        releasesLease: releasesLease(yield* judgeAttempt()),
+      },
+      {
+        outcome: "succeeded",
+        releasesLease: true,
+      },
+    );
+  }
+
+  return Effect.gen(judgeKeptPane);
+}
+
+postgresSuite(
+  "lost pane of an Orca worker",
+  /** A terminal with the same title is no continuation of the enrolled dispatch. */
+  function observeLostPane({ database }) {
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "keep the lease after a replaced pane until the end of the worker is proven",
+      /** Neither a new terminal nor a second dispatch takes the place of the worker. */
+      async function refuseReplacedPane() {
+        await database().runPromise(Effect.scoped(losePane()));
+      },
+      180000,
+    );
+
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "accept the report of a worker that keeps its pane",
+      /** The same setup succeeds and releases the lease. */
+      async function acceptKeptPane() {
+        await database().runPromise(Effect.scoped(keepPane()));
+      },
+      180000,
+    );
+  },
+);
+
+/** Receive a successful answer about a new automation. */
+const createdAutomation = S.Struct({
+  /** Orca sets this to true only for a successful command. */
+  ok: S.Literal(true),
+
+  /** Receive the outcome of the creation. */
+  result: S.Struct({
+    /** Receive the new automation. */
+    automation: S.Struct({
+      /** Identify the automation for its runs and its removal. */
+      id: S.NonEmptyString,
+    }),
+  }),
+});
+
+/** Receive one run of an automation. Further fields pass, because Orca adds some. */
+const automationRun = S.Struct({
+  /** Receive what became of the run. */
+  status: S.String,
+
+  /** Receive what started the run. */
+  trigger: S.String,
+
+  /** Receive why a run was skipped. */
+  error: S.optionalKey(S.NullOr(S.String)),
+
+  /** Receive the terminal session of the run, if it got one. */
+  terminalSessionId: S.optionalKey(S.NullOr(S.String)),
+
+  /** Receive the pane of the run, if it got one. */
+  terminalPaneKey: S.optionalKey(S.NullOr(S.String)),
+});
+
+/** Receive the runs of one automation. */
+const listedRuns = S.Struct({
+  /** Orca sets this to true only for a successful command. */
+  ok: S.Literal(true),
+
+  /** Receive the outcome of the listing. */
+  result: S.Struct({
+    /** Receive the runs in the order of Orca. */
+    runs: S.Array(automationRun),
+  }),
+});
+
+/** Keep the parts of a run that do not differ between two executions of the test. */
+function summarizeRun(run: typeof automationRun.Type | undefined) {
+  if (run === undefined) {
+    return undefined;
+  }
+
+  return {
+    status: run.status,
+    trigger: run.trigger,
+    error: run.error ?? null,
+  };
+}
+
+/** Tell whether a run has a terminal session or a pane. */
+function hasTerminal(run: typeof automationRun.Type | undefined) {
+  return Boolean(run?.terminalSessionId || run?.terminalPaneKey);
+}
+
+/** Schedule the stand-in agent every minute, behind a precheck that needs the gate file. */
+function scheduleBehindGate(command: OrcaCommand, root: string, gate: string) {
+  return Effect.acquireRelease(
+    askOrca(
+      command,
+      createdAutomation,
+      "automations",
+      "create",
+      "--name",
+      "tessera-schedule",
+      "--trigger",
+      "* * * * *",
+      "--prompt",
+      "Wait for a client.",
+      "--provider",
+      "copilot",
+      "--workspace",
+      "path:" + root,
+      "--reuse-session",
+      "--precheck",
+      "test -f " + quote(gate) + " || exit 3",
+    ),
+
+    /** Remove the schedule before its Orca stops. */
+    function removeSchedule({ result }) {
+      return askOrca(
+        command,
+        confirmed,
+        "automations",
+        "remove",
+        "--id",
+        result.automation.id,
+      ).pipe(Effect.orDie);
+    },
+  );
+}
+
+/** List the runs of an automation until one has the status, for 150 seconds at most. */
+function awaitRunWith(command: OrcaCommand, id: string, status: string) {
+  /** Tell whether a run has the awaited status. */
+  function hasStatus(run: typeof automationRun.Type) {
+    return run.status === status;
+  }
+
+  /** Tell whether the list still lacks such a run. */
+  function lacksStatus({ result }: typeof listedRuns.Type) {
+    return !result.runs.some(hasStatus);
+  }
+
+  /** Select the run and keep the whole list. */
+  function selectRun({ result }: typeof listedRuns.Type) {
+    return {
+      run: result.runs.find(hasStatus),
+      runs: result.runs,
+    };
+  }
+
+  return askOrca(command, listedRuns, "automations", "runs", "--id", id).pipe(
+    Effect.repeat({
+      while: lacksStatus,
+      times: 75,
+      schedule: Schedule.spaced(2000),
+    }),
+    Effect.map(selectRun),
+  );
+}
+
+/** Read every file of the project state, which holds the leases. */
+function readStateFiles(state: string) {
+  const entries = readdirSync(state, {
+    withFileTypes: true,
+  });
+
+  /** Tell whether an entry is a regular file. */
+  function isFile(entry: (typeof entries)[number]) {
+    return entry.isFile();
+  }
+
+  /** Pair the name of a file with its content. */
+  function readEntry({ name }: (typeof entries)[number]) {
+    return [name, readFileSync(join(state, name), "utf8")];
+  }
+
+  return entries.filter(isFile).map(readEntry).toSorted();
+}
+
+/** Read the runs, work, submissions and leases that Tessera holds. */
+function tesseraRecords(state: string) {
+  /** Read each table whole, so that a new or changed row shows. */
+  function* readRecords() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return {
+      runs: yield* sql`select * from tessera_runs`,
+      executions: yield* sql`select * from tessera_executions`,
+      work: yield* sql`select * from tessera_work`,
+      submissions: yield* sql`select * from tessera_opencode`,
+      operations: yield* sql`select * from tessera_host_operations`,
+      outbox: yield* sql`select * from tessera_outbox`,
+      leases: readStateFiles(state),
+    };
+  }
+
+  return Effect.gen(readRecords);
+}
+
+/** The schedule was refused, then busy, and started one agent without touching Tessera. */
+function expectScheduleOutcome(observed: unknown, expected: unknown) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Let a schedule of Orca run beside a leased checkout of Tessera. */
+function runScheduleBesideLease() {
+  /** A closed gate starts nothing. An open one starts one agent, which the next run finds busy. */
+  function* judgeSchedule() {
+    yield* migrate;
+
+    yield* migrateOperations;
+
+    yield* startExecution(initial.command, allowTestStart);
+
+    const { context } = yield* openCheckedDelivery();
+
+    const { project } = context;
+
+    const supervisor = yield* supervisedOrca(project.root);
+
+    const command = orcaCommand(supervisor.installation);
+
+    const { state } = yield* provision(project, project.root);
+
+    const before = yield* tesseraRecords(state);
+
+    const gate = join(supervisor.installation.home, "gate");
+
+    const { result } = yield* scheduleBehindGate(command, project.root, gate);
+
+    const { id } = result.automation;
+
+    const refused = yield* awaitRunWith(command, id, "skipped_precheck");
+
+    const launchesWhileRefused = supervisor.launches();
+
+    writeFileSync(gate, "");
+
+    const busy = yield* awaitRunWith(command, id, "skipped_unavailable");
+
+    expectScheduleOutcome(
+      {
+        refused: summarizeRun(refused.run),
+        refusedHasTerminal: hasTerminal(refused.run),
+        launchesWhileRefused,
+        busy: summarizeRun(busy.run),
+        launches: supervisor.launches(),
+        records: yield* tesseraRecords(state),
+      },
+      {
+        refused: {
+          status: "skipped_precheck",
+          trigger: "scheduled",
+          error: "Precheck exited with code 3.",
+        },
+        refusedHasTerminal: false,
+        launchesWhileRefused: 0,
+        busy: {
+          status: "skipped_unavailable",
+          trigger: "scheduled",
+          error: "Session busy",
+        },
+        launches: 1,
+        records: before,
+      },
+    );
+  }
+
+  return Effect.gen(judgeSchedule);
+}
+
+postgresSuite(
+  "schedule of Orca beside Tessera",
+  /** A run of a schedule is no run, lease or submission of Tessera. */
+  function observeSchedule({ database }) {
+    test.runIf(Boolean(process.env.TESSERA_TEST_ORCA))(
+      "leave the records of Tessera as they are while a schedule skips and starts",
+      /** The schedule fires at full minutes, so the case takes up to four of them. */
+      async function keepRecords() {
+        await database().runPromise(Effect.scoped(runScheduleBesideLease()));
+      },
+      360000,
     );
   },
 );

@@ -97,6 +97,26 @@ export const gatedTests: ReadonlyMap<string, string> = new Map([
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],
   [
+    "block the delivery of a checkout that an Orca terminal edited",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "deliver a checkout that an Orca terminal only read",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "lost pane of an Orca worker keep the lease after a replaced pane until the end of the worker is proven",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "lost pane of an Orca worker accept the report of a worker that keeps its pane",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
+    "schedule of Orca beside Tessera leave the records of Tessera as they are while a schedule skips and starts",
+    "TESSERA_TEST_ORCA with the path of an installed Orca executable",
+  ],
+  [
     "Orca decides a passing check like any other",
     "TESSERA_TEST_ORCA with the path of an installed Orca executable",
   ],

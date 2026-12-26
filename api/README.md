@@ -873,6 +873,81 @@ The bridge supports the terminal CLI only. Native panels, remote or paired
 terminals, Orca-managed dispatch and creating or deleting worktrees through
 Orca are outside this integration.
 
+## Reconnects, forks, undo and lost panes
+
+Tessera holds the run, its session, its checkout and the lease on that checkout. A
+client only shows them. Tessera recognizes the work by the session ID, the operation,
+the checkout and the directory that it saved before the prompt. A title, a copied
+metadata record, a summary or a comment proves nothing.
+
+### Reconnect or change the client
+
+Closing a client changes nothing in the run. Attach again from OpenCode or from a
+terminal with the same run and execution IDs. Both clients show the same run, and no
+second prompt is sent.
+
+### Fork, undo or write in the session
+
+- **Fork:** a fork is a new session with its own ID, although it copies the history
+  and the metadata. The run stays with the original session, and an answer in the
+  fork does not count. Start a new run for work that you want from the fork.
+- **Undo:** while an undo is open, Tessera cannot confirm the work and the run does
+  not finish. Redo it, and the same session counts again. If the undo changed files
+  after the check, a delivery is blocked. See
+  [deliver again](../workspace/README.md#deliver-again-after-a-change).
+- **Final undo:** once an undo is committed, OpenCode removes the undone messages. An
+  empty history does not prove that nothing was sent, so the outcome is unknown.
+- **Your own prompt:** a prompt that you send to the session of a run hides which
+  result belongs to the run. The outcome is unknown.
+- **Compaction:** if OpenCode compacts the session before Tessera saw the end of the
+  work, the outcome is unknown.
+
+With an unknown outcome Tessera sends nothing again and keeps the lease. Look at the
+session and the checkout, and decide yourself what the work is worth. To repeat it,
+start a new run in another checkout.
+
+### A lost pane of an Orca worker
+
+This is about a worker that the host enrolled for a run. Closing a terminal of the
+bridge does not affect the run.
+
+The lease stays until Orca reports the process of the worker as `exited`. A missing
+pane, a sleeping machine or an unknown state is no proof, because the worker may still
+write. If the pane was closed before the worker reported a result, the attempt then
+ends as failed. A new terminal with the same title or a second worker for the task
+does not take its place.
+
+Bring the machine back, or wait until Orca reports the end. Start a new run if you
+still need the work.
+
+### Schedules and automations
+
+A schedule of Orca or an automation of OpenCode can start an agent or send a command
+of Tessera. The command has the rights of its user and follows the same rules as one
+that you type.
+
+- It gives no extra rights. Only a user with the rights of the approver can approve a
+  plan this way.
+- Its own status never ends a run and never releases a lease. In Orca `dispatched`
+  means that the prompt was handed over, and `completed` that the agent ended its turn.
+- A failed precheck in Orca gives `skipped_precheck` and starts no agent. With
+  `--reuse-session`, a busy session gives `skipped_unavailable`.
+  `orca automations run <id>` skips the precheck, so do not use a precheck as a
+  protection.
+- Do not let it write into the session of a run. That prompt counts as your own.
+
+### Two starts at the same time
+
+- The same start from two clients gives one run. Repeat a lost start with the same IDs
+  and the same `requestId`.
+- The same `requestId` with changed inputs is refused, and the saved run stays as it
+  is. Use new IDs for the changed start.
+- Two different runs can name the same checkout, but only one gets the lease. The
+  other opens no session and stays in the phase `allocating`. It cannot be retried,
+  even when the checkout is free again. Start a new run then.
+
+The live checks ran on macOS. Windows was not tested.
+
 ## Triggers
 
 [Trigger rules](../orchestration/README.md#triggers) can start a run for an issue

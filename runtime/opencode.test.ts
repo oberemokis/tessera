@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
+import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Effect, Result, Schedule, Schema as S } from "effect";
 import { expect, test } from "vitest";
 import type { InputType } from "../core/input.ts";
@@ -34,9 +35,9 @@ import {
   replaceReply,
   savedOperations,
 } from "./access-fixture.ts";
-import { openCode, type Options } from "./opencode.ts";
+import { openCode, sessionRecoveryFact, type Options } from "./opencode.ts";
 import { migrateOperations } from "./operations.ts";
-import { history } from "./history.ts";
+import { correlation, history } from "./history.ts";
 import { configureModel, type ProviderSettings, withLoopbackService } from "./loopback-fixture.ts";
 import { expectServiceCount } from "./service-assertions.ts";
 import {
@@ -1609,6 +1610,667 @@ postgresSuite(
     }
   },
 );
+
+test(
+  "translate a session into the recovery fields that OpenCode gives",
+  /** The answer also holds names of fields that only Tessera may report. */
+  function translateSession() {
+    const answer = {
+      id: "ses_saved",
+      location: {
+        directory: "/repo",
+      },
+      metadata: correlation(target),
+      checkout: "/foreign/checkout",
+      candidate: "CHECKPOINT-foreign",
+      adapter: "foreign-adapter",
+    };
+
+    const unplaced = {
+      id: "ses_saved",
+    };
+
+    expectRecoveryResult(
+      {
+        placed: sessionRecoveryFact(answer),
+        unplaced: sessionRecoveryFact(unplaced),
+      },
+      {
+        placed: {
+          source: "opencode",
+          event: "reconnect",
+          session: "ses_saved",
+          directory: "/repo",
+          operationId: target.operationId,
+        },
+        unplaced: {
+          source: "opencode",
+          event: "reconnect",
+          session: "ses_saved",
+        },
+      },
+    );
+  },
+);
+
+postgresSuite(
+  "OpenCode recovery",
+  /** Another client of the same service changes what Tessera finds again. */
+  function refuseForeignWork({ database }) {
+    test(
+      "refuse a fork that copies the title and metadata of the saved session",
+      /** The control reads the original after the fork exists. */
+      async function refuseFork() {
+        await withPromptedSession(
+          "complete",
+          /** Fork the session after its own result. */
+          async function forkSession({ options, other, session, work, promptTraffic, calls }) {
+            await database().runPromise(settled(work.observe));
+
+            const fork = await other.session.fork({
+              sessionID: session,
+            });
+
+            const copy = await other.session.get({
+              sessionID: fork.id,
+            });
+
+            const forked = workCalls(options, fork.id);
+
+            const row = await database().runPromise(nameOutcome(forked.reconcile));
+
+            const resent = await database().runPromise(nameOutcome(forked.submit));
+
+            const control = await database().runPromise(nameState(work.reconcile));
+
+            expectRecoveryResult(
+              {
+                copy: {
+                  title: copy.title,
+                  metadata: copy.metadata,
+                  source: copy.fork?.sessionID,
+                },
+                row,
+                resent,
+                control,
+                prompts: promptTraffic().attempts,
+                calls: calls(),
+              },
+              {
+                copy: {
+                  title: "Tessera (fork #1)",
+                  metadata: correlation(target),
+                  source: session,
+                },
+                row: "UnknownOutcome",
+                resent: "UnknownOutcome",
+                control: "completed",
+                prompts: 1,
+                calls: 1,
+              },
+            );
+          },
+        );
+      },
+    );
+
+    test(
+      "refuse a new session with the same display name and metadata",
+      /** Only the identifier tells the two sessions apart. */
+      async function refuseDoubleSession() {
+        await withPromptedSession(
+          "complete",
+          /** Create the double after the own result. */
+          async function createDouble({ options, other, session, work }) {
+            await database().runPromise(settled(work.observe));
+
+            const double = await other.session.create({
+              title: "Tessera",
+              location: {
+                directory: options.directory,
+              },
+              model: options.model,
+              metadata: correlation(target),
+            });
+
+            const row = await database().runPromise(
+              nameOutcome(workCalls(options, double.id).reconcile),
+            );
+
+            const control = await database().runPromise(nameState(work.reconcile));
+
+            const located = await database().runPromise(sessionCalls(options).locate);
+
+            expectRecoveryResult(
+              {
+                row,
+                control,
+                located,
+              },
+              {
+                row: "UnknownOutcome",
+                control: "completed",
+                located: session,
+              },
+            );
+          },
+        );
+      },
+    );
+
+    test(
+      "take no outcome from a prompt that another client queues behind the own one",
+      /** The own operation stays pending while unfinished, and the foreign end proves nothing. */
+      async function refuseQueuedPrompt() {
+        await withPromptedSession(
+          "hold",
+          /** Queue the foreign prompt while the own one is held. */
+          async function queuePrompt(prompted) {
+            const { other, session, work, promptTraffic, calls, finish, waitForRequest } = prompted;
+
+            await waitForRequest();
+
+            await other.session.prompt({
+              sessionID: session,
+              text: "foreign",
+              delivery: "queue",
+            });
+
+            const pending = await database().runPromise(nameState(work.observe));
+
+            finish();
+
+            await requestsReached(calls, 2);
+
+            finish();
+
+            await historyWhen(other, session, hasTwoSettledPrompts);
+
+            const row = await database().runPromise(nameState(work.observe));
+
+            const resent = await database().runPromise(nameOutcome(work.submit));
+
+            expectRecoveryResult(
+              {
+                pending,
+                row,
+                resent,
+                prompts: promptTraffic().attempts,
+              },
+              {
+                pending: "running",
+                row: "UnknownOutcome",
+                resent: "UnknownOutcome",
+                prompts: 1,
+              },
+            );
+          },
+        );
+      },
+    );
+
+    test(
+      "take no success for a failed own prompt from a later foreign one",
+      /** The control is the own failure before the other client acts. */
+      async function refuseForeignSuccess() {
+        await prepareExecution();
+
+        const provider = refusingProvider();
+
+        provider.answerWith({
+          status: 400,
+          refuses: firstRequest,
+        });
+
+        await withLoopbackService(
+          {
+            homePath: realpathSync,
+            setup: inputSetup,
+            respond: provider.respond,
+            ...stdioService,
+          },
+          /** Let the own prompt fail and the foreign one succeed. */
+          async function succeedAfterFailure({ baseUrl, directory, headers }) {
+            const options = usingModel(serviceOptions(baseUrl, directory, headers, fetch), "all");
+
+            const session = await database().runPromise(sessionCalls(options).create);
+
+            const work = workCalls(options, session);
+
+            await database().runPromise(work.submit);
+
+            const control = await database().runPromise(settled(work.observe));
+
+            const other = otherClient(options);
+
+            await other.session.prompt({
+              sessionID: session,
+              text: "foreign",
+              delivery: "queue",
+            });
+
+            await historyWhen(other, session, hasTwoSettledPrompts);
+
+            const row = await database().runPromise(nameState(work.observe));
+
+            expectRecoveryResult(
+              {
+                control: control.state,
+                row,
+              },
+              {
+                control: "failed",
+                row: "UnknownOutcome",
+              },
+            );
+          },
+        );
+      },
+    );
+
+    test(
+      "send the own prompt once when a foreign prompt with the same text arrives first",
+      /** The control uses the same transport without the foreign prompt. */
+      async function sendBesideForeignPrompt() {
+        await prepareExecution();
+
+        await recoveryFixture(
+          /** Send the foreign prompt at the moment the own one leaves Tessera. */
+          async function interleavePrompts(service, { promptTraffic }) {
+            const other = otherClient(service.options);
+
+            const control = await ownPromptRun(service.options, operationFor("control"));
+
+            const raced = await ownPromptRun(
+              {
+                ...service.options,
+                fetch: precededByForeignPrompt(service.options.fetch ?? fetch, other),
+              },
+              target,
+            );
+
+            await historyWhen(other, raced.session, hasTwoSettledPrompts);
+
+            const row = await database().runPromise(nameState(raced.work.observe));
+
+            const resent = await database().runPromise(nameOutcome(raced.work.submit));
+
+            expectRecoveryResult(
+              {
+                control: control.state,
+                row,
+                resent,
+                prompts: promptTraffic().attempts,
+              },
+              {
+                control: "completed",
+                row: "UnknownOutcome",
+                resent: "UnknownOutcome",
+                prompts: 2,
+              },
+            );
+          },
+          "complete",
+        );
+      },
+    );
+
+    test(
+      "prove nothing from a compacted history",
+      /** The control is the own result before the compaction. The second session never had one. */
+      async function compactSessions() {
+        await withPromptedSession(
+          "complete",
+          /** Compact a finished session and a session with foreign work only. */
+          async function compactBoth({ options, other, session, work }) {
+            const before = await database().runPromise(settled(work.observe));
+
+            await compacted(other, session);
+
+            const after = await database().runPromise(nameState(work.observe));
+
+            const unprompted = operationFor("unprompted");
+
+            const empty = await database().runPromise(sessionCalls(options, unprompted).create);
+
+            await other.session.prompt({
+              sessionID: empty,
+              text: "foreign",
+              delivery: "queue",
+            });
+
+            await historyWhen(other, empty, isSettled);
+
+            await compacted(other, empty);
+
+            const row = await database().runPromise(
+              nameState(workCalls(options, empty, undefined, unprompted).observe),
+            );
+
+            expectRecoveryResult(
+              {
+                before: before.state,
+                after,
+                row,
+              },
+              {
+                before: "completed",
+                after: "UnknownOutcome",
+                row: "UnknownOutcome",
+              },
+            );
+          },
+        );
+      },
+    );
+
+    test(
+      "take no success from undone work and send no second prompt",
+      /** A cleared undo gives the own work back, a committed one removes it. */
+      async function refuseUndoneWork() {
+        await withPromptedSession(
+          "complete",
+          /** Stage, clear, stage again and commit the undo of the own prompt. */
+          async function undoPrompt({ other, session, work, promptTraffic }) {
+            const control = await database().runPromise(settled(work.observe));
+
+            const [first] = await historyWhen(other, session, isSettled);
+
+            assert(first);
+
+            const undo = {
+              sessionID: session,
+              messageID: first.id,
+            };
+
+            await other.session.revert.stage(undo);
+
+            const staged = await database().runPromise(nameState(work.observe));
+
+            const resent = await database().runPromise(nameOutcome(work.submit));
+
+            await other.session.revert.clear({
+              sessionID: session,
+            });
+
+            const cleared = await database().runPromise(nameState(work.observe));
+
+            await other.session.revert.stage(undo);
+
+            await other.session.revert.commit({
+              sessionID: session,
+            });
+
+            const committed = await database().runPromise(nameState(work.observe));
+
+            const repeated = await database().runPromise(nameOutcome(work.submit));
+
+            expectRecoveryResult(
+              {
+                control: control.state,
+                staged,
+                resent,
+                cleared,
+                committed,
+                repeated,
+                prompts: promptTraffic().attempts,
+              },
+              {
+                control: "completed",
+                staged: "UnknownOutcome",
+                resent: "UnknownOutcome",
+                cleared: "completed",
+                committed: "UnknownOutcome",
+                repeated: "UnknownOutcome",
+                prompts: 1,
+              },
+            );
+          },
+        );
+      },
+    );
+
+    /** Save the execution that every Tessera operation of a case belongs to. */
+    async function prepareExecution() {
+      await database().runPromise(migrate);
+
+      await database().runPromise(start);
+
+      await database().runPromise(migrateOperations);
+    }
+
+    /** Create a Tessera session, send its own prompt and hand it to one case. */
+    async function withPromptedSession(
+      reply: "hold" | "complete",
+      run: (prompted: Prompted) => Promise<void>,
+    ) {
+      await prepareExecution();
+
+      await recoveryFixture(
+        /** Prompt through the counted transport, then let another client act. */
+        async function promptSession(service, { promptTraffic }) {
+          const { options, finish, calls, waitForRequest } = service;
+
+          const session = await database().runPromise(sessionCalls(options).create);
+
+          const work = workCalls(options, session);
+
+          await database().runPromise(work.submit);
+
+          await run({
+            options,
+            session,
+            work,
+            other: otherClient(options),
+            promptTraffic,
+            finish,
+            calls,
+            waitForRequest,
+          });
+        },
+        reply,
+      );
+    }
+
+    /** Create, prompt and settle one operation, and keep what a later read needs. */
+    async function ownPromptRun(options: Options, operation: typeof target) {
+      const session = await database().runPromise(sessionCalls(options, operation).create);
+
+      const work = workCalls(options, session, undefined, operation);
+
+      await database().runPromise(nameOutcome(work.submit));
+
+      const state = await database().runPromise(nameState(settled(work.observe)));
+
+      return {
+        session,
+        work,
+        state,
+      };
+    }
+  },
+);
+
+/** What one case holds after Tessera sent its own prompt. */
+type Prompted = {
+  /** Supply the options of the Tessera client. */
+  readonly options: Options;
+
+  /** Identify the saved session. */
+  readonly session: string;
+
+  /** Act on the own operation. */
+  readonly work: ReturnType<typeof workCalls>;
+
+  /** Act as another client, which the prompt count leaves out. */
+  readonly other: OpenCodeClient;
+
+  /** Count the prompts that left Tessera. */
+  readonly promptTraffic: () => {
+    /** Count the attempts to send a prompt. */
+    readonly attempts: number;
+  };
+
+  /** Release the held model reply. */
+  readonly finish: () => void;
+
+  /** Count the requests that reached the model. */
+  readonly calls: () => number;
+
+  /** Wait for the only model request. */
+  readonly waitForRequest: () => Promise<void>;
+};
+
+/** Build the client of another program, which uses a transport of its own. */
+function otherClient({ baseUrl, headers }: Options) {
+  return OpenCode.make({
+    baseUrl,
+    headers,
+    fetch,
+  });
+}
+
+/** Send a prompt with the same text from the other client just before each own prompt. */
+function precededByForeignPrompt(send: typeof fetch, other: OpenCodeClient) {
+  /** Forward the request after the foreign prompt, if it is a prompt. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    const path = new URL(request.url).pathname;
+
+    const sendsPrompt = request.method === "POST" && path.endsWith("/prompt");
+
+    if (sendsPrompt) {
+      await other.session.prompt({
+        sessionID: decodeURIComponent(path.split("/").at(-2) ?? ""),
+        text: "probe",
+        delivery: "queue",
+      });
+    }
+
+    return send(request);
+  }
+
+  return transport;
+}
+
+/** Name the state of an observation, or the reason why there is none. */
+function nameState<R>(
+  observation: Effect.Effect<
+    {
+      /** Give the latest state of the session. */
+      readonly state: string;
+    },
+    {
+      /** Give the public category of the failure. */
+      readonly reason: string;
+    },
+    R
+  >,
+) {
+  return observation.pipe(
+    Effect.match({
+      /** Keep only the public category. */
+      onFailure: ({ reason }) => reason,
+
+      /** Keep only the state, because the completion names the latest message. */
+      onSuccess: ({ state }) => state,
+    }),
+  );
+}
+
+/** The messages of one session, as another client reads them. */
+type Messages = Awaited<ReturnType<OpenCodeClient["message"]["list"]>>["data"];
+
+/** Read the messages until they are ready, within a bounded number of reads. */
+function historyWhen(
+  client: OpenCodeClient,
+  session: string,
+  ready: (messages: Messages) => boolean,
+) {
+  /** Read all messages of these short sessions in one page. */
+  async function readMessages() {
+    const page = await client.message.list({
+      sessionID: session,
+      limit: 50,
+      order: "asc",
+    });
+
+    return page.data;
+  }
+
+  /** Read again while the messages are not ready. */
+  function isPending(messages: Messages) {
+    return !ready(messages);
+  }
+
+  return Effect.runPromise(
+    Effect.promise(readMessages).pipe(
+      Effect.repeat({
+        while: isPending,
+        times: 100,
+        schedule: Schedule.spaced(100),
+      }),
+    ),
+  );
+}
+
+/** Tell whether the last work of the session has ended. */
+function isSettled(messages: Messages) {
+  return messages.at(-1)?.type === "idle";
+}
+
+/** Tell whether both the own and the foreign prompt were run to the end. */
+function hasTwoSettledPrompts(messages: Messages) {
+  /** Count only prompts. */
+  function isPrompt(message: Messages[number]) {
+    return message.type === "user";
+  }
+
+  return messages.filter(isPrompt).length === 2 && isSettled(messages);
+}
+
+/** Tell whether a compaction is in the messages and has ended. */
+function isCompacted(messages: Messages) {
+  /** Find the entry of the compaction. */
+  function isCompaction(message: Messages[number]) {
+    return message.type === "compaction";
+  }
+
+  return messages.some(isCompaction) && isSettled(messages);
+}
+
+/** Compact a session from another client and wait for the end. */
+async function compacted(client: OpenCodeClient, session: string) {
+  await client.session.compact({
+    sessionID: session,
+  });
+
+  await historyWhen(client, session, isCompacted);
+}
+
+/** Wait until this many requests reached the model, within a bounded number of checks. */
+function requestsReached(calls: () => number, count: number) {
+  /** Check again while requests are missing. */
+  function isMissing(observed: number) {
+    return observed < count;
+  }
+
+  return Effect.runPromise(
+    Effect.sync(calls).pipe(
+      Effect.repeat({
+        while: isMissing,
+        times: 100,
+        schedule: Schedule.spaced(100),
+      }),
+    ),
+  );
+}
+
+/** Compare a whole recovery result. */
+function expectRecoveryResult(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
 /** Choose which requests the provider refuses and how. */
 type Refusal = {

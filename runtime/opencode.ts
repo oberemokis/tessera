@@ -5,6 +5,7 @@ import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { legacyAdapter } from "../core/binding.ts";
 import { type InputType, matchesParts, type Part } from "../core/input.ts";
+import { OperationId } from "../core/vocabulary.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
 import { agentContract, type Executor, type Place, type Registration } from "./adapters.ts";
 import {
@@ -39,8 +40,10 @@ import {
   workLimit,
 } from "./opencode-work.ts";
 import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
+import { decideRecovery, type RecoveryFact, type SavedBinding } from "./recovery.ts";
 import { ownWorkHistory } from "./work-history.ts";
 import { workStore } from "./work-store.ts";
+import type { WorkDecision } from "./work.ts";
 
 /** Trusted endpoint, credential headers and current workspace lease policy. */
 export type Options = {
@@ -391,6 +394,110 @@ function requireLocalService(baseUrl: string, route?: RestrictedRoute) {
   }
 }
 
+/** The fields of a session record that recovery reads. */
+type SessionAnswer = {
+  /** Receive the native ID. A fork never has the one of its origin. */
+  readonly id: string;
+
+  /** Receive the place of the session. */
+  readonly location?:
+    /** OpenCode names a place. */
+    | {
+        /** Receive the directory in which the session works. */
+        readonly directory: string;
+      }
+    /** The record has no place. */
+    | undefined;
+
+  /** Receive what a client attached to the session. A fork has a copy of it. */
+  readonly metadata?: unknown;
+};
+
+/** Recognize metadata that names an operation. Other keys may stand beside it. */
+const namesOperation = S.is(
+  S.Struct({
+    /** Identify the operation that the session was created for. */
+    operation: OperationId,
+  }),
+);
+
+/** Read the directory. Leave the key out if the record has none. */
+function directoryField({ location }: SessionAnswer): Pick<RecoveryFact, "directory"> {
+  const directory = location?.directory;
+
+  if (directory === undefined) {
+    return {};
+  }
+
+  return {
+    directory,
+  };
+}
+
+/** Read the operation. Leave the key out if the metadata names none in the form of Tessera. */
+function operationField({ metadata }: SessionAnswer): Pick<RecoveryFact, "operationId"> {
+  if (!namesOperation(metadata)) {
+    return {};
+  }
+
+  return {
+    operationId: metadata.operation,
+  };
+}
+
+/**
+ * Translate a session record of OpenCode into the fields that recovery compares.
+ * @param answer Session as the service describes it.
+ * @returns Only what OpenCode says. It knows no checkout, candidate or adapter of Tessera.
+ */
+export function sessionRecoveryFact(answer: SessionAnswer): RecoveryFact {
+  return {
+    source: "opencode",
+    event: "reconnect",
+    session: answer.id,
+    ...directoryField(answer),
+    ...operationField(answer),
+  };
+}
+
+/** Report the checkout of the assignment, which OpenCode does not know. */
+function assignedCheckout(checkout: string): RecoveryFact {
+  return {
+    source: "tessera",
+    event: "reconnect",
+    checkout,
+  };
+}
+
+/** Count the session as unfinished, because its identity alone must never release the lease. */
+function unfinishedWork({ session }: SavedBinding): WorkDecision {
+  return {
+    decision: "wait",
+    keys: [session],
+  };
+}
+
+/** Tell whether the shared rule takes the session for the saved one. */
+function isSavedSession(
+  saved: SavedBinding,
+  checkout: string,
+  answer:
+    /** The service described a session. */
+    | SessionAnswer
+    /** The reply was empty, although the client declares a session. */
+    | undefined,
+) {
+  if (!answer) {
+    return false;
+  }
+
+  const reports = [assignedCheckout(checkout), sessionRecoveryFact(answer)];
+
+  const { attach } = decideRecovery(saved, reports, unfinishedWork(saved));
+
+  return attach === "reattach";
+}
+
 /**
  * Common service, project and operation fences for dedicated OpenCode sessions. Only the checked
  * copy of the limits allows child sessions. The key in the options alone does not.
@@ -616,11 +723,22 @@ export function assignment(
       );
     }
 
+    /** Describe the session that the ledger holds for the target. */
+    function savedBinding(expectedId: string): SavedBinding {
+      return {
+        adapter: legacyAdapter,
+        operationId: target.operationId,
+        session: expectedId,
+        checkout: target.workspace,
+        directory,
+      };
+    }
+
     /** Refuse a changed session even when the host still recognizes its stored identifier. */
     function violatesSessionRequirements(expectedId: string) {
+      // The rule compares only the operation of the metadata, so the whole is compared below.
       return (
-        session?.id !== expectedId ||
-        session.location?.directory !== directory ||
+        !isSavedSession(savedBinding(expectedId), workspace, session) ||
         session.model?.id !== model.id ||
         session.model.providerID !== model.providerID ||
         session.revert !== undefined ||

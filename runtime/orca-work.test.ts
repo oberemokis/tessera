@@ -19,11 +19,19 @@ import {
   OrcaWorker,
   releaseWorker,
   stopWorker,
+  workerRecoveryFact,
   workerUnit,
   type OrcaAnswer,
   type OrcaCommand,
   type OrcaInstallation,
 } from "./orca-work.ts";
+import { sessionRecoveryFact } from "./opencode.ts";
+import {
+  decideRecovery,
+  type RecoveryDecision,
+  type RecoveryFact,
+  type SavedBinding,
+} from "./recovery.ts";
 import { RuntimeFailure } from "./runtime.ts";
 import {
   decideWork,
@@ -720,6 +728,348 @@ test.each<IdentityRow>([
           observed: pendingHeld,
           calls: [showCall],
         },
+      },
+    );
+  },
+);
+
+/** The binding that Tessera saved for the worker before a restart. */
+const savedWork: SavedBinding = {
+  adapter: "orca",
+  operationId: S.decodeUnknownSync(OperationId)("OP-one"),
+  session: dispatch,
+  checkout: "/repo",
+  directory: beforeReport.workspace,
+};
+
+/** What Tessera reports from its own records, which no host knows. */
+const ownRecord: RecoveryFact = {
+  source: "tessera",
+  event: "reconnect",
+  operationId: savedWork.operationId,
+  checkout: savedWork.checkout,
+};
+
+/** Native work that ended, so that only the identity decides about the lease. */
+const completedWork: WorkDecision = {
+  decision: "advance",
+  result: "completed",
+  check: "none",
+};
+
+/** Fields that only Tessera reports. A translator must not copy them from a host. */
+const foreignFields = {
+  checkout: "/foreign/checkout",
+  candidate: "CHECKPOINT-foreign",
+  adapter: "foreign-adapter",
+};
+
+test(
+  "send no stop to another dispatch in a restored pane",
+  /** The pane keeps its terminal, so only the dispatch tells that the work is another one. */
+  async function refuseRestoredPane() {
+    const restored: Changes = {
+      dispatchId: "ctx_restored",
+    };
+
+    const row = await performed(stop, shown(restored));
+
+    const receipt = answered(0, {
+      ok: true,
+    });
+
+    const control = await performed(stop, shown(), receipt, shown(stoppedWorker));
+
+    expectExactly(
+      {
+        row,
+        control,
+      },
+      {
+        row: {
+          observed: refused(),
+          calls: [showCall],
+        },
+        control: {
+          observed: cancelledReleased,
+          calls: [showCall, stopCall, showCall],
+        },
+      },
+    );
+  },
+);
+
+test(
+  "refuse the recovery of another dispatch in a restored pane",
+  /** The control is the answer about the enrolled dispatch in the same terminal. */
+  function refuseRestoredRecovery() {
+    const enrolled = {
+      ...beforeReport,
+      liveness: "exited",
+    };
+
+    const restored = {
+      ...enrolled,
+      dispatchId: "ctx_restored",
+    };
+
+    /** Decide from the own record and the translated answer. */
+    function recover(answer: typeof enrolled) {
+      return decideRecovery(savedWork, [ownRecord, workerRecoveryFact(answer)], completedWork);
+    }
+
+    expectExactly(
+      {
+        row: recover(restored),
+        control: recover(enrolled),
+      },
+      {
+        row: {
+          attach: "refuse",
+          reason: "other-session",
+          candidate: "unproven",
+          release: false,
+        },
+        control: {
+          attach: "reattach",
+          candidate: "unproven",
+          release: true,
+        },
+      },
+    );
+  },
+);
+
+/** One run of an Orca automation, in the words of `automations runs`. */
+type AutomationRun = {
+  /** Say what became of the run. */
+  readonly status:
+    /** The precheck failed, so nothing was started. */
+    | "skipped_precheck"
+    /** The session to reuse was busy. */
+    | "skipped_unavailable"
+    /** The prompt reached a terminal. */
+    | "dispatched"
+    /** The run ended, which says nothing about a dispatch. */
+    | "completed";
+
+  /** Name what started the run. */
+  readonly trigger: "scheduled";
+
+  /** Explain a skipped run. It is null otherwise. */
+  readonly error: string | null;
+
+  /** Identify the terminal session, or null if the run got none. */
+  readonly terminalSessionId: string | null;
+
+  /** Identify the pane, or null if the run got none. */
+  readonly terminalPaneKey: string | null;
+};
+
+test.each<AutomationRun>([
+  {
+    status: "skipped_precheck",
+    trigger: "scheduled",
+    error: "Precheck exited with code 3.",
+    terminalSessionId: null,
+    terminalPaneKey: null,
+  },
+  {
+    status: "skipped_unavailable",
+    trigger: "scheduled",
+    error: "Session busy",
+    terminalSessionId: null,
+    terminalPaneKey: null,
+  },
+  {
+    status: "dispatched",
+    trigger: "scheduled",
+    error: null,
+    terminalSessionId: "session-of-schedule",
+    terminalPaneKey: "pane-of-schedule",
+  },
+  {
+    status: "completed",
+    trigger: "scheduled",
+    error: null,
+    terminalSessionId: "session-of-schedule",
+    terminalPaneKey: "pane-of-schedule",
+  },
+])(
+  "take no answer about a dispatch from an automation run that is $status",
+  /** A run of a schedule names no dispatch, so even a completed one proves nothing. */
+  async function refuseAutomationRun(run) {
+    const answer = answered(0, {
+      ok: true,
+      result: {
+        runs: [run],
+      },
+    });
+
+    const row = await performed(observe, answer);
+
+    const control = await performed(observe, shown());
+
+    expectExactly(
+      {
+        row,
+        control,
+      },
+      {
+        row: {
+          observed: refused(),
+          calls: [showCall],
+        },
+        control: {
+          observed: pendingHeld,
+          calls: [showCall],
+        },
+      },
+    );
+  },
+);
+
+/** What Orca says about a process and what recovery may take from it. */
+type LivenessRow = {
+  /** Supply the word of Orca. */
+  readonly liveness: string;
+
+  /** Name the change that the fact reports. */
+  readonly event: RecoveryFact["event"];
+};
+
+test.each<LivenessRow>([
+  {
+    liveness: "exited",
+    event: "reconnect",
+  },
+  {
+    liveness: "live",
+    event: "reconnect",
+  },
+  {
+    liveness: "unverifiable",
+    event: "exit-uncertain",
+  },
+])(
+  "translate a worker that is $liveness into the fields that Orca gives",
+  /** The answer also holds names of fields that only Tessera may report. */
+  function translateWorker({ liveness, event }) {
+    const answer = {
+      ...beforeReport,
+      ...foreignFields,
+      liveness,
+    };
+
+    expectExactly(workerRecoveryFact(answer), {
+      source: "orca",
+      event,
+      session: dispatch,
+      directory: beforeReport.workspace,
+    });
+  },
+);
+
+test(
+  "leave the directory out of the fact about a worker without a workspace",
+  /** The key is absent, not empty. */
+  function translateUnplacedWorker() {
+    const answer = {
+      dispatchId: dispatch,
+      taskId: worker.taskId,
+      runId: worker.runId,
+      state: "ready",
+      stage: "input_accepted",
+      liveness: "exited",
+    };
+
+    expectExactly(workerRecoveryFact(answer), {
+      source: "orca",
+      event: "reconnect",
+      session: dispatch,
+    });
+  },
+);
+
+/** One place of the work, as both hosts report it, and the decision that follows. */
+type SharedRow = {
+  /** Name the change. */
+  readonly name: string;
+
+  /** Supply the session that both hosts name. */
+  readonly session: string;
+
+  /** Supply the directory that both hosts name. */
+  readonly directory: string;
+
+  /** Write the decision for either host. */
+  readonly expected: RecoveryDecision;
+};
+
+test.each<SharedRow>([
+  {
+    name: "the saved work",
+    session: dispatch,
+    directory: savedWork.directory,
+    expected: {
+      attach: "reattach",
+      candidate: "unproven",
+      release: true,
+    },
+  },
+  {
+    name: "another session",
+    session: "ctx_other",
+    directory: savedWork.directory,
+    expected: {
+      attach: "refuse",
+      reason: "other-session",
+      candidate: "unproven",
+      release: false,
+    },
+  },
+  {
+    name: "a moved session",
+    session: dispatch,
+    directory: "/elsewhere",
+    expected: {
+      attach: "refuse",
+      reason: "moved",
+      candidate: "unproven",
+      release: false,
+    },
+  },
+])(
+  "decide alike from equal facts of OpenCode and Orca: $name",
+  /** Neither host names the operation here, so the own record supplies it to both. */
+  function decideAlike({ session, directory, expected }) {
+    const orca = workerRecoveryFact({
+      ...beforeReport,
+      liveness: "exited",
+      dispatchId: session,
+      workspace: directory,
+    });
+
+    const openCode = sessionRecoveryFact({
+      id: session,
+      location: {
+        directory,
+      },
+    });
+
+    /** Decide from the own record and one fact of a host. */
+    function recover(fact: RecoveryFact) {
+      return decideRecovery(savedWork, [ownRecord, fact], completedWork);
+    }
+
+    expectExactly(
+      {
+        orca: recover(orca),
+        openCode: recover(openCode),
+      },
+      {
+        orca: expected,
+        openCode: expected,
       },
     );
   },

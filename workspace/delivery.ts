@@ -1,5 +1,6 @@
 import { Data, Effect } from "effect";
-import type { Project } from "./allocation.ts";
+import type { Lease, Project } from "./allocation.ts";
+import { whileCandidate } from "./checkpoint.ts";
 import { advance, obstruction, targetTip, witnessed } from "./delivery-git.ts";
 import {
   DeliveryMismatch,
@@ -33,6 +34,18 @@ type Authorize<E, R> = (
     /** Reconfirm approval for the same operation before advancing the target. */
     | "dispatch",
 ) => Effect.Effect<unknown, E, R>;
+
+/** The checked work behind a delivery. Only the host supplies it, never the delivery input. */
+export type VerifiedWork = {
+  /** Lease of the checkout in which the work was checked. Keep it until the delivery ends. */
+  readonly lease: Lease;
+
+  /** Checkpoint of the checked content, taken while HEAD was the exact commit on offer. */
+  readonly checkpointId: string;
+
+  /** Digests of the evidence with which the checkpoint was taken, in the same order. */
+  readonly artifacts: readonly string[];
+};
 
 /** Run cancellable delivery work, preserving mismatches and reporting other failures as unavailability. */
 function access<A>(run: (signal: AbortSignal) => Promise<A>) {
@@ -133,13 +146,65 @@ function createDeliveryAccess<E, R>(authorize: Authorize<E, R>) {
   return approvedId;
 }
 
-/** Report obstructions, deny mismatched approval, and verify checkout before advancing the target. */
+/**
+ * Compare the leased checkout with the checked work and advance the target under one lease lock.
+ * A changed checkout blocks the delivery. An aborted signal still aborts the Git transaction.
+ */
+async function advanceCheckedWork(
+  project: Project,
+  plan: DeliveryPlan,
+  nonce: string,
+  verified: VerifiedWork,
+  signal: AbortSignal,
+): Promise<
+  /** A confirmed outcome reports integration, changed work or a conflict of the branches. */
+  | Outcome
+  /** Null leaves the update unresolved without triggering another attempt. */
+  | null
+> {
+  /** Keep a failure of the update as a value, because the lease lock would replace it. */
+  async function settleAdvance() {
+    const [settled] = await Promise.allSettled([advance(project.root, plan, nonce, signal)]);
+
+    return settled;
+  }
+
+  const guarded = await Effect.runPromise(
+    whileCandidate(
+      project,
+      verified.lease,
+      verified.checkpointId,
+      verified.artifacts,
+      plan.scope.candidate,
+      settleAdvance,
+    ),
+    {
+      signal,
+    },
+  );
+
+  if (!guarded.matches) {
+    // The requester reads this outcome, so the changed paths of the checkout stay out of it.
+    return blocked("Changed");
+  }
+
+  const { result } = guarded;
+
+  if (result.status === "rejected") {
+    throw result.reason;
+  }
+
+  return result.value;
+}
+
+/** Report obstructions, deny mismatched approval, and compare the checked work before advancing. */
 const dispatch = Effect.fn(function* <E, R>(
   project: Project,
   plan: DeliveryPlan,
   intent: Intent,
   operationId: string,
   approvedId: ReturnType<typeof createDeliveryAccess<E, R>>,
+  verified: VerifiedWork,
 ) {
   /** Return any reason the delivery plan cannot advance the target. */
   function targetObstruction() {
@@ -166,14 +231,22 @@ const dispatch = Effect.fn(function* <E, R>(
 
   /** Attempt to advance the target using the intent's nonce and cancellation signal. */
   function advanceDeliveryTarget(signal: AbortSignal) {
-    return advance(project.root, plan, intent.nonce, signal);
+    return advanceCheckedWork(project, plan, intent.nonce, verified, signal);
   }
 
+  // Approval can take a person minutes. Comparing any earlier would miss an edit made meanwhile.
   return yield* access(advanceDeliveryTarget);
 });
 
-/** Bind one project's live authorization provider, never a request, proof or operation ID. */
-export function createDeliveryRunner<E, R>(project: Project, authorize: Authorize<E, R>) {
+/**
+ * Bind one project's live authorization provider and the checked work, never a request, proof or
+ * operation ID. A delivery of another candidate than the checked commit is blocked.
+ */
+export function createDeliveryRunner<E, R>(
+  project: Project,
+  authorize: Authorize<E, R>,
+  verified: VerifiedWork,
+) {
   const approvedId = createDeliveryAccess(authorize);
 
   /** Validate and authorize each input afresh, including retries of a prior request. */
@@ -213,7 +286,7 @@ export function createDeliveryRunner<E, R>(project: Project, authorize: Authoriz
 
       // Even an absent receipt cannot prove that the original dispatch failed.
       const outcome = intent.fresh
-        ? yield* dispatch(project, plan, intent, operationId, approvedId)
+        ? yield* dispatch(project, plan, intent, operationId, approvedId, verified)
         : yield* access(readRecordedOutcome);
 
       /** Return the delivery status and observed target tip, recovering witnessed integrations. */
@@ -236,9 +309,15 @@ export function createDeliveryRunner<E, R>(project: Project, authorize: Authoriz
 /**
  * Apply one verified Git snapshot under a fresh approval. Replays inspect the original
  * operation only. An uncertain result requires reconciliation, never another dispatch.
+ * Changed work is blocked and spends its approval: it needs a new checkpoint, check and approval.
  */
-export function integrate<E, R>(project: Project, input: unknown, authorize: Authorize<E, R>) {
-  const deliver = createDeliveryRunner(project, authorize);
+export function integrate<E, R>(
+  project: Project,
+  input: unknown,
+  authorize: Authorize<E, R>,
+  verified: VerifiedWork,
+) {
+  const deliver = createDeliveryRunner(project, authorize, verified);
 
   return deliver(input);
 }

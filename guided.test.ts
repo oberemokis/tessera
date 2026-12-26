@@ -5517,6 +5517,506 @@ function adapterBinding({
   );
 }
 
+/** Read what a start stores: launches, executions, command receipts, journal events and steps. */
+const startState = Effect.gen(
+  /** Collect the rows that a repeated start must leave as they are. */
+  function* collectStartState() {
+    const sql = yield* SqlClient.SqlClient;
+
+    const launches = yield* storedLaunches;
+
+    const executions =
+      yield* sql`select execution_id from tessera_executions order by execution_id`;
+
+    const commands =
+      yield* sql`select command,request_id from tessera_receipts order by request_id`;
+
+    const steps = yield* sql`select run_id,cursor from tessera_guided_steps order by run_id,cursor`;
+
+    const { journal } = yield* receipts;
+
+    return {
+      launches,
+      executions,
+      commands,
+      journal,
+      steps,
+    };
+  },
+);
+
+/** Freeze a proposal that runs on the controlled executor. */
+function controlledProposal(base: string, maxAttempts = 2) {
+  return launch(base, maxAttempts, runtimeDefault("controlled"));
+}
+
+/** Keep the inputs of a proposal under its own request, run and execution. */
+function underNewRequest<Proposal extends ReturnType<typeof launch>>(
+  proposal: Proposal,
+  name: string,
+) {
+  return {
+    ...proposal,
+    command: {
+      ...proposal.command,
+      runId: `RUN-${name}`,
+      requestId: `REQUEST-${name}`,
+      executionId: `EXEC-${name}`,
+    },
+  };
+}
+
+/** Count the sessions and prompts in the ledger of the controlled executor. */
+function controlledLedger(controlled: ReturnType<typeof controlledRuntime>) {
+  return {
+    sessions: controlled.sessions(),
+    prompts: controlled.prompts(),
+  };
+}
+
+/** Add a detached checkout of the base beside the registered repository. */
+async function linkedCheckout(options: Options, base: string, name: string) {
+  const path = join(dirname(options.directory), name);
+
+  await git(options.directory, "worktree", "add", "--detach", path, base);
+
+  return path;
+}
+
+/** Compare two complete values of a start scenario. */
+function expectSameResult(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/** Name a proposal that runs on an external checkout. */
+type ExternalProposal = ReturnType<typeof launch> & {
+  /** Name the checkout that the run asks for. */
+  readonly externalPath: string;
+};
+
+/** Ask for another task under the same request. */
+function anotherTask(original: ExternalProposal): ExternalProposal {
+  return {
+    ...original,
+    command: {
+      ...original.command,
+      taskId: "TASK-b",
+    },
+  };
+}
+
+/** Ask for a profile with another attempt limit under the same request. */
+function anotherProfile(original: ExternalProposal): ExternalProposal {
+  return {
+    ...original,
+    snapshot: controlledProposal(original.base, 1).snapshot,
+  };
+}
+
+/** Ask for another checkout under the same request. */
+function anotherCheckout(original: ExternalProposal, spare: string): ExternalProposal {
+  return {
+    ...original,
+    externalPath: spare,
+  };
+}
+
+/** A changed command is refused by the journal, and a changed plan by the guided run. */
+const changedInputs = [
+  {
+    input: "task",
+    change: anotherTask,
+    refusal: {
+      _tag: "RequestConflict",
+    },
+  },
+  {
+    input: "profile",
+    change: anotherProfile,
+    refusal: {
+      _tag: "GuidedBlocked",
+      reason: "Stale",
+    },
+  },
+  {
+    input: "checkout",
+    change: anotherCheckout,
+    refusal: {
+      _tag: "GuidedBlocked",
+      reason: "Stale",
+    },
+  },
+];
+
+/** Propose a run of its own on the named checkout, as one trigger does. */
+function triggered(base: string, name: string, externalPath: string) {
+  return {
+    ...underNewRequest(controlledProposal(base), name),
+    externalPath,
+  };
+}
+
+/** Name the phase that a run has recorded. */
+function phaseOf({ progress }: Run) {
+  return progress._tag;
+}
+
+/** The run recorded an allocation that never produced a lease. */
+function isAllocating(run: Run) {
+  return phaseOf(run) === "allocating";
+}
+
+/** The run holds its lease and has not opened a session yet. */
+function isOpen(run: Run) {
+  return phaseOf(run) === "open";
+}
+
+/** Read the error of a refused step. */
+function refusalOf<Value, Failure>({ failure }: Result.Failure<Value, Failure>) {
+  return failure;
+}
+
+/** Require exactly one of two competing steps to be refused because the checkout is taken. */
+function expectOneLeaseConflict<Value, Failure>(
+  observed: readonly Result.Result<Value, Failure>[],
+) {
+  expect(observed.filter(Result.isFailure).map(refusalOf)).toMatchObject([
+    {
+      _tag: "LeaseConflict",
+    },
+  ]);
+}
+
+/** Require the step on the free checkout to pass beside the competing ones. */
+function expectStepPassed(observed: Result.Result<unknown, unknown>) {
+  expect(Result.isSuccess(observed)).toBe(true);
+}
+
+/** Check that repeated or competing starts never duplicate an execution or share a writer. */
+function duplicateStarts(context: GuidedContext) {
+  const { database, read, step, approve, settle } = context;
+
+  const { boundHost, start } = hostSteps(context);
+
+  /** Prepare a repository and a client that trusts one controlled executor. */
+  async function controlledClient(options: Options) {
+    const controlled = controlledRuntime();
+
+    const { base, host } = await boundHost(options, controlled.executor());
+
+    return {
+      controlled,
+      base,
+      host,
+    };
+  }
+
+  /** Register a second client of the same actor over the same controlled ledger. */
+  async function secondClient(options: Options, controlled: ReturnType<typeof controlledRuntime>) {
+    return withExecutors(await operatorClient(options), controlled.executor());
+  }
+
+  /** Approve a started run and advance it until it ends. */
+  async function approveAndSettle(options: Options, host: GuidedHost, ticket: Ticket) {
+    const ready = await approve(options, ticket);
+
+    return settle(host, ready.ticket);
+  }
+
+  /** Read a run together with everything that starts have stored. */
+  async function savedStart(host: GuidedHost, ticket: Ticket) {
+    return {
+      run: await read(host, ticket),
+      stored: await database().runPromise(startState),
+    };
+  }
+
+  test(
+    "lease a contested checkout to one of two triggers before any session exists",
+    /** A free checkout is leased in the same race, so only the shared path is refused. */
+    async function raceForCheckout() {
+      await fixture(
+        /** Start and allocate three runs at once, two of them on one checkout. */
+        async function raceTriggers({ options }) {
+          const { controlled, base, host } = await controlledClient(options);
+
+          const scheduled = await secondClient(options, controlled);
+
+          const contested = await linkedCheckout(options, base, "linked");
+
+          const free = await linkedCheckout(options, base, "free");
+
+          // Create the workspace directories first, so the race below is over the lease only.
+          await Effect.runPromise(provisionRoots(host.project, host.project.root));
+
+          const [manual, timed, unrelated] = await database().runPromise(
+            Effect.all(
+              [
+                startGuided(host, triggered(base, "manual", contested)),
+                startGuided(scheduled, triggered(base, "scheduled", contested)),
+                startGuided(host, triggered(base, "other", free)),
+              ],
+              {
+                concurrency: "unbounded",
+              },
+            ),
+          );
+
+          const manualReady = await approve(options, manual.ticket);
+
+          const timedReady = await approve(options, timed.ticket);
+
+          const unrelatedReady = await approve(options, unrelated.ticket);
+
+          const [manualStep, timedStep, unrelatedStep] = await database().runPromise(
+            Effect.all(
+              [
+                Effect.result(stepGuided(host, manualReady.ticket)),
+                Effect.result(stepGuided(scheduled, timedReady.ticket)),
+                Effect.result(stepGuided(host, unrelatedReady.ticket)),
+              ],
+              {
+                concurrency: "unbounded",
+              },
+            ),
+          );
+
+          expectOneLeaseConflict([manualStep, timedStep]);
+
+          expectStepPassed(unrelatedStep);
+
+          const contenders = [
+            await read(host, manualReady.ticket),
+            await read(host, timedReady.ticket),
+          ];
+
+          expectSameResult(contenders.map(phaseOf).sort(), ["allocating", "open"]);
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 0,
+            prompts: 0,
+          });
+
+          const [refused] = contenders.filter(isAllocating);
+
+          const [leased] = contenders.filter(isOpen);
+
+          const isContenderMissing = !refused || !leased;
+
+          if (isContenderMissing) {
+            throw Error("Missing contender");
+          }
+
+          const winner = await settle(host, leased.ticket);
+
+          const other = await settle(host, unrelatedReady.ticket);
+
+          expectGuidedStage(winner.progress._tag, "succeeded");
+
+          expectGuidedStage(other.progress._tag, "succeeded");
+
+          // The refused run keeps its allocation intent and cannot retry, even once the path is free.
+          await expectTicketRejection(step(host, refused.ticket), {
+            reason: "Uncertain",
+          });
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 2,
+            prompts: 2,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "lease a checkout to a new start after the first run released it",
+    /** Success retires the external writer, so the next request takes the same path. */
+    async function reuseReleasedCheckout() {
+      await fixture(
+        /** Finish one run, then start and finish another on its checkout. */
+        async function runTwiceOnCheckout({ options }) {
+          const { controlled, base, host } = await controlledClient(options);
+
+          const path = await linkedCheckout(options, base, "linked");
+
+          const first = await start(host, triggered(base, "first", path));
+
+          const done = await approveAndSettle(options, host, first.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          const next = await start(host, triggered(base, "next", path));
+
+          const again = await approveAndSettle(options, host, next.ticket);
+
+          expectGuidedStage(again.progress._tag, "succeeded");
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 2,
+            prompts: 2,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test.each(changedInputs)(
+    "refuse a repeated request with another $input and keep the saved run",
+    /** The same inputs pass under their own request, so only the reuse of the key is refused. */
+    async function refuseChangedInput({ change, refusal }) {
+      await fixture(
+        /** Offer the changed proposal, then finish the original run. */
+        async function offerChangedInput({ options }) {
+          const { controlled, base, host } = await controlledClient(options);
+
+          const spare = await linkedCheckout(options, base, "spare");
+
+          const original = {
+            ...controlledProposal(base),
+            externalPath: await linkedCheckout(options, base, "linked"),
+          };
+
+          const first = await start(host, original);
+
+          const saved = await savedStart(host, first.ticket);
+
+          const changed = change(original, spare);
+
+          await expectRunRejection(start(host, changed), refusal);
+
+          expectSameResult(await savedStart(host, first.ticket), saved);
+
+          expectSameResult(await start(host, original), first);
+
+          const fresh = await start(host, underNewRequest(changed, "fresh"));
+
+          expectGuidedStage(fresh.progress._tag, "waiting");
+
+          const done = await approveAndSettle(options, host, first.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 1,
+            prompts: 1,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "create one execution for the same start sent by a client and a scheduled invocation",
+    /** Both senders receive the one run, and only one command receipt is stored. */
+    async function startTwiceAtOnce() {
+      await fixture(
+        /** Race two independently registered clients of one actor. */
+        async function raceSameStart({ options }) {
+          const { controlled, base, host } = await controlledClient(options);
+
+          // The scheduled invocation shares no client state with the manual one.
+          const scheduled = await secondClient(options, controlled);
+
+          const proposal = controlledProposal(base);
+
+          const [manual, repeated] = await database().runPromise(
+            Effect.all([startGuided(host, proposal), startGuided(scheduled, proposal)], {
+              concurrency: "unbounded",
+            }),
+          );
+
+          expectSameResult(repeated, manual);
+
+          const stored = await database().runPromise(startState);
+
+          expectSameResult(
+            {
+              ...stored,
+              launches: stored.launches.length,
+            },
+            {
+              launches: 1,
+              executions: [
+                {
+                  execution_id: "EXEC-one",
+                },
+              ],
+              commands: [
+                {
+                  command: "StartExecution",
+                  request_id: "REQUEST-first",
+                },
+              ],
+              journal: ["ExecutionStarted", "ApprovalRequested"],
+              steps: [
+                {
+                  run_id: "RUN-guided",
+                  cursor: 1,
+                },
+              ],
+            },
+          );
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 0,
+            prompts: 0,
+          });
+        },
+      );
+    },
+    60000,
+  );
+
+  test(
+    "answer a repeated start after a lost response with the stored run and dispatch once",
+    /** The sender never saw the first answer, so it repeats the same command. */
+    async function repeatLostStart() {
+      await fixture(
+        /** Discard the first answer, repeat the start and finish the run. */
+        async function repeatAfterLoss({ options }) {
+          const { controlled, base, host } = await controlledClient(options);
+
+          const proposal = controlledProposal(base);
+
+          await start(host, proposal);
+
+          const { projectId, runId, executionId } = proposal.command;
+
+          const original = await database().runPromise(
+            readGuided(host, {
+              projectId,
+              runId,
+              executionId,
+            }),
+          );
+
+          const stored = await database().runPromise(startState);
+
+          const repeated = await start(host, proposal);
+
+          expectSameResult(repeated, original);
+
+          expectSameResult(await database().runPromise(startState), stored);
+
+          const done = await approveAndSettle(options, host, repeated.ticket);
+
+          expectGuidedStage(done.progress._tag, "succeeded");
+
+          expectSameResult(controlledLedger(controlled), {
+            sessions: 1,
+            prompts: 1,
+          });
+        },
+      );
+    },
+    60000,
+  );
+}
+
 /** Exercise approvals, crash recovery, verification, and external checkout ownership on PostgreSQL. */
 function verifyGuidedDelivery(fixture: DatabaseFixture) {
   const context = createGuidedContext(fixture);
@@ -5548,6 +6048,8 @@ function verifyGuidedDelivery(fixture: DatabaseFixture) {
   adapterBinding(context);
 
   claudeExecution(context);
+
+  duplicateStarts(context);
 }
 
 postgresSuite("guided delivery", verifyGuidedDelivery);

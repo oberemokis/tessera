@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { Effect, Schema as S } from "effect";
 import { EngineeringCandidate, fingerprint } from "../workflows/artifacts.ts";
 import { criteria, provide, start, testing } from "../workflows/engineering-fixture.ts";
+import { allocate, type Project } from "./allocation.ts";
+import { checkpoint } from "./checkpoint.ts";
 import { deliveryPlan } from "./delivery-plan.ts";
 import { git } from "./git-root.ts";
 import { registerProject } from "./roots.ts";
@@ -112,13 +114,51 @@ export function evidence(base: string, revision: string, ownerId = "reviewer") {
   return provide(snapshot, requirements, development, testing(candidate), review);
 }
 
+/** Lease a managed checkout, move it to the revision and archive its untouched content. */
+export async function verifiedCheckout(
+  project: Project,
+  revision: string,
+  executionId = "EXEC-delivery",
+) {
+  const request = {
+    taskId: "TASK-delivery",
+    executionId,
+    base: (await git(project.root, "rev-parse", "HEAD")).trim(),
+    dirty: "reject",
+    setup: [],
+    ownership: "managed",
+  };
+
+  const lease = await Effect.runPromise(allocate(project, request, {}));
+
+  await git(lease.path, "switch", "-q", "--detach", revision);
+
+  const artifacts = [fingerprint("evidence")];
+
+  const checkpointId = await Effect.runPromise(
+    checkpoint(project, lease, {
+      nextStage: "delivery",
+      approved: [],
+      artifacts,
+    }),
+  );
+
+  return {
+    lease,
+    checkpointId,
+    artifacts,
+  };
+}
+
 /** Return a registered project with local edits, delivery inputs, revisions, and matching approval. */
 export async function fixture(root: string) {
   const { base, revision, other } = await repository(root);
 
-  await dirty(root);
-
   const project = await Effect.runPromise(registerProject(root));
+
+  const verified = await verifiedCheckout(project, revision);
+
+  await dirty(root);
 
   const before = (await git(root, "rev-parse", `${base}:specs`)).trim();
 
@@ -149,6 +189,7 @@ export async function fixture(root: string) {
     base,
     revision,
     other,
+    verified,
     grant: {
       scope,
       decision,

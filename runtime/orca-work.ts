@@ -1,9 +1,11 @@
 import { execFile, type ExecFileException } from "node:child_process";
 import { Effect, Schema as S } from "effect";
+import { OperationId } from "../core/vocabulary.ts";
 import { uncertain, unknownOperationOutcome } from "./operations.ts";
+import { decideRecovery, type RecoveryFact, type SavedBinding } from "./recovery.ts";
 import type { RuntimeFailure } from "./runtime.ts";
 import type { NewWork } from "./work-store.ts";
-import type { WorkObservation, WorkUnit } from "./work.ts";
+import type { WorkDecision, WorkObservation, WorkUnit } from "./work.ts";
 
 /** Supply an identity of Orca. A blank one could not find the worker again. */
 const identity = S.String.check(S.isPattern(/\S/u));
@@ -287,16 +289,92 @@ function observationOf(facts: WorkerFacts): WorkObservation {
   };
 }
 
+/** Name the change that the answer reports. A process without a proven state may still write. */
+function recoveryEventOf(facts: WorkerFacts): RecoveryFact["event"] {
+  return processOf(facts) === "unverifiable" ? "exit-uncertain" : "reconnect";
+}
+
+/** Read the directory. Leave the key out if Orca names no worktree. */
+function directoryField({ workspace }: WorkerFacts): Pick<RecoveryFact, "directory"> {
+  if (workspace === undefined) {
+    return {};
+  }
+
+  return {
+    directory: workspace,
+  };
+}
+
+/**
+ * Translate the words of Orca about one dispatch into the fields that recovery compares.
+ * @param facts Checked answer of Orca.
+ * @returns Only what Orca says. It knows no operation, checkout, candidate or adapter of Tessera.
+ */
+export function workerRecoveryFact(facts: WorkerFacts): RecoveryFact {
+  return {
+    source: "orca",
+    event: recoveryEventOf(facts),
+    session: facts.dispatchId,
+    ...directoryField(facts),
+  };
+}
+
+/**
+ * Stand for the operation of an enrolled worker, because its identities do not include one.
+ * Orca reports no operation either, so this value is only ever compared with itself.
+ */
+const enrolledOperation = S.decodeUnknownSync(OperationId)("OP-enrolled-worker");
+
+/** Describe an enrolled worker as the binding that recovery compares. */
+function bindingOf({ dispatchId, workspace }: OrcaWorker): SavedBinding {
+  return {
+    adapter: "orca",
+    operationId: enrolledOperation,
+    session: dispatchId,
+    checkout: workspace,
+    directory: workspace,
+  };
+}
+
+/** Report from the enrollment what Orca cannot confirm. The session and directory stay open. */
+function enrollmentFact({ operationId, checkout }: SavedBinding): RecoveryFact {
+  return {
+    source: "tessera",
+    event: "reconnect",
+    operationId,
+    checkout,
+  };
+}
+
+/** Count the worker as unfinished, because its identity alone must never release the lease. */
+function unfinishedWork({ dispatchId }: OrcaWorker): WorkDecision {
+  return {
+    decision: "wait",
+    keys: [dispatchId],
+  };
+}
+
+/** Tell whether the shared rule takes the answer for one about the enrolled dispatch. */
+function isSavedDispatch(facts: WorkerFacts, worker: OrcaWorker) {
+  const saved = bindingOf(worker);
+
+  const reports = [enrollmentFact(saved), workerRecoveryFact(facts)];
+
+  const { attach } = decideRecovery(saved, reports, unfinishedWork(worker));
+
+  return attach === "reattach";
+}
+
 /** Tell whether the facts are about the enrolled worker and not about somebody else's. */
 function isEnrolled(facts: WorkerFacts, worker: OrcaWorker) {
   // Orca omits the terminal after a handover or a release, so only a present one has to match.
   const { terminal = worker.terminal } = facts;
 
+  // The shared rule knows no task, run or terminal, so these identities are compared here.
   return (
-    facts.dispatchId === worker.dispatchId &&
+    isSavedDispatch(facts, worker) &&
     facts.taskId === worker.taskId &&
     facts.runId === worker.runId &&
-    facts.workspace === worker.workspace &&
     terminal === worker.terminal
   );
 }

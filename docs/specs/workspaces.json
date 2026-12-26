@@ -33,10 +33,10 @@
     ],
     "exceptions": ["recovering", "conflicted", "unavailable", "failed"],
     "setup": "Record intent, create or locate the tree, verify repository identity and base, verify the frozen configuration, prepare dependencies and approved resources, then check tools and runtime readiness. Ignored files and local MCP settings do not automatically follow Git. Verify effective capabilities per directory.",
-    "concurrency": "One writer per workspace. Use a renewable lease and generation to reject stale mediated writes. Lease expiry cannot stop a process with direct filesystem access. Confirm termination before reassignment or isolate a replacement; enforce process permissions separately.",
+    "concurrency": "One writer per workspace. Use a renewable lease and generation to reject stale mediated writes. Lease expiry cannot stop a process with direct filesystem access. Confirm termination before reassignment or isolate a replacement; enforce process permissions separately. A lease covers one checkout by its identity, not by its path. If the tree is moved, replaced or relinked, refuse every operation of the lease that reads or writes its files. Accept the same lease again once the original tree is back.",
     "checkpoints": "Capture the base, content identity, approved new files, artifact references and next stage without altering the user's index. Private Git refs under refs/tessera/ are a candidate for retaining snapshots. Preserve changes outside the snapshot explicitly before cleanup.",
-    "integration": "Consume verified snapshots, not live working directories. Later, dependent tasks may build on predecessor snapshots. Combine results in an integration workspace, resolve conflicts explicitly and verify the final candidate against the current target. Apply only if the target still matches the checked revision using a conditional update that preserves user edits. If the target advances, recompute, recheck and renew affected approvals. After a lost response inspect the target and operation history before retrying. Push requires separate authorization.",
-    "retention": "Release writer ownership separately from deleting a tree. Keep blocked work until resolved. Clean only managed, inactive workspaces after retention and verification that no unique changes or required recovery objects would be lost."
+    "integration": "Consume verified snapshots, not live working directories. Later, dependent tasks may build on predecessor snapshots. Combine results in an integration workspace, resolve conflicts explicitly and verify the final candidate against the current target. Directly before the update, compare the leased checkout with the checkpoint of the checked work and hold the lease lock until the update ends. The lock excludes other Tessera processes, not an editor. A later edit cannot change the delivered commit. Changed work blocks the operation for good, keeps the edit and needs a new checkpoint, check and approval. Exactly restored work needs only the new approval. A new file that no checkpoint can hold is a change. If the comparison itself fails, save no outcome and report a replay as uncertain. Apply only if the target still matches the checked revision using a conditional update that preserves user edits. If the target advances, recompute, recheck and renew affected approvals. After a lost response inspect the target and operation history before retrying. Push requires separate authorization. It sends the approved commit and does not look at the checkout.",
+    "retention": "Release writer ownership separately from deleting a tree. A release needs a confirmed end of the writer, but not the tree, so the lease of a tree that is gone can be given up. Keep blocked work until resolved. Clean only managed, inactive workspaces after retention and verification that no unique changes or required recovery objects would be lost."
   },
   "verification": [
     "A target update between final verification and integration rejects the stale write without overwriting either side.",
@@ -44,7 +44,9 @@
     "Starting from a linked worktree still locates the original project and shared state.",
     "Two executions of one task cannot collide or overwrite each other's files.",
     "Local trees and status files do not appear in the parent changeset.",
-    "An unconfirmed cancellation or unexpected user edit prevents automatic cleanup."
+    "An unconfirmed cancellation or unexpected user edit prevents automatic cleanup.",
+    "Edit the checked checkout while its delivery waits for approval. The delivery is blocked, the target stays and the edit is kept. A replay stays blocked.",
+    "Move, replace or relink a leased checkout. The lease changes no file at either place and no second execution gets the checkout. After the original tree returns, the same lease works again."
   ],
   "openQuestions": [
     "Select snapshot and branch defaults, integration policy and retention periods.",

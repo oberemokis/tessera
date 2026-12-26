@@ -3,12 +3,15 @@ import { fixtureGit } from "./git-fixture.ts";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +45,7 @@ import {
   type Lease,
   type WriterOutstanding,
 } from "./allocation.ts";
+import { checkpoint } from "./checkpoint.ts";
 
 let root: string;
 let sandbox: string;
@@ -1203,6 +1207,15 @@ const unknownRelease = workRecord(
   ],
 );
 
+const unknownOutcome = workRecord(
+  [unit("worker", "worker")],
+  [
+    seen("worker", {
+      outcome: "unknown",
+    }),
+  ],
+);
+
 const unreported = workRecord([turnUnit], []);
 
 const cancelledWithCommand = cancelling(
@@ -1257,6 +1270,12 @@ const unaccountedWork: readonly UnaccountedCase[] = [
     decision: blocked("worker", "release-unknown", "confirm-release"),
   },
   {
+    situation: "the outcome of an ended worker is unknown",
+    open: unknownOutcome,
+    settled: withReport(unknownOutcome, seen("worker")),
+    decision: blocked("worker", "outcome-unknown", "reattach"),
+  },
+  {
     situation: "a unit has no report",
     open: unreported,
     settled: withReport(unreported, seen("turn")),
@@ -1296,6 +1315,7 @@ it.each(unaccountedWork)(
 /**
  * Refuse to release a managed and an external checkout, then release both once the end is added.
  * The managed one shows the access that a lease allows; only the external one can be taken over.
+ * Each is released only once, and no file or registration of Git is lost on the way.
  */
 async function keepUnaccountedCheckouts({ open, settled, decision }: UnaccountedCase) {
   const managed = await managedCheckout();
@@ -1307,6 +1327,11 @@ async function keepUnaccountedCheckouts({ open, settled, decision }: Unaccounted
   const note = leaveNote(lease.path);
 
   const externalNote = leaveNote(external.lease.path);
+
+  // The note of the user comes after the allocation, which refuses a dirty main checkout.
+  const userNote = leaveNote(root);
+
+  const registration = git(root, "worktree", "list", "--porcelain");
 
   const competitor = allocate(
     project,
@@ -1349,9 +1374,29 @@ async function keepUnaccountedCheckouts({ open, settled, decision }: Unaccounted
 
   expectReached(await Effect.runPromise(early));
 
+  const again = releaseAccounted(project, lease, accountFor(lease, settled));
+
+  const externalAgain = releaseAccounted(
+    project,
+    external.lease,
+    accountFor(external.lease, settled),
+  );
+
+  expectAllocationFailure(await Effect.runPromise(outcomeOf(again)), "LeaseConflict");
+
+  expectAllocationFailure(await Effect.runPromise(outcomeOf(externalAgain)), "LeaseConflict");
+
   const next = await Effect.runPromise(competitor);
 
   expectTakenPath(next.path, external.lease.path);
+
+  expectPreservedNote(readFileSync(note, "utf8"), "synthetic work");
+
+  expectPreservedNote(readFileSync(externalNote, "utf8"), "synthetic work");
+
+  expectPreservedNote(readFileSync(userNote, "utf8"), "synthetic work");
+
+  expectUnchangedWorktreeList(git(root, "worktree", "list", "--porcelain"), registration);
 }
 
 /** Every attempt to change the lease while the account ran was refused. */
@@ -1621,3 +1666,329 @@ it(
     expectReached(await Effect.runPromise(withReleasedCheckout(project, lease, reachCheckout)));
   },
 );
+
+/** One place from which a repository takes the hooks that Git runs. */
+type HookCase = {
+  /** Name where the hook comes from, as the end of the test title. */
+  readonly source: string;
+
+  /** Prepare the hooks directory and return its path. */
+  readonly prepare: () => string;
+};
+
+/** Use the hooks directory inside the Git directory of the repository. */
+function repositoryHooks() {
+  const hooks = join(root, ".git", "hooks");
+
+  mkdirSync(hooks, {
+    recursive: true,
+  });
+
+  return hooks;
+}
+
+/** Point the configuration of the repository at a hooks directory of its own. */
+function configuredHooks() {
+  const hooks = join(sandbox, "hooks");
+
+  mkdirSync(hooks);
+
+  git(root, "config", "core.hooksPath", hooks);
+
+  return hooks;
+}
+
+/** Install a checkout hook and return the marker that it writes outside every checkout. */
+function installCheckoutHook(hooks: string) {
+  const marker = join(sandbox, "hook-ran");
+
+  writeFileSync(join(hooks, "post-checkout"), `#!/bin/sh\n: > '${marker}'\n`, {
+    mode: 0o700,
+  });
+
+  return marker;
+}
+
+/** The marker of the hook exists exactly if Git ran the hook. */
+function expectHookRun(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+const hookSources: readonly HookCase[] = [
+  {
+    source: "the Git directory",
+    prepare: repositoryHooks,
+  },
+  {
+    source: "core.hooksPath",
+    prepare: configuredHooks,
+  },
+];
+
+it.each(hookSources)(
+  "runs no checkout hook from $source while it allocates",
+  allocateWithoutHook,
+  slow.timeout,
+);
+
+/** Allocate beside an installed hook, then show that a plain Git checkout runs it. */
+async function allocateWithoutHook({ prepare }: HookCase) {
+  const { project, request } = await fixture();
+
+  const marker = installCheckoutHook(prepare());
+
+  const input = {
+    ...request,
+    setup: [],
+  };
+
+  await Effect.runPromise(allocate(project, input, {}));
+
+  expectHookRun(existsSync(marker), false);
+
+  git(root, "worktree", "add", "-q", "--detach", join(sandbox, "plain"), "HEAD");
+
+  expectHookRun(existsSync(marker), true);
+}
+
+/** The places that a change of the checkout tree involves. */
+type Trees = {
+  /** The path that the lease names. */
+  readonly path: string;
+
+  /** Where Git moves the original tree. */
+  readonly moved: string;
+
+  /** Where a replacement goes when the original returns. */
+  readonly aside: string;
+};
+
+/** One way in which the path of a lease stops holding its checkout. */
+type TreeChange = {
+  /** Name the state of the checkout, as the end of the test title. */
+  readonly situation: string;
+
+  /** Change the tree at the path of the lease. */
+  readonly change: (trees: Trees) => void;
+
+  /** Bring the original tree back to the path of the lease. */
+  readonly restore: (trees: Trees) => void;
+
+  /** The refusal of every operation that reads the checkout at the path of the lease. */
+  readonly refusal:
+    /** The path holds no checkout that can be verified. */
+    | "AllocationFailed"
+    /** The path holds a checkout with another identity. */
+    | "LeaseConflict";
+};
+
+/** Move the original tree to another path. */
+function moveTree({ path, moved }: Trees) {
+  git(root, "worktree", "move", path, moved);
+}
+
+/** Move the original tree back to its path. */
+function returnTree({ path, moved }: Trees) {
+  git(root, "worktree", "move", moved, path);
+}
+
+/** Let another linked worktree with a note of its own take the path. */
+function replaceTree(trees: Trees) {
+  moveTree(trees);
+
+  git(root, "worktree", "add", "-q", "--detach", trees.path, "HEAD");
+
+  writeFileSync(join(trees.path, "note"), "replacement work");
+}
+
+/** Move the replacement aside and return the original tree. */
+function removeReplacement(trees: Trees) {
+  git(root, "worktree", "move", trees.path, trees.aside);
+
+  returnTree(trees);
+}
+
+/** Leave a symbolic link to the moved tree at the path. */
+function relinkTree(trees: Trees) {
+  moveTree(trees);
+
+  symlinkSync(trees.moved, trees.path);
+}
+
+/** Remove the symbolic link and return the original tree. */
+function unlinkTree(trees: Trees) {
+  unlinkSync(trees.path);
+
+  returnTree(trees);
+}
+
+const treeChanges: readonly TreeChange[] = [
+  {
+    situation: "moved away",
+    change: moveTree,
+    restore: returnTree,
+    refusal: "AllocationFailed",
+  },
+  {
+    situation: "replaced by another worktree",
+    change: replaceTree,
+    restore: removeReplacement,
+    refusal: "LeaseConflict",
+  },
+  {
+    situation: "relinked to the moved tree",
+    change: relinkTree,
+    restore: unlinkTree,
+    refusal: "AllocationFailed",
+  },
+];
+
+/** The input of the checkpoint that is taken before a change of the tree. */
+const beforeChange = {
+  nextStage: "review",
+  approved: ["note"],
+  artifacts: [],
+};
+
+/** Another input for the same content, so that an admitted checkpoint would add an archive. */
+const duringChange = {
+  ...beforeChange,
+  nextStage: "resume",
+};
+
+/** Take a checkpoint of an external checkout with a note, then change its tree. */
+async function changedCheckout({ change }: TreeChange) {
+  const managed = await managedCheckout();
+
+  const { project, paths } = managed;
+
+  const { input, lease } = await externalCheckout(managed);
+
+  leaveNote(lease.path);
+
+  const candidate = await Effect.runPromise(checkpoint(project, lease, beforeChange));
+
+  const trees = {
+    path: lease.path,
+    moved: join(sandbox, "moved"),
+    aside: join(sandbox, "aside"),
+  };
+
+  change(trees);
+
+  return {
+    project,
+    paths,
+    input,
+    lease,
+    candidate,
+    trees,
+  };
+}
+
+/** Read every file of a flat checkout tree, or say that there is none at the path. */
+function contentsOf(tree: string) {
+  if (!existsSync(tree)) {
+    return "absent";
+  }
+
+  /** Pair the name of a file with its text. */
+  function fileText(name: string) {
+    return [name, readFileSync(join(tree, name), "utf8")];
+  }
+
+  return readdirSync(tree).sort().map(fileText);
+}
+
+/** Tell whether a state file is a checkpoint archive. */
+function isArchive(name: string) {
+  return name.startsWith("checkpoint-");
+}
+
+/** Read both places of the checkout and the names of the checkpoint archives. */
+function observeTrees({ path, moved }: Trees, state: string) {
+  return {
+    path: contentsOf(path),
+    moved: contentsOf(moved),
+    archives: readdirSync(state).filter(isArchive).sort(),
+  };
+}
+
+/** A changed tree refuses the lease and admits no second execution at either place. */
+function expectTreeRefusals(observed: object, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+/** The refused operations changed no file and added no archive. */
+function expectUntouchedTrees(observed: object, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+/** The restored tree gives the checkpoint ID that it gave before the change. */
+function expectSameCandidate(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+it.each(treeChanges)(
+  "writes nothing while the checkout is $situation and resumes the same lease afterwards",
+  resumeRestoredTree,
+  slow.timeout,
+);
+
+/** Refuse the lease while the tree is changed, then use it again once the tree is back. */
+async function resumeRestoredTree(treeChange: TreeChange) {
+  const { project, paths, input, lease, candidate, trees } = await changedCheckout(treeChange);
+
+  const second = {
+    ...input,
+    executionId: "EXEC-two",
+  };
+
+  const competitor = allocate(project, second, {});
+
+  const follower = allocate(
+    project,
+    {
+      ...second,
+      path: trees.moved,
+    },
+    {},
+  );
+
+  const changed = observeTrees(trees, paths.state);
+
+  const refused = {
+    active: await Effect.runPromise(outcomeOf(withActiveCheckout(project, lease, reachCheckout))),
+    renew: await Effect.runPromise(outcomeOf(renew(project, lease))),
+    checkpoint: await Effect.runPromise(outcomeOf(checkpoint(project, lease, duringChange))),
+    competitor: await Effect.runPromise(outcomeOf(competitor)),
+    follower: await Effect.runPromise(outcomeOf(follower)),
+  };
+
+  expectTreeRefusals(refused, {
+    active: treeChange.refusal,
+    renew: treeChange.refusal,
+    checkpoint: treeChange.refusal,
+    competitor: treeChange.refusal,
+    follower: "LeaseConflict",
+  });
+
+  expectUntouchedTrees(observeTrees(trees, paths.state), changed);
+
+  treeChange.restore(trees);
+
+  expectReached(await Effect.runPromise(withActiveCheckout(project, lease, reachCheckout)));
+
+  expectSameCandidate(await Effect.runPromise(checkpoint(project, lease, beforeChange)), candidate);
+
+  expectAllocationFailure(
+    await Effect.runPromise(outcomeOf(checkpoint(project, lease, duringChange))),
+    "admitted",
+  );
+
+  const next = await Effect.runPromise(renew(project, lease));
+
+  await Effect.runPromise(release(project, next));
+
+  expectAllocationFailure(await Effect.runPromise(outcomeOf(competitor)), "admitted");
+}

@@ -122,7 +122,7 @@ postgresSuite(
       "uses the consumed operation after reconnect and denies revoked access to its receipt",
       /** Recover the implementer's receipt after reconnecting but deny access to the reviewer. */
       async function recoverReceiptAfterReconnect() {
-        const { project, request, base, revision } = await fixture(root);
+        const { project, request, base, revision, verified } = await fixture(root);
 
         const approval = ledger(deliveryPlan(project, request).scope);
 
@@ -145,6 +145,7 @@ postgresSuite(
             function retryDeliveryApproval() {
               return approval.check(role);
             },
+            verified,
           );
 
         const receipt = await database().runPromise(deliver("implementer"));

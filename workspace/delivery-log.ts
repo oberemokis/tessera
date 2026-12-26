@@ -10,7 +10,7 @@ import { fingerprint } from "../workflows/artifacts.ts";
 import type { DeliveryPlan } from "./delivery-plan.ts";
 import { hasNodeCode, missingAsNull } from "../node-error.ts";
 
-/** The reason distinguishes target, candidate, ancestry, checkout, specification, and private path problems. */
+/** The reason names the one condition of the branches, the commits or the checked work that failed. */
 const reason = S.Literals([
   /** The target branch does not point directly to the planned base. */
   "Target",
@@ -29,6 +29,9 @@ const reason = S.Literals([
 
   /** The candidate changes environment paths or private local project state. */
   "Private",
+
+  /** The leased checkout no longer has the content that was checked. */
+  "Changed",
 ]);
 
 /** Delivery reports successful integration or a blocked attempt with a reason. */

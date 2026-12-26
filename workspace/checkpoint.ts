@@ -308,6 +308,33 @@ function matchesCheckpoint(snapshot: Snapshot, id: string) {
   return jsonDigest(snapshot) === id;
 }
 
+/** Receive whether a checkout still holds the content of a checkpoint, and where it differs. */
+type Comparison = {
+  /** Receive true only if files, index, HEAD and artifacts all equal the checkpoint. */
+  matches: boolean;
+
+  /** Receive the sorted paths that differ. A changed HEAD or artifact alone names no path. */
+  changed: string[];
+};
+
+/** Capture the checkout again and compare it, with the given artifacts, to a loaded checkpoint. */
+async function compareSaved(
+  lease: Lease,
+  saved: Snapshot,
+  id: string,
+  artifacts: readonly string[],
+): Promise<Comparison> {
+  const current = await capture(lease, {
+    ...saved,
+    artifacts,
+  });
+
+  return {
+    matches: matchesCheckpoint(current, id),
+    changed: changes(saved, current),
+  };
+}
+
 /** Accept prior evidence only on exact replay of the archived identity. */
 export function compareCandidate(
   project: Project,
@@ -322,15 +349,74 @@ export function compareCandidate(
     async function compareActiveCandidate(roots) {
       const saved = await load(roots.state, id);
 
-      const current = await capture(lease, {
-        ...saved,
-        artifacts,
-      });
+      return compareSaved(lease, saved, id, artifacts);
+    },
+  );
+}
+
+/** Treat a checkout that no checkpoint can hold as changed, and pass every other failure on. */
+function refusedCaptureAsChange(error: unknown): Comparison {
+  if (error instanceof InvalidCheckpoint) {
+    return {
+      matches: false,
+      changed: [],
+    };
+  }
+
+  // A failed Git command or read says nothing about the content, so it must not pass as a change.
+  throw error;
+}
+
+/**
+ * Run an operation only while the leased checkout holds the content of a checkpoint.
+ * The lease lock is held from before the comparison until the operation ends. It excludes other
+ * Tessera processes, not an editor, so the operation must not rely on the files of the checkout.
+ * @param project Registered project of the checkout.
+ * @param lease Lease of the present writer. Another generation fails before the comparison.
+ * @param id Checkpoint that archived the checked content.
+ * @param artifacts Digests of the evidence, which must equal those of the checkpoint.
+ * @param revision Commit that must be the saved HEAD of the checkpoint.
+ * @param operation Work that runs at most once. The lock replaces its rejection with a general
+ * allocation failure, so it has to return a failure that the caller must recognize.
+ * @returns The result of the operation, or the changed paths if it never ran. No path is named if
+ * only the commit or the artifacts differ, or if a checkpoint can no longer hold the checkout.
+ */
+export function whileCandidate<A>(
+  project: Project,
+  lease: Lease,
+  id: string,
+  artifacts: readonly string[],
+  revision: string,
+  operation: () => Promise<A>,
+) {
+  return withActiveCheckout(
+    project,
+    lease,
+    /** Compare the checkout first and run the operation only for the checked commit and content. */
+    async function runForCheckedContent(roots) {
+      // A damaged archive also reports an invalid checkpoint, so it is loaded outside the catch.
+      const saved = await load(roots.state, id);
+
+      const { matches, changed } = await compareSaved(lease, saved, id, artifacts).catch(
+        refusedCaptureAsChange,
+      );
+
+      /** The checkout is unchanged and its checkpoint was taken at the expected commit. */
+      function holdsCheckedRevision() {
+        return matches && saved.head === revision;
+      }
+
+      if (!holdsCheckedRevision()) {
+        return {
+          matches: false,
+          changed,
+        } as const;
+      }
 
       return {
-        matches: matchesCheckpoint(current, id),
-        changed: changes(saved, current),
-      };
+        matches: true,
+        result: await operation(),
+      } as const;
     },
   );
 }

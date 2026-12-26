@@ -1,9 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import fs, { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "@effect/vitest";
+import { basename, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { vi } from "vitest";
+import { fingerprint } from "../workflows/artifacts.ts";
+import { release } from "./allocation.ts";
+import { checkpoint, compareCandidate } from "./checkpoint.ts";
 import { evidence, fixture, temporaryRoot } from "./delivery-fixture.ts";
 import { deliveryPlan } from "./delivery-plan.ts";
 import { createDeliveryRunner, integrate } from "./delivery.ts";
@@ -48,17 +51,18 @@ afterEach(
   },
 );
 
-/** Attempt delivery of the fixture request using its approval grant. */
-function deliver() {
-  const { project, request, grant } = context;
+/** Attempt delivery of the fixture request, by default with its checked work and approval grant. */
+function deliver(verified = context.verified, grant = context.grant) {
+  const { project, request } = context;
 
   return integrate(
     project,
     request,
-    /** Return the fixture's grant for every authorization request. */
+    /** Return the chosen grant for every authorization request. */
     function supplyFixtureGrant() {
       return Effect.succeed(grant);
     },
+    verified,
   );
 }
 
@@ -126,6 +130,44 @@ const intact = Effect.gen(function* () {
   expectWorkingFile(readFileSync(join(root, "notes"), "utf8"), "untracked");
 });
 
+/** Run Git in the leased checkout where the work was checked. */
+function leased(...args: string[]) {
+  return read("-C", context.verified.lease.path, ...args);
+}
+
+/** Read a file of the leased checkout. */
+function readLeased(name: string) {
+  return readFileSync(join(context.verified.lease.path, name), "utf8");
+}
+
+/** Replace a file of the leased checkout, as an editor or an undo of the host does. */
+function writeLeased(name: string, text: string) {
+  writeFileSync(join(context.verified.lease.path, name), text);
+}
+
+/** Move the leased checkout to a commit and archive it, as a new check of that work does. */
+function checkLeasedCommit(commit: string) {
+  return Effect.gen(
+    /** Return the checked work of the fixture's lease with a checkpoint of the commit. */
+    function* archiveLeasedCommit() {
+      const { project, verified } = context;
+
+      yield* leased("switch", "-q", "--detach", commit);
+
+      const checkpointId = yield* checkpoint(project, verified.lease, {
+        nextStage: "delivery",
+        approved: [],
+        artifacts: verified.artifacts,
+      });
+
+      return {
+        ...verified,
+        checkpointId,
+      };
+    },
+  );
+}
+
 // Disturb the real transaction after the adapter's last read, or drop its response.
 
 /** Install a Git wrapper that intercepts reference transactions and optionally reflog reads. */
@@ -157,7 +199,7 @@ it.effect(
     return Effect.gen(
       /** Verify the integration receipt, delivered files, parent commit, and preserved local changes. */
       function* verifyApprovedDelivery() {
-        const { revision, base, grant } = context;
+        const { project, revision, base, grant, verified } = context;
 
         const receipt = yield* deliver();
 
@@ -174,11 +216,30 @@ it.effect(
 
         expectRefRevision(yield* read("rev-parse", "delivery^"), base);
 
+        // The comparison needs the current lease, so it also shows that delivery kept it.
+        expectLeasedCheckoutKept(
+          yield* compareCandidate(
+            project,
+            verified.lease,
+            verified.checkpointId,
+            verified.artifacts,
+          ),
+          {
+            matches: true,
+            changed: [],
+          },
+        );
+
         yield* intact;
       },
     );
   },
 );
+
+/** The leased checkout still has its writer and the checked content. */
+function expectLeasedCheckoutKept(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
 
 /**
  * Check the revision and other required fields of an integration receipt.
@@ -316,7 +377,7 @@ it.effect(
 
 /** Run delivery with a callback between partial and complete receipt writes. */
 function deliverDuringPartialWrite(interleave: () => Promise<void>) {
-  const { project, request, grant } = context;
+  const { project, request, grant, verified } = context;
 
   return integrate(
     project,
@@ -338,6 +399,7 @@ function deliverDuringPartialWrite(interleave: () => Promise<void>) {
 
       return Effect.succeed(grant);
     },
+    verified,
   );
 }
 
@@ -515,6 +577,8 @@ it.effect(
 
         yield* read("update-ref", "refs/heads/proposed", resolved, revision);
 
+        const rechecked = yield* checkLeasedCommit(resolved);
+
         const refreshed = {
           ...request,
           approvalId: "APPROVAL-renewed",
@@ -532,6 +596,7 @@ it.effect(
             function supplyRenewalProof() {
               return Effect.succeed(proof);
             },
+            rechecked,
           );
 
         expectDeliveryFailure((yield* Effect.flip(attempt(grant)))._tag, "DeliveryDenied");
@@ -606,7 +671,7 @@ it.effect(
     return Effect.gen(
       /** Confirm Git recognizes a root commit and verify rejection preserves both branches. */
       function* verifyMalformedAncestry() {
-        const { project, request, base, grant } = context;
+        const { project, request, base, grant, verified } = context;
 
         const candidate = yield* misplacedParent();
 
@@ -629,6 +694,7 @@ it.effect(
               scope,
             });
           },
+          verified,
         );
 
         expectBlockedDelivery(result, {
@@ -658,7 +724,7 @@ it.effect(
     return Effect.gen(
       /** Change the declared base without rebuilding the candidate and verify both edits survive. */
       function* submitConflictingCandidate() {
-        const { project, request, grant, revision, other } = context;
+        const { project, request, grant, revision, other, verified } = context;
 
         yield* read("update-ref", "refs/heads/delivery", other);
 
@@ -679,6 +745,7 @@ it.effect(
               scope,
             });
           },
+          verified,
         );
 
         expectBlockedDelivery(result, {
@@ -832,7 +899,7 @@ it.effect(
     return Effect.gen(
       /** Replace the candidate or remove a test report in separate delivery attempts. */
       function* varyAcceptanceEvidence() {
-        const { project, request, grant, other, base } = context;
+        const { project, request, grant, other, base, verified } = context;
         const { engineering } = request;
 
         const current = {
@@ -864,6 +931,7 @@ it.effect(
               function reuseGrantForChangedEvidence() {
                 return Effect.succeed(grant);
               },
+              verified,
             ),
           );
 
@@ -883,7 +951,7 @@ it.effect(
     return Effect.gen(
       /** Vary branches, approval identifier, candidate, reviewer, specification, and repository identity independently. */
       function* varyApprovalScope() {
-        const { project, request, grant, other, base, revision } = context;
+        const { project, request, grant, other, base, revision, verified } = context;
 
         const changes = [
           {
@@ -914,7 +982,7 @@ it.effect(
           return Effect.succeed(grant);
         }
 
-        const propose = createDeliveryRunner(project, supplyOriginalScopeGrant);
+        const propose = createDeliveryRunner(project, supplyOriginalScopeGrant, verified);
 
         for (const change of changes) {
           const failure = yield* Effect.flip(
@@ -938,7 +1006,7 @@ it.effect(
           grant.scope,
         );
 
-        expectNoPrivateDirectory(existsSync(join(root, ".tessera")), false);
+        expectNoDeliveryIntent(deliveryIntents(), []);
       },
     );
   },
@@ -949,9 +1017,24 @@ function expectRepositoryScopeChange(observed: unknown, expected: unknown) {
   expect(observed).not.toEqual(expected);
 }
 
-/** Denied requests create no private directory in the project root. */
-function expectNoPrivateDirectory(observed: boolean, expected: boolean) {
-  expect(observed).toBe(expected);
+/** Recognize the reservation or receipt that delivery writes for an operation. */
+function isDeliveryIntent(entry: string) {
+  return basename(entry).startsWith("integration-");
+}
+
+/** List the delivery intents and receipts below the project's private directory. */
+function deliveryIntents() {
+  const entries = readdirSync(join(root, ".tessera"), {
+    encoding: "utf8",
+    recursive: true,
+  });
+
+  return entries.filter(isDeliveryIntent);
+}
+
+/** Denied requests reserve no delivery intent under the private directory. */
+function expectNoDeliveryIntent(observed: string[], expected: string[]) {
+  expect(observed).toEqual(expected);
 }
 
 it.effect(
@@ -961,7 +1044,7 @@ it.effect(
     return Effect.gen(
       /** Declare an unchanged specification despite the candidate's actual change and attempt delivery. */
       function* claimUnchangedSpecification() {
-        const { project, request, grant, base } = context;
+        const { project, request, grant, base, verified } = context;
         const { specification } = request;
 
         const forged = {
@@ -984,6 +1067,7 @@ it.effect(
               scope,
             });
           },
+          verified,
         );
 
         expectBlockedDelivery(result, {
@@ -1004,7 +1088,7 @@ it.effect(
     return Effect.gen(
       /** Amend the candidate with a private file and attempt delivery with updated evidence. */
       function* addPrivateProjectFile() {
-        const { project, request, grant, base } = context;
+        const { project, request, grant, base, verified } = context;
 
         const source = join(root, "preview");
 
@@ -1041,6 +1125,7 @@ it.effect(
               scope,
             });
           },
+          verified,
         );
 
         expectBlockedDelivery(result, {
@@ -1063,7 +1148,7 @@ it.effect(
     return Effect.gen(
       /** Revoke access at dispatch, then retry with denied and restored access. */
       function* retryRevokedDelivery() {
-        const { project, request, grant, base } = context;
+        const { project, request, grant, base, verified } = context;
 
         const denied = {
           ...grant,
@@ -1080,6 +1165,7 @@ it.effect(
           function denyAccessAtDispatch(_, phase) {
             return Effect.succeed(phase === "dispatch" ? denied : grant);
           },
+          verified,
         );
 
         expectDeliveryFailure((yield* Effect.flip(command))._tag, "DeliveryDenied");
@@ -1093,6 +1179,7 @@ it.effect(
           function supplyRevokedDecision() {
             return Effect.succeed(denied);
           },
+          verified,
         );
 
         expectDeliveryFailure((yield* Effect.flip(replay))._tag, "DeliveryDenied");
@@ -1126,6 +1213,351 @@ it.effect(
         expectRefRevision(yield* read("rev-parse", "delivery"), context.base);
 
         expectWorkingFile(readFileSync(join(path, "source"), "utf8"), "author edit");
+      },
+    );
+  },
+);
+
+/** Leave the leased checkout as it was checked. */
+function keepCheckedWork() {
+  return Effect.succeed(context.verified);
+}
+
+/** Write the source of the leased checkout several times without moving its HEAD. */
+function rewriteSource(...texts: string[]) {
+  /** Apply the writes in order and keep the earlier check of the work. */
+  function applySourceWrites() {
+    for (const text of texts) {
+      writeLeased("source", text);
+    }
+
+    return context.verified;
+  }
+
+  return Effect.sync(applySourceWrites);
+}
+
+/** Change the index alone: stage another content and put the checked bytes back. */
+function stageOtherContent() {
+  return Effect.gen(
+    /** Stage a different source and restore the file before delivery. */
+    function* divergeIndex() {
+      writeLeased("source", "staged only");
+
+      yield* leased("add", "source");
+
+      writeLeased("source", "verified");
+
+      return context.verified;
+    },
+  );
+}
+
+/** Commit in the leased checkout without changing any of its files. */
+function moveLeasedHead() {
+  return Effect.gen(
+    /** Add an empty commit and keep the earlier check of the work. */
+    function* commitWithoutChanges() {
+      yield* leased("commit", "-q", "--allow-empty", "-m", "moved");
+
+      return context.verified;
+    },
+  );
+}
+
+/** Check the competing commit, which is not the candidate offered for delivery. */
+function checkAnotherCommit() {
+  return checkLeasedCommit(context.other);
+}
+
+/** Name evidence that the checkpoint was not taken with. */
+function nameOtherEvidence() {
+  return Effect.succeed({
+    ...context.verified,
+    artifacts: [fingerprint("other evidence")],
+  });
+}
+
+/** Read what a delivery could have changed in the leased checkout: HEAD, index and files. */
+function leasedState() {
+  return Effect.all({
+    head: leased("rev-parse", "HEAD"),
+    index: leased("ls-files", "--stage"),
+    status: leased("status", "--porcelain", "--untracked-files=all"),
+  });
+}
+
+/** Delivery leaves HEAD, index and working files of the leased checkout as it found them. */
+function expectLeasedState(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+/**
+ * Check the outcome of delivering checked or changed work.
+ * @param observed - Delivery result.
+ * @param expected - Required status and, for a refusal, its reason.
+ * @returns Nothing; a mismatch fails the test.
+ */
+function expectDeliveryOutcome(
+  observed: Effect.Success<ReturnType<typeof deliver>>,
+  expected: object,
+) {
+  expect(observed).toMatchObject(expected);
+}
+
+const integratedWork = {
+  status: "integrated",
+};
+
+const changedWork = {
+  status: "blocked",
+  reason: "Changed",
+};
+
+const workCases = [
+  {
+    title: "integrates again after an undo and a redo of the checked content",
+    prepare:
+      /** Undo to the base content and write the checked content again. */
+      function undoAndRedo() {
+        return rewriteSource("base", "verified");
+      },
+    source: "verified",
+    outcome: integratedWork,
+    target: "revision",
+  },
+  {
+    title: "integrates the untouched checkout",
+    prepare: keepCheckedWork,
+    source: "verified",
+    outcome: integratedWork,
+    target: "revision",
+  },
+  {
+    title: "refuses an edit at the same HEAD and keeps it",
+    prepare:
+      /** Edit the source after its check. */
+      function editSource() {
+        return rewriteSource("edited");
+      },
+    source: "edited",
+    outcome: changedWork,
+    target: "base",
+  },
+  {
+    title: "refuses an undo at the same HEAD and keeps the old content",
+    prepare:
+      /** Write the content of the base, as an undo of the host does. */
+      function undoSource() {
+        return rewriteSource("base");
+      },
+    source: "base",
+    outcome: changedWork,
+    target: "base",
+  },
+  {
+    title: "refuses a change of the index alone",
+    prepare: stageOtherContent,
+    source: "verified",
+    outcome: changedWork,
+    target: "base",
+  },
+  {
+    title: "refuses a moved HEAD with the same files",
+    prepare: moveLeasedHead,
+    source: "verified",
+    outcome: changedWork,
+    target: "base",
+  },
+  {
+    title: "refuses a matching checkpoint of another commit",
+    prepare: checkAnotherCommit,
+    source: "competing",
+    outcome: changedWork,
+    target: "base",
+  },
+  {
+    title: "refuses other evidence than the checkpoint holds",
+    prepare: nameOtherEvidence,
+    source: "verified",
+    outcome: changedWork,
+    target: "base",
+  },
+] as const;
+
+describe(
+  "changed work",
+  /** A delivery compares the leased checkout with the checked content before it moves the target. */
+  function compareCheckedWork() {
+    for (const work of workCases) {
+      it.effect(
+        work.title,
+        /** Prepare the leased checkout, deliver and inspect the target and the checkout. */
+        function deliverPreparedWork() {
+          return Effect.gen(
+            /** Verify the outcome and that delivery changed nothing in the leased checkout. */
+            function* inspectPreparedDelivery() {
+              const verified = yield* work.prepare();
+
+              const before = yield* leasedState();
+
+              const receipt = yield* deliver(verified);
+
+              expectDeliveryOutcome(receipt, work.outcome);
+
+              expectRefRevision(yield* read("rev-parse", "delivery"), context[work.target]);
+
+              expectLeasedState(yield* leasedState(), before);
+
+              expectWorkingFile(readLeased("source"), work.source);
+
+              yield* intact;
+            },
+          );
+        },
+      );
+    }
+
+    it.effect(
+      "refuses a new file that nobody approved and keeps it",
+      /** A checkpoint cannot hold the file, so the checkout is no longer what was checked. */
+      function refuseUnapprovedFile() {
+        return Effect.gen(
+          /** Add an untracked file, deliver, remove it and replay the same operation. */
+          function* deliverBesideNewFile() {
+            const { base } = context;
+
+            writeLeased("added", "unapproved");
+
+            expectDeliveryOutcome(yield* deliver(), changedWork);
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), base);
+
+            expectWorkingFile(readLeased("added"), "unapproved");
+
+            expectWorkingFile(readLeased("source"), "verified");
+
+            rmSync(join(context.verified.lease.path, "added"));
+
+            expectDeliveryOutcome(yield* deliver(), changedWork);
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), base);
+
+            yield* intact;
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "keeps a refused operation blocked and integrates under a new one",
+      /** A refusal spends its approval, even after the checked content returns. */
+      function spendRefusedApproval() {
+        return Effect.gen(
+          /** Refuse an edit, restore the content, replay and then deliver a new operation. */
+          function* replayAfterRestore() {
+            const { base, revision, grant, verified } = context;
+
+            writeLeased("source", "edited");
+
+            expectDeliveryOutcome(yield* deliver(), changedWork);
+
+            expectWorkingFile(readLeased("source"), "edited");
+
+            writeLeased("source", "verified");
+
+            expectDeliveryOutcome(yield* deliver(), changedWork);
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), base);
+
+            const renewed = {
+              ...grant,
+              decision: {
+                ...grant.decision,
+                operationId: "OP-second",
+              },
+            };
+
+            expectDeliveryOutcome(yield* deliver(verified, renewed), {
+              status: "integrated",
+              operationId: "OP-second",
+              revision,
+            });
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), revision);
+
+            expectWorkingFile(readLeased("source"), "verified");
+
+            yield* intact;
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "refuses an edit made while the dispatch approval is pending",
+      /** The comparison follows the last authorization answer. */
+      function compareAfterLastApproval() {
+        return Effect.gen(
+          /** Edit the source inside the dispatch answer and verify the refusal. */
+          function* editDuringApproval() {
+            const { project, request, grant, base, verified } = context;
+
+            const command = integrate(
+              project,
+              request,
+              /** Grant both phases, editing the checkout while answering the second. */
+              function answerWithLateEdit(_, phase) {
+                return Effect.sync(
+                  /** Edit at dispatch and return the grant. */
+                  function editBeforeAnswering() {
+                    if (phase === "dispatch") {
+                      writeLeased("source", "edited");
+                    }
+
+                    return grant;
+                  },
+                );
+              },
+              verified,
+            );
+
+            const receipt = yield* command;
+
+            expectDeliveryOutcome(receipt, changedWork);
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), base);
+
+            expectWorkingFile(readLeased("source"), "edited");
+
+            yield* intact;
+          },
+        );
+      },
+    );
+
+    it.effect(
+      "never integrates the work of a released lease",
+      /** Without its writer the checkout cannot be held for the comparison. */
+      function refuseReleasedLease() {
+        return Effect.gen(
+          /** Release the lease, deliver and verify the target and the retained files. */
+          function* deliverAfterRelease() {
+            const { project, base, verified } = context;
+
+            yield* release(project, verified.lease);
+
+            const failure = yield* Effect.flip(deliver());
+
+            expectDeliveryFailure(failure._tag, "DeliveryUnavailable");
+
+            expectRefRevision(yield* read("rev-parse", "delivery"), base);
+
+            expectWorkingFile(readLeased("source"), "verified");
+
+            yield* intact;
+          },
+        );
       },
     );
   },

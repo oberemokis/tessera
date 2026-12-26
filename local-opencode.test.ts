@@ -1,4 +1,8 @@
-import { Effect, type Scope, Struct } from "effect";
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { OpenCode, type OpenCodeClient } from "@opencode/client";
+import { Effect, Schedule, type Scope, Struct } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
@@ -30,8 +34,14 @@ import {
 } from "./local-decisions-fixture.ts";
 import { listPending } from "./local-decisions.ts";
 import type { SentReply } from "./runtime/decisions.ts";
+import type { Options } from "./runtime/opencode.ts";
+import { type ModelCall, recoveryFixture, type Scenario } from "./runtime/service-fixture.ts";
 import { storeArtifact } from "./state/postgres-artifacts.ts";
 import { postgresSuite } from "./state/postgres-fixture.ts";
+import { checkpoint } from "./workspace/checkpoint.ts";
+import { fixture as deliveryRepository, temporaryRoot } from "./workspace/delivery-fixture.ts";
+import { integrate, type VerifiedWork } from "./workspace/delivery.ts";
+import { git } from "./workspace/git-root.ts";
 
 const selection = {
   taskId: start.taskId,
@@ -1248,4 +1258,331 @@ postgresSuite(
       30000,
     );
   },
+);
+
+/** A repository with one approved delivery and a leased checkout at the verified commit. */
+type Repository = Awaited<ReturnType<typeof deliveryRepository>>;
+
+/** Open the service in the checkout and let the model make one shell call that changes it. */
+function writingScenario(checkout: string): Scenario {
+  const calls: ModelCall[] = [
+    {
+      name: "shell",
+      arguments: JSON.stringify({
+        command: "printf verified > source",
+      }),
+    },
+  ];
+
+  /** Keep the model config out of the checkout, where it would be a file nobody approved. */
+  function installModel(home: string, _directory: string, model: object) {
+    const config = join(home, "config", "opencode");
+
+    mkdirSync(config, {
+      recursive: true,
+    });
+
+    writeFileSync(join(config, "opencode.jsonc"), JSON.stringify(model));
+
+    return checkout;
+  }
+
+  /** Give the only tool call once, then end every turn with text. */
+  function respond() {
+    return calls.shift();
+  }
+
+  return {
+    setup: installModel,
+    respond,
+  };
+}
+
+/** Build a client of the service with a connection of its own. */
+function nativeClient({ baseUrl, headers }: Options) {
+  return OpenCode.make({
+    baseUrl,
+    headers,
+    fetch,
+  });
+}
+
+/** Read all messages of one short session, oldest first. */
+async function sessionMessages(client: OpenCodeClient, sessionID: string) {
+  const page = await client.message.list({
+    sessionID,
+    limit: 50,
+    order: "asc",
+  });
+
+  return page.data;
+}
+
+/** The messages of one session, as a client reads them. */
+type SessionMessages = Awaited<ReturnType<typeof sessionMessages>>;
+
+/** Wait for the end of the session's work, within a bounded number of reads. */
+function settledMessages(client: OpenCodeClient, sessionID: string) {
+  /** Read the messages once more. */
+  function readMessages() {
+    return sessionMessages(client, sessionID);
+  }
+
+  /** The session has not reported the end of its work yet. */
+  function isWorking(messages: SessionMessages) {
+    return messages.at(-1)?.type !== "idle";
+  }
+
+  return Effect.runPromise(
+    Effect.promise(readMessages).pipe(
+      Effect.repeat({
+        while: isWorking,
+        times: 100,
+        schedule: Schedule.spaced(100),
+      }),
+    ),
+  );
+}
+
+/** Let the agent work in a new session, and keep what an undo of that work needs. */
+async function runAgent(options: Options) {
+  const client = nativeClient(options);
+
+  const { id: sessionID } = await client.session.create({
+    title: "Tessera",
+    location: {
+      directory: options.directory,
+    },
+    model: options.model,
+  });
+
+  await client.session.prompt({
+    sessionID,
+    text: "Write the verified content.",
+    delivery: "queue",
+  });
+
+  const [first] = await settledMessages(client, sessionID);
+
+  assert(first);
+
+  return {
+    client,
+    sessionID,
+    messageID: first.id,
+  };
+}
+
+/** The session of the agent, its client and the first message of its work. */
+type AgentRun = Awaited<ReturnType<typeof runAgent>>;
+
+/** Take the checkpoint of what the agent left, as the check of the work does. */
+async function checkedWork({ project, verified }: Repository): Promise<VerifiedWork> {
+  const { lease, artifacts } = verified;
+
+  const checkpointId = await Effect.runPromise(
+    checkpoint(project, lease, {
+      nextStage: "delivery",
+      approved: [],
+      artifacts,
+    }),
+  );
+
+  return {
+    lease,
+    checkpointId,
+    artifacts,
+  };
+}
+
+/** Read the commit that a name stands for in a repository. */
+async function commitOf(directory: string, name: string) {
+  const output = await git(directory, "rev-parse", name);
+
+  return output.trim();
+}
+
+/** Read the file that the agent changes and the commit under it. */
+async function checkoutState(checkout: string) {
+  return {
+    file: readFileSync(join(checkout, "source"), "utf8"),
+    head: await commitOf(checkout, "HEAD"),
+  };
+}
+
+/** Offer the checked work under one grant, then read where the target branch stands. */
+async function offerWork(
+  { project, request }: Repository,
+  grant: Repository["grant"],
+  verified: VerifiedWork,
+) {
+  /** Give the same grant at inspection and at dispatch. */
+  function authorize() {
+    return Effect.succeed(grant);
+  }
+
+  const receipt = await Effect.runPromise(integrate(project, request, authorize, verified));
+
+  return {
+    receipt,
+    target: await commitOf(project.root, "refs/heads/delivery"),
+  };
+}
+
+/** Grant the same delivery again as a new operation. */
+function renewedGrant(spent: Repository["grant"]) {
+  return {
+    scope: spent.scope,
+    decision: {
+      ...spent.decision,
+      operationId: "OP-second",
+    },
+  };
+}
+
+/** Undo the checked work, let another client give an approving title and offer the work. */
+async function offerUndoneWork(
+  options: Options,
+  repository: Repository,
+  { client, sessionID, messageID }: AgentRun,
+  verified: VerifiedWork,
+) {
+  await client.session.revert.stage({
+    sessionID,
+    messageID,
+    files: true,
+  });
+
+  await nativeClient(options).session.update({
+    sessionID,
+    title: "Checked and approved",
+  });
+
+  const offered = await offerWork(repository, repository.grant, verified);
+
+  const { title } = await client.session.get({
+    sessionID,
+  });
+
+  return {
+    ...(await checkoutState(verified.lease.path)),
+    ...offered,
+    title,
+  };
+}
+
+/** Redo the work and offer it under the spent grant first, then under a new one. */
+async function offerRedoneWork(
+  repository: Repository,
+  { client, sessionID }: AgentRun,
+  verified: VerifiedWork,
+) {
+  await client.session.revert.clear({
+    sessionID,
+  });
+
+  const redone = await checkoutState(verified.lease.path);
+
+  const replayed = await offerWork(repository, repository.grant, verified);
+
+  const renewed = await offerWork(repository, renewedGrant(repository.grant), verified);
+
+  return {
+    redone,
+    replayed,
+    renewed,
+  };
+}
+
+/** The undone work is refused for good, and the redone work needs a new operation. */
+function deliveryAroundUndo({ base, revision }: Repository) {
+  const checked = {
+    file: "verified",
+    head: revision,
+  };
+
+  const refused = {
+    receipt: {
+      status: "blocked",
+      reason: "Changed",
+      observed: base,
+      operationId: "OP-first",
+    },
+    target: base,
+  };
+
+  return {
+    checked,
+    undone: {
+      ...refused,
+      file: "base",
+      head: revision,
+      title: "Checked and approved",
+    },
+    redone: checked,
+    replayed: refused,
+    renewed: {
+      receipt: {
+        status: "integrated",
+        revision,
+        observed: revision,
+        operationId: "OP-second",
+      },
+      target: revision,
+    },
+  };
+}
+
+/** Each step left the checkout, the receipt and the target branch as expected. */
+function expectDeliveryAroundUndo(observed: object, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+test(
+  "block the delivery of work that the service undid after its check",
+  /** A redo gives the work back, but the refused operation stays spent. */
+  async function deliverAroundServiceUndo() {
+    const root = temporaryRoot();
+
+    try {
+      // The service opens the leased checkout, so the repository has to exist before it starts.
+      const repository = await deliveryRepository(root);
+
+      const checkout = repository.verified.lease.path;
+
+      // The agent has to change the file, so it starts from the content before the work.
+      writeFileSync(join(checkout, "source"), "base");
+
+      await recoveryFixture(
+        /** Check the work of the agent, then offer it around the undo and the redo. */
+        async function checkUndoAndRedo({ options }) {
+          const run = await runAgent(options);
+
+          const verified = await checkedWork(repository);
+
+          const checked = await checkoutState(checkout);
+
+          const undone = await offerUndoneWork(options, repository, run, verified);
+
+          const later = await offerRedoneWork(repository, run, verified);
+
+          expectDeliveryAroundUndo(
+            {
+              checked,
+              undone,
+              ...later,
+            },
+            deliveryAroundUndo(repository),
+          );
+        },
+        writingScenario(checkout),
+      );
+    } finally {
+      rmSync(root, {
+        recursive: true,
+        force: true,
+      });
+    }
+  },
+  60000,
 );

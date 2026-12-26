@@ -13,7 +13,7 @@ import { beforeEach, afterEach, expect, it } from "vitest";
 import { allocate, release, renew } from "./allocation.ts";
 import { registerProject } from "./roots.ts";
 import { git } from "./git-root.ts";
-import { checkpoint, compareCandidate, restore, dispose } from "./checkpoint.ts";
+import { checkpoint, compareCandidate, restore, dispose, whileCandidate } from "./checkpoint.ts";
 
 let root: string;
 let parent: string;
@@ -441,3 +441,138 @@ it(
 function expectStagingChangesIndex(observed: string, expected: string) {
   expect(observed).not.toBe(expected);
 }
+
+const guardedCandidates = [
+  {
+    title: "runs the operation once for the checked content and returns its result",
+    file: "source",
+    content: "base",
+    revision: undefined,
+    outcome: {
+      matches: true,
+      result: "delivered",
+    },
+    runs: 1,
+  },
+  {
+    title: "names a changed file and never runs the operation",
+    file: "source",
+    content: "edited",
+    revision: undefined,
+    outcome: {
+      matches: false,
+      changed: ["source"],
+    },
+    runs: 0,
+  },
+  {
+    title: "never runs the operation beside a file that no checkpoint can hold",
+    file: "added",
+    content: "unapproved",
+    revision: undefined,
+    outcome: {
+      matches: false,
+      changed: [],
+    },
+    runs: 0,
+  },
+  {
+    title: "never runs the operation for a revision other than the saved HEAD",
+    file: "source",
+    content: "base",
+    revision: "f".repeat(40),
+    outcome: {
+      matches: false,
+      changed: [],
+    },
+    runs: 0,
+  },
+];
+
+for (const candidate of guardedCandidates) {
+  it(
+    candidate.title,
+    slow,
+    /** The operation runs only for the saved content at the saved HEAD. */
+    async function guardOperationByContent() {
+      const { project, lease } = await managedFixture();
+
+      const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
+      writeFileSync(join(lease.path, candidate.file), candidate.content);
+
+      let runs = 0;
+
+      /** Count the run and return a value that the caller must receive. */
+      async function deliverCandidate() {
+        runs += 1;
+
+        return "delivered";
+      }
+
+      const outcome = await Effect.runPromise(
+        whileCandidate(
+          project,
+          lease,
+          saved,
+          inputs.artifacts,
+          candidate.revision ?? lease.request.base,
+          deliverCandidate,
+        ),
+      );
+
+      expectGuardedOutcome(outcome, candidate.outcome);
+
+      expectOperationRuns(runs, candidate.runs);
+    },
+  );
+}
+
+/** The caller receives either the operation's result or the changed paths, never both. */
+function expectGuardedOutcome(observed: unknown, expected: object) {
+  expect(observed).toEqual(expected);
+}
+
+/** The guarded operation ran the required number of times. */
+function expectOperationRuns(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+it(
+  "holds the lease lock while the operation runs",
+  slow,
+  /** Neither renewal nor release can pass between the comparison and the end of the operation. */
+  async function holdLeaseThroughOperation() {
+    const { project, lease } = await managedFixture();
+
+    const saved = await Effect.runPromise(checkpoint(project, lease, inputs));
+
+    /** Try to change the lease from inside the operation and report both refusals. */
+    async function changeLeaseDuringOperation() {
+      const renewal = await Effect.runPromise(Effect.flip(renew(project, lease)));
+
+      const releasing = await Effect.runPromise(Effect.flip(release(project, lease)));
+
+      return [renewal._tag, releasing._tag];
+    }
+
+    const outcome = await Effect.runPromise(
+      whileCandidate(
+        project,
+        lease,
+        saved,
+        inputs.artifacts,
+        lease.request.base,
+        changeLeaseDuringOperation,
+      ),
+    );
+
+    expectGuardedOutcome(outcome, {
+      matches: true,
+      result: ["LeaseConflict", "LeaseConflict"],
+    });
+
+    // The lock ends with the operation, so the unchanged writer can release afterwards.
+    await Effect.runPromise(release(project, lease));
+  },
+);

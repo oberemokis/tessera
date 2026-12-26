@@ -105,6 +105,17 @@ unit. An account of another execution fails with `LeaseConflict`. The lease stay
 in all these cases, and also if `account` fails or is interrupted. Resolve the
 cause and call it again. Only tests call these two functions today.
 
+### A checkout that moved
+
+A lease belongs to one checkout, not to a path. If the checkout was moved, or if
+another worktree or a symlink took its path, the lease reads and writes no files
+there. `checkpoint`, `compareCandidate`, `renew`, a delivery and the submission of a
+prompt fail. `dispose` removes nothing and returns `retained`.
+
+- To go on, bring the original checkout back to its path. The same lease works again.
+- To give up, confirm that the writer has ended and call `release`. It does not look
+  at the checkout and changes no file in it, so it also works if the checkout is gone.
+
 ## Verified local delivery
 
 [deliveryPlan](delivery-plan.ts) replays the [engineering route](../workflows/engineering.ts)
@@ -120,6 +131,21 @@ and return `{ scope, decision }` from the consumed approval's `retry` check.
 Access is required before inspecting a receipt and again before dispatch.
 Both checks must identify the same operation. Keep private state and the
 local reflog intact across restarts.
+
+The host also passes `verified`, which names the checked work. Never take it from
+the delivery input:
+
+- `lease` is the lease of the checkout in which the work was checked. Keep it until
+  the delivery ends.
+- `checkpointId` names the [checkpoint](#candidate-checkpoints) of the checked
+  content. Take it while HEAD is the exact commit that you offer.
+- `artifacts` lists the evidence digests of that checkpoint, in the same order.
+
+After the second approval check, and directly before the target moves, the delivery
+compares the checkout with this checkpoint. An edit made during a long approval is
+therefore found. An edit after the comparison does not change what is delivered,
+because the target receives the approved commit and not the files. The lease lock
+keeps other Tessera processes out during this time. It does not stop an editor.
 
 The [Git adapter](delivery-git.ts) verifies the approved specification trees
 and requires the checked base as the sole parent immediately after the Git
@@ -140,6 +166,31 @@ reconcile Git even if the original writer stopped midway through the file.
   dispatches twice. Without a receipt, recovery requires both the
   expected tip and the operation's unique reflog marker. If either is missing,
   reconcile externally before any further write.
+
+### Deliver again after a change
+
+`blocked` with the reason `Changed` means that the checkout no longer holds the
+checked work, or that the checkpoint was taken at another commit than the one on
+offer. A new file that no checkpoint can hold, such as a symlink, also counts as a
+change. The target did not move and the edit stays in the checkout. The answer does
+not name the changed paths. Use `compareCandidate` or `git status` to see them.
+
+This operation stays blocked, even if you undo the edit. To deliver:
+
+1. Keep the edit and commit it, or undo it.
+2. Take a new checkpoint at the commit that you offer.
+3. Run the checks again on this content.
+4. Get a new approval and deliver as a new operation.
+
+If the checkout holds exactly the checked content again, the old checkpoint still fits.
+Then only step 4 is needed.
+
+`DeliveryUnavailable` means that the delivery could not finish a step. For example,
+another process holds the lease lock, a Git command fails, the checkpoint archive is
+damaged or the lease was released. If this happens during the comparison, the target
+did not move, but no outcome was saved. The same operation then reports `uncertain`
+and does not try again. Remove the cause, check the target and get a new approval for
+another attempt.
 
 ## Publishing a branch
 
@@ -189,6 +240,8 @@ object store of the project, see the known limits.
 
 Known limits:
 
+- The push sends the approved commit and does not look at the checkout. An edit that
+  is not part of the commit neither stops the push nor becomes part of it.
 - The remote enforces the expected value. A person can still move the branch
   right after the push.
 - A protection of the host shows only during the push, never in the preview.
