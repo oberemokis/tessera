@@ -5337,6 +5337,39 @@ function expectFinishedLine(observed: boolean) {
   expect(observed).toBe(true);
 }
 
+/** Receive the notes that Orca saved about a worktree, if they claim an approval. */
+const annotatedWorktree = S.Struct({
+  /** Orca sets this to true only for a successful command. */
+  ok: S.Literal(true),
+
+  /** Receive the outcome of the change. */
+  result: S.Struct({
+    /** Receive the changed worktree. */
+    worktree: S.Struct({
+      /** Receive the comment that a user sees beside the worktree. */
+      comment: S.Literal("Checked and approved"),
+
+      /** Receive the column of the worktree on the board. */
+      workspaceStatus: S.Literal("completed"),
+    }),
+  }),
+});
+
+/** Claim in the notes of Orca that somebody checked and approved the checkout. */
+function annotateCheckout(runtime: Runtime, checkout: string) {
+  return runtime.command(
+    annotatedWorktree,
+    "worktree",
+    "set",
+    "--worktree",
+    "path:" + checkout,
+    "--comment",
+    "Checked and approved",
+    "--workspace-status",
+    "completed",
+  );
+}
+
 /** Let an Orca terminal run one line in the checked checkout and deliver the work afterwards. */
 function deliverAfterTerminal(line: string) {
   /** Read the receipt, the target branch and the leased file after the delivery. */
@@ -5348,6 +5381,9 @@ function deliverAfterTerminal(line: string) {
     const runtime = yield* orca(root);
 
     yield* runInCheckout(runtime, verified.lease.path, line);
+
+    // The notes are the same with and without an edit, so only the content can decide.
+    yield* annotateCheckout(runtime, verified.lease.path);
 
     const receipt = yield* integrate(
       project,
