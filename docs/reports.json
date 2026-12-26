@@ -2256,5 +2256,42 @@
         }
       }
     }
+  },
+  "F-12": {
+    "01": {
+      "title": "Protect active runs from native session and worktree changes",
+      "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+      "context": "Checked on 2026-12-26 with PostgreSQL 18.7, Bun 1.5.0, OpenCode 2.5.1 and Orca 1.4.310 on macOS. The full check of 2b0674a passed 6974 tests, 1919 of them on PostgreSQL, with 54 platform tests skipped. The live file of Orca passed 27 cases on the same code; its two cases with Claude Code were skipped, because they need a logged-in account. The named revision adds only a comment and a status of Orca to two of these live cases, which passed again. The live cases used a separate Orca with a temporary profile and a stand-in agent, and a real OpenCode service with a scripted model. Repositories, sessions and automations were temporary and synthetic, and no account was used. No independent review was held: by a decision of the owner on 2026-12-25 open findings do not block a finished function. Limits: the comparison before a delivery covers the delivery of `workspace/`; `orchestration/publication.ts` pushes the approved commit and does not look at the checkout. The lease lock keeps other processes of Tessera out, not an editor, and an edit after the comparison does not change the delivered commit. A release does not look at the tree and changes no file, so the holder can give up the lease of a tree that is gone. A session that was compacted before Tessera saw the end of its work has an unknown outcome. Of two runs for one checkout the one without the lease stays in its allocation and cannot be retried. The Claude Code adapter was not changed. Windows and Linux were not run.",
+      "criteria": {
+        "F-12:AC-01": {
+          "result": "pass",
+          "observations": "In a real Orca the pane of an enrolled worker was closed and a new terminal with the same title opened in the same worktree. A second worker finished the task with success. Its enrollment was refused and its report counted as work of nobody. The attempt ended as failed, and only after Orca had reported the process of the enrolled worker as exited. A worker that kept its pane was accepted. With a real OpenCode service a fork that copied the title and metadata of the session, a new session with the same name and metadata, a prompt of another client queued behind the own one, a later foreign success and a compacted history proved no outcome. The clean reconnect found the original session and its result, and the provider saw one prompt of Tessera."
+        },
+        "F-12:AC-02": {
+          "result": "pass",
+          "observations": "A real schedule of Orca with session reuse ran every minute beside a leased checkout. While its precheck failed, Orca skipped the run and started no agent. Once the precheck passed, it started one agent, and the next run was skipped because the session was busy. The runs, executions, work, submissions, operations and leases of Tessera were the same before and after. A foreign prompt with the same text that arrived at the command boundary left one prompt of Tessera and an unknown outcome. OpenCode 2.5.1 has no automation interface; the competing trigger was injected at the command boundary instead. A checkout hook of the repository left no marker when Tessera created the worktree, and a plain Git command left one."
+        },
+        "F-12:AC-03": {
+          "result": "pass",
+          "observations": "Two clients of one actor, one of them in the place of a scheduled invocation, sent the same start at the same time and got the same ticket: one execution and one receipt. After a lost response the repetition stored nothing more, and the run ended with one dispatch. The same request with another task, profile or checkout was refused, and the saved run still finished. Of two triggers for one checkout only one got the lease; after its end the path was free again."
+        },
+        "F-12:AC-04": {
+          "result": "pass",
+          "observations": "A real OpenCode service undid the work of its agent after the check, and another client gave the session the title Checked and approved. The delivery was blocked with the reason Changed. After a redo the checkout held exactly the checked content again: the spent approval stayed blocked, and a new one delivered the work with the same checkpoint. An edit from a terminal of a real Orca blocked the delivery in the same way, and a terminal that only read the file did not. In both cases the worktree carried the comment Checked and approved and the status completed in Orca, so these notes decided nothing. A diff annotation was not created, because Tessera reads none. A new file at an unchanged HEAD also counted as a change. In each blocked case the target stayed and the edit stayed in the checkout. After an edit a new checkpoint and a new approval were needed."
+        },
+        "F-12:AC-05": {
+          "result": "pass",
+          "observations": "A checkout that was moved, replaced or relinked refused the write and the checkpoint before any file was touched, and the other tree stayed as it was. With the original tree back the same lease worked again. A session of another directory was refused by both adapters."
+        },
+        "F-12:AC-06": {
+          "result": "pass",
+          "observations": "After a simulated loss of the pane, a simulated hibernation and with a pending writer the lease and all files stayed. In a real Orca the lease also stayed after the pane was closed, until Orca reported the exit of the process. Only the proven end released the lease, once. The external tree and unrelated files stayed as they were."
+        },
+        "F-12:AC-07": {
+          "result": "pass",
+          "observations": "One rule decides about equal facts of OpenCode and Orca: reconnect, replacement and uncertain exit in every order gave the same decision about attachment, candidate and release. Another adapter, operation, session, checkout or directory was refused, and neither an identifier of a host nor a changed default moved the lease. Both adapters ask this rule before they use a session or a worker. Orca reports no operation of Tessera, so there the ID of the enrolled dispatch is the identity, and the operation and the checkout come from the enrollment itself. No adapter compares the candidate; the delivery does."
+        }
+      }
+    }
   }
 }

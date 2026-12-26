@@ -6990,13 +6990,25 @@
         "docs/specs/workspaces.json",
         "docs/specs/progress.json",
         "api/README.md",
-        "state/restore.ts",
-        "runtime/history.ts",
-        "workspace/allocation.ts",
         "workspace/checkpoint.ts",
-        "state/restore.test.ts",
         "workspace/checkpoint.test.ts",
         "local-orca.test.ts",
+        "guided.test.ts",
+        "local-opencode.test.ts",
+        "runtime/opencode.test.ts",
+        "runtime/opencode.ts",
+        "runtime/orca-work.test.ts",
+        "runtime/orca-work.ts",
+        "runtime/recovery.test.ts",
+        "runtime/recovery.ts",
+        "scripts/test-report.ts",
+        "workspace/README.md",
+        "workspace/allocation.test.ts",
+        "workspace/delivery-approval.test.ts",
+        "workspace/delivery-fixture.ts",
+        "workspace/delivery-log.ts",
+        "workspace/delivery.test.ts",
+        "workspace/delivery.ts",
         "docs/reports.json#/F-12"
       ],
       "acceptance": [
@@ -7089,7 +7101,59 @@
         "docs/specs/workspaces.json#/verification/5",
         "docs/specs/progress.json#/verification/7"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "F-12:AC-01",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Close the pane of a real Orca worker, open a terminal with the same title, let a second worker succeed, and observe the first one; reconnect, fork, copy, compact and prompt a real OpenCode session from another client.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-02",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Run a real Orca schedule with session reuse and a precheck that first fails and then passes beside a leased checkout, compare all records of Tessera, inject a foreign prompt at the command boundary, and create a worktree in a repository with a checkout hook.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-03",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Send one start from two clients at the same time, lose a response and repeat it, change the task, the profile and the checkout under the same request, and let two runs compete for one checkout.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-04",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Undo and redo the work of a real OpenCode session, edit the checkout from a real Orca terminal and add a file after the check, then deliver with the spent and with a new approval.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-05",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Move, replace and relink a leased worktree, try to write and to take a checkpoint, return the original tree and resume the same lease.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-06",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Lose the pane, hibernate and keep a writer pending in a managed and an external checkout, then prove the end, release once and compare all files.",
+          "artifact": "docs/reports.json#/F-12/01"
+        },
+        {
+          "acceptance_id": "F-12:AC-07",
+          "revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
+          "result": "pass",
+          "check": "Replay equal facts of OpenCode and Orca in every order against one saved binding, then change one identity at a time and the default adapter.",
+          "artifact": "docs/reports.json#/F-12/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/F-12/01",
+      "verified_revision": "7d748029fb2366e94b249b367cfd222a9d933a4f",
       "scope": "proposal",
       "area": "F"
     },
