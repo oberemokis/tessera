@@ -2388,5 +2388,54 @@
         }
       }
     }
+  },
+  "G-22": {
+    "01": {
+      "title": "Prove the workflow file and the target that a required run tested",
+      "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+      "context": "Checked on 2026-12-26 with Bun 1.5.0 on macOS against the controlled API and storage servers of the tests. The full check with PostgreSQL ran on this change before one last expectation of a test followed the new limit for discussions: 7195 cases passed and one failed, and the corrected file passed afterwards with all of its 131 cases. Five open and closed changes of public repositories on github.com were read with the read-only token of the owner, 30 to 36 requests and 19 to 23 seconds each, with every list complete. Checks of two changes whose workflow file differed from the present target were inconclusive with workflowDiffers, and checks of two changes with the same file passed with the caveat for an unknown commit. The fifth change came from a fork and had no green check with a run. No independent review was held: by decision of the owner of 2026-12-25 a finished function is published without waiting for another review. Limits: the merge that a finished run tested can be gone, so equal files at the head, the present target tip and the present merge do not prove its file if the target changed the file and restored it. Any other change with the same head that was open at the same time blocks a run, also a backport. Without the read that confirms the identity, for example after a rate limit, a record holds no item at all. An altered record can renew a wait, although each step stays limited. The random digest key makes an entry with a hidden text look edited after a restart. The origin of a pull_request run is not judged for a revision. Scripts, local actions and reusable workflows are not compared. The limit of 40 seconds for one list of discussions was reached on a test clock only, not on the real host. Windows and Linux were not run here.",
+      "criteria": {
+        "G-22:AC-01": {
+          "result": "pass",
+          "observations": "A record held the blob of the required workflow file at the head and at the present target tip. Another blob, or no file at one of them, gave the reason workflowDiffers with the citation of the check and no pass. An up-to-date head with the same file at the head, the tip and the prepared merge passed without the caveat for an unverified workflow."
+        },
+        "G-22:AC-02": {
+          "result": "pass",
+          "observations": "A failed read at the head, the tip or the merge, a rate limit, a call limit, a directory of 1000 entries and a target that moved each kept the caveat or gave no pass. An unread file was never treated as equal."
+        },
+        "G-22:AC-03": {
+          "result": "pass",
+          "observations": "The largest number of long reviews and comments was read after the files, checks, statuses, runs and jobs, which stayed complete. One text held at most 16 KiB and all of them 256 KiB, no item disappeared, and a cut lowered the coverage of its own section only. A credential on the border of a cut left no part behind."
+        },
+        "G-22:AC-04": {
+          "result": "pass",
+          "observations": "A stored wait with a deadline or a next poll far beyond the longest wait ended within that limit, counted from the start of the step. A withdrawn grant, another project and a changed target were refused before the sleep and after it without a request. The requests of every poll were added up in the stored wait and ended it at the call limit without a pass."
+        },
+        "G-22:AC-05": {
+          "result": "pass",
+          "observations": "A green run from before the last change of the target, one of another branch or repository and one whose head another open change shared gave no pass and named the reason. A run created after the last change of the target passed. A rerun kept its first time of creation and stayed old. Without a complete origin the gate reported runOriginUnknown."
+        },
+        "G-22:AC-06": {
+          "result": "pass",
+          "observations": "With the record and the correct password the digest of a review, a thread comment and a comment could not be reproduced without the key. An edit within the hidden part led to another digest, and an entry without a hidden text kept its present digest."
+        },
+        "G-22:AC-07": {
+          "result": "pass",
+          "observations": "A required status of the shared bot of Actions carried the caveat producerUnproven, also beside another newest status and with the declaration of an exclusive creator. Only a declared account that one producer holds passed without it. The architecture document names which creators prove their producer."
+        },
+        "G-22:AC-08": {
+          "result": "pass",
+          "observations": "A check whose run names no commit carried the caveat for an unknown commit. A successful check of a declared workflow without a run, a policy without checks and a successful check whose job ended otherwise were inconclusive, each with its reason."
+        },
+        "G-22:AC-09": {
+          "result": "pass",
+          "observations": "The record gave the time directly before the last comparison, and logs that took longer did not move it. A head that moved during the logs was not presented as compared. A proxy that appeared while the access was resolved stopped the next request, and the same steps without the proxy sent it."
+        },
+        "G-22:AC-10": {
+          "result": "pass",
+          "observations": "Another target repository or another source repository in the opening, the confirmation of the files, the second look or the last read failed the whole inspection as changed, without a record. A revision failed in the same way when another repository took its path. Without the confirming read the record held no item."
+        }
+      }
+    }
   }
 }

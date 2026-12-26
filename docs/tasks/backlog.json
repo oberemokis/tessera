@@ -10396,17 +10396,28 @@
       "goal": "Prove which workflow file and which target a required run tested, and keep outsiders and altered records from delaying a judgement without a limit or learning a hidden credential.",
       "rationale": "The later stages of GitHub integration wait on this gate. A caveat that every pull request carries is easy to ignore, so the comparison should replace it where the host permits a proof.",
       "outputs": [
-        "runtime/change-inspection.ts",
-        "runtime/change-inspection.test.ts",
-        "runtime/change-inspection-fixture.ts",
-        "runtime/github-changes.ts",
-        "runtime/change-observation.ts",
-        "runtime/change-observation.test.ts",
-        "evaluation/change-gate.ts",
-        "evaluation/change-gate.test.ts",
+        "change-merge.test.ts",
         "docs/architecture.md",
-        "runtime/repository-host.ts",
+        "evaluation/change-gate.test.ts",
+        "evaluation/change-gate.ts",
+        "evaluation/run-origin.ts",
+        "evaluation/workflow-identity.ts",
+        "runtime/change-identity.ts",
+        "runtime/change-inspection-fixture.ts",
+        "runtime/change-inspection.test.ts",
+        "runtime/change-inspection.ts",
+        "runtime/change-observation.test.ts",
+        "runtime/change-observation.ts",
+        "runtime/cited-digest.ts",
+        "runtime/coverage.ts",
+        "runtime/github-changes.ts",
+        "runtime/log-excerpt.test.ts",
         "runtime/repository-evidence.test.ts",
+        "runtime/repository-host.ts",
+        "runtime/run-origin.ts",
+        "runtime/text-limits.test.ts",
+        "runtime/text-limits.ts",
+        "runtime/workflow-files.ts",
         "docs/reports.json#/G-22"
       ],
       "acceptance": [
@@ -10516,7 +10527,80 @@
         "docs/specs/tools.json#/verification/4",
         "docs/specs/mcp.json#/verification/0"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-22:AC-01",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Serve different and equal workflow files at the head, the target tip and the prepared merge, and compare reasons and caveats.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-02",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Fail, limit and move each read of a workflow file, then compare the coverage and the decision.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-03",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Serve the largest lists of long discussions, read the order of the requests, and compare the size and the coverage of every section.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-04",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Continue stored waits with far times on a test clock, change the access before and during the sleep, and count the requests of all polls.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-05",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Retarget a change after a run, repeat the old run, add changes with the same head, and offer runs of other branches and repositories.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-06",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Recompute the digests from the record with the correct password, edit the hidden part, and compare entries without a hidden text.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-07",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Judge statuses of shared, undeclared and declared accounts, alone and beside others.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-08",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Judge the four contradictory records and the same records without the contradiction.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-09",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Move the head while a log is read, and set a proxy while the access is resolved, each beside the same case without the change.",
+          "artifact": "docs/reports.json#/G-22/01"
+        },
+        {
+          "acceptance_id": "G-22:AC-10",
+          "revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
+          "result": "pass",
+          "check": "Change the repository behind the path before every read of a change and of a revision, and compare with an unchanged one.",
+          "artifact": "docs/reports.json#/G-22/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-22/01",
+      "verified_revision": "563d1adebcc66496b6e16ff36e4a33fd7c58a496",
       "scope": "proposal",
       "area": "G"
     },
