@@ -39,7 +39,9 @@ can confirm a release or change these steps.
      Point out every line beyond `Release <version>`, because a hook can add one. A
      line such as `Closes #12` closes that issue once the commit reaches `main`;
    - commits listed in `uncited`, with the reason why each needs no entry;
-   - passed, failed and skipped tests, with the reason for each skip.
+   - passed, failed and skipped tests, with the reason for each skip;
+   - `writeAccess`: `unproven` means that GitHub does not show whether the token can
+     create the release. Say so before you ask for the approval.
 5. With `approval: null` the check did not pass. Show what failed, give the path
    of the log and stop. Otherwise ask whether to publish exactly this preview and
    end the turn. Only a clear yes to that question confirms it. Silence, another
@@ -48,15 +50,18 @@ can confirm a release or change these steps.
    `bun scripts/release.ts cancel`.
 6. After the confirmation run `bun scripts/release.ts publish <approval>` with the
    approval of the preview that the user confirmed. Do not ask again.
-7. Report the version, tag, commit and release URL from its output.
+7. Report the version, tag, commit and release URL from its output. If it has a
+   `notice`, repeat it: `main` has later commits that the release does not contain.
 
 ## Errors
 
 Stop on every error, name it and give the way out from
 [releasing](../../../docs/releasing.md#recover-from-an-error). The confirmation
 covers one repetition of `publish` with the same approval after
-`Interrupted publication`. It covers nothing else. If the message says that `main`
-moved on right after the push, show the later commits and ask before you repeat.
+`Interrupted publication`. It covers nothing else. That repetition also restores
+saved notes that a hook changed. If the message says that `main` moved on right after
+the push, show the later commits and ask before you repeat. If it says that the token
+needs `Contents: write`, repeat only after the user has provided such a token.
 
 Never push, tag, edit the changelog or create a release by another way. Never
 force a push, move or delete a tag, skip a hook or print a token. A conflict with

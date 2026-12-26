@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { launchArguments } from "../launch.ts";
 import { decide, propose } from "./release-version.ts";
-import { cancel, prepare, preview, publish } from "./release.ts";
+import { approvalDigest, cancel, prepare, preview, publish } from "./release.ts";
 
 const command = fileURLToPath(new URL("release.ts", import.meta.url));
 
@@ -143,6 +143,9 @@ type Call = {
 
   /** Request body, empty for a read. */
   body: string;
+
+  /** Value of the authorization header, empty without one. */
+  authorization: string;
 };
 
 /** Status and JSON content of one answer. */
@@ -180,6 +183,8 @@ type GitHub = {
     | "works"
     /** Create nothing and answer with an error. */
     | "fails"
+    /** Create nothing and answer that the token may not do this. */
+    | "forbidden"
     /** Create the release and still answer with an error. */
     | "loses-reply";
 
@@ -498,6 +503,15 @@ function createRelease(github: GitHub, body: string): Reply {
     };
   }
 
+  if (github.creation === "forbidden") {
+    return {
+      status: 403,
+      content: {
+        message: "Resource not accessible by personal access token",
+      },
+    };
+  }
+
   const fields = JSON.parse(body);
 
   if (github.releases.some(releaseOf(fields.tag_name))) {
@@ -648,6 +662,7 @@ async function readCall(request: IncomingMessage): Promise<Call> {
     path: url.pathname,
     page: Number(url.searchParams.get("page") ?? "1"),
     body: await text(request),
+    authorization: request.headers.authorization ?? "",
   };
 }
 
@@ -1329,7 +1344,9 @@ function expectPreview(shown: Shown, fixture: Fixture, decision: ReturnType<type
       tag: "Release 0.1.1\n",
     },
     changelog: expect.any(String),
+    entry: `## 0.1.1 - 2026-12-22\n\n${expectedSections(fixture.commits)}\n`,
     notes: notesOf(expectedSections(fixture.commits), "0.1.0", "0.1.1"),
+    writeAccess: "unproven",
     uncited: [
       {
         commit: fixture.commits.notes,
@@ -2540,7 +2557,11 @@ test(
       approval,
       version: "0.1.1",
       tag: "v0.1.1",
-      preview: shown,
+      // The saved preview says nothing about the token, which can be another one by now.
+      preview: {
+        ...shown,
+        writeAccess: undefined,
+      },
     });
 
     await expectRefusal(preview(directory, request, options), "Unfinished release");
@@ -2678,9 +2699,197 @@ test.each(partialRemotes)(
 
     const main = disturb(fixture, shown);
 
-    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+    expectSame(await publishApproved(fixture, approval), resultWithMain(shown, main));
 
     expectSame(remoteRelease(fixture), publishedAs(shown, main));
+  },
+);
+
+/** Describe the result of publishing while main is at a commit, which may be a later one. */
+function resultWithMain(shown: Shown, main: string) {
+  const hasLaterCommits = main !== shown.commit;
+  if (!hasLaterCommits) {
+    return resultOf(shown);
+  }
+
+  const state = `main at GitHub has later commits and is at ${main}`;
+
+  return {
+    ...resultOf(shown),
+    notice: `${state}. The release contains ${shown.commit}`,
+  };
+}
+
+/** Text that a hook puts in place of the saved notes. */
+const otherNotes = "Other notes.\n";
+
+/** What a refusal says while the saved notes are not the approved ones. */
+const changedNotes =
+  "The saved notes.md differs from the approved notes, and publishing again restores it";
+
+/** Name the saved notes, which lie beside the clone of the saved preview. */
+function savedNotes({ options }: Fixture) {
+  return join(dirname(savedClone(options.state)), "notes.md");
+}
+
+/** Add a pre-push hook that puts other text into the saved notes. */
+function installNotesPushHook(fixture: Base) {
+  // The hook runs in the clone, one level below the saved notes.
+  writePushHook(fixture, ["set -e", "echo 'Other notes.' > ../notes.md"]);
+}
+
+test(
+  "publish names notes.md that a hook replaced, and the same approval restores it",
+  /** The GitHub Release gets the approved notes although the saved file held other text. */
+  async function restoreEditedNotes() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const notes = savedNotes(fixture);
+
+    installNotesPushHook(fixture);
+
+    fixture.github.creation = "fails";
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    await expectRefusal(attempt, "Publish the same approval again");
+
+    await expectRefusal(attempt, changedNotes);
+
+    // Without the change of the file the case would prove nothing.
+    expectSame(readFileSync(notes, "utf8"), otherNotes);
+
+    fixture.github.creation = "works";
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(readFileSync(notes, "utf8"), shown.notes);
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+test(
+  "a failed creation with unchanged notes does not blame notes.md",
+  /** The control for the refusal above, without the hook that changes the file. */
+  async function keepSilentAboutNotes() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    fixture.github.creation = "fails";
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    await expect(attempt).rejects.not.toThrow("notes.md");
+  },
+);
+
+test(
+  "a retry after later commits says where main is and which commit was released",
+  /** The result and its repetition tell that main moved on beyond the release. */
+  async function noticeLaterCommits() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await interrupt(fixture);
+
+    const later = pushAsColleague(fixture);
+
+    const result = await publishApproved(fixture, approval);
+
+    expectSame(result, resultWithMain(shown, later));
+
+    expectSame(await publishApproved(fixture, approval), result);
+  },
+);
+
+test(
+  "a retry with main still at the release commit returns a result without a notice",
+  /** The control for the notice above, without the commit of a colleague. */
+  async function omitNotice() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await interrupt(fixture);
+
+    const result = await publishApproved(fixture, approval);
+
+    expect(result).not.toHaveProperty("notice");
+  },
+);
+
+/** A second token, which the user gets by logging in again. */
+const otherToken = "fixture-other-github-token";
+
+/** Name another token in the environment, as a new login would. */
+function logInAgain() {
+  vi.stubEnv("GITHUB_TOKEN", otherToken);
+
+  vi.stubEnv("GH_TOKEN", otherToken);
+}
+
+/** Read the authorization of the last request to create a release. */
+function creationAuthorization({ github }: Base) {
+  return github.calls.filter(isCreation).at(-1)?.authorization;
+}
+
+/** What a refusal says when the token may push and may not create a release. */
+const missingPermission =
+  'GitHub refused to create the release: the token needs the permission "Contents: write". ' +
+  "Log in with such a token and publish the same approval again";
+
+test(
+  "a refused creation names Contents: write, and another token finishes the approval",
+  /** The preview cannot prove this permission, so the refusal has to say what is missing. */
+  async function finishWithOtherToken() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(shown.writeAccess, "unproven");
+
+    fixture.github.creation = "forbidden";
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    await expectRefusal(attempt, missingPermission);
+
+    expect(creationAuthorization(fixture)).toContain(token);
+
+    logInAgain();
+
+    fixture.github.creation = "works";
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expect(creationAuthorization(fixture)).toContain(otherToken);
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+test(
+  "a creation that fails with status 500 does not blame a token permission",
+  /** The control for the refusal above, with another status of the same request. */
+  async function keepSilentAboutPermission() {
+    const fixture = await releaseFixture();
+
+    const { approval } = await review(fixture);
+
+    fixture.github.creation = "fails";
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, "Interrupted publication of v0.1.1");
+
+    await expect(attempt).rejects.not.toThrow("Contents: write");
   },
 );
 
@@ -3260,34 +3469,157 @@ test(
   },
 );
 
-/** Inherit the hooks directory the way `git -c` hands it on to the programs that it starts. */
+/**
+ * Inherit the hooks directory the way `git -c` hands it on to the programs that it starts.
+ * @returns A function that gives the variable its earlier value back.
+ */
 function inheritHooksDirectory(fixture: Base) {
+  const given = process.env.GIT_CONFIG_PARAMETERS;
+
   const setting = `'core.hookspath'='${globalHooksDirectory(fixture)}'`;
 
   vi.stubEnv("GIT_CONFIG_PARAMETERS", setting);
+
+  /** Restore what the environment held before. */
+  function withdraw() {
+    vi.stubEnv("GIT_CONFIG_PARAMETERS", given);
+  }
+
+  return withdraw;
+}
+
+/**
+ * Name the hooks directory in numbered variables, after the entries that the environment has.
+ * @returns A function that gives the count its earlier value back.
+ */
+function countHooksDirectory(fixture: Base) {
+  const given = process.env.GIT_CONFIG_COUNT;
+
+  const index = Number(given ?? "0");
+
+  vi.stubEnv("GIT_CONFIG_COUNT", String(index + 1));
+
+  vi.stubEnv(`GIT_CONFIG_KEY_${index}`, "core.hooksPath");
+
+  vi.stubEnv(`GIT_CONFIG_VALUE_${index}`, globalHooksDirectory(fixture));
+
+  /** Restore the count, so that Git ignores the added entry. */
+  function withdraw() {
+    vi.stubEnv("GIT_CONFIG_COUNT", given);
+  }
+
+  return withdraw;
+}
+
+/** Require a refusal that names both hooks directories and the variables that can replace one. */
+async function expectHooksRefusal(action: Promise<unknown>, fixture: Base) {
+  const effective = globalHooksDirectory(fixture);
+
+  // The selected directory belongs to a clone in the state directory, whose name is random.
+  const directories = `Git takes hooks from ${effective} instead of ${fixture.options.state}`;
+
+  const advice = "Remove core.hooksPath from GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS";
+
+  await expectRefusal(action, `Missing prerequisite: ${directories}`);
+
+  await expectRefusal(action, `.git/hooks. ${advice}`);
 }
 
 test(
-  "hooks that an inherited `git -c` setting names see no GitHub token",
-  /** Inherited settings outrank numbered ones, so they must not bring the hooks back. */
+  "an inherited `git -c` hooks directory stops the preview and sees no GitHub token",
+  /** The clone is made before the refusal, so its hooks run and must see no token. */
   async function hideTokensFromInheritedHooks() {
     const fixture = await releaseFixture();
 
+    const request = await prepareRequest(fixture);
+
+    // The fixture's own Git commands are done, so every record is the release's.
     const log = installRecordingHooks(fixture);
 
-    // The fixture's own Git commands are done, so every record is still the release's.
     inheritHooksDirectory(fixture);
 
-    const { shown, approval } = await review(fixture);
+    const attempt = preview(fixture.directory, request, fixture.options);
 
-    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+    await expectHooksRefusal(attempt, fixture);
 
     expectSame(distinctRecords(log), [
       "post-checkout unset unset",
-      "pre-commit unset unset",
-      "pre-push unset unset",
       "reference-transaction unset unset",
     ]);
+  },
+);
+
+/** A variable of the environment with which Git takes hooks from another directory. */
+type HooksVariable = {
+  /** Name of the variable, as part of the test title. */
+  variable: string;
+
+  /** Name another hooks directory there and return how to withdraw it. */
+  name: (fixture: Base) => () => void;
+};
+
+const hooksVariables: readonly HooksVariable[] = [
+  {
+    variable: "GIT_CONFIG_COUNT",
+    name: countHooksDirectory,
+  },
+  {
+    variable: "GIT_CONFIG_PARAMETERS",
+    name: inheritHooksDirectory,
+  },
+];
+
+test.each(hooksVariables)(
+  "preview refuses hooks that $variable takes away from the release clone",
+  /** Git prefers the variable to the file of the clone, so the selected hooks would not run. */
+  async function refuseReplacedHooks({ name }: HooksVariable) {
+    const fixture = await releaseFixture();
+
+    const request = await prepareRequest(fixture);
+
+    const before = observe(fixture);
+
+    const withdraw = name(fixture);
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectHooksRefusal(attempt, fixture);
+
+    expectSame(observe(fixture), before);
+
+    withdraw();
+
+    const shown = await preview(fixture.directory, request, fixture.options);
+
+    expectSame(shown.checks.state, "passed");
+  },
+);
+
+test(
+  "publish refuses hooks that GIT_CONFIG_COUNT replaced after the preview",
+  /** The refusal comes before the approval is marked, and the same approval works later. */
+  async function refuseReplacedHooksAtPublication() {
+    const fixture = await releaseFixture();
+
+    const { shown, approval } = await review(fixture);
+
+    const before = observe(fixture);
+
+    const withdraw = countHooksDirectory(fixture);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectHooksRefusal(attempt, fixture);
+
+    expectSame(observe(fixture), before);
+
+    expectSame(savedAs(fixture.options.state, "approved"), []);
+
+    withdraw();
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
   },
 );
 
@@ -3531,6 +3863,9 @@ test(
 
     const { shown, approval } = await review(fixture);
 
+    // The publication takes the clone away, and the path of the notes is found through it.
+    const notes = savedNotes(fixture);
+
     const log = installMeddlingPushHook(fixture);
 
     const result = await publishApproved(fixture, approval);
@@ -3538,6 +3873,8 @@ test(
     expectOnlyApprovedRelease(result, fixture, shown);
 
     expectSame(recordedLines(log), ["ran"]);
+
+    expectSame(readFileSync(notes, "utf8"), shown.notes);
   },
 );
 
@@ -4109,7 +4446,11 @@ test(
       approval,
       version: "0.1.1",
       tag: "v0.1.1",
-      preview: shown,
+      // The saved preview says nothing about the token, which can be another one by now.
+      preview: {
+        ...shown,
+        writeAccess: undefined,
+      },
     });
 
     await expectRefusal(cancel(directory, options), "Already published");
@@ -4599,7 +4940,7 @@ test(
 
     expectSame(creations(fixture), 0);
 
-    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+    expectSame(await publishApproved(fixture, approval), resultWithMain(shown, later));
 
     expectSame(remoteRelease(fixture), publishedAs(shown, later));
   },
@@ -4679,6 +5020,281 @@ test(
     expectSame(await publishApproved(fixture, approval), resultOf(shown));
 
     expectSame(creations(fixture), 1);
+  },
+);
+
+/** One way in which a hook can push without knowing about the release. */
+type HookPush = {
+  /** The command, as the start of the test title. */
+  form: string;
+
+  /** Arguments of `git push`. */
+  target: string;
+};
+
+const hookPushes: readonly HookPush[] = [
+  {
+    form: "`git push`",
+    target: "",
+  },
+  {
+    form: "`git push origin`",
+    target: "origin",
+  },
+  {
+    form: "a push to the address of origin",
+    target: `${publicUrl} HEAD:refs/heads/main`,
+  },
+];
+
+/**
+ * Add a post-commit hook to the checkout that pushes.
+ * @returns The file to which the hook appends the status of its push.
+ */
+function installPushingCommitHook(fixture: Base, target: string) {
+  const log = join(fixture.root, "post-commit.log");
+
+  writeCheckoutHook(fixture, "post-commit", [`git push ${target}`, `echo $? >> '${log}'`]);
+
+  return log;
+}
+
+test.each(hookPushes)(
+  "$form in a post-commit hook publishes nothing at preview",
+  /** The hook runs for the release commit, which nobody has approved yet. */
+  async function keepHookPushLocal({ target }: HookPush) {
+    const fixture = await releaseFixture();
+
+    const log = installPushingCommitHook(fixture, target);
+
+    const before = observe(fixture);
+
+    const { shown, approval } = await review(fixture);
+
+    // The recorded status shows that the hook ran and tried to push.
+    expectSame(recordedLines(log), [expect.stringMatching(/^\d+$/)]);
+
+    expectSame(observe(fixture), before);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+/** Start of the refusal of a release commit whose changelog is not the reviewed one. */
+const changelogRefusal =
+  "release-it failed: CHANGELOG.md of the release commit differs from the reviewed entry";
+
+/** Settings that hide every change of the submodule `part` from a comparison. */
+const hiddenSubmodule = `[submodule "part"]
+\tpath = part
+\turl = https://github.com/acme/part.git
+\tignore = all
+`;
+
+/** Push a submodule entry that names the feature commit, with its changes hidden. */
+function pushSubmodule({ directory, commits }: Fixture) {
+  // An empty directory keeps `git add --all` from dropping the entry.
+  mkdirSync(join(directory, "part"));
+
+  git(directory, "update-index", "--add", "--cacheinfo", `160000,${commits.feature},part`);
+
+  pushCommit(directory, "chore: add a submodule", {
+    ".gitmodules": hiddenSubmodule,
+  });
+}
+
+/** Push a submodule and add a pre-commit hook of the given lines to the checkout. */
+function installSubmoduleHook(fixture: Fixture, lines: readonly string[]) {
+  pushSubmodule(fixture);
+
+  writeCheckoutHook(fixture, "pre-commit", lines);
+}
+
+/** Add a commit hook that appends a line to the changelog and stages it. */
+function editChangelogInHook(fixture: Fixture) {
+  const lines = ["echo 'Added by a hook.' >> CHANGELOG.md", "git add CHANGELOG.md"];
+
+  installSubmoduleHook(fixture, lines);
+}
+
+/** Add a commit hook that moves the submodule to the commit of the fix. */
+function moveSubmoduleInHook(fixture: Fixture) {
+  const entry = `160000,${fixture.commits.fix},part`;
+
+  installSubmoduleHook(fixture, [`git update-index --cacheinfo ${entry}`]);
+}
+
+/** Add a commit hook that does nothing. */
+function addIdleHook(fixture: Fixture) {
+  installSubmoduleHook(fixture, ["exit 0"]);
+}
+
+/** Name a clean filter in the global Git file and select it for the changelog in a commit. */
+function installChangelogFilter(fixture: Fixture, command: string) {
+  const program = join(fixture.root, "changelog-filter");
+
+  writeScript(program, command);
+
+  appendGlobalSettings(fixture, `[filter "changelog"]\n\tclean = ${program}\n`);
+
+  pushCommit(fixture.directory, "chore: filter the changelog", {
+    ".gitattributes": "CHANGELOG.md filter=changelog\n",
+  });
+}
+
+/** Add a filter that rewrites a line of the new entry. The base changelog does not have it. */
+function rewriteChangelogInFilter(fixture: Fixture) {
+  installChangelogFilter(fixture, "sed 's/Correct read()\\./Rewritten by a filter./'");
+}
+
+/** Add a filter that changes nothing. */
+function addIdleFilter(fixture: Fixture) {
+  installChangelogFilter(fixture, "cat");
+}
+
+/** Something of the developer's machine that takes part in the release commit. */
+type CommitStep = {
+  /** What it is and does, as part of the test title. */
+  step: string;
+
+  /** Install it in the fixture, before the review. */
+  install: (fixture: Fixture) => void;
+};
+
+/** A step of the commit that changes more than was reviewed. */
+type ChangingCommitStep = CommitStep & {
+  /** Words that the refusal has to contain. */
+  words: string;
+};
+
+const changingCommitSteps: readonly ChangingCommitStep[] = [
+  {
+    step: "a commit hook that edits the changelog",
+    install: editChangelogInHook,
+    words: changelogRefusal,
+  },
+  {
+    step: "a clean filter that rewrites the changelog",
+    install: rewriteChangelogInFilter,
+    words: changelogRefusal,
+  },
+  {
+    step: "a commit hook that moves a hidden submodule",
+    install: moveSubmoduleInHook,
+    words: "release-it failed: the clone does not hold the expected commit and tag",
+  },
+];
+
+test.each(changingCommitSteps)(
+  "preview refuses $step",
+  /** The release commit would hold something that the request does not describe. */
+  async function refuseChangedCommit({ install, words }: ChangingCommitStep) {
+    const fixture = await releaseFixture();
+
+    install(fixture);
+
+    const request = await prepareRequest(fixture);
+
+    const before = observe(fixture);
+
+    const attempt = preview(fixture.directory, request, fixture.options);
+
+    await expectRefusal(attempt, words);
+
+    expectSame(observe(fixture), before);
+  },
+);
+
+const harmlessCommitSteps: readonly CommitStep[] = [
+  {
+    step: "a commit hook that does nothing beside a hidden submodule",
+    install: addIdleHook,
+  },
+  {
+    step: "a clean filter that changes nothing",
+    install: addIdleFilter,
+  },
+];
+
+test.each(harmlessCommitSteps)(
+  "a release with $step is published",
+  /** The hook or the filter runs as before and leaves the reviewed content. */
+  async function publishWithCommitStep({ install }: CommitStep) {
+    const fixture = await releaseFixture();
+
+    install(fixture);
+
+    const { shown, approval } = await review(fixture);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
+  },
+);
+
+/**
+ * Give the saved preview another changelog entry together with the approval that then belongs to
+ * it, and keep every other byte.
+ * @returns The new approval.
+ */
+function rewriteSavedEntry(fixture: Fixture, shown: Shown, entry: string) {
+  const rewritten = {
+    ...shown,
+    entry,
+  };
+
+  const approval = approvalDigest(rewritten, Buffer.from(shown.notes));
+
+  const saved = `"entry":${JSON.stringify(shown.entry)}`;
+
+  replaceInSavedPreview(fixture, saved, `"entry":${JSON.stringify(entry)}`);
+
+  replaceInSavedPreview(fixture, `"approval":"${shown.approval}"`, `"approval":"${approval}"`);
+
+  return approval;
+}
+
+test(
+  "publish refuses a release commit that differs from the entry of the saved preview",
+  /** The digest is right, so only the second comparison of the changelog can stop the push. */
+  async function refuseOtherEntry() {
+    const fixture = await releaseFixture();
+
+    const { shown } = await review(fixture);
+
+    const approval = rewriteSavedEntry(fixture, shown, `${shown.entry}Never committed.\n`);
+
+    const before = observe(fixture);
+
+    const attempt = publishApproved(fixture, approval);
+
+    await expectRefusal(attempt, changelogRefusal);
+
+    expectSame(observe(fixture), before);
+
+    expectSame(savedAs(fixture.options.state, "approved"), []);
+
+    expectSame(creations(fixture), 0);
+  },
+);
+
+test(
+  "publish accepts a saved preview that was rewritten with the same entry",
+  /** The rewriting and the computed digest are sound, so they do not cause the refusal above. */
+  async function acceptRewrittenPreview() {
+    const fixture = await releaseFixture();
+
+    const { shown } = await review(fixture);
+
+    const approval = rewriteSavedEntry(fixture, shown, shown.entry);
+
+    expectSame(approval, shown.approval);
+
+    expectSame(await publishApproved(fixture, approval), resultOf(shown));
+
+    expectSame(remoteRelease(fixture), publishedAs(shown));
   },
 );
 

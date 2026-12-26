@@ -16,7 +16,8 @@ calls two scripts. `scripts/release-version.ts` suggests and checks the version.
 - `CHANGELOG.md` is committed as a regular file, not as a symbolic link.
 - Docker is running, `rg` is installed and `opencode --version` prints 2.5.1. The full
   check needs them.
-- A token that can push: `GITHUB_TOKEN`, then `GH_TOKEN`, then the login of `gh`.
+- A token with the permission `Contents: write`, from an account that can push:
+  `GITHUB_TOKEN`, then `GH_TOKEN`, then the login of `gh`.
 
 ## Preview
 
@@ -47,6 +48,9 @@ bun scripts/release.ts preview /tmp/release.json
 
 `kind` is `breaking`, `added`, `changed`, `removed`, `fixed` or `security`. The entry in
 [CHANGELOG.md](../CHANGELOG.md) and the release notes are built from the same list.
+`entry` shows that entry exactly as the release commit adds it. If a commit hook or a
+clean filter changes anything else in the changelog, the preview stops.
+
 `uncited` names the commits that no change mentions. An invisible character in one of
 their subjects appears as text, such as `\u{202e}`.
 
@@ -56,12 +60,17 @@ checkout, its refs and GitHub stay as they were. The check is the one that CI ru
 PostgreSQL. If it fails or a test is missing, `approval` is null and nothing can be
 published.
 
+`writeAccess` is always `unproven`. GitHub tells the script what the account may do, but
+not what the token may do. A token without `Contents: write` therefore fails only when
+the GitHub Release is created, after the push. The saved preview in `unfinished` leaves
+this field out, because the next command can use another token.
+
 ## Confirm
 
 `approval` is a digest of the commit, the tag, their authors and messages, the version,
-the changelog, the notes and the check results. `authorship` names the author, the
-committer and the tagger, and says whether the commit and the tag carry a signature.
-Nobody has verified that signature.
+the changelog and its `entry`, the notes and the check results. `authorship` names the
+author, the committer and the tagger, and says whether the commit and the tag carry a
+signature. Nobody has verified that signature.
 
 `messages` shows the complete messages of the commit and the tag, because a hook of the
 checkout can change them. Hidden characters appear as text. A message that holds a secret
@@ -76,6 +85,9 @@ bun scripts/release.ts publish <approval>
 release-it pushes the commit and the tag together and creates the GitHub Release. The
 script then reads all three back from GitHub itself, through its API, and compares them
 with the preview. Afterwards run `git pull` to get the release commit.
+
+The result has a `notice` only if `main` already had later commits. It names the commit
+that `main` is at and the commit that the release contains.
 
 The script cannot tell who confirmed. Only the skill makes the agent wait for your
 answer, and an agent with a shell could publish by other means as well. If that matters,
@@ -92,7 +104,12 @@ The hooks of the checkout run for the commit, the tag and the push, so the
 `pre-push` hook runs as for any other push. The script pushes objects, so the hook reads
 their IDs where it would otherwise read the names of local refs. The install and the
 check use the clone's own hooks directory, so a hook manager that they start cannot
-write into yours.
+write into yours. If a variable of the environment names another hooks directory, the
+command stops.
+
+Until you confirm, a `git push` in a hook, the install or the check reaches only the
+private clone, also if it names `origin` or its address. A push to an address that a hook
+writes in another form, or to another repository, is not stopped.
 
 The GitHub Release is created in a temporary repository that holds only the approved
 commit, tag and notes. This step holds the token, so it reads none of your Git settings
@@ -201,6 +218,7 @@ that the script recognizes.
 | `Missing credentials` | Run `gh auth login` with an account that can push. |
 | `Unsafe environment` | Unset the variable that the message names. It makes Bun print the token. |
 | `Missing prerequisite` | Start Docker, install the named program or remove the Git setting that the message names. |
+| `Missing prerequisite: Git takes hooks from` | Remove `core.hooksPath` from the environment variables that the message names and run the same command again. A parent `git -c` sets one of them. |
 | `Incomplete history` | Run `git fetch --unshallow --tags`. |
 | `No release tag` | Run `git fetch --tags`. If the remote has none either, ask the owner. |
 | `Stale proposal` | The candidate, the base or the tools changed. Propose again and review the new range. Do not just copy the new digest. |
@@ -210,11 +228,15 @@ that the script recognizes.
 | `Invalid version` | Choose one step above the base, as the [policy](#version-policy) says. |
 | `No release` | The candidate is already released. Stop. |
 | `Stale preview` | `main`, your checkout or the preview changed. Prepare and confirm a new one. |
+| `Stale preview` after an interrupted attempt | If the message names `origin`, set it back and publish the same approval. Otherwise run `cancel`. If that is refused too, compare GitHub with the preview by hand and follow [Give up a conflicting release](#give-up-a-conflicting-release). |
 | `release-it failed` | The clone does not hold the expected commit or tag. Read the reason in the message, fix it and preview again. |
+| `release-it failed: CHANGELOG.md of the release commit differs` | Correct the commit hook or the clean filter that changes the changelog and preview again. |
 | `Unknown approval` | No preview has this approval. Prepare a new one. |
 | `Interrupted publication`, `GitHub request failed` | Run `publish` with the same approval. It reads GitHub and adds only what is missing. If the message says that `main` moved on right after the push, review the later commits first: the next attempt accepts them. If it keeps saying that GitHub lacks `main` and the tag, the push may go to another repository: check `git ls-remote --get-url origin` and your SSH aliases. |
+| `Interrupted publication` with `The saved notes.md differs` | Run `publish` with the same approval. It restores the approved notes. |
+| `Interrupted publication` with `GitHub refused to create the release` | Provide a token with `Contents: write` and run `publish` with the same approval. |
 | `Unfinished release` | Finish the approved release first: `prepare` returns its approval. |
-| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. To give up, see [below](#give-up-a-conflicting-release). |
+| `Conflicting publication` | GitHub has another tag or release with this name. Compare both and decide by hand. A part of this release may be public already. If the message names `main`, somebody may have deleted the tag after later commits. To give up, see [below](#give-up-a-conflicting-release). |
 | `Already published` | A part is public, so it cannot be cancelled. Finish it with the same approval. |
 | `Another release command is running` | Wait for it. The lock of a process that has ended is taken over. |
 

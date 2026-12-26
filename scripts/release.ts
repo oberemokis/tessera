@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -221,6 +221,9 @@ type Preview = {
   /** Complete messages of the commit and the tag. */
   messages: Messages;
 
+  /** Exact text that the release commit adds to the changelog, apart from blank lines around it. */
+  entry: string;
+
   /** Difference that the release commit makes in the changelog. */
   changelog: string;
 
@@ -233,9 +236,18 @@ type Preview = {
   /** Outcome of the check. */
   checks: Checks;
 
+  /**
+   * Whether the token may create the release. GitHub's `permissions.push` describes the account and
+   * not the token, so no token can prove this before the publication.
+   */
+  writeAccess: "unproven";
+
   /** Digest that `publish` accepts, or null unless the check passed. */
   approval: string | null;
 };
+
+/** The part of a preview that is saved. A later command can use another token. */
+type StoredPreview = Omit<Preview, "writeAccess">;
 
 /** What `cancel` did. */
 type Cancellation = {
@@ -319,6 +331,9 @@ const SavedPreview = S.Struct({
   /** Complete messages of the commit and the tag. */
   messages: Messages,
 
+  /** Text that the release commit adds to the changelog. */
+  entry: S.String,
+
   /** Difference in the changelog. */
   changelog: S.String,
 
@@ -374,17 +389,20 @@ const Published = S.Struct({
 
   /** Address of the release page. */
   url: text,
+
+  /** Where main is, present only if it had later commits than the release. */
+  notice: S.optionalKey(text),
 });
 
 /** One decoded result. */
 type Published = typeof Published.Type;
 
-/** The part of a repository answer that shows what the token may do. */
+/** The part of a repository answer that shows what the account of the token may do. */
 const GitHubRepository = S.Struct({
-  /** Permissions of the token, absent for an anonymous call. */
+  /** Permissions of the account, absent for an anonymous call. The token itself can have fewer. */
   permissions: S.optionalKey(
     S.Struct({
-      /** Whether the token may push. */
+      /** Whether the account may push. */
       push: S.Boolean,
     }),
   ),
@@ -452,6 +470,9 @@ const tagPrefix = "refs/tags/";
 
 const changelogFile = "CHANGELOG.md";
 
+/** Largest changelog in bytes that is compared. A larger one counts as different. */
+const changelogLimit = 64 * 1024 * 1024;
+
 /** Name under which the saved state keeps the old repository of a clone during its replacement. */
 const replacedRepository = "replaced-repository";
 
@@ -478,6 +499,12 @@ const githubUrl =
 
 /** GitHub tokens and the first line of private keys. */
 const secretForm = new RegExp(`${tokenForm.source}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`, "u");
+
+/**
+ * Error with which release-it reports that GitHub refused the token. Another line does not count,
+ * because the output can also hold the release notes, and these can mention the same status.
+ */
+const refusedCreation = /ERROR.*(?:Resource not accessible|\b403\b)/u;
 
 /** Every character that some reader treats as the end of a line. */
 const lineBreak = /[\n\v\f\r\u0085\p{Zl}\p{Zp}]/u;
@@ -1352,7 +1379,7 @@ async function findReference(access: Access, name: string) {
   }
 }
 
-/** Find a token and stop unless it may push to the repository. */
+/** Find a token and stop unless its account may push to the repository. */
 async function openAccess({ root, settings }: Store, repository: string): Promise<Access> {
   // Every request and the release step take their token from here, so this check covers them all.
   requireQuietFetch();
@@ -1455,7 +1482,7 @@ type Ready = {
   /** Full SHA of HEAD. */
   source: string;
 
-  /** Access with a token that may push. */
+  /** Access with a token whose account may push. */
   access: Access;
 
   /** All releases and drafts. */
@@ -1974,17 +2001,50 @@ function selectHooks(clone: string, directory: string) {
   git(clone, ["config", "--replace-all", "core.hooksPath", directory]);
 }
 
+/** Read the hooks directory that Git really uses, or an empty string if nothing names one. */
+function effectiveHooks(clone: string) {
+  const output = findWithGit(clone, ["config", "--get", "core.hooksPath"]) ?? "";
+
+  return output.replace(/\n$/u, "");
+}
+
+/**
+ * Stop unless Git takes the hooks from the selected directory. Variables of the environment outrank
+ * the file of the clone. The hooks of the checkout would then not run, or those of the user would
+ * run during the install and the check.
+ */
+function requireSelectedHooks(clone: string, directory: string) {
+  const effective = effectiveHooks(clone);
+
+  const isSelected = effective === directory;
+  if (!isSelected) {
+    const difference = `${effective || "an unnamed directory"} instead of ${directory}`;
+
+    const variables = "GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS (a parent git -c sets it)";
+
+    throw Error(
+      `Missing prerequisite: Git takes hooks from ${difference}. ` +
+        `Remove core.hooksPath from ${variables} and run the command again`,
+    );
+  }
+}
+
 /** Run an action with the hooks of the checkout and switch back to those of the clone. */
 async function withCheckoutHooks<Result>(
   root: string,
   clone: string,
   action: () => Promise<Result>,
 ) {
-  selectHooks(clone, checkoutHooks(root));
+  const hooks = checkoutHooks(root);
+
+  selectHooks(clone, hooks);
 
   try {
+    requireSelectedHooks(clone, hooks);
+
     return await action();
   } finally {
+    // A check of this second selection could replace the error of the action.
     selectHooks(clone, ownHooks(clone));
   }
 }
@@ -2046,7 +2106,7 @@ function requireOwnPush(clone: string, url: string) {
  * Point the clone at GitHub alone and use the settings of the checkout. The clone needs a new
  * repository, because this removes no setting that is already there. Git takes no hooks from the
  * hooks directory of the checkout until `withCheckoutHooks` selects it. A setting of the user that
- * would change the push throws.
+ * would change the push or replace the hooks directory throws.
  */
 function configureClone(root: string, clone: string, url: string) {
   connectRemote(clone, url);
@@ -2058,7 +2118,27 @@ function configureClone(root: string, clone: string, url: string) {
   // hooks directory and must not get one that belongs to the user.
   selectHooks(clone, ownHooks(clone));
 
+  requireSelectedHooks(clone, ownHooks(clone));
+
   requireOwnPush(clone, url);
+}
+
+/**
+ * Lead every push to `origin` or its address back into the clone. The install, the check and the
+ * hooks run before anybody has confirmed the release, and one of them can call `git push`. Nothing
+ * has to undo this, because each publication starts with a new repository.
+ */
+function keepPushesLocal(clone: string, url: string) {
+  const settings = {
+    "remote.origin.pushurl": ".",
+    "branch.main.remote": ".",
+    // A push can name the address itself. The section is `url` and its subsection is `.`.
+    "url...pushInsteadOf": url,
+  };
+
+  for (const [key, value] of Object.entries(settings)) {
+    git(clone, ["config", key, value]);
+  }
 }
 
 /** Install the locked dependencies of a repository that has a lockfile. */
@@ -2120,6 +2200,8 @@ function recordSettings() {
       tag: true,
       tagAnnotation: messageTemplate,
       push: false,
+      // The remote of main is `.` until the publication, where release-it would find no address.
+      pushRepo: "origin",
       changelog: false,
     },
     github: {
@@ -2264,11 +2346,50 @@ function readRecorded(clone: string, tag: string): Recorded {
   };
 }
 
-/** Stop unless release-it made one child of the source that changes only the changelog. */
-function requireExpectedRelease(clone: string, source: string, { commit, tagObject }: Recorded) {
+/**
+ * Read the changelog of a commit as bytes, because text would replace those that are not UTF-8. A
+ * missing file counts as empty and so never equals a changelog with an entry.
+ */
+function readChangelog(clone: string, commit: string) {
+  const args = ["cat-file", "blob", `${commit}:${changelogFile}`];
+
+  const { status, stdout } = spawnSync("git", args, {
+    cwd: clone,
+    env: sourceEnvironment(),
+    maxBuffer: changelogLimit,
+  });
+
+  return status === 0 ? stdout : Buffer.alloc(0);
+}
+
+/** Stop unless the commit adds exactly the reviewed entry to the changelog of the source. */
+function requireExpectedChangelog(clone: string, source: string, commit: string, entry: string) {
+  const expected = insertEntry(readChangelog(clone, source), entry);
+
+  const isExpected = readChangelog(clone, commit).equals(expected);
+  if (!isExpected) {
+    const problem = `${changelogFile} of the release commit differs from the reviewed entry`;
+
+    throw Error(`release-it failed: ${problem}. Check your commit hooks and clean filters`);
+  }
+}
+
+/**
+ * Stop unless release-it made one child of the source that adds only the reviewed entry to the
+ * changelog. Hooks and filters of the user take part in the commit and can change more.
+ */
+function requireExpectedRelease(
+  clone: string,
+  source: string,
+  { commit, tagObject }: Recorded,
+  entry: string,
+) {
+  // The settings of a submodule can hide its changes from a comparison.
+  const scope = ["-r", "--name-only", "--ignore-submodules=none"];
+
   const facts = [
     git(clone, ["rev-list", "--parents", "--max-count=1", commit]),
-    git(clone, ["diff-tree", "-r", "--name-only", source, commit]),
+    git(clone, ["diff-tree", ...scope, source, commit]),
     git(clone, ["cat-file", "-t", tagObject]),
     resolveCommit(clone, tagObject),
   ];
@@ -2279,10 +2400,12 @@ function requireExpectedRelease(clone: string, source: string, { commit, tagObje
   if (!isExpected) {
     throw Error("release-it failed: the clone does not hold the expected commit and tag");
   }
+
+  requireExpectedChangelog(clone, source, commit, entry);
 }
 
 /** Let release-it create the release commit and the tag in the clone. */
-async function recordRelease(store: Store, files: Files, { ready, release }: Plan) {
+async function recordRelease(store: Store, files: Files, { ready, release, entry }: Plan) {
   /** Commit and tag, which run hooks of the user, so this process gets no token. */
   function record() {
     return runReleaseIt(store, {
@@ -2299,7 +2422,7 @@ async function recordRelease(store: Store, files: Files, { ready, release }: Pla
 
   const recorded = readRecorded(files.repository, release.tag);
 
-  requireExpectedRelease(files.repository, release.candidate, recorded);
+  requireExpectedRelease(files.repository, release.candidate, recorded, entry);
 
   return recorded;
 }
@@ -2348,6 +2471,8 @@ async function checkClone(store: Store, files: Files, tag: string, recorded: Rec
       TESSERA_TEST_POSTGRES: "1",
     },
   };
+
+  requireSelectedHooks(files.repository, ownHooks(files.repository));
 
   // The test runner keeps the mode of an existing file. An empty one counts as no report.
   writePrivate(files.report, "");
@@ -2504,8 +2629,13 @@ function requireSafeMessages({ commit, tag }: RawObjects, token: string) {
   }
 }
 
-/** Compute the digest of everything that a person approves, in a fixed order. */
-function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array) {
+/**
+ * Compute the digest of everything that a person approves, in a fixed order.
+ * @param shown The preview. Fields that are not part of the approval are ignored.
+ * @param notes Content of the saved notes file.
+ * @returns The digest that `publish` accepts for exactly this preview.
+ */
+export function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array) {
   return jsonDigest({
     repository: shown.repository,
     branch: shown.branch,
@@ -2526,6 +2656,7 @@ function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array
       commit: shown.messages.commit,
       tag: shown.messages.tag,
     },
+    entry: shown.entry,
     changelog: shown.changelog,
     notes: shown.notes,
     notesFile: sha256(notes),
@@ -2538,7 +2669,7 @@ function approvalDigest(shown: Omit<SavedPreview, "approval">, notes: Uint8Array
 }
 
 /** Offer an approval only after a passed check. */
-function sealPreview(shown: Omit<Preview, "approval">, notes: Uint8Array): Preview {
+function sealPreview(shown: Omit<StoredPreview, "approval">, notes: Uint8Array): StoredPreview {
   const isApprovable = shown.checks.state === "passed";
 
   return {
@@ -2561,8 +2692,8 @@ type Plan = {
   /** All commits of the range. */
   range: RangeCommit[];
 
-  /** Sections that the changelog entry and the notes share. */
-  body: string;
+  /** Exact text of the changelog entry. */
+  entry: string;
 
   /** Exact text of the GitHub Release, short enough for release-it. */
   notes: string;
@@ -2604,19 +2735,21 @@ async function planRelease(store: Store, request: ReleaseRequest): Promise<Plan>
     release,
     changes: request.changes,
     range,
-    body,
+    entry: renderEntry(release.version, settings.now, body),
     notes,
   };
 }
 
 /** Make a clone whose working files hold the dependencies and the new changelog entry. */
-async function buildClone(store: Store, clone: string, { ready, release, body }: Plan) {
-  const { root, settings } = store;
+async function buildClone(store: Store, clone: string, { ready, entry }: Plan) {
+  const { root } = store;
 
   cloneCheckout(root, clone);
 
   // This keeps a hook manager that the install runs away from the hooks of the user.
   configureClone(root, clone, ready.url);
+
+  keepPushesLocal(clone, ready.url);
 
   await installDependencies(clone, ready.access);
 
@@ -2629,12 +2762,26 @@ async function buildClone(store: Store, clone: string, { ready, release, body }:
   // signing of the checkout.
   configureClone(root, clone, ready.url);
 
-  writeChangelog(clone, renderEntry(release.version, settings.now, body));
+  keepPushesLocal(clone, ready.url);
+
+  writeChangelog(clone, entry);
+}
+
+/** Save a preview with its approval and add what is only shown. */
+function savePreview(files: Files, content: Omit<StoredPreview, "approval">): Preview {
+  const stored = sealPreview(content, readFileSync(files.notes));
+
+  writePrivate(files.preview, JSON.stringify(stored));
+
+  return {
+    ...stored,
+    writeAccess: "unproven",
+  };
 }
 
 /** Build the clone, the notes and the preview file in a new directory. */
 async function buildPreview(store: Store, directory: string, plan: Plan) {
-  const { ready, release, changes, range, notes } = plan;
+  const { ready, release, changes, range, entry, notes } = plan;
 
   const files = filesOf(directory);
 
@@ -2652,7 +2799,7 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
 
   const checks = await checkClone(store, files, release.tag, recorded);
 
-  const content: Omit<Preview, "approval"> = {
+  return savePreview(files, {
     repository: ready.repository,
     branch: "main",
     source: ready.source,
@@ -2663,17 +2810,12 @@ async function buildPreview(store: Store, directory: string, plan: Plan) {
     tagObject: recorded.tagObject,
     authorship: describeAuthorship(objects),
     messages: describeMessages(objects),
+    entry,
     changelog,
     notes,
     uncited: listUncited(range, changes),
     checks,
-  };
-
-  const shown = sealPreview(content, readFileSync(files.notes));
-
-  writePrivate(files.preview, JSON.stringify(shown));
-
-  return shown;
+  });
 }
 
 /**
@@ -2884,7 +3026,7 @@ type Publication = {
   /** Address of origin that was compared with the preview. The clone gets no other one. */
   url: string;
 
-  /** Access with a token that may push. */
+  /** Access with a token whose account may push. */
   access: Access;
 };
 
@@ -2986,6 +3128,24 @@ function isAsApproved(files: Files, shown: SavedPreview, approval: string) {
   );
 }
 
+/** Recognize an approval whose publication has started. */
+function hasStarted({ approved }: Files, approval: string) {
+  return existsSync(approved) && readFileSync(approved, "utf8") === approval;
+}
+
+/**
+ * Give the notes file its approved text back after an interrupted attempt, in which a hook can have
+ * changed it. The approval itself proves the text. Before the first attempt nothing is restored, so
+ * that changed notes make the preview stale.
+ */
+function restoreNotes(files: Files, shown: SavedPreview, approval: string) {
+  const isRestorable =
+    hasStarted(files, approval) && approvalDigest(shown, Buffer.from(shown.notes)) === approval;
+  if (isRestorable) {
+    writeAtomically(files.notes, shown.notes);
+  }
+}
+
 /** Stop unless the clone, the saved fields and the notes are still what was approved. */
 function requireUnchanged(files: Files, shown: SavedPreview, approval: string) {
   // The saved digest proves nothing, because an edit could have changed it as well.
@@ -3077,13 +3237,53 @@ async function observeAfterStep(publication: Publication) {
   }
 }
 
+/** Check whether the notes file holds the approved text. A missing file does not. */
+function holdsNotes(path: string, notes: string) {
+  try {
+    return readFileSync(path).equals(Buffer.from(notes));
+  } catch {
+    // Whatever a hook put in place of the file must not hide why the publication stopped.
+    return false;
+  }
+}
+
+/** Say that the notes file differs from the approved notes, or return an empty string. */
+function describeNotes({ notes: path }: Files, { notes }: SavedPreview) {
+  const difference = "The saved notes.md differs from the approved notes";
+
+  return holdsNotes(path, notes) ? "" : `${difference}, and publishing again restores it`;
+}
+
+/**
+ * Explain a step after which GitHub lacks something.
+ * @param result Outcome of release-it.
+ * @param missing Names of the missing parts. If only the release is missing, it was the step with
+ * the token that failed.
+ * @returns The output of release-it. If GitHub refused the token, the next step comes before it.
+ */
+function explainStep(result: Finished, missing: string) {
+  const output = `release-it: ${reasonOf(result)}`;
+
+  const isRefused =
+    missing === "release" && refusedCreation.test(`${result.stderr}\n${result.stdout}`);
+  if (!isRefused) {
+    return output;
+  }
+
+  const problem = 'the token needs the permission "Contents: write"';
+
+  const advice = "Log in with such a token and publish the same approval again";
+
+  return `GitHub refused to create the release: ${problem}. ${advice}. ${output}`;
+}
+
 /** Reread GitHub after a step and stop unless the named parts have arrived. */
 async function confirmParts(
   publication: Publication,
   names: readonly PartName[],
   result: Finished,
 ) {
-  const { shown } = publication;
+  const { files, shown } = publication;
 
   const observed = await observeAfterStep(publication);
 
@@ -3095,7 +3295,10 @@ async function confirmParts(
   // fail at all.
   const missing = describeParts(parts, names, "missing");
   if (missing) {
-    const reason = `release-it: ${reasonOf(result)}`;
+    // The output comes last, because the command line shortens a long message at its end.
+    const reasons = [describeNotes(files, shown), explainStep(result, missing)];
+
+    const reason = reasons.filter(Boolean).join(". ");
 
     throw interruptedPublication(shown.tag, `GitHub lacks ${missing}`, reason);
   }
@@ -3283,8 +3486,23 @@ async function releaseMissing(publication: Publication, observed: Observed) {
   return confirmParts(publication, allParts, result);
 }
 
+/** Say where main is if it has moved on beyond the release, or add nothing. */
+function noticeOf({ commit }: SavedPreview, { main }: Observed): Pick<Published, "notice"> {
+  const hasLaterCommits = main !== commit;
+  if (!hasLaterCommits) {
+    return {};
+  }
+
+  const state = `main at GitHub has later commits and is at ${main}`;
+
+  return {
+    notice: `${state}. The release contains ${commit}`,
+  };
+}
+
 /** Describe the published release with the address that GitHub gave it. */
-function describePublished(shown: SavedPreview, [release]: readonly GitHubRelease[]): Published {
+function describePublished(shown: SavedPreview, observed: Observed): Published {
+  const [release] = observed.releases;
   if (!release) {
     throw Error(`Interrupted publication of ${shown.tag}: GitHub lacks the release`);
   }
@@ -3297,14 +3515,19 @@ function describePublished(shown: SavedPreview, [release]: readonly GitHubReleas
     commit: shown.commit,
     tagObject: shown.tagObject,
     url: addressOf(release, shown.repository),
+    ...noticeOf(shown, observed),
   };
 }
 
 /**
- * Save the result and then take the clone away, which makes the result count. After a crash in
- * between, the same approval is published again, finds all parts at GitHub and adds nothing.
+ * Restore the approved notes, save the result and then take the clone away, which makes the result
+ * count. After a crash in between, the same approval is published again, finds all parts at GitHub
+ * and adds nothing.
  */
-function saveResult({ store, files }: Publication, result: Published) {
+function saveResult({ store, files, shown }: Publication, result: Published) {
+  // A hook can have changed the file during the push, and it has to show what is public.
+  writeAtomically(files.notes, shown.notes);
+
   writeAtomically(files.result, JSON.stringify(result));
 
   // A half-deleted clone in the old place could be neither published again nor cancelled.
@@ -3312,10 +3535,10 @@ function saveResult({ store, files }: Publication, result: Published) {
 }
 
 /** Report the complete release and save its result, so that a repeat needs no contact to GitHub. */
-function finishPublication(publication: Publication, { releases }: Observed) {
+function finishPublication(publication: Publication, observed: Observed) {
   const { shown } = publication;
 
-  const result = describePublished(shown, releases);
+  const result = describePublished(shown, observed);
 
   try {
     saveResult(publication, result);
@@ -3344,6 +3567,9 @@ async function startPublication(publication: Publication) {
     refspecs: [sourceRefspec(shown.source), tagRefspec(shown)],
   });
 
+  // The digest covers the entry and the commit, but it does not show that the two belong together.
+  requireExpectedRelease(files.repository, shown.source, shown, shown.entry);
+
   configureClone(store.root, files.repository, url);
 
   const observed = await observeRemote(publication);
@@ -3366,6 +3592,8 @@ async function publishStore(store: Store, approval: string) {
   if (isFinished(files)) {
     return repeatResult(files);
   }
+
+  restoreNotes(files, shown, approval);
 
   requireUnchanged(files, shown, approval);
 
