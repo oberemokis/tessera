@@ -116,6 +116,12 @@ const Observation = S.Struct({
 
   /** Identify the report by owner and digest, or supply null. */
   report: S.NullOr(Artifact),
+
+  /**
+   * Bind the observation to the nonblank identifier of the report owner's operation that it judges.
+   * Without it, equal reports of two operations cannot be told apart. Only evaluateImports uses it.
+   */
+  operationId: S.optionalKey(Id),
 });
 
 /** Trusted plan, harness observations and current verified report identities. */
@@ -198,8 +204,37 @@ function matches(entry: RecordEntry, plan: Plan, candidate: Request["candidate"]
   );
 }
 
+/** Name a verified report and, if it was imported, the operation that produced it. */
+type VerifiedReport = {
+  /** Read the identifier of the actor who owns the report. */
+  readonly ownerId: string;
+
+  /** Read the lowercase SHA-256 hex digest of the report. */
+  readonly digest: string;
+
+  /** Read the operation of an imported report. A list supplied by the harness names none. */
+  readonly operationId?: string;
+};
+
+/** Check that the observation names this report by its owner and digest. */
+function namesReport({ report }: RecordEntry, { ownerId, digest }: VerifiedReport) {
+  return report !== null && report.ownerId === ownerId && report.digest === digest;
+}
+
+/** Check that the operations of an observation and a report agree, if both name one. */
+function agreesOnOperation(entry: RecordEntry, report: VerifiedReport) {
+  const eitherIsUnbound = entry.operationId === undefined || report.operationId === undefined;
+
+  return eitherIsUnbound || entry.operationId === report.operationId;
+}
+
+/** Check that this report can support the observation. */
+function supports(report: VerifiedReport, entry: RecordEntry) {
+  return namesReport(entry, report) && agreesOnOperation(entry, report);
+}
+
 /** Keep the reported outcome when operation and evidence support it; otherwise return inconclusive. */
-function supported(entry: RecordEntry, plan: Plan, verified: Request["verified"]): Status {
+function supported(entry: RecordEntry, plan: Plan, verified: readonly VerifiedReport[]): Status {
   if (entry.operation !== "completed") {
     return "inconclusive";
   }
@@ -208,12 +243,12 @@ function supported(entry: RecordEntry, plan: Plan, verified: Request["verified"]
     return "skipped";
   }
 
-  /** Compare this verified artifact's owner and digest with the observation's report. */
-  function matchesObservationReport(ref: NonNullable<typeof verified>[number]) {
-    return isDeepStrictEqual(ref, entry.report);
+  /** Compare this verified report with the one that the observation names. */
+  function matchesObservationReport(report: VerifiedReport) {
+    return supports(report, entry);
   }
 
-  /** Determine whether any verified artifact matches the observation's report by owner and digest. */
+  /** Determine whether any verified report supports the observation. */
   function hasVerifiedReportMatch() {
     return verified.some(matchesObservationReport);
   }
@@ -259,7 +294,7 @@ function assess(
   plan: Plan,
   candidate: Request["candidate"],
   records: readonly RecordEntry[],
-  verified: Request["verified"],
+  verified: readonly VerifiedReport[],
 ): Verdict {
   const samples = new Map<string, string>();
 
@@ -327,35 +362,10 @@ function snapshot<T>(value: T): Readonly<T> {
 /** Supply decoded evidence whose verified reports are decided separately for each criterion. */
 type UnverifiedRequest = Omit<Request, "verified">;
 
-/** Supply the reports that count for one criterion and state whether they cover every known run. */
-type CountedReports = {
-  /** List the reports that can support an observation of this criterion. */
-  readonly verified: Request["verified"];
-
-  /**
-   * State whether every started operation known to the caller has a report in the list that an
-   * observation of this criterion names, and that observation passes or fails by itself. A missing
-   * report and one that nobody judged both make this false.
-   */
-  readonly complete: boolean;
-};
-
-/** Lower a pass to inconclusive and keep its samples. Return any other verdict unchanged. */
-function withoutPass(verdict: Verdict): Verdict {
-  if (verdict.status !== "passed") {
-    return verdict;
-  }
-
-  return {
-    ...verdict,
-    status: "inconclusive",
-  };
-}
-
-/** Reject ambiguous histories and recompute each verdict from the reports that count for it. */
-function judge(
+/** Reject ambiguous histories, then let the caller derive one verdict for each criterion. */
+function judge<V extends Verdict>(
   request: UnverifiedRequest,
-  reportsFor: (plan: Plan, records: readonly RecordEntry[]) => CountedReports,
+  verdictFor: (plan: Plan, records: readonly RecordEntry[]) => V,
 ) {
   /** Extract the plan's criterion identifier for duplicate detection. */
   function extractCriterionId(plan: NonNullable<typeof request.criteria>[number]) {
@@ -375,15 +385,9 @@ function judge(
 
   const records = replay(request.records);
 
-  /** Compute this criterion's verdict using the request and retained observations. */
+  /** Derive this criterion's verdict from the retained observations. */
   function deriveCriterionVerdict(plan: NonNullable<typeof request.criteria>[number]) {
-    const { verified, complete } = reportsFor(plan, records);
-
-    const verdict = assess(plan, request.candidate, records, verified);
-
-    // A report that is missing or that nobody judged can belong to a failed run, which a pass
-    // beside it would hide.
-    return complete ? verdict : withoutPass(verdict);
+    return verdictFor(plan, records);
   }
 
   /** Compute verdicts for all criteria in plan order. */
@@ -411,19 +415,18 @@ export function evaluate(input: unknown) {
   const request = decode(input);
 
   /** Let every criterion rely on the one list that the trusted harness supplied. */
-  function suppliedReports(): CountedReports {
-    return {
-      verified: request.verified,
-      // This input names no started operations, so no report can be known to be missing.
-      complete: true,
-    };
+  function assessSupplied(plan: Plan, records: readonly RecordEntry[]) {
+    return assess(plan, request.candidate, records, request.verified);
   }
 
-  return judge(request, suppliedReports);
+  return judge(request, assessSupplied);
 }
 
 /** Describe one stored output and the check that produced it, as the import recorded them. */
 export type ImportedOutput = {
+  /** Supply the project that stores the output. It is not the project of the candidate. */
+  readonly projectId: string;
+
   /** Supply the identifier of the actor who owns the stored bytes. */
   readonly ownerId: string;
 
@@ -461,6 +464,9 @@ export type StartedOperation = {
 
 /** Describe a criterion's present check and the operations in which the harness ran it. */
 export type StartedCheck = {
+  /** Supply the project that stores the check's outputs. An import of another one never counts. */
+  readonly projectId: string;
+
   /** Supply the digest of the check definition that is in force now. */
   readonly definition: string;
 
@@ -469,6 +475,28 @@ export type StartedCheck = {
    * also a run that failed or left no report.
    */
   readonly operations: readonly StartedOperation[];
+};
+
+/** Name the present check behind a verdict and the operations that the verdict judged. */
+export type UsedCheck = {
+  /** Read the project that stores the check's outputs. */
+  readonly projectId: string;
+
+  /** Read the digest of the check definition that was in force. */
+  readonly definition: string;
+
+  /** List the started operations whose own report an observation judged, in the check's order. */
+  readonly operations: readonly StartedOperation[];
+};
+
+/** Extend a verdict with the check that its imports had to come from. */
+export type ImportVerdict = Verdict & {
+  /** Read what the verdict used of the present check. */
+  readonly check:
+    /** The criterion has a present check. Its judged operations can still be incomplete. */
+    | UsedCheck
+    /** The criterion has no present check, so no import counted. */
+    | null;
 };
 
 /** Accept an evaluation without `verified`, so that no caller can vouch for its own reports. */
@@ -488,19 +516,6 @@ const decodeUnverified = S.decodeUnknownSync(UnverifiedEvaluation, {
   onExcessProperty: "error",
 });
 
-/** Reduce an import to the owner and digest that an observation names as its report. */
-function reportIdentity({ ownerId, digest }: ImportedOutput) {
-  return {
-    ownerId,
-    digest,
-  };
-}
-
-/** List the reports by the owner and digest that observations name. */
-function reportIdentities(reports: readonly ImportedOutput[]): Request["verified"] {
-  return reports.map(reportIdentity);
-}
-
 /** Check that this operation of this owner produced the output. */
 function isProducedBy(output: ImportedOutput, { ownerId, operationId }: StartedOperation) {
   // Operation identifiers are unique only for one owner, so another owner can use the same one.
@@ -517,42 +532,18 @@ function isStarted(output: ImportedOutput, operations: readonly StartedOperation
   return operations.some(producedOutput);
 }
 
-/** Check that this operation left at least one of the reports. */
-function hasReport(operation: StartedOperation, reports: readonly ImportedOutput[]) {
-  /** Attribute one report to the operation. */
-  function cameFromOperation(report: ImportedOutput) {
-    return isProducedBy(report, operation);
-  }
-
-  return reports.some(cameFromOperation);
-}
-
-/**
- * Check that every started operation left one of these named reports. An operation fails the check
- * if its own report is missing, even if another has equal bytes, or if no observation judges it.
- */
-function everyOperationReported(
-  operations: readonly StartedOperation[],
-  reports: readonly ImportedOutput[],
-) {
-  /** Look for a report of one started operation. */
-  function leftReport(operation: StartedOperation) {
-    return hasReport(operation, reports);
-  }
-
-  return operations.every(leftReport);
-}
-
 /** List the imported reports that this criterion's present check produced for the candidate. */
 function currentReports(
   plan: Plan,
   candidate: Request["candidate"],
-  { definition, operations }: StartedCheck,
+  { projectId, definition, operations }: StartedCheck,
   imports: readonly ImportedOutput[],
 ) {
-  /** Match the import's role, tool, definition, candidate and operation to this check. */
+  /** Match the import's project, role, tool, definition, candidate and operation to this check. */
   function isCurrentReport(output: ImportedOutput) {
     return (
+      // Owner, operation and digest are unique only within one project.
+      output.projectId === projectId &&
       output.kind === "report" &&
       output.tool === plan.tool &&
       output.definition === definition &&
@@ -566,9 +557,19 @@ function currentReports(
   return imports.filter(isCurrentReport);
 }
 
-/** Check that the observation names this report by its owner and digest. */
-function namesReport(entry: RecordEntry, report: ImportedOutput) {
-  return isDeepStrictEqual(entry.report, reportIdentity(report));
+/** Check that the observation names the operation whose report it judges. */
+function isBound(entry: RecordEntry) {
+  return entry.operationId !== undefined;
+}
+
+/**
+ * Leave out unbound observations once one is bound. Reports of two operations can have equal bytes,
+ * so an unbound observation could otherwise judge an operation whose own check was skipped.
+ */
+function attributable(entries: readonly RecordEntry[]) {
+  const bound = entries.filter(isBound);
+
+  return bound.length > 0 ? bound : entries;
 }
 
 /** Check that an observation with this outcome judges the report that it names. */
@@ -576,93 +577,153 @@ function judgesReport(outcome: Status) {
   return outcome === "passed" || outcome === "failed";
 }
 
-/**
- * Select the reports that an observation of this criterion names, if that observation passes or
- * fails by itself. Two operations of one owner can share an observation if their reports have equal
- * bytes, which is harmless because equal reports state the same result.
- */
-function namedReports(
+/** Select the observations of this criterion that can judge an operation by its report. */
+function judgingObservations(
   plan: Plan,
   candidate: Request["candidate"],
   records: readonly RecordEntry[],
   reports: readonly ImportedOutput[],
 ) {
-  const verified = reportIdentities(reports);
-
-  /** Look for an observation that names and judges this report. */
-  function isNamed(report: ImportedOutput) {
-    /** Skip an observation that the verdict ignores or that neither passes nor fails. */
-    function countsAndJudgesReport(entry: RecordEntry) {
-      return (
-        matches(entry, plan, candidate) &&
-        namesReport(entry, report) &&
-        judgesReport(supported(entry, plan, verified))
-      );
-    }
-
-    return records.some(countsAndJudgesReport);
+  /** Skip an observation that the verdict ignores. */
+  function countsForPlan(entry: RecordEntry) {
+    return matches(entry, plan, candidate);
   }
 
-  return reports.filter(isNamed);
+  /** Skip an observation that neither passes nor fails by itself. */
+  function passesOrFails(entry: RecordEntry) {
+    return judgesReport(supported(entry, plan, reports));
+  }
+
+  return attributable(records.filter(countsForPlan)).filter(passesOrFails);
 }
 
-/**
- * Select a criterion's current reports and decide whether they are complete. They are not if the
- * report of a started run is missing, or if no observation of this criterion that passes or fails
- * by itself names it.
- */
-function countedReports(
+/** List the started operations whose own report one of these observations judges. */
+function judgedOperations(
+  operations: readonly StartedOperation[],
+  reports: readonly ImportedOutput[],
+  observations: readonly RecordEntry[],
+) {
+  /** Look for an observation that judges this report. */
+  function isJudgedReport(report: ImportedOutput) {
+    /** Compare the report with the one that this observation names. */
+    function judgesThisReport(entry: RecordEntry) {
+      return supports(report, entry);
+    }
+
+    return observations.some(judgesThisReport);
+  }
+
+  const judged = reports.filter(isJudgedReport);
+
+  /** Look for a judged report that the operation itself left. */
+  function hasJudgedReport(operation: StartedOperation) {
+    /** Attribute one report to the operation. */
+    function cameFromOperation(report: ImportedOutput) {
+      return isProducedBy(report, operation);
+    }
+
+    return judged.some(cameFromOperation);
+  }
+
+  return operations.filter(hasJudgedReport);
+}
+
+/** Copy only the two names of an operation, because the caller's object can hold more. */
+function operationName({ ownerId, operationId }: StartedOperation): StartedOperation {
+  return {
+    ownerId,
+    operationId,
+  };
+}
+
+/** Name the check behind a verdict together with the operations that the verdict judged. */
+function describeUse(
+  { projectId, definition }: StartedCheck,
+  judged: readonly StartedOperation[],
+): UsedCheck {
+  return {
+    projectId,
+    definition,
+    operations: judged.map(operationName),
+  };
+}
+
+/** Lower a pass to inconclusive and keep its samples. Return any other verdict unchanged. */
+function withoutPass(verdict: Verdict): Verdict {
+  if (verdict.status !== "passed") {
+    return verdict;
+  }
+
+  return {
+    ...verdict,
+    status: "inconclusive",
+  };
+}
+
+/** Compute one criterion's verdict from the reports that its present check produced. */
+function assessImports(
   plan: Plan,
   candidate: Request["candidate"],
   records: readonly RecordEntry[],
   check: StartedCheck | undefined,
   imports: readonly ImportedOutput[],
-): CountedReports {
+): ImportVerdict {
   // Without a present check, nothing shows that a stored report is still current.
   if (check === undefined) {
     return {
-      verified: [],
-      complete: false,
+      ...assess(plan, candidate, records, []),
+      check: null,
     };
   }
 
   const reports = currentReports(plan, candidate, check, imports);
 
-  const named = namedReports(plan, candidate, records, reports);
+  const verdict = assess(plan, candidate, records, reports);
+
+  const observations = judgingObservations(plan, candidate, records, reports);
+
+  const judged = judgedOperations(check.operations, reports, observations);
+
+  const isComplete = judged.length === check.operations.length;
+
+  // A report that is missing or that nobody judged can belong to a failed run, which a pass beside
+  // it would hide.
+  const supportedVerdict = isComplete ? verdict : withoutPass(verdict);
 
   return {
-    verified: reportIdentities(reports),
-    complete: everyOperationReported(check.operations, named),
+    ...supportedVerdict,
+    check: describeUse(check, judged),
   };
 }
 
 /**
  * Recompute each verdict, counting an import only for the check that produced it. A criterion
- * passes only if every started operation of its check has a current report that an observation of
- * this criterion names, and that observation must pass or fail by itself. A reported pass with a
- * failed required item or without the planned metric does neither. Otherwise a pass could hide a
- * failed run whose report is missing or was never judged. After a run that ended early or skipped
- * the check, a passing retry on the same candidate therefore stays inconclusive, unless both
- * reports have equal bytes. The observations come from the trusted harness, and their status is
- * not compared with the content of the report. One import can support several trials of its
- * criterion.
+ * passes only if an observation judges the current report of every started operation of its check,
+ * and that observation must pass or fail by itself. A reported pass with a failed required item or
+ * without the planned metric does neither. Otherwise a pass could hide a failed run whose report is
+ * missing or was never judged. After a run that ended early or skipped the check, a passing retry
+ * on the same candidate therefore stays inconclusive. An observation with an `operationId` judges
+ * only that operation. Without any such observation of the criterion, one observation judges every
+ * operation whose report has the same owner and bytes, so a skipped run can stay unnoticed.
+ * The observations come from the trusted harness, and their status is not compared with the content
+ * of the report. One import can support several trials of its criterion.
  * @param input Evaluation without `verified`. Malformed input throws, as it does in evaluate.
  * @param checks Present check for each criterion identifier. Without one, no report is current.
- * @param imports Outputs whose bytes are stored under their owner and digest.
- * @returns The same frozen result as evaluate.
+ * @param imports Outputs whose bytes are stored under their project, owner and digest.
+ * @returns The frozen result of evaluate, in which each verdict also names the check it used.
  */
 export function evaluateImports(
   input: unknown,
   checks: ReadonlyMap<string, StartedCheck>,
   imports: readonly ImportedOutput[],
-): ReturnType<typeof evaluate> {
+) {
   const request = decodeUnverified(input);
 
   // One shared list would let a report of one criterion support another with the same bytes.
-  /** Select this criterion's own reports and note whether one is missing or was never judged. */
-  function importedReports(plan: Plan, records: readonly RecordEntry[]) {
-    return countedReports(plan, request.candidate, records, checks.get(plan.id), imports);
+  /** Rely only on the reports of this criterion's own check. */
+  function assessOwnReports(plan: Plan, records: readonly RecordEntry[]) {
+    return assessImports(plan, request.candidate, records, checks.get(plan.id), imports);
   }
 
-  return judge(request, importedReports);
+  return judge(request, assessOwnReports);
 }

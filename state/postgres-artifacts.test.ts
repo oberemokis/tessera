@@ -15,6 +15,7 @@ import {
   setReader,
   importArtifact,
   readImport,
+  type AuditUnavailable,
   type ImportRecord,
   type ImportRefused,
   type LoadedOutput,
@@ -195,7 +196,7 @@ const deniedEntry = {
   ...allowedEntry,
   result: "denied",
   target: "redacted",
-  policy: "redacted",
+  policy: "client-v1",
 };
 
 /** Describe what the permit of a read is asked about. */
@@ -698,9 +699,11 @@ postgresSuite(
           load: Effect.Effect<LoadedOutput, E>,
           permit: ImportPermit = allowImport,
           seconds = 3600,
+          policy?: string,
         ) {
+          // An absent name stays undefined, so the import applies its own default.
           return database().runPromise(
-            Effect.result(importArtifact(owner, record, load, seconds, permit)),
+            Effect.result(importArtifact(owner, record, load, seconds, permit, policy)),
           );
         }
 
@@ -908,6 +911,7 @@ postgresSuite(
 
             expectRecord(await readRecord(), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -1028,6 +1032,7 @@ postgresSuite(
 
             expectRecord(await readRecord(), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -1221,11 +1226,13 @@ postgresSuite(
 
             expectRecord(await readRecord(), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
             expectRecord(await readRecord(owner, other.operationId), {
               ...other,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
           },
@@ -1370,6 +1377,7 @@ postgresSuite(
 
             expectRecord(await readRecord(reader), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -1445,6 +1453,7 @@ postgresSuite(
 
             expectRecord(await readRecord(reader), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -1473,6 +1482,7 @@ postgresSuite(
 
             expectRecord(await readRecord(), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -1791,6 +1801,7 @@ postgresSuite(
 
             expectRecord(await database().runPromise(waitForBytes(allowed, Effect.void)), {
               ...imported,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
           },
@@ -1844,6 +1855,7 @@ postgresSuite(
               await database().runPromise(readUnder(reader, imported.operationId, first.decide)),
               {
                 ...imported,
+                projectId: owner.projectId,
                 ownerId: owner.actorId,
               },
             );
@@ -1863,6 +1875,7 @@ postgresSuite(
 
             expectRecord(await readRecord(reader, other.operationId), {
               ...other,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
           },
@@ -2041,6 +2054,7 @@ postgresSuite(
 
             expectRecord(await readRecord(owner, other.operationId), {
               ...other,
+              projectId: owner.projectId,
               ownerId: owner.actorId,
             });
 
@@ -2052,6 +2066,460 @@ postgresSuite(
                 objects: 1,
               },
             ]);
+          },
+        );
+
+        /** Replace the stored bytes of the output, past the database's own integrity check. */
+        async function damageOutput() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          await database().runPromise(
+            sql`alter table tessera_artifacts drop constraint artifact_integrity`,
+          );
+
+          await database().runPromise(
+            sql`update tessera_artifacts set content=decode('00','hex') where digest=${outputDigest}`,
+          );
+        }
+
+        /** Put the recorded bytes back under the damaged object. */
+        async function repairOutput() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          await database().runPromise(
+            sql`update tessera_artifacts set content=${output} where digest=${outputDigest}`,
+          );
+        }
+
+        /** Read how long the stored objects are retained, as the database writes it. */
+        async function retention() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          return database().runPromise(
+            sql`select retain_until::text as retention from tessera_artifacts`,
+          );
+        }
+
+        /** The retention moved, so an unchanged one would have shown a rolled back extension. */
+        function expectExtended(observed: unknown, earlier: readonly object[]) {
+          expect(observed).not.toEqual(earlier);
+        }
+
+        test(
+          "refuses an import over a damaged object and leaves its retention",
+          /** A new record must not point at bytes that nobody can read. */
+          async function refuseDamagedObject() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+              producer: "orca",
+            };
+
+            expectImported(await importOutput(), outputRef);
+
+            await damageOutput();
+
+            const before = await retention();
+
+            expectFailure(await importOutput(other, output, 7200), {
+              _tag: "EvidenceUnavailable",
+            });
+
+            expectRows(await stored(), [
+              {
+                imports: 1,
+                objects: 1,
+              },
+            ]);
+
+            expectRows(await retention(), before);
+
+            expectAudit(await audit(), [allowedEntry]);
+
+            await repairOutput();
+
+            expectImported(await importOutput(other, output, 7200), outputRef);
+
+            expectRows(await stored(), [
+              {
+                imports: 2,
+                objects: 1,
+              },
+            ]);
+
+            expectExtended(await retention(), before);
+          },
+        );
+
+        test(
+          "refuses an import inside another transaction before any question",
+          /** A rollback of the outer transaction could remove the record of a denial. */
+          async function refuseNestedImport() {
+            let asked = 0;
+
+            let loads = 0;
+
+            /** Count the question and refuse it. */
+            function countAndRefuse() {
+              asked += 1;
+
+              return false;
+            }
+
+            /** Answer each question with a counted refusal. */
+            function askRefusal() {
+              return Effect.sync(countAndRefuse);
+            }
+
+            /** Count the load and deliver the output. */
+            function loadOutput() {
+              loads += 1;
+
+              return loaded(output);
+            }
+
+            const load = Effect.sync(loadOutput);
+
+            /** Try the import inside a transaction, which then writes on its own. */
+            function* importInsideTransaction() {
+              const sql = yield* SqlClient.SqlClient;
+
+              const outcome = yield* Effect.result(
+                importArtifact(owner, imported, load, 3600, askRefusal),
+              );
+
+              yield* sql`create table outer_work as select 1 as committed`;
+
+              return outcome;
+            }
+
+            const sql = await database().runPromise(SqlClient.SqlClient);
+
+            const nested = await database().runPromise(
+              sql.withTransaction(Effect.gen(importInsideTransaction)),
+            );
+
+            expectRefused(nested, "Nested");
+
+            expectLoads(asked, 0);
+
+            expectLoads(loads, 0);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectAudit(await audit(), []);
+
+            expectRows(await database().runPromise(sql`select committed from outer_work`), [
+              {
+                committed: 1,
+              },
+            ]);
+
+            expectRefused(await attempt(imported, load, askRefusal), "Denied");
+
+            expectLoads(asked, 1);
+
+            expectAudit(await audit(), [deniedEntry]);
+          },
+        );
+
+        test(
+          "records the policy that decided",
+          /** Both outcomes name the caller's policy, and a blank name asks no question. */
+          async function recordDecidingPolicy() {
+            const other = {
+              ...imported,
+              operationId: "OP-orca",
+            };
+
+            const load = Effect.succeed(loaded(output));
+
+            const policy = "imports-v2";
+
+            const permit = permitFor<ImportQuestion>(imported.operationId);
+
+            expectFailure(await attempt(imported, load, permit.decide, 3600, " "), {
+              _tag: "SchemaError",
+            });
+
+            expectLoads(permit.asked.length, 0);
+
+            expectAudit(await audit(), []);
+
+            expectRefused(await attempt(imported, load, refuseImport, 3600, policy), "Denied");
+
+            expectImported(await attempt(imported, load, permit.decide, 3600, policy), outputRef);
+
+            expectRefused(await attempt(other, load, refuseImport), "Denied");
+
+            expectImported(await attempt(other, load), outputRef);
+
+            expectAudit(await audit(), [
+              {
+                ...deniedEntry,
+                policy,
+                reason: "forbidden",
+              },
+              {
+                ...allowedEntry,
+                target: imported.operationId,
+                policy,
+                reason: "allow",
+              },
+              {
+                ...deniedEntry,
+                reason: "forbidden",
+              },
+              {
+                ...allowedEntry,
+                target: other.operationId,
+                policy: "client-v1",
+                reason: "allow",
+              },
+            ]);
+          },
+        );
+
+        /** Time one import while another connection keeps the audit table locked. */
+        function importWhileAuditBlocked(permit: ImportPermit) {
+          /** Hold the lock until the import ends, or long enough to show that nothing limits it. */
+          function* timeBlockedImport() {
+            const sql = yield* SqlClient.SqlClient;
+
+            const lock = yield* holdLock(sql`lock table tessera_audit in share row exclusive mode`);
+
+            // Without a time limit on the write, this release fails the test instead of hanging it.
+            const guard = yield* Effect.sleep("12 seconds").pipe(
+              Effect.andThen(Deferred.succeed(lock.release, undefined)),
+              Effect.forkChild,
+            );
+
+            const load = Effect.succeed(loaded(output));
+
+            const started = performance.now();
+
+            const outcome = yield* Effect.result(
+              importArtifact(owner, imported, load, 3600, permit),
+            );
+
+            const elapsed = performance.now() - started;
+
+            // A cancellation under way must reach the statement before the lock lets it through.
+            yield* sql`select pg_sleep(0.5)`;
+
+            yield* Fiber.interrupt(guard);
+
+            yield* Deferred.succeed(lock.release, undefined);
+
+            yield* Fiber.join(lock.fiber);
+
+            return {
+              outcome,
+              elapsed,
+            };
+          }
+
+          return Effect.gen(timeBlockedImport);
+        }
+
+        /** The blocked write ends as a typed failure around the stated limit of five seconds. */
+        function expectTimelyAuditFailure(observed: {
+          /** Keep the import's success or typed failure. */
+          readonly outcome: unknown;
+          /** Measure the import's duration in milliseconds. */
+          readonly elapsed: number;
+        }) {
+          const tag: AuditUnavailable["_tag"] = "AuditUnavailable";
+
+          expectFailure(observed.outcome, {
+            _tag: tag,
+          });
+
+          expect(observed.elapsed).toBeGreaterThan(4000);
+
+          expect(observed.elapsed).toBeLessThan(9000);
+        }
+
+        test(
+          "ends a blocked audit write in time",
+          {
+            timeout: 40_000,
+          },
+
+          /** Neither a denial nor an allowed import waits for the audit table without end. */
+          async function limitBlockedAudit() {
+            const denied = await database().runPromise(importWhileAuditBlocked(refuseImport));
+
+            expectTimelyAuditFailure(denied);
+
+            const allowed = await database().runPromise(importWhileAuditBlocked(allowImport));
+
+            expectTimelyAuditFailure(allowed);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectAudit(await audit(), []);
+
+            const load = Effect.succeed(loaded(output));
+
+            expectRefused(await attempt(imported, load, refuseImport), "Denied");
+
+            expectImported(await attempt(imported, load), outputRef);
+
+            expectAudit(await audit(), [deniedEntry, allowedEntry]);
+          },
+        );
+
+        /** Allow the two questions up to the reservation and refuse every later one. */
+        function rightUntilReserved() {
+          let asked = 0;
+
+          /** Count the question and answer it from its position. */
+          function countAndDecide() {
+            asked += 1;
+
+            return asked <= 2;
+          }
+
+          /** Answer each question when it is asked. */
+          function askRight() {
+            return Effect.sync(countAndDecide);
+          }
+
+          /** Tell how many questions have been asked. */
+          function questions() {
+            return asked;
+          }
+
+          return {
+            permit: askRight,
+            questions,
+          };
+        }
+
+        /** List every import and object with all of their columns. */
+        async function rows() {
+          const sql = await database().runPromise(SqlClient.SqlClient);
+
+          return database().runPromise(sql`select
+            (select jsonb_agg(to_jsonb(i) order by operation_id)::text from tessera_imports i)
+              as imports,
+            (select jsonb_agg(to_jsonb(a) order by digest)::text from tessera_artifacts a)
+              as objects`);
+        }
+
+        /** Leave the committed import as it is. */
+        async function keepImport() {}
+
+        /** Collect the unretained bytes, which marks their import as expired. */
+        async function expireImport() {
+          expectCollectedDigests(await collect(), [outputDigest]);
+        }
+
+        test.each<{
+          /** Name the other failure in the case title. */
+          readonly failure: string;
+          /** Replace these facts of the first record in the repeated call. */
+          readonly change: Partial<ImportRecord>;
+          /** Change the committed import before the repeated call. */
+          readonly disturb: () => Promise<void>;
+          /** Require this failure of the same call under a lasting right. */
+          readonly control: object;
+        }>([
+          {
+            failure: "another record",
+            change: {
+              tool: "oxlint",
+            },
+            disturb: keepImport,
+            control: {
+              _tag: "ImportRefused",
+              reason: "Conflict",
+            },
+          },
+          {
+            failure: "damaged bytes",
+            change: {},
+            disturb: damageOutput,
+            control: {
+              _tag: "EvidenceUnavailable",
+            },
+          },
+          {
+            failure: "expired",
+            change: {},
+            disturb: expireImport,
+            control: {
+              _tag: "EvidenceUnavailable",
+            },
+          },
+        ])(
+          "hides why a repeated import failed once the right has ended: $failure",
+          /** A caller who lost the right learns nothing about the stored record. */
+          async function hideRepeatFailure({ change, disturb, control }) {
+            expectImported(await importOutput(imported, output, 0), outputRef);
+
+            await disturb();
+
+            const second = {
+              ...imported,
+              ...change,
+            };
+
+            const load = Effect.succeed(loaded(output));
+
+            const right = rightUntilReserved();
+
+            const before = await rows();
+
+            expectRefused(await attempt(second, load, right.permit), "Denied");
+
+            expectLoads(right.questions(), 3);
+
+            const entries = await audit();
+
+            expectAudit(entries, [allowedEntry, deniedEntry]);
+
+            expectRedacted(entries, [outputDigest, imported.operationId]);
+
+            expectRows(await rows(), before);
+
+            expectFailure(await attempt(second, load), control);
+          },
+        );
+
+        test(
+          "hides a mismatched load once the right has ended",
+          /** A failure of the first store is hidden like that of a repetition. */
+          async function hideStoreFailure() {
+            const load = Effect.succeed(loaded(otherOutput));
+
+            const right = rightUntilReserved();
+
+            expectRefused(await attempt(imported, load, right.permit), "Denied");
+
+            expectLoads(right.questions(), 3);
+
+            expectAudit(await audit(), [deniedEntry]);
+
+            expectRows(await stored(), [
+              {
+                imports: 0,
+                objects: 0,
+              },
+            ]);
+
+            expectRefused(await attempt(imported, load), "Mismatch");
           },
         );
       },

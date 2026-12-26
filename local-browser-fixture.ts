@@ -437,6 +437,11 @@ export function evaluateCheck(
     digest: report?.digest,
   };
 
+  // Without a report there is no operation to name, and the evaluation rejects an undefined one.
+  const judged = report && {
+    operationId: report.operationId,
+  };
+
   return evaluateImports(
     {
       candidate,
@@ -462,6 +467,7 @@ export function evaluateCheck(
           failures: [],
           measurement: null,
           report: reference,
+          ...judged,
         },
       ],
     },
@@ -470,6 +476,7 @@ export function evaluateCheck(
       [
         "CRITERION-browser",
         {
+          projectId: owner.projectId,
           definition: checkDefinition("browser-check", check),
           operations: [
             {

@@ -158,12 +158,20 @@ Only the owner and explicitly granted readers can retrieve the bytes.
 owner and operation. One transaction reserves the operation, loads the bytes, checks
 their size, digest and confirmed media type against the record, stores them and writes
 the audit entry. The permit receives the record with its owner. It is asked before the
-reservation, after it and before the commit. A failed import keeps neither its record
-nor its bytes; a refused permission adds only a redacted audit entry. That denial is
-recorded even if the caller is interrupted. An allowed import is audited under the
-policy `client-v1`, as the audited reads are. A permitted repeat returns the same
+reservation, after it and before the commit, or after a failure of the load or the
+store. A refusal then hides that failure. A failed import keeps neither its record nor
+its bytes; a refused permission adds only a redacted audit entry. That denial is
+recorded even if the caller is interrupted. A permitted repeat returns the same
 reference without reading the file again. Another record for the same operation is a
-`Conflict`.
+`Conflict`. An import over a damaged object fails with `EvidenceUnavailable`.
+
+Each audit entry states its outcome and the policy that the caller names, by default
+`client-v1`. Nothing verifies that name. If the entry is not written within five seconds,
+the import fails with `AuditUnavailable`. Treat it as refused; the entry can be missing.
+
+Inside an open transaction of the same client the import fails with `Nested` before any
+question, because a rollback there would remove the denial. A transaction of another
+client is not detected.
 
 The import row does not keep the bytes alive: imports without a pin follow normal
 retention. A collected import stays expired, even if equal bytes are stored again. A
@@ -171,7 +179,8 @@ repeat then fails with `EvidenceUnavailable` and does not create the import agai
 
 A reader grant belongs to the bytes, which several operations can share. `readImport`
 therefore asks its permit for the exact owner and operation, and also requires current
-access to the bytes. It writes no audit entry, so the caller audits reads.
+access to the bytes. It returns the record with its project and owner. It writes no audit
+entry, so the caller audits reads.
 
 Pass the ordered mandatory references from the trusted workflow as the third
 argument to `startExecution`. They form part of request identity. Every start

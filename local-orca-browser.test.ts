@@ -30,7 +30,7 @@ import {
   storedReport,
   twoStepCheck,
 } from "./local-browser-fixture.ts";
-import { isBrowserReady, unavailableTools } from "./local-browser.ts";
+import { checkDefinition, isBrowserReady, unavailableTools } from "./local-browser.ts";
 import {
   browserCases,
   demo,
@@ -909,6 +909,16 @@ postgresSuite(
                 criterion: "CRITERION-browser",
                 status: verdict,
                 samples: verdict === "passed" ? ["OBSERVATION-1"] : [],
+                check: {
+                  projectId: owner.projectId,
+                  definition: checkDefinition("browser-check", check),
+                  operations: [
+                    {
+                      ownerId: owner.actorId,
+                      operationId: report?.operationId,
+                    },
+                  ],
+                },
               },
             ]);
           },

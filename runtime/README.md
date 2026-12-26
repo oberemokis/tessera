@@ -130,6 +130,11 @@ proves nothing.
 Only the output of a command that the host started itself can be a report. An agent can
 write a file that looks like one, and a matching claim does not change that.
 
+To judge reports with [evaluateImports](../evaluation/evidence.ts), name the project that
+stores them in the check and the operation of each report as `operationId` in its
+observation. If no observation of a criterion names its operation, two runs with equal
+reports cannot be told apart, and a skipped run can stay unnoticed.
+
 The artifact interface of OpenCode 2.5.1 is experimental and off by default. In a probe
 it answered "Artifacts are disabled", so Tessera does not use it. Its absence never
 justifies reading another place.

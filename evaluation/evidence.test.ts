@@ -6,6 +6,7 @@ import {
   type ImportedOutput,
   type StartedCheck,
   type StartedOperation,
+  type UsedCheck,
 } from "./evidence.ts";
 
 /** Observe the first criterion evaluated for this trial. */
@@ -493,7 +494,11 @@ it(
 
 const definition = "d".repeat(64);
 
+// The storage project differs from `candidate.project`, so neither can stand in for the other.
+const projectId = "PROJECT-evaluated";
+
 const imported: ImportedOutput = {
+  projectId,
   ownerId: report.ownerId,
   digest: report.digest,
   operationId: "OP-tests",
@@ -511,8 +516,38 @@ function startedCheck({ ownerId, operationId }: StartedOperation): StartedCheck 
   };
 
   return {
+    projectId,
     definition,
     operations: [started],
+  };
+}
+
+/** Keep only the two names of a started operation, as a verdict lists it. */
+function operationName({ ownerId, operationId }: StartedOperation): StartedOperation {
+  const named = {
+    ownerId,
+    operationId,
+  };
+
+  return named;
+}
+
+/** Describe the present test check as a verdict names it after judging these operations. */
+function usedCheck(...judged: readonly StartedOperation[]): UsedCheck {
+  return {
+    projectId,
+    definition,
+    operations: judged.map(operationName),
+  };
+}
+
+/** Describe the whole verdict of the test criterion. */
+function testsVerdict(status: string, samples: readonly string[], check: UsedCheck) {
+  return {
+    criterion: tests.id,
+    status,
+    samples,
+    check,
   };
 }
 
@@ -567,6 +602,7 @@ it(
         criterion: "tests",
         status: "inconclusive",
         samples: [],
+        check: usedCheck(),
       },
     ]);
   },
@@ -794,11 +830,16 @@ it(
         criterion: "tests",
         status: "passed",
         samples: ["run-1"],
+        check: usedCheck(imported),
       },
       {
         criterion: "lint",
         status: "inconclusive",
         samples: [],
+        check: {
+          ...usedCheck(),
+          definition: lintCheck.definition,
+        },
       },
     ]);
   },
@@ -903,6 +944,7 @@ it(
       criterion: "tests",
       status: "passed",
       samples: ["run-1"],
+      check: usedCheck(imported),
     };
 
     expectVerdicts(assessBoth(imported.operationId), [
@@ -911,6 +953,7 @@ it(
         criterion: "tests-again",
         status: "passed",
         samples: ["run-2"],
+        check: usedCheck(imported),
       },
     ]);
 
@@ -920,6 +963,7 @@ it(
         criterion: "tests-again",
         status: "inconclusive",
         samples: [],
+        check: usedCheck(),
       },
     ]);
   },
@@ -928,6 +972,7 @@ it(
 /** Describe the present test check after the harness ran it in each of these operations. */
 function testsRanIn(...operations: StartedOperation[]): ReadonlyMap<string, StartedCheck> {
   const check = {
+    projectId,
     definition,
     operations,
   };
@@ -1130,5 +1175,305 @@ it(
     expectTrialStatus(assessTrials([imported]), "inconclusive");
 
     expectTrialStatus(assessTrials([repeated]), "inconclusive");
+  },
+);
+
+// Same owner and report bytes as `imported`, stored under another operation.
+const repeatedImport: ImportedOutput = {
+  ...imported,
+  operationId: "OP-tests-repeat",
+};
+
+const firstRun = {
+  ...run,
+  operationId: imported.operationId,
+};
+
+const repeatedRun = {
+  ...run,
+  observation: "run-2",
+  operationId: repeatedImport.operationId,
+};
+
+it.each<{
+  /** Name what left the first run without a verdict. */
+  readonly gap: string;
+  /** Replace that outcome of the first run's observation. */
+  readonly leftover: Partial<typeof firstRun>;
+}>([
+  {
+    gap: "skipped",
+    leftover: {
+      check: "skipped",
+    },
+  },
+  {
+    gap: "failed",
+    leftover: {
+      operation: "failed",
+    },
+  },
+])(
+  "keeps a passing repeat with equal bytes inconclusive until the $gap first run is judged",
+  /** A repeat that writes the same report must not speak for the run before it. */
+  function requireOwnVerdictOfFirstRun({ leftover }) {
+    const unjudged = {
+      ...firstRun,
+      ...leftover,
+    };
+
+    const rejudged = {
+      ...firstRun,
+      observation: "run-3",
+    };
+
+    const rejected = {
+      ...rejudged,
+      check: "failed",
+    };
+
+    /** Evaluate both runs, followed by any later observation of the first one. */
+    function verdictsAfter(...later: object[]) {
+      const records = [unjudged, repeatedRun, ...later];
+
+      const imports = [imported, repeatedImport];
+
+      const bothRan = testsRanIn(imported, repeatedImport);
+
+      return assessImports(records, imports, bothRan).verdicts;
+    }
+
+    expectVerdicts(verdictsAfter(), [
+      testsVerdict("inconclusive", ["run-2"], usedCheck(repeatedImport)),
+    ]);
+
+    expectVerdicts(verdictsAfter(rejudged), [
+      testsVerdict("passed", ["run-2"], usedCheck(imported, repeatedImport)),
+    ]);
+
+    expectVerdicts(verdictsAfter(rejected), [
+      testsVerdict("failed", ["run-2"], usedCheck(imported, repeatedImport)),
+    ]);
+  },
+);
+
+it(
+  "does not support an observation with the equal report of another operation",
+  /** A bound pass or failure needs the report that its own operation left. */
+  function requireReportOfOwnOperation() {
+    const bothRan = testsRanIn(imported, repeatedImport);
+
+    const passes = [firstRun, repeatedRun];
+
+    const failure = [
+      {
+        ...firstRun,
+        check: "failed",
+      },
+      repeatedRun,
+    ];
+
+    const onlyRepeat = [repeatedImport];
+
+    const both = [imported, repeatedImport];
+
+    expectVerdicts(assessImports(passes, onlyRepeat, bothRan).verdicts, [
+      testsVerdict("inconclusive", ["run-2"], usedCheck(repeatedImport)),
+    ]);
+
+    expectVerdicts(assessImports(failure, onlyRepeat, bothRan).verdicts, [
+      testsVerdict("inconclusive", ["run-2"], usedCheck(repeatedImport)),
+    ]);
+
+    expectVerdicts(assessImports(passes, both, bothRan).verdicts, [
+      testsVerdict("passed", ["run-1"], usedCheck(imported, repeatedImport)),
+    ]);
+
+    expectVerdicts(assessImports(failure, both, bothRan).verdicts, [
+      testsVerdict("failed", ["run-2"], usedCheck(imported, repeatedImport)),
+    ]);
+  },
+);
+
+it(
+  "lets an unbound observation judge no operation beside a bound one",
+  /** An observation without an operation keeps its outcome but cannot complete a bound history. */
+  function separateUnboundFromBound() {
+    const boundRetry = {
+      ...passingRetry,
+      operationId: retryImport.operationId,
+    };
+
+    // A cached observation does not match the plan, so its operation binds nothing.
+    const cachedRetry = {
+      ...boundRetry,
+      observation: "cache-1",
+      source: "cache",
+    };
+
+    const unboundFailure = {
+      ...run,
+      check: "failed",
+    };
+
+    /** Evaluate these observations after both operations left their reports. */
+    function verdictsOf(...records: object[]) {
+      const imports = [imported, retryImport];
+
+      const bothRan = testsRanIn(imported, retryImport);
+
+      return assessImports(records, imports, bothRan).verdicts;
+    }
+
+    expectVerdicts(verdictsOf(run, passingRetry), [
+      testsVerdict("passed", ["run-1"], usedCheck(imported, retryImport)),
+    ]);
+
+    expectVerdicts(verdictsOf(run, passingRetry, cachedRetry), [
+      testsVerdict("passed", ["run-1"], usedCheck(imported, retryImport)),
+    ]);
+
+    expectVerdicts(verdictsOf(run, boundRetry), [
+      testsVerdict("inconclusive", ["run-1"], usedCheck(retryImport)),
+    ]);
+
+    expectVerdicts(verdictsOf(unboundFailure, boundRetry), [
+      testsVerdict("failed", ["run-2"], usedCheck(retryImport)),
+    ]);
+  },
+);
+
+it(
+  "counts only the imports of the evaluated project",
+  /** Equal owner, operation and digest in another project prove nothing here. */
+  function separateProjects() {
+    const foreign = {
+      ...imported,
+      projectId: "PROJECT-other",
+    };
+
+    expectVerdicts(assessImports([run], [foreign]).verdicts, [
+      testsVerdict("inconclusive", [], usedCheck()),
+    ]);
+
+    expectVerdicts(assessImports([run], [foreign, imported]).verdicts, [
+      testsVerdict("passed", ["run-1"], usedCheck(imported)),
+    ]);
+  },
+);
+
+/** The named check, its list and both of its operations are frozen. */
+function expectFrozenCheck(observed: UsedCheck | null | undefined) {
+  const parts = [observed, observed?.operations, ...(observed?.operations ?? [])];
+
+  expect(parts.map(Object.isFrozen)).toEqual([true, true, true, true]);
+}
+
+it(
+  "names the definition and the judged operations of a verdict",
+  /** A verdict shows which check it used, in the order of that check, or that none is present. */
+  function describeUsedCheck() {
+    const repeated = {
+      ...tests,
+      id: "tests-again",
+    };
+
+    const lint = {
+      ...tests,
+      id: "lint",
+      tool: "oxlint",
+    };
+
+    // Whole imports as operations show that a verdict copies only their two names.
+    const ran: StartedCheck = {
+      projectId,
+      definition,
+      operations: [retryImport, imported],
+    };
+
+    const present = new Map([
+      [tests.id, ran],
+      [repeated.id, ran],
+    ]);
+
+    const halfJudged = {
+      ...run,
+      criterion: repeated.id,
+      observation: "run-3",
+    };
+
+    const unchecked = {
+      ...run,
+      criterion: lint.id,
+      tool: lint.tool,
+      observation: "lint-1",
+      command: ["oxlint"],
+    };
+
+    const request = {
+      candidate,
+      criteria: [tests, repeated, lint],
+      records: [run, passingRetry, halfJudged, unchecked],
+    };
+
+    const { verdicts } = evaluateImports(request, present, [imported, retryImport]);
+
+    expectVerdicts(verdicts, [
+      testsVerdict("passed", ["run-1"], usedCheck(retryImport, imported)),
+      {
+        criterion: "tests-again",
+        status: "inconclusive",
+        samples: ["run-3"],
+        check: usedCheck(imported),
+      },
+      {
+        criterion: "lint",
+        status: "inconclusive",
+        samples: [],
+        check: null,
+      },
+    ]);
+
+    expectFrozenCheck(verdicts[0]?.check);
+  },
+);
+
+/** The plain evaluation retains the observation with its operation. */
+function expectKeptObservation(observed: unknown, expected: unknown) {
+  expect(observed).toEqual(expected);
+}
+
+it(
+  "keeps an observation with an operation in a plain evaluation",
+  /** Without imports the operation is stored but decides nothing; a blank one is malformed. */
+  function retainOperationInPlainEvaluation() {
+    const bound = {
+      ...run,
+      operationId: "OP-unrelated",
+    };
+
+    const blank = {
+      ...run,
+      operationId: " ",
+    };
+
+    const result = assess([bound]);
+
+    expectVerdicts(result.verdicts, [
+      {
+        criterion: "tests",
+        status: "passed",
+        samples: ["run-1"],
+      },
+    ]);
+
+    expectKeptObservation(result.records[0], bound);
+
+    /** Evaluate an observation whose operation name is blank. */
+    function assessBlankOperation() {
+      return assess([blank]);
+    }
+
+    expectInvalidEvidence(Result.try(assessBlankOperation), "Failure");
   },
 );

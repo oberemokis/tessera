@@ -1970,6 +1970,7 @@ function claimedRead(output: ProducedOutput) {
   const claimed: ReadBack = {
     stored: {
       ...importRecord(output),
+      projectId: owner.projectId,
       ownerId: owner.actorId,
     },
     report: {
@@ -2146,10 +2147,11 @@ function readAsColleague({ record }: Imported) {
   return readImport(colleague, key, allowRead);
 }
 
-/** The stored record names the producer, tool, candidate and definition of its origin. */
+/** The stored record names the project, producer, tool, candidate and definition of its origin. */
 function expectOrigin(observed: object, { record }: Imported) {
   expect(observed).toEqual({
     ...record,
+    projectId: owner.projectId,
     ownerId: owner.actorId,
   });
 }
@@ -2217,9 +2219,10 @@ function criterionOf({ stored }: ReadBack) {
   };
 }
 
-/** Observe the status that the read bytes state, citing the stored report. */
+/** Observe the status that the read bytes state, citing the stored report and its operation. */
 function observationOf({ stored, report }: ReadBack) {
   return {
+    operationId: stored.operationId,
     candidate: stored.candidate,
     criterion: checkOf(stored.producer).criterion,
     tool: stored.tool,
@@ -2255,6 +2258,7 @@ function checksAt(reads: readonly ReadBack[], version: "present" | "changed") {
     const { criterion, definition } = checkOf(stored.producer);
 
     const check = {
+      projectId: owner.projectId,
       definition: version === "present" ? definition : sha256(Buffer.from(definition)),
       operations: startedOperations(stored.producer),
     };
@@ -2309,6 +2313,32 @@ function judgeReports(reads: readonly ReadBack[], version: "present" | "changed"
 /** The verdicts appear in the order of the reads. */
 function expectStatuses(observed: readonly string[], expected: readonly string[]) {
   expect(observed).toEqual(expected);
+}
+
+/** Return the check that each verdict states, in the order of the reads. */
+function usedChecks(reads: readonly ReadBack[]) {
+  const { verdicts } = evaluateReads(reads, "present");
+
+  /** Keep the check alone. */
+  function checkIn({ check }: (typeof verdicts)[number]) {
+    return check;
+  }
+
+  return verdicts.map(checkIn);
+}
+
+/** Expect a verdict to name the present definition and every started operation of its producer. */
+function fullCheck({ stored }: ReadBack) {
+  return {
+    projectId: owner.projectId,
+    definition: checkOf(stored.producer).definition,
+    operations: startedOperations(stored.producer),
+  };
+}
+
+/** Each verdict names its own definition and exactly the operations that the host started for it. */
+function expectNamedChecks(reads: readonly ReadBack[]) {
+  expect(usedChecks(reads)).toEqual(reads.map(fullCheck));
 }
 
 /** Reading an ungranted import fails like reading a missing one. */
@@ -2440,6 +2470,8 @@ function exchangeImports(service: Service) {
     const reads = [openCodeRead, orcaRead];
 
     expectStatuses(judgeReports(reads, "present"), ["inconclusive", "passed"]);
+
+    expectNamedChecks(reads);
 
     expectStatuses(judgeReports(reads, "changed"), ["inconclusive", "inconclusive"]);
 

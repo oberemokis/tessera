@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../digest.ts";
-import { Data, Effect, Schema as S } from "effect";
+import { Data, Effect, Option, Schema as S } from "effect";
 import { SqlClient, type Statement } from "effect/sql";
 import {
   ArtifactReference,
@@ -449,8 +449,16 @@ export class ImportRefused extends Data.TaggedError("ImportRefused")<{
     /** The same operation already has a different record. */
     | "Conflict"
     /** The loaded output does not have the recorded size, digest or media type. */
-    | "Mismatch";
+    | "Mismatch"
+    /** The caller's transaction is still open, and its rollback could remove a denial. */
+    | "Nested";
 }> {}
+
+/**
+ * Report that the audit entry of an import was not confirmed in time. Treat the import as refused.
+ * The entry can be missing.
+ */
+export class AuditUnavailable extends Data.TaggedError("AuditUnavailable") {}
 
 /** Fail on malformed input or a failed statement, as storing any other artifact does. */
 type StoreFailure = Effect.Error<ReturnType<typeof storeArtifact>>;
@@ -476,10 +484,19 @@ type ReadPermit = (key: ImportKey) => Effect.Effect<boolean>;
 /** Fail on a malformed owner or operation identifier. */
 const decodeImportKey = S.decodeUnknownEffect(ImportKey);
 
+/** Fail on a policy name that an audit entry could not show. */
+const decodePolicy = S.decodeUnknownEffect(text);
+
 /** Receive an import record together with the owner of its bytes. */
 type StoredImport = ImportRecord & {
   /** Receive the identifier of the actor who owns the stored bytes. */
   readonly ownerId: string;
+};
+
+/** Receive an import as a reader finds it in the authenticated project. */
+type FoundImport = StoredImport & {
+  /** Receive the project that stores the import. It is not the project of the candidate. */
+  readonly projectId: string;
 };
 
 /** Answer at this moment whether exactly this import may be stored. */
@@ -680,7 +697,7 @@ function matchesRecord({ bytes, type }: LoadedOutput, record: ImportRecord) {
  * @param load Supplies the bytes and their confirmed media type. Its own failure passes through
  * unchanged.
  * @param seconds Minimum retention of the bytes in whole seconds.
- * @returns The owner and digest under which the bytes are stored.
+ * @returns The owner and digest under which the bytes are stored, once they have proved intact.
  */
 function storeOutput<E, R>(
   owner: Principal,
@@ -698,29 +715,71 @@ function storeOutput<E, R>(
       });
     }
 
-    return yield* storeArtifact(owner, loaded.bytes, seconds);
+    const ref = yield* storeArtifact(owner, loaded.bytes, seconds);
+
+    const sql = yield* SqlClient.SqlClient;
+
+    // An object that is already present keeps its content, which can be damaged. A record must not
+    // point at bytes that nobody can read.
+    yield* createArtifactReader(sql).verify(owner, ref);
+
+    return ref;
   }
 
   return Effect.gen(loadAndStore);
 }
 
-/**
- * Record one decision about an import. A denial names neither the operation nor its digest.
- * @param owner Principal who asked for the import.
- * @param operationId Operation of an allowed import. Omit it for a denial.
- */
-const auditImport = Effect.fn(function* ({ projectId, actorId }: Principal, operationId?: string) {
+/** State one decision about an import as its audit entry shows it. */
+type ImportDecision = {
+  /** Supply the outcome of the decision. */
+  readonly outcome:
+    /** The import was allowed until its last question. */
+    | "allowed"
+    /** The permit refused at least one question. */
+    | "denied";
+
+  /** Supply the name of the policy that decided. */
+  readonly policy: string;
+
+  /** Supply the operation of an allowed import. A denial says `redacted` instead. */
+  readonly target: string;
+};
+
+/** Insert the audit entry of one decision, however long the table is locked. */
+const insertDecision = Effect.fn(function* (
+  { projectId, actorId }: Principal,
+  { outcome, policy, target }: ImportDecision,
+) {
   const sql = yield* SqlClient.SqlClient;
 
   const requestId = `REQUEST-${randomUUID()}`;
 
-  const allowed = operationId !== undefined;
+  const reason = outcome === "allowed" ? "allow" : "forbidden";
 
   yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
- values(${projectId},${requestId},${actorId},'write.import',${operationId ?? "redacted"},
- ${allowed ? "client-v1" : "redacted"},'write',${allowed ? "allowed" : "denied"},
- ${allowed ? "allow" : "forbidden"})`;
+ values(${projectId},${requestId},${actorId},'write.import',${target},${policy},'write',
+ ${outcome},${reason})`;
 });
+
+/** Report an audit entry that was not confirmed in time. */
+function reportAuditUnavailable() {
+  return Effect.fail(new AuditUnavailable());
+}
+
+/**
+ * Record one decision about an import within five seconds, or fail with `AuditUnavailable`. The
+ * limit also holds where the caller cannot be interrupted.
+ * @param owner Principal who asked for the import.
+ * @param decision Outcome, policy and target, exactly as the entry shows them.
+ */
+function auditImport(owner: Principal, decision: ImportDecision) {
+  return insertDecision(owner, decision).pipe(
+    Effect.timeoutOrElse({
+      duration: "5 seconds",
+      orElse: reportAuditUnavailable,
+    }),
+  );
+}
 
 /** Report a refusing permit to the caller as `Denied`. This writes no audit entry. */
 function reportDenied() {
@@ -737,13 +796,15 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
 /**
  * Run an import's transaction and record a refusal after its rollback, at most once.
  * @param owner Principal who asked for the import.
+ * @param policy Name of the policy that the permit applies.
  * @param transaction Complete import. An interruption can end it while it loads or waits.
  * @param wasRefused Tells whether the permit refused, whatever the transaction's outcome shows.
  * @returns The outcome of the transaction, with a refusing permit reported as `Denied`. A failed
- * audit replaces that outcome.
+ * or late audit replaces that outcome.
  */
 function recordDenials<A, E, R>(
   owner: Principal,
+  policy: string,
   transaction: Effect.Effect<A, E | PermitRefused, R>,
   wasRefused: () => boolean,
 ) {
@@ -757,7 +818,12 @@ function recordDenials<A, E, R>(
       // during the rollback can replace the refusal or stand beside it. Judging by either reason
       // would miss the entry or write it twice.
       if (wasRefused()) {
-        yield* auditImport(owner);
+        yield* auditImport(owner, {
+          outcome: "denied",
+          policy,
+          // A denial names neither the operation nor its digest.
+          target: "redacted",
+        });
       }
 
       return yield* outcome;
@@ -769,20 +835,34 @@ function recordDenials<A, E, R>(
   return Effect.uninterruptibleMask(runAndRecord);
 }
 
+/** Refuse an import inside an open transaction of the same client. Another client's is not seen. */
+const requireOutermost = Effect.fn(function* (sql: SqlClient.SqlClient) {
+  const outer = yield* Effect.serviceOption(sql.transactionService);
+
+  if (Option.isSome(outer)) {
+    return yield* new ImportRefused({
+      reason: "Nested",
+    });
+  }
+});
+
 /**
  * Store an output once per operation with the record of its origin. Any failure or interruption
  * leaves neither the record nor the bytes. Another import of the operation waits for this one.
- * A denial is recorded even if the caller is interrupted. Do not call this inside another
- * transaction, because the rollback of the outer one would also remove the denial.
+ * A denial is recorded even if the caller is interrupted. The rollback of an outer transaction
+ * would remove it, so an import inside one fails with `Nested` before the first question.
+ * If the audit entry cannot be written within five seconds, the import fails with
+ * `AuditUnavailable`, and the entry can be missing.
  * The bytes have to be free of secrets, because nothing here inspects their content.
  * @param owner Trusted principal who will own the bytes.
  * @param record Origin, check and expected content of the output.
  * @param load Supplies the output's bytes and the media type that its reader confirmed. Its own
- * failure reaches the caller unchanged.
+ * failure reaches the caller unchanged, unless the right has ended by then.
  * @param seconds Minimum retention of the bytes in whole seconds.
  * @param permit Decides at each question whether the import is allowed. Only true allows it. It
- * receives the decoded record with its owner and has to apply the policy `client-v1`, whose name
- * the audit entry states, to exactly this operation.
+ * receives the decoded record with its owner and has to decide about exactly this operation.
+ * @param policy Nonblank name of the policy that the permit applies. Every audit entry states it,
+ * but nothing here can verify it.
  * @returns The owner and digest under which the bytes are stored.
  */
 export function importArtifact<E, R>(
@@ -791,9 +871,10 @@ export function importArtifact<E, R>(
   load: Effect.Effect<LoadedOutput, E, R>,
   seconds: number,
   permit: ImportPermit,
+  policy = "client-v1",
 ): Effect.Effect<
   Reference,
-  ImportRefused | StoreFailure | EvidenceUnavailable | E,
+  ImportRefused | AuditUnavailable | StoreFailure | EvidenceUnavailable | E,
   R | SqlClient.SqlClient
 > {
   /** Validate every input before a connection is used, then import in one transaction. */
@@ -804,7 +885,11 @@ export function importArtifact<E, R>(
 
     yield* decodeRetention(seconds);
 
+    const policyName = yield* decodePolicy(policy);
+
     const sql = yield* SqlClient.SqlClient;
+
+    yield* requireOutermost(sql);
 
     const { requireAllowed, wasRefused } = watchPermit(permit, {
       ...decoded,
@@ -823,21 +908,32 @@ export function importArtifact<E, R>(
       // it, the caller must not learn whether that import has a different record.
       yield* requireAllowed();
 
-      const ref = reserved
-        ? yield* storeOutput(principal, decoded, load, seconds)
-        : yield* repeatImport(principal, decoded);
+      /** Store the output of a new operation, or answer from what its first import committed. */
+      function* storeOrRepeat() {
+        return reserved
+          ? yield* storeOutput(principal, decoded, load, seconds)
+          : yield* repeatImport(principal, decoded);
+      }
+
+      // A failure can reveal something about the stored record, so ask before the caller learns it.
+      const ref = yield* Effect.tapError(Effect.gen(storeOrRepeat), requireAllowed);
 
       // The right can also end during the load or the wait for the bytes. The rollback then undoes
       // the reservation and the store.
       yield* requireAllowed();
 
-      yield* auditImport(principal, decoded.operationId);
+      yield* auditImport(principal, {
+        outcome: "allowed",
+        policy: policyName,
+        target: decoded.operationId,
+      });
 
       return ref;
     }
 
     return yield* recordDenials(
       principal,
+      policyName,
       sql.withTransaction(Effect.gen(importInOrder)),
       wasRefused,
     );
@@ -851,7 +947,8 @@ export function importArtifact<E, R>(
  * @param reader Authenticated principal who asks for the record.
  * @param key Untrusted owner and operation of the import.
  * @param permit Decides whether this import may be read.
- * @returns The record and its owner, once the grant and the stored bytes have been checked.
+ * @returns The record with its project and owner, once the grant and the stored bytes have been
+ * checked.
  */
 const findReadableImport = Effect.fn(function* (
   reader: Principal,
@@ -877,6 +974,7 @@ const findReadableImport = Effect.fn(function* (
 
   return {
     ...record,
+    projectId: reader.projectId,
     ownerId: decoded.ownerId,
   };
 });
@@ -888,13 +986,14 @@ const findReadableImport = Effect.fn(function* (
  * @param reader Authenticated principal who asks for the record.
  * @param key Owner and operation of the import.
  * @param permit Decides whether the import with the given key may be read. Only true allows it.
- * @returns The record and its owner. Missing, expired, corrupt and unauthorized imports fail alike.
+ * @returns The record with its project and owner, as evaluateImports needs it. Missing, expired,
+ * corrupt and unauthorized imports fail alike.
  */
 export function readImport(
   reader: Principal,
   key: ImportKey,
   permit: ReadPermit,
-): Effect.Effect<StoredImport, ReadFailure, SqlClient.SqlClient> {
+): Effect.Effect<FoundImport, ReadFailure, SqlClient.SqlClient> {
   /** Hold the locks on the bytes and the grant until the record has been read. */
   function* readInTransaction() {
     const who = yield* decodePrincipal(reader);

@@ -701,6 +701,16 @@ postgresSuite(
                 criterion: "CRITERION-browser",
                 status: verdict,
                 samples: verdict === "passed" ? ["OBSERVATION-1"] : [],
+                check: {
+                  projectId: owner.projectId,
+                  definition: checkDefinition("browser-check", check),
+                  operations: [
+                    {
+                      ownerId: owner.actorId,
+                      operationId,
+                    },
+                  ],
+                },
               },
             ]);
           },
