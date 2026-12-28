@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import {
   decideRestriction,
   Restriction,
+  restrictionDifferences,
   restrictionDigest,
   type Control,
   type ControlEvidence,
@@ -80,6 +81,14 @@ function replaced(control: Control, ...items: readonly ControlEvidence[]) {
   }
 
   return allAllowed().flatMap(substitute);
+}
+
+/** Mark one item of evidence as one that an optional control does not excuse. */
+function markedMandatory(item: ControlEvidence): ControlEvidence {
+  return {
+    ...item,
+    mandatory: true,
+  };
 }
 
 /** Describe the finding that the decision reports for one item of evidence. */
@@ -191,6 +200,51 @@ it.each(refusalCases())(
     expectDecision(mandatory, blockedDecision([expected]));
 
     expectDecision(optional, admittedDecision(tolerant, [expected]));
+  },
+);
+
+it.each(verdictsFor("mcp"))(
+  "block a mandatory item although its control is optional, $verdict",
+  /** The mark overrides the tolerance of the control, and the finding does not repeat it. */
+  function blockMandatoryItem({ control, verdict }) {
+    const tolerant = restrictionOf(controls);
+
+    const unmarked = refused(control, verdict);
+
+    const marked = markedMandatory(unmarked);
+
+    const refusal = decideRestriction(tolerant, replaced(control, marked), "submission");
+
+    const admission = decideRestriction(tolerant, replaced(control, unmarked), "submission");
+
+    expectDecision(refusal, blockedDecision([finding(marked)]));
+
+    expectDecision(admission, admittedDecision(tolerant, [finding(unmarked)]));
+  },
+);
+
+it(
+  "block nothing for a mandatory item that the service does not load",
+  /** The mark changes only what a failed item does. An isolated setting stays reported. */
+  function ignoreMarkOnIsolatedItem() {
+    const tolerant = restrictionOf(controls);
+
+    const isolated = markedMandatory({
+      control: "mcp",
+      verdict: "allow",
+      source: "personal",
+      rule: "Isolated",
+    });
+
+    const loaded = markedMandatory(refused("mcp", "deny", "personal"));
+
+    const admission = decideRestriction(tolerant, replaced("mcp", isolated), "submission");
+
+    const refusal = decideRestriction(tolerant, replaced("mcp", loaded), "submission");
+
+    expectDecision(admission, admittedDecision(tolerant, [], [finding(isolated)]));
+
+    expectDecision(refusal, blockedDecision([finding(loaded)]));
   },
 );
 
@@ -407,6 +461,98 @@ it(
     expectSameDigest(reordered, digest);
 
     expectDistinctDigests([digest, otherStage, smallerSet, emptySet]);
+  },
+);
+
+/** The comparison lists exactly these differences. Their order is not fixed. */
+function expectDifferences(
+  observed: ReturnType<typeof restrictionDifferences>,
+  expected: readonly object[],
+) {
+  expect(observed).toHaveLength(expected.length);
+
+  expect(observed).toEqual(expect.arrayContaining([...expected]));
+}
+
+it.each<{
+  /** Name the difference in the case title. */
+  readonly difference: string;
+  /** Supply the restriction of the adapter. It is absent when the adapter reports none. */
+  readonly offered?: Restriction;
+  /** List every difference that the comparison reports. */
+  readonly expected: readonly object[];
+}>([
+  {
+    difference: "no restriction",
+    expected: [
+      {
+        field: "absent",
+      },
+    ],
+  },
+  {
+    difference: "another stage",
+    offered: {
+      stage: "STAGE-review",
+      optional: ["mcp", "shell"],
+    },
+    expected: [
+      {
+        field: "stage",
+      },
+    ],
+  },
+  {
+    difference: "one control fewer",
+    offered: restrictionOf(["mcp"]),
+    expected: [
+      {
+        field: "optional",
+        control: "shell",
+        only: "stage",
+      },
+    ],
+  },
+  {
+    difference: "one control more",
+    offered: restrictionOf(["mcp", "shell", "hooks"]),
+    expected: [
+      {
+        field: "optional",
+        control: "hooks",
+        only: "adapter",
+      },
+    ],
+  },
+  {
+    difference: "one control exchanged",
+    offered: restrictionOf(["mcp", "hooks"]),
+    expected: [
+      {
+        field: "optional",
+        control: "shell",
+        only: "stage",
+      },
+      {
+        field: "optional",
+        control: "hooks",
+        only: "adapter",
+      },
+    ],
+  },
+])(
+  "name the difference of an adapter with $difference",
+  /** An equal restriction in another order gives no difference beside each refusal. */
+  function compareRestrictions({ offered, expected }) {
+    const required = restrictionOf(["mcp", "shell"]);
+
+    const different = restrictionDifferences(required, offered);
+
+    const equal = restrictionDifferences(required, restrictionOf(["shell", "mcp"]));
+
+    expectDifferences(different, expected);
+
+    expectDifferences(equal, []);
   },
 );
 

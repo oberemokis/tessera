@@ -23,6 +23,16 @@ function* createWorkTable() {
  on tessera_work(project_id,run_id,execution_id,position)`;
 }
 
+/** Create the table for the calls that Tessera permitted. Repeating it keeps the rows. */
+function* createAnswerTable() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create table if not exists tessera_opencode_answers(
+ operation_id text not null references tessera_opencode, session_id text not null,
+ message_id text not null, call_id text not null,
+ primary key(operation_id, session_id, message_id, call_id))`;
+}
+
 /**
  * Create or extend the tables of OpenCode.
  * One dedicated session per operation. An unresolved reservation is never reclaimed.
@@ -38,6 +48,8 @@ export const migrateOperations = Effect.gen(function* () {
 
   // A lost permission reply must never authorize a second research call.
   yield* sql`alter table tessera_opencode add column if not exists read_grant text`;
+
+  yield* createAnswerTable();
 
   yield* createWorkTable();
 });
@@ -76,12 +88,15 @@ function unavailableStore() {
   });
 }
 
-/** Confirm that both installed tables have the expected columns without reading any row. */
+/** Confirm that the installed tables have the expected columns without reading any row. */
 const checkColumns = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // Both were added outside the numbered journal migrations, so their history cannot prove them.
+  // All were added outside the numbered journal migrations, so their history cannot prove them.
   yield* sql`select read_grant from public.tessera_opencode limit 0`;
+
+  yield* sql`select operation_id,session_id,message_id,call_id
+ from public.tessera_opencode_answers limit 0`;
 
   yield* sql`select key,position,project_id,run_id,execution_id,attempt_id,operation_id,kind,needs,
  native,report,conflict,cancelled from public.tessera_work limit 0`;
@@ -131,7 +146,7 @@ function readOperations({ projectId, runId, executionId }: ExecutionKey) {
 /** Expose the OpenCode ledger to installation and recovery without its binding format. */
 export const openCodeStore: OperationStore = {
   adapter: legacyAdapter,
-  tables: ["tessera_opencode", "tessera_work"],
+  tables: ["tessera_opencode", "tessera_opencode_answers", "tessera_work"],
   migrate: migrateOperations,
   check: checkColumns,
   read: readOperations,

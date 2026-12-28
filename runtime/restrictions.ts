@@ -114,6 +114,9 @@ export const ControlEvidence = S.Struct({
 
   /** Identify the observed content. An absent key means that no content was digested. */
   digest: S.optionalKey(digest),
+
+  /** An optional control does not excuse this item. */
+  mandatory: S.optionalKey(S.Literal(true)),
 });
 
 /** Describe one observation of one control. */
@@ -156,7 +159,7 @@ type Admission = {
   /** Identify the restriction that was judged. */
   readonly digest: string;
 
-  /** List the failed optional controls. */
+  /** List the failed observations that an optional control excuses. */
   readonly gaps: readonly Finding[];
 
   /** List the conflicting settings that the service does not load. */
@@ -165,10 +168,10 @@ type Admission = {
 
 /** Refuse the stage at the judged gate. */
 type Refusal = {
-  /** At least one mandatory control failed. */
+  /** At least one mandatory control or mandatory item failed. */
   readonly admitted: false;
 
-  /** List every failed observation of the mandatory controls. */
+  /** List every failed observation that no optional control excuses. */
   readonly blockers: readonly Finding[];
 };
 
@@ -222,7 +225,7 @@ function evidenceFor(control: Control, evidence: readonly ControlEvidence[]) {
   return supplied.length > 0 ? supplied : [missingEvidence(control)];
 }
 
-/** Copy only the public fields, so that a finding never carries a digest. */
+/** Copy only the public fields, so that a finding never carries a digest or the mandatory mark. */
 function findingFor(stage: string, item: ControlEvidence): Finding {
   const { control, verdict, source, rule } = item;
 
@@ -256,6 +259,7 @@ function admit(restriction: Restriction, gaps: Finding[], isolated: Finding[]): 
 /**
  * Decide whether a stage may pass a gate with the observed settings.
  * A mandatory control needs evidence, and an allow never removes a conflict beside it.
+ * A failed item that is marked as mandatory blocks even if its control is optional.
  */
 export function decideRestriction(
   restriction: Restriction,
@@ -271,10 +275,14 @@ export function decideRestriction(
   const isolated: Finding[] = [];
 
   for (const control of judgedControls(gate)) {
-    const failures = optional.includes(control) ? gaps : blockers;
+    const isOptional = optional.includes(control);
 
     for (const item of evidenceFor(control, evidence)) {
       if (item.verdict !== "allow") {
+        const isExcused = isOptional && !item.mandatory;
+
+        const failures = isExcused ? gaps : blockers;
+
         failures.push(findingFor(stage, item));
       } else if (item.rule === "Isolated") {
         isolated.push(findingFor(stage, item));
@@ -287,6 +295,99 @@ export function decideRestriction(
   }
 
   return admit(restriction, gaps, isolated);
+}
+
+/** Name the side whose restriction alone lists an optional control. */
+type Side =
+  /** Only the restriction of the stage lists the control. */
+  | "stage"
+  /** Only the restriction of the adapter lists the control. */
+  | "adapter";
+
+/** Name one difference between the restriction of a stage and the one of its adapter. */
+export type RestrictionDifference =
+  /** The adapter was built without a restriction. */
+  | {
+      /** Nothing else can be compared. */
+      readonly field: "absent";
+    }
+  /** The adapter was built for another stage. */
+  | {
+      /** The difference repeats neither of the two names. */
+      readonly field: "stage";
+    }
+  /** The two sides excuse different controls. */
+  | {
+      /** One entry covers one control. */
+      readonly field: "optional";
+
+      /** Name the control that only one side lists as optional. */
+      readonly control: Control;
+
+      /** Name the side that lists it. */
+      readonly only: Side;
+    };
+
+/** List the optional controls of one side that the other side does not have. */
+function optionalOnlyFor(
+  only: Side,
+  own: readonly Control[],
+  other: readonly Control[],
+): RestrictionDifference[] {
+  /** The other side does not list this control. */
+  function isUnshared(control: Control) {
+    return !other.includes(control);
+  }
+
+  /** Name the control together with the side that lists it. */
+  function describeDifference(control: Control): RestrictionDifference {
+    return {
+      field: "optional",
+      control,
+      only,
+    };
+  }
+
+  return own.filter(isUnshared).map(describeDifference);
+}
+
+/** Report another stage without repeating its name. */
+function stageDifference(required: Restriction, offered: Restriction): RestrictionDifference[] {
+  if (required.stage === offered.stage) {
+    return [];
+  }
+
+  return [
+    {
+      field: "stage",
+    },
+  ];
+}
+
+/**
+ * Compare the restriction of a stage with the one that an adapter was built for.
+ * @param required Restriction of the stage.
+ * @param offered Restriction of the adapter. It is absent when the adapter reports none.
+ * @returns Every difference. The list is empty for equal restrictions, whatever the order of their
+ * optional controls.
+ */
+export function restrictionDifferences(
+  required: Restriction,
+  offered?: Restriction,
+): readonly RestrictionDifference[] {
+  if (!offered) {
+    return [
+      {
+        field: "absent",
+      },
+    ];
+  }
+
+  return [
+    ...stageDifference(required, offered),
+    ...optionalOnlyFor("stage", required.optional, offered.optional),
+    ...optionalOnlyFor("adapter", offered.optional, required.optional),
+  ];
 }
 
 /** Sort a copy of the names in code unit order, which does not depend on the control list. */

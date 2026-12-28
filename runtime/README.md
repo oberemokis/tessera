@@ -387,8 +387,8 @@ Three rules apply only to [restricted stages](#restricted-opencode-stages):
   it, because nothing proves the limits of a child. The refusal names the
   control `children`. If the restriction lists `children` as optional, the
   refusal becomes a reported gap.
-- If the settings no longer pass and the parent session rests, cancellation is
-  refused, even while background work runs. Stop that work in OpenCode.
+- Cancellation needs no passing settings, but it sends nothing until the process,
+  the session and the saved operation [match](#cancel-a-restricted-stage).
 
 ### Work in Orca
 
@@ -739,8 +739,9 @@ adapter works as described above.
 The shared decision knows nothing about OpenCode. An adapter reports evidence
 for each control: `allow`, `deny` or `unknown`, with the kind of source and a
 rule. A `deny`, an `unknown` and a control without evidence block the stage,
-unless the restriction lists the control as optional. The refusal is `Denied`
-and lists the stage, control, source and rule as `blockers`. It contains no
+unless the restriction lists the control as optional.
+[Some findings](#what-an-optional-control-does-not-excuse) block even then. The
+refusal is `Denied` and lists the stage, control, source and rule as `blockers`. It contains no
 path, text or digest.
 
 Three gates use the decision:
@@ -767,7 +768,10 @@ While the adapter creates a session, it asks again which process answers: before
 each read of the agent and directly before it creates the session. A refusal
 after the reservation spends the operation.
 
-A restricted stage needs a service that Tessera starts for it:
+### Start a dedicated service
+
+A restricted stage needs a service that Tessera starts for it. Do not start one
+by hand, because the stage is refused without the record of the start.
 
 1. Compile the settings into `opencode.jsonc` in a directory of its own. Nothing
    else may lie there. Use only the keys that `documentEvidence` accepts, switch
@@ -778,21 +782,64 @@ A restricted stage needs a service that Tessera starts for it:
    `{env:…}` or `{file:…}` references, no short forms of `permissions` and no
    unknown nested keys. OpenCode rewrites or drops anything else, and the stage
    is then refused as `Differs`.
-2. Start the service with `restrictedEnvironment(environment, settings, data)`,
-   where `data` is an absolute data directory that no other service uses. It
-   then loads no personal, ancestor or worktree settings. Of the variables that
-   start with `OPENCODE_` only `OPENCODE_PASSWORD` and
-   `OPENCODE_SERVER_PASSWORD` pass. The service does not follow later changes of
-   its settings file. New settings need a new service and a new route.
-3. Name the process ID, the settings directory, the data directory and the home
-   directory in the route, and the SHA-256 digest of the compiled
-   `opencode.jsonc`. The adapter compares the ID with the one that the service
-   reports, and the digest with the file. It also compares the settings that the
-   service has loaded with the approved file.
+2. Call [startDedicatedService](opencode-dedicated.ts). Every path in its plan is
+   absolute, and every directory exists. No other service may use the data
+   directory. The working directory lies outside of the checkout and the data
+   directory. The service gets a free port on `127.0.0.1` and a new password. Its
+   process ID, settings directory and variable names are recorded in
+   `tessera-service.json` in the data directory. The end of the scope stops the
+   service.
+3. Give the adapter the returned `baseUrl` and `headers`. Put the returned
+   `service` into the route, with the SHA-256 digest of the compiled
+   `opencode.jsonc` and the same `variables` as in the plan. If the stage uses a
+   variant of the model, name it as `variant`.
 
-The service must answer on a loopback address: `localhost`, `[::1]` or an IPv4
-address that starts with `127.`. The adapter throws for any other address when
-it is built, because it proves the settings from files on its own machine.
+The service loads no personal, ancestor or worktree settings and does not follow
+later changes of its settings file. New settings need a new service and a new
+route.
+
+The checkout must be the root of its own repository or linked worktree. The
+service must answer on `[::1]` or an IPv4 address that starts with `127.`. The
+adapter throws for any other address when it is built, also for `localhost`,
+because a name can lead to two services.
+
+### Choose the variables of the service
+
+The environment of the service starts empty. These variables reach it:
+
+- `PATH` and `TMPDIR`, or on Windows those that every program needs.
+- Its own `HOME`, data, cache and state directories, OpenCode settings and
+  password.
+- Each variable that you list in `variables`. Proxies and provider keys are
+  missing unless you name them.
+
+A listed name that begins with `OPENCODE_` or that the service sets itself ends
+the start as `Unavailable`. The route and the record hold only names, never
+values. Treat each named variable as visible to the `shell` tool and to every MCP
+server of the service. That the real service and its MCP servers can read a named
+variable is not proven.
+
+### What an optional control does not excuse
+
+The stage stays blocked in these cases, even if the restriction lists every
+control as optional:
+
+- The compiled settings do not have the approved bytes.
+- The data directory has no record of the start, or one of another start.
+- The checkout has no `.git` entry of its own.
+- The service answers without a password. The adapter sends one `GET /api/info`
+  without credentials before it opens the project. Only the status 401 passes. Any
+  other answer is `Denied` with the source `service` and the rule `Unapproved`. No
+  answer gives `UnknownOutcome`. This request goes through your `fetch` option too.
+  A function that adds credentials itself makes the check meaningless. Put them in
+  `headers` instead.
+
+Other gaps of an optional control do not block. Set `disclose` in the options of
+the adapter to receive them. Every passed gate calls it, also with an empty list.
+One submission passes `activation`, `submission`, `activation` and `submission`,
+in this order. If your function throws, the call ends as `UnknownOutcome`.
+
+### Conflicting settings
 
 A shared service loads every setting as soon as a project opens. The route is
 therefore refused before that, and each blocker names the conflicting place as
@@ -810,43 +857,69 @@ therefore reads the database of the service there and refuses such a source
 before the project opens, with the source `account`. A database that it cannot
 read and an old `auth.json`, which OpenCode would import, are refused as well.
 
+A dedicated service does not load the approved instructions at the root of the
+checkout, such as `AGENTS.md`. Put their approved text into the payload exactly
+once. Otherwise the submission is refused, and the refusal lists the blocker.
+
+### Reads and their answers
+
 The session denies everything except an ask for each approved tool. The adapter
 answers a waiting read once, after it has checked the current access, the
-requested path and the real path. It refuses a path outside the checkout, `.git`,
-`.envrc`, `.env` files other than `.env.example`, and a file whose directory
-would add an unapproved `AGENTS.md`. Every other request is rejected. The right
-to observe a stage is enough to reject a request. An actor that may observe but
-not read therefore rejects a waiting read.
+requested path and the real path. It refuses:
 
-A completed session counts only if the settings still pass and the route permits
-every completed call. Another client could have permitted another call, and then
-the outcome stays unknown. Failed and cancelled sessions need no such proof.
+- A path outside the checkout.
+- A path with `.git` in it, or with `.env` or `.envrc` that no further letter
+  follows, in any case of letters. `process.env.ts` is therefore refused as well.
+  Only the exact name `.env.example` stays readable.
+- A file whose directory would add an unapproved `AGENTS.md`.
 
-Cancellation needs the approved process, but no passing settings, so a refused
-stage can still be stopped. After a prompt of another client or an unapproved
-instruction the adapter cannot verify the session history. The state then stays
-unknown, but the interruption is still sent. Cancellation opens no project for a
-stage that is refused and no longer runs.
+Every other request is rejected. The right to observe a stage is enough to reject
+a request. An actor that may observe but not read therefore rejects a waiting
+read.
 
-Limits:
+A completed session counts only if the settings still pass and its history holds
+nothing but permitted parts:
+
+- A completed read counts if the route permits it now and Tessera has recorded
+  its own answer to it. After an answer of another client the outcome stays
+  unknown. The access rule is asked at the answer and not again at the end.
+- A failed `read` and a failed call of a tool that the route does not name are
+  harmless. So is a call that ended with exactly `The user declined this tool
+  call`. Any other failed call leaves the outcome unknown.
+
+Tessera records its answer after the service has accepted it. If the process ends
+or the reply is lost in between, the session never counts as completed. Start a
+new attempt then. The same holds for a session with reads that an earlier version
+of Tessera answered, because that version kept no such record. A second process
+that observes the stage in the same moment gets `UnknownOutcome` once and can
+observe again.
+
+Failed and cancelled sessions need no such proof.
+
+### Cancel a restricted stage
+
+Cancellation needs no passing settings, so a refused stage can still be stopped.
+It first compares the process, the session with its place and metadata, and the
+saved operation with the approved ones. If one of them does not match, it sends
+nothing and the call fails.
+
+Without proven settings no request opens the project, and the saved record alone
+decides whether the stage has ended. Work that cannot be read is still stopped. If
+a saved record already proves the end, it keeps that result: the requests go out,
+and the call returns `UnknownOutcome`.
+
+### Limits of a restricted stage
 
 - The process ID is what the answering service reports about itself. It does not
   prove what the program does. Tessera trusts the installed OpenCode 2.5.1.
 - A short gap remains between the last answer of the service and the next
   request. Another process could take the address in that gap.
-- Another client can answer a waiting read once. The adapter does not record its
-  own answers. If the route permits the path, the session completes, even when
-  the access rule has refused the read. Give Tessera exclusive control of the
+- Another client can still answer a waiting read, and OpenCode then runs it. The
+  adapter only withholds the result. Give Tessera exclusive control of the
   permission replies.
-- `localhost` can name an IPv4 and an IPv6 address, and two services can use the
-  same port on them. Use an IP address for a restricted stage.
-- The diagnosis of conflicts does not list a settings file that sets only
-  `providers` or `compaction`.
 - `~/.agents/skills` stays visible to a dedicated service. The session denies
   the skill tool, and the role packet supplies the approved body.
 - The diagnosis of conflicts does not list the skills in `.agents` directories.
-- A route that approves the `AGENTS.md` at the root of the checkout does not make
-  a dedicated service load it. Supply these instructions in the packet.
 - The diagnosis of personal settings reads `.config` in the home directory of the
   route and does not follow `XDG_CONFIG_HOME`. A dedicated service loads neither.
 - A file can change between the check of a read and the read itself. Give the
@@ -1088,8 +1161,9 @@ available. Only the exact native call and arguments in the correlated
 history can receive `once`. A native request marked `metadata.required` needs
 human approval. Tessera returns `Denied` and leaves the request pending
 without recording a grant. The database fences both prompt and grant before
-sending. Pass a `ReadApproval` as the fourth argument of `openCodeResearch` to
-require one Tessera approval per read. It names the target and `readDigest` of
+sending. The third argument of `openCodeResearch` is a `ReadApproval`. Build it with
+`readApproval` to require one Tessera approval per read, or pass `noReadApproval`
+for a read that needs none. The approval names the target and `readDigest` of
 the profile, and it is consumed in the transaction that records the grant. A
 refused approval leaves the native request pending, so the same `grant` works
 after a valid one. If access ends after that transaction, the approval is spent

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { OpenCodeClient } from "@opencode/client";
-import { Context, Effect, Layer } from "effect";
+import { Clock, Context, Effect, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { nativeSource } from "./native-source.ts";
 import {
@@ -70,28 +70,85 @@ type Observation =
       provenance: Provenance;
     };
 
-/**
- * Consume one Tessera approval for one exact read. It runs in the transaction that records the
- * grant. False refuses the read and keeps the audit entry. A failure or an interruption rolls back
- * both.
- *
- * The caller binds the approval to the read: its terms name `target.operationId` and `inputDigest`.
- * The approvals ledger lets a consumed approval be verified again, so an approval that names a
- * shared value, such as the snapshot, fits several operations. Each operation still consumes its
- * read grant once.
- */
-export type ReadApproval = (call: {
+/** Mark the approvals of this module. The key stays private, so no other function can carry it. */
+const approvalMark = Symbol("tessera/ReadApproval");
+
+/** Name the read that asks for an approval. */
+type RequestedRead = {
   /** Identify the operation that asks for the read. */
-  target: Target;
+  readonly target: Target;
 
   /** Identify the exact read. This is `readDigest(profile)`. */
-  inputDigest: string;
-}) => SubmissionGuard;
+  readonly inputDigest: string;
+};
 
-/** Require no Tessera approval. The access policy and the native rules still apply. */
-function requireNoApproval(): SubmissionGuard {
+/** Answer whether one read may be granted now. */
+type ApprovalCheck = (call: RequestedRead) => SubmissionGuard;
+
+/**
+ * Decide on the Tessera approval of one exact read. It runs in the transaction that records the
+ * grant. False refuses the read and keeps the audit entry. A failure or an interruption rolls back
+ * both. Only `readApproval` and `noReadApproval` supply one, so a caller cannot forget the terms.
+ */
+export type ReadApproval = ApprovalCheck & {
+  /** Prove that a constructor of this module built the approval. */
+  readonly [approvalMark]: true;
+};
+
+/** Bind an approval to one operation and one read until it expires. */
+type ReadTerms = {
+  /** Identify the only operation that may use the approval. */
+  readonly operationId: string;
+
+  /** Identify the only read that the approval permits. This is `readDigest(profile)`. */
+  readonly inputDigest: string;
+
+  /** Refuse from this moment on, in milliseconds since the Unix epoch. */
+  readonly expiresAt: number;
+};
+
+/** Turn a check of this module into an approval. */
+function markApproval(check: ApprovalCheck): ReadApproval {
+  return Object.assign(check, {
+    [approvalMark]: true,
+  } as const);
+}
+
+/**
+ * Build the approval of one exact read.
+ * @param terms Operation, read and expiry that the approval names. They are copied.
+ * @param consume Consumption of the approval. It runs only for a read that matches the terms.
+ * @returns An approval that refuses every other read without consuming anything.
+ */
+export function readApproval(terms: ReadTerms, consume: SubmissionGuard): ReadApproval {
+  const { operationId, inputDigest, expiresAt } = terms;
+
+  /** The approval names this operation and this read. */
+  function namesRead(call: RequestedRead) {
+    return call.target.operationId === operationId && call.inputDigest === inputDigest;
+  }
+
+  /** Consume the approval for the named read, or refuse any other one. */
+  const consumeForRead = Effect.fn(function* (call: RequestedRead) {
+    // The grant can wait for its transaction, so the time is read only when the check runs.
+    const now = yield* Clock.currentTimeMillis;
+
+    // Ask for validity instead of expiry, so that a moment that is not a number refuses too.
+    const isApproved = namesRead(call) && now < expiresAt;
+
+    return isApproved ? yield* consume : false;
+  });
+
+  return markApproval(consumeForRead);
+}
+
+/** Permit every read. */
+function permitRead(): SubmissionGuard {
   return Effect.succeed(true);
 }
+
+/** The read needs no Tessera approval. The access policy and the native rules still apply. */
+export const noReadApproval: ReadApproval = markApproval(permitRead);
 
 /** Submit a single read, permit its exact native call once, or reconcile without granting access. */
 export class Research extends Context.Service<
@@ -453,8 +510,8 @@ function research(
  * @param options Service, project and access rule of the operation. Research cannot enforce the
  * approved route of a restricted stage, so its key must be absent.
  * @param profile Reviewed read profile, which is fixed when the layer is built.
- * @param permit Guard that runs inside the submission transaction.
- * @param approval Tessera approval that each grant consumes. Without it a grant needs none.
+ * @param approval Tessera approval of the read. Pass `noReadApproval` for a read that needs none.
+ * @param permit Guard that runs inside the submission transaction. Without it every claim passes.
  * @returns A layer that provides `Research` and fails for an unsafe profile or a restricted route.
  */
 export function openCodeResearch(
@@ -464,8 +521,8 @@ export function openCodeResearch(
     "restricted"
   >,
   profile: ReadProfile,
+  approval: ReadApproval,
   permit: SubmissionGuard = Effect.succeed(true),
-  approval: ReadApproval = requireNoApproval,
 ) {
   return Layer.effect(
     Research,

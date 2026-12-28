@@ -26,9 +26,16 @@ import {
 import { createAccessPolicy } from "./access-policy.ts";
 import { type ChildLimits, checkedLimits, judgeChildren } from "./child-limits.ts";
 import { correlation } from "./history.ts";
+import { openCodeAnswers } from "./opencode-answers.ts";
 import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
 import { openCodeDecisions } from "./opencode-decisions.ts";
-import { restrictedStage, routeRestriction } from "./opencode-restricted-session.ts";
+import { restrictedCancellation } from "./opencode-restricted-cancel.ts";
+import {
+  restrictedStage,
+  routeRestriction,
+  variantField,
+  type Gaps,
+} from "./opencode-restricted-session.ts";
 import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { stopWork } from "./opencode-stop.ts";
 import { bindUsageReport, sessionUsage, UsageReport } from "./opencode-usage.ts";
@@ -41,6 +48,7 @@ import {
 } from "./opencode-work.ts";
 import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
 import { decideRecovery, type RecoveryFact, type SavedBinding } from "./recovery.ts";
+import type { Gate } from "./restrictions.ts";
 import { ownWorkHistory } from "./work-history.ts";
 import { workStore } from "./work-store.ts";
 import type { WorkDecision } from "./work.ts";
@@ -70,7 +78,10 @@ export type Options = {
   /** Supply a rule that allows or denies each target action. */
   allow: (target: Target, action: string) => boolean;
 
-  /** Optionally override the global fetch function for OpenCode requests. */
+  /**
+   * Optionally override the global fetch function for OpenCode requests. It must add no
+   * credentials itself, because a restricted stage also probes the service without them.
+   */
   fetch?: typeof fetch;
 
   /**
@@ -78,6 +89,13 @@ export type Options = {
    * An absent key leaves the stage unrestricted.
    */
   restricted?: RestrictedRoute;
+
+  /**
+   * Receive what a passed gate of the restricted route did not prove, because the restriction
+   * excuses it. Every passed gate calls this, also with an empty list. A call whose receiver throws
+   * ends with an unknown outcome. Without a route nobody calls it.
+   */
+  disclose?: (gate: Gate, gaps: Gaps) => void;
 
   /**
    * Allow direct child sessions within these limits, which count for all children of an attempt
@@ -119,7 +137,7 @@ function invalidCursor(next: unknown, cursors: ReadonlySet<string>, count: numbe
 }
 
 /** Supply a target and session identifier for observation, reconciliation, or cancellation. */
-type Work = {
+export type Work = {
   /** Supply the target whose session the runtime should observe or cancel. */
   target: Target;
   /** Identify the OpenCode session to observe or cancel. */
@@ -255,6 +273,9 @@ type Restriction = {
   /** Specify the agent that restricted sessions must use. */
   agent: string;
 
+  /** Name the approved variant of the model. Without it the service uses its default. */
+  variant?: string;
+
   /** Identify the profile that scopes stored operations for restricted sessions. */
   profile: string;
 
@@ -274,7 +295,16 @@ type Restriction = {
 };
 
 /** Refuse the described service before anything opens the project. */
-type Admission = (info: unknown) => Effect.Effect<void, RuntimeFailure>;
+export type Admission = (info: unknown) => Effect.Effect<void, RuntimeFailure>;
+
+/** What is known about the end of an attempt when somebody asks to cancel it. */
+export type KnownEnd =
+  /** This read proves the end. */
+  | "finished now"
+  /** A saved record proves the end, but nobody can read the work now. */
+  | "finished earlier"
+  /** Nothing proves the end. */
+  | "unfinished";
 
 /** Judge a service while it creates the session of a restricted stage. */
 type CreationGate = {
@@ -353,6 +383,19 @@ function sessionRestrictions(restriction?: Restriction, children?: ChildLimits) 
   return restrictedSession(restriction.agent, restriction.permissions);
 }
 
+/**
+ * Select the model of a new session. Only an approved route adds a variant. The saved binding keeps
+ * the model without it, because the profile of the route already covers the variant.
+ */
+function sessionModel(model: Options["model"], restriction?: Restriction) {
+  return restriction
+    ? {
+        ...model,
+        ...variantField(restriction),
+      }
+    : model;
+}
+
 /** The project has no saved grant. An unreadable reply does not prove that. */
 function provesNoGrant(grants: unknown) {
   return Array.isArray(grants) && grants.length === 0;
@@ -371,12 +414,17 @@ function requireBareOrigin(baseUrl: string) {
   }
 }
 
-/** The host, in the form of a parsed URL, always belongs to this machine. */
-function isLoopbackHost(host: string) {
+/**
+ * Tell whether a host always belongs to this machine. No name counts, not even `localhost`, because
+ * the machine can resolve it to another address.
+ * @param host Host in the form of a parsed URL, so an IPv6 address stands in brackets.
+ * @returns True only for an address in 127.0.0.0/8 and for `[::1]`.
+ */
+export function isLoopbackHost(host: string) {
   // A domain name can also start with these digits, so the host must be an address.
   const isLoopbackAddress = isIPv4(host) && host.startsWith("127.");
 
-  return isLoopbackAddress || host === "localhost" || host === "[::1]";
+  return isLoopbackAddress || host === "[::1]";
 }
 
 /**
@@ -609,6 +657,13 @@ export function assignment(
     return remote(requireSupportedVersion);
   }
 
+  /** Bind the saved operation of a target to everything that this assignment fixes. */
+  function ledger(target: Target, project: string) {
+    const research = restriction ? researchBinding(project, restriction.profile) : undefined;
+
+    return bind(target, baseUrl, directory, model, research);
+  }
+
   /** Verify access, the service and the project, then describe them with the target's store. */
   const check = Effect.fn(function* (
     target: Target,
@@ -654,14 +709,10 @@ export function assignment(
       },
     );
 
-    const research = restriction ? researchBinding(project, restriction.profile) : undefined;
-
-    const store = bind(target, baseUrl, directory, model, research);
-
     return {
       info,
       project,
-      store,
+      store: ledger(target, project),
     };
   });
 
@@ -828,7 +879,7 @@ export function assignment(
             location: {
               directory,
             },
-            model,
+            model: sessionModel(model, restriction),
             metadata: correlation(target),
             ...sessionRestrictions(restriction, children),
           },
@@ -864,6 +915,7 @@ export function assignment(
     guard,
     confirm,
     withholdFailure,
+    ledger,
     create,
     locate,
     readHistory,
@@ -1334,6 +1386,7 @@ function adapter(
       canAccess: assigned.canAccess,
       checkService,
       remote,
+      answers: openCodeAnswers(sql),
     });
 
   /** Add the startup evidence of a restricted stage. Any other offer stays without the key. */
@@ -1341,6 +1394,15 @@ function adapter(
     return stage
       ? {
           observations: stage.startupEvidence(info),
+        }
+      : {};
+  }
+
+  /** Name the restriction that this adapter enforces. Any other offer stays without the key. */
+  function enforcedRestriction(): Pick<Offer, "restriction"> {
+    return route
+      ? {
+          restriction: route.restriction,
         }
       : {};
   }
@@ -1378,7 +1440,7 @@ function adapter(
   ) {
     const messages = yield* readHistory(session, guard(target, "observe"));
 
-    const stageMessages = stage ? stage.ownMessages(messages) : messages;
+    const stageMessages = stage ? yield* stage.ownMessages(messages) : messages;
 
     const ownMessages = readableMessages(stageMessages, inputs);
 
@@ -1429,7 +1491,7 @@ function adapter(
    */
   const proveControls = Effect.fn(function* (
     target: Target,
-    { saved, messages, cancelled }: Attempt,
+    attempt: Attempt,
     { state }: ObservationResult,
   ) {
     if (!stage) {
@@ -1440,31 +1502,40 @@ function adapter(
 
     /** Tell whether the stage still works and nobody has cancelled it. */
     function mayResume() {
-      return state === "running" && !cancelled;
+      return state === "running" && !attempt.cancelled;
     }
 
     if (mayResume()) {
       const checking = withholdFailure(requireUncancelled(store, target), target, "observe");
 
-      yield* stage.resume(target, saved, whileAllowed, checking);
+      const resuming = stage.resume(target, attempt, whileAllowed, checking);
+
+      yield* withholdFailure(resuming, target, "observe");
     }
 
     // Any other end gives no result, so it needs no proof.
     if (state === "completed") {
-      yield* stage.confirmResult(saved, messages, whileAllowed);
+      const confirming = stage.confirmResult(target, attempt, whileAllowed);
+
+      yield* withholdFailure(confirming, target, "observe");
     }
+
+    // Both use the saved answers after their last guarded read, and access can end meanwhile.
+    yield* confirm(target, "observe");
   });
 
   /**
    * Claim the session for its only prompt. The lookup has judged only the startup controls of a
    * restricted stage, so the stage must pass its submission gate before the claim. The claim can
    * wait without a bound, and meanwhile another process can take the address or the session can
-   * change. The stage therefore asks again which process answers and judges the session again.
+   * change. The stage therefore asks again which process answers and judges the session again. Both
+   * judgements count the root instructions in the payload, which must be the text of the prompt.
    * The caller must send the prompt next, with nothing in between.
    */
   const claimSession = Effect.fn(function* (
     target: Target,
     saved: NonNullable<Effect.Success<ReturnType<typeof locate>>>,
+    payload: string,
   ) {
     if (!stage) {
       yield* saved.store.claim(saved.session, permit);
@@ -1475,7 +1546,7 @@ function adapter(
     const whileAllowed = guard(target, "dispatch");
 
     // A refusal here does not spend the operation.
-    yield* stage.admitSubmission(saved, whileAllowed);
+    yield* stage.admitSubmission(saved, whileAllowed, payload);
 
     yield* stage.claim(saved, permit);
 
@@ -1483,7 +1554,7 @@ function adapter(
     // judgement sends requests that open the project, so the process must be proven before it.
     const info = yield* checkService(target, "dispatch");
 
-    yield* stage.admit(info);
+    yield* stage.admitAgain(info);
 
     const current = {
       ...saved,
@@ -1492,7 +1563,7 @@ function adapter(
 
     // The session can change during the same wait. A refusal after the claim leaves the session
     // without a prompt, so a later `submit` of the same work sends nothing.
-    yield* stage.admitSubmission(current, whileAllowed);
+    yield* stage.admitSubmission(current, whileAllowed, payload);
   });
 
   /**
@@ -1662,43 +1733,12 @@ function adapter(
 
       yield* enrollTurn(work, "dispatch");
 
-      yield* withholdFailure(claimSession(target, saved), target, "dispatch");
+      yield* withholdFailure(claimSession(target, saved, payload), target, "dispatch");
 
       // A lost transport reply must not let a second submission claim the same session.
       yield* sendPrompt(target, session, payload, attachments);
     }),
   });
-
-  /**
-   * Admit the approved process of a restricted stage. Stopping needs no proof of the settings, but
-   * without that proof the project opens only for a session that still runs.
-   */
-  const admitCancellation = Effect.fn(function* ({ target, session }: Work, info: unknown) {
-    if (!stage) {
-      return;
-    }
-
-    yield* stage.admitProcess(info);
-
-    if (stage.mayOpenProject(info)) {
-      return;
-    }
-
-    const active = yield* sessionActivity(guard(target, "observe"));
-
-    if (!isListedAsActive(active, session)) {
-      return yield* uncertain;
-    }
-  });
-
-  /** What is known about the end of an attempt when somebody asks to cancel it. */
-  type KnownEnd =
-    /** This read proves the end. */
-    | "finished now"
-    /** A saved record proves the end, but nobody can read the work now. */
-    | "finished earlier"
-    /** Nothing proves the end. */
-    | "unfinished";
 
   /** Read from a complete observation whether the attempt has ended. */
   function observedEnd({ decision }: Attempt): KnownEnd {
@@ -1727,6 +1767,36 @@ function adapter(
 
     return observeAttempt(work, saved).pipe(Effect.map(observedEnd), Effect.catch(recall));
   }
+
+  /** Read the end of a restricted stage on a service that the admission has judged. */
+  const readEnd = Effect.fn(function* (work: Work, admit: Admission) {
+    const saved = yield* locateWork(work, admit);
+
+    const attempt = yield* observeAttempt(work, saved);
+
+    return observedEnd(attempt);
+  });
+
+  const cancellation =
+    stage &&
+    restrictedCancellation(stage, {
+      ...assigned,
+      directory: options.directory,
+      remote,
+      readEnd,
+      recallEnd,
+    });
+
+  /** Tell what is known about the end of the work. A restricted stage has its own way to it. */
+  const endOfWork = Effect.fn(function* (work: Work) {
+    if (cancellation) {
+      return yield* cancellation.knownEnd(work);
+    }
+
+    const saved = yield* locateWork(work);
+
+    return yield* knownEnd(work, saved);
+  });
 
   /** Save the cancellation. An attempt of an older version may not have a turn to carry it yet. */
   const saveCancellation = Effect.fn(function* (work: Work) {
@@ -1829,14 +1899,7 @@ function adapter(
   const cancel = Effect.fn(function* (work: Work) {
     const { target } = work;
 
-    /** Judge the service for this work. It answers no waiting request. */
-    function admitService(info: unknown) {
-      return admitCancellation(work, info);
-    }
-
-    const saved = yield* locateWork(work, admitService);
-
-    const end = yield* knownEnd(work, saved);
+    const end = yield* endOfWork(work);
 
     if (end === "finished now") {
       return yield* uncertain;
@@ -1887,6 +1950,7 @@ function adapter(
           hard: {},
           estimates: {},
           ...startupObservations(info),
+          ...enforcedRestriction(),
         };
       }
 
@@ -2022,21 +2086,26 @@ type LiveOptions = Pick<
   | "allow"
   /** The transport belongs to the credentials. */
   | "fetch"
+  /** The receiver of the gaps changes no decision, so it is no part of the identity. */
+  | "disclose"
 >;
 
 /** Read the live options. An approval that appears only later is not among them. */
-function liveOptions({ headers, allow, fetch: send }: ServiceOptions): LiveOptions {
-  const live = {
+function liveOptions({ headers, allow, fetch: send, disclose }: ServiceOptions): LiveOptions {
+  return {
     headers,
     allow,
+    ...(send
+      ? {
+          fetch: send,
+        }
+      : {}),
+    ...(disclose
+      ? {
+          disclose,
+        }
+      : {}),
   };
-
-  return send
-    ? {
-        ...live,
-        fetch: send,
-      }
-    : live;
 }
 
 /** List the place values in their recorded order, or nothing while the place is unknown. */

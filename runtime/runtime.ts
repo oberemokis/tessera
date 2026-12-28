@@ -8,7 +8,7 @@ import {
   RunId,
   StageId,
 } from "../core/vocabulary.ts";
-import { ControlEvidence, type Decision } from "./restrictions.ts";
+import { ControlEvidence, Restriction, type Decision } from "./restrictions.ts";
 
 /** Supply a name containing at least one non-whitespace character. */
 const name = S.String.check(S.isPattern(/\S/u));
@@ -108,6 +108,12 @@ export const Offer = S.Struct({
    * An absent key counts as no evidence. A stage without a restriction ignores it.
    */
   observations: S.optionalKey(S.Array(ControlEvidence)),
+
+  /**
+   * Receive the restriction that the adapter was built for.
+   * An absent key means that it enforces none. A stage without a restriction ignores it.
+   */
+  restriction: S.optionalKey(Restriction),
 
   /** Receive only limits the adapter can enforce at or below requested values. */
   hard: Hard,

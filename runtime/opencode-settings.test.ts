@@ -143,7 +143,29 @@ function writeDatabase(data: string, statements: string) {
   }
 }
 
-/** Create the compiled settings, clean data, a home and two checkouts with the same parent. */
+/** Describe the start that the service records in its data directory. */
+type StartRecord = {
+  /** The process that was started. */
+  readonly pid: number;
+
+  /** The settings directory of that process. */
+  readonly settings: string;
+
+  /** The names of the variables that the process got besides the needed ones. */
+  readonly variables: readonly string[];
+};
+
+/** Locate the record of the start below a data directory. */
+function recordPath(data: string) {
+  return join(data, "tessera-service.json");
+}
+
+/** Record one start in a data directory. */
+function writeRecord(data: string, record: StartRecord) {
+  writeText(recordPath(data), JSON.stringify(record));
+}
+
+/** Create the compiled settings, recorded clean data, a home and two checkouts with one parent. */
 function createLayout(compiled: string = JSON.stringify(cleanDocument)): Layout {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "tessera-settings-")));
 
@@ -168,6 +190,16 @@ function createLayout(compiled: string = JSON.stringify(cleanDocument)): Layout 
   writeText(join(layout.settings, "opencode.jsonc"), compiled);
 
   writeDatabase(layout.data, accountTables);
+
+  writeRecord(layout.data, {
+    pid,
+    settings: layout.settings,
+    variables: [],
+  });
+
+  for (const checkout of [layout.first, layout.second]) {
+    mkdirSync(join(checkout, ".git"));
+  }
 
   return layout;
 }
@@ -374,6 +406,28 @@ function expectEnvironment(observed: NodeJS.ProcessEnv, expected: NodeJS.Process
   expect(observed).toStrictEqual(expected);
 }
 
+/** The places that one environment of a dedicated service names, with no extra variable. */
+const servicePlaces = {
+  settings: "/synthetic/compiled",
+  data: "/synthetic/data",
+  home: "/synthetic/private-home",
+  variables: [],
+};
+
+/** Give what every restricted environment holds besides the variables that it lets through. */
+function fixedEnvironment(): NodeJS.ProcessEnv {
+  return {
+    HOME: servicePlaces.home,
+    XDG_DATA_HOME: servicePlaces.data,
+    XDG_CACHE_HOME: join(servicePlaces.data, "cache"),
+    XDG_STATE_HOME: join(servicePlaces.data, "state"),
+    OPENCODE_CONFIG_DIR: servicePlaces.settings,
+    OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+    OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_FILEWATCHER_DISABLE: "1",
+  };
+}
+
 it(
   "point a dedicated service at its own settings and data and drop other settings variables",
   /** The copy replaces every settings variable, and the given environment stays unchanged. */
@@ -393,25 +447,159 @@ it(
       ...given,
     };
 
-    const restricted = restrictedEnvironment(given, "/synthetic/compiled", "/synthetic/data");
+    const restricted = restrictedEnvironment(given, servicePlaces, "linux");
 
     expectEnvironment(restricted, {
+      ...fixedEnvironment(),
       PATH: "/usr/bin",
-      XDG_DATA_HOME: "/synthetic/data",
-      OPENCODE_SERVER_PASSWORD: "synthetic-password",
-      OPENCODE_CONFIG_DIR: "/synthetic/compiled",
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
-      OPENCODE_DISABLE_CLAUDE_CODE: "1",
-      OPENCODE_FILEWATCHER_DISABLE: "1",
     });
 
     expectEnvironment(given, original);
   },
 );
 
+it.each<{
+  /** Name the system in the title. */
+  readonly platform: "darwin" | "linux" | "win32";
+
+  /** Supply the variables that only this system needs. */
+  readonly needed: NodeJS.ProcessEnv;
+}>([
+  {
+    platform: "darwin",
+    needed: {
+      PATH: "/usr/bin",
+      TMPDIR: "/synthetic/tmp",
+    },
+  },
+  {
+    platform: "linux",
+    needed: {
+      PATH: "/usr/bin",
+      TMPDIR: "/synthetic/tmp",
+    },
+  },
+  {
+    platform: "win32",
+    needed: {
+      ComSpec: "C:\\synthetic\\windows\\cmd.exe",
+      HomeDrive: "C:",
+      HomePath: "\\synthetic\\home",
+      LogonServer: "\\\\SYNTHETIC",
+      Path: "C:\\synthetic\\bin",
+      PathExt: ".EXE;.CMD",
+      SystemDrive: "C:",
+      SystemRoot: "C:\\synthetic\\windows",
+      TEMP: "C:\\synthetic\\temp",
+      UserDomain: "SYNTHETIC",
+      UserName: "synthetic-user",
+      windir: "C:\\synthetic\\windows",
+    },
+  },
+])(
+  "pass no $platform variable that is neither needed nor named",
+  /** A secret of another tool stays behind, while a needed or named variable arrives. */
+  function passOnlyNeeded({ platform, needed }) {
+    const given = {
+      ...needed,
+      PROBE_KEY: "synthetic-probe-key",
+      HOME: "/synthetic/inherited-home",
+      USERPROFILE: "/synthetic/inherited-profile",
+      ANTHROPIC_API_KEY: "synthetic-provider-key",
+      OPENAI_API_KEY: "synthetic-provider-key",
+      AWS_SECRET_ACCESS_KEY: "synthetic-cloud-key",
+      GITHUB_TOKEN: "synthetic-token",
+      HTTPS_PROXY: "http://proxy.example.invalid",
+      NODE_OPTIONS: "--require /synthetic/hook.js",
+      LD_PRELOAD: "/synthetic/hook.so",
+    };
+
+    const restricted = restrictedEnvironment(
+      given,
+      {
+        ...servicePlaces,
+        variables: ["PROBE_KEY"],
+      },
+      platform,
+    );
+
+    const profile: NodeJS.ProcessEnv =
+      platform === "win32"
+        ? {
+            USERPROFILE: servicePlaces.home,
+          }
+        : {};
+
+    expectEnvironment(restricted, {
+      ...fixedEnvironment(),
+      ...profile,
+      ...needed,
+      PROBE_KEY: "synthetic-probe-key",
+    });
+  },
+);
+
 it(
-  "keep only the service passwords among inherited OpenCode variables in any letter case",
-  /** Any other inherited switch could change what a dedicated service loads or calls. */
+  "pass no variable whose name only resembles a needed one outside of Windows",
+  /** Another spelling names another variable there, and nobody approved that one. */
+  function dropOtherSpelling() {
+    const given = {
+      PATH: "/usr/bin",
+      Path: "/synthetic/other-bin",
+      tmpdir: "/synthetic/other-tmp",
+    };
+
+    const restricted = restrictedEnvironment(given, servicePlaces, "linux");
+
+    expectEnvironment(restricted, {
+      ...fixedEnvironment(),
+      PATH: "/usr/bin",
+    });
+  },
+);
+
+it.each(["OPENCODE_CONFIG_CONTENT", "opencode_password", "HOME", "XDG_DATA_HOME"])(
+  "refuse to name %s, which the service sets itself",
+  /** A named variable never replaces what keeps the service on its own settings. */
+  function refuseOwnVariable(name) {
+    const given = {
+      [name]: "synthetic-value",
+      PROBE_KEY: "synthetic-probe-key",
+    };
+
+    /** Build the environment that also names the variable of the service. */
+    function nameOwnVariable() {
+      return restrictedEnvironment(
+        given,
+        {
+          ...servicePlaces,
+          variables: [name],
+        },
+        "linux",
+      );
+    }
+
+    const allowed = restrictedEnvironment(
+      given,
+      {
+        ...servicePlaces,
+        variables: ["PROBE_KEY"],
+      },
+      "linux",
+    );
+
+    expect(nameOwnVariable).toThrow();
+
+    expectEnvironment(allowed, {
+      ...fixedEnvironment(),
+      PROBE_KEY: "synthetic-probe-key",
+    });
+  },
+);
+
+it(
+  "pass no inherited OpenCode variable in any letter case",
+  /** Any inherited switch or password could change what a dedicated service does. */
   function dropInheritedSwitches() {
     const given = {
       PATH: "/usr/bin",
@@ -436,18 +624,11 @@ it(
       ...given,
     };
 
-    const restricted = restrictedEnvironment(given, "/synthetic/compiled", "/synthetic/data");
+    const restricted = restrictedEnvironment(given, servicePlaces, "linux");
 
     expectEnvironment(restricted, {
+      ...fixedEnvironment(),
       PATH: "/usr/bin",
-      ORCA_TERMINAL_HANDLE: "synthetic-handle",
-      XDG_DATA_HOME: "/synthetic/data",
-      OPENCODE_PASSWORD: "synthetic-password",
-      OPENCODE_SERVER_PASSWORD: "synthetic-server-password",
-      OPENCODE_CONFIG_DIR: "/synthetic/compiled",
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
-      OPENCODE_DISABLE_CLAUDE_CODE: "1",
-      OPENCODE_FILEWATCHER_DISABLE: "1",
     });
 
     expectEnvironment(given, original);
@@ -606,6 +787,18 @@ it.each<{
       settingsDigest: sha256("Other compiled settings."),
     },
   },
+  {
+    part: "model variant",
+    change: {
+      variant: "high",
+    },
+  },
+  {
+    part: "named variable",
+    change: {
+      variables: ["PROBE_KEY"],
+    },
+  },
 ])(
   "change the route digest with the $part",
   /** A changed approval never keeps the digest of a saved session. */
@@ -618,6 +811,72 @@ it.each<{
     });
 
     expectOtherDigest(changed, routeDigest(route));
+  },
+);
+
+it(
+  "keep the route digest across the order of named variables and change it with a name",
+  /** The names are part of the approval as a set. */
+  function digestVariableNames() {
+    const route = approvedRoute();
+
+    const named = routeDigest({
+      ...route,
+      variables: ["PROBE_KEY", "OTHER_KEY"],
+    });
+
+    const reordered = routeDigest({
+      ...route,
+      variables: ["OTHER_KEY", "PROBE_KEY"],
+    });
+
+    const renamed = routeDigest({
+      ...route,
+      variables: ["PROBE_KEY", "THIRD_KEY"],
+    });
+
+    expectSameDigest(reordered, named);
+
+    expectOtherDigest(renamed, named);
+  },
+);
+
+it(
+  "keep the earlier digest of a route without a variant and without named variables",
+  /** A session saved before these keys existed still belongs to its route. */
+  function keepEarlierDigest() {
+    const route = approvedRoute();
+
+    const digest = routeDigest(route);
+
+    // The canonical form before the new keys. Lists of the fixture are already in order.
+    const earlier = jsonDigest({
+      restriction: restrictionDigest(route.restriction),
+      settingsDigest: route.settingsDigest,
+      agent: route.agent,
+      tools: route.tools,
+      skills: route.skills.map(
+        /** Encode one approved skill. */
+        function encodeSkill({ id, digest: content }) {
+          return JSON.stringify([id, content]);
+        },
+      ),
+      servers: route.servers.map(
+        /** Encode one approved server. */
+        function encodeServer({ name, digest: content }) {
+          return JSON.stringify([name, content]);
+        },
+      ),
+      instructions: route.instructions.map(
+        /** Encode one approved instruction file. */
+        function encodeInstruction({ path, digest: content }) {
+          return JSON.stringify([path, content]);
+        },
+      ),
+      warming: route.warming,
+    });
+
+    expectSameDigest(digest, earlier);
   },
 );
 
@@ -1377,11 +1636,11 @@ function isolatedInCheckout(control: Control) {
   return isolated(control, "worktree");
 }
 
-/** Report each startup control of one compiled file that cannot be read. */
+/** Report each startup control of one compiled file that cannot be read, which nothing excuses. */
 function unreadableCompiled() {
   /** Report one control without a digest. */
   function unprovableSetting(control: Control) {
-    return problem(control, "Unprovable");
+    return unexcused(problem(control, "Unprovable"));
   }
 
   return startup.map(unprovableSetting);
@@ -1475,9 +1734,17 @@ const agentDocument = {
   },
 };
 
-/** Report that the compiled file differs from the approved bytes. */
-function differs(control: Control) {
-  return problem(control, "Differs");
+/** Mark a failed item that an optional control does not excuse. */
+function unexcused(item: ControlEvidence): ControlEvidence {
+  return {
+    ...item,
+    mandatory: true,
+  };
+}
+
+/** Report that the compiled file differs from the approved bytes, which no option excuses. */
+function differs(control: Control): ControlEvidence {
+  return unexcused(problem(control, "Differs"));
 }
 
 it.each<{
@@ -1515,7 +1782,8 @@ it.each<{
       differs("plugins"),
       differs("mcp"),
       differs("hooks"),
-      problem("warming", "Unapproved"),
+      // A broken rule of bytes that nobody approved is not excused either.
+      unexcused(problem("warming", "Unapproved")),
     ],
   },
 ])(
@@ -1668,6 +1936,13 @@ it(
     };
 
     const absolute = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    // The record names the same relative path, so that only the path itself is at fault.
+    writeRecord(layout.data, {
+      pid,
+      settings: renamed.settings,
+      variables: [],
+    });
 
     const refused = activationEvidence(dedicatedRoute(renamed), layout.first, pid);
 
@@ -2333,6 +2608,372 @@ it(
   },
 );
 
+/** Report that the data directory does not record this start, which no option excuses. */
+function otherStart(control: Control): ControlEvidence {
+  return {
+    control,
+    verdict: "deny",
+    source: "service",
+    rule: "Differs",
+    mandatory: true,
+  };
+}
+
+/** The record that matches the dedicated route of a layout. */
+function exactRecord({ settings }: Layout): StartRecord {
+  return {
+    pid,
+    settings,
+    variables: [],
+  };
+}
+
+it.each<{
+  /** Describe the record in the title. */
+  readonly record: string;
+
+  /** Damage the record of the layout. */
+  readonly damage: (layout: Layout) => void;
+}>([
+  {
+    record: "no record",
+    /** Remove the record. */
+    damage: function removeRecord({ data }) {
+      rmSync(recordPath(data));
+    },
+  },
+  {
+    record: "another process",
+    /** Record a process that does not answer. */
+    damage: function recordOtherProcess(layout) {
+      writeRecord(layout.data, {
+        ...exactRecord(layout),
+        pid: pid + 1,
+      });
+    },
+  },
+  {
+    record: "other settings",
+    /** Record a process that read another directory. */
+    damage: function recordOtherSettings(layout) {
+      writeRecord(layout.data, {
+        ...exactRecord(layout),
+        settings: join(layout.base, "other-settings"),
+      });
+    },
+  },
+  {
+    record: "other variable names",
+    /** Record a process that got a variable which the route does not name. */
+    damage: function recordOtherNames(layout) {
+      writeRecord(layout.data, {
+        ...exactRecord(layout),
+        variables: ["PROBE_KEY"],
+      });
+    },
+  },
+  {
+    record: "a text that is no JSON",
+    /** Leave the object open. */
+    damage: function truncateRecord({ data }) {
+      writeText(recordPath(data), '{ "pid": ');
+    },
+  },
+  {
+    record: "a linked record",
+    /** Move the exact record away and leave a link to it. */
+    damage: function linkRecord(layout) {
+      linkFileOutside(layout, recordPath(layout.data));
+    },
+  },
+])(
+  "refuse a data directory with $record",
+  /** The exact record passes first. */
+  function refuseOtherRecord({ damage }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const before = activationEvidence(route, layout.first, pid);
+
+    damage(layout);
+
+    const after = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(after.filter(isFailure), startup.map(otherStart));
+  },
+);
+
+it(
+  "match the recorded variable names with those of the route in any order",
+  /** The record sorts the names, while the route keeps the order of its author. */
+  function matchVariableNames() {
+    const layout = createLayout();
+
+    writeRecord(layout.data, {
+      ...exactRecord(layout),
+      variables: ["OTHER_KEY", "PROBE_KEY"],
+    });
+
+    const route: RestrictedRoute = {
+      ...dedicatedRoute(layout),
+      variables: ["PROBE_KEY", "OTHER_KEY"],
+    };
+
+    const named = activationEvidence(route, layout.first, pid);
+
+    const unnamed = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    expectEvidence(named, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(unnamed.filter(isFailure), startup.map(otherStart));
+  },
+);
+
+/** Make every startup control of one approved route optional. */
+function optionalStartup(route: RestrictedRoute): RestrictedRoute {
+  return {
+    ...route,
+    restriction: {
+      ...route.restriction,
+      optional: startup,
+    },
+  };
+}
+
+it(
+  "refuse one changed byte with every startup control optional",
+  /** The unchanged file passes with the same optional controls. */
+  function refuseChangedByte() {
+    const layout = createLayout();
+
+    const route = optionalStartup(dedicatedRoute(layout));
+
+    const { restriction } = route;
+
+    const unchanged = activationEvidence(route, layout.first, pid);
+
+    writeText(join(layout.settings, "opencode.jsonc"), `${JSON.stringify(cleanDocument)}\n`);
+
+    const changed = activationEvidence(route, layout.first, pid);
+
+    const admitted = decideRestriction(restriction, unchanged, "activation");
+
+    const blocked = decideRestriction(restriction, changed, "activation");
+
+    /** Describe the finding of one changed control, which does not repeat the mandatory key. */
+    function stageFinding(control: Control) {
+      return finding(restriction.stage, problem(control, "Differs"));
+    }
+
+    expectDecision(admitted, {
+      admitted: true,
+      digest: restrictionDigest(restriction),
+      gaps: [],
+      isolated: [],
+    });
+
+    expectDecision(blocked, {
+      admitted: false,
+      blockers: startup.map(stageFinding),
+    });
+  },
+);
+
+it.each<{
+  /** Name the loss of the approved bytes in the title. */
+  readonly loss: string;
+
+  /** Take the approved bytes away from the compiled file. */
+  readonly lose: (path: string) => void;
+}>([
+  {
+    loss: "one byte that breaks the JSON",
+    /** Replace the closing brace with a space. */
+    lose: function breakObject(path) {
+      writeFileSync(path, JSON.stringify(cleanDocument).replace(/\}$/u, " "));
+    },
+  },
+  {
+    loss: "a removed file",
+    lose: rmSync,
+  },
+])(
+  "refuse $loss with every startup control optional",
+  /** Without the approved bytes, an unprovable control is as unapproved as a differing one. */
+  function refuseLostBytes({ lose }) {
+    const layout = createLayout();
+
+    const route = optionalStartup(dedicatedRoute(layout));
+
+    const { restriction } = route;
+
+    const unchanged = activationEvidence(route, layout.first, pid);
+
+    lose(join(layout.settings, "opencode.jsonc"));
+
+    const lost = activationEvidence(route, layout.first, pid);
+
+    const admitted = decideRestriction(restriction, unchanged, "activation");
+
+    const blocked = decideRestriction(restriction, lost, "activation");
+
+    /** Describe the finding of one unprovable control. */
+    function stageFinding(control: Control) {
+      return finding(restriction.stage, problem(control, "Unprovable"));
+    }
+
+    expectDecision(admitted, {
+      admitted: true,
+      digest: restrictionDigest(restriction),
+      gaps: [],
+      isolated: [],
+    });
+
+    expectDecision(blocked, {
+      admitted: false,
+      blockers: startup.map(stageFinding),
+    });
+  },
+);
+
+it(
+  "leave a broken rule of approved bytes to the optional controls",
+  /** The route approves these exact bytes, so the option of its stage can excuse the rule. */
+  function excuseApprovedRule() {
+    const text = JSON.stringify({
+      ...cleanDocument,
+      warming: true,
+    });
+
+    const layout = createLayout(text);
+
+    const route = optionalStartup(dedicatedRoute(layout));
+
+    const { restriction } = route;
+
+    const evidence = activationEvidence(route, layout.first, pid);
+
+    const decision = decideRestriction(restriction, evidence, "activation");
+
+    expectEvidence(evidence, compiledEvidence(text, problem("warming", "Unapproved")));
+
+    expectDecision(decision, {
+      admitted: true,
+      digest: restrictionDigest(restriction),
+      gaps: [finding(restriction.stage, problem("warming", "Unapproved"))],
+      isolated: [],
+    });
+  },
+);
+
+/** Remove the Git entry of a checkout. */
+function removeGitEntry(checkout: string) {
+  rmSync(join(checkout, ".git"), {
+    recursive: true,
+  });
+}
+
+/** Report that the checkout is not the root of its own repository, which no option excuses. */
+function noRepository(control: Control): ControlEvidence {
+  return {
+    control,
+    verdict: "unknown",
+    source: "worktree",
+    rule: "Unprovable",
+    mandatory: true,
+  };
+}
+
+it.each<{
+  /** Describe the accepted Git entry in the title. */
+  readonly entry: string;
+
+  /** Put the entry into a checkout that has none. */
+  readonly create: (checkout: string) => void;
+}>([
+  {
+    entry: "directory",
+    /** Stand for the repository of the main checkout. */
+    create: function createGitDirectory(checkout) {
+      mkdirSync(join(checkout, ".git"));
+    },
+  },
+  {
+    entry: "file",
+    /** Stand for a linked worktree, which names its repository in a file. */
+    create: function createGitFile(checkout) {
+      writeText(join(checkout, ".git"), "gitdir: ../first/.git/worktrees/second\n");
+    },
+  },
+])(
+  "refuse a checkout without its own .git entry, but not with a .git $entry",
+  /** A service would read a directory above such a checkout as part of its project. */
+  function requireGitEntry({ create }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    removeGitEntry(layout.first);
+
+    const missing = activationEvidence(route, layout.first, pid);
+
+    create(layout.first);
+
+    const present = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(missing.filter(isFailure), startup.map(noRepository));
+
+    expectEvidence(present.filter(isFailure), []);
+  },
+);
+
+it.each<{
+  /** Name the setting and the control that it conflicts with. */
+  readonly key: "providers" | "compaction";
+
+  /** Name the control of the setting. */
+  readonly control: Control;
+}>([
+  {
+    key: "providers",
+    control: "model",
+  },
+  {
+    key: "compaction",
+    control: "compaction",
+  },
+])(
+  "name a file with only $key as a conflict with its place",
+  /** A file that only names its schema gives no conflict. */
+  function nameOwnSetting({ key, control }) {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const path = join(layout.first, "opencode.json");
+
+    writeText(path, '{ "$schema": "synthetic" }');
+
+    const harmless = activationEvidence(route, layout.first, pid);
+
+    writeText(
+      path,
+      JSON.stringify({
+        [key]: {},
+      }),
+    );
+
+    const conflicting = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(placeEvidence(harmless), []);
+
+    expectEvidence(withoutDigests(placeEvidence(conflicting)), [isolated(control, "worktree")]);
+  },
+);
+
 /** Remove the whole data directory. */
 function removeDataDirectory(data: string) {
   rmSync(data, {
@@ -2495,14 +3136,31 @@ it.each<{
       return unprovable("account").map(stageFinding);
     }
 
+    /** The item comes from the record of the start. */
+    function isFromService({ source }: ControlEvidence) {
+      return source === "service";
+    }
+
+    /** The item comes from anywhere else. */
+    function isNotFromService(item: ControlEvidence) {
+      return !isFromService(item);
+    }
+
+    // Removing the whole directory also removes the record of the start.
+    const lost = change === removeDataDirectory ? startup.map(otherStart) : [];
+
+    const accounts = after.filter(isNotFromService);
+
     expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
 
-    expectEvidence(after, [
+    expectEvidence(accounts, [
       ...compiledEvidence(JSON.stringify(cleanDocument)),
       ...unprovable("account"),
     ]);
 
-    expectDecision(decision, {
+    expectEvidence(after.filter(isFromService), lost);
+
+    expectDecision(decideRestriction(restriction, accounts, "activation"), {
       admitted: false,
       blockers: expectedBlockers(),
     });

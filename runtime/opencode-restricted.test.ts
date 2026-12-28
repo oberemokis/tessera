@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { Effect, Predicate, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { sha256 } from "../digest.ts";
 import { migrate } from "../state/migrations.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
@@ -21,6 +21,7 @@ import { openCode, openCodeExecutor, type Options } from "./opencode.ts";
 import { migrateOperations, type SubmissionGuard } from "./operations.ts";
 import type { ControlEvidence } from "./restrictions.ts";
 import {
+  instructionText,
   restrictedFixture,
   type Installation,
   type ModelCall,
@@ -117,6 +118,9 @@ const start = startExecution(
 
 const nestedInstructions = "Nested instructions.\n";
 
+/** Give the only prompt of a stage, which carries the root instructions once. */
+const review = `Review\n${instructionText}`;
+
 /** Give the adapter the approval that restricts its stage. */
 function restrictedOptions({ options, route }: RestrictedService, approved = route): Options {
   return {
@@ -171,7 +175,7 @@ function adapterCalls(options: Options, route: RestrictedRoute, operation = targ
 function workCalls(
   options: Options,
   session: string,
-  payload = "Review",
+  payload = review,
   operation = target,
   permit?: SubmissionGuard,
 ) {
@@ -573,6 +577,19 @@ async function answerAlways(service: RestrictedService, sessionID: string) {
   });
 }
 
+/** Answer the only waiting request of a session once, as another client can. */
+async function answerOnce(service: RestrictedService, sessionID: string) {
+  const [request] = await pendingRequests(service, sessionID);
+
+  assert(request);
+
+  await service.client.permission.reply({
+    sessionID,
+    requestID: request.id,
+    decision: "once",
+  });
+}
+
 /** Remove every saved grant of the project of a session. */
 async function removeGrants({ client }: RestrictedService, sessionID: string) {
   const { projectID } = await client.session.get({
@@ -803,6 +820,11 @@ function isOpening(line: string) {
 /** The request interrupts a session. */
 function isInterruption(line: string) {
   return line.endsWith("/interrupt");
+}
+
+/** The request can change something in the service. */
+function changesState(line: string) {
+  return !line.startsWith("GET ");
 }
 
 /** Tell whether any of the requests opens the project. */
@@ -1138,6 +1160,7 @@ function otherProcess({ route }: RestrictedService): RestrictedRoute {
 function controlledDecision(service: RestrictedService, observations: readonly ControlEvidence[]) {
   const registration = controlledRuntime().executor({
     observations,
+    restriction: service.route.restriction,
   });
 
   const place = {
@@ -1174,9 +1197,224 @@ function isolatedFindings(outcome: Effect.Success<ReturnType<typeof negotiate>>)
   return outcome.restriction.isolated;
 }
 
+/** Excuse every startup control, so that only a mandatory finding can refuse the stage. */
+function excuseStartup(route: RestrictedRoute): RestrictedRoute {
+  return {
+    ...route,
+    restriction: {
+      ...route.restriction,
+      optional: ["plugins", "mcp", "hooks", "warming"],
+    },
+  };
+}
+
+/** Answer a request without credentials like a service that has no password. */
+function passwordlessOptions(service: RestrictedService, route: RestrictedRoute): Options {
+  const options = restrictedOptions(service, route);
+
+  const send = options.fetch ?? fetch;
+
+  /** Accept the anonymous request here and send every other one on. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    if (request.headers.has("authorization")) {
+      return send(request);
+    }
+
+    return Response.json({});
+  }
+
+  return {
+    ...options,
+    fetch: transport,
+  };
+}
+
+/** Name another process in the record that the start has written. */
+function rewriteRecord({ data }: Installation) {
+  const path = join(data, "tessera-service.json");
+
+  const original = readFileSync(path, "utf8");
+
+  const record = objectAt(JSON.parse(original));
+
+  writeFileSync(
+    path,
+    JSON.stringify({
+      ...record,
+      pid: Number(record.pid) + 1,
+    }),
+  );
+
+  /** Write the original record back. */
+  function restore() {
+    writeFileSync(path, original);
+  }
+
+  return {
+    restore,
+  };
+}
+
+/** The line of a server environment holds the approved variable. */
+function isProbeKey(line: string) {
+  return line.startsWith("PROBE_KEY=");
+}
+
+/** The line of a server environment holds the synthetic credential of the parent. */
+function holdsForeignCredential(line: string) {
+  return line.includes("synthetic-foreign-credential");
+}
+
+/** Keep each gate with its gaps in the order of the calls. */
+function gapReceiver() {
+  const received: [string, readonly unknown[]][] = [];
+
+  /** Remember one call of the adapter. */
+  function disclose(gate: string, gaps: readonly unknown[]) {
+    received.push([gate, gaps]);
+  }
+
+  return {
+    disclose,
+    received,
+  };
+}
+
+/** Fail as a receiver whose own storage is down. */
+function failingReceiver() {
+  throw Error("The receiver failed");
+}
+
+/** Accept the gaps and keep nothing. */
+function silentReceiver() {}
+
+/** Report every session that the adapter reads with this model variant. */
+function variantOptions(service: RestrictedService, route: RestrictedRoute, variant: string) {
+  const options = restrictedOptions(service, route);
+
+  const send = options.fetch ?? fetch;
+
+  /** Add the variant to each model of a reply. */
+  function withVariant(key: string, value: unknown) {
+    const isModel = key === "model" && Predicate.isObject(value);
+
+    if (isModel) {
+      return {
+        ...value,
+        variant,
+      };
+    }
+
+    return value;
+  }
+
+  /** Rewrite only the reply about one session. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    const readsSession = /^\/api\/session\/[^/]+$/u.test(new URL(request.url).pathname);
+
+    const reply = await send(request);
+
+    const rewrites = request.method === "GET" && readsSession;
+
+    if (!rewrites) {
+      return reply;
+    }
+
+    return Response.json(JSON.parse(await reply.text(), withVariant));
+  }
+
+  return {
+    ...options,
+    fetch: transport,
+  };
+}
+
+/** The value is a message with which the service shows instructions. */
+function isInstructionMessage(value: unknown): value is object {
+  if (!Predicate.isObject(value)) {
+    return false;
+  }
+
+  const { type, metadata } = value;
+
+  return type === "synthetic" && Predicate.isObject(metadata) && "instruction" in metadata;
+}
+
+/**
+ * Add these fields to each instruction message of a listed history, and count those messages, so
+ * that a test can tell that the adapter has read one. Without fields the history stays as it was.
+ */
+function historyOptions(service: RestrictedService, added: object) {
+  const options = restrictedOptions(service);
+
+  const send = options.fetch ?? fetch;
+
+  let found = 0;
+
+  /** Add the fields to one instruction message and keep every other value. */
+  function withFields(_key: string, value: unknown) {
+    if (!isInstructionMessage(value)) {
+      return value;
+    }
+
+    found++;
+
+    return {
+      ...value,
+      ...added,
+    };
+  }
+
+  /** Rewrite only the reply with the messages of a session. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    const listsMessages = /^\/api\/session\/[^/]+\/message$/u.test(new URL(request.url).pathname);
+
+    const reply = await send(request);
+
+    const rewrites = request.method === "GET" && listsMessages;
+
+    if (!rewrites) {
+      return reply;
+    }
+
+    return Response.json(JSON.parse(await reply.text(), withFields));
+  }
+
+  return {
+    options: {
+      ...options,
+      fetch: transport,
+    },
+
+    /** Count the instruction messages that the adapter has received. */
+    found: () => found,
+  };
+}
+
+/** Approve the model variant `high`. */
+function approveHighVariant(route: RestrictedRoute): RestrictedRoute {
+  return {
+    ...route,
+    variant: "high",
+  };
+}
+
 /** Require a typed denial that names the expected control. */
 function expectBlocked(observed: Ending, expected: object) {
   expect(observed.reason).toBe("Denied");
+
+  expect(observed.blockers).toContainEqual(expect.objectContaining(expected));
+}
+
+/** Require an unknown outcome, which is no denial, that names the expected control. */
+function expectUnprovable(observed: Ending, expected: object) {
+  expect(observed.reason).toBe("UnknownOutcome");
 
   expect(observed.blockers).toContainEqual(expect.objectContaining(expected));
 }
@@ -1519,17 +1757,15 @@ test(
       allow: () => true,
     };
 
-    const remoteAddresses = [
+    const refusedAddresses = [
       "http://10.0.0.5:4096",
       "http://example.com:4096",
       "http://127.0.0.1.example.com:4096",
-    ];
-
-    const loopbackAddresses = [
-      "http://127.0.0.2:4096",
-      "http://[::1]:4096",
+      // The machine can resolve a name to another address.
       "http://localhost:4096",
     ];
+
+    const loopbackAddresses = ["http://127.0.0.2:4096", "http://[::1]:4096"];
 
     for (const baseUrl of loopbackAddresses) {
       expectAcceptedAddress(
@@ -1544,7 +1780,7 @@ test(
       );
     }
 
-    for (const baseUrl of remoteAddresses) {
+    for (const baseUrl of refusedAddresses) {
       expectAcceptedAddress(
         /** Register an unrestricted executor on another machine. */
         function registerOpen() {
@@ -1632,6 +1868,103 @@ postgresSuite(
 
       expectOnlyInformation(service.requests().slice(earlier));
     }
+
+    /** Require that the stage answers its second read and completes. */
+    async function expectAnsweredStage(
+      service: RestrictedService,
+      options: Options,
+      session: string,
+    ) {
+      const { observe } = workCalls(options, session);
+
+      const result = await database().runPromise(settled(observe));
+
+      expectValue(result.state, "completed");
+
+      expectValue(permissionReplies(service).length, 2);
+
+      expectText(allInputs(service), "second-secret", true);
+    }
+
+    /**
+     * Require an unprovable outcome without an answer to the waiting read, and a stage that can
+     * still be stopped.
+     */
+    async function expectUnprovableStage(
+      service: RestrictedService,
+      options: Options,
+      session: string,
+    ) {
+      const { observe, cancel } = workCalls(options, session);
+
+      const observed = await database().runPromise(ending(observe));
+
+      expectUnprovable(observed, {
+        control: "instructions",
+        source: "context",
+        rule: "Unprovable",
+      });
+
+      expectValue((await pendingRequests(service, session)).length, 1);
+
+      expectValue(permissionReplies(service).length, 1);
+
+      const earlier = service.requests().length;
+
+      await database().runPromise(ending(cancel));
+
+      expectValue(service.requests().slice(earlier).some(isInterruption), true);
+    }
+
+    test.each([
+      {
+        outcome: "leave the next read unanswered",
+        form: "an unknown form",
+        added: {
+          unapproved: "Synthetic unapproved note.",
+        },
+        expectEnd: expectUnprovableStage,
+      },
+      {
+        outcome: "answer the next read",
+        form: "their known form",
+        added: {},
+        expectEnd: expectAnsweredStage,
+      },
+    ])(
+      "$outcome when loaded instructions have $form",
+      /** E-13:AC-07: an instruction message of an unknown form proves nothing about the instructions. */
+      async function judgeInstructionForm({ added, expectEnd }) {
+        await scenario(
+          /** Load nested instructions, then observe while a second read waits. */
+          async function observeAfterLoading(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("sub/b.txt"), readCall("c.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            await database().runPromise(workCalls(options, session).observe);
+
+            await awaitRequests(service, session, 2, 1);
+
+            const judged = historyOptions(service, added);
+
+            await expectEnd(service, judged.options, session);
+
+            // Without a loaded message both rows would judge an ordinary history.
+            expectChange(judged.found(), 0);
+          },
+          {
+            prepare: writeProtectedFiles,
+            approve: approveNested,
+          },
+        );
+      },
+      60000,
+    );
 
     test(
       "review with the approved settings and leave conflicting settings unloaded",
@@ -1932,7 +2265,7 @@ postgresSuite(
             const guarded = workCalls(
               options,
               session,
-              "Review",
+              review,
               target,
               grantingGuard(service, removals),
             );
@@ -1990,7 +2323,7 @@ postgresSuite(
 
             const later = laterProcessOptions(service, answering(service), guard.hasRun);
 
-            const guarded = workCalls(later, session, "Review", target, guard.permit);
+            const guarded = workCalls(later, session, review, target, guard.permit);
 
             const observed = await database().runPromise(ending(guarded.submit));
 
@@ -2101,7 +2434,7 @@ postgresSuite(
               adapterCalls(options, service.route).create,
             );
 
-            const { submit } = workCalls(options, session, "Review", target, Effect.succeed(true));
+            const { submit } = workCalls(options, session, review, target, Effect.succeed(true));
 
             await database().runPromise(submit);
 
@@ -2399,7 +2732,15 @@ postgresSuite(
               control: "plugins",
             });
 
+            const earlier = service.requests().length;
+
             expectValue(await database().runPromise(calls.cancel), "requested");
+
+            const sent = service.requests().slice(earlier);
+
+            expectValue(sent.some(isInterruption), true);
+
+            expectValue(opensProject(sent), false);
 
             expectText(allInputs(service), "First checkout.", false);
 
@@ -2599,9 +2940,9 @@ postgresSuite(
     );
 
     test(
-      "complete only with the reads that the route permits",
-      /** AC-08: a grant of another client must not turn a denied read into a result. */
-      async function completeOnlyPermitted() {
+      "not complete with reads that a grant of another client allowed",
+      /** E-13:AC-09: such a grant makes no result, whether the route permits the read or not. */
+      async function refuseGrantedReads() {
         await scenario(
           /** Let another client permit every read, then take its grant back. */
           async function judgeGrantedSessions(service) {
@@ -2611,23 +2952,21 @@ postgresSuite(
               {
                 path: "c.txt",
                 operation: target,
-                expected: /^completed$/u,
               },
               {
                 path: ".env",
                 operation: nextAttempt,
-                expected: /^(unknown|UnknownOutcome)$/u,
               },
             ];
 
-            for (const { path, operation, expected } of rows) {
+            for (const { path, operation } of rows) {
               service.script(readCall("a.txt"), readCall(path));
 
               const calls = adapterCalls(options, service.route, operation);
 
               const session = await database().runPromise(calls.create);
 
-              const work = workCalls(options, session, "Review", operation);
+              const work = workCalls(options, session, review, operation);
 
               await database().runPromise(work.submit);
 
@@ -2645,9 +2984,7 @@ postgresSuite(
 
               await removeGrants(service, session);
 
-              const state = await database().runPromise(stateName(work.observe));
-
-              expectMatch(state, expected);
+              expectUnknown(await database().runPromise(stateName(work.observe)));
             }
           },
           {
@@ -2718,7 +3055,7 @@ postgresSuite(
             const refused = workCalls(
               options,
               session,
-              "Review",
+              review,
               target,
               spoilingGuard(sql, service, restores),
             );
@@ -2735,7 +3072,7 @@ postgresSuite(
               restore();
             }
 
-            const permitted = workCalls(options, session, "Review", target, writeMark(sql));
+            const permitted = workCalls(options, session, review, target, writeMark(sql));
 
             await database().runPromise(admitted(permitted.submit));
 
@@ -3034,7 +3371,9 @@ postgresSuite(
           async function retryAfterCompaction(service) {
             const options = restrictedOptions(service);
 
-            const session = await submitted(options, service.route, "Original payload");
+            const original = `Original payload\n${instructionText}`;
+
+            const session = await submitted(options, service.route, original);
 
             const first = workCalls(options, session);
 
@@ -3052,7 +3391,9 @@ postgresSuite(
 
             const next = await database().runPromise(calls.create);
 
-            const second = workCalls(options, next, "Corrected payload", nextAttempt);
+            const corrected = `Corrected payload\n${instructionText}`;
+
+            const second = workCalls(options, next, corrected, nextAttempt);
 
             await database().runPromise(second.submit);
 
@@ -3071,6 +3412,745 @@ postgresSuite(
         );
       },
       90000,
+    );
+
+    test.each([
+      {
+        copies: "without",
+        payload: "Review",
+        rule: "Missing",
+      },
+      {
+        copies: "with two copies of",
+        payload: `${review}${instructionText}`,
+        rule: "Differs",
+      },
+    ])(
+      "send no prompt $copies the root instructions, then send one",
+      /** E-13:AC-02: the model gets each approved root instruction exactly once. */
+      async function requireRootInstructions({ payload, rule }) {
+        await scenario(
+          /** Refuse the wrong payload, then submit the right one for the same operation. */
+          async function refuseThenSubmit(service) {
+            const options = restrictedOptions(service);
+
+            const session = await database().runPromise(
+              adapterCalls(options, service.route).create,
+            );
+
+            const wrong = workCalls(options, session, payload);
+
+            expectBlocked(await database().runPromise(ending(wrong.submit)), {
+              control: "instructions",
+              source: "context",
+              rule,
+            });
+
+            expectValue(promptRequests(service).length, 0);
+
+            await database().runPromise(workCalls(options, session).submit);
+
+            expectValue(promptRequests(service).length, 1);
+          },
+        );
+      },
+      90000,
+    );
+
+    test(
+      "give neither the service nor its MCP server a foreign credential",
+      /** E-13:AC-04: the server inherits the environment of the service, so its log covers both. */
+      async function keepForeignCredential() {
+        vi.stubEnv("SYNTHETIC_API_TOKEN", "synthetic-foreign-credential");
+
+        try {
+          await scenario(
+            /** Open the project and read what the approved server got. */
+            async function startApprovedServer(service) {
+              const { create } = adapterCalls(restrictedOptions(service), service.route);
+
+              await database().runPromise(create);
+
+              /** The server has written its whole environment. */
+              async function hasServer() {
+                return service.started().servers.includes("approved");
+              }
+
+              await waitUntil(hasServer);
+
+              const lines = service.serverEnvironment();
+
+              // Only booleans, so that a failure prints no variable of the parent.
+              expectValue(lines.some(isProbeKey), true);
+
+              expectValue(lines.some(holdsForeignCredential), false);
+            },
+            {
+              server: true,
+              inherit: true,
+            },
+          );
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+      60000,
+    );
+
+    test(
+      "refuse a service that accepts requests without a password",
+      /** E-13:AC-05: anybody on this machine could control such a service. */
+      async function requirePassword() {
+        await scenario(
+          /** Refuse the open service, then create on the untouched one. */
+          async function refuseThenCreate(service) {
+            const route = excuseStartup(service.route);
+
+            const open = adapterCalls(passwordlessOptions(service, route), route);
+
+            expectBlocked(await database().runPromise(ending(open.create)), {
+              control: "plugins",
+              source: "service",
+              rule: "Unapproved",
+            });
+
+            expectValue(opensProject(service.requests()), false);
+
+            expectValue(await database().runPromise(savedOperations), []);
+
+            const untouched = adapterCalls(restrictedOptions(service, route), route);
+
+            await database().runPromise(untouched.create);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "refuse a record that names another start",
+      /** E-13:AC-04: no option excuses data that another start has used. */
+      async function requireOwnRecord() {
+        await scenario(
+          /** Rewrite the record, then restore it. */
+          async function refuseThenCreate(service) {
+            const route = excuseStartup(service.route);
+
+            const { create } = adapterCalls(restrictedOptions(service, route), route);
+
+            const { restore } = rewriteRecord(service);
+
+            expectBlocked(await database().runPromise(ending(create)), {
+              source: "service",
+              rule: "Differs",
+            });
+
+            expectValue(opensProject(service.requests()), false);
+
+            restore();
+
+            await database().runPromise(create);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "refuse a checkout below the root",
+      /** E-13:AC-08: a directory without its own Git entry proves no checkout. */
+      async function requireCheckoutRoot() {
+        await scenario(
+          /** Create in a subdirectory, then in the checkout itself. */
+          async function refuseThenCreate(service) {
+            const route = excuseStartup(service.route);
+
+            const options = restrictedOptions(service, route);
+
+            const nested = join(service.first, "nested");
+
+            mkdirSync(nested);
+
+            const below = adapterCalls(
+              {
+                ...options,
+                directory: nested,
+              },
+              route,
+            );
+
+            expectBlocked(await database().runPromise(ending(below.create)), {
+              source: "worktree",
+              rule: "Unprovable",
+            });
+
+            expectValue(opensProject(service.requests()), false);
+
+            await database().runPromise(adapterCalls(options, route).create);
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Keep the recorded answers. */
+    async function keepAnswers() {}
+
+    /** Lose every recorded answer, as another database would. */
+    async function forgetAnswers() {
+      const sql = await database().runPromise(loadSql);
+
+      await database().runPromise(sql`delete from tessera_opencode_answers`);
+    }
+
+    test.each([
+      {
+        outcome: "not complete",
+        answerer: "another client",
+        rule: "permits",
+        foreign: true,
+        readable: true,
+        expected: /^(unknown|UnknownOutcome)$/u,
+      },
+      {
+        outcome: "not complete",
+        answerer: "another client",
+        rule: "refuses",
+        foreign: true,
+        readable: false,
+        expected: /^(unknown|UnknownOutcome)$/u,
+      },
+      {
+        outcome: "complete",
+        answerer: "the adapter",
+        rule: "permits",
+        foreign: false,
+        readable: true,
+        expected: /^completed$/u,
+      },
+    ])(
+      "$outcome after $answerer answered a read that the rule $rule",
+      /** E-13:AC-09: only an answer of this adapter lets a read count. */
+      async function judgeAnswerer({ foreign, readable, expected }) {
+        await scenario(
+          /** Answer the only read, then judge the finished session. */
+          async function answerAndJudge(service) {
+            const options: Options = {
+              ...restrictedOptions(service),
+
+              /** Permit everything, and a read only where the row does. */
+              allow: (_target, action) => readable || action !== "read",
+            };
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            if (foreign) {
+              await answerOnce(service, session);
+
+              await service.client.experimental.session.wait({
+                sessionID: session,
+              });
+            }
+
+            const { observe } = workCalls(options, session);
+
+            expectMatch(await database().runPromise(stateName(settled(observe))), expected);
+          },
+        );
+      },
+      90000,
+    );
+
+    test.each([
+      {
+        outcome: "complete",
+        holds: "holds",
+        meanwhile: keepAnswers,
+        expected: /^completed$/u,
+      },
+      {
+        outcome: "stay unknown",
+        holds: "has lost",
+        meanwhile: forgetAnswers,
+        expected: /^(unknown|UnknownOutcome)$/u,
+      },
+    ])(
+      "$outcome after a restart when the database $holds the answer",
+      /** E-13:AC-09: a new adapter learns its own answers from the database. */
+      async function judgeAfterRestart({ meanwhile, expected }) {
+        await scenario(
+          /** Answer the read, restart while the model works, then judge the end. */
+          async function restartBeforeResult(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            service.hold();
+
+            await database().runPromise(workCalls(options, session).observe);
+
+            await awaitRequests(service, session, 2, 0);
+
+            await meanwhile();
+
+            await reconnect();
+
+            service.release();
+
+            const { observe } = workCalls(options, session);
+
+            expectMatch(await database().runPromise(stateName(settled(observe))), expected);
+          },
+        );
+      },
+      90000,
+    );
+
+    test(
+      "complete after the access ended behind the last answer",
+      /** E-13:AC-09: an answered read keeps the permission that it had at its answer. */
+      async function keepEarlierPermission() {
+        await scenario(
+          /** Answer the read, withdraw the access, then finish. */
+          async function withdrawAfterAnswer(service) {
+            let readable = true;
+
+            const options: Options = {
+              ...restrictedOptions(service),
+
+              /** Permit everything except a withdrawn read. */
+              allow: (_target, action) => readable || action !== "read",
+            };
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const { observe } = workCalls(options, session);
+
+            await database().runPromise(observe);
+
+            readable = false;
+
+            expectValue(await database().runPromise(stateName(settled(observe))), "completed");
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "answer no further read after a call that another client allowed",
+      /** E-13:AC-06: an effect that the adapter did not allow stops the running stage. */
+      async function stopAfterForeignCall() {
+        await scenario(
+          /** Let another client answer the first read, then observe at the second one. */
+          async function observeAfterForeignAnswer(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"), readCall("c.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            await answerOnce(service, session);
+
+            await awaitRequests(service, session, 2, 1);
+
+            const { observe } = workCalls(options, session);
+
+            expectValue((await database().runPromise(ending(observe))).reason, "UnknownOutcome");
+
+            expectValue((await pendingRequests(service, session)).length, 1);
+
+            expectValue(permissionReplies(service).length, 0);
+          },
+          {
+            prepare: writeProtectedFiles,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "answer the next read after a failed one",
+      /** E-13:AC-06: a call without an effect does not stop the stage. */
+      async function continueAfterFailedCall() {
+        await scenario(
+          /** Let the model call `read` without a path, then with one. */
+          async function failThenRead(service) {
+            const options = restrictedOptions(service);
+
+            service.script(toolCall("read", {}), readCall("c.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 2, 1);
+
+            const { observe } = workCalls(options, session);
+
+            expectValue(await database().runPromise(stateName(settled(observe))), "completed");
+
+            expectValue(permissionReplies(service).length, 1);
+          },
+          {
+            prepare: writeProtectedFiles,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "send nothing for a target of another session",
+      /** E-13:AC-08: stopping needs no proof of the settings, but it needs the own session. */
+      async function cancelOnlyOwnSession() {
+        await scenario(
+          /** Cancel with each foreign part, then with the own ones. */
+          async function cancelStrangers(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const otherCalls = adapterCalls(options, service.route, nextAttempt);
+
+            const other = await database().runPromise(otherCalls.create);
+
+            const elsewhere = {
+              ...options,
+              directory: service.second,
+            };
+
+            const relabeled = {
+              ...target,
+              attemptId: nextAttempt.attemptId,
+            };
+
+            const strangers = [
+              workCalls(options, other),
+              workCalls(elsewhere, session),
+              workCalls(options, session, review, relabeled),
+            ];
+
+            for (const { cancel } of strangers) {
+              const earlier = service.requests().length;
+
+              const refused = await database().runPromise(ending(cancel));
+
+              const sent = service.requests().slice(earlier);
+
+              expectValue(refused.reason, "UnknownOutcome");
+
+              expectValue(sent.filter(changesState), []);
+
+              expectValue(opensProject(sent), false);
+            }
+
+            const { cancel } = workCalls(options, session);
+
+            expectValue(await database().runPromise(cancel), "requested");
+          },
+        );
+      },
+      90000,
+    );
+
+    test(
+      "cancel a running stage after a foreign prompt",
+      /** E-13:AC-10: work from another client does not take the stop away. */
+      async function stopWithForeignPrompt() {
+        await scenario(
+          /** Let a prompt from outside join the running work, then cancel behind a waiting read. */
+          async function cancelBesideForeignPrompt(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"), readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            const { observe, cancel } = workCalls(options, session);
+
+            await awaitRequests(service, session, 1, 1);
+
+            await service.client.session.prompt({
+              sessionID: session,
+              text: "Foreign work",
+            });
+
+            // The prompt from outside enters the history only with the next call of the model.
+            await database().runPromise(observe);
+
+            await awaitRequests(service, session, 2, 1);
+
+            // The stage still runs, but nobody can tell its work from the foreign one.
+            expectUnknown(await database().runPromise(stateName(observe)));
+
+            const earlier = service.requests().length;
+
+            await database().runPromise(ending(cancel));
+
+            expectValue(service.requests().slice(earlier).some(isInterruption), true);
+
+            expectValue(permissionReplies(service).length, 1);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "cancel a stage after its nested instructions changed",
+      /** E-13:AC-10: a call that is no longer permitted must not keep the stage from stopping. */
+      async function stopWithChangedInstructions() {
+        await scenario(
+          /** Change the instructions behind an answered read, then cancel. */
+          async function cancelAfterChange(service) {
+            const options = restrictedOptions(service);
+
+            const instructions = join(service.first, "sub", "AGENTS.md");
+
+            service.script(readCall("sub/b.txt"), readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const { observe, cancel } = workCalls(options, session);
+
+            await database().runPromise(observe);
+
+            await awaitRequests(service, session, 2, 1);
+
+            writeFileSync(instructions, "Changed nested instructions.\n");
+
+            const unheard = withheldStopOptions(service);
+
+            const refused = await database().runPromise(
+              ending(workCalls(unheard.options, session).cancel),
+            );
+
+            expectValue(refused.reason, "UnknownOutcome");
+
+            expectChange(unheard.withheld, []);
+
+            writeFileSync(instructions, nestedInstructions);
+
+            // The saved cancellation holds, so the waiting read gets no answer.
+            await database().runPromise(stateName(observe));
+
+            expectValue(permissionReplies(service).length, 1);
+
+            expectValue(await database().runPromise(cancel), "requested");
+          },
+          {
+            prepare: writeProtectedFiles,
+            approve: approveNested,
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
+        gaps: "no gap",
+        variation: {},
+        expected: [],
+      },
+      {
+        gaps: "an excused rule",
+        variation: {
+          compile: enableWarming,
+          approve: excuseStartup,
+        },
+        expected: [
+          expect.objectContaining({
+            control: "warming",
+          }),
+        ],
+      },
+    ])(
+      "receive the passed gate of a creation with $gaps",
+      /** E-13:AC-07: the caller learns what a passed gate did not prove, also when that is nothing. */
+      async function discloseCreation({ variation, expected }) {
+        await scenario(
+          /** Create with a receiver. */
+          async function createWithReceiver(service) {
+            const { disclose, received } = gapReceiver();
+
+            const options: Options = {
+              ...restrictedOptions(service),
+              disclose,
+            };
+
+            await database().runPromise(adapterCalls(options, service.route).create);
+
+            // Asking again which process answers is no gate of its own.
+            expectValue(received, [["activation", expected]]);
+          },
+          variation,
+        );
+      },
+      60000,
+    );
+
+    test(
+      "receive the gates of a submission in their order",
+      /** E-13:AC-07: both looks before the prompt report their gaps. */
+      async function discloseSubmission() {
+        await scenario(
+          /** Submit with a receiver. */
+          async function submitWithReceiver(service) {
+            const { disclose, received } = gapReceiver();
+
+            const session = await database().runPromise(
+              adapterCalls(restrictedOptions(service), service.route).create,
+            );
+
+            const options: Options = {
+              ...restrictedOptions(service),
+              disclose,
+            };
+
+            await database().runPromise(workCalls(options, session).submit);
+
+            expectValue(received, [
+              ["activation", []],
+              ["submission", []],
+              ["activation", []],
+              ["submission", []],
+            ]);
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
+        receiver: "throws",
+        disclose: failingReceiver,
+        reason: "UnknownOutcome",
+      },
+      {
+        receiver: "returns",
+        disclose: silentReceiver,
+        reason: "Released",
+      },
+    ])(
+      "end a creation as $reason when the gap receiver $receiver",
+      /** E-13:AC-07: a gap that nobody has taken must not be lost in silence. */
+      async function judgeReceiver({ disclose, reason }) {
+        await scenario(
+          /** Create with the receiver of the row. */
+          async function createWithReceiver(service) {
+            const options: Options = {
+              ...restrictedOptions(service),
+              disclose,
+            };
+
+            const { create } = adapterCalls(options, service.route);
+
+            expectValue((await database().runPromise(ending(create))).reason, reason);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "create the session with the approved variant",
+      /** E-13:AC-07: the service runs the variant that the route approves. */
+      async function createWithVariant() {
+        await scenario(
+          /** Read the created session directly. */
+          async function readVariant(service) {
+            const { create } = adapterCalls(restrictedOptions(service), service.route);
+
+            const sessionID = await database().runPromise(create);
+
+            const native = await service.client.session.get({
+              sessionID,
+            });
+
+            expectValue(native.model?.variant, "high");
+          },
+          {
+            approve: approveHighVariant,
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
+        sent: "send no prompt",
+        answered: "high",
+        approval: "no variant",
+        approve: keepRoute,
+        prompts: 0,
+      },
+      {
+        sent: "send the prompt",
+        answered: "default",
+        approval: "no variant",
+        approve: keepRoute,
+        prompts: 1,
+      },
+      {
+        sent: "send no prompt",
+        answered: "low",
+        approval: "variant high",
+        approve: approveHighVariant,
+        prompts: 0,
+      },
+      {
+        sent: "send the prompt",
+        answered: "high",
+        approval: "variant high",
+        approve: approveHighVariant,
+        prompts: 1,
+      },
+    ])(
+      "$sent to variant $answered under $approval",
+      /** E-13:AC-07: a session with another variant is not the approved one. */
+      async function judgeVariant({ answered, approve, prompts }) {
+        await scenario(
+          /** Submit while each read of the session names the variant. */
+          async function submitToVariant(service) {
+            const session = await database().runPromise(
+              adapterCalls(restrictedOptions(service), service.route).create,
+            );
+
+            const options = variantOptions(service, service.route, answered);
+
+            await database().runPromise(ending(workCalls(options, session).submit));
+
+            expectValue(promptRequests(service).length, prompts);
+          },
+          {
+            approve,
+          },
+        );
+      },
+      60000,
     );
 
     test(

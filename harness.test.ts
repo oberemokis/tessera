@@ -242,7 +242,8 @@ const startSecondExecution = startExecution(
 const dropLedger = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  yield* sql`drop table tessera_opencode`;
+  // The table of the answered calls refers to the ledger and stays without its reference.
+  yield* sql`drop table tessera_opencode cascade`;
 });
 
 // Force either boundary before the next database tick, independently of the host policy.

@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { Predicate } from "effect";
 import { parse, type ParseError } from "jsonc-parser";
 import { jsonDigest, sha256 } from "../digest.ts";
@@ -73,6 +74,12 @@ export type RestrictedRoute = {
 
   /** Permit model calls that keep a session warm in the background. */
   warming: boolean;
+
+  /** Name the variant of the model. It is absent when the route approves none. */
+  variant?: string;
+
+  /** Name each variable that a server needs besides those of every service, never its value. */
+  variables?: readonly string[];
 };
 
 /** Explain a verdict with a stable code. */
@@ -141,6 +148,14 @@ export function startupEvidence(source: Source, rule: Rule): ControlEvidence[] {
   }
 
   return startupControls.map(explain);
+}
+
+/** Mark a failure that an optional control does not excuse. */
+function mandatoryItem(item: ControlEvidence): ControlEvidence {
+  return {
+    ...item,
+    mandatory: true,
+  };
 }
 
 /**
@@ -213,14 +228,20 @@ function sortedApprovals(approved: Approvals) {
   return [...approved].map(approvalText).sort();
 }
 
+/** List each name once in code unit order. */
+function sortedNames(names: readonly string[]) {
+  return [...new Set(names)].sort();
+}
+
 /**
  * Identify what the route approves. A saved session belongs to one such digest.
  * @param route Approved route. The order of its lists does not count. Its service does not count
  * either, because the data directory belongs to the process like its ID.
- * @returns Lowercase SHA-256 hex.
+ * @returns Lowercase SHA-256 hex. A route without a variant and variables keeps the digest that it
+ * had before these keys existed.
  */
 export function routeDigest(route: RestrictedRoute): string {
-  const { restriction, settingsDigest, agent, tools, warming } = route;
+  const { restriction, settingsDigest, agent, tools, warming, variant, variables } = route;
 
   return jsonDigest({
     restriction: restrictionDigest(restriction),
@@ -231,59 +252,180 @@ export function routeDigest(route: RestrictedRoute): string {
     servers: sortedApprovals(approvedServers(route)),
     instructions: sortedApprovals(approvedInstructions(route)),
     warming,
+    // JSON leaves an undefined key out, so a route without these two keeps its earlier digest.
+    variant,
+    variables: variables && sortedNames(variables),
   });
 }
 
-/** Only these inherited OpenCode variables reach the service. They hold its own password. */
-const passwordVariables: ReadonlySet<string> = new Set([
-  "OPENCODE_PASSWORD",
-  "OPENCODE_SERVER_PASSWORD",
+/**
+ * The variables that a service needs on macOS and Linux. `PATH` finds an MCP server by its name.
+ * `TMPDIR` names the private place of temporary files, which would otherwise lie in a shared one.
+ */
+const unixVariables: ReadonlySet<string> = new Set(["PATH", "TMPDIR"]);
+
+/**
+ * The variables that a program needs on Windows to find the system, its shell and temporary files.
+ * A parent process adds each of them by itself when it is absent, and none holds a credential.
+ * `USERPROFILE` belongs to them too, but the service gets its own.
+ */
+const windowsVariables: ReadonlySet<string> = new Set([
+  "COMSPEC",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "LOGONSERVER",
+  "PATH",
+  "PATHEXT",
+  "SYSTEMDRIVE",
+  "SYSTEMROOT",
+  "TEMP",
+  "USERDOMAIN",
+  "USERNAME",
+  "WINDIR",
 ]);
 
-/**
- * The variable belongs to another program or holds the password of the service.
- * Any other OpenCode variable can change what the service loads or calls, for example its home
- * (`OPENCODE_TEST_HOME`), its models (`OPENCODE_MODELS_PATH`, `OPENCODE_MODELS_URL`), its features
- * (`OPENCODE_SIMULATE`, `OPENCODE_FLAGS`), its login (`OPENCODE_API_KEY`) or its use of Claude Code
- * files (`OPENCODE_DISABLE_CLAUDE_CODE_*`).
- */
-function isInheritedVariable([name]: readonly [string, unknown]) {
-  // Windows reads one variable under every spelling, so no platform keeps another spelling.
-  const upperName = name.toUpperCase();
+/** Name the places of one dedicated service and the variables that it gets besides them. */
+type ServicePlaces = {
+  /** Give the absolute directory with the compiled settings. */
+  readonly settings: string;
 
-  if (upperName === "XDG_DATA_HOME") {
-    return false;
-  }
+  /** Give the absolute data directory, which no other service uses. */
+  readonly data: string;
 
-  // A later version can give an unknown variable such an effect, so the prefix alone decides.
-  return !upperName.startsWith("OPENCODE_") || passwordVariables.has(upperName);
-}
+  /** Give the absolute private home directory. */
+  readonly home: string;
 
-/** Copy the variables that the service may inherit. */
-function inheritedVariables(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(environment).filter(isInheritedVariable));
-}
+  /** Name each approved variable that a server needs. */
+  readonly variables: readonly string[];
+};
 
-/**
- * Prepare the environment for the process of a dedicated service.
- * @param environment Given environment, which stays unchanged.
- * @param settings Absolute directory with the compiled settings.
- * @param data Absolute data directory, which no other service uses.
- * @returns A copy that names only these two directories and keeps the password of the service.
- */
-export function restrictedEnvironment(
-  environment: NodeJS.ProcessEnv,
-  settings: string,
-  data: string,
-): NodeJS.ProcessEnv {
+/** Set what keeps a service on its own places and settings. */
+function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.Platform) {
+  // Windows programs look for the home directory under this name.
+  const profile =
+    platform === "win32"
+      ? {
+          USERPROFILE: home,
+        }
+      : {};
+
   return {
-    ...inheritedVariables(environment),
+    HOME: home,
+    ...profile,
     XDG_DATA_HOME: data,
+    XDG_CACHE_HOME: join(data, "cache"),
+    XDG_STATE_HOME: join(data, "state"),
     OPENCODE_CONFIG_DIR: settings,
     OPENCODE_CONFIG_PROJECT_DISABLE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1",
     // Without a watcher the service never reloads its settings: what a gate judged stays loaded.
     OPENCODE_FILEWATCHER_DISABLE: "1",
+  };
+}
+
+/**
+ * Refuse to name a variable that decides what the service loads.
+ * Any OpenCode variable can do so, and a later version can add another, so the prefix alone counts.
+ */
+function requireForeignNames(variables: readonly string[], own: object) {
+  /** The service sets this variable itself or reads it as a setting, under any spelling. */
+  function belongsToService(name: string) {
+    const upperName = name.toUpperCase();
+
+    return upperName.startsWith("OPENCODE_") || Object.hasOwn(own, upperName);
+  }
+
+  if (variables.some(belongsToService)) {
+    throw new Error("A named variable belongs to the service itself");
+  }
+}
+
+/** Copy the variables that the platform needs and those that the route names. */
+function passedVariables(
+  environment: NodeJS.ProcessEnv,
+  variables: readonly string[],
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  const isWindows = platform === "win32";
+
+  const needed = isWindows ? windowsVariables : unixVariables;
+
+  /** Spell a name as the platform compares it. Windows reads a variable under every spelling. */
+  function comparedName(name: string) {
+    return isWindows ? name.toUpperCase() : name;
+  }
+
+  const named = new Set(variables.map(comparedName));
+
+  /** The platform needs the variable, or the route names it. */
+  function isPassed([name]: readonly [string, unknown]) {
+    const compared = comparedName(name);
+
+    return needed.has(compared) || named.has(compared);
+  }
+
+  return Object.fromEntries(Object.entries(environment).filter(isPassed));
+}
+
+/**
+ * Prepare the environment for the process of a dedicated service. It starts empty, because every
+ * MCP server and every command of the service sees each variable of the service.
+ * @param environment Given environment, which stays unchanged.
+ * @param places Places of the service and the names of the variables that a server needs.
+ * @param platform Platform of the service. Any other than Windows counts as Unix.
+ * @returns The variables that the platform needs, the named ones and those of the service itself. It
+ * holds no password.
+ * @throws An `Error` without the name when a named variable begins with `OPENCODE_` or is one that
+ * this function sets.
+ */
+export function restrictedEnvironment(
+  environment: NodeJS.ProcessEnv,
+  places: ServicePlaces,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const { variables } = places;
+
+  const own = ownVariables(places, platform);
+
+  requireForeignNames(variables, own);
+
+  return {
+    ...passedVariables(environment, variables, platform),
+    ...own,
+  };
+}
+
+/** Name the file in the data directory that identifies the start of the service. */
+export const startRecordName = "tessera-service.json";
+
+/** Describe one start without the value of any variable. */
+type StartRecord = {
+  /** Identify the process that was started. */
+  readonly pid: number;
+
+  /** Give the settings directory of that process. */
+  readonly settings: string;
+
+  /** Name each approved variable in code unit order. */
+  readonly variables: readonly string[];
+};
+
+/**
+ * Describe the start of a dedicated service as its data directory records it.
+ * @param pid Process that was started.
+ * @param settings Settings directory of that process.
+ * @param variables Names of the approved variables in any order.
+ * @returns The content of the record, which holds no value of a variable.
+ */
+export function startRecord(
+  pid: number,
+  settings: string,
+  variables: readonly string[],
+): StartRecord {
+  return {
+    pid,
+    settings,
+    variables: sortedNames(variables),
   };
 }
 
@@ -482,36 +624,36 @@ function documentRules(
 
 /**
  * Judge one document and mark each item with the digest of its file, if there is one.
- * A control without a broken rule gets the given one.
+ * A control without a broken rule gets the item that the caller supplies for it.
  */
 function judgeDocument(
   route: RestrictedRoute,
   document: unknown,
-  unbroken: Rule = "Matched",
+  explainUnbroken: (control: StartupControl) => ControlEvidence,
   digest?: string,
 ): ControlEvidence[] {
   const shape = brokenRule(isUnprovable(document), "Unprovable");
 
   const rules = documentRules(route, document);
 
-  /** List each broken rule of one control once, or only the rule for an unbroken control. */
-  function distinctRules(control: StartupControl): Rule[] {
+  /** Explain one control by each of its broken rules once, or as unbroken. */
+  function judgeControl(control: StartupControl) {
     const broken = new Set([...shape, ...rules[control]]);
 
-    return broken.size > 0 ? [...broken] : [unbroken];
-  }
-
-  /** Explain one control from this document. */
-  function judgeControl(control: StartupControl) {
-    /** Explain the control with one of its rules. */
+    /** Explain the control with one of its broken rules. */
     function explain(rule: Rule) {
       return controlEvidence(control, "settings", rule, digest);
     }
 
-    return distinctRules(control).map(explain);
+    return broken.size > 0 ? [...broken].map(explain) : [explainUnbroken(control)];
   }
 
   return startupControls.flatMap(judgeControl);
+}
+
+/** Accept a control of a document whose bytes need no approval. */
+function matchedSetting(control: StartupControl) {
+  return controlEvidence(control, "settings", "Matched");
 }
 
 /**
@@ -521,7 +663,7 @@ function judgeDocument(
  * @returns Evidence from the settings for plugins, mcp, hooks and warming, in this order.
  */
 export function documentEvidence(route: RestrictedRoute, document: unknown): ControlEvidence[] {
-  return judgeDocument(route, document);
+  return judgeDocument(route, document, matchedSetting);
 }
 
 /** Hold what one read of a settings file gave. */
@@ -643,6 +785,9 @@ const settingControls: KeyControls = {
   agents: "agent",
   default_agent: "agent",
   model: "model",
+  // A provider decides where the calls of its models go.
+  providers: "model",
+  compaction: "compaction",
   permissions: "tools",
   instructions: "instructions",
   skills: "skills",
@@ -851,8 +996,10 @@ function extraControls(settings: string): readonly Control[] {
 }
 
 /** Require the approved bytes, because the other rules judge no address, model or agent text. */
-function exactRule({ settingsDigest }: RestrictedRoute, digest?: string): Rule {
-  return digest === settingsDigest ? "Matched" : "Differs";
+function exactEvidence(control: Control, settingsDigest: string, digest?: string): ControlEvidence {
+  const rule = digest === settingsDigest ? "Matched" : "Differs";
+
+  return controlEvidence(control, "settings", rule, digest);
 }
 
 /**
@@ -877,10 +1024,36 @@ function compiledEvidence(route: RestrictedRoute, settings: string): ControlEvid
 
   const digest = file?.digest;
 
+  /** Compare the bytes for a control whose settings break no rule. */
+  function judgeBytes(control: StartupControl) {
+    return exactEvidence(control, route.settingsDigest, digest);
+  }
+
+  const evidence = judgeDocument(route, file?.document, judgeBytes, digest);
+
+  // No optional control excuses a file that nobody approved. Such a file gives no matched item, so
+  // the mark reaches only failures.
+  const isApproved = digest === route.settingsDigest;
+
   return [
-    ...judgeDocument(route, file?.document, exactRule(route, digest), digest),
+    ...(isApproved ? evidence : evidence.map(mandatoryItem)),
     ...conflictEvidence(extraControls(settings).map(presenceConflict), "settings", "Unapproved"),
   ];
+}
+
+/**
+ * Require the record of the start that the route names. Without it, the data directory can belong
+ * to another service, whose accounts and settings say nothing about this one.
+ */
+function recordEvidence(
+  { variables = [] }: RestrictedRoute,
+  { pid, settings, data }: NonNullable<RestrictedRoute["service"]>,
+): ControlEvidence[] {
+  const record = readPlaceSettings(data, startRecordName);
+
+  const isRecorded = isDeepStrictEqual(record?.document, startRecord(pid, settings, variables));
+
+  return isRecorded ? [] : startupEvidence("service", "Differs").map(mandatoryItem);
 }
 
 /** Find at least one row. The caller supplies a fixed table with an optional condition. */
@@ -1027,6 +1200,17 @@ function personalPlace(home: string): Place {
   };
 }
 
+/**
+ * Require the checkout to be the root of its own repository. OpenCode resolves relative paths from
+ * that root, so below it a service would read another directory than the one that Tessera judged.
+ * A linked worktree has a `.git` file, which counts like the directory of a main checkout.
+ */
+function repositoryEvidence(directory: string): ControlEvidence[] {
+  const isRoot = realPath(join(directory, ".git")) !== undefined;
+
+  return isRoot ? [] : startupEvidence("worktree", "Unprovable").map(mandatoryItem);
+}
+
 /** Locate the settings above the real checkout and in it. */
 function checkoutPlaces(directory: string): Place[] {
   const checkout = realPath(directory) ?? resolve(directory);
@@ -1107,8 +1291,9 @@ function systemEvidence(paths: readonly string[]): ControlEvidence[] {
  * @param directory Checkout that the service would open.
  * @param pid Process that answers at the address of the service.
  * @param system Absolute paths of the machine settings. Omit them to use those of this machine.
- * @returns Evidence from the compiled settings and the data directory, or from a service that
- * Tessera did not start, then from the machine, then from the places around the checkout.
+ * @returns Evidence from the compiled settings, the record of the start and the data directory, or
+ * from a service that Tessera did not start, then from the machine, then from the repository of the
+ * checkout and the places around it.
  */
 export function activationEvidence(
   route: RestrictedRoute,
@@ -1125,15 +1310,18 @@ export function activationEvidence(
     return [
       ...startupEvidence("service", "Unprovable"),
       ...systemEvidence(system),
+      ...repositoryEvidence(directory),
       ...placeEvidence(places, "Unapproved"),
     ];
   }
 
   return [
     ...compiledEvidence(route, service.settings),
+    ...recordEvidence(route, service),
     ...accountEvidence(service.data),
     // A dedicated service loads these too, so they block instead of counting as isolated.
     ...systemEvidence(system),
+    ...repositoryEvidence(directory),
     ...placeEvidence([personalPlace(service.home), ...places], "Isolated"),
   ];
 }

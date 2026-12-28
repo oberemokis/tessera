@@ -1,6 +1,6 @@
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, type posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { Schema as S } from "effect";
+import { Option, Schema as S } from "effect";
 import { sha256 } from "../digest.ts";
 import { hasNodeCode } from "../node-error.ts";
 import {
@@ -30,6 +30,9 @@ type Model = {
 
   /** Name the provider. */
   providerID: string;
+
+  /** Name the variant. An absent one equals `default`. */
+  variant?: string;
 };
 
 /** What the service reported for the opened project and, later, for the session. */
@@ -149,8 +152,23 @@ export type Observed = {
 
       /** Give the content of the part. */
       text?: string;
+
+      /** Tell where the part comes from. */
+      ref: {
+        /** Name the kind of the part. */
+        kind: string;
+
+        /** Name the source within the kind. The tool definitions have none. */
+        source?: string;
+      };
     }[];
   };
+
+  /**
+   * Count the copies that the submission itself holds of each approved instruction in the root of
+   * the checkout. An absent key leaves missing and repeated instructions unjudged.
+   */
+  supplied?: ReadonlyMap<string, number>;
 };
 
 /** One loaded settings document or directory. */
@@ -411,24 +429,41 @@ function agentProblems(route: RestrictedRoute, { agent, session }: Observed) {
   ];
 }
 
+/** Name the variant that a model runs with. */
+function variantOf({ variant = "default" }: Model) {
+  return variant;
+}
+
 /** Compare a model with the approved one. An answer without a model proves nothing. */
 function modelRules(approved: Model, observed?: Model): Rule[] {
   if (!observed) {
     return ["Missing"];
   }
 
-  const differs = observed.id !== approved.id || observed.providerID !== approved.providerID;
+  const differs =
+    observed.id !== approved.id ||
+    observed.providerID !== approved.providerID ||
+    variantOf(observed) !== variantOf(approved);
 
   return brokenRule(differs, "Differs");
 }
 
+/** Describe the model of the agent. Whatever the agent leaves open comes from the session. */
+function agentModel(approved: Model, { agent }: Observed): Model {
+  const fixed = agent?.model ?? approved;
+
+  return {
+    ...fixed,
+    variant: fixed.variant ?? variantOf(approved),
+  };
+}
+
 /** Require the approved model from the session and from an agent that fixes one. */
-function modelProblems(model: Model, { agent, session }: Observed) {
-  // An agent without its own model runs with the one of the session.
-  const fixed = agent?.model ?? model;
+function modelProblems(model: Model, observed: Observed) {
+  const { session } = observed;
 
   return [
-    ...explain("model", "agent", modelRules(model, fixed)),
+    ...explain("model", "agent", modelRules(model, agentModel(model, observed))),
     ...explain("model", "session", modelRules(model, session?.model)),
   ];
 }
@@ -591,6 +626,11 @@ function skillRules(route: RestrictedRoute, skills: Observed["skills"]) {
   return [...skills.flatMap(judgeSkill), ...[...approved.keys()].flatMap(requireSkill)];
 }
 
+/** Refuse a stage whose approved skills cannot load, because the session offers no tool for them. */
+function unloadableSkillRules(route: RestrictedRoute) {
+  return brokenRule(route.skills.length > 0, "Missing");
+}
+
 /** Name the problems of every control that depends on the offered tools. */
 function offeredProblems(route: RestrictedRoute, observed: Observed): ControlEvidence[] {
   const offered = offeredTools(observed);
@@ -608,8 +648,10 @@ function offeredProblems(route: RestrictedRoute, observed: Observed): ControlEvi
 
   const commands = offeredAmong(offered, ["shell", "execute"]);
 
-  // No skill can load without this tool.
-  const skills = offered.includes("skill") ? skillRules(route, observed.skills) : [];
+  // Without this tool no listed skill can load, whether the route approves it or not.
+  const skills = offered.includes("skill")
+    ? skillRules(route, observed.skills)
+    : unloadableSkillRules(route);
 
   return [
     ...explain("tools", "context", unapprovedRules(route, offered)),
@@ -620,37 +662,114 @@ function offeredProblems(route: RestrictedRoute, observed: Observed): ControlEvi
   ];
 }
 
+/** Tell where a context part comes from. */
+type PartOrigin = ContextPart["ref"];
+
 /** The part holds an instruction file that the service loads by itself. */
-function isInstructionPart({ wire }: ContextPart) {
-  return wire.includes("core/instructions") || wire.includes("core/cwd-instructions");
+function isInstructionFile({ kind, source }: PartOrigin) {
+  const isFileSource = source === "core/instructions" || source === "core/cwd-instructions";
+
+  return kind === "instruction" && isFileSource;
 }
 
-/** Compare each loaded instruction with its approval. */
+/** The text belongs to OpenCode itself or to the approved agent, whose settings are judged. */
+function isKnownSystemSource({ agent }: RestrictedRoute, source: unknown) {
+  return source === "core/system" || source === "plugin/identity" || source === `agent/${agent}`;
+}
+
+/** The text states facts, or it explains the servers that the route names. */
+function isKnownInstructionSource({ servers }: RestrictedRoute, source: unknown) {
+  const isServerGuidance = source === "core/mcp-guidance" && servers.length > 0;
+
+  return source === "core/date" || source === "core/environment" || isServerGuidance;
+}
+
+/** The part belongs to the tools or to the conversation, which bring no rules of their own. */
+function isSessionContent(kind: unknown) {
+  return kind === "tools" || kind === "message" || kind === "part";
+}
+
+/** The part cannot tell the model anything that nobody approved. */
+function isHarmlessOrigin(route: RestrictedRoute, { kind, source }: PartOrigin) {
+  if (kind === "system") {
+    return isKnownSystemSource(route, source);
+  }
+
+  if (kind === "instruction") {
+    return isKnownInstructionSource(route, source);
+  }
+
+  return isSessionContent(kind);
+}
+
+/** Locate a loaded instruction in the checkout. The service can name it by an absolute path. */
+function instructionPath(directory: string, { title }: ContextPart) {
+  return relative(directory, resolve(directory, title));
+}
+
+/** Judge an instruction file by its text, and any other part by its origin. */
+function partRules(route: RestrictedRoute, directory: string, parts: readonly ContextPart[]) {
+  const approved = approvedInstructions(route);
+
+  /** Judge one part. */
+  function judgePart(part: ContextPart): Rule[] {
+    if (!isInstructionFile(part.ref)) {
+      return brokenRule(!isHarmlessOrigin(route, part.ref), "Unprovable");
+    }
+
+    // An absent text gets no digest, so it never equals an approved one.
+    const digest = part.text === undefined ? "" : sha256(part.text);
+
+    return approvalRules(approved, instructionPath(directory, part), digest);
+  }
+
+  return parts.flatMap(judgePart);
+}
+
+/** Require one copy, because the model must get an instruction and must not get it twice. */
+function copyRules(copies: number): Rule[] {
+  if (copies === 0) {
+    return ["Missing"];
+  }
+
+  return brokenRule(copies > 1, "Differs");
+}
+
+/** Require each counted instruction exactly once, either loaded or in the submission. */
+function supplyRules(
+  directory: string,
+  parts: readonly ContextPart[],
+  supplied: ReadonlyMap<string, number>,
+) {
+  /** Require one copy of one instruction. */
+  function judgeSupply([path, copies]: readonly [string, number]) {
+    /** The service has loaded this file, whatever text it holds. */
+    function isLoadedFile(part: ContextPart) {
+      return isInstructionFile(part.ref) && instructionPath(directory, part) === path;
+    }
+
+    return copyRules(copies + parts.filter(isLoadedFile).length);
+  }
+
+  return [...supplied].flatMap(judgeSupply);
+}
+
+/** Judge every part of the context, and the number of copies if the caller has counted them. */
 function instructionProblems(
   route: RestrictedRoute,
   directory: string,
-  { context }: Observed,
+  { context, supplied = new Map<string, number>() }: Observed,
 ): ControlEvidence[] {
   if (context?.source !== "live") {
     return explain("instructions", "context", ["Missing"]);
   }
 
-  const approved = approvedInstructions(route);
+  const { parts } = context;
 
-  /** Judge one instruction by its path in the checkout and its text. */
-  function judgePart({ title, text }: ContextPart) {
-    // The service can name the file by an absolute path.
-    const path = relative(directory, resolve(directory, title));
-
-    // An absent text gets no digest, so it never equals an approved one.
-    return approvalRules(approved, path, text === undefined ? "" : sha256(text));
-  }
-
-  return explain(
-    "instructions",
-    "context",
-    context.parts.filter(isInstructionPart).flatMap(judgePart),
-  );
+  return explain("instructions", "context", [
+    ...partRules(route, directory, parts),
+    ...supplyRules(directory, parts, supplied),
+  ]);
 }
 
 /** Name the source that proves each control when no source names a problem. */
@@ -740,16 +859,24 @@ function singleResource(resources: readonly string[]):
   return resource?.includes("*") ? undefined : resource;
 }
 
-/** The name belongs to Git or can hold secrets. */
-function isProtectedName(segment: string) {
-  // macOS opens the same file for a name in any letter case.
-  const name = segment.toLowerCase();
+/** Match `.env` and `.envrc` anywhere in a name, unless a letter makes it another word. */
+const environmentName = /\.env(rc)?(?![a-z])/u;
 
+/**
+ * Tell whether one segment of a path belongs to Git or can hold secrets.
+ * @param name Name of a file or directory without its path.
+ * @returns False for `.env.example` in exactly this spelling, because another one can name another
+ * file.
+ */
+export function isProtectedName(name: string): boolean {
   if (name === ".env.example") {
     return false;
   }
 
-  return [".git", ".env", ".envrc"].includes(name) || name.startsWith(".env.");
+  // macOS opens the same file for a name in any letter case.
+  const lowerName = name.toLowerCase();
+
+  return lowerName === ".git" || environmentName.test(lowerName);
 }
 
 /** At least one segment of the path is protected. */
@@ -894,6 +1021,9 @@ const completedRead = S.Struct({
   /** Only a tool call has this type. */
   type: S.Literal("tool"),
 
+  /** Identify the call within its message. */
+  id: S.String,
+
   /** Name the tool. */
   name: S.Literal("read"),
 
@@ -925,58 +1055,140 @@ function placeRequest(directory: string, path: string): ReadRequest {
   };
 }
 
+/** Identify one call whose request Tessera answered with a permission. */
+export type AnsweredCall = {
+  /** Identify the message that holds the call. */
+  readonly messageID: string;
+
+  /** Identify the call within the message. */
+  readonly callID: string;
+};
+
+/** Read the status of a call of any shape. */
+function callStatus(call: unknown) {
+  return settingAt(call, "state", "status");
+}
+
+/** The call has not ended. A status that nobody knows proves nothing, so it does not count. */
+function isUnfinished(call: unknown) {
+  const status = callStatus(call);
+
+  return status === "streaming" || status === "pending" || status === "running";
+}
+
+/** The tool changes nothing, or the session rules deny it. A nameless tool could be any other. */
+function isHarmlessTool({ tools }: RestrictedRoute, call: unknown) {
+  const name = settingAt(call, "name");
+
+  if (typeof name !== "string") {
+    return false;
+  }
+
+  return name === "read" || !tools.includes(name);
+}
+
+/** The service refused the call before it began. It records each refusal with this exact error. */
+function isDeclined(call: unknown) {
+  const error = settingAt(call, "state", "error");
+
+  return (
+    settingAt(error, "type") === "aborted" &&
+    settingAt(error, "message") === "The user declined this tool call"
+  );
+}
+
+/** The call failed without an effect. Any other failed call can have acted before its error. */
+function isHarmlessFailure(route: RestrictedRoute, call: unknown) {
+  const isWithoutEffect = isHarmlessTool(route, call) || isDeclined(call);
+
+  return callStatus(call) === "error" && isWithoutEffect;
+}
+
 /**
- * Judge a finished session by its tool calls. Another client can answer a waiting request, so only
- * the history shows what had an effect. Reads the file system to resolve links.
+ * Look for a tool call that the stage must not have. Another client can answer a waiting request,
+ * so only the history shows what had an effect. Reads the file system to resolve links.
  * @param route Approved route.
  * @param directory Checkout that the service opened.
  * @param messages Session messages of any shape.
- * @returns True if every call failed or was a read that the route permits now.
+ * @param answered Calls whose requests Tessera answered with a permission.
+ * @param progress Pass `running` while the session works, which skips its unfinished calls. Omit it
+ * for a finished session, where an unfinished call can have had an effect.
+ * @returns True if any call is neither harmless nor an answered read that the route permits now.
  */
-export function hasPermittedCalls(
+export function hasForbiddenCall(
   route: RestrictedRoute,
   directory: string,
   messages: readonly unknown[],
+  answered: readonly AnsweredCall[],
+  progress?: "running",
 ): boolean {
-  /** The part is no tool call, or the call had no effect, or it was a permitted read. */
-  function isPermittedPart(part: unknown) {
-    if (settingAt(part, "type") !== "tool") {
-      return true;
+  /** Tessera answered the request of this call. */
+  function isAnswered(messageID: unknown, callID: string) {
+    /** The answer belongs to the same call of the same message. */
+    function namesCall(call: AnsweredCall) {
+      return call.messageID === messageID && call.callID === callID;
     }
 
-    if (settingAt(part, "state", "status") === "error") {
-      return true;
-    }
+    return answered.some(namesCall);
+  }
 
-    // An unfinished call or one in another form can still have had an effect.
-    if (!isCompletedRead(part)) {
+  /** The call can still be refused, because the session goes on. */
+  function isStillOpen(call: unknown) {
+    return progress === "running" && isUnfinished(call);
+  }
+
+  /** The call is a completed read that Tessera answered and that the route permits now. */
+  function isPermittedRead(messageID: unknown, call: unknown) {
+    if (!isCompletedRead(call)) {
       return false;
     }
 
-    return decideRead(route, directory, placeRequest(directory, part.state.input.path)) === "once";
+    if (!isAnswered(messageID, call.id)) {
+      return false;
+    }
+
+    return decideRead(route, directory, placeRequest(directory, call.state.input.path)) === "once";
   }
 
-  /** The message is no reply of the model, or each of its parts is permitted. */
-  function isPermittedMessage(message: unknown) {
+  /** The message is a reply of the model that holds a forbidden call or has an unknown form. */
+  function hasForbiddenPart(message: unknown) {
     if (settingAt(message, "type") !== "assistant") {
-      return true;
+      return false;
     }
 
     const parts = settingAt(message, "content");
 
-    return Array.isArray(parts) && parts.every(isPermittedPart);
+    if (!Array.isArray(parts)) {
+      return true;
+    }
+
+    const messageID = settingAt(message, "id");
+
+    /** The part is a tool call that no rule excuses. */
+    function isForbiddenPart(part: unknown) {
+      if (settingAt(part, "type") !== "tool") {
+        return false;
+      }
+
+      const isExcused =
+        isStillOpen(part) || isHarmlessFailure(route, part) || isPermittedRead(messageID, part);
+
+      return !isExcused;
+    }
+
+    return parts.some(isForbiddenPart);
   }
 
-  return messages.every(isPermittedMessage);
+  return messages.some(hasForbiddenPart);
 }
 
-/** Recognize a message with which the service shows instructions. Any client can add one. */
+/** Describe the message with which the service shows instructions. Any client can add one. */
 const instructionMessage = S.Struct({
+  /** Identify the message. */
+  id: S.String,
+
   /** Neither a prompt nor a reply has this type. */
   type: S.Literal("synthetic"),
-
-  /** Give the path and the content of each file. */
-  text: S.String,
 
   /** Hold the native details of the message. */
   metadata: S.Struct({
@@ -986,10 +1198,24 @@ const instructionMessage = S.Struct({
       paths: S.NonEmptyArray(S.String),
     }),
   }),
+
+  /** Hold the times of the message. */
+  time: S.Struct({
+    /** Tell when the service added the message. */
+    created: S.Number,
+  }),
+
+  /** Give the path and the content of each file. */
+  text: S.String,
+
+  /** Summarize the message for a person. */
+  description: S.optionalKey(S.String),
 });
 
-/** Tell whether a message has the form of shown instructions. */
-const isInstructionMessage = S.is(instructionMessage);
+/** Decode shown instructions. An unknown field could tell the model something else. */
+const decodeInstructionMessage = S.decodeUnknownOption(instructionMessage, {
+  onExcessProperty: "error",
+});
 
 /** Find the approved digest of each instruction by its absolute path in the checkout. */
 function instructionDigests(route: RestrictedRoute, directory: string): Approvals {
@@ -1046,13 +1272,17 @@ function showsApprovedContent(text: string, paths: readonly string[], approved: 
 
 /** List the files that a message shows, or nothing unless it shows only approved content. */
 function approvedPaths(message: unknown, approved: Approvals): readonly string[] {
-  if (!isInstructionMessage(message)) {
+  const decoded = decodeInstructionMessage(message);
+
+  if (Option.isNone(decoded)) {
     return [];
   }
 
-  const { paths } = message.metadata.instruction;
+  const { metadata, text } = decoded.value;
 
-  return showsApprovedContent(message.text, paths, approved) ? paths : [];
+  const { paths } = metadata.instruction;
+
+  return showsApprovedContent(text, paths, approved) ? paths : [];
 }
 
 /** At least one file repeats within the list or was shown before. */

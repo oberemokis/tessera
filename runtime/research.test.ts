@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import { Cause, Effect, Exit, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { decodeApproval } from "../policies/approval.ts";
 import { migrate } from "../state/migrations.ts";
 import { decideApproval, verifyGrant as verifyApprovalGrant } from "../state/postgres-approvals.ts";
@@ -28,7 +28,13 @@ import { type Options, openCode } from "./opencode.ts";
 import { migrateOperations, type SubmissionGuard, uncertain } from "./operations.ts";
 import { accessUri, fingerprint, readDigest, type ReadProfile, scopeId } from "./read-profile.ts";
 import { profile, scenario } from "./research-fixture.ts";
-import { openCodeResearch, type ReadApproval, Research } from "./research.ts";
+import {
+  noReadApproval,
+  openCodeResearch,
+  readApproval,
+  type ReadApproval,
+  Research,
+} from "./research.ts";
 import { RuntimeFailure, Sessions, Target } from "./runtime.ts";
 import { awaitingSessionOutcome, fixture, recoveryFixture } from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
@@ -74,9 +80,9 @@ function read(
   source = profile(),
   task = target,
   guard?: SubmissionGuard,
-  approval?: ReadApproval,
+  approval: ReadApproval = noReadApproval,
 ) {
-  const layer = openCodeResearch(options, source, guard, approval);
+  const layer = openCodeResearch(options, source, approval, guard);
 
   const submit = Research.use(
     /** Submit the selected read target to the research service. */
@@ -619,7 +625,7 @@ const approver = {
 
 /** An approval that nobody requested, so the ledger holds no record of it. */
 const unrequested: IssuedApproval = {
-  terms: readTerms("read", target.operationId, "0".repeat(64)),
+  terms: readTerms("read", target.operationId, readDigest(profile())),
   bind: byOperation,
   operationId: "OP-unrequested",
 };
@@ -714,38 +720,66 @@ function unavailableLedger() {
   });
 }
 
-/** Offer an issued approval to Tessera, checked through the given database client. */
+/** Build the standard approval of one read by the first operation. */
+function approvalOfFirstRead(
+  consume: SubmissionGuard,
+  inputDigest = readDigest(profile()),
+  expiresAt = Date.UTC(2099, 0, 1),
+): ReadApproval {
+  return readApproval(
+    {
+      operationId: target.operationId,
+      inputDigest,
+      expiresAt,
+    },
+    consume,
+  );
+}
+
+/** Ask an approval of the first read for that same read. */
+function askForFirstRead(approval: ReadApproval) {
+  return approval({
+    target,
+    inputDigest: readDigest(profile()),
+  });
+}
+
+/** Offer an issued approval for one operation, checked through the given database client. */
 function presentApproval(
   sql: SqlClient.SqlClient,
   { terms, bind, operationId }: IssuedApproval,
+  task = target,
 ): ReadApproval {
-  /** Check the approval against this exact read inside the caller's transaction. */
-  return function checkApproval({ target: task, inputDigest }) {
-    const presented = {
-      ...terms,
-      candidate: bind(task),
-      inputDigest,
-    };
-
-    return judgeApproval(presented, operationId).pipe(
-      Effect.map(isValidVerdict),
-      Effect.mapError(unavailableLedger),
-      Effect.provideService(SqlClient.SqlClient, sql),
-    );
+  const presented = {
+    ...terms,
+    candidate: bind(task),
   };
+
+  // The ledger judges the approval inside the caller's transaction.
+  const consume = judgeApproval(presented, operationId).pipe(
+    Effect.map(isValidVerdict),
+    Effect.mapError(unavailableLedger),
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
+
+  return readApproval(
+    {
+      operationId: task.operationId,
+      inputDigest: terms.inputDigest,
+      expiresAt: terms.expiresAt,
+    },
+    consume,
+  );
 }
 
 /** Record each read that Tessera asks about, then answer with the given approval. */
 function countQuestions(approval: ReadApproval, questions: Target[]): ReadApproval {
-  /** Remember the read only when the check really runs. */
-  return function recordQuestion(call) {
-    /** Keep the target of the running check. */
-    function remember() {
-      questions.push(call.target);
-    }
+  /** Keep the target of the running check. */
+  function remember() {
+    questions.push(target);
+  }
 
-    return Effect.andThen(Effect.sync(remember), approval(call));
-  };
+  return approvalOfFirstRead(Effect.andThen(Effect.sync(remember), askForFirstRead(approval)));
 }
 
 /** Let the ledger check the approval, then end the same transaction in the given way. */
@@ -754,17 +788,16 @@ function stopAfterCheck(
   verdicts: boolean[],
   ending: Effect.Effect<never, RuntimeFailure>,
 ): ReadApproval {
-  /** Stop only after the verdict is known. */
-  return function checkThenStop(call) {
-    return Effect.gen(
-      /** Record the verdict before the failure or interruption. */
-      function* verifyThenStop() {
-        verdicts.push(yield* approval(call));
+  const stopped = Effect.gen(
+    /** Record the verdict before the failure or interruption. */
+    function* verifyThenStop() {
+      verdicts.push(yield* askForFirstRead(approval));
 
-        return yield* ending;
-      },
-    );
-  };
+      return yield* ending;
+    },
+  );
+
+  return approvalOfFirstRead(stopped);
 }
 
 /** Prepare a read that Tessera permits only with the given approval. */
@@ -803,6 +836,141 @@ const issuedEntries = [
   },
 ];
 
+/** Put the clock of this test at one moment and restore it when the test ends. */
+function setClock(now: number) {
+  vi.useFakeTimers({
+    toFake: ["Date"],
+  });
+
+  vi.setSystemTime(now);
+
+  onTestFinished(restoreClock);
+}
+
+/** Give the following tests the real clock again. */
+function restoreClock() {
+  vi.useRealTimers();
+}
+
+/** Build a consumption that counts its runs and then gives this answer. */
+function countedConsumption(answer: boolean) {
+  let runs = 0;
+
+  /** Count one run and answer it. */
+  function answerOnce() {
+    runs++;
+
+    return answer;
+  }
+
+  /** Report how often the consumption ran. */
+  function countRuns() {
+    return runs;
+  }
+
+  return {
+    consume: Effect.sync(answerOnce),
+    countRuns,
+  };
+}
+
+/** The approval gives exactly this answer. */
+function expectAnswer(observed: boolean, expected: boolean) {
+  expect(observed).toBe(expected);
+}
+
+/** The consumption ran exactly this often. */
+function expectRuns(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+const approvalExpiry = Date.UTC(2030, 0, 1);
+
+test.each<{
+  /** Name the difference from the approval in the case title. */
+  readonly condition: string;
+  /** Supply the operation that asks for the read. */
+  readonly task: Target;
+  /** Identify the read that it asks for. */
+  readonly inputDigest: string;
+  /** Put the clock at this moment. */
+  readonly now: number;
+}>([
+  {
+    condition: "another operation",
+    task: work("two"),
+    inputDigest: readDigest(profile()),
+    now: approvalExpiry - 1,
+  },
+  {
+    condition: "another input",
+    task: target,
+    inputDigest: "b".repeat(64),
+    now: approvalExpiry - 1,
+  },
+  {
+    condition: "its moment of expiry",
+    task: target,
+    inputDigest: readDigest(profile()),
+    now: approvalExpiry,
+  },
+  {
+    condition: "a moment after expiry",
+    task: target,
+    inputDigest: readDigest(profile()),
+    now: approvalExpiry + 1,
+  },
+])(
+  "permit no other operation, input or expired approval: $condition",
+  /** The approval refuses by its own terms, so it consumes nothing. */
+  async function refuseOtherRead({ task, inputDigest, now }) {
+    const consumption = countedConsumption(true);
+
+    const approval = approvalOfFirstRead(
+      consumption.consume,
+      readDigest(profile()),
+      approvalExpiry,
+    );
+
+    setClock(now);
+
+    const answer = await Effect.runPromise(
+      Effect.scoped(
+        approval({
+          target: task,
+          inputDigest,
+        }),
+      ),
+    );
+
+    expectAnswer(answer, false);
+
+    expectRuns(consumption.countRuns(), 0);
+  },
+);
+
+test.each([true, false])(
+  "consume a matching approval one millisecond before expiry, answer %s",
+  /** The matching read runs the consumption once, and its answer is the answer of the approval. */
+  async function consumeMatchingRead(expected) {
+    const consumption = countedConsumption(expected);
+
+    const approval = approvalOfFirstRead(
+      consumption.consume,
+      readDigest(profile()),
+      approvalExpiry,
+    );
+
+    setClock(approvalExpiry - 1);
+
+    const answer = await Effect.runPromise(Effect.scoped(askForFirstRead(approval)));
+
+    expectAnswer(answer, expected);
+
+    expectRuns(consumption.countRuns(), 1);
+  },
+);
+
 /** The policy permits every action except the grant of a read. */
 function allowsAllButGrant(_: Target, action: string) {
   return action !== "grant";
@@ -835,7 +1003,7 @@ async function saveNativeGrant(options: Options, sessionID: string) {
 /** Build the research layer and name how it ended. */
 function buildOutcome(options: Options) {
   return Effect.void.pipe(
-    Effect.provide(openCodeResearch(options, profile())),
+    Effect.provide(openCodeResearch(options, profile(), noReadApproval)),
     Effect.match({
       /** Keep the public reason of the refusal. */
       onFailure: ({ reason }) => reason,
@@ -1308,7 +1476,9 @@ postgresSuite(
               function submitAccountSwitchRead(service) {
                 return service.submit(work("changed"));
               },
-            ).pipe(Effect.provide(openCodeResearch(options, profile(), switchAccount)));
+            ).pipe(
+              Effect.provide(openCodeResearch(options, profile(), noReadApproval, switchAccount)),
+            );
 
             expectRedactedDenial(
               await database().runPromise(Effect.flip(raced)),
@@ -2528,7 +2698,13 @@ postgresSuite(
 
             native.request(selector);
 
-            const otherKey = approvedRead(options, approval, work("selector"), selector);
+            // Each approval names the asking operation, so only the input differs from its terms.
+            const otherKey = approvedRead(
+              options,
+              presentApproval(sql, issued, work("selector")),
+              work("selector"),
+              selector,
+            );
 
             await database().runPromise(otherKey.submit);
 
@@ -2540,7 +2716,12 @@ postgresSuite(
 
             native.request(bob);
 
-            const otherAccount = approvedRead(options, approval, work("account"), bob);
+            const otherAccount = approvedRead(
+              options,
+              presentApproval(sql, issued, work("account")),
+              work("account"),
+              bob,
+            );
 
             await database().runPromise(otherAccount.submit);
 

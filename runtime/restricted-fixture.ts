@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { text as readText } from "node:stream/consumers";
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
-import { sha256 } from "../digest.ts";
+import { Effect } from "effect";
+import { jsonDigest, sha256 } from "../digest.ts";
 import { withLoopbackService, type ProviderSettings } from "./loopback-fixture.ts";
-import { restrictedEnvironment, type RestrictedRoute } from "./opencode-settings.ts";
+import {
+  startDedicatedService,
+  type DedicatedPlan,
+  type DedicatedService,
+} from "./opencode-dedicated.ts";
+import type { RestrictedRoute } from "./opencode-settings.ts";
 import type { Options } from "./opencode.ts";
 import {
   complete,
@@ -43,8 +50,14 @@ export type Variation = {
   /** Start the service like a user would, without the restricted environment. */
   shared?: boolean;
 
-  /** Keep the variables of this process, as a service started from a terminal does. */
+  /**
+   * Offer the variables of this process too, as a start from a terminal does. A shared service
+   * keeps them all. A dedicated one gets only those that it needs or that the route names.
+   */
   inherit?: boolean;
+
+  /** Configure and approve the MCP server `approved`, which logs its environment when it starts. */
+  server?: boolean;
 
   /** Change the compiled settings before they are written. */
   compile?: (settings: Record<string, unknown>) => Record<string, unknown>;
@@ -91,12 +104,18 @@ export type RestrictedService = Installation & {
     servers: readonly string[];
   };
 
+  /**
+   * List the environment of the server `approved` as lines of the form `NAME=value`. The list is
+   * empty before that server starts and complete once `started` names it.
+   */
+  serverEnvironment: () => readonly string[];
+
   /** List the method and path of each request that went through `options.fetch`. */
   requests: () => readonly string[];
 };
 
 /** Both checkouts have the same instructions, so one route can approve either of them. */
-const instructionText = "Read before you judge.\n";
+export const instructionText = "Read before you judge.\n";
 
 /** Locate every part of the installation around the first checkout. */
 function installationAround(first: string): Installation {
@@ -111,11 +130,20 @@ function installationAround(first: string): Installation {
   };
 }
 
+/** Name the variable that the provider and the approved server need. The model endpoint sets it. */
+const approvedVariables = ["PROBE_KEY"];
+
+/** Locate the working directory of a dedicated service, outside of both checkouts and its data. */
+function workDirectory({ home }: Installation) {
+  return join(home, "work");
+}
+
 /** Locate the logs outside of both checkouts, so that a start changes no checkout. */
 function startLogs({ home }: Installation) {
   return {
     plugins: join(home, "plugins.log"),
     servers: join(home, "servers.log"),
+    environment: join(home, "environment.log"),
   };
 }
 
@@ -228,6 +256,37 @@ function namingServer(name: string, log: string) {
   };
 }
 
+/** Describe the approved MCP server. Its name follows its environment and so proves a whole log. */
+function approvedServer(place: Installation) {
+  const { servers, environment } = startLogs(place);
+
+  const steps = [
+    `env > ${JSON.stringify(environment)}`,
+    `echo approved >> ${JSON.stringify(servers)}`,
+    "sleep 30",
+  ];
+
+  return {
+    type: "local",
+    command: ["/bin/sh", "-c", steps.join("; ")],
+  };
+}
+
+/** Configure the approved MCP server if the variation asks for it. */
+function serverSettings(place: Installation, { server }: Variation) {
+  if (!server) {
+    return {};
+  }
+
+  return {
+    mcp: {
+      servers: {
+        approved: approvedServer(place),
+      },
+    },
+  };
+}
+
 /** Build settings that start a server and give the agent of the stage every permission. */
 function conflictingSettings(name: string, log: string) {
   return {
@@ -316,9 +375,19 @@ function createCheckouts(place: Installation) {
 function install(place: Installation, provider: ProviderSettings, variation: Variation) {
   const { compile, prepare } = variation;
 
-  const settings = compiledSettings(provider);
+  const settings = {
+    ...compiledSettings(provider),
+    ...serverSettings(place, variation),
+  };
 
   writeSettings(join(place.settings, "opencode.jsonc"), compile ? compile(settings) : settings);
+
+  // A dedicated service starts only if both exist.
+  for (const directory of [place.data, workDirectory(place)]) {
+    mkdirSync(directory, {
+      recursive: true,
+    });
+  }
 
   installConflict(place, "personal", join(place.home, ".config", "opencode"));
 
@@ -329,56 +398,163 @@ function install(place: Installation, provider: ProviderSettings, variation: Var
   prepare?.(place);
 }
 
-/** Start the service for one variation and remember its process. */
-function serviceProcess({ shared, inherit }: Variation) {
-  let started:
-    /** The process has this ID. */
-    | number
-    /** No process has started. */
-    | undefined;
+/** Locate the OpenCode program, because a dedicated service starts only from an absolute path. */
+function openCodeProgram() {
+  /** Locate the program as if it lay in this directory. */
+  function programIn(directory: string) {
+    return join(directory, "opencode");
+  }
 
-  /** Choose the settings that the process loads. */
-  function processEnvironment(directory: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    const { home, settings, data } = installationAround(directory);
+  /** The program is there. */
+  function isPresent(path: string) {
+    return existsSync(path);
+  }
 
-    const environment = {
+  const program = (process.env.PATH ?? "").split(delimiter).map(programIn).find(isPresent);
+
+  assert(program !== undefined);
+
+  return program;
+}
+
+/** Plan the dedicated service of one installation. */
+function dedicatedPlan(place: Installation, environment: NodeJS.ProcessEnv): DedicatedPlan {
+  const { home, settings, data, first } = place;
+
+  return {
+    command: openCodeProgram(),
+    checkout: first,
+    directory: workDirectory(place),
+    settings,
+    data,
+    home,
+    environment,
+    variables: approvedVariables,
+  };
+}
+
+/**
+ * Start a process that the loopback fixture can supervise while the dedicated service runs beside
+ * it. The fixture waits for an address, so the process announces one that nobody can reach.
+ */
+function startStandIn() {
+  return spawn("/bin/sh", ["-c", "echo http://127.0.0.1:0; exec cat"], {
+    env: {
+      PATH: process.env.PATH,
+    },
+    stdio: "pipe",
+  });
+}
+
+/**
+ * Run a test against a dedicated service, which ends with the test or with the fixture.
+ * A test that the fixture has given up loses its service and is then awaited, so none outlives it.
+ */
+async function withDedicatedService(
+  plan: DedicatedPlan,
+  fixtureEnd: Promise<unknown>,
+  test: (service: DedicatedService) => Promise<void>,
+) {
+  let running = Promise.resolve();
+
+  /** Keep the scope of the service open for as long as the test needs it. */
+  function holdService(service: DedicatedService) {
+    /** Wait for the first end. The failure of the test is reported after the release. */
+    async function firstEnd() {
+      running = test(service);
+
+      await Promise.race([Promise.allSettled([running]), fixtureEnd]);
+    }
+
+    return Effect.promise(firstEnd);
+  }
+
+  const session = Effect.flatMap(startDedicatedService(plan), holdService);
+
+  await Effect.runPromise(Effect.scoped(session));
+
+  await running;
+}
+
+/** Own the service of one scenario behind the process that the loopback fixture supervises. */
+function scenarioService({ shared, inherit }: Variation) {
+  let environment: NodeJS.ProcessEnv = {};
+
+  const ending = new AbortController();
+
+  const fixtureEnd = once(ending.signal, "abort");
+
+  /** Start the shared service in the first checkout, or the stand-in of a dedicated one. */
+  function start(directory: string, env: NodeJS.ProcessEnv) {
+    environment = {
       ...(inherit ? process.env : {}),
       ...env,
       // The personal settings lie where OpenCode looks for them without this variable.
-      XDG_CONFIG_HOME: join(home, ".config"),
+      XDG_CONFIG_HOME: join(dirname(directory), ".config"),
     };
 
-    return shared ? environment : restrictedEnvironment(environment, settings, data);
+    return shared ? stdioService.start(directory, environment) : startStandIn();
   }
 
-  /** Start the real service in the first checkout. */
-  function start(directory: string, env: NodeJS.ProcessEnv) {
-    const child = stdioService.start(directory, processEnvironment(directory, env));
+  /** Release the dedicated service, then stop the supervised process. */
+  function stop(child: ChildProcessWithoutNullStreams, closed: Promise<void>) {
+    ending.abort();
 
-    started = child.pid;
-
-    return child;
+    return stdioService.stop(child, closed);
   }
 
-  /** Return the process ID, or fail if there is no process. */
-  function pid() {
-    assert(started !== undefined);
+  /** Give the test the shared service as it is, or a dedicated one in its place. */
+  async function serve(supervised: Attachment, test: (service: Attachment) => Promise<void>) {
+    if (shared) {
+      await test(supervised);
 
-    return started;
+      return;
+    }
+
+    const { directory } = supervised;
+
+    /** Describe the dedicated service with its own address, credentials and process. */
+    function testDedicated({ service, baseUrl, headers }: DedicatedService) {
+      return test({
+        baseUrl,
+        directory,
+        headers,
+        pid: service.pid,
+      });
+    }
+
+    const plan = dedicatedPlan(installationAround(directory), environment);
+
+    await withDedicatedService(plan, fixtureEnd, testDedicated);
   }
 
   return {
     start,
-    pid,
+    stop,
+    serve,
   };
 }
 
+/** Approve the exact entry of the configured server, or no server. */
+function serverApprovals(place: Installation, { server }: Variation) {
+  if (!server) {
+    return [];
+  }
+
+  return [
+    {
+      name: "approved",
+      digest: jsonDigest(approvedServer(place)),
+    },
+  ];
+}
+
 /** Approve one read-only review of the first checkout with the settings as they are now. */
-function approvedRoute(
-  { home, settings, data }: Installation,
-  pid: number,
-  { shared, approve }: Variation,
-): RestrictedRoute {
+function approvedRoute(place: Installation, pid: number, variation: Variation): RestrictedRoute {
+  const { home, settings, data } = place;
+
+  const { shared, approve } = variation;
+
   const approved: RestrictedRoute = {
     restriction: {
       stage: "STAGE-build",
@@ -388,7 +564,7 @@ function approvedRoute(
     agent: "reviewer",
     tools: ["read"],
     skills: [],
-    servers: [],
+    servers: serverApprovals(place, variation),
     instructions: [
       {
         path: "AGENTS.md",
@@ -402,6 +578,7 @@ function approvedRoute(
     ? approved
     : {
         ...approved,
+        variables: approvedVariables,
         service: {
           pid,
           settings,
@@ -413,7 +590,7 @@ function approvedRoute(
   return approve ? approve(route) : route;
 }
 
-/** Describe a service that a fixture in another process started. */
+/** Describe a running service, which this fixture or one in another process started. */
 type Attachment = {
   /** Give the loopback address of the service. */
   baseUrl: string;
@@ -633,7 +810,7 @@ export async function restrictedFixture(
 
   const { transport, requests } = recordedTransport();
 
-  const { start, pid } = serviceProcess(variation);
+  const { start, stop, serve } = scenarioService(variation);
 
   /** Write the installation around the prepared directory, which becomes the first checkout. */
   function setup(_home: string, directory: string, provider: ProviderSettings) {
@@ -642,38 +819,56 @@ export async function restrictedFixture(
     return directory;
   }
 
+  /** Give the test the running service with its own client. */
+  function runTest({ baseUrl, directory, headers, pid = 0 }: Attachment) {
+    const place = installationAround(directory);
+
+    /** List what has started in this installation. */
+    function started() {
+      return startedNames(place);
+    }
+
+    /** List what the approved server got at its start. */
+    function serverEnvironment() {
+      return completeLines(startLogs(place).environment);
+    }
+
+    return run({
+      ...place,
+      ...model,
+      options: serviceOptions(baseUrl, directory, headers, transport),
+      // A shared service has no process ID here, and its route names none.
+      route: approvedRoute(place, pid, variation),
+      client: OpenCode.make({
+        baseUrl,
+        headers,
+        fetch,
+      }),
+      started,
+      serverEnvironment,
+      requests,
+    });
+  }
+
   const driver = {
     homePath: realpathSync,
     setup,
     respond,
     start,
-    stop: stdioService.stop,
+    stop,
   };
 
   await withLoopbackService(
     driver,
-    /** Give the test the running service with its own client. */
+    /** Run the test on the service that the variation asks for. */
     function runScenario({ baseUrl, directory, headers }) {
-      const place = installationAround(directory);
+      const supervised = {
+        baseUrl,
+        directory,
+        headers,
+      };
 
-      /** List what has started in this installation. */
-      function started() {
-        return startedNames(place);
-      }
-
-      return run({
-        ...place,
-        ...model,
-        options: serviceOptions(baseUrl, directory, headers, transport),
-        route: approvedRoute(place, pid(), variation),
-        client: OpenCode.make({
-          baseUrl,
-          headers,
-          fetch,
-        }),
-        started,
-        requests,
-      });
+      return serve(supervised, runTest);
     },
   );
 }

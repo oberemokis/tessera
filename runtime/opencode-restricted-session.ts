@@ -1,10 +1,14 @@
 import { Effect, Schedule, Schema as S } from "effect";
+import type { openCodeAnswers } from "./opencode-answers.ts";
+import { requireAuthenticated } from "./opencode-authentication.ts";
+import { suppliedCounts } from "./opencode-instructions.ts";
 import {
   decideRead,
   effectiveEvidence,
-  hasPermittedCalls,
+  hasForbiddenCall,
   sessionPermissions,
   withoutLoadedInstructions,
+  type AnsweredCall,
   type Observed,
 } from "./opencode-restrictions.ts";
 import {
@@ -13,12 +17,32 @@ import {
   controlEvidence,
   realPath,
   routeDigest,
+  settingAt,
   type RestrictedRoute,
 } from "./opencode-settings.ts";
 import type { assignment, GuardedRead, Options, remote } from "./opencode.ts";
-import { uncertain, type operations, type SubmissionGuard } from "./operations.ts";
-import { decideRestriction, type ControlEvidence, type Gate } from "./restrictions.ts";
+import {
+  uncertain,
+  unknownOperationOutcome,
+  type operations,
+  type SubmissionGuard,
+} from "./operations.ts";
+import {
+  decideRestriction,
+  type ControlEvidence,
+  type Decision,
+  type Gate,
+} from "./restrictions.ts";
 import { RuntimeFailure, type Target } from "./runtime.ts";
+
+/** List the failed findings that the restriction excused at a passed gate. */
+export type Gaps = Extract<
+  Decision,
+  {
+    /** Only a passed gate has gaps. */
+    readonly admitted: true;
+  }
+>["gaps"];
 
 /** Borrow what the adapter owns, so that every request keeps its rules and limits. */
 type Host = Pick<
@@ -32,6 +56,9 @@ type Host = Pick<
 > & {
   /** Bound one request and hide its transport error. */
   remote: typeof remote;
+
+  /** Keep the calls that this adapter permitted, also for a later process. */
+  answers: ReturnType<typeof openCodeAnswers>;
 };
 
 /** Describe the saved session of the stage. */
@@ -49,6 +76,15 @@ type Located = {
   store: Pick<ReturnType<ReturnType<typeof operations>>, "claim">;
 };
 
+/** Describe the session together with the history that the caller has just read. */
+type ReadSession = {
+  /** Locate the session and the service that answered. */
+  readonly saved: Located;
+
+  /** Hold every message as the service listed it. */
+  readonly messages: readonly unknown[];
+};
+
 /** Describe the service information. */
 const serviceAnswer = S.Struct({
   /** Identify the process of the service. */
@@ -62,6 +98,9 @@ const model = S.Struct({
 
   /** Name the provider. */
   providerID: S.String,
+
+  /** Name the variant, if the service states one. */
+  variant: S.optionalKey(S.String),
 });
 
 /** Describe the effective agent. */
@@ -212,6 +251,15 @@ const sessionAnswers = S.Struct({
 
         /** Give the content of the part. */
         text: S.optionalKey(S.String),
+
+        /** Tell where the part comes from. */
+        ref: S.Struct({
+          /** Name the kind of the part. */
+          kind: S.String,
+
+          /** Name the source within the kind. The tool definitions have none. */
+          source: S.optionalKey(S.String),
+        }),
       }),
     ),
   }),
@@ -237,6 +285,12 @@ const waitingRequests = S.Array(
       S.Struct({
         /** Name the kind of the asking part. */
         type: S.String,
+
+        /** Identify the message that holds the asking call. */
+        messageID: S.optionalKey(S.String),
+
+        /** Identify the asking call within its message. */
+        id: S.optionalKey(S.String),
       }),
     ),
   }),
@@ -275,14 +329,72 @@ function withoutAgent() {
   return Effect.succeed(undefined);
 }
 
+/** Refuse the stage and name what blocks it. */
+function denialOf(blockers: NonNullable<RuntimeFailure["blockers"]>) {
+  return new RuntimeFailure({
+    reason: "Denied",
+    blockers,
+  });
+}
+
+/** Identify the call that asks. Without both names no record could prove its answer later. */
+function requestedCall({ source }: WaitingRequest):
+  /** The call of one message. */
+  | AnsweredCall
+  /** The request leaves the call open. */
+  | undefined {
+  const messageID = source?.messageID;
+
+  const callID = source?.id;
+
+  if (messageID === undefined) {
+    return undefined;
+  }
+
+  if (callID === undefined) {
+    return undefined;
+  }
+
+  return {
+    messageID,
+    callID,
+  };
+}
+
+/** The message claims to show instructions, whatever its form. */
+function showsInstructions(message: unknown) {
+  return settingAt(message, "metadata", "instruction") !== undefined;
+}
+
+/** The part of an approval that selects a variant of its model. */
+type VariantChoice = Pick<
+  RestrictedRoute,
+  /** Name the variant. An absent one equals `default`. */
+  "variant"
+>;
+
+/**
+ * Keep only the approved variant, so that it can stand beside a model.
+ * @param choice Approval that can name a variant.
+ * @returns The variant, or no key at all if the approval names none.
+ */
+export function variantField({ variant }: VariantChoice): VariantChoice {
+  return variant === undefined
+    ? {}
+    : {
+        variant,
+      };
+}
+
 /**
  * Derive what each session of the route must keep.
  * @param route Approved route.
- * @returns The agent, the identity of the approval and the session rules.
+ * @returns The agent, the variant, the identity of the approval and the session rules.
  */
 export function routeRestriction(route: RestrictedRoute) {
   return {
     agent: route.agent,
+    ...variantField(route),
     profile: routeDigest(route),
     permissions: sessionPermissions(route),
   };
@@ -291,16 +403,21 @@ export function routeRestriction(route: RestrictedRoute) {
 /**
  * Enforce one approved route around the sessions of the adapter.
  * @param route Approved route, which the caller must not change any more.
- * @param options Checkout and model of the adapter.
- * @param host Client, access rule, service check and transport of the adapter.
+ * @param options Service, checkout, model and gap receiver of the adapter.
+ * @param host Client, access rule, service check, transport and saved answers of the adapter.
  * @returns The gates of the stage and the answers to its native requests.
  */
 export function restrictedStage(route: RestrictedRoute, options: Options, host: Host) {
-  const { directory, model: approvedModel } = options;
+  const { baseUrl, directory } = options;
 
-  const { client, canAccess, checkService, remote: bounded } = host;
+  const { client, canAccess, checkService, remote: bounded, answers } = host;
 
   const { stage } = route.restriction;
+
+  const approvedModel = {
+    ...options.model,
+    ...variantField(route),
+  };
 
   const location = {
     directory,
@@ -320,35 +437,66 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   function refusalAt(gate: Gate, evidence: readonly ControlEvidence[]) {
     const decision = decideRestriction(route.restriction, evidence, gate);
 
-    if (decision.admitted) {
-      return undefined;
+    return decision.admitted ? undefined : denialOf(decision.blockers);
+  }
+
+  /** Stop the call unless the stage passes the gate, and return what the restriction excused. */
+  const requirePass = Effect.fn(function* (gate: Gate, evidence: readonly ControlEvidence[]) {
+    const decision = decideRestriction(route.restriction, evidence, gate);
+
+    if (!decision.admitted) {
+      return yield* denialOf(decision.blockers);
     }
 
-    return new RuntimeFailure({
-      reason: "Denied",
-      blockers: decision.blockers,
+    return decision.gaps;
+  });
+
+  /** Tell the receiver of the caller what a passed gate did not prove, also if that is nothing. */
+  function discloseGaps(gate: Gate, gaps: Gaps) {
+    /** Hand the gaps over once. */
+    function handOver() {
+      options.disclose?.(gate, gaps);
+    }
+
+    return Effect.try({
+      try: handOver,
+      // A gap that nobody has taken must stop the call. The error of the receiver stays private.
+      catch: unknownOperationOutcome,
     });
   }
 
-  /** Stop the call unless the stage passes the gate. */
-  const requirePass = Effect.fn(function* (gate: Gate, evidence: readonly ControlEvidence[]) {
-    const refusal = refusalAt(gate, evidence);
-
-    if (refusal) {
-      return yield* refusal;
-    }
-  });
+  /** Refuse the described process unless the files that it would load pass. */
+  function judgeStart(info: unknown) {
+    return requirePass("activation", startupEvidence(info));
+  }
 
   /** Refuse a service before anything opens the project. */
   const admit = Effect.fn(function* (info: unknown) {
-    yield* requirePass("activation", startupEvidence(info));
+    const gaps = yield* judgeStart(info);
+
+    yield* requireAuthenticated(baseUrl, options.fetch ?? fetch, stage);
+
+    yield* discloseGaps("activation", gaps);
   });
 
-  /** Ask again which process answers during a creation, and refuse it like `admit`. */
+  /**
+   * Judge a service again after `admit` has passed in the same call. The approved process cannot
+   * drop the password that it has just required, so no second anonymous request is sent.
+   */
+  const admitAgain = Effect.fn(function* (info: unknown) {
+    const gaps = yield* judgeStart(info);
+
+    yield* discloseGaps("activation", gaps);
+  });
+
+  /**
+   * Ask again which process answers during a creation, and judge its files. This belongs to the gate
+   * that `admit` has passed, so it discloses nothing.
+   */
   const readmit = Effect.fn(function* (target: Target) {
     const info = yield* checkService(target, "create");
 
-    yield* admit(info);
+    yield* judgeStart(info);
   });
 
   /** Tell whether the described service may open the project. This contacts nothing. */
@@ -484,15 +632,12 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   /** Refuse the stage because its agent never appeared. */
   function refuseUnlistedAgent() {
     return Effect.fail(
-      new RuntimeFailure({
-        reason: "Denied",
-        blockers: [
-          {
-            stage,
-            ...controlEvidence("agent", "agent", "Missing"),
-          },
-        ],
-      }),
+      denialOf([
+        {
+          stage,
+          ...controlEvidence("agent", "agent", "Missing"),
+        },
+      ]),
     );
   }
 
@@ -572,15 +717,15 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
       concurrency: "unbounded",
     });
 
-    const { agent, ...answers } = yield* answering;
+    const { agent, ...others } = yield* answering;
 
     // Without its key the agent counts as missing, which the gate reports as a finding.
     const observed: unknown = agent
       ? {
-          ...answers,
+          ...others,
           agent,
         }
-      : answers;
+      : others;
 
     if (!areSessionAnswers(observed)) {
       return yield* uncertain;
@@ -593,24 +738,40 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     return observed;
   });
 
-  /** Judge every control from fresh answers of the service and from the files. */
+  /** Count the root instructions in a payload. Without a payload nothing is counted. */
+  function suppliedField(payload?: string): Pick<Observed, "supplied"> {
+    return payload === undefined
+      ? {}
+      : {
+          supplied: suppliedCounts(route, checkout(), payload),
+        };
+  }
+
+  /**
+   * Judge every control from fresh answers of the service and from the files. Only a submission has
+   * a payload, whose copies of the root instructions count beside the loaded ones.
+   */
   const judgeSession = Effect.fn(function* (
     gate: Gate,
     located: Located,
     whileAllowed: GuardedRead,
+    payload?: string,
   ) {
-    const answers = yield* collect(located, whileAllowed);
+    const reported = yield* collect(located, whileAllowed);
 
-    // The file is read after the answers, so that a change during the requests still counts.
+    // The files are read after the answers, so that a change during the requests still counts.
     const observed: Observed = {
-      ...answers,
+      ...reported,
       approved: approvedDocument(route),
+      ...suppliedField(payload),
     };
 
-    yield* requirePass(gate, [
+    const gaps = yield* requirePass(gate, [
       ...startupEvidence(located.info),
       ...effectiveEvidence(route, approvedModel, checkout(), observed),
     ]);
+
+    yield* discloseGaps(gate, gaps);
   });
 
   /** Claim the session only if the files still pass at the moment of the claim. */
@@ -654,45 +815,93 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     return canAccess(target, "read") && decision === "once";
   }
 
-  /** Answer one request once. A lost reply stays unknown until the next observation. */
-  function answer(
+  /**
+   * Answer one request once, and record the call if the service took a permission for it. A lost
+   * reply leaves no record, so its session can never complete.
+   */
+  const answer = Effect.fn(function* (
     target: Target,
     sessionID: string,
     request: WaitingRequest,
     whileAllowed: GuardedRead,
   ) {
-    /** Decide and reply without waiting in between. */
-    function reply(signal: AbortSignal) {
-      const decision = permitsRead(target, request) ? "once" : "reject";
+    const call = requestedCall(request);
 
-      return client.permission.reply(
+    let permitted:
+      /** The service took the permission for this call. */
+      | AnsweredCall
+      /** The request was refused, or nothing shows that the reply arrived. */
+      | undefined;
+
+    /** Return the call only if it is known and the route and the access rule permit its read. */
+    function permittedCall() {
+      // The access rule is asked only for a known call.
+      if (!call) {
+        return;
+      }
+
+      return permitsRead(target, request) ? call : undefined;
+    }
+
+    /** Decide and reply without waiting in between. */
+    async function reply(signal: AbortSignal) {
+      const candidate = permittedCall();
+
+      await client.permission.reply(
         {
           sessionID,
           requestID: request.id,
-          decision,
+          decision: candidate ? "once" : "reject",
         },
         {
           signal,
         },
       );
+
+      permitted = candidate;
     }
 
-    return send(whileAllowed, reply);
-  }
+    const sent = yield* Effect.exit(send(whileAllowed, reply));
+
+    // Access can end right after the service took the permission. The read happens all the same, so
+    // its record comes before that denial.
+    if (permitted) {
+      yield* answers.record(target.operationId, sessionID, permitted);
+    }
+
+    yield* sent;
+  });
+
+  /** Refuse a history with a call that could have acted without an answer of this adapter. */
+  const requireOwnCalls = Effect.fn(function* (
+    target: Target,
+    { saved, messages }: ReadSession,
+    progress?: "running",
+  ) {
+    const answered = yield* answers.answered(target.operationId, saved.session);
+
+    // The model writes absolute paths below the directory that the service opened, which can be a
+    // link, so the real path would not match them.
+    if (hasForbiddenCall(route, directory, messages, answered, progress)) {
+      return yield* uncertain;
+    }
+  });
 
   /**
-   * Judge the running stage again, then answer each waiting request. The last argument fails once
-   * a cancellation is saved, so that no reply lets a cancelled stage go on.
+   * Judge the running stage and its calls again, then answer each waiting request. The last argument
+   * fails once a cancellation is saved, so that no reply lets a cancelled stage go on.
    */
   const resume = Effect.fn(function* (
     target: Target,
-    located: Located,
+    read: ReadSession,
     whileAllowed: GuardedRead,
     requireUncancelled: Effect.Effect<void, RuntimeFailure>,
   ) {
-    yield* judgeSession("resume", located, whileAllowed);
+    yield* judgeSession("resume", read.saved, whileAllowed);
 
-    const sessionID = located.session;
+    yield* requireOwnCalls(target, read, "running");
+
+    const sessionID = read.saved.session;
 
     /** Request everything that waits for an answer in this session. */
     function requestWaiting(signal: AbortSignal) {
@@ -720,34 +929,50 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     }
   });
 
-  /** Accept a finished session only with fresh proof of every control and only permitted reads. */
+  /** Accept a finished session only with fresh proof of every control and only answered reads. */
   const confirmResult = Effect.fn(function* (
-    located: Located,
-    messages: readonly unknown[],
+    target: Target,
+    read: ReadSession,
     whileAllowed: GuardedRead,
   ) {
-    yield* judgeSession("resume", located, whileAllowed);
+    yield* judgeSession("resume", read.saved, whileAllowed);
 
-    // Another client can answer a waiting request, which passing settings do not show. The model
-    // writes absolute paths below the directory that the service opened, which can be a link.
-    if (!hasPermittedCalls(route, directory, messages)) {
-      return yield* uncertain;
-    }
+    // Another client can answer a waiting request, which passing settings do not show.
+    yield* requireOwnCalls(target, read);
   });
 
-  /** Judge everything before the only prompt of the session. */
-  function admitSubmission(located: Located, whileAllowed: GuardedRead) {
-    return judgeSession("submission", located, whileAllowed);
+  /** Judge everything before the only prompt of the session, whose exact text is the payload. */
+  function admitSubmission(located: Located, whileAllowed: GuardedRead, payload: string) {
+    return judgeSession("submission", located, whileAllowed, payload);
   }
 
-  /** Remove the approved instructions that the service itself added to the history. */
-  function ownMessages(messages: readonly unknown[]) {
-    return withoutLoadedInstructions(route, checkout(), messages);
-  }
+  /**
+   * Remove the approved instructions that the service itself added to the history. Any other message
+   * that claims to show instructions leaves the outcome unknown. It is no denial, because a denial
+   * would also keep the stage from being stopped.
+   */
+  const ownMessages = Effect.fn(function* (messages: readonly unknown[]) {
+    const others = withoutLoadedInstructions(route, checkout(), messages);
+
+    if (others.some(showsInstructions)) {
+      return yield* new RuntimeFailure({
+        reason: "UnknownOutcome",
+        blockers: [
+          {
+            stage,
+            ...controlEvidence("instructions", "context", "Unprovable"),
+          },
+        ],
+      });
+    }
+
+    return others;
+  });
 
   return {
     startupEvidence,
     admit,
+    admitAgain,
     readmit,
     admitProcess,
     mayOpenProject,

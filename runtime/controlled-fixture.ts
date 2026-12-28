@@ -10,7 +10,7 @@ import {
   type Support,
 } from "./adapters.ts";
 import type { DecisionAdapter } from "./decisions.ts";
-import type { ControlEvidence } from "./restrictions.ts";
+import type { ControlEvidence, Restriction } from "./restrictions.ts";
 import {
   AgentRuntime,
   Cancellation,
@@ -65,6 +65,9 @@ type ExecutorOptions = {
 
   /** Report these observations with every probe. Without them the offer has no such key. */
   readonly observations?: readonly ControlEvidence[];
+
+  /** Claim with every probe to enforce this restriction. Without it the offer has no such key. */
+  readonly restriction?: Restriction;
 
   /**
    * Answer every question about the media of the model with this value. Without the key the
@@ -181,8 +184,14 @@ type Behavior = {
   /** Specify whether the registration supplies the usage report. */
   readonly extension: boolean;
 
-  /** Supply the observations that every probe adds to its offer, or no key. */
-  readonly observed: Pick<Offer, "observations">;
+  /** Supply what every probe adds to its offer about a restricted stage, or no key. */
+  readonly observed: Pick<
+    Offer,
+    /** Add what the probe observed about the controls. */
+    | "observations"
+    /** Add the restriction that the executor claims to enforce. */
+    | "restriction"
+  >;
 
   /** Supply the answer about the media of the model, or no key for an adapter without one. */
   readonly route: Pick<ExecutorOptions, "media">;
@@ -209,13 +218,24 @@ function declareSupport({
 }
 
 /** Keep the observations key out of the offer unless the registration sets the option. */
-function declareObservations({ observations }: ExecutorOptions): Behavior["observed"] {
+function declareObservations({ observations }: ExecutorOptions): Pick<Offer, "observations"> {
   if (!observations) {
     return {};
   }
 
   return {
     observations,
+  };
+}
+
+/** Keep the restriction key out of the offer unless the registration sets the option. */
+function declareRestriction({ restriction }: ExecutorOptions): Pick<Offer, "restriction"> {
+  if (!restriction) {
+    return {};
+  }
+
+  return {
+    restriction,
   };
 }
 
@@ -487,7 +507,10 @@ export function controlledRuntime() {
       support,
       proves,
       extension,
-      observed: declareObservations(options),
+      observed: {
+        ...declareObservations(options),
+        ...declareRestriction(options),
+      },
       route: options,
     };
 

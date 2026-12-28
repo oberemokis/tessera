@@ -1147,6 +1147,144 @@ it.each([
   },
 );
 
+/** The payload carries the text exactly this often. */
+function expectOccurrences(payload: string, text: string, expected: number) {
+  expect(payload.split(text)).toHaveLength(expected + 1);
+}
+
+/** The manifest lists exactly these pins. Their order is not fixed. */
+function expectPinnedIds(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toHaveLength(expected.length);
+
+  expect(observed).toEqual(expect.arrayContaining([...expected]));
+}
+
+it(
+  "send a required part once when no native part has it",
+  /** The packet supplies the part itself and lists it as a pin. */
+  async function sendRequiredPart() {
+    const sent = await ready({
+      required: [repositoryRules],
+      native: [basePrompt],
+    });
+
+    expectOccurrences(sent.payload, repositoryRules.text, 1);
+
+    expectPinnedIds(sent.manifest.pins, ["objective", repositoryRules.id]);
+
+    expectUsed(sent.manifest.used, measureUtf8(sent.payload) + nativeCost([basePrompt]));
+  },
+);
+
+it(
+  "charge a required part that is native without sending it",
+  /** The host loads the text, so the packet only pays for it and lists its digest. */
+  async function chargeRequiredNativePart() {
+    const plain = await ready();
+
+    const charged = await ready({
+      required: [repositoryRules],
+      native: [repositoryRules],
+    });
+
+    expectHiddenNativeText(charged, {
+      payload: plain.payload,
+      native: [nativeReference(repositoryRules)],
+    });
+
+    expectPinnedIds(charged.manifest.pins, ["objective"]);
+
+    expectUsed(charged.manifest.used, measureUtf8(plain.payload) + nativeCost([repositoryRules]));
+  },
+);
+
+it.each<{
+  /** Name the source of the other text in the case title. */
+  readonly source: string;
+  /** Name the part that both sides list. */
+  readonly id: string;
+  /** Require a part whose text its source also has. */
+  readonly agreeing: Partial<Plan>;
+  /** Require a part whose source has another text. */
+  readonly differing: Partial<Plan>;
+}>([
+  {
+    source: "native",
+    id: "AGENTS.md",
+    agreeing: {
+      required: [repositoryRules],
+      native: [repositoryRules],
+    },
+    differing: {
+      required: [repositoryRules],
+      native: [
+        {
+          id: "AGENTS.md",
+          text: "Skip the repository rules.",
+        },
+      ],
+    },
+  },
+  {
+    source: "pinned",
+    id: "objective",
+    agreeing: {
+      required: [
+        {
+          id: "objective",
+          text: "Check Δ",
+        },
+      ],
+    },
+    differing: {
+      required: [
+        {
+          id: "objective",
+          text: "Skip the check",
+        },
+      ],
+    },
+  },
+])(
+  "refuse a required part whose $source text differs",
+  /** Two texts under one ID cannot both reach the model, and the gap names only the ID. */
+  async function refuseDifferingRequiredPart({ id, agreeing, differing }) {
+    const accepted = await run(agreeing);
+
+    const refused = await run(differing);
+
+    expectReadiness(accepted.ready, true);
+
+    expectBlockedPacket(refused, {
+      reason: "Conflict",
+      id,
+    });
+  },
+);
+
+it(
+  "send and charge a part once that is both pinned and required",
+  /** Requiring what the pins already hold changes neither the payload nor the cost. */
+  async function mergeRequiredPin() {
+    const plain = await ready();
+
+    const merged = await ready({
+      required: [
+        {
+          id: "objective",
+          text: "Check Δ",
+        },
+      ],
+    });
+
+    expectOccurrences(merged.payload, "Check Δ", 1);
+
+    expectPinnedIds(merged.manifest.pins, ["objective"]);
+
+    expectUsed(merged.manifest.used, plain.manifest.used);
+  },
+);
+
 /** The rebuilt packet holds the correction and nothing of the version it replaced. */
 function expectCorrectedPacket(
   observed: Awaited<ReturnType<typeof run>>,

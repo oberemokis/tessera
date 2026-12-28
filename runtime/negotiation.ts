@@ -1,6 +1,13 @@
 import { Effect, Record as Records, Schema as S } from "effect";
 import type { Support } from "./adapters.ts";
-import { decideRestriction, Restriction, type Decision } from "./restrictions.ts";
+import {
+  decideRestriction,
+  Restriction,
+  restrictionDifferences,
+  type Decision,
+  type Gate,
+  type RestrictionDifference,
+} from "./restrictions.ts";
 import { AgentRuntime, Hard, Names, Offer, Phase, RuntimeFailure, Target } from "./runtime.ts";
 
 /** The stage specifies its target, capabilities, permissions, hard budgets and restriction. */
@@ -184,17 +191,40 @@ function ceilings(stage: Stage, offer: Offer) {
   };
 }
 
-/** Judge the startup controls of a restricted stage. An unrestricted stage gets no decision. */
-function judgeRestriction({ restriction }: Stage, { observations = [] }: Offer) {
+/** Negotiation judges only this gate. An admitted stage still has to pass the later ones. */
+const judgedGate = "activation" as const satisfies Gate;
+
+/**
+ * Judge the startup controls of a restricted stage and compare its restriction with the one of the
+ * adapter. An unrestricted stage gets no judgement, whatever the offer reports.
+ */
+function judgeRestriction(
+  { restriction }: Stage,
+  { observations = [], restriction: offered }: Offer,
+) {
   if (!restriction) {
     return undefined;
   }
 
-  return decideRestriction(restriction, observations, "activation");
+  return {
+    decision: decideRestriction(restriction, observations, judgedGate),
+    differences: restrictionDifferences(restriction, offered),
+  };
 }
 
-/** Pass on the decision about the stage's restriction, if the stage has one. */
+/** Pass on the judgement about the stage's restriction, if the stage has one. */
 type Judgement = ReturnType<typeof judgeRestriction>;
+
+/** Tell whether a startup control blocks the stage or the adapter was built for something else. */
+function refusesStage(judgement: Judgement) {
+  if (!judgement) {
+    return false;
+  }
+
+  const { decision, differences } = judgement;
+
+  return !decision.admitted || differences.length > 0;
+}
 
 /** Add the outcome of a judged restriction to a refused offer. */
 type RefusedRestriction = {
@@ -209,6 +239,12 @@ type RefusedRestriction = {
       readonly admitted: false;
     }
   >["blockers"];
+
+  /**
+   * List how the restriction of the adapter differs from the one of the stage. An absent key means
+   * that both are equal or that the stage has no restriction.
+   */
+  readonly differences?: readonly RestrictionDifference[];
 };
 
 /** Add the outcome of a judged restriction to a ready offer. */
@@ -223,22 +259,43 @@ type AdmittedRestriction = {
       }
     >,
     "admitted"
-  >;
+  > & {
+    /** Name the only gate that judged the restriction. The later gates are still open. */
+    readonly gate: typeof judgedGate;
+  };
 };
 
-/** Describe the restriction of a refused stage without adding a key to an unrestricted one. */
-function refusedRestriction(decision: Judgement): RefusedRestriction {
-  if (!decision) {
+/** List the differences without adding a key when there are none. */
+function foundDifferences(
+  differences: readonly RestrictionDifference[],
+): Pick<RefusedRestriction, "differences"> {
+  if (differences.length === 0) {
     return {};
   }
 
   return {
+    differences,
+  };
+}
+
+/** Describe the restriction of a refused stage without adding a key to an unrestricted one. */
+function refusedRestriction(judgement: Judgement): RefusedRestriction {
+  if (!judgement) {
+    return {};
+  }
+
+  const { decision, differences } = judgement;
+
+  return {
     blockers: decision.admitted ? [] : decision.blockers,
+    ...foundDifferences(differences),
   };
 }
 
 /** Describe the restriction of a ready stage without adding a key to an unrestricted one. */
-function admittedRestriction(decision: Judgement): AdmittedRestriction {
+function admittedRestriction(judgement: Judgement): AdmittedRestriction {
+  const decision = judgement?.decision;
+
   if (!decision?.admitted) {
     return {};
   }
@@ -250,6 +307,7 @@ function admittedRestriction(decision: Judgement): AdmittedRestriction {
       digest,
       gaps,
       isolated,
+      gate: judgedGate,
     }),
   };
 }
@@ -269,14 +327,14 @@ function offerContext(
   };
 }
 
-/** Separate missing capabilities, policy denials, unsupported ceilings and restriction blockers. */
+/** Separate missing capabilities, policy denials, unsupported ceilings and restriction refusals. */
 function refusedOffer(
   details: ReturnType<typeof offerContext>,
   missing: string[],
   unverified: string[],
   denied: string[],
   unsupported: ReturnType<typeof ceilings>["unsupported"],
-  decision: Judgement,
+  judgement: Judgement,
 ) {
   return {
     ...details,
@@ -285,7 +343,7 @@ function refusedOffer(
     unverified,
     denied,
     unsupported,
-    ...refusedRestriction(decision),
+    ...refusedRestriction(judgement),
   };
 }
 
@@ -294,14 +352,14 @@ function usableOffer(
   details: ReturnType<typeof offerContext>,
   enabled: string[],
   hard: ReturnType<typeof ceilings>["hard"],
-  decision: Judgement,
+  judgement: Judgement,
 ) {
   return {
     ...details,
     ready: true as const,
     enabled: Object.freeze(enabled),
     hard,
-    ...admittedRestriction(decision),
+    ...admittedRestriction(judgement),
   };
 }
 
@@ -311,25 +369,22 @@ function compare(stage: Stage, offer: Offer) {
 
   const { unsupported, hard } = ceilings(stage, offer);
 
-  const decision = judgeRestriction(stage, offer);
+  const judgement = judgeRestriction(stage, offer);
 
   const details = offerContext(stage.target, offer.phase, optionalGaps, offer.estimates);
 
   /** A capability or limit lacks support, policy denies one, or the restriction refuses. */
   function hasUnmetRequirement() {
     return (
-      missing.length > 0 ||
-      denied.length > 0 ||
-      unsupported.length > 0 ||
-      decision?.admitted === false
+      missing.length > 0 || denied.length > 0 || unsupported.length > 0 || refusesStage(judgement)
     );
   }
 
   if (hasUnmetRequirement()) {
-    return refusedOffer(details, missing, unverified, denied, unsupported, decision);
+    return refusedOffer(details, missing, unverified, denied, unsupported, judgement);
   }
 
-  return usableOffer(details, enabled, hard, decision);
+  return usableOffer(details, enabled, hard, judgement);
 }
 
 /** Report whether a live session could prove everything that blocks the offer. */
@@ -339,15 +394,16 @@ function lacksOnlyProof({
   denied,
   unsupported,
   blockers = [],
+  differences = [],
 }: ReturnType<typeof refusedOffer>) {
   /** A live session can prove this missing requirement. */
   function isProvable(name: string) {
     return unverified.includes(name);
   }
 
-  // A session can prove support, but it cannot change policy or enforce a limit. Creating one could
-  // also start the plugin or connection that a restriction blocks.
-  const lasting = [...denied, ...unsupported, ...blockers];
+  // A session can prove support, but it cannot change policy, enforce a limit or rebuild the
+  // adapter. Creating one could also start the plugin or connection that a restriction blocks.
+  const lasting = [...denied, ...unsupported, ...blockers, ...differences];
 
   return lasting.length === 0 && missing.every(isProvable);
 }

@@ -710,6 +710,14 @@ const restrictedStage: Stage = {
   restriction,
 };
 
+/** Offer the runtime of an adapter that was built for the restriction of the stage. */
+function restrictedOffer(): Offer {
+  return {
+    ...offer(),
+    restriction,
+  };
+}
+
 const controlNames: readonly Control[] = [
   "agent",
   "model",
@@ -766,6 +774,7 @@ function carried(decision: ReturnType<typeof decideRestriction>) {
       digest,
       gaps,
       isolated,
+      gate: "activation",
     },
   };
 }
@@ -843,7 +852,7 @@ test.each<{
     const decision = decideRestriction(restriction, observations, "activation");
 
     const outcome = await check(restrictedStage, {
-      ...offer(),
+      ...restrictedOffer(),
       observations,
     });
 
@@ -865,7 +874,7 @@ test(
     const observations = observationsWith("tools", "deny");
 
     const outcome = await check(restrictedStage, {
-      ...offer(),
+      ...restrictedOffer(),
       observations,
     });
 
@@ -884,10 +893,10 @@ test(
   "treat an offer without observations as no evidence",
   /** A restricted stage is refused until the offer observes its startup controls. */
   async function requireObservations() {
-    const silent = await check(restrictedStage, offer());
+    const silent = await check(restrictedStage, restrictedOffer());
 
     const observed = await check(restrictedStage, {
-      ...offer(),
+      ...restrictedOffer(),
       observations: observationsWith("mcp", "allow"),
     });
 
@@ -928,7 +937,7 @@ test(
   /** A blocker refuses preparation although everything else only lacks proof. */
   async function refuseBlockedPreparation() {
     const report = {
-      ...offer(),
+      ...restrictedOffer(),
       capabilities: [],
       unverified: ["tools"],
       observations: observationsWith("mcp", "deny"),
@@ -954,6 +963,157 @@ test(
     expectAdmission(admitPreparation(blocked, support, grants), false);
 
     expectAdmission(admitPreparation(allowed, support, grants), true);
+  },
+);
+
+/** One adapter that does not prove it was built for the restriction of the stage. */
+type ForeignAdapter = {
+  /** Name the adapter in the case title. */
+  readonly condition: string;
+  /** Supply the restriction that its offer reports, or no key when it reports none. */
+  readonly reported: Pick<Offer, "restriction">;
+  /** Require this difference in the refused offer. */
+  readonly difference: object;
+};
+
+const foreignAdapters: readonly ForeignAdapter[] = [
+  {
+    condition: "was built for another restriction",
+    reported: {
+      restriction: {
+        stage: "STAGE-build",
+        optional: ["compaction", "hooks"],
+      },
+    },
+    difference: {
+      field: "optional",
+      control: "hooks",
+      only: "adapter",
+    },
+  },
+  {
+    condition: "reports no restriction",
+    reported: {},
+    difference: {
+      field: "absent",
+    },
+  },
+];
+
+test.each(foreignAdapters)(
+  "refuse an adapter that $condition",
+  /** Every observation passes, so only the restriction of the adapter refuses the offer. */
+  async function refuseForeignAdapter({ reported, difference }) {
+    const observations = observationsWith("mcp", "allow");
+
+    const refused = await check(restrictedStage, {
+      ...offer(),
+      ...reported,
+      observations,
+    });
+
+    const admitted = await check(restrictedStage, {
+      ...restrictedOffer(),
+      observations,
+    });
+
+    expectOutcome(refused, {
+      ...presentRefusedResult(),
+      blockers: [],
+      differences: [difference],
+    });
+
+    expectNegotiation(admitted, {
+      ready: true,
+    });
+  },
+);
+
+test.each(foreignAdapters)(
+  "prepare no session for an adapter that $condition",
+  /** A live session cannot change what an adapter was built for, unlike a missing proof. */
+  async function refuseForeignPreparation({ reported }) {
+    const report = {
+      ...offer(),
+      capabilities: [],
+      unverified: ["tools"],
+      observations: observationsWith("mcp", "allow"),
+    };
+
+    const refused = await check(restrictedStage, {
+      ...report,
+      ...reported,
+    });
+
+    const matching = await check(restrictedStage, {
+      ...report,
+      restriction,
+    });
+
+    const support = {
+      preparation: "isolated",
+    } as const;
+
+    const grants = ["prepareSession"];
+
+    expectAdmission(admitPreparation(refused, support, grants), false);
+
+    expectAdmission(admitPreparation(matching, support, grants), true);
+  },
+);
+
+test(
+  "name the gate of an admitted restriction",
+  /** The result says that only the activation gate judged the restriction. */
+  async function nameAdmittedGate() {
+    const observations = observationsWith("mcp", "allow");
+
+    const outcome = await check(restrictedStage, {
+      ...restrictedOffer(),
+      observations,
+    });
+
+    const decision = decideRestriction(restriction, observations, "activation");
+
+    expectSharedAdmission(decision.admitted, true);
+
+    expectOutcome(outcome, {
+      ...presentReadyResult(),
+      ...carried(decision),
+    });
+  },
+);
+
+test(
+  "leave an unrestricted stage unchanged whatever restriction the offer reports",
+  /** A reported restriction adds no key to a ready offer or to a refused one. */
+  async function ignoreUnrequestedRestriction() {
+    const report: Offer = {
+      ...offer(),
+      restriction: {
+        stage: "STAGE-review",
+        optional: ["shell"],
+      },
+    };
+
+    const ready = await check(stage, report);
+
+    const refused = await check(
+      {
+        ...stage,
+        hard: {
+          tokens: 100,
+        },
+      },
+      report,
+    );
+
+    expectOutcome(ready, presentReadyResult());
+
+    expectOutcome(refused, {
+      ...presentRefusedResult(),
+      unsupported: ["tokens"],
+    });
   },
 );
 
@@ -1903,6 +2063,35 @@ function expectEffects(observed: object, expected: object) {
   expect(observed).toEqual(expected);
 }
 
+/** Run the work against an adapter that was built for the restriction of these stages. */
+function withAdapterRestriction<A, E, R>(work: Effect.Effect<A, E, R>) {
+  return Effect.gen(
+    /** Replace the probe of the bound runtime for this work only. */
+    function* declareRestriction() {
+      const runtime = yield* AgentRuntime;
+
+      /** Add the restriction to one offer of the bound runtime. */
+      function declare(offered: Offer): Offer {
+        return {
+          ...offered,
+          restriction,
+        };
+      }
+
+      /** Probe the bound runtime and report what its adapter was built for. */
+      function probe(probed: Target, phase: Offer["phase"]) {
+        return runtime.probe(probed, phase).pipe(Effect.map(declare));
+      }
+
+      return yield* work.pipe(
+        Effect.provideService(AgentRuntime, {
+          probe,
+        }),
+      );
+    },
+  );
+}
+
 /** Submission needs a database client for its claim, so these cases use PostgreSQL. */
 function restrictControlledStages({ database }: DatabaseFixture) {
   test.each<{
@@ -1938,7 +2127,7 @@ function restrictControlledStages({ database }: DatabaseFixture) {
       const services = registration.implementation.bind(assignedPlace, Effect.succeed(true));
 
       const outcome = await database().runPromise(
-        enterStage(dispatchStage).pipe(Effect.provide(services)),
+        withAdapterRestriction(enterStage(dispatchStage)).pipe(Effect.provide(services)),
       );
 
       const decision = decideRestriction(restriction, observations, "activation");

@@ -1,0 +1,381 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
+import { Effect, Schema as S, type Scope } from "effect";
+import {
+  directoriesAbove,
+  realPath,
+  restrictedEnvironment,
+  startRecord,
+  startRecordName,
+  type RestrictedRoute,
+} from "./opencode-settings.ts";
+import { isLoopbackHost } from "./opencode.ts";
+import { RuntimeFailure } from "./runtime.ts";
+
+/** Supply what one start needs. Every path is absolute, and every directory exists. */
+export type DedicatedPlan = {
+  /** Locate the OpenCode program. */
+  readonly command: string;
+
+  /** Locate the checkout that the service will open. */
+  readonly checkout: string;
+
+  /** Locate the working directory. It lies outside of the checkout and the data directory. */
+  readonly directory: string;
+
+  /** Locate the directory with the compiled settings. */
+  readonly settings: string;
+
+  /** Locate the data directory, which no other service uses. */
+  readonly data: string;
+
+  /** Locate the private home directory. */
+  readonly home: string;
+
+  /** Supply the variables to choose from. The service gets only the needed and the named ones. */
+  readonly environment: NodeJS.ProcessEnv;
+
+  /** Name each approved variable that a server needs, as the route does. */
+  readonly variables: readonly string[];
+};
+
+/** Reach one running service. It ends with the scope that it was started in. */
+export type DedicatedService = {
+  /** Identify the service in the form that a route names. */
+  readonly service: NonNullable<RestrictedRoute["service"]>;
+
+  /** Give the loopback origin of the service. */
+  readonly baseUrl: string;
+
+  /** Authenticate a client. The password belongs to this start alone. */
+  readonly headers: {
+    /** Hold the user and the password in the basic scheme. */
+    readonly authorization: string;
+  };
+};
+
+/** Own one started process. */
+type Program = {
+  /** Give access to its streams. */
+  readonly child: ChildProcessWithoutNullStreams;
+
+  /** Identify the process. */
+  readonly pid: number;
+
+  /** Complete when the process no longer exists. */
+  readonly ended: Promise<void>;
+};
+
+/** Refuse a plan before the start. The cause can name a path or a variable, so it is dropped. */
+function refusePlan() {
+  return new RuntimeFailure({
+    reason: "Unavailable",
+  });
+}
+
+/** Report a start without a usable service. The cause can repeat the output, so it is dropped. */
+function reportUnknownStart() {
+  return new RuntimeFailure({
+    reason: "UnknownOutcome",
+  });
+}
+
+/** The first path leads to the directory or below it. An unresolved path cannot disprove that. */
+function mayLieWithin(path: string, directory: string) {
+  const place = realPath(path);
+
+  const root = realPath(directory);
+
+  if (place === undefined) {
+    return true;
+  }
+
+  return root === undefined || [place, ...directoriesAbove(place)].includes(root);
+}
+
+/**
+ * Every path means the same for this process and the service, and the service works on neutral
+ * ground. In the checkout it would load that project, and in the data it would work on its own
+ * state.
+ */
+function hasSafePaths(plan: DedicatedPlan) {
+  const { command, checkout, directory, settings, data, home } = plan;
+
+  const areAbsolute = [command, checkout, directory, settings, data, home].every(isAbsolute);
+
+  return areAbsolute && !mayLieWithin(directory, checkout) && !mayLieWithin(directory, data);
+}
+
+/** Build the environment of the service with its own password in place of any given one. */
+function serviceEnvironment(plan: DedicatedPlan, password: string): NodeJS.ProcessEnv {
+  const { environment, settings, data, home, variables } = plan;
+
+  const places = {
+    settings,
+    data,
+    home,
+    variables,
+  };
+
+  return {
+    ...restrictedEnvironment(environment, places),
+    OPENCODE_SERVER_PASSWORD: password,
+  };
+}
+
+/** Ignore an event that the exit of the process or the missing address reports as well. */
+function ignoreFailure() {}
+
+/** Complete when the process has ended, even if another process still holds its output open. */
+function exitOf(child: ChildProcessWithoutNullStreams) {
+  return new Promise<void>(
+    /** Subscribe at once, because the event comes only one time. */
+    function observeExit(resolve) {
+      /** Drop the exit code, which decides nothing here. */
+      function finish() {
+        resolve();
+      }
+
+      child.once("exit", finish);
+    },
+  );
+}
+
+/** Start the program in its standard input mode on a free loopback port. */
+function launchProgram(
+  { command, directory }: DedicatedPlan,
+  environment: NodeJS.ProcessEnv,
+): Program {
+  const child = spawn(command, ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"], {
+    cwd: directory,
+    env: environment,
+    stdio: "pipe",
+  });
+
+  // Without a listener, a program that cannot start would end this process too.
+  child.on("error", ignoreFailure);
+
+  const { pid } = child;
+
+  if (pid === undefined) {
+    throw new Error("The program did not start");
+  }
+
+  // The input breaks when the program ends before this process closes it.
+  child.stdin.on("error", ignoreFailure);
+
+  // The program would wait for a reader of its messages, which can hold private text.
+  child.stderr.resume();
+
+  return {
+    child,
+    pid,
+    ended: exitOf(child),
+  };
+}
+
+/** End the input of the program, and kill the program if it does not follow in time. */
+async function stopProgram({ child, ended }: Program) {
+  /** End a program that ignores the end of its input. */
+  function kill() {
+    child.kill("SIGKILL");
+  }
+
+  const force = setTimeout(kill, 3000);
+
+  try {
+    child.stdin.end();
+
+    await ended;
+  } finally {
+    clearTimeout(force);
+
+    // A server that outlives the service can hold these open, which would keep this process alive.
+    child.stdout.destroy();
+
+    child.stderr.destroy();
+  }
+}
+
+/** Run the program until the scope closes, whatever happens after its start. */
+function ownProgram(plan: DedicatedPlan, environment: NodeJS.ProcessEnv) {
+  const launched = Effect.try({
+    /** Start the program once. */
+    try: function launch() {
+      return launchProgram(plan, environment);
+    },
+    catch: reportUnknownStart,
+  });
+
+  /** End the program with the scope. */
+  function release(program: Program) {
+    /** Wait until the program is gone. */
+    function stop() {
+      return stopProgram(program);
+    }
+
+    return Effect.promise(stop);
+  }
+
+  return Effect.acquireRelease(launched, release);
+}
+
+/** Wait for the first line of the output. Reject when the output ends or the signal aborts. */
+async function firstLine(output: Readable, signal: AbortSignal) {
+  const lines = createInterface({
+    input: output,
+  });
+
+  const closed = new AbortController();
+
+  /** Stop waiting for a line that can no longer come. */
+  function stopWaiting() {
+    closed.abort();
+  }
+
+  lines.once("close", stopWaiting);
+
+  try {
+    const [line]: unknown[] = await once(lines, "line", {
+      signal: AbortSignal.any([signal, closed.signal]),
+    });
+
+    return String(line);
+  } finally {
+    lines.close();
+
+    // The program would wait for a reader of its later output.
+    output.resume();
+  }
+}
+
+/** Recognize the line with which the service announces its address. */
+const isAnnouncement = S.is(
+  S.Struct({
+    /** Give the address of the service. */
+    url: S.String,
+  }),
+);
+
+/** Take the origin from the announcement. The error for another line must not leave this module. */
+function loopbackOrigin(line: string) {
+  const announcement: unknown = JSON.parse(line);
+
+  if (!isAnnouncement(announcement)) {
+    throw new Error("The program announced no address");
+  }
+
+  const { protocol, hostname, origin } = new URL(announcement.url);
+
+  const isLocal = protocol === "http:" && isLoopbackHost(hostname);
+
+  if (!isLocal) {
+    throw new Error("The program announced an address outside of this machine");
+  }
+
+  return origin;
+}
+
+/** Learn the address of the service within 15 seconds. */
+function readAddress({ child }: Program) {
+  return Effect.tryPromise({
+    /** Read and judge the only line that the service prints at its start. */
+    try: async function readAnnouncement(signal) {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+
+      return loopbackOrigin(await firstLine(child.stdout, deadline));
+    },
+    catch: reportUnknownStart,
+  });
+}
+
+/** Record the start in the data directory, so that a route cannot name the data of another one. */
+function writeRecord({ data, settings, variables }: DedicatedPlan, pid: number) {
+  return Effect.try({
+    /** Replace the record of an earlier service. */
+    try: function replaceRecord() {
+      const path = join(data, startRecordName);
+
+      const record = startRecord(pid, settings, variables);
+
+      rmSync(path, {
+        force: true,
+      });
+
+      writeFileSync(path, JSON.stringify(record), {
+        // A link that appears in between must not lead the record elsewhere.
+        flag: "wx",
+      });
+    },
+    catch: reportUnknownStart,
+  });
+}
+
+/** Encode the credentials that the service expects. Its user has a fixed name. */
+function basicAuthorization(password: string) {
+  const credentials = Buffer.from(`opencode:${password}`);
+
+  return `Basic ${credentials.toString("base64")}`;
+}
+
+/**
+ * Start OpenCode for one restricted stage with its own settings, data, home and password.
+ * The end of the scope closes the input of the service and kills it after 3 seconds. This also
+ * covers each failure after the start of the process.
+ * @param plan Program, places and variables of the service. The result names the same places.
+ * @returns The running service. The data directory then records its process, its settings and the
+ * names of its variables. The effect fails with `Unavailable` before anything starts if a path is
+ * relative, if the working directory may lie in the checkout or the data directory, or if a named
+ * variable belongs to the service itself. It fails with `UnknownOutcome` if the program does not
+ * announce a loopback address in time or its start cannot be recorded.
+ */
+export function startDedicatedService(
+  plan: DedicatedPlan,
+): Effect.Effect<DedicatedService, RuntimeFailure, Scope.Scope> {
+  return Effect.gen(
+    /** Check the plan, start the service, learn its address and record it, in this order. */
+    function* startService() {
+      if (!hasSafePaths(plan)) {
+        return yield* refusePlan();
+      }
+
+      const password = randomBytes(32).toString("base64url");
+
+      const environment = yield* Effect.try({
+        /** Refuse a named variable of the service before the start. */
+        try: function buildEnvironment() {
+          return serviceEnvironment(plan, password);
+        },
+        catch: refusePlan,
+      });
+
+      const program = yield* ownProgram(plan, environment);
+
+      const baseUrl = yield* readAddress(program);
+
+      const { pid } = program;
+
+      yield* writeRecord(plan, pid);
+
+      const { settings, data, home } = plan;
+
+      return {
+        service: {
+          pid,
+          settings,
+          data,
+          home,
+        },
+        baseUrl,
+        headers: {
+          authorization: basicAuthorization(password),
+        },
+      };
+    },
+  );
+}

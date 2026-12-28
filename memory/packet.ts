@@ -54,6 +54,12 @@ export type Plan = {
    */
   native?: readonly Part[];
 
+  /**
+   * List the parts that must reach the model whatever the host loads. A part that `native` lists is
+   * charged there. Any other is sent once as a pin. An absent key means that none are required.
+   */
+  required?: readonly Part[];
+
   /** List evidence requests for retrieval within the session scope. */
   needs: readonly Need[];
 
@@ -172,24 +178,48 @@ function textsById(native: readonly Part[]): ReadonlyMap<string, string> {
   return texts;
 }
 
-/** Name a pin that conflicts with a native instruction without quoting either text. */
-function pinConflict({ id }: Part) {
+/** Name an identifier that stands for two texts without quoting either of them. */
+function partConflict(id: string) {
   return {
     reason: "Conflict",
     id,
   };
 }
 
-/** Report every pin that shares its identifier but not its text with a native instruction. */
-function pinConflicts(pins: readonly Part[], native: readonly Part[]) {
-  const loaded = textsById(native);
+/** Report each identifier once that has different texts in the native, pinned or required parts. */
+function partConflicts(native: readonly Part[], pins: readonly Part[], required: readonly Part[]) {
+  const texts = new Map(textsById(native));
 
-  /** The host loads another text under the identifier of this pin. */
-  function contradictsNative({ id, text }: Part) {
-    return loaded.has(id) && loaded.get(id) !== text;
+  const conflicts = new Set<string>();
+
+  for (const { id, text } of [...pins, ...required]) {
+    const known = texts.get(id) ?? text;
+
+    if (known !== text) {
+      conflicts.add(id);
+    }
+
+    texts.set(id, known);
   }
 
-  return pins.filter(contradictsNative).map(pinConflict);
+  return [...conflicts].map(partConflict);
+}
+
+/** Select the required parts that neither a pin nor a native instruction supplies. */
+function missingParts(required: readonly Part[], pins: readonly Part[], native: readonly Part[]) {
+  /** Collect every identifier that already has a text. */
+  function suppliedIds() {
+    return new Set([...pins, ...native].map(partId));
+  }
+
+  const supplied = suppliedIds();
+
+  /** Nothing supplies a text under the identifier of this part. */
+  function isMissing({ id }: Part) {
+    return !supplied.has(id);
+  }
+
+  return required.filter(isMissing);
 }
 
 /** Leave out each pin that the host already loads, so that its text counts once. */
@@ -408,6 +438,11 @@ function prepareNativeParts({ native = [] }: Plan) {
   return native.map(wirePart);
 }
 
+/** Copy only the identifier and text of each required part. A plan may have none. */
+function prepareRequiredParts({ required = [] }: Plan) {
+  return required.map(wirePart);
+}
+
 /** Identify a native instruction by the digest of its text. */
 function nativeReference({ id, text }: Part) {
   return {
@@ -454,20 +489,27 @@ function manifestReferences(items: readonly RetrievedItem[], included: ReadonlyS
 
 /** Validate fixed instructions before any source can observe the retrieval request. */
 function prepareInstructions(plan: Plan, scope: Plan["scope"], turn?: string) {
-  const pins = prepareSessionPins(plan, scope);
+  const planned = prepareSessionPins(plan, scope);
 
   const native = prepareNativeParts(plan);
 
-  /** A native instruction may repeat a pin, so each list is checked on its own. */
+  const required = prepareRequiredParts(plan);
+
+  // From here on a missing required part is a pin like any other.
+  const pins = [...planned, ...missingParts(required, planned, native)];
+
+  /** One part may stand in several lists, so each list is checked on its own. */
   function hasInvalidParts() {
-    return invalidInputs(pins, plan.needs) || invalidInputs(native, []);
+    return (
+      invalidInputs(pins, plan.needs) || invalidInputs(native, []) || invalidInputs(required, [])
+    );
   }
 
   if (hasInvalidParts()) {
     return blocked([invalidPacketInputs()]);
   }
 
-  const conflicts = pinConflicts(pins, native);
+  const conflicts = partConflicts(native, planned, required);
   if (conflicts.length > 0) {
     return blocked(conflicts);
   }
