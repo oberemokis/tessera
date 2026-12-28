@@ -1,4 +1,4 @@
-import { Effect, Result } from "effect";
+import { Effect, Result, Schedule } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
 import { sha256 } from "../digest.ts";
@@ -360,6 +360,89 @@ const inconsistentRemovals = [
     }),
   },
 ];
+
+/** Count the statements that wait for a lock. */
+type LockWaiters = {
+  /** Count the waiting backends. */
+  readonly waiting: number;
+};
+
+/** Wait until both competing removals wait for a lock, and require that they do. */
+const waitForTwoWaiters = Effect.fn(
+  /** Read the live lock table, which a transaction does not cache. */
+  function* countWaiters() {
+    const sql = yield* SqlClient.SqlClient;
+
+    /** Ask again until both removals wait. */
+    function stillArriving([row]: readonly LockWaiters[]) {
+      return row?.waiting !== 2;
+    }
+
+    const [row] = yield* sql<LockWaiters>`
+      select count(distinct pid)::int as waiting from pg_locks where not granted`.pipe(
+      Effect.repeat({
+        while: stillArriving,
+        schedule: Schedule.spaced(10),
+        times: 200,
+      }),
+    );
+
+    expectEqual(row?.waiting, 2);
+  },
+);
+
+/** Lock every stored source, start the competing work and release once all of it waits. */
+const holdSources = Effect.fn(
+  /** Keep the rows locked in one transaction of the test. */
+  function* lockSources(begin: () => void) {
+    const sql = yield* SqlClient.SqlClient;
+
+    /** Lock the rows before the work starts, so that no removal finishes early. */
+    function* lockAndBegin() {
+      yield* sql`select 1 from tessera_run_sources for update`;
+
+      // The work starts outside this fiber, so that it does not share the transaction.
+      yield* Effect.sync(begin);
+
+      yield* waitForTwoWaiters();
+    }
+
+    yield* sql.withTransaction(Effect.gen(lockAndBegin));
+  },
+);
+
+/** Require that exactly one of two competing removals succeeded and the other one conflicted. */
+function expectOneRemoval(results: readonly Result.Result<unknown, unknown>[]) {
+  expect(results.filter(Result.isSuccess)).toHaveLength(1);
+
+  expect(results.filter(Result.isFailure)).toMatchObject([
+    {
+      failure: {
+        _tag: "RequestConflict",
+      },
+    },
+  ]);
+}
+
+/** Name the event of one audit row. */
+function eventOf(row: SqlConnection.Row) {
+  return row["event"];
+}
+
+/** Build the audit row that an allowed removal of the first run leaves. */
+function allowedRemovalRow(event: "write" | "replay") {
+  return {
+    project_id: "PROJECT-a",
+    request_id: "REQUEST-remove-a",
+    actor_id: "ACTOR-owner",
+    action: "write.removeSource",
+    target: "RUN-a:EXEC-a",
+    policy: "client-v1",
+    event,
+    result: "allowed",
+    reason: "allow",
+  };
+}
 
 /** Require a successful operation. */
 function expectSuccess(observed: Result.Result<unknown, unknown>) {
@@ -893,8 +976,22 @@ postgresSuite(
 
       return database().runPromise(
         sql`select project_id,request_id,actor_id,action,target,policy,event,result,reason
-          from tessera_audit where action='removeSource'`,
+          from tessera_audit where action='write.removeSource' order by event`,
       );
+    }
+
+    /** Start removals while their rows are locked, so that they overlap. */
+    async function removeAtOnce(removals: readonly Removal[]) {
+      const pending: ReturnType<typeof remove>[] = [];
+
+      /** Ask for every removal. */
+      function begin() {
+        pending.push(...removals.map(remove));
+      }
+
+      await database().runPromise(holdSources(begin));
+
+      return Promise.all(pending);
     }
 
     test(
@@ -949,19 +1046,7 @@ postgresSuite(
 
         await removed(removalOf("a"));
 
-        expectEqual(await removalAudit(), [
-          {
-            project_id: "PROJECT-a",
-            request_id: "REQUEST-remove-a",
-            actor_id: "ACTOR-owner",
-            action: "removeSource",
-            target: "RUN-a:EXEC-a",
-            policy: "client-v1",
-            event: "write",
-            result: "allowed",
-            reason: "allow",
-          },
-        ]);
+        expectEqual(await removalAudit(), [allowedRemovalRow("write")]);
       },
     );
 
@@ -980,6 +1065,11 @@ postgresSuite(
         expectEqual(second, first);
 
         expectEqual(await removalRecord("a"), record);
+
+        expectEqual(await removalAudit(), [
+          allowedRemovalRow("replay"),
+          allowedRemovalRow("write"),
+        ]);
       },
     );
 
@@ -1028,25 +1118,73 @@ postgresSuite(
       async function removeTogether() {
         await store(sourceFor("a"));
 
-        const results = await Promise.all([
-          remove(removalOf("a")),
-          remove(
-            removalOf("a", {
-              actorId: "ACTOR-other",
-              requestId: "REQUEST-remove-other",
-            }),
-          ),
+        const results = await removeAtOnce([
+          removalOf("a"),
+          removalOf("a", {
+            actorId: "ACTOR-other",
+            requestId: "REQUEST-remove-other",
+          }),
         ]);
 
-        expect(results.filter(Result.isSuccess)).toHaveLength(1);
+        expectOneRemoval(results);
 
-        expect(results.filter(Result.isFailure)).toMatchObject([
-          {
-            failure: {
-              _tag: "RequestConflict",
-            },
-          },
+        expectEqual((await removalAudit()).map(eventOf), ["write"]);
+      },
+    );
+
+    test(
+      "refuse a removal key that already removed the text of another execution",
+      /** The key is one per actor, so a new key and another actor's key remove their texts. */
+      async function refuseReusedRemovalKey() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await store(sourceFor("c"));
+
+        const first = await removed(removalOf("a"));
+
+        const reused = await remove(
+          removalOf("b", {
+            requestId: "REQUEST-remove-a",
+          }),
+        );
+
+        expectConflict(reused);
+
+        expectEqual(await loadedSource(keyFor("b")), savedIssue());
+
+        expectEqual(await removed(removalOf("a")), first);
+
+        await removed(removalOf("b"));
+
+        await removed(
+          removalOf("c", {
+            actorId: "ACTOR-other",
+            requestId: "REQUEST-remove-a",
+          }),
+        );
+      },
+    );
+
+    test(
+      "remove one text when one removal key asks for two executions at once",
+      /** The key is locked, so the second removal sees what the first one removed. */
+      async function reuseRemovalKeyTogether() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        const results = await removeAtOnce([
+          removalOf("a"),
+          removalOf("b", {
+            requestId: "REQUEST-remove-a",
+          }),
         ]);
+
+        expectOneRemoval(results);
+
+        expectEqual((await removalAudit()).map(eventOf), ["write"]);
       },
     );
 
@@ -1076,7 +1214,7 @@ postgresSuite(
 
         await database().runPromise(
           sql`alter table tessera_audit
-            add constraint refused_removal check(action<>'removeSource')`,
+            add constraint refused_removal check(action not like '%removeSource')`,
         );
 
         expectFailure(await remove(removalOf("a")));

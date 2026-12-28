@@ -89,6 +89,7 @@ import {
   auditCommandGrant,
   auditInputImport,
   auditRead,
+  auditSourceRemoval,
   denyAnswer,
   denyCiStart,
   denyCommand,
@@ -609,20 +610,21 @@ const loadPlannedIssue = Effect.fn(function* (session: ClientSession, input: Key
     return stored;
   }
 
-  const { source } = stored;
+  const { source, digest } = stored;
 
   const brief = yield* findBrief(session, source);
 
   return {
     view: planIssue(source, brief),
     source,
+    digest,
   };
 });
 
-/** The issue of a plan as it may be shown, beside the record that the check of its access needs. */
+/** The issue of a plan as it may be shown, beside the record that its release checks. */
 type PlannedIssue = Exclude<
   NonNullable<Effect.Success<ReturnType<typeof loadPlannedIssue>>>,
-  /** A removed text leaves no record whose access could be checked. */
+  /** A removed text leaves no record that could be checked. */
   string
 >;
 
@@ -679,7 +681,7 @@ type StoredSource = Effect.Success<ReturnType<typeof loadRunSource>>;
 
 /**
  * Leave out the saved binding, which only a later read of the same target needs, and the digest of
- * the stored record, which only an approval needs.
+ * the stored record, which the client does not need.
  */
 function sourceView(
   { source, actorId, requestId, profile }: StoredSource,
@@ -708,13 +710,16 @@ function sourceView(
   };
 }
 
-/** A captured issue as it is shown, beside the record that a later check of its access needs. */
+/** A captured issue as it is shown, beside the record that its release checks. */
 type LoadedSource = {
   /** The public form, which omits the saved binding. */
   readonly view: SourceView;
 
   /** The stored record, which never leaves the server. */
   readonly source: SavedIssue;
+
+  /** The digest of its bytes, because the store can hold another record or no text by then. */
+  readonly digest: string;
 };
 
 /** Load a captured issue and compare it with its host under the caller's present access. */
@@ -739,14 +744,37 @@ const loadSource = Effect.fn(function* (access: SessionAccess, input: Key) {
   return {
     view: sourceView(stored, current, brief),
     source: stored.source,
+    digest: stored.digest,
   };
 });
 
-/** Verify that the caller may still read a captured issue. Its content is not compared. */
-const verifySourceAccess = Effect.fn(function* (session: ClientSession, source: SavedIssue) {
+/** The record behind a shown issue, which its release checks. */
+type ShownRecord = Omit<
+  LoadedSource,
+  /** The public form differs between the source and the plan of a run. */
+  "view"
+>;
+
+/**
+ * Verify that the caller may still read a captured issue, and then that the store still holds the
+ * shown record. Its content is not compared with the host. A removed text is missing, and another
+ * record is unavailable.
+ */
+const verifyShownRecord = Effect.fn(function* (
+  session: ClientSession,
+  input: Key,
+  { source, digest }: ShownRecord,
+) {
   const issues = yield* openIssues(session);
 
   yield* issues.confirm(source).pipe(Effect.mapError(storedIssueFailure));
+
+  // Ask the store last, because the text can be removed while the issue host answers.
+  const stored = yield* loadRunSource(input).pipe(Effect.mapError(sourceFailure));
+
+  if (stored.digest !== digest) {
+    return yield* Effect.fail(unavailable);
+  }
 });
 
 /** Name a refused release in the audit. A check without an answer is no denial. */
@@ -772,30 +800,47 @@ const confirmAfterAudit = Effect.fn(function* <A>(
   return yield* Effect.fromResult(result);
 });
 
-/** Release the source of a run while the caller may still read its issue. */
+/** A read of one execution, which names it by its key alone. */
+type ExecutionQuery = Extract<
+  Query,
+  {
+    /** Select the reads that ask the guided host as well. */
+    operation:
+      /** Select the frozen plan. */
+      | "plan"
+      /** Select the current status. */
+      | "status"
+      /** Select the captured issue. */
+      | "runSource";
+  }
+>;
+
+/** Release the source of a run while the caller may read its issue and its text is still stored. */
 const releaseSource = Effect.fn(function* (
   access: SessionAccess,
-  query: Query,
-  { view, source }: LoadedSource,
+  query: ExecutionQuery,
+  loaded: LoadedSource,
 ) {
-  yield* confirmAfterAudit(access, query, verifySourceAccess(access.session, source));
+  const verification = verifyShownRecord(access.session, query.input, loaded);
 
-  return view;
+  yield* confirmAfterAudit(access, query, verification);
+
+  return loaded.view;
 });
 
-/** Show the issue of a plan once its access is confirmed, and withhold it in every other case. */
-function confirmPlannedIssue(session: ClientSession, { view, source }: PlannedIssue) {
-  /** Hide the cause as well. The rest of the plan does not depend on the issue host. */
+/** Show the issue of a plan once its record is verified, and withhold it in every other case. */
+function confirmPlannedIssue(session: ClientSession, input: Key, issue: PlannedIssue) {
+  /** Hide the cause as well. The rest of the plan does not depend on the issue. */
   function withhold(): ShownIssue {
     return "withheld";
   }
 
   /** Name the issue. */
   function show() {
-    return view;
+    return issue.view;
   }
 
-  return verifySourceAccess(session, source).pipe(
+  return verifyShownRecord(session, input, issue).pipe(
     Effect.match({
       onFailure: withhold,
       onSuccess: show,
@@ -806,7 +851,7 @@ function confirmPlannedIssue(session: ClientSession, { view, source }: PlannedIs
 /** Release a plan after its audit. A run without an issue or without its text asks nobody. */
 const releasePlan = Effect.fn(function* (
   access: SessionAccess,
-  query: Query,
+  query: ExecutionQuery,
   { run, issue }: LoadedPlan,
 ) {
   if (!issue) {
@@ -818,7 +863,7 @@ const releasePlan = Effect.fn(function* (
     return plan(run, issue);
   }
 
-  const confirmation = confirmPlannedIssue(access.session, issue);
+  const confirmation = confirmPlannedIssue(access.session, query.input, issue);
 
   // Only a lost read grant refuses the whole plan.
   const shown = yield* confirmAfterAudit(access, query, confirmation);
@@ -834,39 +879,106 @@ function refuseRemoval({ session }: SessionAccess): Load<never> {
   );
 }
 
-/** The grant ended during a removal. This failure undoes the removal and its audit entry. */
+/** A validated request together with the actor of its session, as the store takes it. */
+type Removal = Parameters<typeof removeRunSource>[0];
+
+/** The grant ended before the commit. This failure undoes the removal and its audit entry. */
 class LostRemovalGrant extends Data.TaggedError("LostRemovalGrant") {}
 
-/** Private failure of a removal that changed nothing. */
-type RemovalError = Effect.Error<ReturnType<typeof removeRunSource>>;
+/** Name the audit entry of a refusal, or nothing for a failure that says nothing about the run. */
+function refusalEvent(error: Effect.Error<ReturnType<typeof removeRunSource>>) {
+  if (error._tag === "RequestConflict") {
+    return "conflict";
+  }
 
-/** Report a run without an issue as missing, another request as a conflict and hide the rest. */
-function removalFailure(error: RemovalError): CommandFailure {
-  return error._tag === "RequestConflict" ? conflictFailure("request") : sourceFailure(error);
+  const isAbsent = error._tag === "RunSourceRefused" && error.reason === "Absent";
+
+  return isAbsent ? "absent" : undefined;
 }
 
 /**
  * Remove a captured text inside the transaction of the caller, then ask for the grant again.
- * @param session Session whose actor removes the text.
- * @param input Validated request.
+ * @param removal Request to remove the text of one execution.
  * @param isPermitted Asks for the grant again, because the audit entry can wait past it.
- * @returns The receipt. A lost grant fails instead, so that the rollback puts the text back.
+ * @returns The receipt or the failure of the store as data, because a failure here would also undo
+ * the audit entry of a refusal. Only a lost grant fails, so that the rollback puts the text back.
  */
-const removeUnderGrant = Effect.fn(function* (
-  { actorId }: ClientSession,
-  input: typeof SourceRemoval.Type,
-  isPermitted: () => boolean,
-) {
-  const removal = removeRunSource({
-    ...input,
-    actorId,
-  });
+const removeUnderGrant = Effect.fn(function* (removal: Removal, isPermitted: () => boolean) {
+  const result = yield* Effect.result(removeRunSource(removal));
 
-  const result = yield* Effect.result(removal);
+  // The store audits a receipt itself. Its rollback would take the entry of a refusal along.
+  const event = result._tag === "Failure" ? refusalEvent(result.failure) : undefined;
+  if (event) {
+    yield* auditSourceRemoval(removal, event);
+  }
 
-  // Losing access must hide a failure as well, because it also tells about the run.
   if (!isPermitted()) {
     return yield* new LostRemovalGrant();
+  }
+
+  return result;
+});
+
+/** Commit a removal or the audit entry of its refusal, and only then fail with the refusal. */
+const commitRemoval = Effect.fn(function* (removal: Removal, isPermitted: () => boolean) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const result = yield* sql.withTransaction(removeUnderGrant(removal, isPermitted));
+
+  return yield* Effect.fromResult(result);
+});
+
+/**
+ * Report a lost grant as denied, another request as a conflict and a run without an issue as
+ * missing. Every other failure is hidden.
+ */
+function removalFailure(error: Effect.Error<ReturnType<typeof commitRemoval>>): CommandFailure {
+  if (error._tag === "LostRemovalGrant") {
+    return denied;
+  }
+
+  return error._tag === "RequestConflict" ? conflictFailure("request") : sourceFailure(error);
+}
+
+/**
+ * Remove a captured text under a grant that is current before the lookup, after the audit and after
+ * the commit. A grant that ends during the commit hides the answer, but the removal stays and the
+ * same request returns its receipt later.
+ */
+const submitRemoval = Effect.fn(function* (
+  access: SessionAccess,
+  input: typeof SourceRemoval.Type,
+) {
+  /** Ask for the grant of the session and the read of the execution now. */
+  function isPermitted() {
+    return access.canRead({
+      operation: "removeSource",
+      input: executionKey(input),
+    });
+  }
+
+  // Whether a run exists must not show in the answer to a caller without the grant.
+  if (!isPermitted()) {
+    return yield* refuseRemoval(access);
+  }
+
+  const removal = {
+    ...input,
+    actorId: access.session.actorId,
+  };
+
+  const result = yield* commitRemoval(removal, isPermitted).pipe(
+    Effect.mapError(removalFailure),
+    Effect.result,
+  );
+
+  // The grant ended before the commit, and the rollback is complete.
+  const isDenied = result._tag === "Failure" && result.failure._tag === "Denied";
+
+  // Losing access must hide a failure as well, because it also tells about the run.
+  const isHidden = isDenied || !isPermitted();
+  if (isHidden) {
+    return yield* refuseRemoval(access);
   }
 
   const receipt = yield* Effect.fromResult(result);
@@ -877,44 +989,6 @@ const removeUnderGrant = Effect.fn(function* (
     runId: input.runId,
     executionId: input.executionId,
   };
-});
-
-/** Remove a captured text under a grant that is current before the lookup and after the audit. */
-const submitRemoval = Effect.fn(function* (
-  access: SessionAccess,
-  input: typeof SourceRemoval.Type,
-) {
-  const sql = yield* SqlClient.SqlClient;
-
-  /** Ask for the grant of the session and the read of the execution now. */
-  function isPermitted() {
-    return access.canRead({
-      operation: "removeSource",
-      input: executionKey(input),
-    });
-  }
-
-  /** Record a lost grant once the rollback is complete, and name every other failure. */
-  function onFailure(
-    error:
-      /** The removal changed nothing. */
-      | RemovalError
-      /** The removal was undone. */
-      | LostRemovalGrant,
-  ): Effect.Effect<never, CommandFailure, SqlClient.SqlClient> {
-    return error._tag === "LostRemovalGrant"
-      ? refuseRemoval(access)
-      : Effect.fail(removalFailure(error));
-  }
-
-  // Whether a run exists must not show in the answer to a caller without the grant.
-  if (!isPermitted()) {
-    return yield* refuseRemoval(access);
-  }
-
-  return yield* sql
-    .withTransaction(removeUnderGrant(access.session, input, isPermitted))
-    .pipe(Effect.catch(onFailure));
 });
 
 /** Name one run of an issue together with the command that started it. */
@@ -1100,7 +1174,7 @@ type JudgedSource = Pick<
 type Prepared = {
   /** The issue captured for a new run. */
   readonly captured?: SavedIssue;
-  /** The issue to confirm again before the receipt of a new or a repeated command is released. */
+  /** The issue to confirm again before a receipt of a new start or of a repeat is released. */
   readonly stored?: SavedIssue;
   /** The stored issue that a new approval or resumption was allowed to rely on. */
   readonly judged?: JudgedSource;
@@ -1159,7 +1233,7 @@ const prepareCapture = Effect.fn(function* (access: SessionAccess, input: IssueS
   return (
     captured && {
       captured,
-      // The access can end during the transaction, so the release asks about a new start too.
+      // The access can end during the transaction, so the receipt of a new start needs it too.
       stored: captured,
     }
   );
@@ -1243,8 +1317,8 @@ const requireProfile = Effect.fn(function* (access: SessionAccess, input: Comman
   return !lostProfile(access, input, run) || (yield* refuse(access, input, "forbidden"));
 });
 
-/** Prove the caller can see the original operation before exposing either replay or conflict. */
-const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, ticket?: Ticket) {
+/** Find the run of a command and what its approval allows, or refuse a run that does not fit. */
+const examineRun = Effect.fn(function* (access: SessionAccess, input: Command, ticket?: Ticket) {
   const run = yield* loadGuided(input).pipe(Effect.catchTag("GuidedBlocked", absentPlan));
   if (!run) {
     return yield* refuse(access, input, "forbidden");
@@ -1254,11 +1328,27 @@ const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, t
     return yield* refuse(access, input, "mismatch");
   }
 
-  const { scope, event, reason } = yield* disclosure(
+  const grant = yield* disclosure(run, actionOf(input), access.bindAuthority(input));
+
+  return {
     run,
-    actionOf(input),
-    access.bindAuthority(input),
-  );
+    ...grant,
+  };
+});
+
+/** A run whose approval was looked up without a change and without an audit entry. */
+type ExaminedRun = Exclude<
+  Effect.Success<ReturnType<typeof examineRun>>,
+  /** The refusal is already in the audit. */
+  false
+>;
+
+/** Refuse a run that its approval or a grant of the caller does not allow to show. */
+const requireVisible = Effect.fn(function* (
+  access: SessionAccess,
+  input: Command,
+  { run, scope, event, reason }: ExaminedRun,
+) {
   if (reason) {
     return yield* refuse(access, input, reason, scope);
   }
@@ -1279,6 +1369,13 @@ const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, t
     event,
     run,
   };
+});
+
+/** Prove the caller can see the original operation before exposing either replay or conflict. */
+const visibleRun = Effect.fn(function* (access: SessionAccess, input: Command, ticket?: Ticket) {
+  const examined = yield* examineRun(access, input, ticket);
+
+  return examined && (yield* requireVisible(access, input, examined));
 });
 
 /** A journal-only receipt cannot supply a plan for a disclosure check. */
@@ -1879,21 +1976,22 @@ const declined = Effect.fn(function* (access: SessionAccess, input: Command, err
   return deniedReceipt(error.ticket);
 });
 
+/** Name a judged record by its version and by the digest of its bytes. */
+function contentOf({ source, digest }: JudgedSource): AcceptedContent {
+  return {
+    contentVersion: source.contentVersion,
+    sourceDigest: digest,
+  };
+}
+
 /** Name the record that an approval accepts. Every other command accepts none. */
-function acceptedContent(input: Command, { judged }: Prepared): AcceptedContent | null {
+function acceptedContent(input: Command, { judged }: Prepared) {
   if (actionOf(input) !== "approve") {
     return null;
   }
 
   // A run without an issue has nothing to judge.
-  if (!judged) {
-    return null;
-  }
-
-  return {
-    contentVersion: judged.source.contentVersion,
-    sourceDigest: judged.digest,
-  };
+  return judged ? contentOf(judged) : null;
 }
 
 /** Project only the cursor needed by a successful receipt, beside the record that it accepts. */
@@ -2052,6 +2150,11 @@ function startedWithoutIssue(stored: Result.Result<unknown, ReadError>) {
   return stored._tag === "Failure" && stored.failure.reason === "Absent";
 }
 
+/** The approval behind a paused run no longer allows to resume it. */
+function losesApproval({ action }: IssueAction, { reason }: ExaminedRun) {
+  return action === "resume" && reason !== undefined;
+}
+
 /** Check the issue of a run before a decision relies on it. A run without one asks nobody. */
 const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
   const stored = yield* Effect.result(loadRunSource(input));
@@ -2066,8 +2169,20 @@ const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAc
     return nothingPrepared;
   }
 
+  const examined = yield* examineRun(access, input, outcome?.ticket);
+  if (!examined) {
+    return false;
+  }
+
+  // Only the transaction can revoke the approval, so that a returning role does not revive it. If
+  // the role is back by then, the step fails there, because nobody judged the issue.
+  const isRevocation = !outcome && losesApproval(input, examined);
+  if (isRevocation) {
+    return nothingPrepared;
+  }
+
   // Only a caller who may decide on the run learns anything about its issue.
-  const visible = yield* visibleRun(access, input, outcome?.ticket);
+  const visible = yield* requireVisible(access, input, examined);
   if (!visible) {
     return false;
   }
@@ -2153,20 +2268,27 @@ const settle = Effect.fn(function* (access: SessionAccess, input: Command) {
 /** A settled command with the issue that its release has to confirm. */
 type SettledCommand = NonNullable<Effect.Success<ReturnType<typeof settle>>>;
 
-/** Release a new start or a repeated command only while the caller may still read its issue. */
+/** Find the issue behind a receipt. A conflict shows nothing of an issue, so it asks no host. */
+function receiptIssue({ outcome, stored }: SettledCommand) {
+  return "conflict" in outcome ? undefined : stored;
+}
+
+/** Release the receipt of a start or a repeated command only while its issue may be read. */
 const mayDisclose = Effect.fn(function* (
   access: SessionAccess,
   input: Command,
-  { outcome, stored }: SettledCommand,
+  settled: SettledCommand,
 ) {
+  const issue = receiptIssue(settled);
+
   // The access may have ended while the transaction or the cleanup was waiting.
-  const confirmed = stored === undefined || (yield* confirmSource(access, input, stored));
+  const confirmed = issue === undefined || (yield* confirmSource(access, input, issue));
   if (!confirmed) {
     return false;
   }
 
   // Waiting for the issue host may have outlasted every other grant, so they are asked last.
-  return yield* mayRelease(access, input, outcome);
+  return yield* mayRelease(access, input, settled.outcome);
 });
 
 /** Only cancellation receipts require reconciliation with the external runtime. */
@@ -2381,12 +2503,12 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
   function readPlan(key: Key) {
     const load = loadPlan(session, key);
 
-    const query: Query = {
+    const query: ExecutionQuery = {
       operation: "plan",
       input: key,
     };
 
-    /** Hold the plan back until the access to its issue is known after the audit. */
+    /** Hold the plan back until the audit is written and its issue may be shown or not. */
     function release(loaded: LoadedPlan) {
       return releasePlan(access, query, loaded);
     }
@@ -2436,12 +2558,12 @@ function handlers(sql: SqlClient.SqlClient, session: ClientSession) {
   function runSource(key: Key) {
     const load = loadSource(access, key);
 
-    const query: Query = {
+    const query: ExecutionQuery = {
       operation: "runSource",
       input: key,
     };
 
-    /** Hold the source back until its access is confirmed after the audit. */
+    /** Hold the source back until its access and its record are confirmed after the audit. */
     function release(loaded: LoadedSource) {
       return releaseSource(access, query, loaded);
     }

@@ -1,6 +1,6 @@
 import { Context, type Effect, Schema as S, type Stream } from "effect";
 import { Binding } from "../core/binding.ts";
-import { DecisionState, Reply, Shown } from "../core/decision.ts";
+import { DecisionState, isStorable, Reply, Shown } from "../core/decision.ts";
 import { Key, LaunchInput, Progress, Ticket } from "../core/guided.ts";
 import { HostState } from "../core/host-operation.ts";
 import { Delivery, InputReferences, InputType, ManifestEntry } from "../core/input.ts";
@@ -567,8 +567,15 @@ export const SourceRemoval = S.Struct({
   /** Identify the request. A repeated request with the same reason returns the first receipt. */
   requestId,
 
-  /** Say why the text is removed, in 1 to 500 characters that are not all blank. */
-  reason: S.String.check(S.isPattern(/\S/u), S.isMaxLength(maxReasonLength)),
+  /**
+   * Say why the text is removed, in 1 to 500 characters that are not all blank. A text that the
+   * database cannot store unchanged is refused, because a repeat could never match it.
+   */
+  reason: S.String.check(
+    S.isPattern(/\S/u),
+    S.isMaxLength(maxReasonLength),
+    S.makeFilter(isStorable),
+  ),
 });
 
 /** Receive the record of a removal. The link between the run and its issue stays. */

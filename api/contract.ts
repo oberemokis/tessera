@@ -217,9 +217,9 @@ const operations = HttpApiGroup.make("operations").add(
     payload: SourceRemoval,
     /** Return the record of the removal, including for a repeated request. */
     success: SourceRemovalReceipt,
-    /** Distinguish another request after the removal from a refused body. */
+    /** Distinguish a request that contradicts an earlier removal from a refused body. */
     error: [
-      /** Report a text that another request already removed with HTTP 409. */
+      /** Report a text that another request removed, or a used request ID, with HTTP 409. */
       Conflict.pipe(HttpApiSchema.status(409)),
       /** Report a refused body like every other endpoint with one. */
       ...bodyErrors,

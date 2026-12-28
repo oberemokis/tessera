@@ -1498,10 +1498,8 @@ const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Wor
 });
 
 /**
- * Admit the handoff, and ask the current policy when that fails. The failure ends the step before
- * its own policy check. A withdrawal that nobody saved by then would be forgotten as soon as the
- * authority returns, and the old approval would count again. An error of the policy check replaces
- * the first one.
+ * Admit the handoff, and ask the current policy when that fails. An error of the policy check
+ * replaces the first one.
  */
 const admitHandoffUnderPolicy = Effect.fn(function* (
   host: GuidedHost,
@@ -1513,6 +1511,8 @@ const admitHandoffUnderPolicy = Effect.fn(function* (
     return currentPolicy(host, run);
   }
 
+  // The failure ends the step before its own policy check. A withdrawal that nobody saved by then
+  // would be forgotten as soon as the authority returns, and the old approval would count again.
   yield* admitHandoff(host, run, grant).pipe(Effect.tapError(saveWithdrawal));
 });
 

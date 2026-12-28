@@ -139,11 +139,12 @@ Repeat the removals before anybody reads a captured issue in the copy:
    [removeRunSource](postgres-source-removal.ts) from trusted code with the same actor,
    request ID and reason. The function does not check the hold or a grant, so verify first
    that the connection leads to the copy. A removal that the copy already holds returns its
-   receipt and changes nothing.
+   receipt and changes only the audit. Each audit row names the original actor and not the
+   operator, so note in the private inventory who repeated the removals.
 4. If a call fails with the reason `Absent`, look for the run in the copy. A run that is
    newer than the backup has no text there. Investigate every other failure.
-5. Run the query on the copy and compare the rows. Only `removed_at` may differ, because it
-   holds the time of the repeat.
+5. Run the query on the copy and compare the rows. Apart from the runs of step 4, which are
+   missing, only `removed_at` may differ, because it holds the time of the repeat.
 
 The archive itself still holds the text. Delete it as soon as a newer verified backup
 replaces it.

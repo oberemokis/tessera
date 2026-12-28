@@ -18,7 +18,7 @@ import {
 } from "./migrations.ts";
 import { sha256 } from "../digest.ts";
 import { savedIssue } from "../memory/repository-issue-fixture.ts";
-import { recordRunSource } from "./postgres-issues.ts";
+import { insertSourcedExecution } from "./run-source-fixture.ts";
 import { startExecution } from "./postgres.ts";
 import { holdRestore, requireDatabase } from "./restore-hold.ts";
 import { allowTestStart, denyTestStart } from "./start-fixture.ts";
@@ -835,27 +835,11 @@ postgresSuite(
     };
 
     /** Store one execution and the captured issue that it started from. */
-    function* insertSourceExecution(run: string, source: ReturnType<typeof savedIssue>) {
-      const sql = yield* SqlClient.SqlClient;
-
-      const projectId = start.projectId;
-
-      const runId = `RUN-${run}`;
-
-      const executionId = `EXEC-${run}`;
-
-      yield* sql`insert into tessera_runs values(${projectId},${runId},1)`;
-
-      yield* sql`insert into tessera_executions
-        values(${projectId},${runId},${executionId},'running')`;
-
-      yield* recordRunSource({
-        projectId,
-        runId,
-        executionId,
+    function insertSourceExecution(run: string, source: ReturnType<typeof savedIssue>) {
+      return insertSourcedExecution({
+        projectId: start.projectId,
         actorId: start.actorId,
-        requestId: `REQUEST-${run}`,
-        profile: "default",
+        run,
         source,
       });
     }
@@ -894,7 +878,7 @@ postgresSuite(
           ["c", shorter],
           ["d", captured],
         ] as const) {
-          await database().runPromise(Effect.fn(insertSourceExecution)(run, source));
+          await database().runPromise(insertSourceExecution(run, source));
         }
 
         const version = captured.contentVersion;

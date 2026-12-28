@@ -1,8 +1,9 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Effect, Result, Schema as S, type Scope } from "effect";
+import { Deferred, Effect, Fiber, Result, Schema as S, type Scope } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
+import { bearer } from "./api/local-fixture.ts";
 import { Control, Decision, SourceRemoval, Start } from "./api/operations.ts";
 import { legacyAdapter } from "./core/binding.ts";
 import type { Key, Ticket } from "./core/guided.ts";
@@ -22,6 +23,7 @@ import {
   sessionGrant,
   setup,
   start,
+  waitForQuery,
 } from "./local-api-fixture.ts";
 import type { ClientSession } from "./local-api.ts";
 import {
@@ -1035,7 +1037,10 @@ const replacedTitle = "Another stored title";
 
 /** Put another text into the title statement and keep every other statement. */
 function retitled(statement: SavedIssue["statements"][number]) {
-  return statement.part === "summary"
+  // The statement that summarizes the issue quotes its title.
+  const isTitle = statement.part === "summary";
+
+  return isTitle
     ? {
         ...statement,
         quote: replacedTitle,
@@ -1094,7 +1099,7 @@ function replacingAfterRecheck(
   const { guided } = session;
 
   /** Open the original source and replace the row after each of its comparisons. */
-  const issues: ClientSession["guided"]["issues"] = (caller) => {
+  function issues(caller: SourceCaller) {
     const source = connectedSource(guided, caller);
 
     /** Compare through the original source, then replace the stored row. */
@@ -1111,7 +1116,7 @@ function replacingAfterRecheck(
       ...source,
       recheck,
     };
-  };
+  }
 
   return {
     ...session,
@@ -1338,7 +1343,7 @@ function withdrawingTask(session: ClientSession, taskId: string) {
   }
 
   /** Open the original source and count each of its access checks. */
-  const issues: ClientSession["guided"]["issues"] = (caller) => {
+  function issues(caller: SourceCaller) {
     const source = connectedSource(guided, caller);
 
     /** Check through the original source, then count the check. */
@@ -1350,7 +1355,7 @@ function withdrawingTask(session: ClientSession, taskId: string) {
       ...source,
       confirm,
     };
-  };
+  }
 
   /** Tell a question about the task after its grant ended. */
   function refusesTask(asked: string) {
@@ -1609,7 +1614,7 @@ function movingTarget(session: ClientSession) {
   }
 
   /** Open the original source and change one of its answers. */
-  const issues: ClientSession["guided"]["issues"] = (caller) => {
+  function issues(caller: SourceCaller) {
     const source = connectedSource(guided, caller);
 
     /** Locate through the original source. */
@@ -1621,7 +1626,7 @@ function movingTarget(session: ClientSession) {
       ...source,
       locate,
     };
-  };
+  }
 
   /** Change the second answer that follows. */
   function arm() {
@@ -1699,7 +1704,7 @@ const removalRows = Effect.fn(
     const sql = yield* SqlClient.SqlClient;
 
     return yield* sql`select to_jsonb(entry) as entry from tessera_audit entry
-      where action = 'removeSource' and result = ${result} order by entry.id`;
+      where action = 'write.removeSource' and result = ${result} order by entry.id`;
   },
 );
 
@@ -1714,7 +1719,7 @@ function* auditRows() {
 const refusedRemoval = {
   entry: {
     actor_id: start.actorId,
-    action: "removeSource",
+    action: "write.removeSource",
     policy: "redacted",
     event: "write",
     result: "denied",
@@ -1722,18 +1727,586 @@ const refusedRemoval = {
   },
 };
 
-/** Name the one row of the accepted removal of the first run. */
-const acceptedRemoval = [
-  {
+/** Name what a permitted removal request did. */
+type RemovalEvent =
+  /** The request removed the text. */
+  | "write"
+  /** The request repeated an earlier removal. */
+  | "replay"
+  /** Another removal or another run holds the text or the key. */
+  | "conflict"
+  /** The run does not exist or has no captured text. */
+  | "absent";
+
+/** Name the one row of a permitted removal request. */
+function allowedRemoval({ runId, executionId }: Key, requestId: string, event: RemovalEvent) {
+  return {
     entry: {
+      request_id: requestId,
       actor_id: start.actorId,
-      action: "removeSource",
-      target: `${start.runId}:${start.executionId}`,
+      action: "write.removeSource",
+      target: `${runId}:${executionId}`,
       policy: "client-v1",
-      event: "write",
+      event,
       result: "allowed",
       reason: "allow",
     },
+  };
+}
+
+/** Name the event of one audit row and nothing else. */
+function removalWithEvent(event: RemovalEvent) {
+  return {
+    entry: {
+      event,
+    },
+  };
+}
+
+/** A session whose grant on a removal a test can end. */
+type Revocable = {
+  /** Answer until the grant ends. */
+  readonly session: ClientSession;
+
+  /** End the grant. */
+  readonly end: () => void;
+};
+
+/** Copy the session so that its own grant can end. */
+function endingGrant(session: ClientSession): Revocable {
+  const grant = sessionGrant();
+
+  return {
+    session: {
+      ...session,
+      allow: grant.allow,
+    },
+    end: grant.revoke,
+  };
+}
+
+/** Copy the session so that its guided host can hide the first execution. */
+function hidingFirst(session: ClientSession): Revocable {
+  const hider = hidingSession(session, firstExecution.executionId);
+
+  /** Hide the execution from now on. */
+  function end() {
+    hider.setHidden(true);
+  }
+
+  return {
+    session: hider.session,
+    end,
+  };
+}
+
+const lateLosses = [
+  {
+    loss: "the removal grant ends",
+    open: endingGrant,
+  },
+  {
+    loss: "the execution is hidden",
+    open: hidingFirst,
+  },
+];
+
+/** Describe one answer to a removal request whose grant ends before its release. */
+type LateAnswer = {
+  /** Name the answer. */
+  readonly answer: string;
+
+  /** List the removals that come first. */
+  readonly earlier: readonly (typeof SourceRemoval.Type)[];
+
+  /** Supply the request whose answer is lost. */
+  readonly payload: typeof SourceRemoval.Type;
+
+  /** List the events of the permitted requests, the repeated one included. */
+  readonly events: readonly RemovalEvent[];
+
+  /** Expect this outcome when the request is repeated with the grant. */
+  readonly later: object;
+
+  /** Expect this outcome of reading the first source. */
+  readonly source: object;
+};
+
+/** The outcome of a request that succeeds. */
+const succeeded = {
+  _tag: "Success",
+};
+
+/** Name the outcome of a request that is refused under one public tag. */
+function failedWith(tag: string) {
+  return {
+    _tag: "Failure",
+    failure: {
+      _tag: tag,
+    },
+  };
+}
+
+const lateAnswers: LateAnswer[] = [
+  {
+    answer: "a receipt",
+    earlier: [],
+    payload: removalOf(executionOf(start), "REQUEST-removal"),
+    events: ["write", "replay"],
+    later: succeeded,
+    source: failedWith("NotFound"),
+  },
+  {
+    answer: "a conflict",
+    earlier: [removalOf(executionOf(start), "REQUEST-earlier")],
+    payload: removalOf(executionOf(start), "REQUEST-removal"),
+    events: ["write", "conflict", "conflict"],
+    later: failedWith("Conflict"),
+    source: failedWith("NotFound"),
+  },
+  {
+    answer: "a missing run",
+    earlier: [],
+    payload: removalOf(executionOf(unknownStart), "REQUEST-removal"),
+    events: ["absent", "absent"],
+    later: failedWith("NotFound"),
+    source: succeeded,
+  },
+];
+
+/** Let the commit of a permitted removal wait for a lock that a test can hold. */
+function* holdRemovalCommits() {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`create function hold_removal() returns trigger language plpgsql as
+    'begin perform pg_advisory_xact_lock(4711); return null; end'`;
+
+  // A deferred trigger runs at the commit, after every check inside the transaction.
+  yield* sql`create constraint trigger hold_removal after insert on tessera_audit
+    deferrable initially deferred for each row
+    when (new.action like '%removeSource' and new.result = 'allowed')
+    execute function hold_removal()`;
+}
+
+/** Change state while the commit of a removal waits, then let the request finish. */
+const changeBeforeCommit = Effect.fn(
+  /** Hold the lock that the trigger of the removal asks for. */
+  function* holdCommit<A, E, R>(request: Effect.Effect<A, E, R>, change: Effect.Effect<void>) {
+    const sql = yield* SqlClient.SqlClient;
+
+    /** Apply the change once the request waits to commit. */
+    function* whileHeld() {
+      yield* sql`select pg_advisory_xact_lock(4711)`;
+
+      const pending = yield* Effect.forkScoped(request);
+
+      yield* waitForQuery("blocked");
+
+      yield* change;
+
+      return pending;
+    }
+
+    // Joining inside the transaction would wait on the lock held by this very client.
+    const pending = yield* sql.withTransaction(Effect.gen(whileHeld));
+
+    return yield* Fiber.join(pending);
+  },
+);
+
+const unstorableReasons = [
+  {
+    flaw: "a NUL character",
+    reason: "The issue held\u0000 a secret.",
+  },
+  {
+    flaw: "a cut emoji",
+    reason: "The issue held a secret \ud83e",
+  },
+];
+
+/** Name the address and the credential of one local listener. */
+type Listener = Effect.Success<ReturnType<typeof listen>>["server"];
+
+/** Post a removal as raw JSON, so that no schema of a client checks it first. */
+async function rawRemoval(server: Listener, body: object) {
+  const response = await fetch(`${server.origin}/v1/source-removals`, {
+    method: "POST",
+    headers: {
+      authorization: bearer(server),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  return response.status;
+}
+
+/** Copy the session so that a test can hold the next answer about the access to a stored issue. */
+const holdingConfirm = Effect.fn(
+  /** Stop one answer of the issue host until the test releases it. */
+  function* holdAnswer(session: ClientSession) {
+    const { guided } = session;
+
+    const asked = yield* Deferred.make<void>();
+
+    const released = yield* Deferred.make<void>();
+
+    let armed = false;
+
+    /** Keep only the chosen answer back. */
+    function pause() {
+      if (!armed) {
+        return Effect.void;
+      }
+
+      armed = false;
+
+      return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(released)));
+    }
+
+    /** Open the original source and delay one of its answers. */
+    function issues(caller: SourceCaller) {
+      const source = connectedSource(guided, caller);
+
+      /** Check through the original source, then wait if the test asked for it. */
+      function confirm(saved: unknown) {
+        return source.confirm(saved).pipe(Effect.tap(Effect.suspend(pause)));
+      }
+
+      return {
+        ...source,
+        confirm,
+      };
+    }
+
+    /** Hold the answer that comes next. */
+    function arm() {
+      armed = true;
+    }
+
+    return {
+      session: {
+        ...session,
+        guided: {
+          ...guided,
+          issues,
+        },
+      },
+      arm,
+      asked: Deferred.await(asked),
+      release: Deferred.succeed(released, undefined),
+    };
+  },
+);
+
+/** Name the controls of one held answer. */
+type HeldAnswer = Effect.Success<ReturnType<typeof holdingConfirm>>;
+
+/** Change state while the host's answer to one request is held, then release the answer. */
+const changeDuringConfirmation = Effect.fn(
+  /** Keep the request running beside the change. */
+  function* holdRequest<A, E, R, F, Q>(
+    held: HeldAnswer,
+    request: Effect.Effect<A, E, R>,
+    change: Effect.Effect<unknown, F, Q>,
+  ) {
+    held.arm();
+
+    const pending = yield* Effect.forkScoped(Effect.result(request));
+
+    yield* held.asked;
+
+    yield* change;
+
+    yield* held.release;
+
+    return yield* Fiber.join(pending);
+  },
+);
+
+/** Name the operations of one listener. */
+type Api = Effect.Success<ReturnType<typeof listen>>;
+
+/** Describe one change of a stored source while the host confirms the access to it. */
+type StoredChange = {
+  /** Name what happens to the stored record. */
+  readonly change: string;
+
+  /** Change the record of the first run. */
+  readonly apply: (api: Api) => Effect.Effect<unknown, unknown, SqlClient.SqlClient>;
+
+  /** Expect this refusal of the source. */
+  readonly refusal: string;
+};
+
+const storedChanges: StoredChange[] = [
+  {
+    change: "the text is removed",
+    /** Remove the text of the first run. */
+    apply(api) {
+      return api.removeSource({
+        payload: removalOf(executionOf(start), "REQUEST-removal"),
+      });
+    },
+    refusal: "NotFound",
+  },
+  {
+    change: "the record is replaced",
+    /** Put another record in the place of the loaded one. */
+    apply() {
+      return replaceStoredIssue(firstExecution, underSameVersion);
+    },
+    refusal: "ServiceUnavailable",
+  },
+];
+
+/** Copy the session so that the repository falls silent right after a capture. */
+function silencedAfterCapture(session: ClientSession, servers: IssueServers, host: HostName) {
+  const { guided } = session;
+
+  let armed = false;
+
+  /** Silence the repository once, if the test asked for it. */
+  function silence() {
+    if (armed) {
+      armed = false;
+
+      silenceRepository(servers, host);
+    }
+  }
+
+  /** Open the original source and silence its host after a capture. */
+  function issues(caller: SourceCaller) {
+    const source = connectedSource(guided, caller);
+
+    /** Capture through the original source, then silence the repository. */
+    function capture(reference: string) {
+      return source.capture(reference).pipe(Effect.tap(Effect.sync(silence)));
+    }
+
+    return {
+      ...source,
+      capture,
+    };
+  }
+
+  /** Silence the repository after the capture that comes next. */
+  function arm() {
+    armed = true;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        issues,
+      },
+    },
+    arm,
+  };
+}
+
+/** Name the run of the first start again, under another request and execution. */
+const staleStart = S.decodeUnknownSync(Start)({
+  ...start,
+  requestId: "REQUEST-stale",
+  executionId: "EXEC-stale",
+});
+
+/** Copy the session so that one change lands right after the next comparison of a stored issue. */
+function changingAfterRecheck(session: ClientSession) {
+  const { guided } = session;
+
+  let pending: Effect.Effect<unknown> = Effect.void;
+
+  /** Hand out the waiting change once. */
+  function land() {
+    const change = pending;
+
+    pending = Effect.void;
+
+    return change;
+  }
+
+  /** Open the original source and apply the change after its comparison. */
+  function issues(caller: SourceCaller) {
+    const source = connectedSource(guided, caller);
+
+    /** Compare through the original source, then let the waiting change land. */
+    function recheck(saved: unknown) {
+      return source.recheck(saved).pipe(Effect.tap(Effect.suspend(land)));
+    }
+
+    return {
+      ...source,
+      recheck,
+    };
+  }
+
+  /** Apply this change after the next comparison. */
+  function arm(change: Effect.Effect<unknown>) {
+    pending = change;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        issues,
+      },
+    },
+    arm,
+  };
+}
+
+/** Require one answer and one anonymous audit row for every removal without the grant. */
+const refuseUngrantedRemovals = Effect.fn(
+  /** Ask about a stored text, an unknown run and a run without an issue. */
+  function* removeThreeRuns(barred: Api) {
+    const known = yield* Effect.result(
+      barred.removeSource({
+        payload: removalOf(executionOf(start), "REQUEST-known"),
+      }),
+    );
+
+    const unknown = yield* Effect.result(
+      barred.removeSource({
+        payload: removalOf(executionOf(unknownStart), "REQUEST-unknown-removal"),
+      }),
+    );
+
+    const plain = yield* Effect.result(
+      barred.removeSource({
+        payload: removalOf(executionOf(plainStart), "REQUEST-plain-removal"),
+      }),
+    );
+
+    expectRefused(known, "Forbidden");
+
+    expectEqual(unknown, known);
+
+    expectEqual(plain, known);
+
+    const refusals = yield* removalRows("denied");
+
+    expectFields(refusals, [refusedRemoval, refusedRemoval, refusedRemoval]);
+
+    expectWithout(refusals, [
+      start.runId,
+      start.executionId,
+      unknownStart.runId,
+      unknownStart.executionId,
+      plainStart.runId,
+      plainStart.executionId,
+      "REQUEST-known",
+      "REQUEST-unknown-removal",
+      "REQUEST-plain-removal",
+    ]);
+  },
+);
+
+/** Require that a granted removal reports a run without a captured text as missing. */
+const refuseAbsentRemovals = Effect.fn(
+  /** Ask about the unknown run, then about the run without an issue. */
+  function* removeAbsentTexts(api: Api) {
+    for (const absent of [unknownStart, plainStart]) {
+      yield* refused(
+        api.removeSource({
+          payload: removalOf(executionOf(absent), `REQUEST-absent-${absent.runId}`),
+        }),
+        "NotFound",
+      );
+    }
+  },
+);
+
+/** Remove the captured text of each of these starts. */
+const removeTextsOf = Effect.fn(
+  /** Remove one after another, each under a key of its own. */
+  function* removeEach(api: Api, starts: readonly (typeof Start.Type)[]) {
+    for (const removedStart of starts) {
+      yield* api.removeSource({
+        payload: removalOf(executionOf(removedStart), `REQUEST-removal-${removedStart.runId}`),
+      });
+    }
+  },
+);
+
+/** Require that every command that needs a removed text is refused, and keep the answers. */
+const refuseCommandsWithoutText = Effect.fn(
+  /** Approve, resume, repeat the start and hand work to the agent. */
+  function* sendBlocked<A, E, R>(
+    { api, lead, session, runtime, waiting, paused, ready }: FourRuns,
+    repeatedStart: Effect.Effect<A, E, R>,
+  ) {
+    const approval = yield* Effect.result(
+      lead.decide({
+        payload: answer(waiting, "approve"),
+      }),
+    );
+
+    expectRefused(approval, "ServiceUnavailable");
+
+    const resumption = yield* Effect.result(
+      api.control({
+        payload: control(paused, "resume"),
+      }),
+    );
+
+    expectRefused(resumption, "ServiceUnavailable");
+
+    const replay = yield* Effect.result(repeatedStart);
+
+    expectRefused(replay, "ServiceUnavailable");
+
+    const handoff = yield* Effect.result(stepGuided(session.guided, ready));
+
+    expectBlocked(handoff, "Uncertain");
+
+    expectEqual(runtime.sessions(), 0);
+
+    return [approval, resumption, replay, handoff];
+  },
+);
+
+/** Name the world in which four runs wait for the removal of their texts. */
+type FourRuns = Effect.Success<ReturnType<typeof prepareFourRuns>>;
+
+/** Describe one change that lands between the judgement of an approval and its lock. */
+type RacingChange = {
+  /** Name what happens to the stored record. */
+  readonly change: string;
+
+  /** Change the record of the first run. */
+  readonly apply: (api: Api, sql: SqlClient.SqlClient) => Effect.Effect<unknown, unknown, never>;
+
+  /** Expect this outcome of the same approval afterwards. */
+  readonly later: object;
+};
+
+const racingChanges: RacingChange[] = [
+  {
+    change: "another record takes its place",
+    /** Put another record under the same version label. */
+    apply(_api, sql) {
+      return replaceStoredIssue(firstExecution, underSameVersion).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+    },
+    later: succeeded,
+  },
+  {
+    change: "its text is removed",
+    /** Remove the text through another listener. */
+    apply(api) {
+      return api.removeSource({
+        payload: removalOf(executionOf(start), "REQUEST-removal"),
+      });
+    },
+    later: failedWith("ServiceUnavailable"),
   },
 ];
 
@@ -1741,6 +2314,14 @@ const acceptedRemoval = [
 function pauseUnder(ticket: Ticket, requestId: string) {
   return S.decodeUnknownSync(Control)({
     ...control(ticket, "pause"),
+    requestId,
+  });
+}
+
+/** Resume a run under a request key of its own, so that several runs can be resumed. */
+function resumeUnder(ticket: Ticket, requestId: string) {
+  return S.decodeUnknownSync(Control)({
+    ...control(ticket, "resume"),
     requestId,
   });
 }
@@ -3011,6 +3592,139 @@ postgresSuite(
               expectRefused(plainAgain, "Forbidden");
 
               expectEqual(issueAgain, plainAgain);
+
+              const third = yield* startFromSample(world, thirdStart);
+
+              const renewed = yield* lead.decide({
+                payload: approvalUnder(third, "REQUEST-answer-third"),
+              });
+
+              yield* stepGuided(session.guided, renewed.ticket);
+
+              expectEqual(yield* phaseOf(session, renewed.ticket), "open");
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "keep a withdrawal that a resumption of %s meets, as without an issue",
+      /** The restored role does not revive the approval of a paused run. */
+      function guardResumedWithdrawal(host) {
+        return run(
+          Effect.gen(
+            /** Withdraw and restore around one resumption of a plain run and of an issue run. */
+            function* withdrawDuringPause() {
+              const { api, lead, session, first } = yield* approveTwoRuns(host);
+
+              const plain = yield* api.start({
+                payload: plainStart,
+              });
+
+              const other = yield* lead.decide({
+                payload: approvalUnder(plain.ticket, "REQUEST-answer-plain"),
+              });
+
+              const plainPaused = yield* api.control({
+                payload: pauseUnder(other.ticket, "REQUEST-pause-plain"),
+              });
+
+              const issuePaused = yield* api.control({
+                payload: pauseUnder(first, "REQUEST-pause-issue"),
+              });
+
+              const withdraw = withdrawableApprover(session);
+
+              withdraw(true);
+
+              yield* refused(
+                api.control({
+                  payload: resumeUnder(plainPaused.ticket, "REQUEST-resume-plain"),
+                }),
+                "Forbidden",
+              );
+
+              yield* refused(
+                api.control({
+                  payload: resumeUnder(issuePaused.ticket, "REQUEST-resume-issue"),
+                }),
+                "Forbidden",
+              );
+
+              withdraw(false);
+
+              const expected = yield* Effect.result(
+                api.control({
+                  payload: resumeUnder(plainPaused.ticket, "REQUEST-resume-plain-again"),
+                }),
+              );
+
+              const observed = yield* Effect.result(
+                api.control({
+                  payload: resumeUnder(issuePaused.ticket, "REQUEST-resume-issue-again"),
+                }),
+              );
+
+              expectRefused(expected, "Forbidden");
+
+              expectEqual(observed, expected);
+
+              const plainDenials = yield* auditedDenials("REQUEST-resume-plain");
+
+              expectSome(plainDenials.length);
+
+              expectEqual(yield* auditedDenials("REQUEST-resume-issue"), plainDenials);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
+      "keep a withdrawal met while access to the issue of %s is gone too",
+      /** Both return, and the approval stays withdrawn as for a run without an issue. */
+      function guardJointWithdrawal(host) {
+        return run(
+          Effect.gen(
+            /** Lose access and authority together, step once and restore both. */
+            function* withdrawBoth() {
+              const world = yield* approveTwoRuns(host);
+
+              const { api, lead, session, issues, first } = world;
+
+              const plain = yield* api.start({
+                payload: plainStart,
+              });
+
+              const other = yield* lead.decide({
+                payload: approvalUnder(plain.ticket, "REQUEST-answer-plain"),
+              });
+
+              const withdraw = withdrawableApprover(session);
+
+              issues.permit(false);
+
+              withdraw(true);
+
+              expectFields(
+                yield* outcomeOf(stepGuided(session.guided, other.ticket)),
+                guidedRefusal,
+              );
+
+              yield* blocked(stepGuided(session.guided, first), "Denied");
+
+              withdraw(false);
+
+              issues.permit(true);
+
+              const expected = yield* outcomeOf(stepGuided(session.guided, other.ticket));
+
+              const observed = yield* outcomeOf(stepGuided(session.guided, first));
+
+              expectFields(expected, guidedRefusal);
+
+              expectEqual(observed, expected);
 
               const third = yield* startFromSample(world, thirdStart);
 
@@ -4897,42 +5611,7 @@ postgresSuite(
                 params: firstExecution,
               });
 
-              const known = yield* Effect.result(
-                barred.removeSource({
-                  payload: removalOf(firstExecution, "REQUEST-known"),
-                }),
-              );
-
-              const unknown = yield* Effect.result(
-                barred.removeSource({
-                  payload: removalOf(executionOf(unknownStart), "REQUEST-unknown-removal"),
-                }),
-              );
-
-              const plain = yield* Effect.result(
-                barred.removeSource({
-                  payload: removalOf(executionOf(plainStart), "REQUEST-plain-removal"),
-                }),
-              );
-
-              expectRefused(known, "Forbidden");
-
-              expectEqual(unknown, known);
-
-              expectEqual(plain, known);
-
-              const refusals = yield* removalRows("denied");
-
-              expectFields(refusals, [refusedRemoval, refusedRemoval, refusedRemoval]);
-
-              expectWithout(refusals, [
-                start.runId,
-                start.executionId,
-                unknownStart.runId,
-                unknownStart.executionId,
-                plainStart.runId,
-                plainStart.executionId,
-              ]);
+              yield* refuseUngrantedRemovals(barred);
 
               hider.setHidden(true);
 
@@ -4950,14 +5629,7 @@ postgresSuite(
                 shown,
               );
 
-              for (const absent of [unknownStart, plainStart]) {
-                yield* refused(
-                  api.removeSource({
-                    payload: removalOf(executionOf(absent), `REQUEST-absent-${absent.runId}`),
-                  }),
-                  "NotFound",
-                );
-              }
+              yield* refuseAbsentRemovals(api);
 
               const removed = yield* api.removeSource({
                 payload: removalOf(firstExecution, "REQUEST-removal"),
@@ -4976,7 +5648,19 @@ postgresSuite(
                 "NotFound",
               );
 
-              expectFields(yield* removalRows("allowed"), acceptedRemoval);
+              expectFields(yield* removalRows("allowed"), [
+                allowedRemoval(
+                  executionOf(unknownStart),
+                  `REQUEST-absent-${unknownStart.runId}`,
+                  "absent",
+                ),
+                allowedRemoval(
+                  executionOf(plainStart),
+                  `REQUEST-absent-${plainStart.runId}`,
+                  "absent",
+                ),
+                allowedRemoval(firstExecution, "REQUEST-removal", "write"),
+              ]);
 
               expectWithout(yield* Effect.gen(auditRows), [removalReason]);
             },
@@ -4986,23 +5670,90 @@ postgresSuite(
     );
 
     test(
-      "remove nothing when the removal grant ends while its audit row is written",
-      /** The same request removes the text for a session that still holds the grant. */
-      function guardLateRemoval() {
+      "record the repeat and the conflict of a removal without its reason",
+      /** A key that removed one text conflicts on another run, whose text stays. */
+      function auditRepeatedRemoval() {
         return run(
           Effect.gen(
-            /** End the grant during the audit, then repeat the request with a grant. */
-            function* loseDuringRemoval() {
+            /** Remove, repeat, ask anew and reuse the key for a second run. */
+            function* repeatAndConflict() {
               const { session, issues } = yield* openIssueSession("github");
-
-              const grant = sessionGrant();
 
               const api = yield* listen(session);
 
-              const losing = yield* listen({
-                ...session,
-                allow: grant.allow,
+              for (const command of [start, secondStart]) {
+                yield* api.start({
+                  payload: {
+                    ...command,
+                    issue: issues.reference,
+                  },
+                });
+              }
+
+              const secondSource = api.runSource({
+                params: executionOf(secondStart),
               });
+
+              const shown = yield* secondSource;
+
+              const payload = removalOf(firstExecution, "REQUEST-removal");
+
+              const receipt = yield* api.removeSource({
+                payload,
+              });
+
+              expectEqual(
+                yield* api.removeSource({
+                  payload,
+                }),
+                receipt,
+              );
+
+              yield* refused(
+                api.removeSource({
+                  payload: removalOf(firstExecution, "REQUEST-removal-again"),
+                }),
+                "Conflict",
+              );
+
+              yield* refused(
+                api.removeSource({
+                  payload: removalOf(executionOf(secondStart), "REQUEST-removal"),
+                }),
+                "Conflict",
+              );
+
+              expectEqual(yield* secondSource, shown);
+
+              expectFields(yield* removalRows("allowed"), [
+                allowedRemoval(firstExecution, "REQUEST-removal", "write"),
+                allowedRemoval(firstExecution, "REQUEST-removal", "replay"),
+                allowedRemoval(firstExecution, "REQUEST-removal-again", "conflict"),
+                allowedRemoval(executionOf(secondStart), "REQUEST-removal", "conflict"),
+              ]);
+
+              expectWithout(yield* Effect.gen(auditRows), [removalReason]);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(lateLosses)(
+      "remove nothing when $loss while the audit row of a removal is written",
+      /** The refusal is recorded once, and a session with the grant removes the text later. */
+      function guardLateRemoval({ open }) {
+        return run(
+          Effect.gen(
+            /** Lose the grant during the audit, then repeat the request with a grant. */
+            function* loseDuringRemoval() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const reader = open(session);
+
+              const api = yield* listen(session);
+
+              const losing = yield* listen(reader.session);
 
               yield* api.start({
                 payload: {
@@ -5022,7 +5773,7 @@ postgresSuite(
                   losing.removeSource({
                     payload,
                   }),
-                  Effect.sync(grant.revoke),
+                  Effect.sync(reader.end),
                   "tessera_audit",
                 ),
                 "Forbidden",
@@ -5036,6 +5787,12 @@ postgresSuite(
               );
 
               expectEqual(yield* removalRows("allowed"), []);
+
+              const refusals = yield* removalRows("denied");
+
+              expectFields(refusals, [refusedRemoval]);
+
+              expectWithout(refusals, [start.runId, start.executionId, "REQUEST-removal"]);
 
               yield* api.removeSource({
                 payload,
@@ -5053,6 +5810,335 @@ postgresSuite(
       },
     );
 
+    test.each(lateAnswers)(
+      "answer as forbidden when the grant ends before $answer is released",
+      /** What the store committed stays, and the same request is answered with the grant. */
+      function guardLateAnswer({ earlier, payload, events, later, source }) {
+        return run(
+          Effect.gen(
+            /** End the grant while the commit waits, then ask again with a grant. */
+            function* loseDuringCommit() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const grant = sessionGrant();
+
+              const api = yield* listen(session);
+
+              const losing = yield* listen({
+                ...session,
+                allow: grant.allow,
+              });
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              for (const removal of earlier) {
+                yield* api.removeSource({
+                  payload: removal,
+                });
+              }
+
+              yield* Effect.gen(holdRemovalCommits);
+
+              yield* refused(
+                changeBeforeCommit(
+                  losing.removeSource({
+                    payload,
+                  }),
+                  Effect.sync(grant.revoke),
+                ),
+                "Forbidden",
+              );
+
+              const refusals = yield* removalRows("denied");
+
+              expectFields(refusals, [refusedRemoval]);
+
+              expectWithout(refusals, [payload.runId, payload.executionId, payload.requestId]);
+
+              const repeated = yield* Effect.result(
+                api.removeSource({
+                  payload,
+                }),
+              );
+
+              expectFields(repeated, later);
+
+              expectFields(
+                yield* Effect.result(
+                  api.runSource({
+                    params: firstExecution,
+                  }),
+                ),
+                source,
+              );
+
+              expectFields(yield* removalRows("allowed"), events.map(removalWithEvent));
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(unstorableReasons)(
+      "refuse a removal reason with $flaw as invalid input and keep the text",
+      /** The server refuses it, not only the typed client, and stores nothing of it. */
+      function guardRemovalReason({ reason }) {
+        return run(
+          Effect.gen(
+            /** Send the reason as raw JSON, then remove with a reason that can be stored. */
+            function* sendReason() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const payload = removalOf(firstExecution, "REQUEST-removal");
+
+              const status = yield* Effect.promise(
+                /** Post the body past the schema of the typed client. */
+                function postRemoval() {
+                  return rawRemoval(api.server, {
+                    ...payload,
+                    reason,
+                  });
+                },
+              );
+
+              expectEqual(status, 400);
+
+              expectEqual(
+                yield* api.runSource({
+                  params: firstExecution,
+                }),
+                shown,
+              );
+
+              expectEqual(yield* removalRows("allowed"), []);
+
+              const stored = yield* Effect.promise(
+                /** Post the same body with a reason that can be stored. */
+                function postStorable() {
+                  return rawRemoval(api.server, payload);
+                },
+              );
+
+              expectEqual(stored, 200);
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(storedChanges)(
+      "withhold a source when $change while the host confirms its access",
+      /** An unchanged record is released after the same wait. */
+      function guardHeldSource({ apply, refusal }) {
+        return run(
+          Effect.gen(
+            /** Hold the confirmation twice, the second time around the change. */
+            function* changeDuringRead() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const held = yield* holdingConfirm(session);
+
+              const api = yield* listen(held.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const read = api.runSource({
+                params: firstExecution,
+              });
+
+              const unchanged = yield* changeDuringConfirmation(held, read, Effect.void);
+
+              expectFields(unchanged, succeeded);
+
+              const changed = yield* changeDuringConfirmation(held, read, apply(api));
+
+              expectRefused(changed, refusal);
+
+              expectEqual(yield* auditedReads("read.runSource"), refusedAfterAudit("unavailable"));
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(storedChanges)(
+      "withhold the issue of a plan when $change while the host confirms it",
+      /** The rest of the plan is released, and an unchanged record shows its issue. */
+      function guardHeldPlan({ apply }) {
+        return run(
+          Effect.gen(
+            /** Hold the confirmation twice, the second time around the change. */
+            function* changeDuringPlan() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const held = yield* holdingConfirm(session);
+
+              const api = yield* listen(held.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const read = api.plan({
+                params: firstExecution,
+              });
+
+              const unchanged = yield* changeDuringConfirmation(held, read, Effect.void);
+
+              expectFields(unchanged, {
+                success: {
+                  issue: {
+                    ready: true,
+                  },
+                },
+              });
+
+              const changed = yield* changeDuringConfirmation(held, read, apply(api));
+
+              expectFields(changed, {
+                success: {
+                  issue: "withheld",
+                },
+              });
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "answer a version conflict of a new start after the issue host falls silent",
+      /** A start without a conflict needs the host again and is withheld. */
+      function guardConflictingStart() {
+        return run(
+          Effect.gen(
+            /** Start against a taken run, then start a new run, each with a silenced host. */
+            function* startSilenced() {
+              const { servers, session, issues } = yield* openIssueSession("github");
+
+              const reader = silencedAfterCapture(session, servers, "github");
+
+              const api = yield* listen(reader.session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              reader.arm();
+
+              const conflicted = yield* Effect.result(
+                api.start({
+                  payload: {
+                    ...staleStart,
+                    issue: issues.reference,
+                  },
+                }),
+              );
+
+              expectFields(conflicted, {
+                failure: {
+                  _tag: "Conflict",
+                  reason: "version",
+                },
+              });
+
+              answerRepository(servers, "github");
+
+              reader.arm();
+
+              yield* refused(
+                api.start({
+                  payload: {
+                    ...secondStart,
+                    issue: issues.reference,
+                  },
+                }),
+                "ServiceUnavailable",
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(racingChanges)(
+      "store no approval when $change after the judgement and before the lock",
+      /** The refused command leaves its key free, and the run keeps its phase. */
+      function guardRacingApproval({ apply, later }) {
+        return run(
+          Effect.gen(
+            /** Approve while the record changes, then send the same approval again. */
+            function* approveDuringChange() {
+              const world = yield* openDecisions("github");
+
+              const reader = changingAfterRecheck(world.approving);
+
+              const lead = yield* listen(reader.session);
+
+              const ticket = yield* startFromSample(world, start);
+
+              const sql = yield* SqlClient.SqlClient;
+
+              const payload = answer(ticket, "approve");
+
+              const phase = yield* phaseOf(world.session, ticket);
+
+              reader.arm(Effect.orDie(apply(world.api, sql)));
+
+              yield* refused(
+                lead.decide({
+                  payload,
+                }),
+                "ServiceUnavailable",
+              );
+
+              expectEqual(yield* recordedDigest(payload.requestId), []);
+
+              expectEqual(yield* phaseOf(world.session, ticket), phase);
+
+              expectFields(
+                yield* Effect.result(
+                  lead.decide({
+                    payload,
+                  }),
+                ),
+                later,
+              );
+            },
+          ),
+        );
+      },
+    );
+
     test(
       "block every step that relies on removed text and let another run go on",
       /** Plan, status and list stay, and no answer or audit row holds the removed text. */
@@ -5063,7 +6149,7 @@ postgresSuite(
             function* useAfterRemoval() {
               const world = yield* prepareFourRuns();
 
-              const { api, lead, session, issues, runtime, waiting, paused, ready, kept } = world;
+              const { api, lead, session, issues, waiting, paused, ready, kept } = world;
 
               const list = api.issueRuns({
                 params: {
@@ -5100,14 +6186,7 @@ postgresSuite(
               // The receipt of the start is repeated while the text is stored.
               yield* repeatedStart;
 
-              for (const removedStart of [start, secondStart, thirdStart]) {
-                yield* api.removeSource({
-                  payload: removalOf(
-                    executionOf(removedStart),
-                    `REQUEST-removal-${removedStart.runId}`,
-                  ),
-                });
-              }
+              yield* removeTextsOf(api, [start, secondStart, thirdStart]);
 
               yield* refused(
                 api.runSource({
@@ -5135,31 +6214,7 @@ postgresSuite(
 
               expectEqual(runsAfter, runs);
 
-              const approval = yield* Effect.result(
-                lead.decide({
-                  payload: answer(waiting, "approve"),
-                }),
-              );
-
-              expectRefused(approval, "ServiceUnavailable");
-
-              const resumption = yield* Effect.result(
-                api.control({
-                  payload: control(paused, "resume"),
-                }),
-              );
-
-              expectRefused(resumption, "ServiceUnavailable");
-
-              const replay = yield* Effect.result(repeatedStart);
-
-              expectRefused(replay, "ServiceUnavailable");
-
-              const handoff = yield* Effect.result(stepGuided(session.guided, ready));
-
-              expectBlocked(handoff, "Uncertain");
-
-              expectEqual(runtime.sessions(), 0);
+              const blockedAnswers = yield* refuseCommandsWithoutText(world, repeatedStart);
 
               const rejected = yield* lead.decide({
                 payload: S.decodeUnknownSync(Decision)({
@@ -5181,10 +6236,7 @@ postgresSuite(
                   plannedAfter,
                   stateAfter,
                   runsAfter,
-                  approval,
-                  resumption,
-                  replay,
-                  handoff,
+                  ...blockedAnswers,
                   rejected,
                   held,
                   cancelled,

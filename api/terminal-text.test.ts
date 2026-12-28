@@ -64,6 +64,11 @@ const escapedRanges: EscapedRange[] = [
   },
 ];
 
+/** Require the exact printed line. */
+function expectPrinted(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
 test.each(escapedRanges)(
   "escape both ends of $characters",
   /** Surround each end with letters, which stay. */
@@ -72,7 +77,63 @@ test.each(escapedRanges)(
 
     const printed = escapeTerminalText(line);
 
-    expect(printed).toBe(`a${printedFirst}b${printedLast}c${printedFirst}`);
+    expectPrinted(printed, `a${printedFirst}b${printedLast}c${printedFirst}`);
+  },
+);
+
+/** The marks that change the direction of text, as Unicode itself lists them. */
+const directionControl = /\p{Bidi_Control}/u;
+
+/** Tell whether a C1 control, delete, a direction mark or a separator has this code. */
+function changesDisplay(code: number) {
+  const isControl = code >= 0x7f && code <= 0x9f;
+
+  const isSeparator = code === 0x2028 || code === 0x2029;
+
+  const turnsText = directionControl.test(String.fromCharCode(code));
+
+  return isControl || isSeparator || turnsText;
+}
+
+/** Spell one character as the printed line must. */
+function spelled(code: number) {
+  if (changesDisplay(code)) {
+    return `\\u${code.toString(16).padStart(4, "0")}`;
+  }
+
+  return String.fromCharCode(code);
+}
+
+/** Name the codes of one plane, from the space on, that are printed in another way. */
+function misprintedCodes() {
+  const misprinted: string[] = [];
+
+  // The serializer already escapes every code below the space.
+  for (let code = 0x20; code <= 0xffff; code += 1) {
+    const printed = escapeTerminalText(String.fromCharCode(code));
+
+    const isWrong = printed !== spelled(code);
+
+    if (isWrong) {
+      misprinted.push(code.toString(16));
+    }
+  }
+
+  return misprinted;
+}
+
+/** Require that no code is misprinted. */
+function expectNone(observed: readonly string[]) {
+  expect(observed).toEqual([]);
+}
+
+test(
+  "escape exactly the display controls among all code units",
+  /** Every other character, a lone surrogate included, stays as it is. */
+  function checkEveryCode() {
+    const misprinted = misprintedCodes();
+
+    expectNone(misprinted);
   },
 );
 
@@ -130,9 +191,16 @@ test.each(keptTexts)(
   function keepText({ text }) {
     const printed = escapeTerminalText(text);
 
-    expect(printed).toBe(text);
+    expectPrinted(printed, text);
   },
 );
+
+/** Require a line that parses to the value and shows these escapes. */
+function expectReadable(printed: string, value: object, shown: string) {
+  expect(JSON.parse(printed)).toEqual(value);
+
+  expect(printed).toContain(shown);
+}
 
 test(
   "keep a printed line as JSON that parses to the original value",
@@ -145,8 +213,6 @@ test(
 
     const printed = escapeTerminalText(JSON.stringify(value));
 
-    expect(JSON.parse(printed)).toEqual(value);
-
-    expect(printed).toContain("Привет \\u009b31m \\u202eevil\\u202c \\u2028 \\u001b[2J");
+    expectReadable(printed, value, "Привет \\u009b31m \\u202eevil\\u202c \\u2028 \\u001b[2J");
   },
 );

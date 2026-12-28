@@ -1,12 +1,17 @@
 import { Schema as S } from "effect";
 
-/** `jsonb` of PostgreSQL can hold the text. It takes neither U+0000 nor a lone surrogate. */
-function fitsJsonb(text: string) {
+/**
+ * Tell whether PostgreSQL can store a text unchanged. No column takes U+0000. A lone surrogate is
+ * refused by `jsonb`, and a `text` column would receive another character in its place.
+ * @param text Untrusted text of a client or of a model.
+ * @returns `true` if a `text` or a `jsonb` column returns exactly this text.
+ */
+export function isStorable(text: string) {
   return text.isWellFormed() && !text.includes("\u0000");
 }
 
 /** Supply any text that can be stored, also a blank or an empty one. `judgeReply` names those. */
-const storableText = S.String.check(S.makeFilter(fitsJsonb));
+const storableText = S.String.check(S.makeFilter(isStorable));
 
 /** One value that a question asks for. Its texts come from a model and are untrusted. */
 export const Field = S.Struct({
@@ -117,7 +122,7 @@ type FieldValue = typeof fieldValue.Type;
 
 /** Every key of an answer can be stored. */
 function hasStorableKeys(values: object) {
-  return Object.keys(values).every(fitsJsonb);
+  return Object.keys(values).every(isStorable);
 }
 
 /** An answer to a question. */

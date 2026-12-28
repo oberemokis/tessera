@@ -237,8 +237,8 @@ and writes the audit entry in one transaction:
 
 The rest of the row stays, including the identity of the issue, `content_version` and
 `source_digest`. The table accepts a row only if all four columns are set and the text is
-null, or if none is set and the text is there. The loaders refuse a removed text as
-`Removed`, never as `Damaged`. The function checks no grant, so its caller must.
+null, or if none is set and the text is there. `loadRunSource` refuses a removed text as
+`Removed`, never as `Damaged`. `removeRunSource` checks no grant, so its caller must.
 
 Never delete a row of `tessera_run_sources` while its run exists, and never empty one by
 hand. If the row of a run that named an issue is missing, the source counts as `Damaged`
@@ -246,9 +246,10 @@ and the run is blocked: approval, resumption, `/plan` and `/source` return 503, 
 next step for the agent stops with `Uncertain`. Rejecting, pausing and cancelling still
 work.
 
-A start without an issue has no row either. To tell the two apart, the loaders look for
-the command that started the execution in `tessera_client_commands`. The migration adds
-the index `tessera_client_commands_execution` for this lookup.
+A start without an issue has no row either. To tell the two apart, `loadRunSource` and
+`removeRunSource` look for the command that started the execution in
+`tessera_client_commands`. The migration adds the index
+`tessera_client_commands_execution` for this lookup.
 
 The [installer](../api/install.ts) accepts schemas 4 through 14 for an upgrade.
 

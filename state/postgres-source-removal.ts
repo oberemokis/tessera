@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Key } from "../core/guided.ts";
-import { auditSourceRemoval, RequestConflict } from "./postgres-commands.ts";
+import { auditSourceRemoval, lockRequest, RequestConflict } from "./postgres-commands.ts";
 import { refuseMissingSource } from "./postgres-issues.ts";
 
 /** Say who asked for a removal, under which request key and why. */
@@ -19,8 +19,8 @@ type RemovalRequest = {
 /** Ask to remove the captured text of one execution. */
 type SourceRemoval = typeof Key.Encoded & RemovalRequest;
 
-/** Receive the record of a completed removal. */
-type RemovedRow = RemovalRequest & {
+/** Receive what a removal keeps of the text. */
+type RemovedContent = {
   /** Receive the version of the removed content. */
   readonly contentVersion: string;
 
@@ -31,22 +31,43 @@ type RemovedRow = RemovalRequest & {
   readonly removedAt: number;
 };
 
-/** Empty a text that is still stored, and tell whether there was one. */
+/** Receive the record of a completed removal. */
+type RemovedRow = RemovalRequest & RemovedContent;
+
+/** Refuse a request key with which the actor already removed the text of another execution. */
+const refuseReusedKey = Effect.fn(function* (removal: SourceRemoval) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { projectId, runId, executionId, actorId, requestId } = removal;
+
+  const others = yield* sql`
+    select 1 from tessera_run_sources
+    where project_id=${projectId} and removed_by=${actorId} and removal_request=${requestId}
+    and (run_id<>${runId} or execution_id<>${executionId})
+    limit 1`;
+
+  if (others.length) {
+    return yield* new RequestConflict();
+  }
+});
+
+/** Empty a text that is still stored and tell what stays of it, or nothing if none was stored. */
 const emptySource = Effect.fn(function* (removal: SourceRemoval) {
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, runId, executionId, actorId, requestId, reason } = removal;
 
   // The update locks the row. A removal that waited for another one matches nothing here.
-  const emptied = yield* sql`
+  const [removed] = yield* sql<RemovedContent>`
     update tessera_run_sources
     set source=null,removed_at=clock_timestamp(),removed_by=${actorId},
     removal_request=${requestId},removal_reason=${reason}
     where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}
     and removed_at is null
-    returning 1`;
+    returning content_version as "contentVersion",source_digest as "sourceDigest",
+    floor(extract(epoch from removed_at)*1000)::float8 as "removedAt"`;
 
-  return emptied.length > 0;
+  return removed;
 });
 
 /** Tell whether the stored removal is the requested one. */
@@ -58,8 +79,8 @@ function isSameRequest(stored: RemovalRequest, requested: RemovalRequest) {
   );
 }
 
-/** Answer from the record of the removal, so that a repeat receives the first receipt. */
-const loadReceipt = Effect.fn(function* (removal: SourceRemoval) {
+/** Load what the first removal kept, but only for a repeat of the same request. */
+const loadRemoved = Effect.fn(function* (removal: SourceRemoval) {
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, runId, executionId } = removal;
@@ -79,8 +100,14 @@ const loadReceipt = Effect.fn(function* (removal: SourceRemoval) {
     return yield* new RequestConflict();
   }
 
-  const { contentVersion, sourceDigest, removedAt } = row;
+  return row;
+});
 
+/** Answer with what stays of the text, but not with who removed it or why. */
+function receiptOf(
+  { runId, executionId }: SourceRemoval,
+  { contentVersion, sourceDigest, removedAt }: RemovedContent,
+) {
   return {
     runId,
     executionId,
@@ -88,26 +115,33 @@ const loadReceipt = Effect.fn(function* (removal: SourceRemoval) {
     sourceDigest,
     removedAt,
   };
-});
+}
 
-/** Remove a text once and record it, then answer from what is stored. */
+/** Remove a text once, or find the first removal of the same request, and record which it was. */
 const removeOnce = Effect.fn(function* (removal: SourceRemoval) {
+  // Two executions can be asked for under one key at once, and their rows do not lock each other.
+  yield* lockRequest(removal);
+
+  yield* refuseReusedKey(removal);
+
   const emptied = yield* emptySource(removal);
 
-  if (emptied) {
-    yield* auditSourceRemoval(removal);
-  }
+  const removed = emptied ?? (yield* loadRemoved(removal));
 
-  return yield* loadReceipt(removal);
+  yield* auditSourceRemoval(removal, emptied ? "write" : "replay");
+
+  return receiptOf(removal, removed);
 });
 
 /**
  * Remove the captured text of one execution. The link to its issue, the version, the digest and the
  * audit stay. The caller must have checked the grant of the actor.
  *
- * The removal and its audit entry are one transaction, which joins the transaction of the caller. The
- * same actor, request key and reason receive the first receipt again. After a removal any other
- * request fails with `RequestConflict`. An execution without a source fails with `RunSourceRefused`.
+ * The removal and its audit entry are one transaction, which joins the transaction of the caller.
+ * The same actor, request key and reason receive the first receipt again, and the audit names the
+ * repeat. After a removal any other request fails with `RequestConflict`, and so does a request key
+ * with which the actor removed another text of the project. An execution without a source fails with
+ * `RunSourceRefused`. A failure leaves no audit entry, so the caller records a refusal itself.
  *
  * A backup made before the removal still holds the text.
  */

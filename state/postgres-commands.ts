@@ -34,8 +34,11 @@ type Action =
 /** The key already belongs to a different command or payload. */
 export class RequestConflict extends Data.TaggedError("RequestConflict") {}
 
+/** The same three IDs as plain strings, because a lock needs no checked identifiers. */
+type RequestKey = Readonly<Record<keyof Identity, string>>;
+
 /** Serialize all writers, including the first use of a key before either receipt exists. */
-export const lockRequest = Effect.fn(function* ({ projectId, actorId, requestId }: Identity) {
+export const lockRequest = Effect.fn(function* ({ projectId, actorId, requestId }: RequestKey) {
   const sql = yield* SqlClient.SqlClient;
 
   const key = JSON.stringify([projectId, actorId, requestId]);
@@ -151,6 +154,11 @@ export const denyAnswer = Effect.fn(function* (
  values(${projectId},${requestId},${actorId},'write.answer','redacted','redacted','answer','denied',${reason})`;
 });
 
+/** Name one execution as the target of an audit entry. */
+function executionTarget({ runId, executionId }: typeof Key.Encoded) {
+  return `${runId}:${executionId}`;
+}
+
 /** Name the handoff of one execution together with its grant. */
 type Handoff = Key & {
   /** Name the actor who started the run, whose access to its issue counts. */
@@ -168,15 +176,13 @@ type Handoff = Key & {
 export const denyHandoff = Effect.fn(function* (handoff: Handoff) {
   const sql = yield* SqlClient.SqlClient;
 
-  const { projectId, runId, executionId, actorId, operationId } = handoff;
+  const { projectId, actorId, operationId } = handoff;
 
   const requestId = `REQUEST-${randomUUID()}`;
 
-  const target = `${runId}:${executionId}`;
-
   yield* sql`insert into tessera_audit(
  project_id,request_id,actor_id,action,target,policy,event,result,reason,operation_id)
- values(${projectId},${requestId},${actorId},'execution.handoff',${target},'redacted',
+ values(${projectId},${requestId},${actorId},'execution.handoff',${executionTarget(handoff)},'redacted',
  'handoff','denied','forbidden',${operationId})`;
 });
 
@@ -300,26 +306,39 @@ type SourceRemoval = typeof Key.Encoded & {
   readonly requestId: string;
 };
 
+/** Say how a permitted request to remove a captured text ended. */
+type RemovalEvent =
+  /** The request removed the text now. */
+  | "write"
+  /** The request had removed the text before and receives its first receipt again. */
+  | "replay"
+  /** Another request removed the text, or the request key removed the text of another execution. */
+  | "conflict"
+  /** The run does not exist, or it started without an issue. */
+  | "absent";
+
 /**
- * Record an allowed removal of a captured text. Call it in the transaction that removes the text. The
- * stated reason is free text that can repeat what was removed, so the entry leaves it out.
+ * Record how a permitted removal ended. The entry of a receipt belongs to the transaction that
+ * removes the text. The entry of a refusal must outlast the rollback of that removal. The stated
+ * reason is free text that can repeat what was removed, so no entry holds it.
  */
-export const auditSourceRemoval = Effect.fn(function* (removal: SourceRemoval) {
+export const auditSourceRemoval = Effect.fn(function* (
+  removal: SourceRemoval,
+  event: RemovalEvent,
+) {
   const sql = yield* SqlClient.SqlClient;
 
-  const { projectId, runId, executionId, actorId, requestId } = removal;
-
-  const target = `${runId}:${executionId}`;
+  const { projectId, actorId, requestId } = removal;
 
   yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
- values(${projectId},${requestId},${actorId},'removeSource',${target},'client-v1','write',
- 'allowed','allow')`;
+ values(${projectId},${requestId},${actorId},'write.removeSource',${executionTarget(removal)},
+ 'client-v1',${event},'allowed','allow')`;
 });
 
 /**
- * Record that a session may not remove a captured text, or lost its grant during the removal. Call it
- * outside of the transaction that the refusal rolls back. The entry names neither the run nor the
- * request, so that a guessed run leaves the same trace as a real one.
+ * Record that a session may not remove a captured text, or lost its grant during the removal. Call
+ * it outside of the transaction that the refusal rolls back. The entry names neither the run nor
+ * the request, so that a guessed run leaves the same trace as a real one.
  */
 export const denySourceRemoval = Effect.fn(function* (caller: {
   /** The audit entry belongs to the project of the authenticated caller. */
@@ -334,7 +353,7 @@ export const denySourceRemoval = Effect.fn(function* (caller: {
   const requestId = `REQUEST-${randomUUID()}`;
 
   yield* sql`insert into tessera_audit(project_id,request_id,actor_id,action,target,policy,event,result,reason)
- values(${projectId},${requestId},${actorId},'removeSource','redacted','redacted','write',
+ values(${projectId},${requestId},${actorId},'write.removeSource','redacted','redacted','write',
  'denied','forbidden')`;
 });
 
@@ -461,7 +480,10 @@ export const priorCommand = Effect.fn(function* (
   return clientRecord(prior, digest, ticket);
 });
 
-/** Name the exact record of an issue that an approval accepts. Neither part is stored alone. */
+/**
+ * Name the exact record of an issue that an approval accepts. A new approval stores both parts or
+ * neither. An earlier one can hold a version without a digest.
+ */
 export type AcceptedContent = {
   /** Name the version of the content on the host of the issue. */
   readonly contentVersion: string;

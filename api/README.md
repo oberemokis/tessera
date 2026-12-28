@@ -206,6 +206,10 @@ another issue by then, the answer is 503. An unknown alias returns 403, like a
 repository without access, and so does `/source` once the alias of the stored
 issue left the configuration.
 
+After the last answer of the host, `/source` and `/plan` check that the store still
+holds the same record. If its text was removed by then, `/source` returns 404. If the
+record was replaced, `/source` returns 503. `/plan` shows `issue: "withheld"` in both cases.
+
 `/source` also returns 403 once the issue became confidential or got an internal
 note. GitLab can hide single comments. There `/source` returns 503 once the issue
 has more comments than Tessera reads or became another object, because an unread
@@ -216,8 +220,8 @@ one execution for good. It has fields and a receipt of its own.
 
 Invalid input returns 400, invalid credentials 401, denied access 403 and
 missing resources 404. Hidden artifacts also return 404. A 409 `Conflict`
-has reason `request` for key reuse with changed input or for another removal of a
-text that is already removed, `version` for a
+has reason `request` for key reuse with changed input, for another removal of a
+text that is already removed or for the request ID of another removal, `version` for a
 stale ticket, wrong digest or invalid transition, `inputs` for a start whose
 [files](#images-and-documents) are too large together, or `source` for an approval
 that the [issue of the run](#runs-from-an-issue) blocks. A reply to a pending
@@ -271,6 +275,10 @@ with reason `source`. The same request can be sent again once the cause is gone.
 The audit row of such a conflict has the event `source`, and that of a stale
 version has `conflict`.
 
+A new start from an issue is an exception. Tessera asks the host again before it releases
+the receipt, so the start can be committed and still return 403 or 503. The same request
+returns the receipt once the host confirms the access.
+
 A step stops with `Denied` or `Uncertain`. Each `Denied` handoff leaves an audit
 row with the action `execution.handoff`, the actor who started the run and the
 granted operation, but no text of the issue. A check without an answer leaves none.
@@ -308,19 +316,40 @@ digest of the record stay.
 
 Other clients send `projectId`, `runId`, `executionId`, `requestId` and `reason` to
 `POST /v1/source-removals`. The session supplies the actor. The reason has 1 to 500
-characters and must not be blank. Tessera stores it beside the emptied record and does not
-check it for secrets, so never repeat the removed text there.
+characters and must not be blank. U+0000 or a lone surrogate in it returns 400. Tessera
+stores it beside the emptied record and does not check it for secrets, so never repeat the
+removed text there.
 
-`session.allow` must grant `removeSource`, and the guided host must grant to `read` the
-execution. No other grant includes `removeSource`. Without both the answer is 403, whether
-or not the run exists. With both, an unknown run and a run without an issue return 404.
-Tessera asks for both again after it wrote the audit entry. If one has ended by then, the
-text stays and the answer is 403.
+`session.allow` must grant `removeSource`, and the guided host must allow `read` on the
+execution. No other grant includes `removeSource`. If the `session.allow` of an existing host
+allows operations that it does not know, check its rule before the upgrade. Without both
+grants the answer is 403, whether or not the run exists. With both, an unknown run and a run
+without an issue return 404.
+
+Tessera asks for both grants again after it wrote the audit entry and once more after the
+commit. If one ended before the commit, the text stays. If one ended during the commit, the
+text is removed. The answer is 403 in both cases. Send the same request again once both
+grants are back to get the receipt.
 
 The receipt holds `runId`, `executionId`, `contentVersion`, `sourceDigest` and `removedAt`
 in milliseconds since the Unix epoch. Repeat an uncertain request with the same request ID
 and reason to get the same receipt. Any other request after the removal returns 409 with
-the reason `request`.
+the reason `request`. A request ID belongs to one removal of an actor in a project, so its
+use for another execution returns the same 409 and removes nothing.
+
+Each permitted request leaves one audit row with the action `write.removeSource`, the run and
+the execution. Its event names the outcome:
+
+| Event | Outcome |
+| --- | --- |
+| `write` | The text was removed now. |
+| `replay` | The same request had removed it before and got the first receipt. |
+| `conflict` | 409: another request removed the text, or the request ID belongs to another removal. |
+| `absent` | 404: the run is unknown or has no issue. |
+
+A 403 leaves one row with the result `denied` that names neither the run nor the request ID.
+If the grant ended during the commit, the row of the outcome stays beside it. A damaged
+record and a failure of the database return 503 and leave no row. No row holds the reason.
 
 Afterwards the readers and commands answer like this:
 
@@ -345,6 +374,8 @@ Limits of a removal:
 - Backups are out of reach as well. A restore from before the removal brings the text back
   until you [repeat the removal](../state/recovery.md#repeat-the-removals-of-captured-texts).
 - PostgreSQL can keep the old row on disk until a vacuum, and longer in archived logs.
+- The digest that stays is not salted. Somebody who knows the rest of the record can test
+  guesses for a short secret against it, so replace a leaked secret in any case.
 
 ## Images and documents
 
