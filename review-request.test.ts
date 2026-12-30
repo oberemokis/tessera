@@ -3285,15 +3285,22 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     return behind.some(readsTarget);
   }
 
-  /** Run a step once, at the first facts read of the target that finds these requests. */
+  /**
+   * Run a step once, at a facts read of the target that finds these requests. As many such reads
+   * as `passes` names go by before it.
+   */
   function stepAtFacts(
     world: World,
     authority: OwnerAuthority,
     during: Effect.Effect<void>,
     lastRead: LastRead,
     arrived: Arrived,
+    passes: number,
   ) {
     const { caller: readerOf } = ownerServices(world.facts, authority);
+
+    /** Count the matching facts reads that still go by. */
+    let remaining = passes;
 
     /** Record the reads of the readers and the writes that had arrived, once the step ran. */
     let reached: {
@@ -3310,11 +3317,17 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const isAwaited = behind !== null && arrived(behind);
 
-      const isFirstOfTarget = reached === null && alias === reviewTarget.alias;
+      const isUnreachedTarget = reached === null && alias === reviewTarget.alias;
 
-      const isDue = isAwaited && isFirstOfTarget;
+      const isMatching = isAwaited && isUnreachedTarget;
 
-      if (!isDue) {
+      if (!isMatching) {
+        return null;
+      }
+
+      if (remaining > 0) {
+        remaining -= 1;
+
         return null;
       }
 
@@ -3361,7 +3374,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     during: Effect.Effect<void>,
     lastRead: LastRead,
   ) {
-    return stepAtFacts(world, authority, during, lastRead, noMoreRequests);
+    return stepAtFacts(world, authority, during, lastRead, noMoreRequests, 0);
   }
 
   /** Run a step at the facts read of the write, which follows the read of the readers. */
@@ -3370,7 +3383,8 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     authority: OwnerAuthority,
     during: Effect.Effect<void>,
   ) {
-    return stepAtFacts(world, authority, during, lastReads.open, readersRead);
+    // The facts are asked for twice behind the readers: behind their answer, then by the write.
+    return stepAtFacts(world, authority, during, lastReads.open, readersRead, 1);
   }
 
   /** Lower the owner's role, so that the approval no longer covers the write. */

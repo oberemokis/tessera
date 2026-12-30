@@ -11,11 +11,13 @@ import {
   changeThenCheck,
   checkThenChange,
   confirmAfter,
+  expectCheckedLast,
   expectUnsentRefusal,
   failedChecks,
   failingStatement,
   revokedCheck,
   storeCheckedBy,
+  watchLastCheck,
   type ConfirmStep,
   type LastCheck,
 } from "./last-check-fixture.ts";
@@ -1474,6 +1476,40 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
       });
 
       expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  test.each(forms)(
+    "asks for the approval of a start on the %s host behind the last access facts",
+    /** A check that runs before the request that writes has a read of the facts behind it. */
+    async function checkStartLast(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const { caller: readerOf } = ownerServices(world.facts, authority);
+
+      /** Count the starts that have arrived. */
+      function countWrites() {
+        return world.ci.forge.launches().length;
+      }
+
+      const { store, caller, seen } = watchLastCheck(readerOf, authority, countWrites);
+
+      const receipt = await receiptOf(world, request, authority, {
+        store,
+        caller,
+      });
+
+      expectFields(receipt, {
+        result: "published",
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+
+      expectCheckedLast(seen());
     },
   );
 

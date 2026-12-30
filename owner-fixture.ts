@@ -319,7 +319,7 @@ export function ownerServices(facts: OwnerFacts, { scope }: OwnerAuthority) {
 }
 
 /** Identify the reader of one saved repository. */
-type ReaderOf = (saved: RepositoryBinding) => RepositoryCaller;
+export type ReaderOf = (saved: RepositoryBinding) => RepositoryCaller;
 
 /**
  * Run a step each time before the access facts of a repository resolve.

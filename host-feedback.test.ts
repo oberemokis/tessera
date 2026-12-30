@@ -14,9 +14,11 @@ import {
 } from "./orchestration/host-feedback.ts";
 import {
   checkThenChange,
+  expectCheckedLast,
   revokedCheck,
   storeAfterReadChecks,
   storeCheckedBy,
+  watchLastCheck,
 } from "./last-check-fixture.ts";
 import {
   approveWrite,
@@ -1766,6 +1768,42 @@ postgresSuite(
         });
 
         expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    test.each(forms)(
+      "asks for the approval of a comment at $form behind the last access facts",
+      /** A check that runs before the request that writes has a read of the facts behind it. */
+      async function checkCommentLast({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        const { caller: readerOf } = ownerServices(world.facts, authority);
+
+        /** Count the writes that have arrived. */
+        function countWrites() {
+          return world.forge.writes().length;
+        }
+
+        const { store, caller, seen } = watchLastCheck(readerOf, authority, countWrites);
+
+        const returned = await publish(database, world, request, authority, {
+          store,
+          caller,
+        });
+
+        expectFields(returned, {
+          success: {
+            result: "published",
+          },
+        });
+
+        expectEqual(world.forge.writes().length, 1);
+
+        expectCheckedLast(seen());
       },
     );
 

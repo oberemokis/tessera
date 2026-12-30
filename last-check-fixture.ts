@@ -3,7 +3,7 @@ import { SqlClient } from "effect/sql";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 import type { HostStore } from "./orchestration/host-operation.ts";
-import type { OwnerAuthority } from "./owner-fixture.ts";
+import { callerAfter, type OwnerAuthority, type ReaderOf } from "./owner-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
 
 /** Receive the step that the store takes as the last check of a marked request. */
@@ -155,6 +155,88 @@ export function denyThenChange(change: () => void): LastCheck {
   }
 
   return denied;
+}
+
+/** Tell where the last check of a call stood among the reads of the access facts. */
+export type SeenCheck = {
+  /** Count the last checks. */
+  readonly checks: number;
+
+  /** Count the reads of the facts before the first check. */
+  readonly factsBefore: number;
+
+  /** Count the reads of the facts between a check and the first write that arrived. */
+  readonly factsBehind: number;
+};
+
+/**
+ * Watch the last check of one call. The request that writes asks for the access facts itself, so a
+ * check that runs too early has a read of them behind it.
+ * @param readerOf Reader whose facts are asked for.
+ * @param authority Consumed approval of the write.
+ * @param countWrites Gives the number of writes that have arrived at the host.
+ * @returns The store and the reader for the call, and a function that tells what was seen.
+ */
+export function watchLastCheck(
+  readerOf: ReaderOf,
+  authority: OwnerAuthority,
+  countWrites: () => number,
+) {
+  let checks = 0;
+
+  let factsBefore = 0;
+
+  let factsBehind = 0;
+
+  /** Count one check that has ended. */
+  function countCheck() {
+    checks += 1;
+  }
+
+  /** Count one read of the facts on its side of the check. A read behind the write is ignored. */
+  function countFacts() {
+    if (checks === 0) {
+      factsBefore += 1;
+
+      return;
+    }
+
+    if (countWrites() === 0) {
+      factsBehind += 1;
+    }
+  }
+
+  /** Count each read before its facts resolve. */
+  function beforeFacts() {
+    return Effect.sync(countFacts);
+  }
+
+  /** Tell what was seen so far. */
+  function seen(): SeenCheck {
+    return {
+      checks,
+      factsBefore,
+      factsBehind,
+    };
+  }
+
+  return {
+    store: storeCheckedBy(checkThenChange(countCheck), authority),
+    caller: callerAfter(readerOf, beforeFacts),
+    seen,
+  };
+}
+
+/**
+ * Require one last check that stands behind every read of the access facts before the write.
+ * @param seen Observation of a call that wrote.
+ */
+export function expectCheckedLast({ checks, factsBefore, factsBehind }: SeenCheck) {
+  expect(checks).toBe(1);
+
+  expect(factsBefore).toBeGreaterThan(0);
+
+  expect(factsBehind).toBe(0);
 }
 
 /** Describe a last check that stops the write. */

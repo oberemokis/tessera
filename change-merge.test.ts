@@ -3,7 +3,12 @@ import { SqlClient } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
 import { RepositoryBinding } from "./core/repository.ts";
 import { sha256 } from "./digest.ts";
-import { checkThenChange, storeCheckedBy } from "./last-check-fixture.ts";
+import {
+  checkThenChange,
+  expectCheckedLast,
+  storeCheckedBy,
+  watchLastCheck,
+} from "./last-check-fixture.ts";
 import { callerAfter } from "./owner-fixture.ts";
 import { decodeApproval } from "./policies/approval.ts";
 import { accounts, checkBody, moment, refusal } from "./runtime/change-inspection-fixture.ts";
@@ -1024,6 +1029,44 @@ postgresSuite(
         const observed = await mergeAcrossLastCheck(equalDecision);
 
         expectMergedOnce(observed);
+      },
+    );
+
+    test(
+      "asks for the approval of a merge behind the last access facts",
+      /** A check that runs before the request that writes has a read of the facts behind it. */
+      async function checkMergeLast() {
+        const observed = await inWorld(
+          Effect.fn(
+            /** Merge once under a watched last check. */
+            function* mergeOnce(world: World) {
+              const { request, authority } = yield* approved(world);
+
+              /** Count the merges that have arrived. */
+              function countWrites() {
+                return world.merge.forge.merges().length;
+              }
+
+              const watched = watchLastCheck(caller, authority, countWrites);
+
+              const services = servicesFor(world, {
+                store: watched.store,
+                caller: watched.caller,
+              });
+
+              const receipt = yield* mergeChange(request, authority, services);
+
+              return {
+                outcome: outcomeOf(world, receipt),
+                seen: watched.seen(),
+              };
+            },
+          ),
+        );
+
+        expect(observed.outcome).toStrictEqual(publishedOnce);
+
+        expectCheckedLast(observed.seen);
       },
     );
 
