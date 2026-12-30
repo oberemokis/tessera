@@ -2,6 +2,7 @@ import { Effect, Result } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
 import { expect, test } from "vitest";
 import {
+  beforeAcceptedEffects,
   beforeBrowserChecks,
   beforeClientCommands,
   beforeDecisions,
@@ -154,6 +155,7 @@ postgresSuite(
       [13, "triggers"],
       [14, "browser_checks"],
       [15, "source_bindings"],
+      [16, "accepted_effects"],
     ];
 
     test.each<RestoredPrefix>([
@@ -235,6 +237,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectOriginalRunVersion(
@@ -297,6 +300,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectSecondActorApproval(await open("APPROVAL-new", "ACTOR-second"), 1);
@@ -511,6 +515,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -551,6 +556,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -609,6 +615,7 @@ postgresSuite(
               [13, "triggers"],
               [14, "browser_checks"],
               [15, "source_bindings"],
+              [16, "accepted_effects"],
             ],
             kept: before,
             added: [
@@ -661,6 +668,7 @@ postgresSuite(
               [13, "triggers"],
               [14, "browser_checks"],
               [15, "source_bindings"],
+              [16, "accepted_effects"],
             ],
             kept: before,
             added: [
@@ -711,6 +719,7 @@ postgresSuite(
               [13, "triggers"],
               [14, "browser_checks"],
               [15, "source_bindings"],
+              [16, "accepted_effects"],
             ],
             kept: before,
             added: [
@@ -761,6 +770,7 @@ postgresSuite(
             applied: [
               [14, "browser_checks"],
               [15, "source_bindings"],
+              [16, "accepted_effects"],
             ],
             kept: before,
             added: [
@@ -796,6 +806,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectUnchangedStartRecords(await snapshot(), before);
@@ -960,7 +971,10 @@ postgresSuite(
           await database().runPromise(Effect.fn(insertEarlierAnswer)(answer));
         }
 
-        expectLaterMigrations(await database().runPromise(migrate), [[15, "source_bindings"]]);
+        expectLaterMigrations(await database().runPromise(migrate), [
+          [15, "source_bindings"],
+          [16, "accepted_effects"],
+        ]);
 
         const sql = await database().runPromise(SqlClient.SqlClient);
 
@@ -1049,7 +1063,10 @@ postgresSuite(
           await database().runPromise(Effect.fn(insertEarlierAnswer)(answer));
         }
 
-        expectLaterMigrations(await database().runPromise(migrate), [[15, "source_bindings"]]);
+        expectLaterMigrations(await database().runPromise(migrate), [
+          [15, "source_bindings"],
+          [16, "accepted_effects"],
+        ]);
 
         const sql = await database().runPromise(SqlClient.SqlClient);
 
@@ -1254,7 +1271,7 @@ postgresSuite(
       "concurrent retries share one result and the request key is scoped to project and actor",
       /** Concurrent retries share one receipt, while different projects or actors can reuse request keys. */
       async function shareReceiptsWithinRequestScope() {
-        expectEveryMigration(await database().runPromise(migrate), 15);
+        expectEveryMigration(await database().runPromise(migrate), 16);
 
         const command = {
           ...start,
@@ -1315,6 +1332,53 @@ postgresSuite(
           project_id,actor_id,request_id,approval_id,operation_id,intent,input_digest,state)
         values('PROJECT-a','ACTOR-a','REQUEST-checked','APPROVAL-checked','OP-checked','{}',
           ${"a".repeat(64)},'recorded')`;
+    }
+
+    /** Read every column of every operation row. */
+    function* selectOperationRows() {
+      const sql = yield* SqlClient.SqlClient;
+
+      return yield* sql`select * from tessera_host_operations`;
+    }
+
+    test(
+      "add the accepted IDs to a version 15 database and keep its rows",
+      /** The stored operation gets null, and the upgrade runs once. */
+      async function addAcceptedIds() {
+        await database().runPromise(beforeAcceptedEffects);
+
+        await database().runPromise(Effect.gen(insertRecordedOperation));
+
+        const [before] = await database().runPromise(Effect.gen(selectOperationRows));
+
+        // The control of the upgrade: the earlier schema has no such column.
+        expect(before).not.toHaveProperty("accepted_effect_id");
+
+        const applied = await database().runPromise(migrate);
+
+        expectAcceptedUpgrade(
+          {
+            applied,
+            kept: await database().runPromise(Effect.gen(selectOperationRows)),
+            repeated: await database().runPromise(migrate),
+          },
+          {
+            applied: [[16, "accepted_effects"]],
+            kept: [
+              {
+                ...before,
+                accepted_effect_id: null,
+              },
+            ],
+            repeated: [],
+          },
+        );
+      },
+    );
+
+    /** The upgrade applies one migration once and proves no accepted answer for a stored row. */
+    function expectAcceptedUpgrade(observed: unknown, expected: unknown) {
+      expect(observed).toEqual(expected);
     }
 
     /** Name the columns of an operation row that the table compares with each other. */

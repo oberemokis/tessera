@@ -156,6 +156,9 @@ to enable each route.
   inspect the original target and receipts. If a matching result cannot be
   attributed to the intent, report uncertainty and stop. A similar comment,
   matching title or latest green run is insufficient.
+  An accepted [workflow start](../orchestration/README.md#github-actions) keeps
+  the ID of its run before anything else is read, so an interrupted start can
+  still show that run. The ID proves no outcome, and a repeat sends nothing.
 - Keep webhooks off the local command server. A trusted receiver may deliver
   verified events under a narrow subscription. Reload current state under a
   configured principal before a rule starts work. Retain a manual refresh

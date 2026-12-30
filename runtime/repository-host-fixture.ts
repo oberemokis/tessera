@@ -836,9 +836,40 @@ export type HostOptions = {
   readonly offersUsage?: boolean;
 };
 
+/** Say where one server listens and which identities it reports, whatever process runs it. */
+type ServerFacts = Pick<
+  LoopbackServer,
+  /** Supply the web origin. */
+  | "origin"
+  /** Supply the address that the routes are relative to. */
+  | "apiRoot"
+  /** Identify the repository at the sample path. */
+  | "repositoryId"
+  /** Identify the account that owns the credential. */
+  | "principalId"
+>;
+
+/** Describe both approved servers of a host. */
+type ApprovedServers = {
+  /** Describe the server of the first installation. */
+  readonly first: ServerFacts;
+
+  /** Describe the server of the second installation. */
+  readonly second: ServerFacts;
+};
+
+/** Supply the credentials of a host together with the provider that reads them. */
+type VaultAccess = Pick<
+  ReturnType<typeof syntheticVault>,
+  /** Refer to the credential of each installation. */
+  | "credentials"
+  /** Read the credential behind a reference. */
+  | "secrets"
+>;
+
 /** Describe an installation that a server simulates in one wire format. */
 function instanceOn(
-  { origin, apiRoot }: LoopbackServer,
+  { origin, apiRoot }: ServerFacts,
   { instance }: Site,
   form: ProviderForm,
 ): RepositoryInstance {
@@ -856,7 +887,7 @@ function instanceOn(
 
 /** Map a site's alias to the identities that its server reports by default. */
 function mappingOn(
-  { repositoryId, principalId }: LoopbackServer,
+  { repositoryId, principalId }: ServerFacts,
   { instance, alias }: Site,
 ): RepositoryMapping {
   return {
@@ -879,6 +910,58 @@ function registrationFor(form: ProviderForm, instance: RepositoryInstance, offer
   }
 
   return controlledRepository(instance, offersUsage);
+}
+
+/**
+ * Build a complete host for two approved servers that already run. It starts no server, so another
+ * process than the one of the servers can use it.
+ * @param servers Addresses and identities of both servers.
+ * @param options Wire format of each installation.
+ * @param vault Credentials of both installations. By default the host holds the initial ones.
+ * @returns The configured host.
+ */
+export function hostAt(
+  { first, second }: ApprovedServers,
+  options: HostOptions = {},
+  vault: VaultAccess = syntheticVault([firstSite, secondSite]),
+): RepositoryHost {
+  const {
+    first: firstForm = "github",
+    second: secondForm = "gitlab",
+    offersUsage = false,
+  } = options;
+
+  const firstInstance = instanceOn(first, firstSite, firstForm);
+
+  const secondInstance = instanceOn(second, secondSite, secondForm);
+
+  // Built without createDirectory, so a test of the lookup cannot fail on the directory rules.
+  const directory: Directory = {
+    instances: new Map([
+      [firstSite.instance, firstInstance],
+      [secondSite.instance, secondInstance],
+    ]),
+    mappings: new Map([
+      [firstSite.alias, mappingOn(first, firstSite)],
+      [secondSite.alias, mappingOn(second, secondSite)],
+    ]),
+  };
+
+  const registry = Result.getOrThrow(
+    createRegistry([
+      registrationFor(firstForm, firstInstance, offersUsage),
+      registrationFor(secondForm, secondInstance, offersUsage),
+    ]),
+  );
+
+  return {
+    directory,
+    registry,
+    credentials: vault.credentials,
+    environment: {},
+    fetch: globalThis.fetch,
+    secrets: vault.secrets,
+  };
 }
 
 /**
@@ -905,47 +988,17 @@ export const repositoryServers = Effect.fn(function* () {
     forkId: "302",
   });
 
-  const { credentials, secrets, rotate, secretReads } = syntheticVault([firstSite, secondSite]);
+  const vault = syntheticVault([firstSite, secondSite]);
+
+  const approved: ApprovedServers = {
+    first,
+    second,
+  };
 
   /** Build a complete host for both approved servers. Override a field by spreading the result. */
-  function host(options: HostOptions = {}): RepositoryHost {
-    const {
-      first: firstForm = "github",
-      second: secondForm = "gitlab",
-      offersUsage = false,
-    } = options;
-
-    const firstInstance = instanceOn(first, firstSite, firstForm);
-
-    const secondInstance = instanceOn(second, secondSite, secondForm);
-
-    // Built without createDirectory, so a test of the lookup cannot fail on the directory rules.
-    const directory: Directory = {
-      instances: new Map([
-        [firstSite.instance, firstInstance],
-        [secondSite.instance, secondInstance],
-      ]),
-      mappings: new Map([
-        [firstSite.alias, mappingOn(first, firstSite)],
-        [secondSite.alias, mappingOn(second, secondSite)],
-      ]),
-    };
-
-    const registry = Result.getOrThrow(
-      createRegistry([
-        registrationFor(firstForm, firstInstance, offersUsage),
-        registrationFor(secondForm, secondInstance, offersUsage),
-      ]),
-    );
-
-    return {
-      directory,
-      registry,
-      credentials,
-      environment: {},
-      fetch: globalThis.fetch,
-      secrets,
-    };
+  function host(options: HostOptions = {}) {
+    // Every host of one test shares the vault, so a rotation reaches all of them.
+    return hostAt(approved, options, vault);
   }
 
   /** Count the requests that both approved servers received. */
@@ -961,8 +1014,8 @@ export const repositoryServers = Effect.fn(function* () {
     second,
     unapproved,
     host,
-    rotate,
-    secretReads,
+    rotate: vault.rotate,
+    secretReads: vault.secretReads,
 
     /** Supply the service behind the usage capability of a controlled installation. */
     usage: Layer.succeed(RepositoryUsage, {

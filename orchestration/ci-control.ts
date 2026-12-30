@@ -66,6 +66,7 @@ import {
   type HostAttempt,
   type HostCommand,
   type HostFailure,
+  type KeepAccepted,
 } from "./host-operation.ts";
 
 /** Receive one stored operation before its intent is validated. */
@@ -75,6 +76,13 @@ export type StoredOperation = {
 
   /** Supply the stored intent as the database holds it. */
   readonly intent: unknown;
+
+  /** Supply the effect of an accepted answer, which can be known while the outcome is open. */
+  readonly accepted:
+    /** The host accepted the start and named this attempt. */
+    | string
+    /** No accepted answer is proven. */
+    | null;
 };
 
 /**
@@ -333,9 +341,9 @@ type CiOperation = {
 
   /** Name the attempt that the operation started. */
   readonly started:
-    /** The stored receipt names this attempt. */
+    /** The stored receipt names this attempt, or the accepted answer while no receipt is stored. */
     | ApprovedRun
-    /** No effect is attributed to the operation. */
+    /** Neither a receipt nor an accepted answer is stored. */
     | null;
 };
 
@@ -767,13 +775,29 @@ function identifyRun(
   );
 }
 
-/** Run all checks and start once if they pass. The progress receives the answer. */
+/** Store the ID of the started run if the progress holds one. Any other answer stores nothing. */
+function keepStarted(progress: WriteProgress, keepAccepted: KeepAccepted): Effect.Effect<void> {
+  return Effect.suspend(
+    /** Read the progress only after the start has ended. */
+    function keep() {
+      const evidence = evidenceIn(progress);
+
+      return evidence === undefined ? Effect.void : keepAccepted(evidence.effectId);
+    },
+  );
+}
+
+/**
+ * Run all checks and start once if they pass. The progress receives the answer, and the ID of an
+ * accepted start is stored before the run is read.
+ */
 function startChecked(
   routed: RoutedStart,
   verified: VerifiedWrite,
   operationId: string,
   mayStillSend: Effect.Effect<boolean>,
   progress: WriteProgress,
+  keepAccepted: KeepAccepted,
 ): Effect.Effect<
   /** The host gave this reason against the start, and nothing was sent. */
   | CiReason
@@ -807,9 +831,13 @@ function startChecked(
         inputs: request.inputs,
       });
 
-      yield* sendPrepared(api, launch, mayStillSend, progress, learn);
+      // An interrupted caller must not lose the ID either, so it is stored however the start ends.
+      // Such a caller does not wait for it, because the credential's consumer has its own runtime.
+      yield* sendPrepared(api, launch, mayStillSend, progress, learn).pipe(
+        Effect.ensuring(keepStarted(progress, keepAccepted)),
+      );
 
-      // The progress holds the ID of the run already, so this step can only add to it.
+      // The ID of the run is stored already, so this step can only add to it.
       yield* identifyRun(routed, verified, progress);
 
       return undefined;
@@ -839,6 +867,7 @@ function contactDestination(
   { operationId }: HostAttempt,
   mayStillSend: Effect.Effect<boolean>,
   progress: WriteProgress,
+  keepAccepted: KeepAccepted,
 ): Effect.Effect<void, CiReason> {
   const { host, caller } = routed.services;
 
@@ -846,7 +875,7 @@ function contactDestination(
 
   /** Check and start through the verified connection. */
   function run(verified: VerifiedWrite) {
-    return startChecked(routed, verified, operationId, mayStillSend, progress);
+    return startChecked(routed, verified, operationId, mayStillSend, progress, keepAccepted);
   }
 
   return writeWithSaved(host, destination, caller(destination), {
@@ -880,13 +909,14 @@ function hostWriteOf(planned: PlannedCi): HostWrite<CiReason> {
     attempt: HostAttempt,
     mayStillSend: Effect.Effect<boolean>,
     progress: WriteProgress,
+    keepAccepted: KeepAccepted,
   ): Effect.Effect<void, CiReason> {
     const routed = routeOf(planned);
 
     // Only a start has a route, so a retry and a cancellation can never pass this line.
     return Result.isFailure(routed)
       ? Effect.fail(routed.failure)
-      : contactDestination(routed.success, attempt, mayStillSend, progress);
+      : contactDestination(routed.success, attempt, mayStillSend, progress, keepAccepted);
   }
 
   return {
@@ -1112,9 +1142,9 @@ export function previewCi(
   );
 }
 
-/** Name the attempt behind a stored receipt, or nothing if a part of the record is damaged. */
+/** Name the attempt behind a stored effect, or nothing if a part of the record is damaged. */
 function approvedRunFrom(
-  { effectId }: HostReceipt,
+  effectId: string,
   { locator, sourceRevision, destination }: HostIntent,
 ): ApprovedRun | undefined {
   const started = attemptIn(effectId);
@@ -1142,16 +1172,21 @@ function approvedRunFrom(
   };
 }
 
-/** Find the attempt that a stored operation started. A damaged record is refused. */
+/**
+ * Find the attempt that a stored operation started. While its outcome is open, the effect of the
+ * accepted answer names it. A damaged record is refused.
+ */
 function startedRun(
-  { receipt }: Ticket,
+  { ticket, accepted }: StoredOperation,
   intent: HostIntent,
 ): Effect.Effect<CiOperation["started"], Blocked> {
-  if (receipt === null) {
+  const effectId = ticket.receipt?.effectId ?? accepted;
+
+  if (effectId === null) {
     return Effect.succeed(null);
   }
 
-  const started = approvedRunFrom(receipt, intent);
+  const started = approvedRunFrom(effectId, intent);
 
   return started === undefined ? refuseDamaged() : Effect.succeed(started);
 }
@@ -1179,7 +1214,7 @@ function openOperation(stored: StoredOperation): Effect.Effect<CiOperation, Bloc
         ticket,
         intent: intent.success,
         action: action.success,
-        started: yield* startedRun(ticket, intent.success),
+        started: yield* startedRun(stored, intent.success),
       };
 
       return operation;

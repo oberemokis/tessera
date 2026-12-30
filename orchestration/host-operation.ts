@@ -84,6 +84,12 @@ export type HostAttempt = {
   readonly attempt: number;
 };
 
+/**
+ * Store the effect that the host named in an accepted answer, before anything else is read. It never
+ * fails and settles nothing. An effect that could not be stored is lost only if the process stops.
+ */
+export type KeepAccepted = (effectId: string) => Effect.Effect<void>;
+
 /** Translate one kind of write for one host. It never repeats a request on its own. */
 export type HostAdapter = {
   /** Name the action of the intents that this adapter accepts. */
@@ -122,11 +128,15 @@ export type HostAdapter = {
    * An adapter that asks the host anything first runs `mayStillSend` as its last check, and nothing
    * that waits comes between the answer and the write. For `false` it sends nothing and answers
    * "refused", unless a write of the same call has started before.
+   *
+   * An adapter that reads anything after an accepted answer runs `keepAccepted` first, so that the
+   * effect is still known if the caller or the process stops during that read.
    */
   readonly dispatch: (
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: KeepAccepted,
   ) => Effect.Effect<HostReply, HostUnknown>;
 
   /** Look for the effect of every attempt up to this one. It causes no effect of its own. */
@@ -180,6 +190,12 @@ export type HostStore = {
     command: HostAuthority,
     checks: HostChecks,
   ) => StoreStep<boolean>;
+
+  /**
+   * Store the effect of an accepted answer next to an open request, and leave its version as it is.
+   * A ticket that is no longer current and an operation that already keeps an effect change nothing.
+   */
+  readonly keepAccepted: (ticket: Ticket, effectId: string) => StoreStep<void>;
 
   /** Store the outcome of a request. */
   readonly settleOperation: (
@@ -791,6 +807,25 @@ const buildLastCheck = Effect.fn(function* (
   return check.pipe(Effect.catch(holdUnproven), Effect.provideService(SqlClient.SqlClient, sql));
 });
 
+/** Build the step that stores an accepted effect. It asks its adapter for no database. */
+const buildKeepAccepted = Effect.fn(function* (marked: Ticket, { store }: HostServices) {
+  const sql = yield* SqlClient.SqlClient;
+
+  /** Go on after a failure of the store, because the call still settles from the answer it holds. */
+  function goOn() {
+    return Effect.void;
+  }
+
+  /** Store the effect for the marked version only. */
+  function keepAccepted(effectId: string): Effect.Effect<void> {
+    return store
+      .keepAccepted(marked, effectId)
+      .pipe(Effect.catch(goOn), Effect.provideService(SqlClient.SqlClient, sql));
+  }
+
+  return keepAccepted;
+});
+
 /** Send one marked request and check its reply. A sender that is too late sends nothing. */
 const sendInTime = Effect.fn(function* (
   started: Moment,
@@ -803,6 +838,8 @@ const sendInTime = Effect.fn(function* (
 
   const mayStillSend = yield* buildLastCheck(started, marked, command, checks, services);
 
+  const keepAccepted = yield* buildKeepAccepted(marked, services);
+
   const now = yield* readMoment();
 
   if (elapsedMs(started, now) >= sendWithinMs) {
@@ -814,7 +851,7 @@ const sendInTime = Effect.fn(function* (
   }
 
   return yield* services.adapter
-    .dispatch(attemptOf(intent, marked), payload, mayStillSend)
+    .dispatch(attemptOf(intent, marked), payload, mayStillSend, keepAccepted)
     .pipe(Effect.map(checkReply), Effect.catchTag("HostUnknown", missingAnswer));
 });
 

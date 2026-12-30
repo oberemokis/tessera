@@ -718,10 +718,17 @@ The receipt says what is known about the start:
 - `refused` means that this operation started nothing. It gives the reason only
   if this call saw one. A repeat sends nothing, unless a missing decision stopped
   the call [before the mark](#recorded-decisions) and is back.
-- `uncertain` means that no answer names a run of the approved workflow. GitHub
-  returns neither the inputs nor an ID of the request, and a title proves nothing.
-  So the operation stays `uncertain` for good, and nothing is sent again. Check
-  the runs at GitHub before asking for a start with a new request ID.
+- `uncertain` means that this call did not prove a run of the approved workflow.
+  GitHub returns neither the inputs nor an ID of the request, and a title proves
+  nothing. So the operation stays `uncertain` for good, and nothing is sent again.
+  Check `readCi` first. If it shows no run, check the runs at GitHub before asking
+  for a start with a new request ID.
+
+Once GitHub accepts a start and names its run, the operation keeps the ID of that
+run before anything else is read. The ID therefore survives if the caller ends or
+the process stops while the run is read. It settles nothing: the `state` of such a
+start stays `dispatched`, and a repeat still answers `uncertain` with `hostRun: null`
+and sends nothing. `readCi` shows the run with its present state and its gate.
 
 `gate` in the answer of `readCi` says what a run proves about the approved commit:
 
@@ -738,6 +745,12 @@ Known limits:
   another commit and can never satisfy the gate. The approved bytes name this as
   the notice `branch-can-move`.
 - A started run costs minutes of the account, whatever its gate says.
+- A process that stops between the answer of GitHub and the commit of the ID leaves
+  no ID. A failed save does not end the call, but if the caller or the process then
+  ends before the outcome is stored, no ID is left either. `readCi` shows no run in
+  both cases.
+- The save of an interrupted call goes on after the caller has ended, so `readCi` can
+  show the run a moment later.
 - The digest does not cover what the workflow downloads while it runs.
 - GitHub answers 401, 403 or 404 if the account lost its access. The checks then
   report a missing branch as `ref` or a missing definition as `definition`.

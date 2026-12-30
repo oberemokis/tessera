@@ -1,9 +1,13 @@
-import { Effect, Exit, Result, Scope } from "effect";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { Effect, Exit, Redacted, Result, Scope } from "effect";
 import { SqlClient } from "effect/sql";
 import { TestClock } from "effect/testing";
-import { beforeEach, expect, onTestFinished, test } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
+import { childExit, stopChild } from "./api/cli-fixture.ts";
 import type { HostIntent } from "./core/host-operation.ts";
 import { sha256 } from "./digest.ts";
+import { launchArguments } from "./launch.ts";
 import { ciPlan, previewCi, readCi, startCi, type CiServices } from "./orchestration/ci-control.ts";
 import {
   approvalFacts,
@@ -27,6 +31,7 @@ import {
   firstSite,
   repositoryServers,
   syntheticToken,
+  type LoopbackServer,
   type ReceivedRequest,
 } from "./runtime/repository-host-fixture.ts";
 import { RepositoryFailure } from "./runtime/repository-host.ts";
@@ -67,7 +72,9 @@ function expectOnlyStarts(requests: readonly ReceivedRequest[]) {
 
 /** Build a host with the workflow and save the binding of its repository. */
 async function openWorld(form: CiForm = "github") {
-  const ci = ciHost(await openServers(), form);
+  const servers = await openServers();
+
+  const ci = ciHost(servers, form);
 
   /** Check every request of the test when it ends. */
   function checkRequests() {
@@ -86,6 +93,7 @@ async function openWorld(form: CiForm = "github") {
   });
 
   return {
+    servers,
     ci,
     facts,
     destination,
@@ -175,8 +183,11 @@ function expectWithout(text: string, secret: string) {
   expect(text).not.toContain(secret);
 }
 
+/** Locate the program that performs one start in a process of its own. */
+const startProgram = fileURLToPath(new URL("ci-start-process-fixture.ts", import.meta.url));
+
 /** Register the tests of CI actions against a real journal. */
-function testCiControl({ database, reconnect }: DatabaseFixture) {
+function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
   /** Create the tables of the test. */
   async function prepare() {
     await database().runPromise(migrate);
@@ -1789,6 +1800,405 @@ function testCiControl({ database, reconnect }: DatabaseFixture) {
         },
       });
     },
+  );
+
+  /** Run one start for a caller that can end it, and report how it ended. */
+  function startFor(
+    caller: AbortController,
+    world: World,
+    request: Request,
+    authority: OwnerAuthority,
+    changes: Partial<CiServices> = {},
+  ) {
+    const call = startCi(request, authority, servicesFor(world, authority, changes));
+
+    return database().runPromiseExit(call, {
+      signal: caller.signal,
+    });
+  }
+
+  /** Require that the call ended because its caller ended it. */
+  function expectEndedByCaller(ended: Awaited<ReturnType<typeof startFor>>) {
+    expectEqual(Exit.hasInterrupts(ended), true);
+  }
+
+  /** Read the ID that one row keeps from an accepted answer. A missing column keeps none. */
+  function keptIdOf(row: object) {
+    return "accepted_effect_id" in row ? row.accepted_effect_id : null;
+  }
+
+  /** Read the ID that each operation keeps from an accepted answer. */
+  async function keptIds() {
+    const rows = await rowsOf("tessera_host_operations");
+
+    return rows.map(keptIdOf);
+  }
+
+  /** Require the ID of the started run in the only operation. */
+  async function expectKeptId() {
+    expectEqual(await keptIds(), ["51600000001/1"]);
+  }
+
+  /**
+   * Require an open operation that shows its run with the gate of the approved commit, and that a
+   * repeated command settles and sends nothing.
+   */
+  async function expectKeptRun(world: World, request: Request, authority: OwnerAuthority) {
+    expectFields(await rowsOf("tessera_host_operations"), [
+      {
+        state: "dispatched",
+        receipt: null,
+      },
+    ]);
+
+    await expectKeptId();
+
+    world.ci.forge.setRun("51600000001", {
+      phase: "completed",
+      conclusion: "success",
+    });
+
+    expectFields(await read(world, authority), {
+      success: {
+        operations: [
+          {
+            state: "dispatched",
+            run: {
+              id: "51600000001",
+              attempt: 1,
+              revision: ciRevisions.main,
+            },
+            gate: "eligible",
+          },
+        ],
+      },
+    });
+
+    expectFields(await receiptOf(world, request, authority), {
+      result: "uncertain",
+      hostRun: null,
+    });
+
+    expectEqual(world.ci.forge.launches().length, 1);
+  }
+
+  test.each(forms)(
+    "keeps the run ID on the %s host when the caller ends while the run is read",
+    /** The host holds the read of the run until the caller has ended. */
+    async function keepIdOfEndedRead(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const held = world.ci.forge.holdRuns();
+
+      onTestFinished(held.release);
+
+      const caller = new AbortController();
+
+      const ending = startFor(caller, world, request, authority);
+
+      // A call that ends without a read would otherwise leave the test waiting.
+      await Promise.race([held.arrived, ending]);
+
+      caller.abort();
+
+      expectEndedByCaller(await ending);
+
+      held.release();
+
+      await expectKeptRun(world, request, authority);
+    },
+  );
+
+  test.each(forms)(
+    "keeps the run ID on the %s host when the caller ends while the ID is stored",
+    /** The caller ends at the start of the step that stores the ID. */
+    async function keepIdOfEndedSave(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const caller = new AbortController();
+
+      /** End the caller, then run the real step. */
+      function keepAccepted(...asked: Parameters<CiServices["store"]["keepAccepted"]>) {
+        /** End the caller. */
+        function end() {
+          caller.abort();
+        }
+
+        return Effect.andThen(Effect.sync(end), hostOperationStore.keepAccepted(...asked));
+      }
+
+      const ended = await startFor(caller, world, request, authority, {
+        store: {
+          ...hostOperationStore,
+          keepAccepted,
+        },
+      });
+
+      expectEndedByCaller(ended);
+
+      // The work with the credential has a runtime of its own, so the caller can end before the save.
+      await vi.waitFor(expectKeptId, {
+        timeout: 10_000,
+      });
+
+      await expectKeptRun(world, request, authority);
+    },
+  );
+
+  test.each(forms)(
+    "settles a start on the %s host whose ID could not be stored",
+    /** The step that stores the ID meets a database failure. */
+    async function settleWithoutSavedId(form) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const asked: string[] = [];
+
+      /** Note the ID, then fail as the database does. */
+      function keepAccepted(...[, effectId]: Parameters<CiServices["store"]["keepAccepted"]>) {
+        asked.push(effectId);
+
+        return Effect.asVoid(failingCheck());
+      }
+
+      const receipt = await receiptOf(world, request, authority, {
+        store: {
+          ...hostOperationStore,
+          keepAccepted,
+        },
+      });
+
+      expectEqual(asked, ["51600000001/1"]);
+
+      expectFields(receipt, {
+        result: "published",
+        reason: null,
+        hostRun: {
+          id: "51600000001",
+          attempt: 1,
+          revision: ciRevisions.main,
+        },
+      });
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "observed",
+        },
+      ]);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  const unprovenAnswers = [
+    ...lostAnswers,
+    {
+      mode: "reject",
+    },
+  ] as const;
+
+  test.each(inEveryForm(unprovenAnswers))(
+    "keeps no run ID after the answer $mode on the $form host",
+    /** No answer names an accepted run. */
+    async function keepNoId({ form, mode }) {
+      const world = await openWorld(form);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      world.ci.forge.control(mode);
+
+      await receiptOf(world, request, authority);
+
+      expectEqual(await keptIds(), [null]);
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  test.each(inEveryForm(foreignRuns))(
+    "shows a run of another $other as a mismatch on the $form host",
+    /** The accepted answer names the run, and the host then shows one that was not approved. */
+    async function showForeignRun({ form, changes }) {
+      const world = await openWorld(form);
+
+      world.ci.forge.distort(changes);
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      expectFields(await receiptOf(world, request, authority), {
+        result: "uncertain",
+        hostRun: null,
+      });
+
+      expectEqual(await keptIds(), ["51600000001/1"]);
+
+      expectFields(await read(world, authority), {
+        success: {
+          operations: [
+            {
+              state: "dispatched",
+              run: {
+                id: "51600000001",
+              },
+              gate: "mismatch",
+            },
+          ],
+        },
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Say how a start process ended, together with its diagnostics. */
+  function startExit([code, signal]: readonly unknown[], stderr: string) {
+    return {
+      code,
+      signal,
+      stderr,
+    };
+  }
+
+  /** Copy what a start process needs to know about one server. */
+  function serverFacts({ origin, apiRoot, repositoryId, principalId }: LoopbackServer) {
+    return {
+      origin,
+      apiRoot,
+      repositoryId,
+      principalId,
+    };
+  }
+
+  /** Build the order of one approved start for a process of its own. */
+  function orderOf(world: World, request: Request, authority: OwnerAuthority) {
+    const { first, second } = world.servers;
+
+    return {
+      hosts: {
+        first: serverFacts(first),
+        second: serverFacts(second),
+      },
+      request,
+      authority,
+      decision: world.ci.decision(projectId),
+    };
+  }
+
+  /** Run the start program with its order on stdin. The process ends with the test at the latest. */
+  function spawnStart(order: ReturnType<typeof orderOf>) {
+    const child = spawn(process.execPath, [...launchArguments, startProgram], {
+      env: {
+        TESSERA_START_DATABASE: Redacted.value(connection()),
+
+        // Without a home Bun would look for compiled code in the directory of the caller.
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 15000,
+    });
+
+    let output = "";
+
+    /** Collect the output in the order of its arrival. */
+    function keepOutput(chunk: string) {
+      output += chunk;
+    }
+
+    child.stdout.setEncoding("utf8").on("data", keepOutput);
+
+    const closed = childExit(child, startExit);
+
+    /** End the process and wait until its streams are closed. */
+    function stop() {
+      return Effect.runPromise(stopChild(child, closed));
+    }
+
+    onTestFinished(stop);
+
+    child.stdin.end(JSON.stringify(order));
+
+    return {
+      child,
+      closed,
+
+      /** Read what the process printed so far. */
+      printed: () => output,
+    };
+  }
+
+  test(
+    "publishes a start that runs in a process of its own",
+    /** The control of the stopped process. The host holds nothing. */
+    async function startInProcess() {
+      const world = await openWorld();
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const started = spawnStart(orderOf(world, request, authority));
+
+      expectFields(await started.closed, {
+        code: 0,
+      });
+
+      expectFields(JSON.parse(started.printed()), {
+        result: "published",
+        reason: null,
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+    30000,
+  );
+
+  test(
+    "keeps the run ID when the process stops while the run is read",
+    /** The process is killed while the host holds its read of the run. */
+    async function keepIdOfStoppedProcess() {
+      const world = await openWorld();
+
+      const request = startRequest(world);
+
+      const authority = await approve(world, request);
+
+      const held = world.ci.forge.holdRuns();
+
+      onTestFinished(held.release);
+
+      const started = spawnStart(orderOf(world, request, authority));
+
+      // A process that ends without a read would otherwise leave the test waiting.
+      await Promise.race([held.arrived, started.closed]);
+
+      started.child.kill("SIGKILL");
+
+      expectFields(await started.closed, {
+        signal: "SIGKILL",
+      });
+
+      held.release();
+
+      await reconnect();
+
+      await expectKeptRun(world, request, authority);
+    },
+    30000,
   );
 
   test.each(forms)(

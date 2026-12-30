@@ -82,6 +82,13 @@ type OperationRow = VersionRow & {
 
   /** Receive the digest of the inputs that the command stored. */
   input_digest: string;
+
+  /** Receive the effect that the host named in an accepted answer, and null without a proven one. */
+  accepted_effect_id:
+    /** The host accepted the write and named this effect. */
+    | string
+    /** No accepted answer is proven. */
+    | null;
 };
 
 /** Receive an operation of a run together with the part of its key that the query does not fix. */
@@ -103,6 +110,13 @@ export type StoredOperation = {
 
   /** Supply the digest of the inputs that the command stored. */
   readonly inputDigest: string;
+
+  /** Supply the effect of an accepted answer. It says nothing about the outcome of the write. */
+  readonly accepted:
+    /** The host accepted the write and named this effect. */
+    | string
+    /** No accepted answer is proven. */
+    | null;
 };
 
 /** Hold a locked operation together with its decoded write. */
@@ -361,6 +375,7 @@ const operationFrom = Effect.fn(function* (key: KeyFields, row: OperationRow) {
     ticket: yield* ticketFrom(key, row),
     intent: row.intent,
     inputDigest: row.input_digest,
+    accepted: row.accepted_effect_id,
   };
 
   return stored;
@@ -371,7 +386,8 @@ const lockOperation = Effect.fn(function* (key: OperationKey) {
   const sql = yield* SqlClient.SqlClient;
 
   const [row] = yield* sql<OperationRow>`
-    select operation_id,fence,state,receipt,intent,input_digest from tessera_host_operations
+    select operation_id,fence,state,receipt,intent,input_digest,accepted_effect_id
+    from tessera_host_operations
     where project_id=${key.projectId} and actor_id=${key.actorId} and request_id=${key.requestId}
     for update`;
 
@@ -735,6 +751,33 @@ export function confirmDispatched(
   return commitStep(confirmLocked(ticket, command, checks));
 }
 
+/** Fill the empty column of an open request. Any other row stays as it is, without an entry. */
+const updateAccepted = Effect.fn(function* (ticket: Ticket, effectId: string) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const { operationId, projectId, actorId, requestId, fence } = ticket;
+
+  // One statement compares and stores, so no other participant can come in between.
+  yield* sql`update tessera_host_operations set accepted_effect_id=${effectId}
+    where project_id=${projectId} and actor_id=${actorId} and request_id=${requestId}
+    and operation_id=${operationId} and fence=${fence} and state='dispatched'
+    and accepted_effect_id is null`;
+});
+
+/**
+ * Keep the effect that the host named in an accepted answer, before anything else is read.
+ * This settles nothing: the fence, the state and the receipt stay, and so does the ticket. The
+ * effect stays when the operation is settled later.
+ *
+ * A ticket that is no longer current, one without an open request and an operation that already
+ * keeps an effect change nothing, and the step still succeeds. It leaves no audit entry.
+ * @param ticket Version of the operation that the mark returned.
+ * @param effectId Effect as the host named it.
+ */
+export function keepAccepted(ticket: Ticket, effectId: string): StoreStep<void> {
+  return commitStep(updateAccepted(ticket, effectId));
+}
+
 /** Add an outcome to the version of a sent request. */
 function withOutcome(
   ticket: Ticket,
@@ -809,7 +852,7 @@ const selectRunOperations = Effect.fn(function* (projectId: string, runId: strin
   // comes last and is never left out.
   const rows = yield* sql<RunOperationRow>`
     select stored.actor_id,stored.request_id,stored.operation_id,stored.fence,stored.state,
-      stored.receipt,stored.intent,stored.input_digest
+      stored.receipt,stored.intent,stored.input_digest,stored.accepted_effect_id
     from tessera_host_operations as stored
     where stored.project_id=${projectId} and stored.intent->>'runId'=${runId}
       and stored.intent->>'action' in ${sql.in(CiAction.literals)}
@@ -876,6 +919,7 @@ export const hostOperationStore = {
   reserveOperation,
   markDispatched,
   confirmDispatched,
+  keepAccepted,
   settleOperation,
   auditHostDenial,
 };

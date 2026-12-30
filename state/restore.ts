@@ -56,6 +56,7 @@ const migrations = [
   "triggers",
   "browser_checks",
   "source_bindings",
+  "accepted_effects",
 ];
 
 /** Require the exact Tessera migration sequence and a single DBOS entry at version 136. */

@@ -791,6 +791,11 @@ function hasUnfitInputs(inputs: Launch["inputs"]) {
 /** Do nothing before a launch. */
 function keepState() {}
 
+/** Let a read of a run pass without a wait. */
+function passAtOnce() {
+  return Promise.resolve();
+}
+
 /**
  * Keep the workflow, its branches and its runs behind one controlled server and answer from their
  * present state.
@@ -817,6 +822,8 @@ function ciForge(server: LoopbackServer, wire: CiWire) {
   let distortion: Partial<ForgeRun> = {};
 
   let beforeLaunch: () => void = keepState;
+
+  let beforeRunRead: () => Promise<void> = passAtOnce;
 
   /** Read a stored run. A test that names an unknown one is wrong. */
   function stored(id: string) {
@@ -894,14 +901,47 @@ function ciForge(server: LoopbackServer, wire: CiWire) {
   function serveRun(id: string) {
     const { attempt } = stored(id);
 
-    /** Read the attempt when the request arrives. */
-    function readAttempt() {
+    /** Read the attempt when the request arrives, or once the test releases a held read. */
+    async function readAttempt() {
+      await beforeRunRead();
+
       const run = stored(id);
 
       return run.attempt === attempt ? success(wire.showRun(run)) : notFound();
     }
 
-    server.answerWith(wire.runRoute(id, attempt), readAttempt);
+    server.answerLater(wire.runRoute(id, attempt), readAttempt);
+  }
+
+  /**
+   * Hold the answer to every read of a run until the test releases it. A later read then passes at
+   * once.
+   */
+  function holdRuns() {
+    const arrival = Promise.withResolvers<void>();
+
+    const passage = Promise.withResolvers<void>();
+
+    /** Report the read, then keep its answer back. */
+    function waitForRelease() {
+      arrival.resolve();
+
+      return passage.promise;
+    }
+
+    beforeRunRead = waitForRelease;
+
+    /** Let every held read and every later one pass. A second call changes nothing. */
+    function release() {
+      passage.resolve();
+    }
+
+    return {
+      /** Wait until the first read stands at the host. */
+      arrived: arrival.promise,
+
+      release,
+    };
   }
 
   /** Change a run by its assigned identifier. */
@@ -1028,6 +1068,7 @@ function ciForge(server: LoopbackServer, wire: CiWire) {
     define,
     changeWorkflow,
     setRun,
+    holdRuns,
     control,
     distort,
     onLaunch,
@@ -1043,8 +1084,12 @@ export type CiForge = ReturnType<typeof ciForge>;
 /** Receive the servers behind a controlled host. */
 type Servers = Effect.Success<ReturnType<typeof repositoryServers>>;
 
-/** Read the installation that runs the workflow. */
-function firstInstance({ directory }: RepositoryHost): RepositoryInstance {
+/**
+ * Read the installation that runs the workflow.
+ * @param host Configured host of the fixture.
+ * @returns The first installation. A host without one is a mistake of the test.
+ */
+export function firstInstance({ directory }: RepositoryHost): RepositoryInstance {
   const instance = directory.instances.get(firstSite.instance);
 
   if (!instance) {

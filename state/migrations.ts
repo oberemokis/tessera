@@ -443,6 +443,16 @@ function* bindSources() {
 
 const sourceBindings = Effect.gen(bindSources);
 
+/** Let an operation keep the effect that the host accepted, before its outcome is settled. */
+function* keepAcceptedEffects() {
+  const sql = yield* SqlClient.SqlClient;
+
+  // Null means that no accepted answer is proven. Rows from before this migration have it too.
+  yield* sql`alter table tessera_host_operations add column accepted_effect_id text`;
+}
+
+const acceptedEffects = Effect.gen(keepAcceptedEffects);
+
 const run = Migrator.make({});
 
 const table = "tessera_migrations";
@@ -580,11 +590,22 @@ export const beforeSourceBindings = run({
   loader: Migrator.fromRecord(withBrowserChecks),
 });
 
+const withSourceBindings = {
+  ...withBrowserChecks,
+  "015_source_bindings": sourceBindings,
+};
+
+/** Restore the last schema without the effects of accepted answers for upgrade tests. */
+export const beforeAcceptedEffects = run({
+  table,
+  loader: Migrator.fromRecord(withSourceBindings),
+});
+
 /** Apply outstanding journal migrations before accepting commands. */
 export const migrate = run({
   table,
   loader: Migrator.fromRecord({
-    ...withBrowserChecks,
-    "015_source_bindings": sourceBindings,
+    ...withSourceBindings,
+    "016_accepted_effects": acceptedEffects,
   }),
 });

@@ -2329,11 +2329,16 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
       attempt: 1,
     };
 
+    /** Ignore an accepted ID, because this adapter stores no operation. */
+    function keepNothing() {
+      return Effect.void;
+    }
+
     /** Send the one attempt with this answer of the last check. */
     function send(mayStillSend: Effect.Effect<boolean>) {
-      return Effect.runPromise(
-        Effect.result(adapter.dispatch(attempt, plan.payload, mayStillSend)),
-      );
+      const call = adapter.dispatch(attempt, plan.payload, mayStillSend, keepNothing);
+
+      return Effect.runPromise(Effect.result(call));
     }
 
     return {

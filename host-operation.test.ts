@@ -518,6 +518,7 @@ function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
   ) {
     /** Keep a refusal and alter any effect. */
     function alter(reply: HostReply) {
@@ -531,7 +532,7 @@ function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
       };
     }
 
-    return Effect.map(adapter.dispatch(attempt, payload, mayStillSend), alter);
+    return Effect.map(adapter.dispatch(attempt, payload, mayStillSend, keepAccepted), alter);
   }
 
   return {
@@ -547,8 +548,9 @@ function actingAfterReply(adapter: HostAdapter, after: Effect.Effect<void>): Hos
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
   ) {
-    return Effect.tap(adapter.dispatch(attempt, payload, mayStillSend), after);
+    return Effect.tap(adapter.dispatch(attempt, payload, mayStillSend, keepAccepted), after);
   }
 
   return {
@@ -564,6 +566,7 @@ function askingBefore(adapter: HostAdapter, before: Effect.Effect<void>): HostAd
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
   ) {
     /** Refuse without the real adapter, or send through it. */
     function sendOrRefuse(allowed: boolean): ReturnType<HostAdapter["dispatch"]> {
@@ -571,7 +574,7 @@ function askingBefore(adapter: HostAdapter, before: Effect.Effect<void>): HostAd
         return Effect.succeed("refused");
       }
 
-      return adapter.dispatch(attempt, payload, mayStillSend);
+      return adapter.dispatch(attempt, payload, mayStillSend, keepAccepted);
     }
 
     const asked = Effect.andThen(before, mayStillSend);
@@ -697,13 +700,16 @@ function recordingCalls(adapter: HostAdapter, log: string[]): HostAdapter {
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
   ) {
     /** Add the request to the log. */
     function note() {
       log.push("request");
     }
 
-    return Effect.andThen(Effect.sync(note), adapter.dispatch(attempt, payload, mayStillSend));
+    const sending = adapter.dispatch(attempt, payload, mayStillSend, keepAccepted);
+
+    return Effect.andThen(Effect.sync(note), sending);
   }
 
   /** Note the observation, then run it. */
@@ -4617,9 +4623,16 @@ it(
       return Effect.runPromise(host.comments.observe(numbered(attempt)));
     }
 
+    /** Ignore an accepted ID, because this scenario stores no operation. */
+    function keepNothing() {
+      return Effect.void;
+    }
+
     /** Send one attempt through the comment adapter. */
     function send(attempt: number) {
-      const call = host.comments.dispatch(numbered(attempt), payload, Effect.succeed(true));
+      const allowed = Effect.succeed(true);
+
+      const call = host.comments.dispatch(numbered(attempt), payload, allowed, keepNothing);
 
       return Effect.runPromise(call);
     }

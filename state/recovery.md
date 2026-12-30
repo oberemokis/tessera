@@ -85,9 +85,9 @@ and repeat on a new copy from a verified backup.
 
 - Use the [pinned stack](../docs/development.md). This rehearsal covers
   PostgreSQL 18.7 and the [journal migrations](migrations.ts) through
-  `015_source_bindings`. Compare every migration ID and name. On a verified
-  prefix from 001–004 through 001–014, apply `migrate` once to the held copy,
-  verify the sequence through 015 and repeat to check there is no further work.
+  `016_accepted_effects`. Compare every migration ID and name. On a verified
+  prefix from 001–004 through 001–015, apply `migrate` once to the held copy,
+  verify the sequence through 016 and repeat to check there is no further work.
   This is a forward-only change: since 005, two operators can reuse a
   request ID. Never edit migration history or roll records back to the old
   uniqueness rule. The [journal test](postgres.test.ts) rehearses restored
@@ -95,7 +95,7 @@ and repeat on a new copy from a verified backup.
   database, keeps the rows and leaves the copy held. Today's migrations build
   these prefixes, not a historical release, so a dump of an old release can
   still differ.
-- The [inspector](restore.ts) requires the full 001–015 sequence, the guided
+- The [inspector](restore.ts) requires the full 001–016 sequence, the guided
   tables, the operation tables that the supplied readers query, DBOS 5.7.0
   schema version 136, `tessera-guided-v1`, application version `v1` and the
   matching `js_superjson` ticket envelope. Missing tables, conflicting inputs,

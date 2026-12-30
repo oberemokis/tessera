@@ -1493,6 +1493,7 @@ postgresSuite(
           [13, "triggers"],
           [14, "browser_checks"],
           [15, "source_bindings"],
+          [16, "accepted_effects"],
         ]);
 
         expectOriginalArtifactBytes(

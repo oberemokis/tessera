@@ -200,6 +200,17 @@ Migration `007_host_operations` adds `tessera_host_operations`, which keeps one
 request key. A row holds the intent, its input digest, the state and the
 receipt, but never the payload. One approval covers one row.
 
+Migration `016_accepted_effects` adds the column `accepted_effect_id`. It keeps the ID
+that the host named when it accepted the write. Only a
+[workflow start](../orchestration/README.md#github-actions) fills it, with the run and
+its attempt, such as `51600000001/1`. `keepAccepted` in
+[postgres-host-operations.ts](postgres-host-operations.ts) stores the ID once, while the
+row is `dispatched`, and writes no audit entry.
+
+The ID is no receipt. It changes neither the state nor the fence, and it stays when the
+operation settles. Null means that no ID was saved, not that the host accepted nothing.
+Rows from before the migration have null.
+
 ## Sources of runs
 
 Migration `008_run_sources` adds `tessera_run_sources`, which keeps the captured
@@ -252,7 +263,7 @@ A start without an issue has no row either. To tell the two apart, `loadRunSourc
 `tessera_client_commands`. The migration adds the index
 `tessera_client_commands_execution` for this lookup.
 
-The [installer](../api/install.ts) accepts schemas 4 through 14 for an upgrade.
+The [installer](../api/install.ts) accepts schemas 4 through 15 for an upgrade.
 
 ## Review requests
 

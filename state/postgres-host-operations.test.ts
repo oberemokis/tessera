@@ -25,11 +25,13 @@ import { postgresSuite } from "./postgres-fixture.ts";
 import {
   auditHostDenial,
   confirmDispatched,
+  keepAccepted,
   markDispatched,
   readRunOperations,
   reserveOperation,
   settleOperation,
 } from "./postgres-host-operations.ts";
+import { holdRestore } from "./restore-hold.ts";
 
 const minute = 60_000;
 
@@ -43,6 +45,12 @@ const receipt = {
   effectId: "effect-1",
   revision: "rev-new",
 };
+
+/** Name the effect of one accepted answer as a run and its attempt. */
+const firstEffect = "51600000001/1";
+
+/** Name the effect of another accepted answer. */
+const secondEffect = "51600000002/1";
 
 const destination = {
   version: 1,
@@ -273,6 +281,7 @@ function recordedRow({ intent, scope, grant }: HostAuthority) {
     fence: 0,
     first_dispatched_at: null,
     receipt: null,
+    accepted_effect_id: null,
   };
 }
 
@@ -1874,6 +1883,13 @@ postgresSuite(
       return settleOperation(sent, receipt);
     }
 
+    /** Prepare the storing of the ID that an accepted answer named. */
+    async function prepareKeeping() {
+      const { ticket } = await marked("first");
+
+      return keepAccepted(ticket, firstEffect);
+    }
+
     /** Prepare the audit of a refusal. */
     async function prepareAudit() {
       return auditHostDenial(intentFor("first"), "forbidden", "write");
@@ -1899,6 +1915,10 @@ postgresSuite(
       {
         name: "auditHostDenial",
         prepare: prepareAudit,
+      },
+      {
+        name: "keepAccepted",
+        prepare: prepareKeeping,
       },
     ])(
       "$name refuses a call inside an outer transaction and works outside it",
@@ -2138,6 +2158,217 @@ postgresSuite(
     );
 
     describe("attempt trail", declareAttemptTrail);
+
+    describe("keepAccepted(ticket, effectId)", declareAcceptedIds);
+
+    /** Store the ID that an accepted answer named. */
+    function keep(ticket: Ticket, effectId: string) {
+      return database().runPromise(keepAccepted(ticket, effectId));
+    }
+
+    /** Read the ID that each operation keeps, in the order of the request keys. */
+    async function keptIds() {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select request_id,accepted_effect_id from tessera_host_operations order by request_id`,
+      );
+    }
+
+    /** Describe the ID that the operation of one request key keeps. */
+    function keptId(
+      key: string,
+      effectId:
+        /** An accepted answer named this ID. */
+        | string
+        /** No accepted answer is proven. */
+        | null,
+    ) {
+      return {
+        request_id: `REQUEST-${key}`,
+        accepted_effect_id: effectId,
+      };
+    }
+
+    /** Declare the cases of the ID that an accepted answer leaves. */
+    function declareAcceptedIds() {
+      test(
+        "stores the ID for the current ticket and changes nothing else",
+        /** The version, the state, the receipt and the audit stay. */
+        async function storeId() {
+          const { ticket } = await marked("first");
+
+          const [before] = await operations();
+
+          const trail = await everyAuditEntry();
+
+          await keep(ticket, firstEffect);
+
+          expectValue(await operations(), [
+            {
+              ...before,
+              accepted_effect_id: firstEffect,
+            },
+          ]);
+
+          expectValue(await everyAuditEntry(), trail);
+        },
+      );
+
+      test(
+        "refuses a restored copy and stores nothing there",
+        /** The same call on the live database is the control. */
+        async function refuseRestoredCopy() {
+          const live = await marked("first");
+
+          const restored = await marked("second");
+
+          await keep(live.ticket, firstEffect);
+
+          await database().runPromise(holdRestore);
+
+          await expectBlocked(keep(restored.ticket, secondEffect));
+
+          expectValue(await keptIds(), [keptId("first", firstEffect), keptId("second", null)]);
+        },
+      );
+
+      test(
+        "keeps the first of two IDs",
+        /** The second call succeeds as well. */
+        async function keepFirstId() {
+          const { ticket } = await marked("first");
+
+          await keep(ticket, firstEffect);
+
+          await keep(ticket, secondEffect);
+
+          expectValue(await keptIds(), [keptId("first", firstEffect)]);
+        },
+      );
+
+      test(
+        "stores nothing for a stale ticket",
+        /** The ticket that replaced it is the control. */
+        async function ignoreStaleTicket() {
+          const { command, ticket } = await reserved("first");
+
+          const sent = sendingTicket(await mark(ticket, command, minute));
+
+          const repeated = sendingTicket(await mark(sent, command, minute));
+
+          const stored = await operations();
+
+          const trail = await everyAuditEntry();
+
+          await keep(sent, firstEffect);
+
+          expectValue(await operations(), stored);
+
+          expectValue(await everyAuditEntry(), trail);
+
+          await keep(repeated, secondEffect);
+
+          expectValue(await keptIds(), [keptId("first", secondEffect)]);
+        },
+      );
+
+      /** Hold a current ticket of an operation that has no open request. */
+      type ClosedOperation = {
+        /** Name the state in the title. */
+        readonly state: string;
+
+        /** Bring the first operation into the state and give its current ticket. */
+        readonly prepare: () => Promise<Ticket>;
+      };
+
+      /** Reserve an operation without a mark. */
+      async function prepareRecorded() {
+        const { ticket } = await reserved("first");
+
+        return ticket;
+      }
+
+      /** Settle a marked operation as absent. */
+      async function prepareAbsent() {
+        const { ticket } = await marked("first");
+
+        return settle(ticket, "absent");
+      }
+
+      /** Settle a marked operation with a receipt. */
+      async function prepareObserved() {
+        const { ticket } = await marked("first");
+
+        return settle(ticket, receipt);
+      }
+
+      test.each<ClosedOperation>([
+        {
+          state: "recorded",
+          prepare: prepareRecorded,
+        },
+        {
+          state: "absent",
+          prepare: prepareAbsent,
+        },
+        {
+          state: "observed",
+          prepare: prepareObserved,
+        },
+      ])(
+        "stores nothing for the current ticket of an operation in the state $state",
+        /** A dispatched operation beside it is the control. */
+        async function ignoreClosedOperation({ prepare }) {
+          const closed = await prepare();
+
+          const control = await marked("second");
+
+          const stored = await operations();
+
+          const trail = await everyAuditEntry();
+
+          await keep(closed, firstEffect);
+
+          expectValue(await operations(), stored);
+
+          expectValue(await everyAuditEntry(), trail);
+
+          await keep(control.ticket, secondEffect);
+
+          expectValue(await keptIds(), [keptId("first", null), keptId("second", secondEffect)]);
+        },
+      );
+
+      test.each<
+        [
+          /** Name the outcome in the title. */
+          string,
+          /** Supply the outcome. */
+          Parameters<typeof settleOperation>[1],
+          /** Name the state after it. */
+          "observed" | "absent",
+        ]
+      >([
+        ["a receipt", receipt, "observed"],
+        ["a proven absence", "absent", "absent"],
+      ])(
+        "leaves the ticket able to settle %s, and the ID stays",
+        /** Storing the ID does not move the version. */
+        async function settleAfterStoring(_name, outcome, state) {
+          const { ticket } = await marked("first");
+
+          await keep(ticket, firstEffect);
+
+          expectFields(await settle(ticket, outcome), {
+            fence: 2,
+            state,
+          });
+
+          expectValue(await keptIds(), [keptId("first", firstEffect)]);
+        },
+      );
+    }
 
     /** Read every column of the trail of one request key, except its number and time. */
     async function safeTrail(key: string) {
@@ -2672,6 +2903,28 @@ postgresSuite(
               state: "recorded",
               receipt: null,
             },
+          },
+        ]);
+      }
+
+      test("give the ID that an accepted answer stored", listKeptId);
+
+      /** Store an ID for one of two starts and read both. */
+      async function listKeptId() {
+        const first = await reserveAction("a", "ci.run", "ci/workflow/466375730");
+
+        await reserveAction("b", "ci.run", "ci/workflow/466375730");
+
+        const sent = sendingTicket(await mark(first.ticket, first.command));
+
+        await keep(sent, firstEffect);
+
+        expectRunList(await runOperations("PROJECT-a", "RUN-a"), [
+          {
+            accepted: firstEffect,
+          },
+          {
+            accepted: null,
           },
         ]);
       }

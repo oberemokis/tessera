@@ -35,6 +35,7 @@ import {
   type HostReply,
   type HostServices,
   type HostStore,
+  type KeepAccepted,
 } from "./host-operation.ts";
 
 /** Hold the answer to the one write of a call, so that a failure after it cannot hide it. */
@@ -94,12 +95,14 @@ export type HostWrite<Reason extends string> = {
 
   /**
    * Check the target, then send at most once. A failure names the reason. The progress receives the
-   * answer to the write, because the answer counts even if this step fails after it.
+   * answer to the write, because the answer counts even if this step fails after it. A step that
+   * reads anything after an accepted answer runs `keepAccepted` first.
    */
   readonly send: (
     attempt: HostAttempt,
     mayStillSend: Effect.Effect<boolean>,
     progress: WriteProgress,
+    keepAccepted: KeepAccepted,
   ) => Effect.Effect<void, Reason>;
 };
 
@@ -404,6 +407,7 @@ function writingAdapter<Reason extends string>({
     attempt: HostAttempt,
     _payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
+    keepAccepted: KeepAccepted,
   ) {
     /** Judge the route once more, because a decision can be withdrawn after the mark. */
     function sendRouted(): Effect.Effect<void, Reason> {
@@ -415,7 +419,7 @@ function writingAdapter<Reason extends string>({
         return Effect.void;
       }
 
-      return write.send(attempt, mayStillSend, progress);
+      return write.send(attempt, mayStillSend, progress, keepAccepted);
     }
 
     return Effect.suspend(sendRouted).pipe(Effect.catch(keepReason), Effect.flatMap(reply));

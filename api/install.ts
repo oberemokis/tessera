@@ -26,6 +26,7 @@ const journal = [
   "triggers",
   "browser_checks",
   "source_bindings",
+  "accepted_effects",
 ];
 
 const tables = [
