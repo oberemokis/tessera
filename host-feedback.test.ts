@@ -2820,6 +2820,8 @@ postgresSuite(
           refusal: "form",
           body: null,
           position: null,
+          url: null,
+          visibility: null,
         },
       });
 
