@@ -23,7 +23,7 @@ import {
   restrictionDigest,
   type ControlEvidence,
 } from "./restrictions.ts";
-import { excusing } from "./route-fixture.ts";
+import { compiledPath, excusing } from "./route-fixture.ts";
 
 /** One part of the context that a session loads. */
 type ContextPart = NonNullable<Observed["context"]>["parts"][number];
@@ -121,7 +121,9 @@ function compiledConfig(info: object = compiledDocument()): Observed["config"] {
     },
     {
       type: "document",
-      path: join(settings, "opencode.jsonc"),
+      path: compiledPath({
+        settings,
+      }),
       info,
     },
   ];
@@ -1576,17 +1578,28 @@ it.each<{
 
 /** Count the copies of the root instruction in one observation. */
 type Copies = {
-  /** Count the copies that the service loads, which is none or one. */
-  readonly loaded: 0 | 1;
+  /** Count the copies that the service loads, which is none, one or two. */
+  readonly loaded: 0 | 1 | 2;
 
   /** Count the copies that the submission holds. */
   readonly supplied: number;
 };
 
+/** Report the root instruction as the loading of a working directory names it. */
+function directoryCopy(): ContextPart {
+  return {
+    ...instructionPart(),
+    wire: "core/cwd-instructions",
+    ref: partRef("instruction", "core/cwd-instructions"),
+  };
+}
+
 /** Report how often the root instructions are loaded and supplied. */
 function rootInstructions({ loaded, supplied }: Copies): Observed {
+  const parts = [instructionPart(), directoryCopy()].slice(0, loaded);
+
   return observedWith({
-    context: liveContext(approvedRoute().tools, loaded === 1 ? [instructionPart()] : []),
+    context: liveContext(approvedRoute().tools, parts),
     supplied: new Map([["AGENTS.md", supplied]]),
   });
 }
@@ -1631,6 +1644,11 @@ const wrongCopies: WrongCopies[] = [
   {
     loaded: 0,
     supplied: 2,
+    rule: "Differs",
+  },
+  {
+    loaded: 2,
+    supplied: 0,
     rule: "Differs",
   },
 ];
@@ -1807,6 +1825,7 @@ it.each([
   ".ENV.EXAMPLE",
   ".git",
   "process.env.ts",
+  ".environment.env",
 ])(
   "protect the name %s",
   /** The name belongs to Git or can hold secrets. */
@@ -2715,6 +2734,20 @@ function harmlessCalls(): CallCase[] {
       call: "a completed read that Tessera answered",
       part: completedRead("src/a.ts"),
     },
+    {
+      call: "a text part",
+      part: {
+        type: "text",
+        text: "Synthetic reply.",
+      },
+    },
+    {
+      call: "a reasoning part",
+      part: {
+        type: "reasoning",
+        text: "Synthetic thought.",
+      },
+    },
   ];
 }
 
@@ -2803,6 +2836,27 @@ function forbiddenCalls(): CallCase[] {
           status: "error",
           input: {},
         },
+      },
+    },
+    {
+      call: "a part of an unknown type",
+      part: {
+        type: "patch",
+        text: "Synthetic reply.",
+      },
+    },
+    {
+      call: "a part without a type",
+      part: {
+        text: "Synthetic reply.",
+      },
+    },
+    {
+      // A part of an unknown form proves nothing, also while it looks like a call that still runs.
+      call: "a running part of an unknown type",
+      part: {
+        ...sourceCall("read", "running"),
+        type: "tool-call",
       },
     },
   ];

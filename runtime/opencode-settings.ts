@@ -78,7 +78,10 @@ export type RestrictedRoute = {
   /** Name the variant of the model. Without a name only the variant `default` passes. */
   variant?: string;
 
-  /** Name each variable that a server needs besides those of every service, never its value. */
+  /**
+   * Name each variable that a server needs besides those of every service, never its value. An
+   * absent list means the same as an empty one.
+   */
   variables?: readonly string[];
 };
 
@@ -266,19 +269,30 @@ function sortedApprovals(approved: Approvals) {
  * @param names Names in any order. One can repeat.
  * @returns Each name once in code unit order.
  */
-function sortedNames(names: readonly string[]) {
+function distinctSortedNames(names: readonly string[]) {
   return [...new Set(names)].sort();
+}
+
+/** Leave out the variant `default`, because a route without a name approves the same one. */
+function digestedVariant({ variant }: RestrictedRoute) {
+  return variant === "default" ? undefined : variant;
+}
+
+/** Leave out an empty list of variables, because an absent one approves the same. */
+function digestedVariables({ variables = [] }: RestrictedRoute) {
+  return variables.length > 0 ? distinctSortedNames(variables) : undefined;
 }
 
 /**
  * Identify what the route approves. A saved session belongs to one such digest.
  * @param route Approved route. The order of its lists does not count. Its service does not count
  * either, because the data directory belongs to the process like its ID.
- * @returns Lowercase SHA-256 hex. A route without a variant and variables keeps the digest that it
- * had before these keys existed.
+ * @returns Lowercase SHA-256 hex. Two routes that approve the same have the same digest, whether
+ * they name the variant `default` and an empty list of variables or leave them out. Such a route
+ * keeps the digest that it had before these keys existed.
  */
 export function routeDigest(route: RestrictedRoute): string {
-  const { restriction, settingsDigest, agent, tools, warming, variant, variables } = route;
+  const { restriction, settingsDigest, agent, tools, warming } = route;
 
   return jsonDigest({
     restriction: restrictionDigest(restriction),
@@ -290,21 +304,19 @@ export function routeDigest(route: RestrictedRoute): string {
     instructions: sortedApprovals(approvedInstructions(route)),
     warming,
     // JSON leaves an undefined key out, so a route without these two keeps its earlier digest.
-    variant,
-    variables: variables && sortedNames(variables),
+    variant: digestedVariant(route),
+    variables: digestedVariables(route),
   });
 }
 
-/**
- * The variables that a service needs on macOS and Linux. `PATH` finds an MCP server by its name.
- * `TMPDIR` names the private place of temporary files, which would otherwise lie in a shared one.
- */
-const unixVariables: ReadonlySet<string> = new Set(["PATH", "TMPDIR"]);
+/** The variable that a service needs on macOS and Linux. It finds an MCP server by its name. */
+const unixVariables: ReadonlySet<string> = new Set(["PATH"]);
 
 /**
- * The variables that a program needs on Windows to find the system, its shell and temporary files.
+ * The variables that a program needs on Windows to find the system and its shell.
  * A parent process adds each of them by itself when it is absent, and none holds a credential.
- * `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` belong to them too, but the service gets its own.
+ * `TEMP`, `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` belong to them too, but the service gets its
+ * own.
  */
 const windowsVariables: ReadonlySet<string> = new Set([
   "COMSPEC",
@@ -313,7 +325,6 @@ const windowsVariables: ReadonlySet<string> = new Set([
   "PATHEXT",
   "SYSTEMDRIVE",
   "SYSTEMROOT",
-  "TEMP",
   "USERDOMAIN",
   "USERNAME",
   "WINDIR",
@@ -334,7 +345,31 @@ type ServicePlaces = {
   readonly variables: readonly string[];
 };
 
-/** Name the private home under each variable with which Windows programs look for it. */
+/**
+ * Locate the temporary files of a service, which would otherwise lie in a place that others share.
+ * @param data Absolute data directory of the service.
+ * @returns The path of the directory, whether or not it exists.
+ */
+export function temporaryDirectory(data: string): string {
+  return join(data, "tmp");
+}
+
+/** Name the private temporary directory under each variable with which programs look for it. */
+function temporaryVariables(data: string) {
+  const temporary = temporaryDirectory(data);
+
+  return {
+    TMPDIR: temporary,
+    TMP: temporary,
+    TEMP: temporary,
+  };
+}
+
+/**
+ * Name the private home under each variable with which Windows programs look for it.
+ * @param home Absolute private home directory in the spelling of Windows.
+ * @returns The whole path, its drive or share without a separator at the end, and the rest of it.
+ */
 function windowsHome(home: string) {
   const { root } = win32.parse(home);
 
@@ -355,6 +390,7 @@ function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.
   return {
     HOME: home,
     ...profile,
+    ...temporaryVariables(data),
     XDG_DATA_HOME: data,
     XDG_CACHE_HOME: join(data, "cache"),
     XDG_STATE_HOME: join(data, "state"),
@@ -367,11 +403,12 @@ function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.
 }
 
 /**
- * Refuse to name a variable that decides what the service loads.
- * Any OpenCode variable can do so, and a later version can add another, so the prefix alone counts.
+ * Refuse a name that begins with `OPENCODE_` and one that the service sets itself, nothing more.
+ * Any OpenCode variable can decide what the service loads, and a later version can add another, so
+ * the prefix alone counts.
  */
 function requireForeignNames(variables: readonly string[], own: object) {
-  /** The service sets this variable itself or reads it as a setting, under any spelling. */
+  /** The service sets this variable itself or can read it as a setting, under any spelling. */
   function belongsToService(name: string) {
     const upperName = name.toUpperCase();
 
@@ -383,26 +420,70 @@ function requireForeignNames(variables: readonly string[], own: object) {
   }
 }
 
+/**
+ * Spell the name of a variable as a platform compares it.
+ * @param name Name in any spelling.
+ * @param platform Platform of the process that reads the variable.
+ * @returns The name in upper case on Windows, which reads a variable under every spelling, and
+ * otherwise the name itself.
+ */
+export function comparedName(name: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? name.toUpperCase() : name;
+}
+
+/**
+ * Read one variable under every spelling that means it.
+ * @param environment Environment to read. A plain object can hold several spellings.
+ * @param name Name of the variable.
+ * @param platform Platform whose comparison of names counts.
+ * @returns Each value that is set. The list is empty when the variable is absent or undefined.
+ */
+export function variableValues(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string[] {
+  const compared = comparedName(name, platform);
+
+  /** Take the value of a spelling that means the variable. */
+  function matchingValue([spelling, value]: [string, string | undefined]) {
+    const isMatch = value !== undefined && comparedName(spelling, platform) === compared;
+
+    return isMatch ? [value] : [];
+  }
+
+  return Object.entries(environment).flatMap(matchingValue);
+}
+
+/** Refuse a named variable without a value. A server would fail only later and without a reason. */
+function requireValues(
+  environment: NodeJS.ProcessEnv,
+  variables: readonly string[],
+  platform: NodeJS.Platform,
+) {
+  /** No spelling of the name has a value. */
+  function isAbsent(name: string) {
+    return variableValues(environment, name, platform).length === 0;
+  }
+
+  if (variables.some(isAbsent)) {
+    throw new Error("A named variable has no value");
+  }
+}
+
 /** Copy the variables that the platform needs and those that the route names. */
 function passedVariables(
   environment: NodeJS.ProcessEnv,
   variables: readonly string[],
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv {
-  const isWindows = platform === "win32";
-
-  const needed = isWindows ? windowsVariables : unixVariables;
-
-  /** Spell a name as the platform compares it. Windows reads a variable under every spelling. */
-  function comparedName(name: string) {
-    return isWindows ? name.toUpperCase() : name;
-  }
+  const needed = platform === "win32" ? windowsVariables : unixVariables;
 
   /** The route names the variable. */
   function isNamed(compared: string) {
     /** Both spellings mean the same variable. */
     function isSame(name: string) {
-      return comparedName(name) === compared;
+      return comparedName(name, platform) === compared;
     }
 
     return variables.some(isSame);
@@ -410,7 +491,7 @@ function passedVariables(
 
   /** The platform needs the variable, or the route names it. */
   function isPassed([name]: readonly [string, unknown]) {
-    const compared = comparedName(name);
+    const compared = comparedName(name, platform);
 
     return needed.has(compared) || isNamed(compared);
   }
@@ -427,9 +508,10 @@ function passedVariables(
  * @param places Places of the service and the names of the variables that a server needs.
  * @param platform Platform of the service. Any other than Windows counts as Unix.
  * @returns The variables that the platform needs, the named ones and those of the service itself. It
- * holds no password.
- * @throws An `Error` without the name when a named variable begins with `OPENCODE_` or is one that
- * this function sets.
+ * holds no password. `TMPDIR`, `TMP` and `TEMP` name `tmp` in the data directory on every platform.
+ * This function does not create that directory.
+ * @throws An `Error` without the name when a named variable begins with `OPENCODE_`, is one that
+ * this function sets, or is absent or undefined in the given environment.
  */
 export function restrictedEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -441,6 +523,8 @@ export function restrictedEnvironment(
   const own = ownVariables(places, platform);
 
   requireForeignNames(variables, own);
+
+  requireValues(environment, variables, platform);
 
   return {
     ...passedVariables(environment, variables, platform),
@@ -493,7 +577,7 @@ export function startRecord({
     data,
     home,
     settingsDigest,
-    variables: sortedNames(variables),
+    variables: distinctSortedNames(variables),
   };
 }
 

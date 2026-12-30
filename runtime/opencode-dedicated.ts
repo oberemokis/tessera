@@ -1,18 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { rmSync, writeFileSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { type Cause, Effect, Exit, Schema as S, Scope } from "effect";
+import { mayLieWithin, separatedEnvironment } from "./checkout-separation.ts";
 import {
   compiledDigest,
-  directoriesAbove,
   realPath,
   restrictedEnvironment,
   startRecord,
   startRecordName,
+  temporaryDirectory,
   type RestrictedRoute,
 } from "./opencode-settings.ts";
 import { isLoopbackHost, remote } from "./opencode.ts";
@@ -39,16 +41,16 @@ export type DedicatedPlan = {
   /** Locate the data directory, which no other service uses. */
   readonly data: string;
 
-  /** Locate the private home directory. */
+  /** Locate the private home directory. It is not that of the current user. */
   readonly home: string;
 
   /**
    * Supply the variables to choose from. The service gets only the needed and the named ones, and of
-   * `PATH` only the absolute entries that cannot lie in the checkout.
+   * `PATH` only the absolute entries that cannot lie in the checkout. At least one must be left.
    */
   readonly environment: NodeJS.ProcessEnv;
 
-  /** Name each approved variable that a server needs, as the route does. */
+  /** Name each approved variable that a server needs, as the route does. Each must have a value. */
   readonly variables: readonly string[];
 };
 
@@ -86,37 +88,6 @@ function refusePlan() {
   });
 }
 
-/** List a path itself and every directory that its spelling names on the way. */
-function pathSteps(path: string) {
-  return [path, ...directoriesAbove(path)];
-}
-
-/**
- * Tell whether a path can lead into a directory. Both its spelling and the place that its links
- * lead to count, because whoever works in the directory can point a link there elsewhere. An
- * unresolved path cannot disprove anything.
- * @param path Absolute path to judge, which can lead through links.
- * @param directory Absolute directory that it must not lead into.
- * @returns True if the path is spelled through the directory, if it leads to the directory or below
- * it, or if one of the two cannot be resolved.
- */
-function mayLieWithin(path: string, directory: string) {
-  const place = realPath(path);
-
-  const root = realPath(directory);
-
-  if (place === undefined) {
-    return true;
-  }
-
-  /** The step is the directory, however it is spelled. */
-  function isDirectory(step: string) {
-    return realPath(step) === root;
-  }
-
-  return root === undefined || [...pathSteps(path), ...pathSteps(place)].some(isDirectory);
-}
-
 /** Every path means the same for this process and the service. */
 function areAbsolute({ command, checkout, directory, settings, data, home }: DedicatedPlan) {
   return [command, checkout, directory, settings, data, home].every(isAbsolute);
@@ -141,50 +112,22 @@ function areSeparate(plan: DedicatedPlan) {
   return !mayTouchCheckout(plan) && !mayLieWithin(plan.directory, plan.data);
 }
 
+/**
+ * The home may be that of the current user. Its settings, logins and keys would then reach the
+ * service, although the plan promises a private home.
+ */
+function mayBeUserHome({ home }: DedicatedPlan) {
+  try {
+    return realPath(home) === realPath(homedir());
+  } catch {
+    // The lookup can fail for a user without a home, and then nothing tells the two apart.
+    return true;
+  }
+}
+
 /** The service can use the places of the plan. */
 function hasSafePaths(plan: DedicatedPlan) {
-  return areAbsolute(plan) && areSeparate(plan);
-}
-
-/** The variable lists the directories of programs. Windows reads it under every spelling. */
-function isSearchPath(name: string) {
-  const compared = process.platform === "win32" ? name.toUpperCase() : name;
-
-  return compared === "PATH";
-}
-
-/** Keep the entries of a search path that work on the project cannot fill with programs. */
-function safeSearchPath(
-  searchPath: string,
-  checkout: string,
-):
-  /** The entries that are left, in their given order. */
-  | string
-  /** No entry is left. An empty text would mean the working directory. */
-  | undefined {
-  /** The entry means one directory for every process, and it lies outside of the checkout. */
-  function isSafe(entry: string) {
-    return isAbsolute(entry) && !mayLieWithin(entry, checkout);
-  }
-
-  const entries = searchPath.split(delimiter).filter(isSafe);
-
-  return entries.length > 0 ? entries.join(delimiter) : undefined;
-}
-
-/**
- * Drop each unsafe entry of `PATH`. OpenCode 2.5.1 finds a server that is named without a path
- * through such an entry, also through a relative one, as observed on macOS.
- */
-function withSafeSearchPath(environment: NodeJS.ProcessEnv, checkout: string): NodeJS.ProcessEnv {
-  /** Judge only the search path. The start leaves out a variable without a value. */
-  function filterVariable([name, value]: [string, string | undefined]) {
-    const isJudged = value !== undefined && isSearchPath(name);
-
-    return [name, isJudged ? safeSearchPath(value, checkout) : value];
-  }
-
-  return Object.fromEntries(Object.entries(environment).map(filterVariable));
+  return areAbsolute(plan) && areSeparate(plan) && !mayBeUserHome(plan);
 }
 
 /** Build the environment of the service with its own password in place of any given one. */
@@ -199,7 +142,7 @@ function serviceEnvironment(plan: DedicatedPlan, password: string): NodeJS.Proce
   };
 
   return {
-    ...withSafeSearchPath(restrictedEnvironment(environment, places), checkout),
+    ...separatedEnvironment(restrictedEnvironment(environment, places), checkout),
     OPENCODE_SERVER_PASSWORD: password,
   };
 }
@@ -394,6 +337,29 @@ const requireSameSettings = Effect.fn(function* ({ settings }: DedicatedPlan, di
   }
 });
 
+/**
+ * Create the private directory for the temporary files of the service. One that exists keeps its
+ * content, because Tessera cannot tell whether anybody still needs it.
+ */
+function prepareTemporary({ data, checkout }: DedicatedPlan) {
+  return Effect.try({
+    /** Judge the directory after its creation, because a link can already lie at its path. */
+    try: function createTemporary() {
+      const temporary = temporaryDirectory(data);
+
+      mkdirSync(temporary, {
+        recursive: true,
+        mode: 0o700,
+      });
+
+      if (mayLieWithin(temporary, checkout)) {
+        throw new Error("The temporary directory may lie in the checkout");
+      }
+    },
+    catch: refusePlan,
+  });
+}
+
 /** Record the start in the data directory, so that a route cannot name the data of another one. */
 function writeRecord(
   { data, settings, home, variables }: DedicatedPlan,
@@ -449,12 +415,14 @@ const startService = Effect.fn(function* (plan: DedicatedPlan) {
   const password = randomBytes(32).toString("base64url");
 
   const environment = yield* Effect.try({
-    /** Refuse a named variable of the service before the start. */
+    /** Refuse variables that the service must not get, or that it lacks, before the start. */
     try: function buildEnvironment() {
       return serviceEnvironment(plan, password);
     },
     catch: refusePlan,
   });
+
+  yield* prepareTemporary(plan);
 
   const program = yield* ownProgram(plan, environment);
 
@@ -489,16 +457,25 @@ const startService = Effect.fn(function* (plan: DedicatedPlan) {
  * the scope of the caller stays open.
  * @param plan Program, places and variables of the service. The result names the same places. Of
  * `PATH` the service gets only the absolute entries that can be resolved and lie outside of the
- * checkout, or no `PATH` when none is left.
+ * checkout. Its temporary files go to `tmp` in the data directory. The start creates that directory
+ * if it is missing and never empties it.
  * @returns The running service. The data directory then records its process, its settings, data and
  * home directories, the digest of its compiled settings and the names of its variables. The effect
- * fails with `Unavailable` before anything starts in these cases: a path is relative or cannot be
- * resolved, the program or the working, settings, data or home directory may lie in the checkout,
- * the working directory may lie in the data directory, the compiled settings cannot be read, or a
- * named variable belongs to the service itself. A link in the checkout counts as a place in it,
- * wherever it leads. The effect fails with `UnknownOutcome` if the program cannot start, does not
- * announce a loopback address in time or cannot be recorded, or if the compiled settings changed
- * during the start.
+ * fails with `Unavailable` before the program runs in these cases:
+ *
+ * - A path is relative or cannot be resolved.
+ * - The program or the working, settings, data, home or temporary directory may lie in the
+ *   checkout. A link in the checkout counts as a place in it, wherever it leads.
+ * - The working directory may lie in the data directory.
+ * - The home directory is that of the current user, or that one is unknown.
+ * - The compiled settings cannot be read, or the temporary directory cannot be created.
+ * - A named variable belongs to the service itself or has no value.
+ * - `PATH` is given and has no safe entry.
+ * - On Windows, `PATH`, `COMSPEC`, `SYSTEMROOT` or `WINDIR` is absent, or one of the last three is
+ *   relative or may lie in the checkout.
+ *
+ * The effect fails with `UnknownOutcome` if the program cannot start, does not announce a loopback
+ * address in time or cannot be recorded, or if the compiled settings changed during the start.
  */
 export function startDedicatedService(
   plan: DedicatedPlan,

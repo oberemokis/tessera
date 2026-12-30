@@ -1116,12 +1116,16 @@ export function isUnfinished(call: unknown): boolean {
   return status === "streaming" || status === "pending" || status === "running";
 }
 
-/** The session rules deny the tool. Rules that the stage can run without prove no denial. */
+/**
+ * A failed call of this tool cannot have run. One action can offer several tools, but the session
+ * gate requires the offered tools to equal the names in `route.tools` exactly, so no tool outside
+ * the route was offered. A stage that can run without its tool rules proves nothing of this.
+ */
 function isDeniedTool({ tools, restriction }: RestrictedRoute, name: string) {
   return !tools.includes(name) && !restriction.optional.includes("tools");
 }
 
-/** The tool changes nothing, or the session rules deny it. A nameless tool could be any other. */
+/** The tool changes nothing, or it was never offered. A nameless tool could be any other. */
 function isHarmlessTool(route: RestrictedRoute, call: unknown) {
   const name = settingAt(call, "name");
 
@@ -1158,6 +1162,13 @@ function isNeverOpen() {
   return false;
 }
 
+/** The part only shows what the model wrote or thought, so it had no effect. */
+function isModelText(part: unknown) {
+  const type = settingAt(part, "type");
+
+  return type === "text" || type === "reasoning";
+}
+
 /**
  * Look for a tool call that the stage must not have. Another client can answer a waiting request,
  * so only the history shows what had an effect. Reads the file system to resolve links.
@@ -1168,8 +1179,9 @@ function isNeverOpen() {
  * @param isStillOpen Recognizes a call that can still be refused, which is then skipped. Pass
  * `isUnfinished` while the session works. Omit it for a finished session, where an unfinished call
  * can have had an effect.
- * @returns True if any call is neither harmless nor an answered read that the route permits now, or
- * if the content of a model reply cannot be read.
+ * @returns True if any call is neither harmless nor an answered read that the route permits now, if
+ * the content of a model reply cannot be read, or if it has a part other than text, reasoning and a
+ * tool call. Such a part counts in a running session too.
  */
 export function hasForbiddenCall(
   route: RestrictedRoute,
@@ -1215,10 +1227,14 @@ export function hasForbiddenCall(
 
     const messageID = settingAt(message, "id");
 
-    /** The part is a tool call that no rule excuses. */
+    /** The part is a tool call that no rule excuses, or nobody knows what it did. */
     function isForbiddenPart(part: unknown) {
-      if (settingAt(part, "type") !== "tool") {
+      if (isModelText(part)) {
         return false;
+      }
+
+      if (settingAt(part, "type") !== "tool") {
+        return true;
       }
 
       const isExcused =

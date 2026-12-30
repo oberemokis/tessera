@@ -330,6 +330,14 @@ function lacksAnswer({ reason }: RuntimeFailure) {
   return reason === "UnknownOutcome";
 }
 
+/**
+ * The service may still be about to list the agent. Another process or version at its address never
+ * becomes the admitted one, so waiting for it would only hide that failure behind a missing agent.
+ */
+function mayStillListAgent(failure: RuntimeFailure) {
+  return lacksAnswer(failure) && failure !== otherProcess;
+}
+
 /** Report that the service gave no agent. */
 function withoutAgent() {
   return Effect.succeed(undefined);
@@ -486,7 +494,8 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   /**
    * Refuse a service before anything opens the project. The files are judged on both sides of the
    * anonymous request: before it, so that an unfit service gets no request, and after it, because
-   * they can change while it is on its way.
+   * they can change while it is on its way. The gaps of the second judgement go to the receiver of
+   * the caller, and the call fails if that receiver fails or if nobody takes a gap.
    */
   const admit = Effect.fn(function* (
     info: unknown,
@@ -522,10 +531,12 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   });
 
   /**
-   * Judge the process and its files again after `admit` has passed in the same call. This sends no
-   * second anonymous request. The last argument is the service information that has passed.
+   * Judge the process and its files again after the claim, once `admit` has passed in the same call.
+   * This sends no second anonymous request. The last argument is the service information that has
+   * passed. The gaps go to the receiver of the caller, and the call fails if that receiver fails or
+   * if nobody takes a gap.
    */
-  const admitAgain = Effect.fn(function* (info: unknown, admitted: unknown) {
+  const admitAfterClaim = Effect.fn(function* (info: unknown, admitted: unknown) {
     const gaps = yield* judgeAgain(info, admitted);
 
     yield* discloseGaps("activation", gaps);
@@ -535,7 +546,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
    * Ask again which process answers during a creation, and judge it and its files. This belongs to
    * the gate that `admit` has passed with the given information, so it discloses nothing.
    */
-  const readmit = Effect.fn(function* (target: Target, admitted: unknown) {
+  const recheckCreation = Effect.fn(function* (target: Target, admitted: unknown) {
     const info = yield* checkService(target, "create");
 
     yield* judgeAgain(info, admitted);
@@ -675,7 +686,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     whileAllowed: GuardedRead,
   ) {
     // Another process can take the address between two reads, and this read opens the project.
-    yield* readmit(target, admitted);
+    yield* recheckCreation(target, admitted);
 
     const agent = yield* readAgent(whileAllowed);
 
@@ -691,12 +702,13 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
   /**
    * Wait for the agent, because the service configures it shortly after the project opens. A denied
-   * process ends the wait at once. Only the process of the given service information can pass.
+   * process and another version end the wait at once with their own failure. Only the process of the
+   * given service information can pass.
    */
   function awaitAgent(target: Target, admitted: unknown, whileAllowed: GuardedRead) {
     return requireAgent(target, admitted, whileAllowed).pipe(
       Effect.retry({
-        while: lacksAnswer,
+        while: mayStillListAgent,
         schedule: Schedule.spaced(100),
       }),
       Effect.timeoutOrElse({
@@ -797,7 +809,8 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
   /**
    * Judge every control from fresh answers of the service and from the files. Only a submission has
-   * a payload, whose copies of the root instructions count beside the loaded ones.
+   * a payload, whose copies of the root instructions count beside the loaded ones. The gaps go to
+   * the receiver of the caller, and the call fails if that receiver fails or if nobody takes a gap.
    */
   const judgeSession = Effect.fn(function* (
     gate: Gate,
@@ -859,7 +872,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   function permitsRead(target: Target, request: WaitingRequest) {
     const decision = decideRead(route, checkout(), request);
 
-    // Every answer asks the access rule, and asks it last, so that nothing separates the two.
+    // Every permission asks the access rule, and asks it last, so that nothing separates the two.
     return canAccess(target, "read") && decision === "once";
   }
 
@@ -883,7 +896,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
     /** Return the call only if it is known and the route and the access rule permit its read. */
     function permittedCall() {
-      // The access rule is asked only for a known call.
+      // A request without a known call is refused in any case, so nobody asks the access rule.
       if (!call) {
         return;
       }
@@ -1066,8 +1079,8 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   return {
     startupEvidence,
     admit,
-    admitAgain,
-    readmit,
+    admitAfterClaim,
+    recheckCreation,
     admitProcess,
     mayOpenProject,
     awaitAgent,

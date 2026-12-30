@@ -238,6 +238,13 @@ The PostgreSQL suite starts an isolated authenticated OpenCode CLI service
 with a local model fixture. It discards the prompt acknowledgement and
 reconnects through a new client and database runtime.
 
+### Upgrade an existing database
+
+The answers to permission requests are saved in the table
+`tessera_opencode_answers`, which belongs to `migrateOperations` in
+[operations.ts](operations.ts). Run that step again on an existing database before
+this version runs, also if you use no restricted stage.
+
 ## Native background work
 
 An agent can start child sessions and background commands that outlive its
@@ -784,12 +791,8 @@ While the adapter creates a session, it asks again which process answers: before
 each read of the agent and directly before it creates the session. A refusal
 after the reservation spends the operation.
 
-### Upgrade an existing database
-
-The answers to permission requests are saved in the table
-`tessera_opencode_answers`, which belongs to `migrateOperations` in
-[operations.ts](operations.ts). Run that step again on an existing database before
-this version runs, also if you use no restricted stage.
+An existing database needs an [upgrade](#upgrade-an-existing-database) first, as
+for every use of OpenCode.
 
 ### Start a dedicated service
 
@@ -809,9 +812,10 @@ the start.
 2. Call [startDedicatedService](opencode-dedicated.ts). Every path in its plan is
    absolute, and every directory exists. The working directory, `settings`, `data`
    and `home` lie outside of the checkout, and the working directory also lies
-   outside of `data`. A plan that breaks these rules, or whose compiled settings
-   cannot be read, fails as `Unavailable` before anything starts. No other service
-   may use the data directory.
+   outside of `data`. `home` is not the home of the current user, also not through
+   a link. A plan that breaks these rules, or whose compiled settings cannot be
+   read, fails as `Unavailable` before the program runs. No other service may use
+   the data directory.
 3. Give the adapter the returned `baseUrl` and `headers`. Put the returned
    `service` into the route, with the SHA-256 digest of the compiled
    `opencode.jsonc` and the same `variables` as in the plan. If the stage uses a
@@ -820,8 +824,18 @@ the start.
 The program must lie outside of the checkout too. The service gets only those
 entries of `PATH` that are absolute and lie outside of the checkout. An entry that
 is spelled through the checkout or leads into it falls away. A link elsewhere that
-leads out again through a link in the checkout is not recognized. On Windows
-`HOMEDRIVE` and `HOMEPATH` name the private home of the service.
+leads out again through a link in the checkout is not recognized. If a given `PATH`
+has no entry left, the start fails as `Unavailable`.
+
+On Windows the plan must also give `PATH`, `COMSPEC`, `SYSTEMROOT` and `WINDIR`,
+because the parent process would add its own value for a missing one. The last three
+must be absolute and lie outside of the checkout. Otherwise the start fails as
+`Unavailable`. `HOMEDRIVE` and `HOMEPATH` name the private home of the service there.
+
+Temporary files of the service go to `tmp` in the data directory. The start creates
+this directory with access for the current user only and fails as `Unavailable` if it
+cannot, or if the path may lead into the checkout. Tessera never empties the
+directory, so remove old files yourself while no service uses it.
 
 The service gets a free port on `127.0.0.1` and a new password. The start is
 recorded in `tessera-service.json` in the data directory: the process ID, the
@@ -844,7 +858,8 @@ once, for example with [`Plan.required`](../memory/packet.ts). Otherwise the
 submission is refused, and the refusal lists the blocker.
 
 The checkout must be the root of its own repository or linked worktree. A `.git`
-directory needs `HEAD`, `objects` and `refs`. The content of a `.git` file is not
+directory needs `HEAD`, `objects` and `refs`. `HEAD` must name a ref below `refs/`
+or hold a commit of 40 or 64 hexadecimal digits. The content of a `.git` file is not
 checked. OpenCode 2.5.1 keeps the directory of such a file as its project, also if
 the file is unusable. This was observed on macOS.
 
@@ -871,14 +886,17 @@ on the runtime.
 
 The environment of the service starts empty. These variables reach it:
 
-- `PATH` and `TMPDIR`, or on Windows those that every program needs.
-- Its own `HOME`, data, cache and state directories, OpenCode settings and
-  password.
+- `PATH`, or on Windows the variables that every program needs.
+- Its own `HOME`, data, cache, state and temporary directories, OpenCode settings
+  and password.
 - Each variable that you list in `variables`. Proxies and provider keys are
   missing unless you name them.
 
 A listed name that begins with `OPENCODE_` or that the service sets itself ends
-the start as `Unavailable`. The route and the record hold only names, never
+the start as `Unavailable`. The names `TMPDIR`, `TMP` and `TEMP` belong to the
+service on every platform, so you cannot list them. Each listed variable must have a
+value in the `environment` of the plan. Otherwise the service does not start, and the
+failure is `Unavailable` too. The route and the record hold only names, never
 values. Treat each named variable as visible to the `shell` tool and to every MCP
 server of the service. That the real service and its MCP servers can read a named
 variable is not proven.
@@ -892,11 +910,15 @@ control as optional:
 - The service answers without a password. The adapter sends one `GET /api/info`
   without credentials before it opens the project. Only the status 401 passes. Any
   other answer is `Denied` with the source `service` and the rule `Unapproved`. No
-  answer gives `UnknownOutcome`. This request goes through your `fetch` option too.
+  answer gives `UnknownOutcome`. The one exception is a
+  [cancellation](#cancel-a-restricted-stage) with proven settings, which opens the
+  project without this request. This request goes through your `fetch` option too.
   A function that adds credentials itself makes the check meaningless. Put them in
   `headers` instead.
-- A root instruction does not reach the model exactly once. The copies in the
-  payload and those that the service has loaded count together.
+- An approved root instruction does not reach the model exactly once. The copies in
+  the payload and those in the session context count together. They are counted only
+  at the `submission`. If the service reports no live context there, the copies
+  cannot be counted, and the stage is refused as well.
 
 These cases also block if the route names a `service`:
 
@@ -982,6 +1004,8 @@ nothing but permitted parts:
 - A call that ended with exactly `The user declined this tool call` is harmless,
   unless it is a call of `execute`.
 - Any other failed call leaves the outcome unknown.
+- A part of a model reply other than text, reasoning or a tool call leaves the
+  outcome unknown, also while the stage runs.
 
 A message that shows instructions must hold approved content in the form that
 OpenCode 2.5.1 writes. Any other one gives `UnknownOutcome` with a blocker for
@@ -1010,6 +1034,10 @@ Before it sends a stop request, it checks:
 If one of them does not match, or if the service information, the session record
 or the saved operation cannot be read, nothing is sent and the call fails. Work
 that cannot be observed for another reason is still stopped.
+
+With proven settings the call opens the project to observe the work. It does so
+without the anonymous `GET /api/info` that any other call sends before it opens
+the project.
 
 Without proven settings the saved record alone decides whether the stage has
 ended. If it already proves the end, it keeps that result: the requests go out,

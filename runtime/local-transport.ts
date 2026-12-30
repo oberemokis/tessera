@@ -17,17 +17,27 @@ function trimEntry(entry: string) {
   return entry.trim();
 }
 
+/** Split one list of exceptions into its entries. */
+function exceptionEntries(exceptions: string) {
+  return exceptions.split(",").map(trimEntry);
+}
+
+/** List the exceptions under each spelling that the process has. */
+function presentLists({ NO_PROXY, no_proxy }: NodeJS.ProcessEnv) {
+  return [NO_PROXY, no_proxy].filter(isPresent);
+}
+
 /** Every present list of exceptions covers the host, and there is at least one. */
-function isExcepted(host: string, { NO_PROXY, no_proxy }: NodeJS.ProcessEnv) {
+function isExcepted(host: string, environment: NodeJS.ProcessEnv) {
   /** The list names exactly this host or every host. Runtimes read any other form differently. */
   function coversHost(exceptions: string) {
-    const entries = exceptions.split(",").map(trimEntry);
+    const entries = exceptionEntries(exceptions);
 
     return entries.includes(host) || entries.includes("*");
   }
 
   // Runtimes prefer different spellings, so one list alone proves nothing while both are present.
-  const lists = [NO_PROXY, no_proxy].filter(isPresent);
+  const lists = presentLists(environment);
 
   return lists.length > 0 && lists.every(coversHost);
 }

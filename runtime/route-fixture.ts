@@ -3,8 +3,29 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { onTestFinished } from "vitest";
 import { sha256 } from "../digest.ts";
-import type { RestrictedRoute } from "./opencode-settings.ts";
+import { startRecordName, type RestrictedRoute } from "./opencode-settings.ts";
 import type { Control, ControlEvidence } from "./restrictions.ts";
+
+/** Name the directories of one service. */
+type ServiceDirectories = NonNullable<RestrictedRoute["service"]>;
+
+/**
+ * Locate the compiled file in the settings directory of a service.
+ * @param place Installation, layout or service with this directory.
+ * @returns The path of the file, which can be missing.
+ */
+export function compiledPath({ settings }: Pick<ServiceDirectories, "settings">) {
+  return join(settings, "opencode.jsonc");
+}
+
+/**
+ * Locate the record of the start in the data directory of a service.
+ * @param place Installation, layout or service with this directory.
+ * @returns The path of the record, which can be missing.
+ */
+export function recordPath({ data }: Pick<ServiceDirectories, "data">) {
+  return join(data, startRecordName);
+}
 
 /**
  * List the controls that can act while a service starts, in their judged order. Tests compare the

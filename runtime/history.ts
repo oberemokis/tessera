@@ -49,7 +49,12 @@ export function correlation(target: Target) {
   };
 }
 
-/** Tell whether the metadata of a prompt names exactly this dispatch and nothing else. */
+/**
+ * Tell whether the metadata of a session or a prompt names exactly this dispatch and nothing else.
+ * @param target Target of the dispatch.
+ * @param metadata Metadata of any shape, as the service returned it.
+ * @returns False also for a further key, because Tessera never attaches one.
+ */
 export function namesDispatch(target: Target, metadata: unknown) {
   return isDeepStrictEqual(metadata, correlation(target));
 }

@@ -25,7 +25,7 @@ import {
 } from "./runtime.ts";
 import { createAccessPolicy } from "./access-policy.ts";
 import { type ChildLimits, checkedLimits, judgeChildren } from "./child-limits.ts";
-import { correlation } from "./history.ts";
+import { correlation, namesDispatch } from "./history.ts";
 import { requireDirectTransport } from "./local-transport.ts";
 import { openCodeAnswers } from "./opencode-answers.ts";
 import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
@@ -339,7 +339,7 @@ type CreationGate = {
    * Ask again which process answers, judge its files and refuse another process than the admitted
    * one. This opens no project, sends no anonymous request and discloses nothing.
    */
-  readmit: (target: Target, admitted: unknown) => Effect.Effect<void, RuntimeFailure>;
+  recheckCreation: (target: Target, admitted: unknown) => Effect.Effect<void, RuntimeFailure>;
 
   /**
    * Open the project and wait until the service knows the agent of the session. The process is
@@ -360,7 +360,7 @@ function passGate() {
 /** Stages without an approved route pass every gate. */
 const openGate: CreationGate = {
   admit: passGate,
-  readmit: passGate,
+  recheckCreation: passGate,
   awaitAgent: passGate,
 };
 
@@ -829,7 +829,7 @@ export function assignment(
         session.revert !== undefined ||
         violatesRestriction() ||
         session.projectID !== project ||
-        !isDeepStrictEqual(session.metadata, correlation(target))
+        !namesDispatch(target, session.metadata)
       );
     }
 
@@ -902,7 +902,7 @@ export function assignment(
 
     // The reservation can wait so long that another process takes the address. A refusal here keeps
     // the operation spent on purpose, because a reservation is never reclaimed.
-    yield* withholdFailure(gate.readmit(target, info), target, "create");
+    yield* withholdFailure(gate.recheckCreation(target, info), target, "create");
 
     const session = yield* remote(
       /** Reauthorize creation and request a fixed-title session with target metadata and applicable restrictions. */
@@ -1588,7 +1588,7 @@ function adapter(
     // judgement sends requests that open the project, so the process must be proven before it.
     const info = yield* checkService(target, "dispatch");
 
-    yield* stage.admitAgain(info, saved.info);
+    yield* stage.admitAfterClaim(info, saved.info);
 
     const current = {
       ...saved,
@@ -2124,7 +2124,10 @@ type LiveOptions = Pick<
   | "allow"
   /** The transport belongs to the credentials. */
   | "fetch"
-  /** The receiver of the gaps changes no decision, so it is no part of the identity. */
+  /**
+   * Each binding takes its own receiver of the gaps, like the access rule, so it is no part of the
+   * identity. A gap without a receiver stops the call.
+   */
   | "disclose"
 >;
 
@@ -2157,7 +2160,8 @@ function placeIdentity(place?: Place) {
  * the service is not on a loopback address or when this process would reach it through a proxy. It
  * throws for limits for children that bound nothing or stand beside a restricted route.
  * Registration fixes the URL, the model, the approved route, the limits for children and the offer
- * of pending decisions. Each binding takes the current headers and access rule.
+ * of pending decisions. Each binding takes the current headers, transport, access rule and receiver
+ * of gaps. None of these is part of the identity.
  */
 export function openCodeExecutor(options: ServiceOptions): Registration<Executor> {
   const { baseUrl } = options;

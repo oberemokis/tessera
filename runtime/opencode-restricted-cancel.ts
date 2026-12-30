@@ -1,13 +1,12 @@
 import { Effect, Schema as S } from "effect";
-import { isDeepStrictEqual } from "node:util";
-import { correlation } from "./history.ts";
+import { namesDispatch } from "./history.ts";
 import type { restrictedStage } from "./opencode-restricted-session.ts";
 import type { Admission, assignment, KnownEnd, remote, Work } from "./opencode.ts";
 import { isSubmittedTo, otherProcess, uncertain } from "./operations.ts";
 import type { RuntimeFailure, Target } from "./runtime.ts";
 
 /** Borrow the two judgements of the stage that a stop needs. Neither sends a request. */
-type Stage = Pick<
+type StageGates = Pick<
   ReturnType<typeof restrictedStage>,
   /** Require the approved process and name it. */
   | "admitProcess"
@@ -74,7 +73,7 @@ const isSessionRecord = S.is(sessionRecord);
  * @returns The way to the known end. It saves no cancellation and sends no stop request. With proven
  * settings the observation saves what it reads.
  */
-export function restrictedCancellation(stage: Stage, host: Host) {
+export function restrictedCancellation(stage: StageGates, host: Host) {
   const { client, checkService, guard, confirm, ledger } = host;
 
   const { directory, remote: bounded, readEnd, recallEnd } = host;
@@ -118,11 +117,7 @@ export function restrictedCancellation(stage: Stage, host: Host) {
 
     /** The record names this session, the checkout of the adapter and the whole target. */
     function isOwn({ id, location, metadata }: SessionRecord) {
-      return (
-        id === session &&
-        location.directory === directory &&
-        isDeepStrictEqual(metadata, correlation(target))
-      );
+      return id === session && location.directory === directory && namesDispatch(target, metadata);
     }
 
     const record = yield* readRecord(work);

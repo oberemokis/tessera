@@ -16,6 +16,7 @@ import {
 } from "./opencode-dedicated.ts";
 import type { RestrictedRoute } from "./opencode-settings.ts";
 import type { Options } from "./opencode.ts";
+import { compiledPath } from "./route-fixture.ts";
 import {
   complete,
   serviceOptions,
@@ -398,7 +399,7 @@ function install(place: Installation, provider: ProviderSettings, variation: Var
     ...serverSettings(place, variation),
   };
 
-  writeSettings(join(place.settings, "opencode.jsonc"), compile ? compile(settings) : settings);
+  writeSettings(compiledPath(place), compile ? compile(settings) : settings);
 
   // A dedicated service starts only if both exist.
   for (const directory of [place.data, workDirectory(place)]) {
@@ -416,8 +417,8 @@ function install(place: Installation, provider: ProviderSettings, variation: Var
   prepare?.(place);
 }
 
-/** Locate the OpenCode program, because a dedicated service starts only from an absolute path. */
-function openCodeProgram() {
+/** Look for the OpenCode program in each directory of this search path. */
+function findProgram(searchPath: string) {
   /** Locate the program as if it lay in this directory. */
   function programIn(directory: string) {
     return join(directory, "opencode");
@@ -428,7 +429,12 @@ function openCodeProgram() {
     return existsSync(path);
   }
 
-  const program = (process.env.PATH ?? "").split(delimiter).map(programIn).find(isPresent);
+  return searchPath.split(delimiter).map(programIn).find(isPresent);
+}
+
+/** Locate the OpenCode program, because a dedicated service starts only from an absolute path. */
+function openCodeProgram() {
+  const program = findProgram(process.env.PATH ?? "");
 
   assert(program !== undefined);
 
@@ -627,7 +633,7 @@ function approvedRoute(
       stage: "STAGE-build",
       optional: [],
     },
-    settingsDigest: sha256(readFileSync(join(place.settings, "opencode.jsonc"))),
+    settingsDigest: sha256(readFileSync(compiledPath(place))),
     agent: "reviewer",
     tools: ["read"],
     skills: [],

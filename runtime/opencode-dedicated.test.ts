@@ -7,18 +7,32 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { inspect } from "node:util";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256 } from "../digest.ts";
 import { startDedicatedService } from "./opencode-dedicated.ts";
-import { startRecordName } from "./opencode-settings.ts";
+import { compiledPath, recordPath } from "./route-fixture.ts";
 import { RuntimeFailure } from "./runtime.ts";
+
+vi.mock(
+  import("node:os"),
+  /** Let a test choose the home of the current user, so that the real one stays out of it. */
+  async function chooseUserHome(load) {
+    const os = await load();
+
+    return {
+      ...os,
+      homedir: vi.fn(os.homedir),
+    };
+  },
+);
 
 /** Supply what one start needs. */
 type Plan = Parameters<typeof startDedicatedService>[0];
@@ -90,27 +104,54 @@ function readReport({ report }: Layout): Report {
   return JSON.parse(readFileSync(report, "utf8"));
 }
 
-/** Kill a program of the layout that a failed test left behind. */
-function killLeftProgram(layout: Layout) {
-  if (!existsSync(layout.report)) {
-    return;
-  }
-
-  const { pid } = readReport(layout);
-
-  const isLeft = isAlive(pid);
+/** Kill a process that still runs. */
+function killLeft(pid: number) {
+  // Zero and negative numbers would name whole groups of processes.
+  const isLeft = pid > 0 && isAlive(pid);
 
   if (isLeft) {
     process.kill(pid, "SIGKILL");
   }
 }
 
-/** Kill every program that still runs, remove every temporary directory and restore variables. */
+/** Kill a program of the layout that a failed test left behind. */
+function killLeftProgram(layout: Layout) {
+  if (!existsSync(layout.report)) {
+    return;
+  }
+
+  killLeft(readReport(layout).pid);
+}
+
+/** Locate the file in which a program names the child that it leaves behind. */
+function childPath({ data }: Layout) {
+  return join(data, "child.pid");
+}
+
+/** Read the child that the program left behind. */
+function readChild(layout: Layout) {
+  return Number(readFileSync(childPath(layout), "utf8"));
+}
+
+/** Kill the child that a program of the layout left behind. */
+function killLeftChild(layout: Layout) {
+  if (!existsSync(childPath(layout))) {
+    return;
+  }
+
+  killLeft(readChild(layout));
+}
+
+/** Kill every process that still runs, remove every temporary directory and restore variables. */
 function cleanUp() {
   vi.unstubAllEnvs();
 
+  vi.mocked(homedir).mockReset();
+
   for (const layout of layouts.splice(0)) {
     killLeftProgram(layout);
+
+    killLeftChild(layout);
 
     rmSync(layout.base, {
       recursive: true,
@@ -166,6 +207,49 @@ const rewritingProgram = `
   ${servingProgram()}
 `;
 
+/** Leave a marker in the data directory. */
+const markStatement = 'writeFileSync(process.env.XDG_DATA_HOME + "/marker", "");';
+
+/** Print the address and leave a marker only when the input ends. */
+const markingProgram = `
+  ${addressStatement("http://127.0.0.1:4096")}
+  process.stdin.resume();
+  process.stdin.on("end", () => {
+    ${markStatement}
+    process.exit(0);
+  });
+`;
+
+/** Print the address, then more output than a pipe can hold, and only then leave a marker. */
+const floodingProgram = `
+  const { writeSync } = require("node:fs");
+
+  // A direct write waits for the reader, while the stream of Node would keep the rest in memory.
+  writeSync(1, JSON.stringify({ url: "http://127.0.0.1:4096" }) + "\\n");
+
+  let left = Buffer.alloc(2 * 1024 * 1024, "x");
+
+  while (left.length > 0) {
+    left = left.subarray(writeSync(1, left));
+  }
+
+  ${markStatement}
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+`;
+
+/** Leave a child behind that only holds the output of the program. */
+const leavingProgram = `
+  const child = require("node:child_process").spawn("/bin/sleep", ["20"], {
+    detached: true,
+    stdio: ["ignore", "inherit", "ignore"],
+  });
+
+  child.unref();
+  writeFileSync(process.env.XDG_DATA_HOME + "/child.pid", String(child.pid));
+  ${servingProgram()}
+`;
+
 /** Write the program, which first reports what it got and then runs the given statements. */
 function writeProgram({ command, report }: Layout, statements: string) {
   const text = `#!${process.execPath}
@@ -190,11 +274,6 @@ ${statements}
   writeFileSync(command, text);
 
   chmodSync(command, 0o755);
-}
-
-/** Locate the compiled file in a settings directory. */
-function compiledPath(settings: string) {
-  return join(settings, "opencode.jsonc");
 }
 
 /** Create the directories of one service, its compiled settings and its program. */
@@ -224,7 +303,7 @@ function createLayout(statements: string = servingProgram()): Layout {
     mkdirSync(path);
   }
 
-  writeFileSync(compiledPath(layout.settings), compiledSettings);
+  writeFileSync(compiledPath(layout), compiledSettings);
 
   writeProgram(layout, statements);
 
@@ -255,7 +334,7 @@ function checkoutEntries({ base, checkout }: Layout) {
 
   symlinkSync(outside, link);
 
-  return [tools, "tools", "", link];
+  return [tools, "tools", ".", "", link];
 }
 
 /** Ask whether the program of the layout runs now. */
@@ -312,9 +391,14 @@ function serviceOf({ service }: Started) {
   return service;
 }
 
-/** Locate the record of the start in the data directory. */
-function recordPath({ data }: Layout) {
-  return join(data, startRecordName);
+/** Locate the directory for temporary files that the start keeps in the data directory. */
+function temporaryPath({ data }: Layout) {
+  return join(data, "tmp");
+}
+
+/** Locate the marker that a program leaves in the data directory. */
+function markerPath({ data }: Layout) {
+  return join(data, "marker");
 }
 
 /** Read the record of the start. */
@@ -487,6 +571,9 @@ function expectExplainedVariables({ environment }: Report) {
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_CONFIG_PROJECT_DISABLE",
     "OPENCODE_DISABLE_CLAUDE_CODE",
@@ -526,6 +613,43 @@ function expectSearchPath({ environment }: Report, expected: string | undefined)
   expect(environment).toHaveProperty("PROBE_KEY", "synthetic-probe-key");
 
   expect(environment.PATH).toBe(expected);
+}
+
+/** The program got only its own temporary directory, which exists and is private. */
+function expectTemporaryDirectory({ environment }: Report, layout: Layout) {
+  const own = temporaryPath(layout);
+
+  expect(environment).toMatchObject({
+    TMPDIR: own,
+    TMP: own,
+    TEMP: own,
+  });
+
+  expect(statSync(own).mode & 0o777).toBe(0o700);
+}
+
+/** The program used the temporary directory that was there, and the file in it is unchanged. */
+function expectKeptContent({ environment }: Report, path: string, layout: Layout) {
+  expect(environment).toHaveProperty("TMPDIR", temporaryPath(layout));
+
+  expect(readFileSync(path, "utf8")).toBe("Synthetic content.");
+}
+
+/** The start failed without a known outcome and left no record. */
+function expectFailedWithoutRecord(failure: unknown, recorded: boolean) {
+  expectFailure(failure, "UnknownOutcome");
+
+  expect(recorded).toBe(false);
+}
+
+/** The scope closed well before the child of 20 seconds could end. */
+function expectBeforeChildEnds(milliseconds: number) {
+  expect(milliseconds).toBeLessThan(10000);
+}
+
+/** The program left its marker or none. */
+function expectMarker(layout: Layout, marked: boolean) {
+  expect(existsSync(markerPath(layout))).toBe(marked);
 }
 
 // The stand-in is a script with an interpreter line, which Windows does not run.
@@ -651,7 +775,12 @@ describe.skipIf(process.platform === "win32")(
         change: function compileBelowCheckout({ checkout }) {
           const settings = createBelow(checkout, "compiled");
 
-          writeFileSync(compiledPath(settings), compiledSettings);
+          writeFileSync(
+            compiledPath({
+              settings,
+            }),
+            compiledSettings,
+          );
 
           return {
             settings,
@@ -717,6 +846,106 @@ describe.skipIf(process.platform === "win32")(
           };
         },
       },
+      {
+        place: "a missing checkout",
+        /** Name a checkout that nobody has created. */
+        change: function openNowhere({ base }) {
+          return {
+            checkout: join(base, "missing"),
+          };
+        },
+      },
+      {
+        place: "a PATH without a safe entry",
+        /** Every entry leads into the checkout or can mean a directory of it. */
+        change: function searchOnlyCheckout(layout) {
+          return {
+            environment: {
+              ...planFor(layout).environment,
+              PATH: checkoutEntries(layout).join(delimiter),
+            },
+          };
+        },
+      },
+      {
+        place: "an absent named variable",
+        /** Name a variable that the environment does not hold. */
+        change: function nameAbsentVariable() {
+          return {
+            variables: ["PROBE_KEY", "OTHER_KEY", "ABSENT_KEY"],
+          };
+        },
+      },
+      {
+        place: "the home of the current user",
+        /** Keep the service in the home of whoever starts it. */
+        change: function liveInUserHome({ base }) {
+          const home = createBelow(base, "user-home");
+
+          vi.mocked(homedir).mockReturnValue(home);
+
+          return {
+            home,
+          };
+        },
+      },
+      {
+        place: "a link to the home of the current user",
+        /** Name the same home by another path. */
+        change: function linkToUserHome({ base }) {
+          const userHome = createBelow(base, "user-home");
+
+          vi.mocked(homedir).mockReturnValue(userHome);
+
+          const home = join(base, "user-home-link");
+
+          symlinkSync(userHome, home);
+
+          return {
+            home,
+          };
+        },
+      },
+      {
+        place: "a home when that of the user is unknown",
+        /** Fail once, so that the valid plan afterwards finds the home of the user. */
+        change: function hideUserHome() {
+          vi.mocked(homedir).mockImplementationOnce(
+            /** Fail as the system does for a user without a home. */
+            function failHome() {
+              throw new Error("Synthetic failure.");
+            },
+          );
+
+          return {};
+        },
+      },
+      {
+        place: "a tmp that leads into the checkout",
+        /** Point the temporary directory at a place that work on the project can change. */
+        change: function linkTemporaryIntoCheckout({ base, checkout }) {
+          const data = createBelow(base, "other-data");
+
+          symlinkSync(createBelow(checkout, "tmp"), join(data, "tmp"));
+
+          return {
+            data,
+          };
+        },
+      },
+      {
+        place: "a tmp that is a file",
+        /** Occupy the path of the temporary directory. */
+        change: function occupyTemporaryPath({ base }) {
+          const data = createBelow(base, "other-data");
+
+          writeFileSync(join(data, "tmp"), "Synthetic content.");
+
+          return {
+            data,
+          };
+        },
+      },
     ])(
       "refuse $place before the program runs",
       /** The unchanged plan starts the same program afterwards. */
@@ -747,7 +976,7 @@ describe.skipIf(process.platform === "win32")(
       async function requireCompiledFile() {
         const layout = createLayout();
 
-        const path = compiledPath(layout.settings);
+        const path = compiledPath(layout);
 
         rmSync(path);
 
@@ -875,35 +1104,15 @@ describe.skipIf(process.platform === "win32")(
       30000,
     );
 
-    it.each<{
-      /** Name what is left of the given PATH. */
-      readonly kept: string;
-
-      /** List the given entries that lie outside of the checkout. */
-      readonly system: readonly string[];
-
-      /** The PATH that the program gets, or nothing when it gets none. */
-      readonly expected: string | undefined;
-    }>([
-      {
-        kept: "the system directory",
-        system: ["/usr/bin"],
-        expected: "/usr/bin",
-      },
-      {
-        kept: "nothing",
-        system: [],
-        expected: undefined,
-      },
-    ])(
-      "pass on $kept of a PATH that otherwise leads into the checkout",
+    it(
+      "pass on only the system directory of a PATH that otherwise leads into the checkout",
       /** A program of the service is found by name only outside of the checkout. */
-      async function filterSearchPath({ system, expected }) {
+      async function filterSearchPath() {
         const layout = createLayout();
 
         const plan = planFor(layout);
 
-        const entries = [...checkoutEntries(layout), ...system];
+        const entries = [...checkoutEntries(layout), "/usr/bin"];
 
         await withService(
           {
@@ -916,7 +1125,107 @@ describe.skipIf(process.platform === "win32")(
           ignoreService,
         );
 
-        expectSearchPath(readReport(layout), expected);
+        expectSearchPath(readReport(layout), "/usr/bin");
+      },
+      30000,
+    );
+
+    it(
+      "start a plan without a PATH and give the program none",
+      /** An absent search path is not one without a safe entry. */
+      async function keepAbsentSearchPath() {
+        const layout = createLayout();
+
+        const plan = planFor(layout);
+
+        const { PATH: _withheld, ...environment } = plan.environment;
+
+        await withService(
+          {
+            ...plan,
+            environment,
+          },
+          ignoreService,
+        );
+
+        expectSearchPath(readReport(layout), undefined);
+      },
+      30000,
+    );
+
+    it.each<{
+      /** Name where the given temporary directory is. */
+      readonly place: string;
+
+      /** Give the value of the temporary variables of the parent. */
+      readonly locate: (layout: Layout) => string;
+    }>([
+      {
+        place: "in the checkout",
+        /** Name a directory of the project. */
+        locate: function temporaryOfCheckout({ checkout }) {
+          return createBelow(checkout, "tmp");
+        },
+      },
+      {
+        place: "behind a link into the checkout",
+        /** Name a link whose target lies below the checkout. */
+        locate: function temporaryThroughLink({ base, checkout }) {
+          const link = join(base, "linked-tmp");
+
+          symlinkSync(createBelow(checkout, "tmp"), link);
+
+          return link;
+        },
+      },
+      {
+        place: "at a relative path",
+        /** Name a directory that each process reads from its own place. */
+        locate: function relativeTemporary() {
+          return "tmp";
+        },
+      },
+    ])(
+      "give the program its own temporary directory when the parent names one $place",
+      /** No given value arrives under any of the three names. */
+      async function replaceTemporaryDirectory({ locate }) {
+        const layout = createLayout();
+
+        const plan = planFor(layout);
+
+        const given = locate(layout);
+
+        await withService(
+          {
+            ...plan,
+            environment: {
+              ...plan.environment,
+              TMPDIR: given,
+              TMP: given,
+              TEMP: given,
+            },
+          },
+          ignoreService,
+        );
+
+        expectTemporaryDirectory(readReport(layout), layout);
+      },
+      30000,
+    );
+
+    it(
+      "keep what the temporary directory of an earlier service holds",
+      /** The start uses the directory without emptying it. */
+      async function keepTemporaryContent() {
+        const layout = createLayout();
+
+        const kept = join(createBelow(layout.data, "tmp"), "kept.txt");
+
+        writeFileSync(kept, "Synthetic content.");
+
+        await withService(planFor(layout), ignoreService);
+
+        expectKeptContent(readReport(layout), kept, layout);
       },
       30000,
     );
@@ -942,9 +1251,9 @@ describe.skipIf(process.platform === "win32")(
           return isProgramRunning(control);
         }
 
-        const started = Effect.timeout(startDedicatedService(planFor(layout)), "10 seconds");
+        const refused = Effect.flip(boundedStart(planFor(layout)));
 
-        const handled = Effect.map(Effect.flip(started), lookAfterFailure);
+        const handled = Effect.map(refused, lookAfterFailure);
 
         const { failure, running } = await Effect.runPromise(Effect.scoped(handled));
 
@@ -1091,8 +1400,84 @@ describe.skipIf(process.platform === "win32")(
     );
 
     it(
+      "report an unknown outcome when the program cannot be executed",
+      /** The same plan starts once the file can be executed again. */
+      async function refuseUnexecutableProgram() {
+        const layout = createLayout();
+
+        chmodSync(layout.command, 0o644);
+
+        const failure = await failedStart(planFor(layout));
+
+        const recorded = existsSync(recordPath(layout));
+
+        chmodSync(layout.command, 0o755);
+
+        await withService(planFor(layout), ignoreService);
+
+        expectFailedWithoutRecord(failure, recorded);
+
+        expectStarted(layout);
+      },
+      30000,
+    );
+
+    it(
+      "close the scope while a child of the program still holds its output",
+      /** The child runs on after the scope, so the scope did not wait for the end of the output. */
+      async function releaseHeldOutput() {
+        const layout = createLayout(leavingProgram);
+
+        const began = Date.now();
+
+        await withService(planFor(layout), ignoreService);
+
+        const elapsed = Date.now() - began;
+
+        const childRuns = isAlive(readChild(layout));
+
+        expectBeforeChildEnds(elapsed);
+
+        expectRunning(childRuns);
+
+        await expectGone(layout);
+      },
+      30000,
+    );
+
+    it(
+      "read the output that a program writes after its address",
+      /** Unread output would fill the pipe and stop the program while it serves. */
+      async function drainOutput() {
+        const layout = createLayout(floodingProgram);
+
+        /** Ask whether the program has written all of its output. */
+        function hasMarker() {
+          return existsSync(markerPath(layout));
+        }
+
+        /** Wait until the program has left its marker. */
+        async function markerAppears() {
+          await expect
+            .poll(hasMarker, {
+              timeout: 5000,
+            })
+            .toBe(true);
+        }
+
+        const drained = Effect.andThen(
+          boundedStart(planFor(layout)),
+          Effect.promise(markerAppears),
+        );
+
+        await Effect.runPromise(Effect.scoped(drained));
+      },
+      30000,
+    );
+
+    it(
       "end a silent program as soon as its start is interrupted",
-      /** A start that ends with its input is the control of the cases below. */
+      /** An interrupted start ends its silent program at once, not at the address deadline. */
       async function endInterruptedStart() {
         const layout = createLayout(silentProgram);
 
@@ -1153,19 +1538,24 @@ describe.skipIf(process.platform === "win32")(
 
       /** Supply the statements of the program. */
       readonly statements: string;
+
+      /** The program sees the end of its input and leaves its marker. */
+      readonly marked: boolean;
     }>([
       {
         input: "ends with its input",
-        statements: servingProgram(),
+        statements: markingProgram,
+        marked: true,
       },
       {
         input: "ignores the end of its input",
         statements: stubbornProgram,
+        marked: false,
       },
     ])(
       "end a program that $input when the scope closes",
-      /** The program runs while the scope is open. */
-      async function endWithScope({ statements }) {
+      /** The program runs while the scope is open. Only a marker shows that it was not killed. */
+      async function endWithScope({ statements, marked }) {
         const layout = createLayout(statements);
 
         /** Ask whether the program runs now. */
@@ -1178,6 +1568,8 @@ describe.skipIf(process.platform === "win32")(
         expectRunning(running);
 
         await expectGone(layout);
+
+        expectMarker(layout, marked);
       },
       30000,
     );
