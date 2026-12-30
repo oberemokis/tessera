@@ -2228,33 +2228,46 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /**
-   * Remove the decision as soon as the operation is reserved, and record it again at the next read
-   * of the access facts. The commit is copied between these two moments.
-   */
-  function missingDuringCopy(world: World, authority: OwnerAuthority) {
-    const recorded = [routeTo(world)];
+  /** Describe something that is taken away while the commit is copied. */
+  type Absence = {
+    /** Take it away. */
+    readonly remove: () => void;
 
+    /** Bring it back. */
+    readonly restore: () => void;
+  };
+
+  /**
+   * Take something away as soon as the operation is reserved, and bring it back at the next read of
+   * the access facts. The commit is copied between these two moments.
+   */
+  function missingDuringCopy(world: World, authority: OwnerAuthority, absence: Absence) {
     const { store, caller: readerOf } = ownerServices(world.facts, authority);
+
+    let isAbsent = false;
 
     let restorations = 0;
 
-    /** Take the decision away. */
+    /** Start the absence. */
     function remove() {
-      recorded.length = 0;
+      isAbsent = true;
+
+      absence.remove();
     }
 
-    /** Remove the decision behind the reservation. */
+    /** Start the absence behind the reservation. */
     function reserveOperation(...reservation: Parameters<typeof store.reserveOperation>) {
       return Effect.tap(store.reserveOperation(...reservation), Effect.sync(remove));
     }
 
-    /** Record a removed decision again. */
+    /** End the absence once. */
     function restore() {
-      if (recorded.length === 0) {
+      if (isAbsent) {
+        isAbsent = false;
+
         restorations += 1;
 
-        recorded.push(routeTo(world));
+        absence.restore();
       }
     }
 
@@ -2263,14 +2276,13 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
       return Effect.sync(restore);
     }
 
-    /** Count how often a removed decision came back. */
+    /** Count how often the absence ended. */
     function countRestorations() {
       return restorations;
     }
 
     const services: Partial<PublicationServices> = {
       caller: callerAfter(readerOf, beforeFacts),
-      routes: recorded,
       store: {
         ...store,
         reserveOperation,
@@ -2293,15 +2305,72 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const authority = await approve(world, request);
 
-      const { services, countRestorations } = missingDuringCopy(world, authority);
+      const recorded = [routeTo(world)];
 
-      const answer = await publish(world, request, authority, services);
+      /** Take the decision away. */
+      function remove() {
+        recorded.length = 0;
+      }
+
+      /** Record the decision again. */
+      function restore() {
+        recorded.push(routeTo(world));
+      }
+
+      const { services, countRestorations } = missingDuringCopy(world, authority, {
+        remove,
+        restore,
+      });
+
+      const answer = await publish(world, request, authority, {
+        ...services,
+        routes: recorded,
+      });
 
       expectEqual(countRestorations(), 1);
 
       expectEqual(answer, publishedReceipt(world, request.update, authority.grant));
 
       expectEqual(world.git.pushes(), 1);
+    },
+  );
+
+  test(
+    "sends nothing when the alias is missing only while the commit is copied",
+    /** Only a missing decision is excused. Without its destination the push gets no copy. */
+    async function refuseWithoutCopy() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const { directory } = world.host;
+
+      /** Remove the alias of the destination. */
+      function remove() {
+        dropDestination(world);
+      }
+
+      /** Configure the destination again. */
+      function restore() {
+        Object.assign(world.host, {
+          directory,
+        });
+      }
+
+      const { services, countRestorations } = missingDuringCopy(world, authority, {
+        remove,
+        restore,
+      });
+
+      const answer = await publish(world, request, authority, services);
+
+      const rows = await storedRows();
+
+      expectEqual(countRestorations(), 1);
+
+      expectRefusedPush(world.git.pushes(), answer, rows, "destination");
     },
   );
 
