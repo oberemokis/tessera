@@ -200,10 +200,14 @@ sends one accepted commit to one branch as a separate
 The digest of that approval binds the address, the branch, its expected value,
 the commit, the base and the acceptance. The acceptance must belong to the
 project and the run of the request, otherwise the answer is `unaccepted`. Call
-`previewPublication` before asking for the approval. The preview runs every
-check except the approval, sends no update, stores no record and reports the
-present tip. It also needs read access to the source and the destination, and
-fails with `AccessDenied` without it.
+`previewPublication` before asking for the approval. The preview runs the checks
+of a push up to the point where it would be sent. It sends no update, stores no
+record and reports the present tip. It also needs read access to the source and
+the destination, and fails with `AccessDenied` without it.
+
+`unchecked` names what the preview leaves open, also after a refusal. `approval`
+means that it does not ask for the approval. `source-at-host` means that it does
+not confirm the source at its host. A push can still be refused for one of them.
 
 No push is enabled by default. `routes` lists the recorded decisions. Each one
 enables the pushes of one project to one repository with one account, and
@@ -243,7 +247,9 @@ also if a later commit removes the path.
 
 Directly before the push, the read access to both repositories and the approval
 are checked once more. If one of them has ended, nothing is sent and the reason
-is `forbidden`.
+is `forbidden`. A [recorded decision](../orchestration/README.md#recorded-decisions)
+that has ended gives `disabled`. A check that comes too late or that the store
+cannot complete gives [`unconfirmed`](../orchestration/README.md#host-writes).
 
 The read access is also checked after the last look at the branch. A caller who
 has lost it receives no receipt, even after a push. The same request returns the
@@ -255,7 +261,9 @@ saved outcome once the access is back.
   words of the host as a refusal, so every refusal is compared with the branch.
   A route without a recorded decision gives `disabled`. A new command then leaves
   no operation, only an audit entry. Repeat it with the same approval after the
-  route is enabled. An earlier push keeps its outcome.
+  route is enabled. If the decision ends later in the call, an operation exists and
+  the receipt says [`stored`](../orchestration/README.md#recorded-decisions). An
+  earlier push keeps its outcome.
 - `uncertain` means that the answer was lost, or that Git reported no update and
   the branch is at the commit or cannot be read. This includes a branch that
   already was at the commit when the push arrived. Nothing is sent again,
@@ -305,7 +313,7 @@ Known limits:
   whether its account may change workflow files.
 - The push must start within 30 seconds after the operation was marked as sent.
   The copy of the commit comes before that and does not count, but the copy of the
-  branch tips does. A slower check ends in `refused` with `forbidden`. Continue
+  branch tips does. A slower check ends in `refused` with `unconfirmed`. Continue
   with a new request. Git then reads the branches again and uploads within 60
   seconds more. An approval or a grant that ends in that time does not stop the
   push.

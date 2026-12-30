@@ -2,10 +2,11 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Effect, Exit, Result, Scope } from "effect";
 import { SqlClient } from "effect/sql";
 import { beforeEach, expect, onTestFinished, test } from "vitest";
-import { HostDenied } from "./core/host-operation.ts";
+import { HostDenied, type HostUnknown } from "./core/host-operation.ts";
 import type {
   Directory,
   RepositoryBinding,
@@ -50,11 +51,12 @@ import {
   publicationProject,
   type ServerRequest,
 } from "./workspace/publication-fixture.ts";
-import type { HostFailure } from "./orchestration/host-operation.ts";
+import type { HostFailure, HostReply } from "./orchestration/host-operation.ts";
 import {
   previewPublication,
   publicationPlan,
   publishRevision,
+  pushDelivery,
   type PublicationReceipt,
   type PublicationRequest,
   type PublicationServices,
@@ -1177,6 +1179,60 @@ const unenabledRoutes: readonly UnenabledRoute[] = [
   },
 ];
 
+/** Describe the receipt of a push that was refused for its destination before any request. */
+function misdirectedReceipt(world: World, update: RefUpdate) {
+  return {
+    result: "refused",
+    reason: "destination",
+    ...factsOf(world, update),
+    observed: "unread",
+    attribution: "none",
+  };
+}
+
+/** Describe the path that the configuration and the Git remote name after the plan. */
+type PathAfterPlan = {
+  /** Name the effect of the call in the title. */
+  readonly effect: string;
+
+  /** Name what the path does in the title. */
+  readonly change: string;
+
+  /** Supply the path that the configuration and the Git remote name. */
+  readonly path: RepositoryMapping["path"];
+
+  /** Describe the receipt of the call. */
+  readonly receipt: PushDelivery["receipt"];
+
+  /** Count the pushes that reach the Git server. */
+  readonly pushes: number;
+
+  /** Say whether the Git server receives any request. */
+  readonly isContacted: boolean;
+};
+
+const pathsAfterPlan: readonly PathAfterPlan[] = [
+  {
+    effect: "sends nothing",
+    change: "moves",
+    path: ["acme", "moved"],
+    receipt: misdirectedReceipt,
+    pushes: 0,
+    isContacted: false,
+  },
+  {
+    effect: "publishes once",
+    change: "stays",
+    path: samplePath,
+    receipt: publishedReceipt,
+    pushes: 1,
+    isContacted: true,
+  },
+];
+
+/** Name what no preview of a publication can check. */
+const unchecked = ["approval", "source-at-host"];
+
 /** Require that a text contains no part of a secret. */
 function expectWithout(text: string, secrets: readonly string[]) {
   for (const secret of secrets) {
@@ -1520,6 +1576,58 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
         await publish(world, again, renewed),
         publishedReceipt(world, again.update, renewed.grant),
       );
+    },
+  );
+
+  /** Supply the read check of the owner, and replace the configuration when it is asked. */
+  function readReconfiguring(
+    { host, facts }: World,
+    authority: OwnerAuthority,
+    directory: Directory,
+  ): PublicationServices["read"] {
+    const { read } = ownerServices(facts, authority);
+
+    /** The first check follows the plan and comes before any work with the destination. */
+    function readThenReplace(saved: RepositoryBinding) {
+      Object.assign(host, {
+        directory,
+      });
+
+      return read(saved);
+    }
+
+    return readThenReplace;
+  }
+
+  test.each(pathsAfterPlan)(
+    "$effect when the configured path $change after the plan",
+    /** The Git remote names the same path as the configuration that the push meets. */
+    async function pushAfterPlan({ path, receipt, pushes, isContacted }) {
+      const world = await openWorld();
+
+      const { servers, git } = world;
+
+      serveRepository(servers, "github", path, servers.first.repositoryId);
+
+      const { changes } = throughRemote(world, [`${git.origin}/${path.join("/")}.git`]);
+
+      const request = requestFor(world, changes);
+
+      const authority = await approve(world, request);
+
+      const { host } = remapped(world, {
+        path,
+      });
+
+      const answer = await publish(world, request, authority, {
+        read: readReconfiguring(world, authority, host.directory),
+      });
+
+      expectEqual(answer, receipt(world, request.update, authority.grant));
+
+      expectEqual(git.requests().length > 0, isContacted);
+
+      expectEqual(git.pushes(), pushes);
     },
   );
 
@@ -2020,6 +2128,317 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Replace the recorded routes right before the store checks the marked request again. */
+  function reroutingStore(recorded: PublicationRoute[], later: readonly PublicationRoute[]) {
+    let checks = 0;
+
+    /** Replace the routes, then confirm in the real store. */
+    function confirmDispatched(
+      ...marked: Parameters<PublicationServices["store"]["confirmDispatched"]>
+    ) {
+      checks += 1;
+
+      recorded.splice(0, recorded.length, ...later);
+
+      return hostOperationStore.confirmDispatched(...marked);
+    }
+
+    /** Count the last checks. */
+    function count() {
+      return checks;
+    }
+
+    return {
+      store: {
+        ...hostOperationStore,
+        confirmDispatched,
+      },
+      count,
+    };
+  }
+
+  test(
+    "names a route disabled in the last check and says the operation is stored",
+    /** The route is withdrawn after the probe of the push. */
+    async function nameWithdrawnRoute() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const routes = [routeTo(world)];
+
+      const { store, count } = reroutingStore(routes, []);
+
+      expectFields(
+        await publish(world, request, authority, {
+          routes,
+          store,
+        }),
+        {
+          result: "refused",
+          reason: "disabled",
+          attribution: "none",
+          stored: true,
+        },
+      );
+
+      expectEqual(count(), 1);
+
+      expectEqual(world.git.pushes(), 0);
+
+      expectEqual(world.git.refs(world.path), new Map([[main, world.project.base]]));
+
+      expectFields(await storedRows(), [
+        {
+          state: "absent",
+        },
+      ]);
+    },
+  );
+
+  test(
+    "publishes when an equal route is recorded again in the last check",
+    /** The replacement happens at the same moment as a withdrawal. */
+    async function publishAcrossEqualRoute() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const routes = [routeTo(world)];
+
+      const { store, count } = reroutingStore(routes, [routeTo(world)]);
+
+      expectEqual(
+        await publish(world, request, authority, {
+          routes,
+          store,
+        }),
+        publishedReceipt(world, request.update, authority.grant),
+      );
+
+      expectEqual(count(), 1);
+
+      expectEqual(world.git.pushes(), 1);
+    },
+  );
+
+  test(
+    "audits a push without a decision once, with its actor, action and repository",
+    /** The existing test of a disabled route shows that the approval stays usable. */
+    async function auditMissingRoute() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      const count = sql`select id from tessera_audit`;
+
+      const before = await database().runPromise(count);
+
+      await publish(world, request, authority, {
+        routes: [],
+      });
+
+      const after = await database().runPromise(count);
+
+      expectEqual(after.length - before.length, 1);
+
+      const { intent } = Result.getOrThrow(publicationPlan(world.host.directory, request));
+
+      expectEqual(
+        await database().runPromise(
+          sql`select actor_id,action,target,event,result,reason from tessera_audit
+            where result='denied' order by id`,
+        ),
+        [
+          {
+            actor_id: intent.actorId,
+            action: intent.action,
+            target: intent.destination.alias,
+            event: "write",
+            result: "denied",
+            reason: "approval",
+          },
+        ],
+      );
+    },
+  );
+
+  /** Open once, when the test or the code under test says so. */
+  function latch() {
+    let resolveOpened: () => void;
+
+    /** Keep the resolver of the promise. */
+    function keep(resolve: () => void) {
+      resolveOpened = resolve;
+    }
+
+    const opened = new Promise<void>(keep);
+
+    /** Let every waiter continue. */
+    function open() {
+      resolveOpened();
+    }
+
+    return {
+      opened,
+      open,
+    };
+  }
+
+  /** Build and prepare the push adapter of one publication, outside of any host operation. */
+  async function preparedDelivery() {
+    const world = await openWorld();
+
+    const request = requestFor(world);
+
+    const authority = await approve(world, request);
+
+    const plan = Result.getOrThrow(publicationPlan(world.host.directory, request));
+
+    const lifetime = Effect.runSync(Scope.make());
+
+    /** Remove the private repository of the push. */
+    function close() {
+      return Effect.runPromise(Scope.close(lifetime, Exit.void));
+    }
+
+    onTestFinished(close);
+
+    const adapter = pushDelivery(
+      {
+        request,
+        plan,
+        services: servicesFor(world, authority),
+      },
+      lifetime,
+    );
+
+    await Effect.runPromise(adapter.prepare ?? Effect.void);
+
+    const attempt = {
+      intent: plan.intent,
+      operationId: authority.grant,
+      attempt: 1,
+    };
+
+    /** Send the one attempt with this answer of the last check. */
+    function send(mayStillSend: Effect.Effect<boolean>) {
+      return Effect.runPromise(
+        Effect.result(adapter.dispatch(attempt, plan.payload, mayStillSend)),
+      );
+    }
+
+    return {
+      world,
+      send,
+    };
+  }
+
+  /** Name a reply of the adapter by its refusal, its effect or its failure. */
+  function replyName(result: Result.Result<HostReply, HostUnknown>) {
+    if (Result.isFailure(result)) {
+      return result.failure._tag;
+    }
+
+    const reply = result.success;
+
+    return reply === "refused" ? reply : reply.effectId;
+  }
+
+  /** Describe one lone call of the push adapter. */
+  type LoneDispatch = {
+    /** Name the answer of the last check in the title. */
+    readonly check: string;
+
+    /** Give the answer of the last check. */
+    readonly allowed: boolean;
+
+    /** Name the expected reply for the accepted commit. */
+    readonly reply: (world: World) => string;
+
+    /** Count the pushes that reach the server. */
+    readonly pushes: number;
+  };
+
+  const loneDispatches: readonly LoneDispatch[] = [
+    {
+      check: "allows",
+      allowed: true,
+      /** Name the effect of the accepted commit. */
+      reply: ({ project }) => `push:${project.revision}`,
+      pushes: 1,
+    },
+    {
+      check: "denies",
+      allowed: false,
+      /** Refuse, because nothing else sends. */
+      reply: () => "refused",
+      pushes: 0,
+    },
+  ];
+
+  test.each(loneDispatches)(
+    "answers a lone dispatch by its own push when the last check $check",
+    /** The control of two calls that overlap. */
+    async function answerLoneDispatch({ allowed, reply, pushes }) {
+      const { world, send } = await preparedDelivery();
+
+      expectEqual(replyName(await send(Effect.succeed(allowed))), reply(world));
+
+      expectEqual(world.git.pushes(), pushes);
+    },
+  );
+
+  test(
+    "keeps the push of a dispatch that a second one overlaps in its last check",
+    /** A "refused" of the second call would mark the operation absent before the first push. */
+    async function keepOverlappedPush() {
+      const { world, send } = await preparedDelivery();
+
+      const asked = latch();
+
+      const released = latch();
+
+      /** Report that the first call asks, and hold its answer back. */
+      async function holdAnswer() {
+        asked.open();
+
+        await released.opened;
+
+        return true;
+      }
+
+      const first = send(Effect.promise(holdAnswer));
+
+      await Promise.race([asked.opened, first]);
+
+      const second = send(Effect.succeed(false));
+
+      // A second call that waits for the first one must not hold the test forever.
+      await Promise.race([second, sleep(1000)]);
+
+      released.open();
+
+      const effect = `push:${world.project.revision}`;
+
+      expectEqual(replyName(await first), effect);
+
+      expectContaining(["HostUnknown", effect], replyName(await second));
+
+      expectEqual(world.git.pushes(), 1);
+
+      expectEqual(world.git.tip(world.path, feature), world.project.revision);
+    },
+  );
+
   /** Deny the read of one alias between the probe of the push and the push. */
   function readEndingAfterProbe({ git, facts }: World, authority: OwnerAuthority, alias: string) {
     const { read } = ownerServices(facts, authority);
@@ -2342,6 +2761,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
         Result.succeed({
           tip: null,
           refusal: "multiple",
+          unchecked,
         }),
       );
     },
@@ -2785,6 +3205,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
         Result.succeed({
           tip: tip(world),
           refusal,
+          unchecked,
         }),
       );
 
@@ -2819,6 +3240,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
         Result.succeed({
           tip: null,
           refusal: null,
+          unchecked,
         }),
       );
     },

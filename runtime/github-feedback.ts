@@ -1,5 +1,5 @@
 import { Effect, Option, Result, Schema as S } from "effect";
-import { LinePosition, Visibility, type FeedbackKind } from "../core/host-feedback.ts";
+import { LinePosition, type FeedbackKind } from "../core/host-feedback.ts";
 import type { RepositoryInstance } from "../core/repository.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type {
@@ -18,6 +18,7 @@ import {
   type WriteObject,
   type WriteRequest,
 } from "./repository-host.ts";
+import { readReaders } from "./repository-readers.ts";
 import { pageAddress, readEntries, requireDecoded } from "./review-request.ts";
 
 /** Number the lines as an approved position does. */
@@ -28,14 +29,6 @@ const Identified = S.Struct({
   /** Receive the identifier, which survives a rename. */
   id: HostId,
 });
-
-/** Decode who can read a repository. */
-const decodeRepository = S.decodeUnknownEffect(
-  S.Struct({
-    /** Receive the readers. An unknown word is refused, since it could mean more readers. */
-    visibility: Visibility,
-  }),
-);
 
 /** Receive one changed file. */
 const FileEntry = S.Struct({
@@ -465,14 +458,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
   const readVisibility = Effect.fn(function* (api: RepositoryApi, path: readonly string[]) {
     yield* Effect.fromResult(requireRepository(path));
 
-    const { visibility } = yield* readReport(
-      api,
-      instance,
-      repositorySegments(path),
-      decodeRepository,
-    );
-
-    return visibility;
+    return yield* readReaders(api, instance, repositorySegments(path));
   });
 
   /** Read one issue, or null if its number belongs to a pull request. */

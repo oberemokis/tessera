@@ -1,8 +1,13 @@
-import { Effect, Result } from "effect";
+import { Deferred, Effect, Fiber, Result } from "effect";
 import { expect, test } from "vitest";
 import type { HostEvidence } from "../core/host-operation.ts";
 import { AccessDenied } from "../policies/access.ts";
-import type { WriteAnswer, WriteRequest, WritingApi } from "../runtime/repository-host.ts";
+import type {
+  ReadRefusal,
+  WriteAnswer,
+  WriteRequest,
+  WritingApi,
+} from "../runtime/repository-host.ts";
 import { sendPrepared, type WriteProgress } from "./host-delivery.ts";
 
 /** Name the effect that the accepted body shows. */
@@ -64,11 +69,16 @@ const firstAnswers: readonly FirstAnswer[] = [
 function writingApi(result: Effect.Effect<WriteAnswer, AccessDenied>) {
   const writes: WriteRequest[] = [];
 
-  /** Keep the request and give the fixed result. */
-  function write(sent: WriteRequest) {
-    writes.push(sent);
+  /** Confirm first, then keep the request and give the fixed result, as the destination does. */
+  function write(sent: WriteRequest, confirm: Effect.Effect<void, ReadRefusal> = Effect.void) {
+    /** Keep the request that passed its confirmation. */
+    function send() {
+      writes.push(sent);
 
-    return result;
+      return result;
+    }
+
+    return confirm.pipe(Effect.andThen(Effect.suspend(send)));
   }
 
   /** Refuse every read, because a delivery of one write reads nothing. */
@@ -194,3 +204,134 @@ async function holdUnapprovedWrite() {
 }
 
 test("sends nothing when the approval no longer covers the write", holdUnapprovedWrite);
+
+/** A destination can refuse the write by itself, before anyone needs to ask for the approval. */
+async function spareApprovalQuestion() {
+  const refusal = new AccessDenied({
+    reason: "grant",
+  });
+
+  const { api } = writingApi(
+    Effect.succeed({
+      outcome: "unknown",
+    }),
+  );
+
+  /** Refuse before the confirmation, as access facts that no longer cover the target do. */
+  function refuseEarly() {
+    return Effect.fail(refusal);
+  }
+
+  const refusing: WritingApi = {
+    get: api.get,
+    write: refuseEarly,
+  };
+
+  const sound = approvalCheck(true);
+
+  const unneeded = approvalCheck(true);
+
+  const sent = await sendTo(api, sound.mayStillSend, freshProgress());
+
+  const progress = freshProgress();
+
+  const refused = await sendTo(refusing, unneeded.mayStillSend, progress);
+
+  expect(Result.isSuccess(sent)).toBe(true);
+
+  expect(refused).toEqual(Result.fail(refusal));
+
+  expect([sound.asked.length, unneeded.asked.length]).toEqual([1, 0]);
+
+  expect(progress.answer).toBeNull();
+}
+
+test("asks for no approval when the destination refuses the write first", spareApprovalQuestion);
+
+/** Only the refused start is taken back, so the same delivery can still use its one write. */
+async function sendAfterRefusedConfirmation() {
+  const { api, writes } = writingApi(
+    Effect.succeed({
+      outcome: "unknown",
+    }),
+  );
+
+  const progress = freshProgress();
+
+  const withheld = approvalCheck(false);
+
+  const allowed = approvalCheck(true);
+
+  const refused = await sendTo(api, withheld.mayStillSend, progress);
+
+  const kept = progress.answer;
+
+  const sent = await sendTo(api, allowed.mayStillSend, progress);
+
+  expect([Result.isFailure(refused), Result.isSuccess(sent)]).toEqual([true, true]);
+
+  expect(kept).toBeNull();
+
+  expect(writes).toEqual([request]);
+
+  expect(progress.answer).toBe("unknown");
+}
+
+test("sends once with the same progress after a refused approval", sendAfterRefusedConfirmation);
+
+/** A second call can start while the first one still waits for its approval. */
+async function refuseOverlappingSend() {
+  const { api, writes } = writingApi(
+    Effect.succeed({
+      outcome: "accepted",
+      body: {},
+    }),
+  );
+
+  const progress = freshProgress();
+
+  const other = approvalCheck(true);
+
+  /** Let the second call run while the first one waits for its approval. */
+  function* overlapCalls() {
+    const asked = yield* Deferred.make<void>();
+
+    const released = yield* Deferred.make<void>();
+
+    const slowApproval = Deferred.succeed(asked, undefined).pipe(
+      Effect.andThen(Deferred.await(released)),
+      Effect.as(true),
+    );
+
+    const running = yield* Effect.forkChild(
+      Effect.result(sendPrepared(api, request, slowApproval, progress, learn)),
+    );
+
+    yield* Deferred.await(asked);
+
+    const second = yield* Effect.result(
+      sendPrepared(api, request, other.mayStillSend, progress, learn),
+    );
+
+    yield* Deferred.succeed(released, undefined);
+
+    const first = yield* Fiber.join(running);
+
+    return {
+      first,
+      second,
+    };
+  }
+
+  const { first, second } = await Effect.runPromise(Effect.gen(overlapCalls));
+
+  expect(writes).toEqual([request]);
+
+  expect([Result.isSuccess(first), Result.isFailure(second)]).toEqual([true, true]);
+
+  expect(other.asked).toEqual([]);
+
+  expect(progress.answer).toEqual(effect);
+}
+
+test("sends once when a second call starts while the first one waits", refuseOverlappingSend);

@@ -55,8 +55,10 @@ import {
   inspectBetweenReads,
   sendPrepared,
   settledFacts,
+  storedFact,
   type DeliveryServices,
   type HostWrite,
+  type StoredFact,
   type WriteProgress,
 } from "./host-delivery.ts";
 import {
@@ -119,7 +121,7 @@ export type CiPlan = {
 };
 
 /** Receive what is known about an action after one call. */
-export type CiReceipt = {
+export type CiReceipt = StoredFact & {
   /** Name the action. */
   readonly action: CiAction;
 
@@ -930,7 +932,7 @@ function storedHostRun(
   });
 }
 
-/** Describe an action that was refused without an operation. */
+/** Describe an action that was refused without the host. */
 function refusedReceipt({ action }: CiRequest, reason: CiReason): CiReceipt {
   return {
     action,
@@ -946,8 +948,9 @@ function refusedReceipt({ action }: CiRequest, reason: CiReason): CiReceipt {
  * It sends at most one start for an operation and never repeats a start without an answer.
  *
  * A retry, a cancellation and a start that no decision permits send nothing. They leave no
- * operation in the store, only an audit entry, and the approval stays unused. A request that gives
- * no valid intent leaves nothing at all.
+ * operation in the store, only an audit entry, and the approval stays unused. If the decision is
+ * withdrawn or changed only after the operation was stored, the receipt says so in `stored`. A
+ * request that gives no valid intent leaves nothing at all.
  * @param request Requested action.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials, decisions and checks.
@@ -976,16 +979,17 @@ export function startCi(
       const end = yield* deliverWrite(hostWriteOf(planned.success), authority);
 
       if (end.kind === "withheld") {
-        return refusedReceipt(planned.success.request, end.reason);
+        return {
+          ...refusedReceipt(planned.success.request, end.reason),
+          ...storedFact(end.stored),
+        };
       }
 
-      const { result, reason, operationId, effect } = settledFacts(end);
+      const { effect, ...facts } = settledFacts(end);
 
       const receipt: CiReceipt = {
         action: planned.success.request.action,
-        result,
-        reason,
-        operationId,
+        ...facts,
         hostRun: yield* storedHostRun(effect),
       };
 

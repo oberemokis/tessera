@@ -26,6 +26,8 @@ const reviewAddress = S.String.check(S.isPattern(/^https?:\/\/[^\s\p{Cc}]{1,2000
 
 /** Name why a review is not opened or changed. No reason contains a value of the request or host. */
 export const ReviewReason = S.Literals([
+  /** The change names an unknown field, an additional one or a value of another type. */
+  "form",
   /** The title or the body has a form that a host would change or refuse. */
   "text",
   /** The body contains the marker of an operation. */
@@ -47,8 +49,10 @@ export const ReviewReason = S.Literals([
   "source",
   /** The destination does not name one review of the source. */
   "selection",
-  /** No recorded decision enables reviews at this installation. */
+  /** No recorded decision names this project, this repository and this account. */
   "disabled",
+  /** The repository has other readers than the approved ones. */
+  "audience",
   /** The source branch is not at the approved commit. */
   "head-moved",
   /** The target branch is not at the approved commit. */
@@ -71,10 +75,43 @@ export const ReviewReason = S.Literals([
   "unreachable",
   /** The host refused the write. */
   "rejected",
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
+  "unconfirmed",
 ]);
 
 /** Receive why a review is not opened or changed. */
 export type ReviewReason = typeof ReviewReason.Type;
+
+/** Describe the change of one field of an existing review. */
+const ReviewEdit = S.Union([
+  /** The title or the body gets another text. */
+  S.Struct({
+    /** Select the text. */
+    field: S.Literals([
+      /** The change replaces the title. */
+      "title",
+      /** The change replaces the body. */
+      "body",
+    ]),
+
+    /** Supply the new text, without a marker. */
+    value: S.String,
+  }),
+
+  /** The review changes between a draft and a ready one. */
+  S.Struct({
+    /** Select the draft state. */
+    field: S.Literal("draft"),
+
+    /** Supply the new draft state. */
+    value: S.Boolean,
+  }),
+]);
+
+/** Reject undeclared fields, since a dropped one could name a change that nobody approved. */
+export const decodeReviewEdit = S.decodeUnknownResult(ReviewEdit, {
+  onExcessProperty: "error",
+});
 
 /** Name one side of a review. */
 export const SideName = S.Literals([
@@ -199,6 +236,13 @@ export const ReviewReceipt = S.Struct({
 
   /** Supply the stored receipt of the effect, and null without an attributed one. */
   effect: S.NullOr(HostReceipt),
+
+  /**
+   * State that an operation is stored, although the reason of a recorded decision ended the call.
+   * It has no effect. A missing field means "not stated", also in every receipt from before the
+   * field existed.
+   */
+  stored: S.optionalKey(S.Literal(true)),
 
   /**
    * Supply what was read after the outcome, and null if nothing was read or a value of the host does

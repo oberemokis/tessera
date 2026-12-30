@@ -105,6 +105,7 @@ function openRequest(changes: Partial<OpenRequest> = {}): OpenRequest {
     runId: "RUN-a",
     source: fork,
     destination,
+    visibility: "private",
     kind: "open",
     opening,
     ...changes,
@@ -130,6 +131,7 @@ function updateRequest(changes: Partial<UpdateRequest> = {}): UpdateRequest {
     runId: "RUN-a",
     source: fork,
     destination: selected,
+    visibility: "private",
     kind: "update",
     targetRef: "main",
     version,
@@ -189,12 +191,12 @@ const plannedOpenings: readonly PlannedOpening[] = [
   {
     place: "a fork",
     source: fork,
-    notices: ["moving-head", "duplicate-race", "source-by-owner"],
+    notices: ["moving-head", "duplicate-race", "source-by-owner", "repository-by-name"],
   },
   {
     place: "the target repository",
     source: destination,
-    notices: ["moving-head", "duplicate-race"],
+    notices: ["moving-head", "duplicate-race", "repository-by-name"],
   },
 ];
 
@@ -203,12 +205,13 @@ test.each(plannedOpenings)(
   /** Compare the whole plan with a written one. */
   function planOpening({ source, notices }) {
     const payload = JSON.stringify({
-      version: 1,
+      version: 2,
       action: "review.open",
       sourceRepository: source.repositoryId,
       sourceRef: "feature",
       sourceRevision: sourceCommit,
       targetRepository: "101",
+      visibility: "private",
       targetRef: "main",
       targetRevision: targetCommit,
       title: "Add the journal",
@@ -261,15 +264,18 @@ test.each(textChanges)(
   "plans a change of the $field that an approval covers",
   /** Compare the whole plan with a written one. */
   function planChange({ field, value }) {
+    const notices = ["unconditional-edit", "repository-by-name"];
+
     const payload = JSON.stringify({
-      version: 1,
+      version: 2,
       action: "review.update",
       targetRepository: "101",
+      visibility: "private",
       number: 21,
       field,
       value,
       expected: version,
-      notices: ["unconditional-edit"],
+      notices,
     });
 
     const request = updateRequest({
@@ -297,7 +303,7 @@ test.each(textChanges)(
           payloadDigest: sha256(payload),
         },
         payload,
-        notices: ["unconditional-edit"],
+        notices,
       }),
     );
   },
@@ -425,6 +431,76 @@ test.each([
     expectPlan(Result.isSuccess(reviewPlan(accepted)), true);
 
     expectPlan(reviewPlan(refused), Result.fail(reason));
+  },
+);
+
+/** Pass a change as undecoded data, which no type has checked. */
+function undecodedChange(change: object) {
+  return Object.assign({}, updateRequest(), {
+    change,
+  });
+}
+
+test.each([
+  {
+    name: "an unknown field",
+    change: {
+      field: "state",
+      value: "closed",
+    },
+  },
+  {
+    name: "an additional key",
+    change: {
+      field: "title",
+      value: "Keep the journal",
+      state: "closed",
+    },
+  },
+  {
+    name: "a title that is no string",
+    change: {
+      field: "title",
+      value: true,
+    },
+  },
+  {
+    name: "a draft state that is no boolean",
+    change: {
+      field: "draft",
+      value: "false",
+    },
+  },
+])(
+  "refuses a change with $name for its form",
+  /** Refuse the change, and accept one of a known field. */
+  function refuseForm({ change }) {
+    const known = undecodedChange({
+      field: "title",
+      value: "Keep the journal",
+    });
+
+    expectPlan(Result.isSuccess(reviewPlan(known)), true);
+
+    expectPlan(reviewPlan(undecodedChange(change)), Result.fail("form"));
+  },
+);
+
+test.each(["public", "internal"] as const)(
+  "plans another payload for %s readers",
+  /** Compare both writes with their plans for private readers. */
+  function planReaders(visibility) {
+    for (const request of [openRequest(), updateRequest()]) {
+      const other = {
+        ...request,
+        visibility,
+      };
+
+      expectDifferent(
+        Result.getOrThrow(reviewPlan(other)).intent.payloadDigest,
+        Result.getOrThrow(reviewPlan(request)).intent.payloadDigest,
+      );
+    }
   },
 );
 

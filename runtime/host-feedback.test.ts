@@ -1833,20 +1833,20 @@ const findingText =
   '"internal":false,"target":{"id":"9007","number":7},' +
   `"revision":{"head":"${headCommit}","base":"${baseCommit}","start":"${startCommit}"},` +
   `"position":{"path":"src/a.ts","side":"new","line":6,"head":"${headCommit}"},` +
-  '"text":"Body.","notices":["unconditional","version-of-issue"]}';
+  '"text":"Body.","notices":["unconditional","version-of-issue","repository-by-name"]}';
 
 const updateText =
   '{"version":1,"action":"issue.update","repository":"101","visibility":"public",' +
   '"internal":false,"target":{"id":"8001","number":7},' +
   `"revision":"${headCommit}","position":null,` +
-  '"text":"Body.","notices":["unconditional","version-of-issue"]}';
+  '"text":"Body.","notices":["unconditional","version-of-issue","repository-by-name"]}';
 
 /** Read approved bytes as text. */
 function textOf(bytes: Uint8Array) {
   return new TextDecoder().decode(bytes);
 }
 
-it("write the approved bytes in a fixed order with both notices", writeApprovedBytes);
+it("write the approved bytes in a fixed order with every notice", writeApprovedBytes);
 
 /** Compare both payloads with their written-out text. */
 function writeApprovedBytes() {
@@ -1854,7 +1854,7 @@ function writeApprovedBytes() {
 
   expectEqual(textOf(feedbackPayload(updateTerms)), updateText);
 
-  expectEqual(feedbackNotices, ["unconditional", "version-of-issue"]);
+  expectEqual(feedbackNotices, ["unconditional", "version-of-issue", "repository-by-name"]);
 }
 
 /** Require another text than the approved one. */

@@ -1,8 +1,12 @@
 import { Schema as S } from "effect";
 import { HostReceipt } from "./host-operation.ts";
+import { Visibility } from "./readers.ts";
 import { RepositoryBinding } from "./repository.ts";
 import { ObservedReview } from "./review-request.ts";
 import { OperationId } from "./vocabulary.ts";
+
+/** A comment names its readers in the same words as a review does. */
+export { Visibility };
 
 /** Identify a repository across all hosts, since two hosts can assign the same ID. */
 const { apiRoot, repositoryId } = RepositoryBinding.fields;
@@ -45,19 +49,6 @@ export const UpdateKind = S.Literals([
 /** Receive what an update tells the readers of an issue. */
 export type UpdateKind = typeof UpdateKind.Type;
 
-/** Say who can read a repository, and with it a comment in it. */
-export const Visibility = S.Literals([
-  /** Everybody can read it. */
-  "public",
-  /** Every account of the installation can read it. */
-  "internal",
-  /** Only chosen accounts can read it. */
-  "private",
-]);
-
-/** Receive who can read a repository. */
-export type Visibility = typeof Visibility.Type;
-
 /** Fix the three commits that decide which lines a change shows. */
 export const DiffRevision = S.Struct({
   /** Supply the last proposed commit. */
@@ -95,11 +86,16 @@ export type LinePosition = typeof LinePosition.Type;
 
 /** Name why a text is not published. No reason contains a value of the request or the host. */
 export const FeedbackReason = S.Literals([
+  /** The kind of an update is not a known one. */
+  "form",
   /** The text contains nothing but whitespace. */
   "blank",
   /** The text is too long. */
   "length",
-  /** The text contains a control character or an invisible one. */
+  /**
+   * The text contains a control character or an invisible one, or the path of a finding does. A path
+   * may contain no tab and no line feed either.
+   */
   "hidden",
   /** The text contains a known form of a credential. */
   "secret",
@@ -143,6 +139,8 @@ export const FeedbackReason = S.Literals([
   "unreachable",
   /** The host refused the write. */
   "rejected",
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
+  "unconfirmed",
 ]);
 
 /** Receive why a text is not published. */
@@ -195,6 +193,13 @@ export const FeedbackReceipt = S.Struct({
 
   /** Supply the stored receipt of the effect, and null without an attributed one. */
   effect: S.NullOr(HostReceipt),
+
+  /**
+   * State that an operation is stored, although the reason of a recorded decision ended the call.
+   * It has no effect. A missing field means "not stated", also in every receipt from before the
+   * field existed.
+   */
+  stored: S.optionalKey(S.Literal(true)),
 
   /** Supply the comment that was read after the outcome, and null if none was read. */
   observed: S.NullOr(

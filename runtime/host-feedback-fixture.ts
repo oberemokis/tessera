@@ -86,10 +86,24 @@ export type ForgeIssue = {
 
   /** Supply the immutable identifier. */
   readonly id: string;
+
+  /** Supply the address of the page of the issue. */
+  readonly url:
+    /** The host shows this address. */
+    | string
+    /** The host shows the usual address below its origin. */
+    | null;
 };
 
 /** Hold the change as the host stores it. */
 export type ForgeChange = {
+  /** Supply the address of the page of the change. */
+  readonly url:
+    /** The host shows this address. */
+    | string
+    /** The host shows the usual address below its origin. */
+    | null;
+
   /** Supply the state. */
   readonly state:
     /** The change is open. */
@@ -611,11 +625,11 @@ function shownAuthor({ authorId }: ForgeComment) {
 }
 
 /** Show the issue as GitHub does. */
-function shownIssue(origin: string, { id, state, locked }: ForgeIssue) {
+function shownIssue(origin: string, { id, state, locked, url }: ForgeIssue) {
   return {
     id: Number(id),
     number: feedbackIssue.number,
-    html_url: pageUrl(origin, threadPages["issue.update"]),
+    html_url: url ?? pageUrl(origin, threadPages["issue.update"]),
     state,
     locked,
   };
@@ -626,12 +640,17 @@ function pullState({ state }: ForgeChange) {
   return state === "open" ? "open" : "closed";
 }
 
+/** Supply the address of the page of a change as GitHub does. */
+function pullUrl(origin: string, { url }: ForgeChange) {
+  return url ?? pageUrl(origin, threadPages["change.comment"]);
+}
+
 /** Show the change as GitHub does under the number of an issue. */
 function shownPullIssue({ origin, apiRoot }: LoopbackServer, change: ForgeChange) {
   return {
     id: Number(change.id),
     number: feedbackChange.number,
-    html_url: pageUrl(origin, threadPages["change.comment"]),
+    html_url: pullUrl(origin, change),
     state: pullState(change),
     locked: change.locked,
     pull_request: {
@@ -647,7 +666,7 @@ function shownPull(origin: string, change: ForgeChange) {
   return {
     id: Number(change.id),
     number: feedbackChange.number,
-    html_url: pageUrl(origin, threadPages["change.comment"]),
+    html_url: pullUrl(origin, change),
     state: pullState(change),
     merged_at: change.state === "merged" ? "2026-01-01T00:00:00Z" : null,
     locked: change.locked,
@@ -740,14 +759,14 @@ function shownLock(locked: boolean) {
 }
 
 /** Show the issue as GitLab does. */
-function shownProjectIssue(origin: string, { id, state, confidential, locked }: ForgeIssue) {
+function shownProjectIssue(origin: string, issue: ForgeIssue) {
   return {
-    id: Number(id),
+    id: Number(issue.id),
     iid: feedbackIssue.number,
-    web_url: pageUrl(origin, `-/issues/${feedbackIssue.number}`),
-    state: gitlabStates[state],
-    confidential,
-    discussion_locked: shownLock(locked),
+    web_url: issue.url ?? pageUrl(origin, `-/issues/${feedbackIssue.number}`),
+    state: gitlabStates[issue.state],
+    confidential: issue.confidential,
+    discussion_locked: shownLock(issue.locked),
   };
 }
 
@@ -758,7 +777,7 @@ function shownMerge(origin: string, change: ForgeChange) {
   return {
     id: Number(change.id),
     iid: feedbackChange.number,
-    web_url: pageUrl(origin, `-/merge_requests/${feedbackChange.number}`),
+    web_url: change.url ?? pageUrl(origin, `-/merge_requests/${feedbackChange.number}`),
     state: gitlabStates[change.state],
     discussion_locked: shownLock(change.locked),
     target_project_id: Number(change.repositoryId),
@@ -1115,8 +1134,10 @@ function seedState(form: HostForm): ForgeState {
       locked: false,
       confidential: false,
       id: feedbackIssue.id,
+      url: null,
     },
     change: {
+      url: null,
       state: "open",
       locked: false,
       revision: feedbackRevision(form),

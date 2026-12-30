@@ -119,8 +119,9 @@ export type HostAdapter = {
 
   /**
    * Send one request. The host itself enforces the expected revision of the intent.
-   * An adapter that asks the host anything first runs `mayStillSend` directly before its write.
-   * For `false` it sends nothing and answers "refused".
+   * An adapter that asks the host anything first runs `mayStillSend` as its last check, and nothing
+   * that waits comes between the answer and the write. For `false` it sends nothing and answers
+   * "refused", unless a write of the same call has started before.
    */
   readonly dispatch: (
     attempt: HostAttempt,
@@ -227,6 +228,14 @@ export type HostServices = {
    * It runs without a network. Its result is compared with the original caller and repository.
    */
   readonly read: (saved: RepositoryBinding) => Effect.Effect<ReadAuthority, AccessDenied>;
+
+  /**
+   * Learn that the authority of a write could not be confirmed in time, so nothing was sent. It runs
+   * if the sender needs `sendWithinMs` or longer after the start of its mark. It also runs if the
+   * last check before the write fails in the store, or confirms the authority only after
+   * `prepareWithinMs`. A check that denies the authority does not run it.
+   */
+  readonly noteUnconfirmed?: Effect.Effect<void>;
 };
 
 /** Receive what is known about a write after one call. */
@@ -732,26 +741,35 @@ function attemptOf(intent: HostIntent, { operationId, fence }: Ticket): HostAtte
   };
 }
 
+/** Hold a request back that was not denied, and note that it could not be confirmed in time. */
+function holdBack({ noteUnconfirmed = Effect.void }: HostServices) {
+  return Effect.as(noteUnconfirmed, false);
+}
+
 /** Check the authority of a marked request again, and then the time since its mark started. */
 const confirmInTime = Effect.fn(function* (
   started: Moment,
   marked: Ticket,
   command: HostCommand,
   checks: HostChecks,
-  { store }: HostServices,
+  services: HostServices,
 ) {
-  const confirmed = yield* store.confirmDispatched(marked, command, checks);
+  const confirmed = yield* services.store.confirmDispatched(marked, command, checks);
+
+  // A denied check is complete, so it leaves no note even if it was slow.
+  if (!confirmed) {
+    return false;
+  }
 
   // Read the clocks after the store, because the wait for the database counts as well.
   const now = yield* readMoment();
 
-  return confirmed && elapsedMs(started, now) < prepareWithinMs;
-});
+  if (elapsedMs(started, now) >= prepareWithinMs) {
+    return yield* holdBack(services);
+  }
 
-/** Hold a request back after a failed check, because nothing then proves its authority. */
-function holdBack() {
-  return Effect.succeed(false);
-}
+  return true;
+});
 
 /** Build the last check before a write. It never fails and asks its adapter for no database. */
 const buildLastCheck = Effect.fn(function* (
@@ -765,7 +783,12 @@ const buildLastCheck = Effect.fn(function* (
 
   const check = confirmInTime(started, marked, command, checks, services);
 
-  return check.pipe(Effect.catch(holdBack), Effect.provideService(SqlClient.SqlClient, sql));
+  /** Send nothing after a failure of the store, because nothing then proves the authority. */
+  function holdUnproven() {
+    return holdBack(services);
+  }
+
+  return check.pipe(Effect.catch(holdUnproven), Effect.provideService(SqlClient.SqlClient, sql));
 });
 
 /** Send one marked request and check its reply. A sender that is too late sends nothing. */
@@ -782,8 +805,11 @@ const sendInTime = Effect.fn(function* (
 
   const now = yield* readMoment();
 
-  // An unsent request has no effect, which is exactly what a refusal of the host says.
   if (elapsedMs(started, now) >= sendWithinMs) {
+    // Without the note the caller could not tell this end from a refusal of the host.
+    yield* holdBack(services);
+
+    // An unsent request has no effect, which is exactly what a refusal of the host says.
     return "refused" as const;
   }
 
@@ -923,6 +949,22 @@ function outcomeOf({ operationId, state, receipt }: Ticket): HostOutcome {
   };
 }
 
+/**
+ * Check the access again before a lost place in the operation is reported, because "stale" says that
+ * somebody else changed the stored write. Every other denial returns at once.
+ */
+const returnDenial = Effect.fn(function* (
+  intent: HostIntent,
+  denied: HostDenied,
+  services: AuditedReadServices,
+) {
+  if (denied.reason === "stale") {
+    yield* requireResultReads(intent, services);
+  }
+
+  return yield* Effect.fail(denied);
+});
+
 /** Check a command, advance its operation, and check access again before the outcome returns. */
 const perform = Effect.fn(function* (
   received: HostCommand,
@@ -940,7 +982,14 @@ const perform = Effect.fn(function* (
 
   const reserved = yield* reserve(command, services);
 
-  const latest = yield* advance(reserved, command, services);
+  /** Withhold a lost place from a caller without access. */
+  function explain(denied: HostDenied) {
+    return returnDenial(intent, denied, services);
+  }
+
+  const latest = yield* advance(reserved, command, services).pipe(
+    Effect.catchTag("HostDenied", explain),
+  );
 
   // The caller can lose access while the host or the store works.
   yield* requireResultReads(intent, services);
@@ -958,15 +1007,17 @@ const perform = Effect.fn(function* (
  * An adapter with a `prepare` step runs it once before a request, outside of both time limits. Both
  * repositories are confirmed after it, right before the request. A sender that needs `sendWithinMs`
  * or longer from the start of its mark sends nothing. An adapter that asks the host anything first
- * checks the authority again before its write, which must leave within `prepareWithinMs`.
+ * checks the authority again before its write, which must leave within `prepareWithinMs`. If one of
+ * these limits or the store prevents a write, `noteUnconfirmed` runs and nothing is sent.
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor
  * and the project of the intent, and for the saved repositories. Both repositories are always
  * asked for, so that the audit entry of a refusal can name the caller whom an answer confirmed.
  *
- * A `RepositoryRefusal` counts as such an outcome. A caller who lost access by then receives
- * "forbidden" instead of it, and any other caller receives it unchanged.
+ * A `RepositoryRefusal` counts as such an outcome, and so does the denial "stale" of an operation
+ * that somebody else changed. A caller who lost access by then receives "forbidden" instead of
+ * either one, and any other caller receives it unchanged.
  *
  * Other bytes than the intent names are refused with "approval" before the lookup. So is an
  * adapter for another action, installation, registration, host or account, and so is a source or a
@@ -995,7 +1046,7 @@ export function runHostOperation(
  * Each request needs the same current authority as the first one, for the original destination.
  * Read access, the bytes, the adapter, the saved project, both time limits and the shape of the
  * intent are checked as in `runHostOperation`, so read access is also checked in the transaction
- * that commits each mark, and before a `RepositoryRefusal` returns.
+ * that commits each mark, and before a `RepositoryRefusal` or the denial "stale" returns.
  */
 export function reconcileHostOperation(
   command: HostCommand,

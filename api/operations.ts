@@ -764,6 +764,12 @@ export const CiReceipt = S.Struct({
   /** Receive the operation behind the started run, or null if no run is attributed to it. */
   operationId: S.NullOr(OperationId),
 
+  /**
+   * Learn that an operation is stored, although the reason of a recorded decision ended the call.
+   * It has no effect. A missing field means "not stated".
+   */
+  stored: S.optionalKey(S.Literal(true)),
+
   /** Receive the started attempt, or null if no run is attributed to the operation. */
   hostRun: S.NullOr(
     S.Struct({

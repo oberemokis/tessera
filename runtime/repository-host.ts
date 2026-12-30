@@ -1306,7 +1306,10 @@ function connect(connection: Connection): Session {
   }
 
   /** Send the one write of this run. No check follows it, since a refusal could hide an effect. */
-  const write = Effect.fn(function* ({ method, segments, body }: WriteRequest) {
+  const write = Effect.fn(function* (
+    { method, segments, body }: WriteRequest,
+    confirm: Effect.Effect<void, ReadRefusal>,
+  ) {
     const address = yield* Effect.fromResult(resourceAddress(instance, segments));
 
     yield* Effect.fromResult(requireUnwritten());
@@ -1317,6 +1320,12 @@ function connect(connection: Connection): Session {
     };
 
     yield* admitRequest();
+
+    // Reading the access facts can take long, so the caller confirms the write only after them.
+    yield* confirm;
+
+    // The process can have changed during the confirmation. Nothing from here on waits.
+    yield* Effect.fromResult(requireTransport(instance, environment, provider));
 
     // Two writes that start at once can both pass the first check before either is sent.
     yield* Effect.fromResult(claimWrite());
@@ -2211,8 +2220,15 @@ export type WritingApi = RepositoryApi & {
   /**
    * Send the one write of a run. A failure means that nothing was sent. Every request that was
    * sent gives an answer, because a check after it could hide an effect.
+   *
+   * `confirm` is the last check of the caller. It runs after the access facts and the call budget
+   * have admitted the write, and nothing waits between it and the request. If it fails, the write
+   * fails the same way, and the run can still write once.
    */
-  readonly write: (request: WriteRequest) => Effect.Effect<WriteAnswer, ReadRefusal>;
+  readonly write: (
+    request: WriteRequest,
+    confirm: Effect.Effect<void, ReadRefusal>,
+  ) => Effect.Effect<WriteAnswer, ReadRefusal>;
 };
 
 /** Receive a target whose identities the host has just verified, together with its API. */

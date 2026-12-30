@@ -1,4 +1,5 @@
 import { Effect, Result, Schema as S } from "effect";
+import type { Visibility } from "../core/readers.ts";
 import type { RepositoryInstance } from "../core/repository.ts";
 import {
   splitMarker,
@@ -32,6 +33,12 @@ export type ReviewPlace = {
 export type ReviewProvider = {
   /** Name the provider as the adapter of the installation does. */
   readonly provider: string;
+
+  /** Read who can read the repository now. */
+  readonly visibility: (
+    api: RepositoryApi,
+    path: readonly string[],
+  ) => Effect.Effect<Visibility, ReadRefusal>;
 
   /** Read the present commit of a branch, or null if the branch is absent. */
   readonly tip: (
@@ -97,15 +104,26 @@ export type ReviewNotice =
    * The host finds the source by its owner and branch, so another repository of that owner can
    * become the source.
    */
-  | "source-by-owner";
+  | "source-by-owner"
+  /**
+   * The host finds the repository by its path. Another repository that is put there between the last
+   * check and the write would receive the text.
+   */
+  | "repository-by-name";
 
 /** List the notices of an opening within one repository. */
-const sameRepositoryNotices: readonly ReviewNotice[] = ["moving-head", "duplicate-race"];
+const sameRepositoryNotices: readonly ReviewNotice[] = [
+  "moving-head",
+  "duplicate-race",
+  "repository-by-name",
+];
 
 /** List the notices of an opening between two repositories. */
 const crossRepositoryNotices: readonly ReviewNotice[] = [
-  ...sameRepositoryNotices,
+  "moving-head",
+  "duplicate-race",
   "source-by-owner",
+  "repository-by-name",
 ];
 
 /**
@@ -122,7 +140,7 @@ export function openingNotices(
 }
 
 /** List the notices of a change. */
-export const changeNotices: readonly ReviewNotice[] = ["unconditional-edit"];
+export const changeNotices: readonly ReviewNotice[] = ["unconditional-edit", "repository-by-name"];
 
 /** Hold everything that the approved bytes of one write name. */
 export type ReviewTerms =
@@ -137,6 +155,9 @@ export type ReviewTerms =
       /** Supply the verified identifier of the repository that would receive them. */
       readonly targetRepositoryId: string;
 
+      /** Supply the approved readers of that repository. */
+      readonly visibility: Visibility;
+
       /** Supply the review. Its body has no marker. */
       readonly opening: ReviewOpening;
     }
@@ -148,6 +169,9 @@ export type ReviewTerms =
       /** Supply the verified identifier of the repository that holds the review. */
       readonly targetRepositoryId: string;
 
+      /** Supply the approved readers of that repository. */
+      readonly visibility: Visibility;
+
       /** Supply the number of the review. */
       readonly number: number;
 
@@ -157,6 +181,24 @@ export type ReviewTerms =
       /** Supply the new text without a marker. */
       readonly change: TextChange;
     };
+
+/** Hold the terms of an opening. */
+export type OpeningTerms = Extract<
+  ReviewTerms,
+  {
+    /** Select an opening. */
+    readonly kind: "open";
+  }
+>;
+
+/** Hold the terms of a change. */
+export type ChangeTerms = Extract<
+  ReviewTerms,
+  {
+    /** Select a change. */
+    readonly kind: "update";
+  }
+>;
 
 /** Hold the parts of an opening that a host shows afterwards. */
 type ShownOpening = Pick<
@@ -185,16 +227,19 @@ type ShownChange = {
   readonly value: string;
 };
 
-/** Encode an opening. The approval supplies only what no review shows. */
-function openingBytes({ source, target, head }: ReviewOpening, shown: ShownOpening) {
+/** Encode an opening. The approval supplies only what no review shows, such as the readers. */
+function openingBytes({ opening, visibility }: OpeningTerms, shown: ShownOpening) {
+  const { source, target, head } = opening;
+
   // The approval keeps a digest of these bytes, so another order of keys would invalidate it.
   const text = JSON.stringify({
-    version: 1,
+    version: 2,
     action: "review.open",
     sourceRepository: shown.source.repositoryId,
     sourceRef: shown.source.ref,
     sourceRevision: source.revision,
     targetRepository: shown.target.repositoryId,
+    visibility,
     targetRef: shown.target.ref,
     targetRevision: target.revision,
     title: shown.title,
@@ -207,15 +252,16 @@ function openingBytes({ source, target, head }: ReviewOpening, shown: ShownOpeni
   return new TextEncoder().encode(text);
 }
 
-/** Encode a change. The approval supplies the field and the version that it relies on. */
-function changeBytes({ field }: TextChange, version: string, shown: ShownChange) {
+/** Encode a change. The approval supplies the readers, the field and the version it relies on. */
+function changeBytes({ change, version, visibility }: ChangeTerms, shown: ShownChange) {
   // The approval keeps a digest of these bytes, so another order of keys would invalidate it.
   const text = JSON.stringify({
-    version: 1,
+    version: 2,
     action: "review.update",
     targetRepository: shown.targetRepositoryId,
+    visibility,
     number: shown.number,
-    field,
+    field: change.field,
     value: shown.value,
     expected: version,
     notices: changeNotices,
@@ -231,9 +277,9 @@ function changeBytes({ field }: TextChange, version: string, shown: ShownChange)
  */
 export function reviewPayload(terms: ReviewTerms): Uint8Array {
   if (terms.kind === "update") {
-    const { targetRepositoryId, number, version, change } = terms;
+    const { targetRepositoryId, number, change } = terms;
 
-    return changeBytes(change, version, {
+    return changeBytes(terms, {
       targetRepositoryId,
       number,
       value: change.value,
@@ -242,7 +288,7 @@ export function reviewPayload(terms: ReviewTerms): Uint8Array {
 
   const { sourceRepositoryId, targetRepositoryId, opening } = terms;
 
-  return openingBytes(opening, {
+  return openingBytes(terms, {
     title: opening.title,
     body: opening.body,
     draft: opening.draft,
@@ -270,16 +316,14 @@ function shownText({ field }: TextChange, { title, body }: ReviewState) {
  */
 export function shownPayload(terms: ReviewTerms, review: ReviewState): Uint8Array {
   if (terms.kind === "update") {
-    const { change, version } = terms;
-
-    return changeBytes(change, version, {
+    return changeBytes(terms, {
       targetRepositoryId: review.target.repositoryId,
       number: review.number,
-      value: shownText(change, review),
+      value: shownText(terms.change, review),
     });
   }
 
-  return openingBytes(terms.opening, {
+  return openingBytes(terms, {
     ...review,
     body: splitMarker(review.body).body,
   });

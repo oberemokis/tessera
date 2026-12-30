@@ -3,8 +3,10 @@ import type { SqlClient } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { Blocked } from "../core/guided.ts";
 import { decodeHostIntent, type HostEvidence, type HostIntent } from "../core/host-operation.ts";
+import type { Visibility } from "../core/readers.ts";
 import { identityOf, type RepositoryBinding } from "../core/repository.ts";
 import {
+  decodeReviewEdit,
   ReviewReceipt,
   type ObservedReview,
   type ReviewReason,
@@ -31,6 +33,7 @@ import {
   type TextChange,
   type WrittenText,
 } from "../policies/review-request.ts";
+import { isVisibleAddress } from "../policies/visible-text.ts";
 import {
   readWithSaved,
   writeWithSaved,
@@ -47,6 +50,8 @@ import {
   openingNotices,
   reviewPayload,
   shownPayload,
+  type ChangeTerms,
+  type OpeningTerms,
   type ReviewNotice,
   type ReviewPlace,
   type ReviewProvider,
@@ -57,8 +62,10 @@ import {
   inspectBetweenReads,
   sendPrepared,
   settledFacts,
+  storedFact,
   type DeliveryServices,
   type HostWrite,
+  type WithheldEnd,
   type WriteProgress,
 } from "./host-delivery.ts";
 import {
@@ -69,7 +76,7 @@ import {
   type HostOutcome,
 } from "./host-operation.ts";
 
-/** Identify the command and the two repositories of a review. */
+/** Identify the command, the two repositories of a review and the readers of its text. */
 type Requested = {
   /** Identify the project whose policy governs the write. */
   readonly projectId: string;
@@ -88,6 +95,9 @@ type Requested = {
 
   /** Supply the verified repository and account that the write is limited to. */
   readonly destination: RepositoryBinding;
+
+  /** Name who may read the destination at the time of the write. */
+  readonly visibility: Visibility;
 };
 
 /** Ask for a new review. */
@@ -183,6 +193,13 @@ export type ReviewPreview = {
     /** Every check passes. */
     | null;
 
+  /** Receive who can read the destination now. */
+  readonly visibility:
+    /** The host reports these readers. */
+    | Visibility
+    /** The host was not asked. */
+    | null;
+
   /** Receive the present commits of both branches. */
   readonly tips:
     /** Both branches were read. */
@@ -194,7 +211,7 @@ export type ReviewPreview = {
   readonly review:
     /** The host shows this review. */
     | ObservedReview
-    /** No review was read or found. */
+    /** No review was read or found, or the address of its page contains a hidden character. */
     | null;
 
   /**
@@ -204,7 +221,7 @@ export type ReviewPreview = {
   readonly text:
     /** The write gives this text to the host. */
     | WrittenText
-    /** The request changes the draft state, which has no text. */
+    /** The request changes the draft state, which has no text, or its change has no known form. */
     | null;
 
   /** List what the host cannot prevent. */
@@ -246,7 +263,7 @@ function hasUnusableSource(request: OpenRequest) {
 
 /** Collect what the approval of an opening covers, or name the first reason against it. */
 function openingTerms(request: OpenRequest): Result.Result<ReviewTerms, ReviewReason> {
-  const { source, destination, opening } = request;
+  const { source, destination, visibility, opening } = request;
 
   const malformed = openingRefusal(opening);
 
@@ -262,6 +279,7 @@ function openingTerms(request: OpenRequest): Result.Result<ReviewTerms, ReviewRe
     kind: "open",
     sourceRepositoryId: source.repositoryId,
     targetRepositoryId: destination.repositoryId,
+    visibility,
     opening,
   };
 
@@ -290,7 +308,16 @@ function selectedNumber({ source, destination }: UpdateRequest) {
 
 /** Collect what the approval of a change covers, or name the first reason against it. */
 function changeTerms(request: UpdateRequest): Result.Result<ReviewTerms, ReviewReason> {
-  const { source, destination, version, change } = request;
+  const { source, destination, visibility, version } = request;
+
+  // A caller can pass data that no type has checked, and the payload would repeat it as approved.
+  const decoded = decodeReviewEdit(request.change);
+
+  if (Result.isFailure(decoded)) {
+    return Result.fail("form");
+  }
+
+  const change = decoded.success;
 
   const malformed = changeRefusal(change);
 
@@ -316,6 +343,7 @@ function changeTerms(request: UpdateRequest): Result.Result<ReviewTerms, ReviewR
   const terms: ReviewTerms = {
     kind: "update",
     targetRepositoryId: destination.repositoryId,
+    visibility,
     number,
     version,
     change,
@@ -429,29 +457,11 @@ type PlannedReview = {
   readonly services: ReviewServices;
 };
 
-/** Hold a planned write whose installation has a recorded decision. */
+/** Hold a planned write with a recorded decision for its project, its repository and its account. */
 type RoutedReview = PlannedReview & {
   /** Supply the wire format of the installation. */
   readonly provider: ReviewProvider;
 };
-
-/** Hold the terms of an opening. */
-type OpeningTerms = Extract<
-  ReviewTerms,
-  {
-    /** Select an opening. */
-    readonly kind: "open";
-  }
->;
-
-/** Hold the terms of a change. */
-type ChangeTerms = Extract<
-  ReviewTerms,
-  {
-    /** Select a change. */
-    readonly kind: "update";
-  }
->;
 
 /** Name both branches of an opening or of an existing review. */
 type BranchPair = {
@@ -862,8 +872,8 @@ const prepareChange = Effect.fn(function* (
   return prepared;
 });
 
-/** Check a write against the present host and build its request. */
-function prepareWrite(
+/** Check the branches and the reviews of a write and build its request. */
+function prepareReview(
   routed: RoutedReview,
   contact: Contact,
   operationId: string,
@@ -874,6 +884,27 @@ function prepareWrite(
     ? prepareOpening(routed, terms, contact, operationId)
     : prepareChange(routed, terms, contact, operationId);
 }
+
+/** Compare the approved readers of the destination with the present ones. */
+function audienceRefusal({ visibility }: ReviewTerms, present: Visibility) {
+  return present === visibility ? undefined : "audience";
+}
+
+/** Check a write against the present host and build its request. */
+const prepareWrite = Effect.fn(function* (
+  routed: RoutedReview,
+  contact: Contact,
+  operationId: string,
+) {
+  const { provider, terms } = routed;
+
+  // The readers come first, because the text is approved for them alone.
+  const present = yield* provider.visibility(contact.api, contact.path);
+
+  yield* stopAt(audienceRefusal(terms, present));
+
+  return yield* prepareReview(routed, contact, operationId);
+});
 
 /** Hold the review that the answer to the write of one call shows, whatever it proves. */
 type AnsweredReview = {
@@ -1027,7 +1058,7 @@ function listEffects(
     : observeChange(routed, terms, operationId);
 }
 
-/** Look for the effect of a write through the route of its installation. */
+/** Look for the effect of a write through the route that a recorded decision enables. */
 const observeWrite = Effect.fn(function* (planned: PlannedReview, operationId: string) {
   const routed = yield* requireRoute(planned);
 
@@ -1296,7 +1327,7 @@ function receiptKey({ projectId, actorId, requestId, runId }: ReviewRequest): Re
   };
 }
 
-/** Describe a refusal that was decided without the host. No call stores this receipt. */
+/** Describe a refusal that was decided without the host. */
 function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewReceipt {
   return {
     ...requestedFacts(request),
@@ -1309,6 +1340,29 @@ function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewRec
     observed: null,
   };
 }
+
+/** Describe a review that no route carries, and store the receipt if its operation is stored. */
+const withholdReview = Effect.fn(function* (
+  { request, plan, services }: PlannedReview,
+  { reason, stored }: WithheldEnd<ReviewReason>,
+) {
+  const receipt: ReviewReceipt = {
+    ...refusedReceipt(request, reason),
+    ...storedFact(stored),
+  };
+
+  // Without an operation there is nothing to store, so the call can be repeated as it is.
+  if (!stored) {
+    return receipt;
+  }
+
+  // The denial of the approval returns without a check of the access.
+  yield* requireResultReads(plan.intent, services);
+
+  yield* services.record(receiptKey(request), receipt);
+
+  return receipt;
+});
 
 /**
  * Open or change one review, or return what is known about an earlier attempt.
@@ -1323,8 +1377,9 @@ function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewRec
  *
  * A disabled route, a source that the provider cannot name and a text that GitLab would not keep as
  * approved leave no operation and no receipt in the store, only an audit entry, and the approval
- * stays usable. An earlier write keeps its outcome, because its operation is found before the route
- * is judged.
+ * stays usable. If the decision is withdrawn only after the operation was stored, the receipt says
+ * so in `stored` and is stored as well. An earlier write keeps its outcome, because its operation is
+ * found before the route is judged.
  * @param request Requested write. The call works on a copy, so a later change has no effect.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials and checks.
@@ -1358,9 +1413,8 @@ export function publishReviewRequest(
 
       const end = yield* deliverWrite(hostWriteOf(planned, answered), authority);
 
-      // Without an operation there is nothing to store, so the call can be repeated as it is.
       if (end.kind === "withheld") {
-        return refusedReceipt(planned.request, end.reason);
+        return yield* withholdReview(planned, end);
       }
 
       const observed = yield* observeOutcome(planned, end.outcome, answered);
@@ -1396,7 +1450,14 @@ function writtenText(request: ReviewRequest): ReviewPreview["text"] {
     };
   }
 
-  const { change } = request;
+  const decoded = decodeReviewEdit(request.change);
+
+  // A change without a known form has no text that a write could give to the host.
+  if (Result.isFailure(decoded)) {
+    return null;
+  }
+
+  const change = decoded.success;
 
   if (change.field === "draft") {
     return null;
@@ -1406,6 +1467,44 @@ function writtenText(request: ReviewRequest): ReviewPreview["text"] {
     kind: "update",
     change,
   };
+}
+
+/** Hold what the checks at the branches and the reviews found. */
+type InspectedReview = Pick<
+  ReviewPreview,
+  /** Supply the first reason against the write. */
+  | "refusal"
+  /** Supply the present commits of both branches. */
+  | "tips"
+  /** Supply the selected review, or the one that already proposes the same branches. */
+  | "review"
+>;
+
+/** Describe a refusal from before the first read of a branch or a review. */
+function unreadReview(refusal: ReviewReason): InspectedReview {
+  return {
+    refusal,
+    tips: null,
+    review: null,
+  };
+}
+
+/** Describe a review for an approver. One with an unclear page address is left out. */
+function describeForApprover(
+  review:
+    /** The host shows this review. */
+    | ReviewState
+    /** No review was found. */
+    | undefined,
+): ReviewPreview["review"] {
+  const described = describeReview(review);
+
+  if (described === null) {
+    return null;
+  }
+
+  // A described review requires an address, so a hidden character costs the whole description.
+  return isVisibleAddress(described.url) ? described : null;
 }
 
 /** Check an opening against the present host without a write. */
@@ -1419,12 +1518,10 @@ const inspectOpening = Effect.fn(function* (routed: RoutedReview, terms: Opening
     return isOpenTo(review, opening.target.ref);
   }
 
-  const inspected: ReviewPreview = {
+  const inspected: InspectedReview = {
     refusal: openRefusal(opening, tips, reviews) ?? null,
     tips,
-    review: describeReview(reviews.find(isDuplicate)),
-    text: writtenText(routed.request),
-    notices: routed.plan.notices,
+    review: describeForApprover(reviews.find(isDuplicate)),
   };
 
   return inspected;
@@ -1460,23 +1557,54 @@ const inspectChange = Effect.fn(function* (routed: RoutedReview, terms: ChangeTe
     target,
   };
 
-  const inspected: ReviewPreview = {
+  const inspected: InspectedReview = {
     refusal: presentRefusal(routed, terms, review) ?? null,
     tips,
-    review: describeReview(review),
-    text: writtenText(routed.request),
-    notices: routed.plan.notices,
+    review: describeForApprover(review),
   };
 
   return inspected;
 });
 
-/** Check a routed write against the present host without sending it. */
-function inspectRouted(routed: RoutedReview): Effect.Effect<ReviewPreview, RepositoryRefusal> {
+/** Check the branches and the reviews of a routed write without sending it. */
+function inspectReview(routed: RoutedReview): Effect.Effect<InspectedReview, RepositoryRefusal> {
   const { terms } = routed;
 
   return terms.kind === "open" ? inspectOpening(routed, terms) : inspectChange(routed, terms);
 }
+
+/** Read who can read the destination now. */
+function readAudience(routed: RoutedReview) {
+  const { provider, request } = routed;
+
+  /** Read the readers with the verified credential. */
+  function read({ api, path }: Contact) {
+    return provider.visibility(api, path);
+  }
+
+  return readSaved(routed, request.destination, read);
+}
+
+/** Check a routed write against the present host without sending it. */
+const inspectRouted = Effect.fn(function* (routed: RoutedReview) {
+  const { request, terms, plan } = routed;
+
+  const visibility = yield* readAudience(routed);
+
+  const refusal = audienceRefusal(terms, visibility);
+
+  // Other readers end the write before a branch or a review is read, so the preview stops as well.
+  const inspected = refusal === undefined ? yield* inspectReview(routed) : unreadReview(refusal);
+
+  const preview: ReviewPreview = {
+    ...inspected,
+    visibility,
+    text: writtenText(request),
+    notices: plan.notices,
+  };
+
+  return preview;
+});
 
 /** Judge the route before any request, then check the write at the host. */
 const inspectWrite = Effect.fn(function* (planned: PlannedReview) {
@@ -1488,9 +1616,8 @@ const inspectWrite = Effect.fn(function* (planned: PlannedReview) {
 /** Describe a refusal from before the first request to the host. */
 function unreadPreview(request: ReviewRequest, refusal: ReviewReason): ReviewPreview {
   return {
-    refusal,
-    tips: null,
-    review: null,
+    ...unreadReview(refusal),
+    visibility: null,
     text: writtenText(request),
     notices: noticesOf(request),
   };

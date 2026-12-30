@@ -7,7 +7,7 @@ import {
   type FeedbackReason,
   FeedbackReceipt,
   type LinePosition,
-  type UpdateKind,
+  UpdateKind,
   type Visibility,
 } from "../core/host-feedback.ts";
 import { decodeHostIntent, type HostEvidence, type HostIntent } from "../core/host-operation.ts";
@@ -30,6 +30,7 @@ import {
   type ShownComment,
 } from "../policies/host-feedback.ts";
 import { markBody, markerOf, splitMarker } from "../policies/review-request.ts";
+import { hidesCharacters, isVisibleAddress } from "../policies/visible-text.ts";
 import {
   feedbackNotices,
   feedbackPayload,
@@ -53,8 +54,10 @@ import {
   inspectBetweenReads,
   sendPrepared,
   settledFacts,
+  storedFact,
   type DeliveryServices,
   type HostWrite,
+  type WithheldEnd,
   type WriteProgress,
 } from "./host-delivery.ts";
 import {
@@ -243,11 +246,21 @@ export type FeedbackPreview = {
     /** The request was refused before a body existed. */
     | null;
 
+  /** Receive the line that the comment belongs to, also for a refused finding. */
+  readonly position:
+    /** The approval covers this line. */
+    | LinePosition
+    /** The text belongs to no line, or the request was refused before a body existed. */
+    | null;
+
   /** Receive the address of the page that would receive the comment. */
   readonly url:
     /** The host shows the issue or the change here. */
     | string
-    /** The issue or the change was not read, or the number belongs to something else. */
+    /**
+     * The issue or the change was not read, the number belongs to something else, or the address
+     * contains a hidden character.
+     */
     | null;
 
   /** Receive who can read the repository now. */
@@ -260,6 +273,29 @@ export type FeedbackPreview = {
   /** List what the host cannot prevent. */
   readonly notices: readonly FeedbackNotice[];
 };
+
+/** Validate the kind of an update. */
+const decodeUpdate = S.decodeUnknownResult(UpdateKind);
+
+/** Detect an update of an unknown kind. A text on a change names no kind. */
+function hasUnknownUpdate(request: FeedbackRequest) {
+  // A caller can pass data that no type has checked, and the body would repeat it as approved.
+  return request.kind === "issue.update" && Result.isFailure(decodeUpdate(request.update));
+}
+
+/** Find a tab or a line feed, which a text may contain but a path may not. */
+const pathLayout = /[\t\n]/u;
+
+/** Detect a path that an approver would not see as it is. Only a finding names one. */
+function hidesPath(request: FeedbackRequest) {
+  if (request.kind !== "change.finding") {
+    return false;
+  }
+
+  const { path } = request.position;
+
+  return pathLayout.test(path) || hidesCharacters(path);
+}
 
 /** Validate a commit with the rule of an approved change. */
 const decodeCommit = S.decodeUnknownResult(DiffRevision.fields.head);
@@ -286,10 +322,18 @@ function formRefusal(request: FeedbackRequest):
   | FeedbackReason
   /** The form is acceptable. */
   | undefined {
+  if (hasUnknownUpdate(request)) {
+    return "form";
+  }
+
   const refused = textRefusal(request.text);
 
   if (refused !== undefined) {
     return refused;
+  }
+
+  if (hidesPath(request)) {
+    return "hidden";
   }
 
   return commitsOf(request).every(isCommit) ? undefined : "revision";
@@ -845,7 +889,7 @@ type Sending = {
   /** Identify the operation that the marker names. */
   readonly operationId: string;
 
-  /** Check the approval once more directly before the write. */
+  /** Check the approval for the last time. */
   readonly mayStillSend: Effect.Effect<boolean>;
 
   /** Receive what the answer proves. */
@@ -1156,7 +1200,7 @@ function receiptKey({ projectId, actorId, requestId, runId }: FeedbackRequest): 
   };
 }
 
-/** Describe a refusal that was decided without the host. No call stores this receipt. */
+/** Describe a refusal that was decided without the host. */
 function refusedReceipt(
   request: FeedbackRequest,
   reason: FeedbackReason,
@@ -1173,6 +1217,31 @@ function refusedReceipt(
   };
 }
 
+/** Describe a comment that no route carries, and store the receipt if its operation is stored. */
+const withholdFeedback = Effect.fn(function* (
+  { request, plan, services }: PlannedFeedback,
+  { reason, stored }: WithheldEnd<FeedbackReason>,
+) {
+  const { intent } = plan;
+
+  const receipt: FeedbackReceipt = {
+    ...refusedReceipt(request, reason, intent.payloadDigest),
+    ...storedFact(stored),
+  };
+
+  // Without an operation there is nothing to store, so the call can be repeated as it is.
+  if (!stored) {
+    return receipt;
+  }
+
+  // The denial of the approval returns without a check of the access.
+  yield* requireResultReads(intent, services);
+
+  yield* services.record(receiptKey(request), receipt);
+
+  return receipt;
+});
+
 /**
  * Publish one approved text as a new comment, or return what is known about an earlier attempt.
  * It sends at most one write for an operation and never repeats a write without an answer.
@@ -1185,8 +1254,9 @@ function refusedReceipt(
  * a write, and the same command returns the stored outcome once the access is back.
  *
  * A disabled route and a foreign link leave no operation and no receipt in the store, only an audit
- * entry, and the approval stays usable. An earlier write keeps its outcome, because its operation
- * is found before the route is judged.
+ * entry, and the approval stays usable. If the decision is withdrawn only after the operation was
+ * stored, the receipt says so in `stored` and is stored as well. An earlier write keeps its outcome,
+ * because its operation is found before the route is judged.
  * @param request Requested comment.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials and checks.
@@ -1222,9 +1292,8 @@ export function publishFeedback(
 
       const end = yield* deliverWrite(hostWriteOf(planned, memory), authority);
 
-      // Without an operation there is nothing to store, so the call can be repeated as it is.
       if (end.kind === "withheld") {
-        return refusedReceipt(planned.request, end.reason, payloadDigest);
+        return yield* withholdFeedback(planned, end);
       }
 
       const observed = yield* observeOutcome(planned, end.outcome, memory);
@@ -1246,11 +1315,58 @@ export function publishFeedback(
   ).pipe(Effect.catchTag("FeedbackRefused", reportRefusal));
 }
 
-/** Describe a refusal from before the first request to the host. */
-function unreadPreview(body: FeedbackPreview["body"], refusal: FeedbackReason): FeedbackPreview {
+/** Hold what an approver sees of the request itself, whatever the host shows. */
+type ApprovedView = Pick<
+  FeedbackPreview,
+  /** Supply the exact body. */
+  | "body"
+  /** Supply the line of a finding. */
+  | "position"
+>;
+
+/** Show nothing of a request that was refused before a body existed. */
+const unplannedView: ApprovedView = {
+  body: null,
+  position: null,
+};
+
+/** Name the line of a finding. Any other text belongs to no line. */
+function positionOf(terms: FeedbackTerms): FeedbackPreview["position"] {
+  if (terms.kind !== "change.finding") {
+    return null;
+  }
+
+  const { path, side, line } = terms.position;
+
   return {
+    path,
+    side,
+    line,
+  };
+}
+
+/** Show the body and the line of a planned write. */
+function approvedView({ plan, terms }: PlannedFeedback): ApprovedView {
+  return {
+    body: plan.body,
+    position: positionOf(terms),
+  };
+}
+
+/** Keep the address of a page only if an approver sees all of it. */
+function clearAddress(url: FeedbackPreview["url"]): FeedbackPreview["url"] {
+  if (url === null) {
+    return null;
+  }
+
+  return isVisibleAddress(url) ? url : null;
+}
+
+/** Describe a refusal from before the first request to the host. */
+function unreadPreview(view: ApprovedView, refusal: FeedbackReason): FeedbackPreview {
+  return {
+    ...view,
     refusal,
-    body,
     url: null,
     visibility: null,
     notices: feedbackNotices,
@@ -1258,15 +1374,15 @@ function unreadPreview(body: FeedbackPreview["body"], refusal: FeedbackReason): 
 }
 
 /** Describe what the checks at the destination found. */
-function readPreview({ body, notices }: FeedbackPlan, inspection: Inspection): FeedbackPreview {
+function readPreview(planned: PlannedFeedback, inspection: Inspection): FeedbackPreview {
   const { place, url, visibility } = inspection;
 
   return {
+    ...approvedView(planned),
     refusal: Result.isFailure(place) ? place.failure : null,
-    body,
-    url,
+    url: clearAddress(url),
     visibility,
-    notices,
+    notices: planned.plan.notices,
   };
 }
 
@@ -1279,14 +1395,14 @@ const inspectSendable = Effect.fn(function* (planned: PlannedFeedback) {
     return inspectDestination(routed, contact);
   }
 
-  return readPreview(planned.plan, yield* readDestination(routed, read));
+  return readPreview(planned, yield* readDestination(routed, read));
 });
 
 /** Check a planned write, and show its body also if it is refused before any request. */
 function inspectWrite(planned: PlannedFeedback): Effect.Effect<FeedbackPreview, RepositoryRefusal> {
   /** Report a refusal from before the host was read. */
   function reportUnread({ reason }: FeedbackRefused) {
-    return Effect.succeed(unreadPreview(planned.plan.body, reason));
+    return Effect.succeed(unreadPreview(approvedView(planned), reason));
   }
 
   return inspectSendable(planned).pipe(Effect.catchTag("FeedbackRefused", reportUnread));
@@ -1313,7 +1429,7 @@ export function previewFeedback(
 > {
   /** Report a refusal of the request alone, from before a body existed. */
   function reportUnplanned({ reason }: FeedbackRefused) {
-    return Effect.succeed(unreadPreview(null, reason));
+    return Effect.succeed(unreadPreview(unplannedView, reason));
   }
 
   return Effect.gen(

@@ -247,7 +247,7 @@ test.each(planCases)(
   "plans the exact $kind that an approval covers",
   /** Compare the whole plan with a written one. */
   function planKind(written) {
-    const notices = ["unconditional", "version-of-issue"];
+    const notices = ["unconditional", "version-of-issue", "repository-by-name"];
 
     const payload = JSON.stringify({
       version: 1,
@@ -479,6 +479,71 @@ test.each(textCases)(
         text: accepted,
       }),
     );
+  },
+);
+
+/** Pass an update kind as undecoded data, which no type has checked. */
+function undecodedUpdate(update: string, text = "The journal reads entries.") {
+  return Object.assign(
+    {},
+    issueUpdate({
+      text,
+    }),
+    {
+      update,
+    },
+  );
+}
+
+test.each([
+  {
+    name: "an unknown update",
+    text: "The journal reads entries.",
+  },
+  {
+    name: "an unknown update with a blank text",
+    text: " ",
+  },
+])(
+  "refuses $name for its form",
+  /** Refuse the unknown kind, and accept a known one. */
+  function refuseForm({ text }) {
+    expectPlan(feedbackPlan(undecodedUpdate("praise", text)), Result.fail("form"));
+
+    expectAccepted(undecodedUpdate("blocker"));
+  },
+);
+
+/** Ask to comment on a line of the file at the path. */
+function findingIn(path: string) {
+  return changeFinding({
+    position: {
+      ...position,
+      path,
+    },
+  });
+}
+
+test.each([
+  {
+    name: "a zero-width space",
+    path: "src/jour\u200Bnal.ts",
+  },
+  {
+    name: "a tab",
+    path: "src/jour\tnal.ts",
+  },
+  {
+    name: "a line feed",
+    path: "src/jour\nnal.ts",
+  },
+])(
+  "refuses a finding whose path holds $name",
+  /** Refuse the path, and accept one with a space and a letter beyond ASCII. */
+  function refuseHiddenPath({ path }) {
+    expectPlan(feedbackPlan(findingIn(path)), Result.fail("hidden"));
+
+    expectAccepted(findingIn("src/daily journal/résumé.ts"));
   },
 );
 

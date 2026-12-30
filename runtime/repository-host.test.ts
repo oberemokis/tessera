@@ -26,6 +26,7 @@ import {
   repositoryUsage,
   useSavedCredential,
   writeWithSaved,
+  type ReadRefusal,
   type RepositoryCaller,
   type RepositoryHost,
   type RepositoryLookup,
@@ -2925,6 +2926,9 @@ const sampleWrite: WriteRequest = {
 
 const sampleWriteRoute = "/repos/acme/widgets/pulls";
 
+/** Confirm a write that nothing speaks against. */
+const unopposed = Effect.void;
+
 const acceptedWrite: WriteAnswer = {
   outcome: "accepted",
   body: {
@@ -2971,7 +2975,7 @@ function writeOnce(
 ) {
   /** Send the sample write. */
   function send({ api }: VerifiedWrite) {
-    return api.write(sampleWrite);
+    return api.write(sampleWrite, unopposed);
   }
 
   return writeWithSaved(host, saved, caller, githubWork(send));
@@ -3105,7 +3109,7 @@ it.live.each(writeForms)(
 
           /** Send the write of the form. */
           function send({ api }: VerifiedWrite) {
-            return api.write(form.request);
+            return api.write(form.request, unopposed);
           }
 
           const answer = yield* accepted(
@@ -3522,10 +3526,12 @@ it.live.each(writeMethods)(
 
           /** Send the sample write with the method of the case. */
           function send({ api }: VerifiedWrite) {
-            return api.write({
+            const request = {
               ...sampleWrite,
               method,
-            });
+            };
+
+            return api.write(request, unopposed);
           }
 
           const answer = yield* accepted(
@@ -3628,7 +3634,10 @@ function attemptingAfter(act: () => void, request: WriteRequest = sampleWrite) {
   return function run({ api }: VerifiedWrite) {
     return api
       .get(["repos", "acme", "widgets"])
-      .pipe(Effect.andThen(Effect.sync(act)), Effect.andThen(Effect.result(api.write(request))));
+      .pipe(
+        Effect.andThen(Effect.sync(act)),
+        Effect.andThen(Effect.result(api.write(request, unopposed))),
+      );
   };
 }
 
@@ -3703,7 +3712,7 @@ it.live(
 
         /** Write and keep the answer. */
         function send({ api }: VerifiedWrite) {
-          return api.write(sampleWrite).pipe(Effect.tap(keep));
+          return api.write(sampleWrite, unopposed).pipe(Effect.tap(keep));
         }
 
         yield* accepted(writeWithSaved(host, saved, caller, githubWork(send)));
@@ -3880,9 +3889,9 @@ it.live(
           return Effect.gen(
             /** Keep the outcome of each step. */
             function* writeAndRead() {
-              const first = yield* api.write(sampleWrite);
+              const first = yield* api.write(sampleWrite, unopposed);
 
-              const second = yield* Effect.result(api.write(sampleWrite));
+              const second = yield* Effect.result(api.write(sampleWrite, unopposed));
 
               const { body } = yield* api.get(["repos", "acme", "widgets"]);
 
@@ -3909,6 +3918,258 @@ it.live(
         expectFields(body, {
           id: 101,
         });
+
+        expectEqual(writesAt(servers.first).length, 1);
+      },
+    ),
+  ),
+);
+
+/** Record the steps of a write in the order in which they happen. */
+function stepLog() {
+  const steps: string[] = [];
+
+  /** Append one step. */
+  function note(step: string) {
+    steps.push(step);
+  }
+
+  /** Drop the earlier steps, such as those of the verification. */
+  function restart() {
+    steps.length = 0;
+  }
+
+  return {
+    steps,
+    note,
+    restart,
+  };
+}
+
+/** Receive the record of the steps of one test. */
+type StepLog = ReturnType<typeof stepLog>;
+
+/** Identify a caller of the first repository whose access facts appear in the record. */
+function loggedCaller(log: StepLog, facts: RepositoryCaller["facts"]) {
+  /** Record one resolution of the facts. */
+  function noteFacts() {
+    log.note("facts");
+  }
+
+  return {
+    ...callerFor(firstSite.alias),
+    facts: Effect.andThen(Effect.sync(noteFacts), facts),
+  };
+}
+
+/** Confirm a write and record that the confirmation was asked. */
+function loggedConfirmation(log: StepLog) {
+  /** Record the question. */
+  function noteQuestion() {
+    log.note("confirmation");
+  }
+
+  return Effect.sync(noteQuestion);
+}
+
+/** Record each sample write that the first server receives. */
+function logWrites(servers: Servers, log: StepLog) {
+  /** Record the arrival, then report the created pull request. */
+  function receive() {
+    log.note("request");
+
+    return createdPull();
+  }
+
+  servers.first.answerWrite("POST", sampleWriteRoute, receive);
+}
+
+/** Try the sample write under a confirmation and keep the outcome as a value. */
+function writingWith(confirmation: Effect.Effect<void, ReadRefusal>) {
+  /** Write once. */
+  function send({ api }: VerifiedWrite) {
+    return Effect.result(api.write(sampleWrite, confirmation));
+  }
+
+  return githubWork(send);
+}
+
+it.live(
+  "ask for the confirmation after the access facts and directly before the request",
+  onServers(
+    Effect.fn(
+      /** Record the steps from the start of the write until its answer. */
+      function* orderConfirmation(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        const log = stepLog();
+
+        logWrites(servers, log);
+
+        const caller = loggedCaller(log, callerFor(firstSite.alias).facts);
+
+        /** Copy the record before the checks that follow the work. */
+        function copySteps() {
+          return [...log.steps];
+        }
+
+        /** Start the record with the write. */
+        function send({ api }: VerifiedWrite) {
+          log.restart();
+
+          return api
+            .write(sampleWrite, loggedConfirmation(log))
+            .pipe(Effect.andThen(Effect.sync(copySteps)));
+        }
+
+        const steps = yield* accepted(writeWithSaved(host, saved, caller, githubWork(send)));
+
+        expectEqual(steps, ["facts", "confirmation", "request"]);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "send nothing and keep the one write when the confirmation fails",
+  onServers(
+    Effect.fn(
+      /** A failed confirmation sends nothing, and the same run can still write once. */
+      function* failConfirmation(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        const withheld = Effect.fail(
+          new AccessDenied({
+            reason: "grant",
+          }),
+        );
+
+        /** Try under a failing confirmation, then under a succeeding one. */
+        function send({ api }: VerifiedWrite) {
+          return Effect.gen(
+            /** Keep the outcome of each write and the requests between them. */
+            function* writeTwice() {
+              const first = yield* Effect.result(api.write(sampleWrite, withheld));
+
+              const sentByFirst = writesAt(servers.first).length;
+
+              const second = yield* Effect.result(api.write(sampleWrite, unopposed));
+
+              return {
+                first,
+                sentByFirst,
+                second,
+              };
+            },
+          );
+        }
+
+        const { first, sentByFirst, second } = yield* accepted(
+          writeWithSaved(host, saved, callerFor(firstSite.alias), githubWork(send)),
+        );
+
+        expectRefusal(first, {
+          _tag: "AccessDenied",
+          reason: "grant",
+        });
+
+        expectEqual(sentByFirst, 0);
+
+        expectEqual(expectAccepted(second), acceptedWrite);
+
+        expectEqual(writesAt(servers.first).length, 1);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "send nothing when the transport turns unsafe during the confirmation",
+  onServers(
+    Effect.fn(
+      /** The quiet confirmation writes, and a proxy that appears during one stops the write. */
+      function* weakenDuringConfirmation(servers) {
+        const environment: Record<string, string> = {};
+
+        const host = {
+          ...servers.host(),
+          environment,
+        };
+
+        const saved = yield* savedTarget(host);
+
+        const caller = callerFor(firstSite.alias);
+
+        servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+        const sound = yield* accepted(writeWithSaved(host, saved, caller, writingWith(unopposed)));
+
+        expectEqual(expectAccepted(sound), acceptedWrite);
+
+        /** Set a proxy while the write waits for its confirmation. */
+        function setProxy() {
+          environment["HTTPS_PROXY"] = "http://proxy.example.test:8080";
+        }
+
+        const observed = yield* accepted(
+          writeWithSaved(host, saved, caller, writingWith(Effect.sync(setProxy))),
+        );
+
+        expectRefusal(observed, unsafeTransport);
+
+        expectEqual(writesAt(servers.first).length, 1);
+      },
+    ),
+  ),
+);
+
+it.live(
+  "ask for no confirmation when the access facts refuse the write",
+  onServers(
+    Effect.fn(
+      /** The granted write is confirmed, and the revoked one is refused without a question. */
+      function* revokeBeforeConfirmation(servers) {
+        const host = servers.host();
+
+        const saved = yield* savedTarget(host);
+
+        const log = stepLog();
+
+        logWrites(servers, log);
+
+        const grant = revocableGrant();
+
+        const caller = loggedCaller(log, grant.facts);
+
+        /** Act, then write and ask for a recorded confirmation. */
+        function writingAfter(act: () => void) {
+          /** Start the record after the action. */
+          function send({ api }: VerifiedWrite) {
+            act();
+
+            log.restart();
+
+            return api.write(sampleWrite, loggedConfirmation(log));
+          }
+
+          return githubWork(send);
+        }
+
+        yield* accepted(writeWithSaved(host, saved, caller, writingAfter(keepGrant)));
+
+        expect(log.steps).toContain("confirmation");
+
+        yield* refused(writeWithSaved(host, saved, caller, writingAfter(grant.revoke)), {
+          _tag: "AccessDenied",
+        });
+
+        expect(log.steps).not.toContain("confirmation");
 
         expectEqual(writesAt(servers.first).length, 1);
       },
@@ -3968,7 +4229,7 @@ it.live(
             depth: Infinity,
           });
 
-          return Effect.as(verified.api.write(sampleWrite), shown);
+          return Effect.as(verified.api.write(sampleWrite, unopposed), shown);
         }
 
         const shown = yield* accepted(

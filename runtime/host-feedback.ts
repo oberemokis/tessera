@@ -149,10 +149,19 @@ export type FeedbackNotice =
    */
   | "unconditional"
   /** A new comment changes the content version of an issue that another run was started from. */
-  | "version-of-issue";
+  | "version-of-issue"
+  /**
+   * The host finds the repository by its path. Another repository that is put there between the last
+   * check and the write would receive the text.
+   */
+  | "repository-by-name";
 
 /** List the notices of every publication in their fixed order. */
-export const feedbackNotices: readonly FeedbackNotice[] = ["unconditional", "version-of-issue"];
+export const feedbackNotices: readonly FeedbackNotice[] = [
+  "unconditional",
+  "version-of-issue",
+  "repository-by-name",
+];
 
 /** Hold what the approved bytes of every kind name. */
 type CommonTerms = {

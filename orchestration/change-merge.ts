@@ -52,9 +52,11 @@ import {
   deliverWrite,
   sendPrepared,
   settledFacts,
+  storedFact,
   type DeliveryEnd,
   type DeliveryServices,
   type HostWrite,
+  type StoredFact,
   type WriteProgress,
 } from "./host-delivery.ts";
 import {
@@ -131,7 +133,7 @@ export type MergeResult = {
 };
 
 /** Receive what is known about a merge after one call. */
-export type MergeReceipt = {
+export type MergeReceipt = StoredFact & {
   /** Say what is known about the merge. */
   readonly result:
     /** This operation merged the approved head, and the commit proves it. */
@@ -1025,7 +1027,7 @@ function storedMerge(
       });
 }
 
-/** Describe a merge that was refused without an operation. */
+/** Describe a merge that was refused without a stored outcome. */
 function refusedReceipt(reason: MergeReason): MergeReceipt {
   return {
     result: "refused",
@@ -1049,17 +1051,19 @@ function receiptOf(
   call: MergeCall,
 ): Effect.Effect<MergeReceipt, Blocked> {
   if (end.kind === "withheld") {
-    return Effect.succeed(refusedReceipt(end.reason));
+    return Effect.succeed({
+      ...refusedReceipt(end.reason),
+      ...storedFact(end.stored),
+    });
   }
 
-  const { result, reason, operationId, effect } = settledFacts(end);
+  const { effect, reason, ...facts } = settledFacts(end);
 
   /** Add the merge to the outcome. */
   function withMerge(merge: MergeReceipt["merge"]): MergeReceipt {
     return {
-      result,
-      reason: isMergedElsewhere(result, call) ? "mergedElsewhere" : reason,
-      operationId,
+      ...facts,
+      reason: isMergedElsewhere(facts.result, call) ? "mergedElsewhere" : reason,
       merge,
     };
   }
@@ -1075,7 +1079,8 @@ function endsUnsent({ reason }: HostDenied, { started, observed }: MergeCall) {
 /** Describe a merge whose approval was denied before anything was sent. */
 function deniedReceipt(planned: PlannedMerge): MergeReceipt {
   // The approval covers the checks of the decision. Without the decision its digest differs, and
-  // the store denies it before the route is judged, so the reason of the route is found here.
+  // the store denies it before the route is judged, so the reason of the route is found here. The
+  // denial does not say whether an operation is stored, so the receipt does not state it either.
   return refusedReceipt(routeRefusal(planned) ?? "forbidden");
 }
 
@@ -1142,6 +1147,8 @@ function deliverMerge(
  * that head and names the operation. Without this proof the outcome stays uncertain.
  *
  * A merge that no decision permits leaves no operation in the store, and its approval stays usable.
+ * If the decision is withdrawn only after the operation was stored, the receipt can say so in
+ * `stored`. A receipt without this field makes no statement about an operation.
  * @param request Requested merge with the approved candidate.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials, decisions and checks.

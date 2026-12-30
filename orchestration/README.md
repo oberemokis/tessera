@@ -242,13 +242,14 @@ caller who may still read both repositories. Any other caller gets `forbidden`,
 and the audit then holds that one entry for the call.
 
 Read access to the source and the destination is checked before the lookup, in
-the transaction that permits a request, and before an outcome is returned.
-`read` reports who asks and where the alias leads now. Another actor, project,
-API address or repository is `forbidden`, even with access of its own. Each check
-asks for both repositories, and the audit entry names the actor of the first
-answer. An actor of another project gets the entry in that project, without the
-alias. Without any answer the actor is `unresolved`, and the entry stays in the
-project that the intent names. The caller receives the same `forbidden` each time.
+the transaction that permits a request, and before an outcome or the denial
+`stale` is returned. `read` reports who asks and where the alias leads now.
+Another actor, project, API address or repository is `forbidden`, even with access
+of its own. Each check asks for both repositories, and the audit entry names the
+actor of the first answer. An actor of another project gets the entry in that
+project, without the alias. Without any answer the actor is `unresolved`, and the
+entry stays in the project that the intent names. The caller receives the same
+`forbidden` each time.
 The route that builds the intent must check that the run belongs to the project
 and the actor.
 
@@ -275,15 +276,25 @@ not match the write, stays `uncertain` and sends nothing. A refused repeat stays
 effect can be attributed without a valid approval. Access, the policy and the
 expiry are checked in the transaction that permits a request. A change after that
 commit can miss a request that leaves within ten seconds. An adapter that asks the
-host anything before its write, as a push does, checks all of them once more
-directly before the write. If one has ended, it sends nothing.
+host anything before its write, as a push does, checks all of them once more. This
+last check comes directly before the write. For a write over the API, it follows the
+access facts and the call budget. If one of these two refuses the write, the approval
+is not checked, because a failed check can revoke it. If access or the approval has
+ended, the adapter sends nothing.
 
 A sender can stop between its mark and its request. Two rules keep a late request
 from causing a second effect. Each request carries the number of its attempt, and
 the host refuses every attempt that it has reported as absent. A sender that needs
-ten seconds or more from the start of its mark sends nothing. A write behind the
-second check must start within 30 seconds of that mark. This longer time is
-subtracted from the period in which a repeat is allowed.
+ten seconds or more from the start of its mark sends nothing. A last check must
+permit the write within 30 seconds of that start. This longer time is subtracted
+from the period in which a repeat is allowed.
+
+A delivery gives the reason `unconfirmed` if its sender needs those ten seconds, if
+its last check comes too late or if the store cannot complete that check. Nothing is
+sent in these cases, and the operation ends as `absent`. It stays `dispatched` if an
+earlier request can still have an effect. It also does if the store cannot save this
+outcome, and then the call fails. A check that denies the write is complete, so it
+never gives `unconfirmed`, even if it is slow.
 
 The [attempt trail](../state/postgres-host-attempts.ts) records each decision about
 an attempt, in the transaction that makes it. If the entry cannot be stored, the
@@ -315,6 +326,10 @@ An adapter must guarantee the following:
   went wrong. The adapter of a [publication](../workspace/README.md#publishing-a-branch)
   copies the accepted commit here.
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
+- An adapter that asks the host anything first runs `mayStillSend` as its last
+  check. Nothing that waits comes between the answer and the write. For `false` the
+  adapter sends nothing and answers `"refused"`, unless a write of the same call
+  has started before.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
 - An observation is `"absent"` only if no attempt up to the given number had an
@@ -346,14 +361,22 @@ copy `installation` and `settings` from the approved destination, so comparing t
 with the intent proves nothing there. `recallBinding` compares the registration
 at every request instead, and refuses another one or changed settings.
 
-One delivery sends its write once, whatever the answer was. A second use of the
-same delivery fails like an ended approval and keeps the first answer. Each write
-also gets a connection of its own, because Bun repeats a `PUT` by itself if the
-server closes a reused connection without an answer.
+One delivery sends its write at most once, whatever the answer was. The first
+dispatch that reaches the write holds it, even while it still waits for the last
+check. A second one sends nothing, asks for no approval and leaves the answer of the
+first one as it is. If the first one fails before its write, nothing was sent, and
+the delivery can still use its one write. Each write also gets a connection of its
+own, because Bun repeats a `PUT` by itself if the server closes a reused connection
+without an answer.
+
+A receipt names one reason for a refusal. An answer of the host comes first, then an
+ended decision, then `unconfirmed`, and then the check that stopped the write.
 
 `approval` does not say that nothing was sent: a request before it may have acted.
 A revoked approval needs a new request ID, which can then repeat the effect, so
 somebody has to check the target first.
+
+### Recorded decisions
 
 A recorded decision enables a route for one project, one repository and one
 account. The route of a [publication](publication.ts) also names the web origin of
@@ -361,14 +384,47 @@ the server, because the token and the commits go there and not to the API addres
 If the configuration moves the installation to another web origin, a new push is
 refused as `disabled` until a decision names that origin.
 
-Check three conditions before you enable a route. The code does not enforce them:
+A decision can end during a call. It is judged at each check of the approval and
+once more right after the mark. A call that finds no decision sends nothing. Its
+receipt says `refused` with the reason of the route, such as `disabled`. The rest
+depends on the moment at which the call finds this:
 
-- The caller owns the run that a review or a comment names. The operation compares
-  the actor and the project, but not the owner of the run.
+| Moment                         | Operation  | Receipt        | Same command later |
+| ------------------------------ | ---------- | -------------- | ------------------ |
+| Before the operation is stored | none       | no `stored`    | sends the write    |
+| Before the mark                | `recorded` | `stored: true` | sends the write    |
+| After the mark                 | `absent`   | `stored: true` | sends nothing      |
+
+The last column applies once the decision is back and while the approval is valid.
+After the mark, another try needs a new request ID and a new approval. `stored` says
+that an operation without an effect exists. It does not tell the last two moments
+apart, and a receipt without it makes no statement.
+
+A missing decision leaves one denied entry in the audit trail with the reason
+`approval`. The entry names the actor, the action and the alias. If the call finds
+it right after the mark, before the last check, there is only the `settle` entry
+with `absent`.
+
+Check these conditions before you enable a route. The code does not enforce them:
+
+- The caller owns the run that a review, a comment or a workflow start names. The
+  operation compares the actor and the project, but not the owner of the run.
+- The source of a push is the repository of the checkout. The code does not compare
+  the two.
+- Both sources of read access, `read` and `caller` of the services, use one policy.
 - No process below the project can read the environment of Git, which holds the
   token during a push. This covers every agent, hook and script of the project.
-- The owner accepts that the visibility of the target can change after it was read.
-  A text or a commit can then reach more readers than the approval names.
+- The owner accepts that the arguments of Git show paths, the address, the branch
+  and the commit to other users of the machine.
+- The owner accepts that a review request or a comment can start workflows and other
+  automation, which can read its raw text.
+- The owner accepts that a review request and a comment address the repository by its
+  path. If an administrator puts another repository there after the identity check,
+  that one receives the text, and the result stays `uncertain`. The notice
+  `repository-by-name` tells the approver.
+- The owner accepts that the visibility of the target can change between the last
+  read and the write. A text or a commit can then reach more readers than the
+  approval names.
 
 ## Review requests
 
@@ -377,14 +433,23 @@ GitHub pull request or GitLab merge request, or changes one text of an existing
 one. Each write is a separate [host operation](#host-writes) with its own
 approval. `reviewPlan` returns what that approval covers without asking the
 host. Call `previewReviewRequest` before asking for the approval. The preview
-runs every check except the approval, writes nothing and reports the review and
-the present commits of both branches. It also needs read access to the source
-and the destination, and fails with `AccessDenied` without it.
+runs every check except the approval, writes nothing and reports the readers of the
+destination, the review and the present commits of both branches. It also needs read
+access to the source and the destination, and fails with `AccessDenied` without it.
 
 `text` in the preview is the exact title and body of an opening, or the exact new
 title or body of a change. Show it to the approver. A refused preview has it too.
-It leaves out the marker of the operation, and it is `null` for a change of the
-draft state.
+It leaves out the marker of the operation. It is `null` for a change of the draft
+state and for a change without a known form.
+
+`visibility` in the preview says who can read the destination now, or is `null` if
+the host was not asked. `review` is also `null` if the address of its page contains a
+hidden character.
+
+Each request names the readers that the owner approves, in `visibility`. The preview
+and the write read the present ones before any branch or review. Other readers are
+refused as `audience`, and nothing is sent. The preview then shows the present
+readers, but no commit and no review.
 
 An opening names the source repository, branch and commit, the target branch and
 commit, the title, the body and the draft state. [The policy](../policies/review-request.ts)
@@ -395,7 +460,9 @@ A change names one review by its number, the approved version, and one new title
 or one new body. It is allowed only if the account of the operation opened the
 review, the review is open, its target branch is the approved one and its
 version is unchanged. The version covers the title, the body, the draft state,
-whether the review is open, and both branches. A push does not change it.
+whether the review is open, and both branches. A push does not change it. A change
+with an unknown field, a further key or a value of another type is refused as `form`
+before a payload exists.
 
 A title or a body with a [hidden character](../policies/visible-text.ts) is refused
 as `text`, because the approver could not see it. Hidden are control and format
@@ -415,10 +482,11 @@ new write is refused before any request to the host in these cases:
 - `draft-change`: the write changes the title of an existing review on GitLab,
   which keeps the draft state only in the title.
 
-These refusals store no operation and no receipt. Only the audit trail receives
-an entry. The approval stays usable, so the same request and approval work after
-a missing route is enabled. An earlier write keeps its outcome if its route is
-disabled later.
+Before the operation is stored, these refusals leave no operation and no receipt.
+Only the audit trail receives an entry. The approval stays usable, so the same
+request and approval work after a missing route is enabled. If the decision ends
+later in the call, there is [an operation](#recorded-decisions) and a receipt. An
+earlier write keeps its outcome if its route is disabled later.
 
 A new body ends with a marker that names the operation. After a lost answer, the
 marker and the approved content attribute a review to its operation. A new title
@@ -437,6 +505,8 @@ last check and the write. The approved bytes name what can happen in it as
 - `source-by-owner`: a host that finds the source by its owner and branch can take
   another repository of that owner. Every opening between two repositories has
   this notice.
+- `repository-by-name`: the host finds the repository by its path. Another
+  repository that is put there after the last check would receive the text.
 
 The receipt says what is known about the write:
 
@@ -444,7 +514,8 @@ The receipt says what is known about the write:
   showed the approved content.
 - `refused` means that this operation opened or changed nothing. It gives the
   reason only if this call saw one. A repeat of the same request sends nothing,
-  except after a refusal as `disabled` once the route is enabled.
+  except after a refusal as `disabled` [before the mark](#recorded-decisions) once
+  the route is enabled.
 - `uncertain` means that no answer proves the result. The call looks for the
   effect once and never sends the write again. A repeat of the same request looks
   again and sends nothing. If the effect stays hidden, compare `observed` with
@@ -466,7 +537,7 @@ at its approved commit. `others` lists further open reviews of the same branches
 Each receipt is recorded in [`tessera_review_requests`](../state/README.md#review-requests)
 without the title and the body. The caller supplies `record`, which stores it,
 next to `store`, which holds the host operations. A request that is refused for
-its form, or before any request to the host as described above, adds no row.
+its form, or before its operation is stored as described above, adds no row.
 Neither does a call that fails.
 
 Known limits:
@@ -513,13 +584,19 @@ writes nothing. It returns the body, the first reason against the comment, the p
 and the present readers. It needs read access to the destination and fails with
 `AccessDenied` without it.
 
+`position` in the preview names the file, the side and the line of a finding, also of
+a refused one. `url` is `null` if the address of the page contains a hidden character.
+`notices` lists what the host cannot prevent. One of them is `repository-by-name`,
+because a comment addresses the repository by its [path](#recorded-decisions).
+
 The body names the run and the commit in its first line. The text follows in a
 fence, so a mention, a reference or HTML in it has no effect.
 [The policy](../policies/host-feedback.ts) refuses a text with a credential, a
 private path, a reference to an artifact, an HTML comment or a line that looks like a
 command. It also refuses the same hidden characters as in a
-[review request](#review-requests), here as `hidden`. An address must lead to the
-destination.
+[review request](#review-requests), here as `hidden`. The path of a finding may
+contain none of them either, and no tab or line break. An update of an unknown kind
+is refused as `form` before a body exists. An address must lead to the destination.
 
 These checks come right before the write:
 
@@ -533,8 +610,10 @@ These checks come right before the write:
 
 `routes` lists the recorded decisions. Each one enables some kinds of text for one
 destination of one project. Any other write is refused as `disabled`, and a foreign
-address as `link`. Both refusals send nothing and store no operation and no receipt.
-Only the audit trail receives an entry, and the approval stays usable.
+address as `link`. Both refusals send nothing. Before the operation is stored, they
+leave no operation and no receipt. Only the audit trail receives an entry, and the
+approval stays usable. If the decision ends later in the call, there is
+[an operation](#recorded-decisions) and a receipt.
 
 Every comment ends with a marker that names the operation. After a lost answer, only
 a comment of our own account with this marker can belong to the operation.
@@ -545,7 +624,8 @@ The receipt says what is known about the comment:
   approved content.
 - `refused` means that this operation posted nothing. It gives the reason only if
   this call saw one. A repeat of the same request sends nothing, except after a
-  refusal as `disabled` once the route is enabled.
+  refusal as `disabled` [before the mark](#recorded-decisions) once the route is
+  enabled.
 - `uncertain` means that no answer proves the result. The call looks for the comment
   once and never sends it again. A repeat of the same request looks again and sends
   nothing. If the comment stays hidden, look at the page before a new approval.
@@ -560,8 +640,8 @@ A denied call fails with `HostDenied` and returns no receipt, as for a
 [review request](#review-requests). Each receipt is recorded in
 [`tessera_feedback_receipts`](../state/README.md#run-updates-and-review-feedback)
 through `record`, without the text and the path of a line. A request that is refused
-for its form, as `disabled` or as `link` adds no row. The caller also supplies
-`source`, which reads the captured issue of an execution.
+for its form, or as `disabled` or `link` before its operation is stored, adds no row.
+The caller also supplies `source`, which reads the captured issue of an execution.
 
 Known limits:
 
@@ -592,7 +672,7 @@ never writes. Both need read access to the repository, and fail with
 A client of the local API or of the CLI can preview a start, start it once the
 owner has approved it, and read the state of a run. No client route approves,
 repeats or cancels a run: the owner approves a start in the trusted host, and
-the same request returns its first receipt. Of two clients that race with one
+the same request never sends a second start. Of two clients that race with one
 request, the loser can receive `uncertain` and learns the outcome by repeating
 the request. An alias that is unknown and an alias without a decision get the
 same answers, so after the end of a decision only the state shows an earlier
@@ -611,8 +691,11 @@ approval, and a repeat of an earlier start fails with `HostDenied`. `readCi`
 still lists that start.
 
 [The policy](../policies/ci-control.ts) judges a request before anything is sent.
-A refusal stores no operation. Only the audit trail receives an entry, and the
-approval stays unused:
+Before the operation is stored, a refusal leaves no operation. Only the audit trail
+receives an entry, and the approval stays unused. If the decision ends later in the
+call, there is [an operation](#recorded-decisions). A decision that gets another path
+or digest during the call has the same effect, with the reason `definition`. The
+policy gives these reasons:
 
 - `notAdopted`: no decision names this target and action, or the installation has
   no provider.
@@ -633,7 +716,8 @@ The receipt says what is known about the start:
 - `published` names the run and its first attempt. `revision` is the commit that
   GitHub showed right after the start, or `null` if that read failed.
 - `refused` means that this operation started nothing. It gives the reason only
-  if this call saw one. A repeat of a refused operation sends nothing.
+  if this call saw one. A repeat sends nothing, unless a missing decision stopped
+  the call [before the mark](#recorded-decisions) and is back.
 - `uncertain` means that no answer names a run of the approved workflow. GitHub
   returns neither the inputs nor an ID of the request, and a title proves nothing.
   So the operation stays `uncertain` for good, and nothing is sent again. Check
@@ -687,8 +771,9 @@ target branch, the digest of the rules, the counted reviews, the required checks
 and the message of the commit. Any change of them needs a new approval.
 
 [The policy](../policies/change-merge.ts) names every reason for a refusal. Two of
-them can follow from the request and the configuration alone. They then store no
-operation, and the approval stays usable:
+them can follow from the request and the configuration alone. Before the operation is
+stored, they leave no operation, and the approval stays usable. If the decision ends
+later in the call, there is [an operation](#recorded-decisions):
 
 - `notAdopted`: no decision names this target and method, or the installation has
   no provider or no reader. Squash, rebase and a direct move of the branch always
@@ -724,7 +809,8 @@ The receipt says what is known about the merge:
   the merge: it has two parents, the second one is the approved head, its files are
   those of the head, and a line of its message names the operation.
 - `refused` means that this operation merged nothing. It gives the reason only if
-  this call saw one. A repeat of a refused operation sends nothing.
+  this call saw one. A repeat sends nothing, unless a missing decision stopped the
+  call [before the mark](#recorded-decisions) and is back.
 - `uncertain` means that a merge may have been sent, but this proof is missing. The
   call looks for the merge once and never sends it again. A repeat of the same
   request only looks again. The reason is `mergedElsewhere` if a repeat finds the
@@ -734,8 +820,10 @@ A repeat needs the earlier decision of the owner. If that decision is gone or re
 other checks, the repeat fails with `HostDenied` and does not look for the merge.
 
 If the approval ends before anything is sent, the receipt says `refused` with the
-reason `forbidden`. Any other denied call fails with `HostDenied` and returns no
-receipt.
+reason `forbidden`. It does not say whether an operation is stored. An ended decision
+gives its own reason instead, and an incomplete last check gives
+[`unconfirmed`](#host-writes). Any other denied call fails with `HostDenied` and
+returns no receipt.
 
 Known limits:
 

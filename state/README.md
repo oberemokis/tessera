@@ -260,7 +260,9 @@ Migration `009_review_requests` adds `tessera_review_requests`, which keeps what
 call learned about a [review request](../orchestration/README.md#review-requests).
 A row holds the project, actor, request key, run and receipt, but never the title or
 the body. A repeated call adds a row and leaves the earlier ones. A request that is
-refused for its form alone and a call that fails add none.
+refused for its form or before its operation is stored adds none. Neither does a call
+that fails. If a [recorded decision](../orchestration/README.md#recorded-decisions)
+ends after the operation is stored, the call adds a row with `stored` in its receipt.
 [readReviewReceipts](postgres-review-requests.ts) returns the receipts of a run,
 oldest first.
 
@@ -271,8 +273,11 @@ each call learned about a
 [comment on an issue or a change](../orchestration/README.md#run-updates-and-review-feedback).
 A row holds the project, actor, request key, run and receipt, but never the text or the
 path of a line. A repeated call adds a row and leaves the earlier ones. A request that
-is refused for its form, a disabled route or a foreign address adds none. Neither does
-a call that fails. [readFeedbackReceipts](postgres-feedback.ts) returns the receipts of
+is refused for its form adds none. Neither does a disabled route or a foreign address
+that is found before the operation is stored, or a call that fails. If a
+[recorded decision](../orchestration/README.md#recorded-decisions) ends after the
+operation is stored, the call adds a row with `stored` in its receipt.
+[readFeedbackReceipts](postgres-feedback.ts) returns the receipts of
 a run, oldest first.
 
 ## Webhook inbox

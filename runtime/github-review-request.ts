@@ -10,6 +10,7 @@ import {
   type RepositoryFailure,
   type WriteRequest,
 } from "./repository-host.ts";
+import { readReaders } from "./repository-readers.ts";
 import {
   findReviews,
   orAbsent,
@@ -133,9 +134,14 @@ function toReview(pull: PullRequest): ReviewState {
   };
 }
 
+/** Address a repository. */
+function repositorySegments(path: readonly string[]) {
+  return ["repos", ...path];
+}
+
 /** Address the pull requests of a repository. */
 function pullSegments(path: readonly string[]) {
-  return ["repos", ...path, "pulls"];
+  return [...repositorySegments(path), "pulls"];
 }
 
 /** Name a source branch together with the owner of its repository, as GitHub expects it. */
@@ -173,6 +179,10 @@ function creation(
       base: into.ref,
       body,
       draft,
+
+      // The approval names no right for others to push to the source branch. For a fork GitHub can
+      // give the maintainers of the target that right, so the write must not depend on a default.
+      maintainer_can_modify: false,
     },
   };
 }
@@ -222,11 +232,18 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
     return Result.succeed(undefined);
   }
 
+  /** Read who can read the repository. */
+  const readVisibility = Effect.fn(function* (api: RepositoryApi, path: readonly string[]) {
+    yield* Effect.fromResult(requireRepository(path));
+
+    return yield* readReaders(api, instance, repositorySegments(path));
+  });
+
   /** Read the present commit of a branch. */
   const readTip = Effect.fn(function* (api: RepositoryApi, path: readonly string[], ref: string) {
     yield* Effect.fromResult(requireRepository(path));
 
-    const segments = ["repos", ...path, "branches", ref];
+    const segments = [...repositorySegments(path), "branches", ref];
 
     const { commit } = yield* readReport(api, instance, segments, decodeBranch);
 
@@ -270,6 +287,7 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
 
   return {
     provider: "github",
+    visibility: readVisibility,
     tip,
     find,
     read,

@@ -59,6 +59,8 @@ export type PublicationReason =
   | "unreachable"
   /** The host refuses the update. */
   | "rejected"
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
+  | "unconfirmed"
   /** The branch already is at the commit, and this push did not move it. */
   | "present"
   /** The push grant ended. */

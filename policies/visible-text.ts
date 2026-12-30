@@ -14,3 +14,16 @@ const hiddenCharacter = /(?![\n\t])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\p
 export function hidesCharacters(text: string): boolean {
   return hiddenCharacter.test(text);
 }
+
+/** Match white space, also a line break and a tab. */
+const whiteSpace = /\s/u;
+
+/**
+ * Accept the address of a page that an approver can read as one word. The address of a host is
+ * untrusted, and white space in it could look like the end of the address or like another line.
+ * @param address Address that is shown before an approval.
+ * @returns Whether the address contains neither white space nor a hidden character.
+ */
+export function isVisibleAddress(address: string): boolean {
+  return !whiteSpace.test(address) && !hidesCharacters(address);
+}

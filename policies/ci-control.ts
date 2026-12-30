@@ -44,6 +44,8 @@ export const CiReason = S.Literals([
   "unreachable",
   /** The host refused the action. */
   "rejected",
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
+  "unconfirmed",
 ]);
 
 /** Receive why an action is not available. */

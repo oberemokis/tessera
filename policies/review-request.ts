@@ -250,8 +250,8 @@ function isUnusableTitle(title: string) {
 
 /** Detect a character of a body that the approver could not see. */
 function hidesInBody(body: string) {
-  // A host returns its line breaks as CR LF, so a carriage return counts as one of them here.
-  return hidesCharacters(body.replaceAll("\r", "\n"));
+  // A host returns its line breaks as CR LF. Any other carriage return can cover the text before it.
+  return hidesCharacters(body.replaceAll("\r\n", "\n"));
 }
 
 /** Detect a body that a host would change or refuse, or that hides a part from its approver. */

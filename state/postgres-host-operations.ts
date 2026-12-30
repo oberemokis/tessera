@@ -294,6 +294,12 @@ function unresolvedDenial({ projectId, requestId }: HostIntent): Denial {
   };
 }
 
+/** Describe denied facts. Only a missing decision says nothing against the caller, who is named. */
+function factsDenial(intent: HostIntent, { reason }: AccessDenied): Denial {
+  // Every caller passes the read check before the facts, so the actor of the intent is confirmed.
+  return reason === "route" ? writeDenial(intent, "approval") : unresolvedDenial(intent);
+}
+
 /** Check the terms, the grant, the policy and the expiry now. Every refusal is audited. */
 const holdsGrant = Effect.fn(function* (
   { intent, scope }: HostAuthority,
@@ -308,13 +314,19 @@ const holdsGrant = Effect.fn(function* (
     return false;
   }
 
-  /** Audit unreadable facts here, because the grant check records only an identified caller. */
-  function denyUnresolved() {
+  /** Audit denied facts here, because the grant check records only an identified caller. */
+  function denyFacts(failure: AccessDenied) {
+    return Effect.as(insertDenial(factsDenial(intent, failure)), "denied" as const);
+  }
+
+  /** Audit unreadable facts here for the same reason. */
+  function denyUnreadable() {
     return Effect.as(insertDenial(unresolvedDenial(intent)), "denied" as const);
   }
 
   const grant = yield* verifyGrant(scope, operationId, write).pipe(
-    Effect.catchTag(["AccessDenied", "SchemaError"], denyUnresolved),
+    Effect.catchTag("AccessDenied", denyFacts),
+    Effect.catchTag("SchemaError", denyUnreadable),
   );
 
   return grant === "valid";

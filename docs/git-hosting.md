@@ -133,11 +133,24 @@ to enable each route.
   until [G-20](https://github.com/oberemokis/tessera/issues/95).
 - One delivery sends its write once. A second use of it sends nothing,
   whatever the first answer was.
-- Three [conditions](../orchestration/README.md#host-writes) apply before a
-  route is enabled. The caller must own the run that a review or a comment
-  names. No process below the project may read the environment of Git, which
-  holds the token. The visibility of the target can still change after it was
-  read, so the owner has to accept that gap.
+- These [conditions](../orchestration/README.md#recorded-decisions) apply before
+  a route is enabled. The code does not enforce them:
+  - The caller owns the run that a review, a comment or a workflow start names.
+  - The source of a push is the repository of the checkout. The code does not
+    compare the two.
+  - Both sources of read access use one policy.
+  - No process below the project can read the environment of Git, which holds
+    the token.
+  - The owner accepts that the arguments of Git show paths, the address, the
+    branch and the commit to other users of the machine.
+  - The owner accepts that a review request or a comment can start workflows
+    and other automation, which can read its raw text.
+  - The owner accepts that a review request and a comment address the repository
+    by its path. Another repository that an administrator puts there after the
+    identity check would receive the text, and the result would stay
+    `uncertain`. The notice `repository-by-name` tells the approver.
+  - The owner accepts that the visibility of the target can change between the
+    last read and the write.
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,
   inspect the original target and receipts. If a matching result cannot be

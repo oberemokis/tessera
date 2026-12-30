@@ -3,6 +3,7 @@ import type { RepositoryInstance } from "../core/repository.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { ReviewOpening, ReviewState, TextChange } from "../policies/review-request.ts";
 import { HostId, readReport, type RepositoryApi, type WriteRequest } from "./repository-host.ts";
+import { readReaders } from "./repository-readers.ts";
 import {
   findReviews,
   orAbsent,
@@ -211,6 +212,11 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
     decode,
   };
 
+  /** Read who can read the project. */
+  function readVisibility(api: RepositoryApi, path: readonly string[]) {
+    return readReaders(api, instance, projectSegments(path));
+  }
+
   /** Read the present commit of a branch. */
   const readTip = Effect.fn(function* (api: RepositoryApi, path: readonly string[], ref: string) {
     const segments = [...projectSegments(path), "repository", "branches", ref];
@@ -246,6 +252,7 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
 
   return {
     provider: "gitlab",
+    visibility: readVisibility,
     tip,
     find,
     read,

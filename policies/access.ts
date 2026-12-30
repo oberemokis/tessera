@@ -118,7 +118,9 @@ export class AccessDenied extends Data.TaggedError("AccessDenied")<{
     /** A grant covers a different context or lacks the requested permission. */
     | "grant"
     /** The tool profile omits the requested action or includes an unauthorized tool. */
-    | "profile";
+    | "profile"
+    /** No recorded decision carries the operation, whatever the access facts say. */
+    | "route";
 }> {}
 
 /** Compare the request with the current actor, both project identifiers, target, and action. */

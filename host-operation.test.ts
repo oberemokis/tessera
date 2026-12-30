@@ -1591,6 +1591,43 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals, trail
     },
   );
 
+  it(
+    "a reconciliation that lost its place is forbidden once its read access ends",
+    /** The stale step must not tell a caller without access that the operation moved on. */
+    async function hideLostPlace() {
+      const scene = sceneWith({
+        storesOperation: true,
+        finalAbsence: true,
+      });
+
+      const command = await approve("first");
+
+      const services = servicesFor(scene, command);
+
+      scene.host.loseNextRequest();
+
+      expectValue(await run(command, services), uncertain);
+
+      const gate = await Effect.runPromise(scene.host.holdNext());
+
+      const first = reconcile(command, services);
+
+      await heldAtHost(gate, first);
+
+      expectValue(await reconcile(command, services), observedBy(scene, command));
+
+      scene.world.readable.delete("widgets");
+
+      await Effect.runPromise(gate.open);
+
+      expectValue(await first, refusedAs("forbidden"));
+
+      expectValue(trafficOf(scene), traffic(3, 1));
+
+      expectValue(await operations(), [observedRow(scene, command)]);
+    },
+  );
+
   /** Change one input of a stored command. */
   type ChangedInput = {
     /** Name the input. */
@@ -3111,6 +3148,9 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
 
     /** List all attempts after a later reconciliation. */
     readonly settled: readonly number[];
+
+    /** Count the notes of a sender that nothing confirmed in time. */
+    readonly noted: number;
   };
 
   it.each<LateSend>([
@@ -3121,6 +3161,7 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       stored: observedRow,
       sent: [1],
       settled: [1],
+      noted: 0,
     },
     {
       name: "at the limit",
@@ -3129,11 +3170,12 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       stored: absentRow,
       sent: [],
       settled: [3],
+      noted: 1,
     },
   ])(
     "a sender $name gives one effect after reconciliation",
     /** A sender beyond the limit sends nothing, which proves absence for a first attempt. */
-    async function limitLateSend({ delayMs, answer, stored, sent, settled }) {
+    async function limitLateSend({ delayMs, answer, stored, sent, settled, noted }) {
       const scene = sceneWith();
 
       const command = await approve("first");
@@ -3147,8 +3189,16 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
         frozen.move(delayMs, delayMs);
       }
 
+      let notes = 0;
+
+      /** Count one note of the sender. */
+      function countNote() {
+        notes += 1;
+      }
+
       const delayed = servicesFor(scene, command, {
         store: markingThen(Effect.sync(passDelay)),
+        noteUnconfirmed: Effect.sync(countNote),
       });
 
       const first = await runOn(frozen, command, delayed);
@@ -3156,6 +3206,8 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       expectValue(scene.host.requests(), requestsOf(command, sent));
 
       expectValue(first, answer(scene, command));
+
+      expectValue(notes, noted);
 
       expectValue(await operations(), [stored(scene, command)]);
 

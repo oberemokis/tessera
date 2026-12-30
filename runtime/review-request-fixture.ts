@@ -1,4 +1,5 @@
 import { Result, Schema as S, type Effect } from "effect";
+import type { Visibility } from "../core/readers.ts";
 import type { RepositoryInstance, RepositoryMapping } from "../core/repository.ts";
 import type { ReviewPhase } from "../core/review-request.ts";
 import type { ReviewState } from "../policies/review-request.ts";
@@ -141,6 +142,9 @@ const decodePull = S.decodeUnknownSync(
 
     /** Receive the draft state. */
     draft: S.Boolean,
+
+    /** Require that nobody else gets the right to push to the source branch. */
+    maintainer_can_modify: S.Literal(false),
   }),
   {
     onExcessProperty: "error",
@@ -463,6 +467,25 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
 
   let beforeWrite: () => void = keepState;
 
+  let visibility: Visibility = "private";
+
+  /** Read the target repository with its present visibility. */
+  function readTarget() {
+    return success({
+      ...repositoryReport(reviewTarget),
+      visibility,
+    });
+  }
+
+  server.answerWith(routes.github.repository(reviewTarget.path), readTarget);
+
+  server.answerWith(routes.gitlab.repository(reviewTarget.path), readTarget);
+
+  /** Choose who can read the target repository. */
+  function setVisibility(next: Visibility) {
+    visibility = next;
+  }
+
   /** Read the commit of a branch. */
   function tipAt(repositoryId: string | null, ref: string) {
     return branches.get(`${repositoryId}:${ref}`) ?? null;
@@ -733,6 +756,7 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
   }
 
   return {
+    setVisibility,
     setBranch,
     open,
     change,
@@ -744,23 +768,28 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
   };
 }
 
-/** Control the branches and the reviews of one controlled host. */
+/** Control the branches, the reviews and the readers of one controlled host. */
 export type ReviewForge = ReturnType<typeof reviewForge>;
 
 /** Receive the servers behind a controlled host. */
 type Servers = Effect.Success<ReturnType<typeof repositoryServers>>;
 
-/** Serve the identity of one repository in both wire formats. */
-function serveRepository(server: LoopbackServer, { path, repositoryId }: ReviewSite) {
-  const report = success({
+/** Report the identity of one repository with the fields of both wire formats. */
+function repositoryReport({ path, repositoryId }: ReviewSite) {
+  return {
     id: Number(repositoryId),
     full_name: path.join("/"),
     path_with_namespace: path.join("/"),
-  });
+  };
+}
 
-  server.answer(routes.github.repository(path), report);
+/** Serve the identity of one repository in both wire formats. */
+function serveRepository(server: LoopbackServer, site: ReviewSite) {
+  const report = success(repositoryReport(site));
 
-  server.answer(routes.gitlab.repository(path), report);
+  server.answer(routes.github.repository(site.path), report);
+
+  server.answer(routes.gitlab.repository(site.path), report);
 }
 
 /** Read a configured installation. */

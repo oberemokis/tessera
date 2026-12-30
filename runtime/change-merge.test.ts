@@ -590,7 +590,7 @@ const writeByForm = {
 function sendMerge(merge: MergeHost, terms: MergeTerms) {
   /** Write once. */
   function write({ api, path }: VerifiedWrite) {
-    return api.write(merge.provider.merge(path, terms));
+    return api.write(merge.provider.merge(path, terms), Effect.void);
   }
 
   return onRepository(merge, write);

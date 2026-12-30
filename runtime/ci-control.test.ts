@@ -1015,7 +1015,7 @@ function sendLaunch(ci: CiHost) {
       inputs: launchInputs,
     });
 
-    return api.write(request);
+    return api.write(request, Effect.void);
   }
 
   return onRepository(ci, write);

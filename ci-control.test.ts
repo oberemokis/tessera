@@ -1,5 +1,6 @@
 import { Effect, Exit, Result, Scope } from "effect";
 import { SqlClient } from "effect/sql";
+import { TestClock } from "effect/testing";
 import { beforeEach, expect, onTestFinished, test } from "vitest";
 import type { HostIntent } from "./core/host-operation.ts";
 import { sha256 } from "./digest.ts";
@@ -1044,6 +1045,276 @@ function testCiControl({ database, reconnect }: DatabaseFixture) {
     /** The replacement happens at the same moment as a changed one. */
     async function startWithEqualCopy(form) {
       const { world, receipt } = await startAcrossChange(form, withEqualCopy);
+
+      expectFields(receipt, {
+        result: "published",
+        reason: null,
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Give the decisions that replace the recorded one as the approval is checked last. */
+  type LastChange = (decision: Decision) => readonly Decision[];
+
+  /** Start while the decisions change in the last check, after every read of the host. */
+  async function startAcrossLastCheck(form: CiForm, change: LastChange) {
+    const world = await openWorld(form);
+
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    const decision = world.ci.decision(projectId);
+
+    const decisions = [decision];
+
+    let checks = 0;
+
+    /** Replace the decision, then run the real check of the marked request. */
+    function confirmDispatched(...asked: Parameters<CiServices["store"]["confirmDispatched"]>) {
+      checks += 1;
+
+      decisions.splice(0, 1, ...change(decision));
+
+      return hostOperationStore.confirmDispatched(...asked);
+    }
+
+    const receipt = await receiptOf(world, request, authority, {
+      decisions,
+      store: {
+        ...hostOperationStore,
+        confirmDispatched,
+      },
+    });
+
+    return {
+      world,
+      receipt,
+      checks,
+    };
+  }
+
+  /** Withdraw the decision of the workflow. */
+  function withdrawn(): readonly Decision[] {
+    return [];
+  }
+
+  /** Record another definition for the workflow. */
+  function redefined(decision: Decision): readonly Decision[] {
+    return [
+      {
+        ...decision,
+        workflow: {
+          ...decision.workflow,
+          digest: sha256("another definition"),
+        },
+      },
+    ];
+  }
+
+  /** Record the same decision again. */
+  function recordedAgain(decision: Decision): readonly Decision[] {
+    return [
+      {
+        ...decision,
+        workflow: {
+          ...decision.workflow,
+        },
+      },
+    ];
+  }
+
+  const lastChanges = [
+    {
+      cause: "the decision goes",
+      reason: "notAdopted",
+      change: withdrawn,
+    },
+    {
+      cause: "the digest changes",
+      reason: "definition",
+      change: redefined,
+    },
+  ];
+
+  test.each(inEveryForm(lastChanges))(
+    "sends nothing and names $reason when $cause last on the $form host",
+    /** The operation is marked already, so the receipt says that it is stored. */
+    async function nameLastChange({ form, reason, change }) {
+      const { world, receipt, checks } = await startAcrossLastCheck(form, change);
+
+      expectEqual(checks, 1);
+
+      expectEqual(world.ci.forge.launches(), []);
+
+      expectFields(receipt, {
+        result: "refused",
+        reason,
+        operationId: null,
+        hostRun: null,
+        stored: true,
+      });
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "absent",
+        },
+      ]);
+    },
+  );
+
+  test.each(forms)(
+    "starts once on the %s host when an equal decision arrives in the last check",
+    /** The replacement happens at the same moment as a changed one. */
+    async function startAcrossEqualCopy(form) {
+      const { world, receipt, checks } = await startAcrossLastCheck(form, recordedAgain);
+
+      expectEqual(checks, 1);
+
+      expectFields(receipt, {
+        result: "published",
+        reason: null,
+      });
+
+      expectEqual(world.ci.forge.launches().length, 1);
+    },
+  );
+
+  /** Receive the step that the store takes as the last check of a marked request. */
+  type ConfirmStep = ReturnType<CiServices["store"]["confirmDispatched"]>;
+
+  /** Give the last check of one start in place of the real one. */
+  type LastCheck = (confirm: ConfirmStep, authority: OwnerAuthority) => ConfirmStep;
+
+  /** Ask the database for a table that it does not have, so that the check fails. */
+  function failingCheck(): ConfirmStep {
+    /** Run the rejected statement. */
+    function* readMissingTable() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`select * from tessera_no_such_table`;
+
+      return true;
+    }
+
+    return Effect.gen(readMissingTable);
+  }
+
+  /** Confirm, then let this time pass on the test clock before the answer returns. */
+  function confirmAfter(duration: "29 seconds" | "30 seconds") {
+    /** Delay the answer of the real check. */
+    function delayed(confirm: ConfirmStep): ConfirmStep {
+      /** Move the test clock. */
+      function pass() {
+        return TestClock.adjust(duration);
+      }
+
+      return Effect.tap(confirm, pass);
+    }
+
+    return delayed;
+  }
+
+  /** Revoke the approval, then run the real check. */
+  function revokedCheck(confirm: ConfirmStep, { scope }: OwnerAuthority): ConfirmStep {
+    /** Run both steps one after the other. */
+    function* revokeThenConfirm() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`update tessera_approvals set status='revoked'
+        where approval_id=${scope.approvalId}`;
+
+      return yield* confirm;
+    }
+
+    return Effect.gen(revokeThenConfirm);
+  }
+
+  /** Start on a test clock with this last check. */
+  async function startWithLastCheck(form: CiForm, check: LastCheck) {
+    const world = await openWorld(form);
+
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    /** Run the real check of the marked request through the case. */
+    function confirmDispatched(...asked: Parameters<CiServices["store"]["confirmDispatched"]>) {
+      return check(hostOperationStore.confirmDispatched(...asked), authority);
+    }
+
+    const call = startCi(
+      request,
+      authority,
+      servicesFor(world, authority, {
+        store: {
+          ...hostOperationStore,
+          confirmDispatched,
+        },
+      }),
+    );
+
+    const answer = Effect.provide(Effect.result(call), TestClock.layer());
+
+    return {
+      world,
+      receipt: Result.getOrThrow(await database().runPromise(answer)),
+    };
+  }
+
+  const failedChecks = [
+    {
+      cause: "the database fails",
+      check: failingCheck,
+      expected: {
+        reason: "unconfirmed",
+      },
+    },
+    {
+      cause: "a confirmed check takes 30 seconds",
+      check: confirmAfter("30 seconds"),
+      expected: {
+        reason: "unconfirmed",
+      },
+    },
+    {
+      cause: "the approval is revoked",
+      check: revokedCheck,
+      expected: {
+        reason: "forbidden",
+      },
+    },
+  ];
+
+  test.each(inEveryForm(failedChecks))(
+    "names $expected.reason when $cause in the last check on the $form host",
+    /** Only a check that denied the authority says "forbidden". */
+    async function nameFailedCheck({ form, check, expected }) {
+      const { world, receipt } = await startWithLastCheck(form, check);
+
+      expectEqual(world.ci.forge.launches(), []);
+
+      expectFields(receipt, {
+        result: "refused",
+        operationId: null,
+        ...expected,
+      });
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "absent",
+        },
+      ]);
+    },
+  );
+
+  test.each(forms)(
+    "starts once on the %s host when the last check takes 29 seconds",
+    /** The control of the slow check. */
+    async function startAfterSlowCheck(form) {
+      const { world, receipt } = await startWithLastCheck(form, confirmAfter("29 seconds"));
 
       expectFields(receipt, {
         result: "published",

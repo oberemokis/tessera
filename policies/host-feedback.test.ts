@@ -131,6 +131,48 @@ describe(
         "see /System/Volumes/Data/Users/ada",
         "https://github.com/o/r/blob/main/home/a.md",
       ),
+      textCase(
+        "a home behind a colon",
+        "path",
+        "cwd:/mnt/c/Users/ada/x",
+        "https://git.example.test/x/home/a",
+      ),
+      textCase(
+        "a deep home behind a colon",
+        "path",
+        "root:/srv/data/home/ada",
+        "https://git.example.test:8443/x/home/a",
+      ),
+      textCase(
+        "a volume name with a space",
+        "path",
+        "see /Volumes/My Disk/Users/ada",
+        "see /Volumes/My Disk/notes.txt",
+      ),
+      textCase(
+        "a volume name behind a colon",
+        "path",
+        "cwd:/Volumes/My Disk/Users/ada",
+        "cwd:/Volumes/My Disk/notes.txt",
+      ),
+      textCase(
+        "a mount name with a space",
+        "path",
+        "see /mnt/My Disk/Users/ada",
+        "see /mnt/My Disk/notes.txt",
+      ),
+      textCase(
+        "a medium name with a space",
+        "path",
+        "see /media/ada/My Disk/home/ada",
+        "see /media/ada/My Disk/notes.txt",
+      ),
+      textCase(
+        "a run medium name with a space",
+        "path",
+        "see /run/media/ada/My Disk/home/ada",
+        "see /run/media/ada/My Disk/notes.txt",
+      ),
       textCase("an artifact reference", "artifact", "artifact:RUN-1/x", "artifacts are ready"),
       textCase("a digest beside 63 digits", "artifact", digest, digest.slice(1)),
       textCase("a digest beside 65 digits", "artifact", `sha ${digest}`, `sha ${digest}0`),
@@ -173,6 +215,22 @@ describe(
           ],
           ["path", "path", "path", "path"],
         );
+      },
+    );
+
+    test.each<[string, string]>([
+      ["volume names", "/Volumes/a "],
+      ["mount names behind colons", ":/mnt/a "],
+      ["one name of many words", "/run/media/a b c d e f "],
+    ])(
+      "judges a long text of %s without backtracking",
+      /** A search that is not linear exceeds the time limit of the case. */
+      function judgeLongText(_name, part) {
+        const text = `see ${part.repeat(Math.floor(31_000 / part.length))}`;
+
+        const refusal = textRefusal(text);
+
+        expectValue(refusal, undefined);
       },
     );
 

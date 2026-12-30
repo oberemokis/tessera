@@ -39,6 +39,8 @@ export const MergeReason = S.Literals([
   "unreachable",
   /** The host refused the merge. */
   "rejected",
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
+  "unconfirmed",
 ]);
 
 /** Receive why a merge is not available. */

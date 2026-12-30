@@ -1687,7 +1687,7 @@ postgresSuite(
           body: plannedBody(request),
           url: expectAddress(`issues/${feedbackIssue.number}`),
           visibility: "private",
-          notices: ["unconditional", "version-of-issue"],
+          notices: ["unconditional", "version-of-issue", "repository-by-name"],
         });
 
         expectEqual(shown.refusal ?? null, null);
@@ -1874,6 +1874,213 @@ postgresSuite(
         expectEqual(await hostRefusals(database, request), []);
 
         expectEqual((await storedOutcomes(database)).receipts.length, 1);
+      },
+    );
+
+    test.each(forms)(
+      "previews the path, side and line of a finding at $form",
+      /** Name the line to the approver, also when the finding is refused. */
+      async function previewLine({ form }) {
+        const world = await openWorld(form);
+
+        const request = changeFinding(world);
+
+        const authority = await approve(database, request);
+
+        expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
+          refusal: null,
+          position: {
+            path: changedPath,
+            side: "new",
+            line: 5,
+          },
+        });
+
+        const outside = changeFinding(world, {
+          position: {
+            path: changedPath,
+            side: "new",
+            line: 40,
+          },
+        });
+
+        expectFields(Result.getOrThrow(await preview(database, world, outside, authority)), {
+          refusal: "position",
+          position: {
+            path: changedPath,
+            side: "new",
+            line: 40,
+          },
+        });
+
+        const withoutRoute = Result.getOrThrow(
+          await preview(database, world, request, authority, {
+            routes: [],
+          }),
+        );
+
+        expectFields(withoutRoute, {
+          refusal: "disabled",
+          position: {
+            path: changedPath,
+            side: "new",
+            line: 5,
+          },
+        });
+      },
+    );
+
+    test.each(forms)(
+      "previews no line without a line comment or a body at $form",
+      /** Keep the field empty for the other kinds and for a request without a body. */
+      async function previewNoLine({ form }) {
+        const world = await openWorld(form);
+
+        const authority = await approve(database, changeFinding(world));
+
+        const unplanned = changeFinding(world, {
+          text: "",
+        });
+
+        for (const request of [issueUpdate(world), changeComment(world), unplanned]) {
+          expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
+            position: null,
+          });
+        }
+      },
+    );
+
+    /** Describe a page whose address the host shows to the approver. */
+    type Page = {
+      /** Name the page in the title. */
+      readonly page: string;
+
+      /** Build the comment that would appear there. */
+      readonly build: (world: World) => Publication;
+
+      /** Change the address that the host shows for the page. */
+      readonly show: (world: World, url: string) => void;
+    };
+
+    const pages: readonly Page[] = [
+      {
+        page: "an issue",
+        build: issueUpdate,
+        show: /** Change the address of the issue. */ function showIssue({ forge }, url) {
+          forge.changeIssue({
+            url,
+          });
+        },
+      },
+      {
+        page: "a change",
+        build: changeComment,
+        show: /** Change the address of the change. */ function showChange({ forge }, url) {
+          forge.changeChange({
+            url,
+          });
+        },
+      },
+    ];
+
+    test.each(atBothHosts(pages))(
+      "previews no address of $page with a line break at $form",
+      /** Leave out the address alone and still publish the comment. */
+      async function omitAddress({ form, build, show }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        show(world, `${world.webAddress}/a\npage`);
+
+        expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
+          refusal: null,
+          body: plannedBody(request),
+          url: null,
+          visibility: "private",
+        });
+
+        const plain = `${world.webAddress}/a-page`;
+
+        show(world, plain);
+
+        expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
+          url: plain,
+        });
+
+        show(world, `${world.webAddress}/a\npage`);
+
+        expectFields(Result.getOrThrow(await publish(database, world, request, authority)), {
+          result: "published",
+          operationId: authority.grant,
+          observed: {
+            id: "7001",
+          },
+        });
+      },
+    );
+
+    test.each([
+      {
+        name: "an unknown update",
+        fields: {
+          update: "closed",
+        },
+      },
+      {
+        name: "an unknown update and no text",
+        fields: {
+          update: "closed",
+          text: "",
+        },
+      },
+    ])(
+      "sends and stores nothing for $name",
+      /** The known update under the same approval is the control. */
+      async function refuseUndecoded({ fields }) {
+        const world = await openWorld("github");
+
+        const request = issueUpdate(world);
+
+        const authority = await approve(database, request);
+
+        const before = await storedRows(database);
+
+        // The update keeps the form in which a caller without types would send it.
+        const undecoded = Object.assign({}, request, fields);
+
+        const requests = world.servers.first.requests().length;
+
+        expectFields(await publish(database, world, undecoded, authority), {
+          success: {
+            result: "refused",
+            reason: "form",
+            operationId: null,
+            payloadDigest: null,
+          },
+        });
+
+        expectFields(await preview(database, world, undecoded, authority), {
+          success: {
+            refusal: "form",
+            body: null,
+            position: null,
+          },
+        });
+
+        expectEqual(world.servers.first.requests().length, requests);
+
+        expectEqual((await storedRows(database)).text, before.text);
+
+        expectEqual(await receipts(), []);
+
+        expectFields(await publish(database, world, request, authority), {
+          success: {
+            result: "published",
+          },
+        });
       },
     );
   },

@@ -230,6 +230,12 @@ type Form = {
   /** Supply the sound answer for a branch. */
   readonly branch: object;
 
+  /** Supply the sound answer about the repository. */
+  readonly repository: object;
+
+  /** Receive the read of the repository. */
+  readonly visibilityAsked: Asked;
+
   /** Receive the read of the branch. */
   readonly tipAsked: Asked;
 
@@ -251,6 +257,15 @@ const githubForm: Form = {
       sha: sourceCommit,
     },
     protected: false,
+  },
+  repository: {
+    id: 101,
+    full_name: "acme/widgets",
+    visibility: "private",
+  },
+  visibilityAsked: {
+    segments: ["repos", "acme", "widgets"],
+    query: [],
   },
   tipAsked: {
     segments: ["repos", "acme", "widgets", "branches", "feature/x"],
@@ -282,6 +297,15 @@ const gitlabForm: Form = {
       id: sourceCommit,
     },
     protected: false,
+  },
+  repository: {
+    id: 101,
+    path_with_namespace: "acme/widgets",
+    visibility: "private",
+  },
+  visibilityAsked: {
+    segments: ["projects", "acme/widgets"],
+    query: [],
   },
   tipAsked: {
     segments: ["projects", "acme/widgets", "repository", "branches", "feature/x"],
@@ -361,6 +385,34 @@ function askForReads(form: Form) {
       const found = yield* findIn(form, list.api);
 
       expectEqual([found, list.asked], [[form.expected], [form.findAsked]]);
+    },
+  );
+}
+
+it.effect.each(forms)("read who can read a repository of $name", readAudiences);
+
+/** Compare the request, the three words and an unknown one. */
+function readAudiences({ reviews, repository, visibilityAsked }: Form) {
+  return Effect.gen(
+    /** Read each word. */
+    function* readWords() {
+      for (const visibility of ["public", "internal", "private"]) {
+        const sound = recordingApi({
+          ...repository,
+          visibility,
+        });
+
+        const observed = yield* reviews.visibility(sound.api, targetPlace.path);
+
+        expectEqual([observed, sound.asked], [visibility, [visibilityAsked]]);
+      }
+
+      const unknown = recordingApi({
+        ...repository,
+        visibility: hostText,
+      }).api;
+
+      expectInvalidReport(yield* Effect.result(reviews.visibility(unknown, targetPlace.path)));
     },
   );
 }
@@ -933,6 +985,8 @@ function refusePath({ path }: { /** List the unusable segments. */ readonly path
 
       const list = recordingApi([]);
 
+      expectInvalidReport(yield* Effect.result(reviews.visibility(list.api, path)));
+
       expectInvalidReport(yield* Effect.result(reviews.tip(list.api, path, "feature/x")));
 
       expectInvalidReport(yield* Effect.result(reviews.read(list.api, path, 7)));
@@ -985,6 +1039,7 @@ function githubCreation(
         base: "main",
         body: "Adds a widget.",
         draft,
+        maintainer_can_modify: false,
       },
     },
   };
@@ -1190,6 +1245,7 @@ const openingTerms: ReviewTerms = {
   kind: "open",
   sourceRepositoryId: "102",
   targetRepositoryId: "101",
+  visibility: "private",
   opening: openingOf(false),
 };
 
@@ -1199,24 +1255,28 @@ const ownOpeningTerms: ReviewTerms = {
 };
 
 /** Write out the approved text of an opening. */
-function openingTextOf(sourceRepository: string, notices: string) {
+function openingTextOf(sourceRepository: string, notices: string, visibility = "private") {
   return (
-    `{"version":1,"action":"review.open","sourceRepository":"${sourceRepository}",` +
+    `{"version":2,"action":"review.open","sourceRepository":"${sourceRepository}",` +
     `"sourceRef":"feature/x","sourceRevision":"${sourceCommit}","targetRepository":"101",` +
+    `"visibility":"${visibility}",` +
     `"targetRef":"main","targetRevision":"${targetCommit}","title":"Add a widget",` +
     `"body":"Adds a widget.","draft":false,"head":"ref","notices":[${notices}]}`
   );
 }
 
-const openingText = openingTextOf("102", '"moving-head","duplicate-race","source-by-owner"');
+const crossNotices = '"moving-head","duplicate-race","source-by-owner","repository-by-name"';
 
-const ownOpeningText = openingTextOf("101", '"moving-head","duplicate-race"');
+const openingText = openingTextOf("102", crossNotices);
+
+const ownOpeningText = openingTextOf("101", '"moving-head","duplicate-race","repository-by-name"');
 
 /** Describe the terms of a change of review 7. */
 function updateTerms(change: TextChange): ReviewTerms {
   return {
     kind: "update",
     targetRepositoryId: "101",
+    visibility: "private",
     number: 7,
     version,
     change,
@@ -1224,11 +1284,12 @@ function updateTerms(change: TextChange): ReviewTerms {
 }
 
 /** Write out the approved text of a change of review 7. */
-function updateText(field: string, value: string) {
+function updateText(field: string, value: string, visibility = "private") {
   return (
-    '{"version":1,"action":"review.update","targetRepository":"101","number":7,' +
+    '{"version":2,"action":"review.update","targetRepository":"101",' +
+    `"visibility":"${visibility}","number":7,` +
     `"field":"${field}","value":"${value}","expected":"${version}",` +
-    '"notices":["unconditional-edit"]}'
+    '"notices":["unconditional-edit","repository-by-name"]}'
   );
 }
 
@@ -1246,6 +1307,29 @@ function writeApprovedBytes() {
   expectEqual(textOf(reviewPayload(ownOpeningTerms)), ownOpeningText);
 
   expectEqual(textOf(reviewPayload(updateTerms(newTitle))), updateText("title", "New title"));
+}
+
+it.each(["public", "internal"] as const)(
+  "name %s readers in the approved bytes of both writes",
+  writeNamedReaders,
+);
+
+/** Compare the payloads of other readers with their written-out text, which has another digest. */
+function writeNamedReaders(visibility: "public" | "internal") {
+  const opening: ReviewTerms = {
+    ...openingTerms,
+    visibility,
+  };
+
+  const update: ReviewTerms = {
+    ...updateTerms(newTitle),
+    visibility,
+  };
+
+  expectEqual(
+    [textOf(reviewPayload(opening)), textOf(reviewPayload(update))],
+    [openingTextOf("102", crossNotices, visibility), updateText("title", "New title", visibility)],
+  );
 }
 
 /** Describe a review that shows an approved write, and single differences from it. */

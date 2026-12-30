@@ -58,6 +58,7 @@ import {
   type PushAnswer,
   type Staging,
 } from "../workspace/publication.ts";
+import { notingStore, storedFact, type StoredFact } from "./host-delivery.ts";
 import {
   checkReads,
   requireResultReads,
@@ -285,8 +286,24 @@ export type PublicationServices = Pick<
   readonly routes: readonly PublicationRoute[];
 };
 
+/** Name a check of a push that a preview leaves out. */
+type UncheckedStep =
+  /** The preview does not ask for the approval. */
+  | "approval"
+  /** The preview does not confirm the source at its host. */
+  | "source-at-host";
+
+/** List what every preview leaves out, whatever it finds. */
+const uncheckedSteps: readonly UncheckedStep[] = ["approval", "source-at-host"];
+
 /** Receive what a push would meet now. */
 export type PublicationPreview = {
+  /**
+   * List what stays open, also after a refusal. The preview does not ask for the approval and does
+   * not confirm the source at its host, so a push can still be refused for one of them.
+   */
+  readonly unchecked: readonly UncheckedStep[];
+
   /** Receive the commit that the branch has now. */
   readonly tip:
     /** The branch is at this commit. */
@@ -309,7 +326,7 @@ class PublicationRefused extends Data.TaggedError("PublicationRefused")<{
 }> {}
 
 /** Hold one planned publication together with the services that carry it out. */
-type Publication = {
+export type Publication = {
   /** Supply the request behind the plan. */
   readonly request: PublicationRequest;
 
@@ -365,6 +382,16 @@ function refuseFailure(failure: PublicationFailure) {
   );
 }
 
+/** Compare the approved address with the one that the configuration gives now. */
+function addressRefusal({ address }: PublicationPlan, configured: PushTarget) {
+  /** Detect a configured repository at the approved address. */
+  function isUnmoved() {
+    return Result.isSuccess(configured) && publicationAddress(configured.success) === address;
+  }
+
+  return isUnmoved() ? undefined : "destination";
+}
+
 /** Require that the configuration and the Git remote lead to the approved destination now. */
 const requireDestination = Effect.fn(function* ({ request, plan, services }: Publication) {
   const { host, routes } = services;
@@ -372,6 +399,8 @@ const requireDestination = Effect.fn(function* ({ request, plan, services }: Pub
   const { directory } = host;
 
   const { projectId, destination } = plan.intent;
+
+  const configured = selectConfigured(directory, destination.alias);
 
   const addresses = yield* remoteAddresses(request.project, request.remote).pipe(
     Effect.catch(refuseFailure),
@@ -390,13 +419,16 @@ const requireDestination = Effect.fn(function* ({ request, plan, services }: Pub
     );
   }
 
-  const reason = destinationRefusal({
+  const refused = destinationRefusal({
     destination,
     projectId,
-    configured: selectConfigured(directory, destination.alias),
+    configured,
     pushed: addresses.map(selectPushed),
     routes,
   });
+
+  // The push goes to the approved address, so a path that moved since the plan must stop it.
+  const reason = refused ?? addressRefusal(plan, configured);
 
   if (reason !== undefined) {
     yield* new PublicationRefused({
@@ -690,6 +722,7 @@ const runChecks = Effect.fn(function* (
   ]);
 
   const preview: PublicationPreview = {
+    unchecked: uncheckedSteps,
     tip: tipOf(branches, update),
     refusal,
   };
@@ -700,6 +733,7 @@ const runChecks = Effect.fn(function* (
 /** Report a refusal from before the branch was read. */
 function unreadPreview(refusal: PublicationReason): PublicationPreview {
   return {
+    unchecked: uncheckedSteps,
     tip: null,
     refusal,
   };
@@ -783,10 +817,13 @@ function previewRequest(
 }
 
 /**
- * Check everything that a push would check except the approval, without a record and without an
- * update. A refusal of the plan alone comes first. Every later answer needs read access to the
- * source and the destination, before the checks and again after them. Without it the call fails
- * with `AccessDenied`, whatever the checks say.
+ * Run the checks of a push up to the point where it would be sent, without a record and without an
+ * update. `unchecked` names what stays open: the call does not ask for the approval, and it does not
+ * confirm the source at its host.
+ *
+ * A refusal of the plan alone comes first. Every later answer needs read access to the source and
+ * the destination, before the checks and again after them. Without it the call fails with
+ * `AccessDenied`, whatever the checks say.
  *
  * The call copies the request when it starts, so a later change of the object has no effect. An
  * actor or request ID of another form than a host operation accepts is a defect.
@@ -824,7 +861,7 @@ export type ObservedTip =
   | "unread";
 
 /** Receive what is known about a publication after one call. */
-export type PublicationReceipt = {
+export type PublicationReceipt = StoredFact & {
   /** Say what is known about the push. */
   readonly result:
     /** The push of this operation moved the branch. */
@@ -876,6 +913,19 @@ type Delivery = {
   /** Hold the copy of the accepted commit, or the reason why there is none. */
   prepared: Result.Result<CommitCopy, PublicationRefused>;
 
+  /** Say whether the store holds an operation for the push. Only the reservation sets it. */
+  stored: boolean;
+
+  /** Hold why the route could not carry the push. Only the facts for the approval set it. */
+  withheld:
+    /** No recorded decision enables the route. */
+    | "disabled"
+    /** The route has never stopped the push. */
+    | null;
+
+  /** Say whether the sender or its last check was too late, or the store could not complete it. */
+  unconfirmed: boolean;
+
   /** Hold the first reason against the push from before it started. */
   refusal:
     /** The push did not start for this reason. */
@@ -885,7 +935,10 @@ type Delivery = {
 
   /** Hold the answer of the push. */
   answer:
-    /** The push has started. Its answer is "unknown" until Git reports another one. */
+    /**
+     * The push has started or waits for its approval. Its answer is "unknown" until Git reports
+     * another one.
+     */
     | PushAnswer
     /** The push has not started. */
     | null;
@@ -904,15 +957,22 @@ type PushCall = {
 };
 
 /** Start a call that has learned nothing yet. A push without a preparation is refused. */
-function emptyDelivery(): Delivery {
+function startCall(publication: Publication, lifetime: Scope.Scope): PushCall {
   return {
-    prepared: Result.fail(
-      new PublicationRefused({
-        reason: "unreachable",
-      }),
-    ),
-    refusal: null,
-    answer: null,
+    publication,
+    delivery: {
+      prepared: Result.fail(
+        new PublicationRefused({
+          reason: "unreachable",
+        }),
+      ),
+      stored: false,
+      withheld: null,
+      unconfirmed: false,
+      refusal: null,
+      answer: null,
+    },
+    lifetime,
   };
 }
 
@@ -968,7 +1028,11 @@ function pushOnce(staging: Staging, access: PushAccess, update: RefUpdate) {
   return pushRef(staging, access, update).pipe(Effect.flatMap(settle), Effect.catch(leaveOpen));
 }
 
-/** Run all checks and push once if they pass. The delivery receives the outcome. */
+/**
+ * Run all checks and push once if they pass. The delivery receives the outcome. A call that finds
+ * an answer after its checks leaves the delivery as it is, because another call has started the
+ * push.
+ */
 const pushChecked = Effect.fn(function* (
   { publication, delivery }: PushCall,
   copy: CommitCopy,
@@ -977,17 +1041,33 @@ const pushChecked = Effect.fn(function* (
 ) {
   const { refusal } = yield* inspectPush(publication, copy, access);
 
+  // One approval covers one push, and only the call that started it knows its end.
+  if (delivery.answer !== null) {
+    return;
+  }
+
+  delivery.refusal = refusal;
+
+  // A refused push does not ask for the authority, because a failed check can revoke the approval.
+  if (refusal !== null) {
+    return;
+  }
+
+  // No step waits between the check of the answer and this start, so no other call can start too.
+  // An interruption while the authority is asked leaves the outcome open.
+  delivery.answer = "unknown";
+
   // The authority can end while the host answers the checks, so nothing comes between it and the
-  // push. A refused push does not ask, because a failed check can revoke the approval.
-  delivery.refusal = refusal ?? (yield* checkAuthority(mayStillSend));
+  // push.
+  delivery.refusal = yield* checkAuthority(mayStillSend);
 
   if (delivery.refusal !== null) {
+    delivery.answer = null;
+
     return;
   }
 
   // From here on, only an answer that the branch confirms can end in a refusal.
-  delivery.answer = "unknown";
-
   delivery.answer = yield* pushOnce(copy.staging, access, updateOf(publication.plan));
 });
 
@@ -1115,6 +1195,18 @@ function pushAdapter(call: PushCall): HostAdapter {
   };
 }
 
+/**
+ * Start the delivery of one publication, which pushes at most once however often it is dispatched.
+ * Of two overlapping dispatches, the one that finds the push started reports the shared answer.
+ * Run `prepare` before the dispatch, because a push without a prepared copy is refused.
+ * @param publication Planned publication with its trusted services.
+ * @param lifetime Owns the private repository of the push until it closes.
+ * @returns The adapter that carries out the push. It does not check the approval by itself.
+ */
+export function pushDelivery(publication: Publication, lifetime: Scope.Scope): HostAdapter {
+  return pushAdapter(startCall(publication, lifetime));
+}
+
 /** Detect a push whose project, repository, account and server have a recorded decision. */
 function hasEnabledRoute({ plan, services }: Publication) {
   const { projectId, destination } = plan.intent;
@@ -1150,48 +1242,47 @@ function operationServices(call: PushCall): HostServices {
 
     // The lookup of an earlier operation comes before the approval, so an earlier push keeps its
     // outcome. A check before the lookup would report that push as refused.
-    delivery.refusal = "disabled";
+    delivery.withheld = "disabled";
 
     return Effect.fail(
       new AccessDenied({
-        reason: "grant",
+        reason: "route",
       }),
     );
   }
 
+  /** Remember that an operation is stored. */
+  function noteStored() {
+    delivery.stored = true;
+  }
+
+  /** Remember that nothing confirmed the approval in time. */
+  function noteUnconfirmed() {
+    delivery.unconfirmed = true;
+  }
+
   return {
-    store,
+    store: notingStore(store, noteStored),
     adapter: pushAdapter(call),
     confirm,
     write: Effect.suspend(resolveWrite),
     read,
+    noteUnconfirmed: Effect.sync(noteUnconfirmed),
   };
 }
 
-/** Detect a denial of the approval that only the disabled route caused. */
-function isDisabledRoute({ reason }: HostDenied, { refusal }: Delivery) {
-  return reason === "approval" && refusal === "disabled";
+/** Detect a denial of the approval that only the disabled route caused, before a push started. */
+function isDisabledRoute({ reason }: HostDenied, { withheld, answer }: Delivery) {
+  return reason === "approval" && withheld === "disabled" && answer === null;
 }
 
-/** Run the push as a host operation. A disabled route ends it like a refusal of the plan. */
+/** Run the push as a host operation. A disabled route ends it without an outcome. */
 function runPublication(command: HostCommand, call: PushCall) {
   /** Name the disabled route as the reason, and keep every other denial as it is. */
-  function explainDenial(denied: HostDenied): Effect.Effect<
-    never,
-    /** The denial has another cause than the route. */
-    | HostDenied
-    /** The route has no recorded decision, so nothing was sent. */
-    | PublicationRefused
-  > {
-    if (isDisabledRoute(denied, call.delivery)) {
-      return Effect.fail(
-        new PublicationRefused({
-          reason: "disabled",
-        }),
-      );
-    }
-
-    return Effect.fail(denied);
+  function explainDenial(denied: HostDenied): Effect.Effect<"disabled", HostDenied> {
+    return isDisabledRoute(denied, call.delivery)
+      ? Effect.succeed("disabled")
+      : Effect.fail(denied);
   }
 
   return runHostOperation(command, operationServices(call)).pipe(
@@ -1269,9 +1360,38 @@ function refusedReceipt(
   };
 }
 
-/** Name the reason that this call saw for a push without an effect. */
-function seenReason({ refusal, answer }: Delivery) {
-  return answer === null ? refusal : answerRefusal(answer);
+/**
+ * Name the reason that this call saw for a push without an effect. The answer of the push comes
+ * first. A denied or an incomplete last check reaches the push as a missing authority, so the
+ * reasons that name its cause come before the refusal.
+ */
+function seenReason({ withheld, unconfirmed, refusal, answer }: Delivery) {
+  if (answer !== null) {
+    return answerRefusal(answer);
+  }
+
+  if (withheld !== null) {
+    return withheld;
+  }
+
+  return unconfirmed ? "unconfirmed" : refusal;
+}
+
+/** Report a push without an effect, and state the operation that a disabled route left stored. */
+function undeliveredReceipt(
+  request: PublicationRequest,
+  delivery: Delivery,
+  observed: ObservedTip,
+): PublicationReceipt {
+  const reason = seenReason(delivery);
+
+  // Only a missing decision gives this reason, whichever check of the call saw it.
+  const endedByRoute = reason === "disabled";
+
+  return {
+    ...refusedReceipt(request, reason, observed),
+    ...storedFact(endedByRoute && delivery.stored),
+  };
 }
 
 /** Combine the stored outcome with what this call saw. */
@@ -1292,7 +1412,7 @@ function receiptOf(
   }
 
   if (outcome.result === "absent") {
-    return refusedReceipt(request, seenReason(delivery), observed);
+    return undeliveredReceipt(request, delivery, observed);
   }
 
   return {
@@ -1320,7 +1440,7 @@ function publishRequest(
 ): Effect.Effect<PublicationReceipt, HostFailure, SqlClient.SqlClient> {
   const { scope, grant } = authority;
 
-  /** Report a refusal of the plan or of a disabled route. Neither one reads the branch. */
+  /** Report a refusal of the plan, which reads no branch. */
   function reportRefusal({ reason }: PublicationRefused) {
     return Effect.succeed(refusedReceipt(request, reason, "unread"));
   }
@@ -1332,8 +1452,6 @@ function publishRequest(
 
       const { intent, payload } = publication.plan;
 
-      const delivery = emptyDelivery();
-
       const command: HostCommand = {
         intent,
         scope,
@@ -1343,18 +1461,21 @@ function publishRequest(
 
       const lifetime = yield* Effect.scope;
 
-      const outcome = yield* runPublication(command, {
-        publication,
-        delivery,
-        lifetime,
-      });
+      const call = startCall(publication, lifetime);
+
+      const outcome = yield* runPublication(command, call);
+
+      // A disabled route gives no outcome, so there is nothing to compare with the branch.
+      if (outcome === "disabled") {
+        return undeliveredReceipt(request, call.delivery, "unread");
+      }
 
       const observed = yield* observeTip(publication);
 
       // The caller can lose access while the host shows the branch.
       yield* requireResultReads(intent, services);
 
-      return receiptOf(request, outcome, delivery, observed);
+      return receiptOf(request, outcome, call.delivery, observed);
     },
   ).pipe(
     Effect.catchTag("PublicationRefused", reportRefusal),
@@ -1370,7 +1491,8 @@ function publishRequest(
  * form than a host operation accepts is a defect.
  *
  * For a new command, a disabled route leaves no operation and sends no request. It leaves only an
- * audit entry, and the approval stays usable. An earlier push keeps its outcome.
+ * audit entry, and the approval stays usable. If the decision is withdrawn only after the operation
+ * was stored, the receipt says so in `stored`. An earlier push keeps its outcome.
  *
  * Read access is checked again after the branch is read. A caller who lost it is denied, also after
  * a push, and the same command returns the stored outcome once the access is back.

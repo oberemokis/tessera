@@ -172,16 +172,26 @@ const nameCharacters = String.raw`\p{L}\p{M}\p{N}_.-`;
 const pathStart = `(?<![${nameCharacters}])`;
 
 /**
- * Accept only the first slash of an absolute path. A colon or another slash in front of it belongs
- * to a web address, whose path can contain a folder called `home`.
+ * Accept only the first slash of an absolute path, also behind a colon as in `cwd:/mnt/c`. A web
+ * address can contain a folder called `home` and still starts no match: its first slash is followed
+ * by a second one, and the second has a slash in front of it.
  */
-const absoluteStart = `(?<![:/${nameCharacters}])`;
+const absoluteStart = `(?<![/${nameCharacters}])`;
 
 /**
  * Match a home directory that is mounted deeper in the system, such as `/mnt/c/Users/ada`. Both
  * limits bound the work at each slash, so the search of a long text stays linear.
  */
 const nestedHome = String.raw`${absoluteStart}(?:/[^/\s]{1,64}){1,4}/(?:Users|home)/`;
+
+/** List the folders below which a system mounts volumes. A person names those, often with a space. */
+const mountPlaces = "/(?:Volumes|mnt|media|run/media)";
+
+/**
+ * Match a home directory below a volume whose name can contain a space, such as
+ * `/Volumes/My Disk/Users/ada`. The same two limits keep the search linear.
+ */
+const mountedHome = String.raw`${absoluteStart}${mountPlaces}(?:/[^/\n]{1,64}){1,4}/(?:Users|home)/`;
 
 /** List the beginnings of the paths that name a person or a machine. */
 const privatePlaces = [
@@ -202,7 +212,10 @@ const privatePlaces = [
 ];
 
 /** Match the beginning of a private path. */
-const privatePath = new RegExp(`${pathStart}(?:${privatePlaces.join("|")})|${nestedHome}`, "u");
+const privatePath = new RegExp(
+  `${pathStart}(?:${privatePlaces.join("|")})|${nestedHome}|${mountedHome}`,
+  "u",
+);
 
 /** Match a reference of Tessera, or a SHA-256 digest that is no part of a longer number. */
 const artifactReference = /artifact:|(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])/u;
