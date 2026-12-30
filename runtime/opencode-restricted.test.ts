@@ -5520,6 +5520,62 @@ postgresSuite(
     );
 
     test(
+      "send no stop to a foreign session after the own stage completed and the settings changed",
+      /** E-13:AC-08: a saved end sends its stop at once, so only the session check comes before. */
+      async function protectForeignSession() {
+        await scenario(
+          /** Complete the own stage, let both sessions work, add a plugin and cancel each session. */
+          async function cancelAfterEnd(service) {
+            const options = restrictedOptions(service);
+
+            const session = await submitted(options, service.route);
+
+            const { observe, cancel } = workCalls(options, session);
+
+            const result = await database().runPromise(settled(observe));
+
+            expectValue(result.state, "completed");
+
+            const stranger = await foreignSession(service);
+
+            // Only a session that works gets a stop request, so each one waits for its next read.
+            for (const [turn, sessionID] of [stranger.id, session].entries()) {
+              service.script(readCall("a.txt"));
+
+              await service.client.session.prompt({
+                sessionID,
+                text: "Foreign work",
+              });
+
+              await awaitRequests(service, sessionID, turn + 2, 1);
+            }
+
+            changeSettings(service, addPlugin);
+
+            const earlier = service.requests().length;
+
+            const refused = await database().runPromise(
+              ending(workCalls(options, stranger.id).cancel),
+            );
+
+            expectNoChange(refused, requestsSince(service, earlier));
+
+            const later = service.requests().length;
+
+            // The stage stays completed, so the call confirms no cancellation.
+            await database().runPromise(ending(cancel));
+
+            // The own session gets its stop, so the changed settings alone hold none back.
+            expectValue(requestsSince(service, later).filter(changesState), [
+              `POST /api/session/${session}/interrupt`,
+            ]);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
       "cancel a running stage after a foreign prompt",
       /** E-13:AC-10: work from another client does not take the stop away. */
       async function stopWithForeignPrompt() {
