@@ -3,8 +3,9 @@ import type { RepositoryInstance } from "../core/repository.ts";
 import type { TextChange } from "../core/review-request.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { ReviewOpening, ReviewState } from "../policies/review-request.ts";
+import { projectSegments } from "./gitlab-address.ts";
 import { HostId, readReport, type RepositoryApi, type WriteRequest } from "./repository-host.ts";
-import { readReaders } from "./repository-readers.ts";
+import { readGitlabReaders } from "./repository-readers.ts";
 import {
   findReviews,
   orAbsent,
@@ -138,11 +139,6 @@ function toReview(merge: MergeRequest): ReviewState {
   };
 }
 
-/** Address a project. GitLab takes the whole path as one segment with encoded slashes. */
-function projectSegments(path: readonly string[]) {
-  return ["projects", path.join("/")];
-}
-
 /** Address the merge requests of a project. */
 function mergeSegments(path: readonly string[]) {
   return [...projectSegments(path), "merge_requests"];
@@ -214,8 +210,8 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
   };
 
   /** Read who can read the verified project. */
-  function readVisibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
-    return readReaders(api, instance, projectSegments(path), repositoryId);
+  function visibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readGitlabReaders(api, instance, path, repositoryId);
   }
 
   /** Read the present commit of a branch. */
@@ -253,7 +249,7 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
 
   return {
     provider: "gitlab",
-    visibility: readVisibility,
+    visibility,
     tip,
     find,
     read,

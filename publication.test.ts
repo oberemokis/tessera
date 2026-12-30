@@ -18,10 +18,12 @@ import {
   checkThenChange,
   denyThenChange,
   failingStatement,
-  revokedCheck,
+  lastCheckMoments,
+  revokingStore,
+  storeAfterMark,
   storeAfterReadChecks,
   storeCheckedBy,
-  type LastCheck,
+  type LastCheckMoment,
 } from "./last-check-fixture.ts";
 import {
   approvalFacts,
@@ -382,7 +384,7 @@ function expectFields(observed: unknown, expected: object) {
 }
 
 /** Require a refusal for this reason, with no push at the Git server and an absent operation. */
-function expectUnsentRefusal(pushes: number, receipt: unknown, rows: unknown, reason: string) {
+function expectRefusedPush(pushes: number, receipt: unknown, rows: unknown, reason: string) {
   expectEqual(pushes, 0);
 
   expectFields(receipt, {
@@ -673,6 +675,22 @@ function remapped(world: World, changes: Partial<RepositoryMapping>): World {
   };
 }
 
+/** Remove the destination alias from the configuration of the running call. */
+function dropDestination({ host }: World) {
+  const { directory } = host;
+
+  const mappings = new Map(directory.mappings);
+
+  mappings.delete(firstSite.alias);
+
+  Object.assign(host, {
+    directory: {
+      ...directory,
+      mappings,
+    },
+  });
+}
+
 /** Describe one change of the configuration between the approval and the call. */
 type Reconfiguration = {
   /** Name the change in the title. */
@@ -836,7 +854,7 @@ function hasOpenedPush({ requests }: GitServer) {
 function writeAfterProbe(
   { git }: World,
   { scope }: OwnerAuthority,
-  later: PublicationServices["write"],
+  laterWrite: PublicationServices["write"],
 ) {
   let askedAfterProbe = 0;
 
@@ -848,7 +866,7 @@ function writeAfterProbe(
 
     askedAfterProbe += 1;
 
-    return later;
+    return laterWrite;
   }
 
   /** Count the checks that ran after the push was opened. */
@@ -868,14 +886,14 @@ type EndedGrant = {
   readonly cause: string;
 
   /** Supply the answer of the write check after the probe. */
-  readonly later: (authority: OwnerAuthority) => PublicationServices["write"];
+  readonly laterWrite: (authority: OwnerAuthority) => PublicationServices["write"];
 };
 
 const endedGrants: readonly EndedGrant[] = [
   {
     cause: "the facts can no longer be resolved",
     /** Deny the facts. */
-    later: () =>
+    laterWrite: () =>
       Effect.fail(
         new AccessDenied({
           reason: "grant",
@@ -885,7 +903,7 @@ const endedGrants: readonly EndedGrant[] = [
   {
     cause: "the role may only read",
     /** Resolve the facts with the reading role. */
-    later: ({ scope }) => Effect.succeed(approvalFacts(scope, "operator", "reviewer")),
+    laterWrite: ({ scope }) => Effect.succeed(approvalFacts(scope, "operator", "reviewer")),
   },
 ];
 
@@ -1507,7 +1525,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  // The creation test above is the control of this table.
+  // `createThenForward` is the control of this table.
   test.each(refusalCases)(
     "sends nothing for $cause",
     /** Approve, introduce the cause and require an untouched fork. */
@@ -1528,7 +1546,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const rows = await storedRows();
 
-      expectUnsentRefusal(world.git.pushes(), answer, rows, reason);
+      expectRefusedPush(world.git.pushes(), answer, rows, reason);
 
       expectEqual(world.git.refs(world.path), before);
     },
@@ -1657,7 +1675,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
    * Prepare a push during which the configured path can be replaced. Both the approved path and the
    * moved one hold a repository with the branch `main`, and the host identifies both.
    */
-  async function movablePush(later: RepositoryMapping["path"]) {
+  async function movablePush(laterPath: RepositoryMapping["path"]) {
     const world = await openWorld();
 
     const { servers, git, project } = world;
@@ -1675,7 +1693,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     const authority = await approve(world, request);
 
     const { directory } = remapped(world, {
-      path: later,
+      path: laterPath,
     }).host;
 
     let requestsAtMove: number | undefined;
@@ -1761,8 +1779,11 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   ];
 
   /** Publish while the configured path is replaced at one moment, and receive what remains. */
-  async function publishAcrossMove(moving: MoveMoment["moving"], later: RepositoryMapping["path"]) {
-    const push = await movablePush(later);
+  async function publishAcrossMove(
+    moving: MoveMoment["moving"],
+    laterPath: RepositoryMapping["path"],
+  ) {
+    const push = await movablePush(laterPath);
 
     const { world, request, authority, countAtMove } = push;
 
@@ -1816,7 +1837,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     expectEqual(world.git.pushes(), 1);
   }
 
-  // The test below, with an equal path at the same moments, is the control of this one.
+  // `publishAcrossEqualPath`, with an equal path at the same moments, is the control of this table.
   test.each(moveMoments)(
     "sends nothing when the configured path moves while $moment",
     /** The approved address is compared again after the step. */
@@ -1839,39 +1860,63 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Prepare a push, name the moved path and send the one attempt that the check allows. */
-  async function sendAfterMove() {
-    const { world, send } = await preparedDelivery();
+  /** Publish while the path is named again during the look at the branch after the push. */
+  async function publishAcrossLaterLook(laterPath: RepositoryMapping["path"]) {
+    const { world, request, authority, move, countAtMove } = await movablePush(laterPath);
 
-    const before = world.git.requests().length;
+    let isMoved = false;
 
-    Object.assign(world.host, {
-      directory: remapped(world, {
-        path: movedPath,
-      }).host.directory,
-    });
+    /** Replace the path at the first lookup after the push only. */
+    function moveOnce() {
+      if (isMoved) {
+        return;
+      }
 
-    const reply = replyName(await send(Effect.succeed(true)));
+      isMoved = true;
+
+      move();
+    }
+
+    duringLaterLook(world, moveOnce);
+
+    const answer = await publish(world, request, authority);
 
     return {
       world,
-      before,
-      reply,
+      request,
+      authority,
+      answer,
+      countAtMove,
     };
   }
 
-  // The row "allows" of the lone dispatches is the control: without a move, the same call pushes.
   test(
-    "sends nothing when the configured path moves between preparation and dispatch",
-    /** The destination is compared again before anything is contacted. */
-    async function refuseMovedBeforeDispatch() {
-      const { world, before, reply } = await sendAfterMove();
+    "leaves the branch unread when the path moves during the look after the push",
+    /** The push is done, but the token must not follow to the address that was left. */
+    async function leaveBranchUnread() {
+      const { world, request, authority, answer, countAtMove } =
+        await publishAcrossLaterLook(movedPath);
 
-      expectEqual(reply, "refused");
+      const requests = world.git.requests().length;
 
-      expectEqual(world.git.pushes(), 0);
+      expectEqual(answer, {
+        ...publishedReceipt(world, request.update, authority.grant),
+        observed: "unread",
+      });
 
-      expectEqual(world.git.requests().length, before);
+      expectEqual(world.git.pushes(), 1);
+
+      expectEqual(requests, countAtMove());
+    },
+  );
+
+  test(
+    "reads the branch when an equal path is set during the look after the push",
+    /** The control of a move during the same look. */
+    async function readBranchAcrossEqualPath() {
+      const pushed = await publishAcrossLaterLook(samplePath);
+
+      expectPublishedOnce(pushed);
     },
   );
 
@@ -2091,61 +2136,212 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  // The test above is the control of this one: its exact comparison of a decision that is missing
+  /** Publish while the decision ends after the reservation, then again once it is back. */
+  async function withdrawThenRestore() {
+    const world = await openWorld();
+
+    const request = requestFor(world);
+
+    const authority = await approve(world, request);
+
+    const recorded = [routeTo(world)];
+
+    const { caller: readerOf } = ownerServices(world.facts, authority);
+
+    /** Empty the list of decisions. */
+    function emptyRoutes() {
+      recorded.length = 0;
+    }
+
+    /** Withdraw before the facts resolve, which a push first asks for after its reservation. */
+    function withdraw() {
+      return Effect.sync(emptyRoutes);
+    }
+
+    const withdrawn = await publish(world, request, authority, {
+      caller: callerAfter(readerOf, withdraw),
+      routes: recorded,
+    });
+
+    const rows = await storedRows();
+
+    const pushesWhileWithdrawn = world.git.pushes();
+
+    const restored = await publish(world, request, authority);
+
+    const pushes = world.git.pushes();
+
+    return {
+      world,
+      request,
+      authority,
+      withdrawn,
+      rows,
+      pushesWhileWithdrawn,
+      restored,
+      pushes,
+    };
+  }
+
+  /** Require a stored operation that publishes once under the same approval. */
+  function expectStoredUntilRestored({
+    world,
+    request,
+    authority,
+    withdrawn,
+    rows,
+    pushesWhileWithdrawn,
+    restored,
+    pushes,
+  }: Awaited<ReturnType<typeof withdrawThenRestore>>) {
+    expectEqual(withdrawn, {
+      result: "refused",
+      reason: "disabled",
+      stored: true,
+      ...factsOf(world, request.update),
+      observed: "unread",
+      attribution: "none",
+    });
+
+    expectFields(rows, [
+      {
+        state: "recorded",
+      },
+    ]);
+
+    expectEqual(pushesWhileWithdrawn, 0);
+
+    expectEqual(restored, publishedReceipt(world, request.update, authority.grant));
+
+    expectEqual(pushes, 1);
+  }
+
+  // `publishAfterDisabledRoute` is the control: its exact comparison of a decision that is missing
   // from the start refuses a `stored` field of any value.
   test(
     "names a decision of a push withdrawn after the reservation and says the operation is stored",
     /** The same command under the same approval publishes once the decision is back. */
     async function nameDecisionWithdrawnAfterReservation() {
+      const observed = await withdrawThenRestore();
+
+      expectStoredUntilRestored(observed);
+    },
+  );
+
+  /**
+   * Remove the decision as soon as the operation is reserved, and record it again at the next read
+   * of the access facts. The commit is copied between these two moments.
+   */
+  function missingDuringCopy(world: World, authority: OwnerAuthority) {
+    const recorded = [routeTo(world)];
+
+    const { store, caller: readerOf } = ownerServices(world.facts, authority);
+
+    let restorations = 0;
+
+    /** Take the decision away. */
+    function remove() {
+      recorded.length = 0;
+    }
+
+    /** Remove the decision behind the reservation. */
+    function reserveOperation(...reservation: Parameters<typeof store.reserveOperation>) {
+      return Effect.tap(store.reserveOperation(...reservation), Effect.sync(remove));
+    }
+
+    /** Record a removed decision again. */
+    function restore() {
+      if (recorded.length === 0) {
+        restorations += 1;
+
+        recorded.push(routeTo(world));
+      }
+    }
+
+    /** Restore before the facts resolve. */
+    function beforeFacts() {
+      return Effect.sync(restore);
+    }
+
+    /** Count how often a removed decision came back. */
+    function countRestorations() {
+      return restorations;
+    }
+
+    const services: Partial<PublicationServices> = {
+      caller: callerAfter(readerOf, beforeFacts),
+      routes: recorded,
+      store: {
+        ...store,
+        reserveOperation,
+      },
+    };
+
+    return {
+      services,
+      countRestorations,
+    };
+  }
+
+  test(
+    "publishes once when the decision is missing only while the commit is copied",
+    /** The decision is back before anything is asked or sent. */
+    async function publishAfterShortAbsence() {
       const world = await openWorld();
 
       const request = requestFor(world);
 
       const authority = await approve(world, request);
 
-      const routes = [routeTo(world)];
+      const { services, countRestorations } = missingDuringCopy(world, authority);
 
-      const { caller: readerOf } = ownerServices(world.facts, authority);
+      const answer = await publish(world, request, authority, services);
 
-      /** Empty the list of decisions. */
-      function emptyRoutes() {
-        routes.length = 0;
-      }
+      expectEqual(countRestorations(), 1);
 
-      /** Withdraw before the facts resolve, which a push first asks for after its reservation. */
+      expectEqual(answer, publishedReceipt(world, request.update, authority.grant));
+
+      expectEqual(world.git.pushes(), 1);
+    },
+  );
+
+  test(
+    "contacts no Git server when the decision is withdrawn right after the mark",
+    /** The destination is judged again before the sender asks the Git server anything. */
+    async function stopBeforeContact() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const recorded = [routeTo(world)];
+
+      let requestsAtMark: number | undefined;
+
+      /** Withdraw the decision and count the Git requests until now. */
       function withdraw() {
-        return Effect.sync(emptyRoutes);
+        requestsAtMark = world.git.requests().length;
+
+        recorded.length = 0;
       }
 
-      const withdrawn = await publish(world, request, authority, {
-        caller: callerAfter(readerOf, withdraw),
-        routes,
+      const answer = await publish(world, request, authority, {
+        routes: recorded,
+        store: storeAfterMark(Effect.sync(withdraw)),
       });
 
       const rows = await storedRows();
 
-      expectEqual(withdrawn, {
-        result: "refused",
-        reason: "disabled",
+      const requests = world.git.requests().length;
+
+      expectRefusedPush(world.git.pushes(), answer, rows, "disabled");
+
+      expectFields(answer, {
         stored: true,
-        ...factsOf(world, request.update),
-        observed: "unread",
-        attribution: "none",
       });
 
-      expectFields(rows, [
-        {
-          state: "recorded",
-        },
-      ]);
-
-      expectEqual(world.git.pushes(), 0);
-
-      const restored = await publish(world, request, authority);
-
-      expectEqual(restored, publishedReceipt(world, request.update, authority.grant));
-
-      expectEqual(world.git.pushes(), 1);
+      expectEqual(requests, requestsAtMark);
     },
   );
 
@@ -2352,14 +2548,14 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
   test.each(endedGrants)(
     "sends nothing when $cause after the probe of the push",
     /** End the push grant between the probe and the push. */
-    async function refuseEndedGrant({ later }) {
+    async function refuseEndedGrant({ laterWrite }) {
       const world = await openWorld();
 
       const request = requestFor(world);
 
       const authority = await approve(world, request);
 
-      const { write } = writeAfterProbe(world, authority, later(authority));
+      const { write } = writeAfterProbe(world, authority, laterWrite(authority));
 
       expectFields(
         await publish(world, request, authority, {
@@ -2378,14 +2574,9 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Revoke the approval right before the store checks the marked request again. */
-  function revokingStore(authority: OwnerAuthority): PublicationServices["store"] {
-    return storeCheckedBy(revokedCheck, authority);
-  }
-
   test(
     "sends nothing when the approval is revoked after the probe of the push",
-    /** The test of the unchanged grant is the control. */
+    /** `keepGrant` is the control. */
     async function refuseRevokedApproval() {
       const world = await openWorld();
 
@@ -2410,31 +2601,11 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Describe when the decisions change around the last check of a push. */
-  type LastCheckMoment = {
-    /** Name the moment in the title. */
-    readonly moment: string;
-
-    /** Join the change with the real check in the order of the moment. */
-    readonly ordered: (change: () => void) => LastCheck;
-  };
-
-  const lastCheckMoments: readonly LastCheckMoment[] = [
-    {
-      moment: "before the last check",
-      ordered: changeThenCheck,
-    },
-    {
-      moment: "after the last check passed",
-      ordered: checkThenChange,
-    },
-  ];
-
   /** Replace the recorded routes at one moment of the last check of a marked request. */
   function reroutingStore(
     authority: OwnerAuthority,
     recorded: PublicationRoute[],
-    later: readonly PublicationRoute[],
+    laterRoutes: readonly PublicationRoute[],
     ordered: LastCheckMoment["ordered"],
   ) {
     let checks = 0;
@@ -2443,7 +2614,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     function reroute() {
       checks += 1;
 
-      recorded.splice(0, recorded.length, ...later);
+      recorded.splice(0, recorded.length, ...laterRoutes);
     }
 
     /** Count the last checks. */
@@ -2467,18 +2638,18 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const authority = await approve(world, request);
 
-      const routes = [routeTo(world)];
+      const recorded = [routeTo(world)];
 
-      const { store, count } = reroutingStore(authority, routes, [], ordered);
+      const { store, count } = reroutingStore(authority, recorded, [], ordered);
 
       const answer = await publish(world, request, authority, {
-        routes,
+        routes: recorded,
         store,
       });
 
       const rows = await storedRows();
 
-      expectUnsentRefusal(world.git.pushes(), answer, rows, "disabled");
+      expectRefusedPush(world.git.pushes(), answer, rows, "disabled");
 
       expectFields(answer, {
         stored: true,
@@ -2500,12 +2671,12 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const authority = await approve(world, request);
 
-      const routes = [routeTo(world)];
+      const recorded = [routeTo(world)];
 
-      const { store, count } = reroutingStore(authority, routes, [], denyThenChange);
+      const { store, count } = reroutingStore(authority, recorded, [], denyThenChange);
 
       const answer = await publish(world, request, authority, {
-        routes,
+        routes: recorded,
         store,
       });
 
@@ -2513,7 +2684,64 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(count(), 1);
 
-      expectUnsentRefusal(world.git.pushes(), answer, rows, "forbidden");
+      expectRefusedPush(world.git.pushes(), answer, rows, "forbidden");
+    },
+  );
+
+  test(
+    "names the decision when it ends together with a move of the path after the last check passed",
+    /** A missing decision is named, although the moved path stops the same push. */
+    async function nameDecisionBeforeMove() {
+      const { world, request, authority, move } = await movablePush(movedPath);
+
+      const recorded = [routeTo(world)];
+
+      /** Withdraw the decision and move the path in one step. */
+      function withdrawAndMove() {
+        recorded.length = 0;
+
+        move();
+      }
+
+      const answer = await publish(world, request, authority, {
+        routes: recorded,
+        store: storeCheckedBy(checkThenChange(withdrawAndMove), authority),
+      });
+
+      const rows = await storedRows();
+
+      expectRefusedPush(world.git.pushes(), answer, rows, "disabled");
+
+      expectFields(answer, {
+        stored: true,
+      });
+    },
+  );
+
+  test(
+    "names the destination when the alias leaves the configuration after the last check passed",
+    /** The decision stays recorded, so only the destination can be the reason. */
+    async function nameDroppedAlias() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      /** Remove the alias of the destination. */
+      function drop() {
+        dropDestination(world);
+      }
+
+      const answer = await publish(world, request, authority, {
+        store: storeCheckedBy(checkThenChange(drop), authority),
+      });
+
+      const rows = await storedRows();
+
+      expectRefusedPush(world.git.pushes(), answer, rows, "destination");
+
+      expect(answer).not.toHaveProperty("stored");
     },
   );
 
@@ -2533,7 +2761,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const rows = await storedRows();
 
-      expectUnsentRefusal(world.git.pushes(), answer, rows, "unconfirmed");
+      expectRefusedPush(world.git.pushes(), answer, rows, "unconfirmed");
 
       expectEqual(world.git.refs(world.path), new Map([[main, world.project.base]]));
     },
@@ -2549,12 +2777,12 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
 
       const authority = await approve(world, request);
 
-      const routes = [routeTo(world)];
+      const recorded = [routeTo(world)];
 
-      const { store, count } = reroutingStore(authority, routes, [routeTo(world)], ordered);
+      const { store, count } = reroutingStore(authority, recorded, [routeTo(world)], ordered);
 
       const answer = await publish(world, request, authority, {
-        routes,
+        routes: recorded,
         store,
       });
 
@@ -2566,44 +2794,64 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Publish without a decision and receive what the audit gained. */
+  async function publishWithoutDecision() {
+    const world = await openWorld();
+
+    const request = requestFor(world);
+
+    const authority = await approve(world, request);
+
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    const auditIds = sql`select id from tessera_audit`;
+
+    const before = await database().runPromise(auditIds);
+
+    await publish(world, request, authority, {
+      routes: [],
+    });
+
+    const after = await database().runPromise(auditIds);
+
+    const entries = await deniedEntries(database);
+
+    const { intent } = Result.getOrThrow(publicationPlan(world.host.directory, request));
+
+    return {
+      intent,
+      added: after.length - before.length,
+      entries,
+    };
+  }
+
+  /** Require one new audit entry, which denies the approval of the planned push. */
+  function expectAuditedOnce({
+    intent,
+    added,
+    entries,
+  }: Awaited<ReturnType<typeof publishWithoutDecision>>) {
+    expectEqual(added, 1);
+
+    expectEqual(entries, [
+      {
+        actor_id: intent.actorId,
+        action: intent.action,
+        target: intent.destination.alias,
+        event: "write",
+        result: "denied",
+        reason: "approval",
+      },
+    ]);
+  }
+
   test(
     "audits a push without a decision once, with its actor, action and repository",
-    /** The existing test of a disabled route shows that the approval stays usable. */
+    /** `publishAfterDisabledRoute` shows that the approval stays usable. */
     async function auditMissingRoute() {
-      const world = await openWorld();
+      const observed = await publishWithoutDecision();
 
-      const request = requestFor(world);
-
-      const authority = await approve(world, request);
-
-      const sql = await database().runPromise(SqlClient.SqlClient);
-
-      const auditIds = sql`select id from tessera_audit`;
-
-      const before = await database().runPromise(auditIds);
-
-      await publish(world, request, authority, {
-        routes: [],
-      });
-
-      const after = await database().runPromise(auditIds);
-
-      expectEqual(after.length - before.length, 1);
-
-      const { intent } = Result.getOrThrow(publicationPlan(world.host.directory, request));
-
-      const entries = await deniedEntries(database);
-
-      expectEqual(entries, [
-        {
-          actor_id: intent.actorId,
-          action: intent.action,
-          target: intent.destination.alias,
-          event: "write",
-          result: "denied",
-          reason: "approval",
-        },
-      ]);
+      expectAuditedOnce(observed);
     },
   );
 
@@ -2726,68 +2974,130 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Prepare a push, name the moved path and send the one attempt that the check allows. */
+  async function sendAfterMove() {
+    const { world, send } = await preparedDelivery();
+
+    const requestsBefore = world.git.requests().length;
+
+    Object.assign(world.host, {
+      directory: remapped(world, {
+        path: movedPath,
+      }).host.directory,
+    });
+
+    const reply = replyName(await send(Effect.succeed(true)));
+
+    return {
+      world,
+      requestsBefore,
+      reply,
+    };
+  }
+
+  // The row "allows" of the lone dispatches is the control: without a move, the same call pushes.
+  test(
+    "sends nothing when the configured path moves between preparation and dispatch",
+    /** The destination is compared again before anything is contacted. */
+    async function refuseMovedBeforeDispatch() {
+      const { world, requestsBefore, reply } = await sendAfterMove();
+
+      const requests = world.git.requests().length;
+
+      expectEqual(reply, "refused");
+
+      expectEqual(world.git.pushes(), 0);
+
+      expectEqual(requests, requestsBefore);
+    },
+  );
+
+  /** Overlap a dispatch with a second one in its last check, and receive what both calls left. */
+  async function overlapDispatches() {
+    const { world, send } = await preparedDelivery();
+
+    const asked = Promise.withResolvers<void>();
+
+    const released = Promise.withResolvers<void>();
+
+    /** Report that the first call asks, and hold its answer back. */
+    async function holdAnswer() {
+      asked.resolve();
+
+      await released.promise;
+
+      return true;
+    }
+
+    const first = send(Effect.promise(holdAnswer));
+
+    // A call that ends without asking would otherwise leave the test waiting.
+    await Promise.race([asked.promise, first]);
+
+    let secondQuestions = 0;
+
+    /** Count a question of the second call, and allow its push. */
+    function allowCounted() {
+      secondQuestions += 1;
+
+      return true;
+    }
+
+    const second = send(Effect.sync(allowCounted));
+
+    // A second call that waits for the first one must not hold the test forever. Nothing reports
+    // such a wait, so only a limit in time can end it with a named failure. The limit measures
+    // nothing, so it is far above the time of a push on a loaded machine.
+    const settledBeforeRelease = await Promise.race([second, sleep(20_000, null)]);
+
+    released.resolve();
+
+    const firstReply = replyName(await first);
+
+    const secondReply = replyName(await second);
+
+    return {
+      world,
+      settledBeforeRelease,
+      firstReply,
+      secondReply,
+      secondQuestions,
+    };
+  }
+
+  /** Require one push by the first dispatch and the still open answer for the second one. */
+  function expectFirstPushKept({
+    world,
+    settledBeforeRelease,
+    firstReply,
+    secondReply,
+    secondQuestions,
+  }: Awaited<ReturnType<typeof overlapDispatches>>) {
+    expect(settledBeforeRelease).not.toBeNull();
+
+    expectEqual(firstReply, pushEffect(world));
+
+    // The second call finds the push started before it would ask for the authority, so it reports
+    // the shared answer, which is still open.
+    expectEqual(secondReply, "HostUnknown");
+
+    expectEqual(secondQuestions, 0);
+
+    // The second call would have been allowed, so one push proves that it sent nothing.
+    expectEqual(world.git.pushes(), 1);
+
+    expectEqual(world.git.tip(world.path, feature), world.project.revision);
+  }
+
   test(
     "keeps the push of a dispatch that a second one overlaps in its last check",
     /** A "refused" of the second call would mark the operation absent before the first push. */
     async function keepOverlappedPush() {
-      const { world, send } = await preparedDelivery();
+      const observed = await overlapDispatches();
 
-      const asked = Promise.withResolvers<void>();
-
-      const released = Promise.withResolvers<void>();
-
-      /** Report that the first call asks, and hold its answer back. */
-      async function holdAnswer() {
-        asked.resolve();
-
-        await released.promise;
-
-        return true;
-      }
-
-      const first = send(Effect.promise(holdAnswer));
-
-      // A call that ends without asking would otherwise leave the test waiting.
-      await Promise.race([asked.promise, first]);
-
-      let secondQuestions = 0;
-
-      /** Count a question of the second call, and allow its push. */
-      function allowCounted() {
-        secondQuestions += 1;
-
-        return true;
-      }
-
-      const second = send(Effect.sync(allowCounted));
-
-      // A second call that waits for the first one must not hold the test forever. Nothing reports
-      // such a wait, so only a limit in time can end it with a named failure.
-      const settledBeforeRelease = await Promise.race([second, sleep(3000, null)]);
-
-      released.resolve();
-
-      const firstReply = replyName(await first);
-
-      const secondReply = replyName(await second);
-
-      const effect = pushEffect(world);
-
-      expect(settledBeforeRelease).not.toBeNull();
-
-      expectEqual(firstReply, effect);
-
-      // The second call finds the push started before it would ask for the authority, so it reports
-      // the shared answer, which is still open.
-      expectEqual(secondReply, "HostUnknown");
-
-      expectEqual(secondQuestions, 0);
-
-      // The second call would have been allowed, so one push proves that it sent nothing.
-      expectEqual(world.git.pushes(), 1);
-
-      expectEqual(world.git.tip(world.path, feature), world.project.revision);
+      expectFirstPushKept(observed);
     },
+    60_000,
   );
 
   /** Deny the read of one alias between the probe of the push and the push. */
@@ -2969,7 +3279,7 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     expect(askWithoutGraph).toThrow(Error);
   }
 
-  // The creation test above publishes a fast-forward of two commits without a forgery.
+  // `createThenForward` publishes a fast-forward of two commits without a forgery.
   test(
     "sends nothing when only a forged commit-graph makes the tip an ancestor",
     /** The competing commit descends from the base, and the accepted history does not hold it. */

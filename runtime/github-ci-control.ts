@@ -1,4 +1,4 @@
-import { Effect, Option, Result, Schema as S } from "effect";
+import { Effect, Option, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type {
@@ -10,13 +10,12 @@ import type {
   CiRun,
 } from "../policies/ci-control.ts";
 import type { CiProvider, CiWorkflow, LaunchTerms } from "./ci-control.ts";
-import { repositorySegments } from "./github-address.ts";
+import { repositorySegments, requireRepository } from "./github-address.ts";
 import {
   HostId,
   readReport,
   repositoryFailure,
   type RepositoryApi,
-  type RepositoryFailure,
   type WriteRequest,
 } from "./repository-host.ts";
 import { orAbsent, requireDecoded } from "./review-request.ts";
@@ -277,15 +276,9 @@ export function githubCi(instance: RepositoryInstance): CiProvider {
     return repositoryFailure(instance, "InvalidReport");
   }
 
-  /** Refuse a path that is not an owner and a name. */
-  function requireRepository(path: readonly string[]): Result.Result<void, RepositoryFailure> {
-    // A further segment would address another resource of the API.
-    return path.length === 2 ? Result.succeed(undefined) : Result.fail(invalidReport());
-  }
-
   /** Read a workflow and refuse an answer that shows another one. */
   const workflow = Effect.fn(function* (api: RepositoryApi, path: readonly string[], id: string) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const found = yield* readReport(api, instance, workflowSegments(path, id), decodeWorkflow);
 
@@ -304,7 +297,7 @@ export function githubCi(instance: RepositoryInstance): CiProvider {
 
   /** Read the present commit of a branch that exists. */
   const readTip = Effect.fn(function* (api: RepositoryApi, path: readonly string[], ref: string) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const found = yield* readReport(api, instance, branchSegments(path, ref), decodeBranch);
 
@@ -328,7 +321,7 @@ export function githubCi(instance: RepositoryInstance): CiProvider {
     file: string,
     revision: string,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     // Without the commit GitHub would answer from the default branch.
     const { body } = yield* api.get(fileSegments(path, file), {
@@ -364,7 +357,7 @@ export function githubCi(instance: RepositoryInstance): CiProvider {
     id: string,
     attempt: number,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const segments = attemptSegments(path, id, attempt);
 

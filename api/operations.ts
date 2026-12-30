@@ -766,7 +766,7 @@ export const CiReceipt = S.Struct({
 
   /**
    * Learn that an operation is stored, although the reason of a recorded decision ended the call.
-   * It has no effect. A missing field means "not stated".
+   * The operation had no effect. A missing field means "not stated".
    */
   stored: S.optionalKey(S.Literal(true)),
 

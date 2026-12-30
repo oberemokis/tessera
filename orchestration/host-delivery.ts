@@ -140,7 +140,7 @@ export type DeliveryEnd<Reason extends string> =
         | Reason
         /** The host refused the write. */
         | "rejected"
-        /** The last check of the approval could not be completed in time. */
+        /** The approval could not be confirmed in time before the write, and nothing was sent. */
         | "unconfirmed"
         /** This call saw no reason. */
         | null;
@@ -193,7 +193,7 @@ type SettledFacts<Reason extends string> = StoredFact & {
     | Reason
     /** The host refused the write. */
     | "rejected"
-    /** The last check of the approval could not be completed in time. */
+    /** The approval could not be confirmed in time before the write, and nothing was sent. */
     | "unconfirmed"
     /** The write is not refused, or this call saw no reason. */
     | null;
@@ -714,7 +714,7 @@ export function unsentReason<Reason extends string>({
 }: UnsentFacts<Reason>):
   /** The route or a check gave this reason. */
   | Reason
-  /** The last check of the approval could not be completed in time. */
+  /** The approval could not be confirmed in time before the write, and nothing was sent. */
   | "unconfirmed"
   /** The call saw no reason. */
   | null {

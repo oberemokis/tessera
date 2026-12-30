@@ -1351,16 +1351,18 @@ postgresSuite(
 
         const [before] = await database().runPromise(Effect.gen(selectOperationRows));
 
-        // The control of the upgrade: the earlier schema has no such column.
-        expect(before).not.toHaveProperty("accepted_effect_id");
-
         const applied = await database().runPromise(migrate);
 
+        const kept = await database().runPromise(Effect.gen(selectOperationRows));
+
+        const repeated = await database().runPromise(migrate);
+
         expectAcceptedUpgrade(
+          before,
           {
             applied,
-            kept: await database().runPromise(Effect.gen(selectOperationRows)),
-            repeated: await database().runPromise(migrate),
+            kept,
+            repeated,
           },
           {
             applied: [[16, "accepted_effects"]],
@@ -1377,7 +1379,14 @@ postgresSuite(
     );
 
     /** The upgrade applies one migration once and proves no accepted answer for a stored row. */
-    function expectAcceptedUpgrade(observed: unknown, expected: unknown) {
+    function expectAcceptedUpgrade(
+      before: SqlConnection.Row | undefined,
+      observed: unknown,
+      expected: unknown,
+    ) {
+      // The control of the upgrade: the earlier schema has no such column.
+      expect(before).not.toHaveProperty("accepted_effect_id");
+
       expect(observed).toEqual(expected);
     }
 

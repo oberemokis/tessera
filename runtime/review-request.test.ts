@@ -423,7 +423,7 @@ function readAudiences({ reviews, repository, visibilityAsked }: Form) {
         ),
       );
 
-      // The words of the first loop, under the approved identifier, are the control.
+      // The words of the loop above, under the approved identifier, are the control.
       const another = recordingApi({
         ...repository,
         id: 999,

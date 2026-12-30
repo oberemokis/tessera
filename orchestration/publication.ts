@@ -765,7 +765,10 @@ function inspectPush(
     return Effect.succeed(unreadPreview(failureReason(failure)));
   }
 
-  /** Compare the address first, because Git would send the token to the approved one. */
+  /**
+   * Compare the address first, because Git would send the token to the approved one, even after the
+   * configuration has left it.
+   */
   function inspect() {
     // The configured path can move while the host confirms the destination.
     const moved = addressRefusal(publication);
@@ -1016,7 +1019,9 @@ function isFinalAnswer(answer: PushAnswer) {
  * Accept any answer except "updated" only if the branch is not at the new commit. Its words can
  * come from the host, which can apply the update and still report a refusal. They can also belong
  * to a second copy of the request, although the first one moved the branch. A tip at the new
- * commit leaves the outcome open, because it never says whose push it was.
+ * commit leaves the outcome open, because it never says whose push it was. The read asks the address
+ * of the push right after the push, even if the configuration has left it meanwhile, because only
+ * this address can confirm the answer.
  */
 const settleAnswer = Effect.fn(function* (
   staging: Staging,
@@ -1055,9 +1060,9 @@ function giveBackClaim(delivery: Delivery) {
   delivery.answer = null;
 }
 
-/** Note a route without a recorded decision, and say whether a decision enables the route now. */
+/** Note a missing decision now, and say whether the call may go on. */
 function noteRoute({ publication, delivery }: PushCall) {
-  if (hasEnabledRoute(publication)) {
+  if (!lacksDecision(publication)) {
     return true;
   }
 
@@ -1072,7 +1077,10 @@ function mayLeaveNow(call: PushCall) {
 
   delivery.refusal = addressRefusal(publication) ?? null;
 
-  return noteRoute(call) && delivery.refusal === null;
+  // Judge the decision for a moved path too, because the receipt names a missing decision first.
+  const permitted = noteRoute(call);
+
+  return permitted && delivery.refusal === null;
 }
 
 /**
@@ -1130,10 +1138,19 @@ const pushChecked = Effect.fn(function* (
   delivery.answer = yield* pushOnce(copy.staging, access, updateOf(publication.plan));
 });
 
+/**
+ * Permit the copy without a recorded decision, and keep every other refusal. This is safe, because
+ * the copy stays on this machine. The mark judges the decision, and the check of the destination
+ * after the mark is complete.
+ */
+function permitUndecidedCopy(refused: PublicationRefused): Effect.Effect<void, PublicationRefused> {
+  return refused.reason === "disabled" ? Effect.void : Effect.fail(refused);
+}
+
 /** Copy the accepted commit into a private repository that lasts until the call ends. */
 const copyForCall = Effect.fn(function* ({ publication, lifetime }: PushCall) {
   // A push that is refused for its destination needs no copy.
-  yield* requireDestination(publication);
+  yield* requireDestination(publication).pipe(Effect.catch(permitUndecidedCopy));
 
   const opened = openStaging(publication.request.project).pipe(Effect.catch(refuseFailure));
 
@@ -1267,20 +1284,22 @@ export function pushDelivery(publication: Publication, lifetime: Scope.Scope): H
   return pushAdapter(startCall(publication, lifetime));
 }
 
-/** Detect a push whose project, repository, account and server have a recorded decision. */
-function hasEnabledRoute({ plan, services }: Publication) {
+/** Detect a configured alias whose project, repository, account and server have no decision. */
+function lacksDecision({ plan, services }: Publication) {
   const { projectId, destination } = plan.intent;
 
   const { host, routes } = services;
 
   const configured = selectConfigured(host.directory, destination.alias);
 
-  // An alias that selects nothing has no origin, so no decision can be compared with it.
+  // An alias that selects nothing has no origin, so no decision can be compared with it. The checks
+  // of the destination refuse it: `confirmRepository` before the mark, `requireDestination` after
+  // the mark and `mayLeaveNow` directly before the push.
   if (Result.isFailure(configured)) {
     return false;
   }
 
-  return hasRoute(routes, projectId, destination, configured.success.instance.webOrigin);
+  return !hasRoute(routes, projectId, destination, configured.success.instance.webOrigin);
 }
 
 /** Supply the trusted services of the host operation for one call. */
@@ -1358,8 +1377,14 @@ function observeTip(publication: Publication): Effect.Effect<ObservedTip> {
 
   /** Look from an empty private repository, because a list of branches needs no commit. */
   function look(staging: Staging) {
-    /** Read the branches with the verified credential. */
-    function read(access: PushAccess) {
+    /** Read the branches with the verified credential, unless the configured path has moved. */
+    function read(access: PushAccess): Effect.Effect<ObservedTip> {
+      // The path can move while the host confirms the destination, and Git would send the token to
+      // the address that the configuration has left.
+      if (addressRefusal(publication) !== undefined) {
+        return leaveUnread();
+      }
+
       return readBranches(staging, access).pipe(Effect.map(compare), Effect.catch(leaveUnread));
     }
 

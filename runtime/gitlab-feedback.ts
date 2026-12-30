@@ -9,6 +9,7 @@ import type {
   ShownComment,
   ShownIssue,
 } from "../policies/host-feedback.ts";
+import { projectSegments } from "./gitlab-address.ts";
 import type { FeedbackProvider, FeedbackTarget } from "./host-feedback.ts";
 import {
   HostId,
@@ -19,7 +20,7 @@ import {
   type WriteObject,
   type WriteRequest,
 } from "./repository-host.ts";
-import { readReaders } from "./repository-readers.ts";
+import { readGitlabReaders } from "./repository-readers.ts";
 import { pageAddress, readEntries, requireDecoded } from "./review-request.ts";
 
 /** Mark a note on the changed files, as GitLab spells its type. */
@@ -331,11 +332,6 @@ function positionOf(note: Note): ShownComment["position"] {
   return null;
 }
 
-/** Address a project. GitLab takes the whole path as one segment with encoded slashes. */
-function projectSegments(path: readonly string[]) {
-  return ["projects", path.join("/")];
-}
-
 /** Address the issue or the merge request of a thread. */
 function subjectSegments({ path, kind, number }: Thread) {
   return [...projectSegments(path), resources[kind], String(number)];
@@ -535,8 +531,8 @@ export function gitlabFeedback(instance: RepositoryInstance): FeedbackProvider {
   }
 
   /** Read who can read the verified project. */
-  function readVisibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
-    return readReaders(api, instance, projectSegments(path), repositoryId);
+  function visibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readGitlabReaders(api, instance, path, repositoryId);
   }
 
   /** Read one issue. GitLab numbers merge requests apart, so none can answer here. */
@@ -630,7 +626,7 @@ export function gitlabFeedback(instance: RepositoryInstance): FeedbackProvider {
 
   return {
     provider: "gitlab",
-    visibility: readVisibility,
+    visibility,
     issue: readIssue,
     change: readChange,
     file: readFile,

@@ -11,14 +11,15 @@ import { jsonDigest } from "./digest.ts";
 import {
   checkThenChange,
   denyThenChange,
-  confirmAfter,
-  expectUnsentRefusal,
+  confirmThenWait,
   failedChecks,
-  revokedCheck,
+  revokingStore,
+  storeAfterMark,
   storeAfterReadChecks,
   storeCheckedBy,
   type LastCheck,
 } from "./last-check-fixture.ts";
+import { expectPublishedOnce, expectUnsentRefusal } from "./host-outcome-fixture.ts";
 import { deliverWrite, type HostWrite } from "./orchestration/host-delivery.ts";
 import {
   previewReviewRequest,
@@ -34,9 +35,12 @@ import type { HostFailure } from "./orchestration/host-operation.ts";
 import {
   approveWrite,
   callerAfter,
+  callerOnceAt,
   ownerServices,
   projectId,
   savedBinding,
+  withdrawDecision,
+  withdrawDecisionAndRead,
   type OwnerAuthority,
   type OwnerFacts,
 } from "./owner-fixture.ts";
@@ -58,6 +62,7 @@ import {
   type ReceivedRequest,
 } from "./runtime/repository-host-fixture.ts";
 import {
+  addressFlaws,
   reviewFork,
   reviewHost,
   reviewSibling,
@@ -307,6 +312,11 @@ function expectDigest(): unknown {
 /** Detect a read of the source branch of the fork. */
 function readsSourceBranch({ path }: ReceivedRequest) {
   return path.endsWith("/branches/feature");
+}
+
+/** Give the reads of the source branch that have arrived at the first server. */
+function sourceBranchReads({ servers }: World) {
+  return servers.first.requests().filter(readsSourceBranch);
 }
 
 /** Write the body as the host must hold it after an operation wrote it. */
@@ -1877,11 +1887,6 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Revoke the approval right before the store checks the marked request again. */
-  function revokingStore(authority: OwnerAuthority): ReviewServices["store"] {
-    return storeCheckedBy(revokedCheck, authority);
-  }
-
   test(
     "sends nothing when the approval is revoked and accepts a new one",
     /** A new command with a new approval publishes. */
@@ -2552,7 +2557,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     return openRequest(world);
   }
 
-  /** Open a review whose page address holds a character that reverses the text direction. */
+  /**
+   * Build an opening whose answer will show a page address with a character that reverses the text
+   * direction.
+   */
   async function openingWithReversedPage(world: World) {
     world.forge.distort({
       url: `${world.servers.first.origin}/a\u202Epage`,
@@ -3197,8 +3205,8 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Describe what happens while the access facts of the write are read. */
-  type SlowCause = (
+  /** Describe what happens at a read of access facts during a publication. */
+  type FactsStep = (
     /** Supply the facts that the step can change. */
     world: World,
     /** Supply the recorded decisions that the step can withdraw. */
@@ -3220,7 +3228,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
   }
 
   /** A change is selected by its review, so the check of the identity already reads it once. */
-  const lastReads: Readonly<Record<RefusalCase["kind"], LastRead>> = {
+  const lastReads: Readonly<Record<WriteKind, LastRead>> = {
     open: {
       matches: readsSourceBranch,
       times: 1,
@@ -3285,41 +3293,56 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     return behind.some(readsTarget);
   }
 
-  /**
-   * Run a step once, at a facts read of the target that finds these requests. As many such reads
-   * as `passes` names go by before it.
-   */
+  /** Say what had arrived at the host when a step ran. */
+  type ReachedState = {
+    /** Count the reads of the target repository behind the last read. */
+    readonly readersReads: number;
+
+    /** Count the writes. */
+    readonly writes: number;
+  };
+
+  /** Choose the facts read at which a step runs. */
+  type FactsMoment = {
+    /** Identify the last read of a branch or review before the write. */
+    readonly lastRead: LastRead;
+
+    /** Detect the requests that have to arrive behind that read. */
+    readonly arrived: Arrived;
+
+    /** Count the matching facts reads that go by before the step. */
+    readonly skippedReads: number;
+  };
+
+  /** Count the reads of the target repository among these requests. */
+  function countTargetReads(requests: readonly ReceivedRequest[]) {
+    return requests.filter(readsTarget).length;
+  }
+
+  /** Run a step once, at the facts read of the target that this moment names. */
   function stepAtFacts(
     world: World,
     authority: OwnerAuthority,
     during: Effect.Effect<void>,
-    lastRead: LastRead,
-    arrived: Arrived,
-    passes: number,
+    { lastRead, arrived, skippedReads }: FactsMoment,
   ) {
     const { caller: readerOf } = ownerServices(world.facts, authority);
 
     /** Count the matching facts reads that still go by. */
-    let remaining = passes;
+    let remaining = skippedReads;
 
-    /** Record the reads of the readers and the writes that had arrived, once the step ran. */
-    let reached: {
-      /** Count the reads of the target repository behind the last read. */
-      readonly readersReads: number;
-
-      /** Count the writes. */
-      readonly writes: number;
-    } | null = null;
-
-    /** Record what had arrived if this facts read is the awaited one. */
-    function arrivedAt({ alias }: RepositoryBinding) {
+    /**
+     * Give the state at the awaited facts read, or null at any other one. Each earlier matching
+     * read uses up one skip.
+     */
+    function matchFactsRead({ alias }: RepositoryBinding): ReachedState | null {
       const behind = behindLastRead(world.servers.first.requests(), lastRead);
 
       const isAwaited = behind !== null && arrived(behind);
 
-      const isUnreachedTarget = reached === null && alias === reviewTarget.alias;
+      const isTarget = alias === reviewTarget.alias;
 
-      const isMatching = isAwaited && isUnreachedTarget;
+      const isMatching = isAwaited && isTarget;
 
       if (!isMatching) {
         return null;
@@ -3332,38 +3355,27 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       }
 
       return {
-        readersReads: behind.filter(readsTarget).length,
+        readersReads: countTargetReads(behind),
         writes: world.forge.writes().length,
       };
     }
 
-    /** Run the step once, before the facts resolve. */
-    function holdUp(saved: RepositoryBinding): Effect.Effect<void> {
-      const found = arrivedAt(saved);
-
-      if (found === null) {
-        return Effect.void;
-      }
-
-      reached = found;
-
+    /** Supply the step of the awaited read. */
+    function runStep() {
       return during;
     }
 
+    const { caller, stateAtStep } = callerOnceAt(readerOf, matchFactsRead, runStep);
+
     /** Say whether a facts read was held up. */
     function wasReached() {
-      return reached !== null;
-    }
-
-    /** Give what had arrived when the step ran. */
-    function arrivedBefore() {
-      return reached;
+      return stateAtStep() !== null;
     }
 
     return {
-      caller: callerAfter(readerOf, holdUp),
+      caller,
       wasReached,
-      arrivedBefore,
+      arrivedBefore: stateAtStep,
     };
   }
 
@@ -3374,7 +3386,11 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     during: Effect.Effect<void>,
     lastRead: LastRead,
   ) {
-    return stepAtFacts(world, authority, during, lastRead, noMoreRequests, 0);
+    return stepAtFacts(world, authority, during, {
+      lastRead,
+      arrived: noMoreRequests,
+      skippedReads: 0,
+    });
   }
 
   /** Run a step at the facts read of the write, which follows the read of the readers. */
@@ -3383,8 +3399,13 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     authority: OwnerAuthority,
     during: Effect.Effect<void>,
   ) {
-    // The facts are asked for twice behind the readers: behind their answer, then by the write.
-    return stepAtFacts(world, authority, during, lastReads.open, readersRead, 1);
+    // The first facts read after the readers checks their answer. The second belongs to the write.
+    // A step at the first would also pass with an approval asked before the write is prepared.
+    return stepAtFacts(world, authority, during, {
+      lastRead: lastReads.open,
+      arrived: readersRead,
+      skippedReads: 1,
+    });
   }
 
   /** Lower the owner's role, so that the approval no longer covers the write. */
@@ -3397,28 +3418,18 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     );
   }
 
-  /** Withdraw every recorded decision. */
-  function withdrawDecision(_world: World, routes: ReviewRoute[]) {
-    return Effect.sync(
-      /** Empty the list of decisions. */
-      function emptyRoutes() {
-        routes.length = 0;
-      },
-    );
-  }
-
   /** Let the whole preparation limit pass on the test clock. */
   function passThirtySeconds() {
     return TestClock.adjust("30 seconds");
   }
 
-  /** Let the slow read change nothing. */
+  /** Change nothing at the step. */
   function changeNothing() {
     return Effect.void;
   }
 
   /** Publish an approved opening on a test clock, with slow access facts before its write. */
-  async function publishWithSlowFacts(during: SlowCause) {
+  async function publishWithSlowFacts(during: FactsStep) {
     const world = await openWorld();
 
     const request = openRequest(world);
@@ -3429,8 +3440,27 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const slow = stepBeforeWriteFacts(world, authority, during(world, routes));
 
+    /** Count the facts reads behind the step that no write had followed yet. */
+    let factsAfterStep = 0;
+
+    /** Count a read of any repository that follows the step while no write has arrived. */
+    function countLaterFacts() {
+      const followsStep = slow.arrivedBefore() !== null;
+
+      const precedesWrite = world.forge.writes().length === 0;
+
+      const isBetween = followsStep && precedesWrite;
+
+      if (isBetween) {
+        factsAfterStep += 1;
+      }
+
+      return Effect.void;
+    }
+
     const services = servicesFor(world, authority, {
-      caller: slow.caller,
+      // The outer count runs before the step, so the awaited read itself is not counted.
+      caller: callerAfter(slow.caller, countLaterFacts),
       routes,
     });
 
@@ -3445,13 +3475,12 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       authority,
       returned,
       arrivedBefore: slow.arrivedBefore,
+      factsAfterStep,
     };
   }
 
   /** Require that the step ran behind the read of the readers and before any write. */
-  function expectStepBeforeWrite(
-    arrived: ReturnType<Awaited<ReturnType<typeof publishWithSlowFacts>>["arrivedBefore"]>,
-  ) {
+  function expectStepBeforeWrite(arrived: ReachedState | null) {
     const readersWereRead = (arrived?.readersReads ?? 0) > 0;
 
     expectEqual(readersWereRead, true);
@@ -3502,17 +3531,14 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "publishes once when slow access facts change nothing before the write",
     /** The same delay without a cause keeps the approved write. */
     async function publishAfterSlowFacts() {
-      const { world, authority, returned, arrivedBefore } =
+      const { world, authority, returned, arrivedBefore, factsAfterStep } =
         await publishWithSlowFacts(changeNothing);
 
       expectStepBeforeWrite(arrivedBefore());
 
-      expectFields(returned, {
-        result: "published",
-        operationId: authority.grant,
-      });
+      expectEqual(factsAfterStep, 0);
 
-      expectEqual(world.forge.writes().length, 1);
+      expectPublishedOnce(world.forge.writes(), returned, authority);
     },
   );
 
@@ -3520,7 +3546,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
    * Publish an approved opening and run a step each time the host lookup asks for access facts,
    * which it first does between the reservation and the mark.
    */
-  async function publishAcrossReservation(during: SlowCause) {
+  async function publishAcrossReservation(during: FactsStep) {
     const world = await openWorld();
 
     const request = openRequest(world);
@@ -3581,31 +3607,14 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const receipts = await storedReceipts();
 
-      expectFields(published, {
-        result: "published",
-        operationId: authority.grant,
-      });
-
-      expectEqual(world.forge.writes().length, 1);
+      expectPublishedOnce(world.forge.writes(), published, authority);
 
       // Receipts are kept oldest first, so the last one of the command is the published one.
       expectEqual(receipts, [returned, published]);
     },
   );
 
-  /** Withdraw every decision and end the read access to the destination at the same moment. */
-  function withdrawDecisionAndRead({ facts }: World, routes: ReviewRoute[]) {
-    return Effect.sync(
-      /** Remove both. */
-      function removeBoth() {
-        routes.length = 0;
-
-        facts.readable.delete(reviewTarget.alias);
-      },
-    );
-  }
-
-  // The test above, with the read access kept, is the control of this one.
+  // nameDecisionWithdrawnAfterReservation, with the read access kept, is the control of this one.
   test(
     "returns no receipt when read access ends with the decision after the reservation",
     /** The stored operation is not named to a caller who may no longer read it. */
@@ -3674,23 +3683,14 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const routes = [routeTo(world)];
 
-      /** Withdraw the decision once the mark is committed. */
-      function markDispatched(...mark: Parameters<ReviewServices["store"]["markDispatched"]>) {
-        return Effect.tap(
-          hostOperationStore.markDispatched(...mark),
-          withdrawDecision(world, routes),
-        );
-      }
-
       const returned = await publish(world, request, authority, {
         routes,
-        store: {
-          ...hostOperationStore,
-          markDispatched,
-        },
+        store: storeAfterMark(withdrawDecision(world, routes)),
       });
 
       const rows = await rowsOf("tessera_host_operations");
+
+      const branchReads = sourceBranchReads(world);
 
       expectUnsentRefusal(world.forge.writes(), returned, rows, "disabled");
 
@@ -3699,7 +3699,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       });
 
       // Only a carried write needs this first read of a sender.
-      expectEqual(world.servers.first.requests().filter(readsSourceBranch), []);
+      expectEqual(branchReads, []);
     },
   );
 
@@ -3717,6 +3717,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         routes: [],
       });
 
+      const receipts = await storedReceipts();
+
+      const operations = await rowsOf("tessera_host_operations");
+
       // The exact comparison also requires that the receipt claims no stored operation.
       expectEqual(returned, {
         kind: "open",
@@ -3731,7 +3735,9 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(world.forge.writes(), []);
 
-      expectEqual((await rowsOf("tessera_host_operations")).length, 0);
+      expectEqual(operations.length, 0);
+
+      expectEqual(receipts, []);
     },
   );
 
@@ -3773,7 +3779,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "publishes once when the last check takes 29 seconds",
     /** The control of the slow check. */
     async function publishAfterSlowCheck() {
-      const { world, returned } = await publishWithLastCheck(confirmAfter("29 seconds"));
+      const { world, returned } = await publishWithLastCheck(confirmThenWait("29 seconds"));
 
       expectFields(returned, {
         result: "published",
@@ -3786,7 +3792,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
   /** Publish an approved opening and replace its decisions around the last check. */
   async function publishAcrossLastCheck(
     later: (world: World) => readonly ReviewRoute[],
-    ordered: (change: () => void) => LastCheck = checkThenChange,
+    aroundCheck: (change: () => void) => LastCheck = checkThenChange,
   ) {
     const world = await openWorld();
 
@@ -3806,7 +3812,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     }
 
     const returned = await publish(world, request, authority, {
-      store: storeCheckedBy(ordered(replaceRoutes), authority),
+      store: storeCheckedBy(aroundCheck(replaceRoutes), authority),
       routes,
     });
 
@@ -3819,12 +3825,12 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
   }
 
   /** Record no decision. */
-  function noRoute(): readonly ReviewRoute[] {
+  function noDecision(): readonly ReviewRoute[] {
     return [];
   }
 
   /** Record a decision equal to the first one. */
-  function equalRoute(world: World): readonly ReviewRoute[] {
+  function equalDecision(world: World): readonly ReviewRoute[] {
     return [routeTo(world)];
   }
 
@@ -3832,7 +3838,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "names a decision withdrawn after the last check passed as disabled and sends nothing",
     /** The decisions are read again before the write leaves. */
     async function refuseRouteWithdrawnAfterLastCheck() {
-      const { world, returned, lastChecks } = await publishAcrossLastCheck(noRoute);
+      const { world, returned, lastChecks } = await publishAcrossLastCheck(noDecision);
 
       const rows = await rowsOf("tessera_host_operations");
 
@@ -3850,7 +3856,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "names a denied last check and not a decision that is withdrawn right after it",
     /** The check already gave the reason, so the decisions are not read again. */
     async function nameDenialBeforeDecision() {
-      const { world, returned, lastChecks } = await publishAcrossLastCheck(noRoute, denyThenChange);
+      const { world, returned, lastChecks } = await publishAcrossLastCheck(
+        noDecision,
+        denyThenChange,
+      );
 
       const rows = await rowsOf("tessera_host_operations");
 
@@ -3860,21 +3869,17 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  // The test of the withdrawn decision, at the same moment, is the control of this one.
+  // refuseRouteWithdrawnAfterLastCheck, at the same moment, is the control of this one.
   test(
     "publishes once when an equal decision is recorded after the last check passed",
     /** An equal decision changes nothing about the write. */
     async function publishUnderEqualRoute() {
-      const { world, authority, returned, lastChecks } = await publishAcrossLastCheck(equalRoute);
+      const { world, authority, returned, lastChecks } =
+        await publishAcrossLastCheck(equalDecision);
 
       expectEqual(lastChecks, 1);
 
-      expectFields(returned, {
-        result: "published",
-        operationId: authority.grant,
-      });
-
-      expectEqual(world.forge.writes().length, 1);
+      expectPublishedOnce(world.forge.writes(), returned, authority);
     },
   );
 
@@ -4151,21 +4156,21 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const authority = await approve(request);
 
-    const slow = stepBeforeReaders(world, authority, during(world), lastReads[kind]);
+    const timed = stepBeforeReaders(world, authority, during(world), lastReads[kind]);
 
     const returned = await publish(world, request, authority, {
-      caller: slow.caller,
+      caller: timed.caller,
     });
 
     return {
       world,
       authority,
       returned,
-      wasReached: slow.wasReached,
+      wasReached: timed.wasReached,
     };
   }
 
-  // The test below, with the same step and no change, is the control of this one.
+  // publishUnchangedAudience, with the same step and no change, is the control of this one.
   test.each(audienceCases)(
     "sends no $kind on $form when the target turns public after the last read",
     /** The readers of the target are read after its branches and reviews. */
@@ -4198,7 +4203,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     );
   }
 
-  // The test below, with the same step and no change, is the control of this one as well.
+  // publishUnchangedAudience, with the same step and no change, is the control of this one as well.
   test.each(audienceCases)(
     "writes nothing for a $kind on $form when another repository takes the path after the last read",
     /** The report of the readers has to name the approved repository. */
@@ -4221,23 +4226,34 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Detect a request that changes something at the host. */
+  function changesHost({ method }: ReceivedRequest) {
+    return method !== "GET";
+  }
+
+  /** Give the request that arrived directly before the first write, as a list of at most one. */
+  function requestBeforeWrite(requests: readonly ReceivedRequest[]) {
+    const firstWrite = requests.findIndex(changesHost);
+
+    return requests.slice(firstWrite - 1, firstWrite);
+  }
+
   test.each(audienceCases)(
     "publishes a $kind on $form once when the readers stay after the last read",
-    /** The same step runs at the same moment. */
+    /** The same step runs at the same moment. The readers are the last read before the write. */
     async function publishUnchangedAudience(audienceCase) {
       const { world, authority, returned, wasReached } = await publishAcrossLastRead(
         audienceCase,
         changeNothing,
       );
 
+      const lastRequest = requestBeforeWrite(world.servers.first.requests());
+
       expectEqual(wasReached(), true);
 
-      expectFields(returned, {
-        result: "published",
-        operationId: authority.grant,
-      });
+      expectPublishedOnce(world.forge.writes(), returned, authority);
 
-      expectEqual(world.forge.writes().length, 1);
+      expectEqual(lastRequest.map(readsTarget), [true]);
     },
   );
 
@@ -4308,26 +4324,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Name page addresses that an approver does not see completely. */
-  const unclearPages = [
-    {
-      flaw: "a line break",
-      page: "a\npage",
-    },
-    {
-      flaw: "a space",
-      page: "a page",
-    },
-    {
-      flaw: "a zero-width space",
-      page: "a\u200Bpage",
-    },
-  ] as const;
-
-  test.each(unclearPages)(
-    "previews no review to change whose page address has $flaw",
+  test.each(addressFlaws)(
+    "previews no selected review whose page address has $flaw",
     /** The same review at a plain address is the control. */
-    async function omitChangedPage({ page }) {
+    async function omitChangedPage({ inserted }) {
       const world = await openWorld();
 
       const { origin } = world.servers.first;
@@ -4335,7 +4335,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       const number = seedReview(world);
 
       world.forge.change(number, {
-        url: `${origin}/${page}`,
+        url: `${origin}/a${inserted}page`,
       });
 
       const request = await updateRequest(world, {
@@ -4368,16 +4368,16 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  test.each(unclearPages)(
+  test.each(addressFlaws)(
     "previews no review whose page address has $flaw",
     /** The same review at a plain address is the control. */
-    async function omitPage({ page }) {
+    async function omitPage({ inserted }) {
       const world = await openWorld();
 
       const { origin } = world.servers.first;
 
       const number = world.forge.open({
-        url: `${origin}/${page}`,
+        url: `${origin}/a${inserted}page`,
       });
 
       const request = openRequest(world);

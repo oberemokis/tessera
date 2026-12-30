@@ -223,25 +223,8 @@ async function holdUnapprovedWrite() {
 
 test("sends nothing when the approval no longer covers the write", holdUnapprovedWrite);
 
-/**
- * Require a refused call that never asks for the approval. The questions are those of the sound
- * call and of the refused one.
- */
-function expectRefusalWithoutQuestion(
-  refused: Sent,
-  refusal: AccessDenied,
-  questions: readonly number[],
-  progress: WriteProgress,
-) {
-  expect(refused).toEqual(Result.fail(refusal));
-
-  expect(questions).toEqual([1, 0]);
-
-  expect(progress.answer).toBeNull();
-}
-
-/** A destination can refuse the write by itself, before anyone needs to ask for the approval. */
-async function spareApprovalQuestion() {
+/** Send to a sound destination and to one that refuses first, and receive what both calls left. */
+async function sendToSoundAndRefusing() {
   const refusal = new AccessDenied({
     reason: "grant",
   });
@@ -272,11 +255,42 @@ async function spareApprovalQuestion() {
 
   const refused = await sendTo(refusing, unneeded.mayStillSend, progress);
 
-  expect(Result.isSuccess(sent)).toBe(true);
-
   const questions = [sound.asked.length, unneeded.asked.length];
 
-  expectRefusalWithoutQuestion(refused, refusal, questions, progress);
+  return {
+    sent,
+    refused,
+    refusal,
+    questions,
+    progress,
+  };
+}
+
+/**
+ * Require a sound call that succeeds and a refused call that never asks for the approval. The
+ * questions are those of the sound call and of the refused one.
+ */
+function expectRefusalWithoutQuestion({
+  sent,
+  refused,
+  refusal,
+  questions,
+  progress,
+}: Awaited<ReturnType<typeof sendToSoundAndRefusing>>) {
+  expect(Result.isSuccess(sent)).toBe(true);
+
+  expect(refused).toEqual(Result.fail(refusal));
+
+  expect(questions).toEqual([1, 0]);
+
+  expect(progress.answer).toBeNull();
+}
+
+/** A destination can refuse the write by itself, before anyone needs to ask for the approval. */
+async function spareApprovalQuestion() {
+  const observed = await sendToSoundAndRefusing();
+
+  expectRefusalWithoutQuestion(observed);
 }
 
 test("asks for no approval when the destination refuses the write first", spareApprovalQuestion);
@@ -289,7 +303,9 @@ function expectOneSendAfterRefusal(
   writes: readonly WriteRequest[],
   progress: WriteProgress,
 ) {
-  expect([Result.isFailure(refused), Result.isSuccess(sent)]).toEqual([true, true]);
+  expect(Result.isFailure(refused)).toBe(true);
+
+  expect(Result.isSuccess(sent)).toBe(true);
 
   expect(kept).toBeNull();
 
@@ -333,7 +349,9 @@ function expectOnlyFirstSent(
 ) {
   expect(writes).toEqual([request]);
 
-  expect([Result.isSuccess(first), Result.isFailure(second)]).toEqual([true, true]);
+  expect(Result.isSuccess(first)).toBe(true);
+
+  expect(Result.isFailure(second)).toBe(true);
 
   expect(asked).toEqual([]);
 

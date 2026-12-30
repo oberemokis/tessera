@@ -4044,7 +4044,7 @@ it.live(
 
         servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
 
-        const withheld = Effect.fail(
+        const denied = Effect.fail(
           new AccessDenied({
             reason: "grant",
           }),
@@ -4055,7 +4055,7 @@ it.live(
           return Effect.gen(
             /** Keep the outcome of each write and the requests between them. */
             function* writeTwice() {
-              const first = yield* Effect.result(api.write(sampleWrite, withheld));
+              const first = yield* Effect.result(api.write(sampleWrite, denied));
 
               const sentByFirst = writesAt(servers.first).length;
 
@@ -4093,7 +4093,7 @@ it.live(
   "send nothing when the transport turns unsafe during the confirmation",
   onServers(
     Effect.fn(
-      /** The quiet confirmation writes, and a proxy that appears during one stops the write. */
+      /** With an unopposed confirmation the write is sent. A proxy during one stops it. */
       function* weakenDuringConfirmation(servers) {
         const environment: Record<string, string> = {};
 

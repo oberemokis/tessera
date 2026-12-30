@@ -6,6 +6,7 @@ import { sha256 } from "./digest.ts";
 import {
   checkThenChange,
   expectCheckedLast,
+  storeAfterMark,
   storeCheckedBy,
   watchLastCheck,
 } from "./last-check-fixture.ts";
@@ -92,6 +93,9 @@ type World = {
   /** Hold the terms that the current facts must match. */
   scope: Authority["scope"] | null;
 };
+
+/** Receive the recorded decisions of one merge. */
+type Decisions = ReturnType<World["merge"]["adoption"]>[];
 
 const actorId = "ACTOR-owner";
 
@@ -556,6 +560,23 @@ function unsent(reason: string) {
 /** Keep the host as it was approved. */
 function keep() {}
 
+/** Describe the receipt of a stored merge that a withdrawn decision stopped. */
+const refusedAsStored = {
+  result: "refused",
+  reason: "notAdopted",
+  operationId: null,
+  stored: true,
+};
+
+/** Read the state of every stored operation. */
+function* readStates() {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* sql`SELECT state FROM tessera_host_operations`;
+}
+
+const storedStates = Effect.gen(readStates);
+
 postgresSuite(
   "merge of an approved change",
   /** Run every scenario against a fresh database and a fresh host. */
@@ -788,7 +809,7 @@ postgresSuite(
     );
 
     /** Identify the caller and withdraw every decision before its facts resolve. */
-    function withdrawingCaller(decisions: ReturnType<World["merge"]["adoption"]>[]) {
+    function withdrawingCaller(decisions: Decisions) {
       /** Remove every decision. */
       function removeDecisions() {
         decisions.length = 0;
@@ -820,9 +841,7 @@ postgresSuite(
 
       const writes = world.merge.forge.merges().length;
 
-      const sql = yield* SqlClient.SqlClient;
-
-      const rows = yield* sql`SELECT state FROM tessera_host_operations`;
+      const rows = yield* storedStates;
 
       const restored = yield* mergeChange(request, authority, servicesFor(world));
 
@@ -838,13 +857,8 @@ postgresSuite(
     function expectStoredThenMerged(
       observed: Effect.Success<ReturnType<typeof mergeAcrossWithdrawal>>,
     ) {
-      // The merge names a disabled write `notAdopted`, as in the test above.
-      expect(observed.withdrawn).toMatchObject({
-        result: "refused",
-        reason: "notAdopted",
-        operationId: null,
-        stored: true,
-      });
+      // The merge names a disabled write `notAdopted`, as `refuseUnadopted` shows.
+      expect(observed.withdrawn).toMatchObject(refusedAsStored);
 
       expect(observed.writes).toBe(0);
 
@@ -878,41 +892,24 @@ postgresSuite(
         decisions.length = 0;
       }
 
-      /** Withdraw the decision once the mark is committed. */
-      function markDispatched(...mark: Parameters<MergeServices["store"]["markDispatched"]>) {
-        return Effect.tap(hostOperationStore.markDispatched(...mark), Effect.sync(removeDecisions));
-      }
+      const services = servicesFor(world, {
+        adoptions: decisions,
+        store: storeAfterMark(Effect.sync(removeDecisions)),
+      });
 
-      const receipt = yield* mergeChange(
-        request,
-        authority,
-        servicesFor(world, {
-          adoptions: decisions,
-          store: {
-            ...hostOperationStore,
-            markDispatched,
-          },
-        }),
-      );
-
-      const sql = yield* SqlClient.SqlClient;
+      const receipt = yield* mergeChange(request, authority, services);
 
       return {
         receipt,
         writes: world.merge.forge.merges().length,
-        rows: yield* sql`SELECT state FROM tessera_host_operations`,
+        rows: yield* storedStates,
       };
     });
 
-    /** Require a refusal of a stored operation that nothing sent and that is absent. */
-    function expectStoredAndUnsent(observed: Effect.Success<ReturnType<typeof mergeAcrossMark>>) {
+    /** Require a refusal of a stored operation that nothing sent after its mark. */
+    function expectUnsentAfterMark(observed: Effect.Success<ReturnType<typeof mergeAcrossMark>>) {
       expect(observed).toMatchObject({
-        receipt: {
-          result: "refused",
-          reason: "notAdopted",
-          operationId: null,
-          stored: true,
-        },
+        receipt: refusedAsStored,
         writes: 0,
         rows: [
           {
@@ -928,15 +925,12 @@ postgresSuite(
       async function nameDecisionWithdrawnAfterMark() {
         const observed = await inWorld(mergeAcrossMark);
 
-        expectStoredAndUnsent(observed);
+        expectUnsentAfterMark(observed);
       },
     );
 
-    /** Receive the recorded decisions of one merge. */
-    type Decisions = ReturnType<World["merge"]["adoption"]>[];
-
     /** Merge and replace the recorded decisions right after the last check passed. */
-    function mergeAcrossLastCheck(later: (world: World) => Decisions) {
+    function mergeAcrossLastCheck(laterDecisions: (world: World) => Decisions) {
       return inWorld(
         Effect.fn(
           /** Merge once with decisions that change behind the last check. */
@@ -951,7 +945,7 @@ postgresSuite(
             function replaceDecisions() {
               passedChecks += 1;
 
-              decisions.splice(0, decisions.length, ...later(world));
+              decisions.splice(0, decisions.length, ...laterDecisions(world));
             }
 
             const services = servicesFor(world, {
@@ -961,13 +955,11 @@ postgresSuite(
 
             const receipt = yield* mergeChange(request, authority, services);
 
-            const sql = yield* SqlClient.SqlClient;
-
             return {
               passedChecks,
               receipt,
               outcome: outcomeOf(world, receipt),
-              rows: yield* sql`SELECT state FROM tessera_host_operations`,
+              rows: yield* storedStates,
             };
           },
         ),
@@ -985,15 +977,12 @@ postgresSuite(
     }
 
     /** Require one passed check, nothing sent and a stored operation that is absent. */
-    function expectUnsentAsStored(observed: Awaited<ReturnType<typeof mergeAcrossLastCheck>>) {
+    function expectUnsentAfterPassedCheck(
+      observed: Awaited<ReturnType<typeof mergeAcrossLastCheck>>,
+    ) {
       expect(observed).toMatchObject({
         passedChecks: 1,
-        receipt: {
-          result: "refused",
-          reason: "notAdopted",
-          operationId: null,
-          stored: true,
-        },
+        receipt: refusedAsStored,
         outcome: unsent("notAdopted"),
         rows: [
           {
@@ -1017,11 +1006,12 @@ postgresSuite(
       async function refuseDecisionWithdrawnAfterLastCheck() {
         const observed = await mergeAcrossLastCheck(noDecision);
 
-        expectUnsentAsStored(observed);
+        expectUnsentAfterPassedCheck(observed);
       },
     );
 
-    // The test above, with a decision at the same moment, is the control of this one.
+    // `refuseDecisionWithdrawnAfterLastCheck` withdraws the decision at the same moment, so it is
+    // the control of this test.
     test(
       "merges once when an equal decision is recorded after the last check passed",
       /** An equal decision changes nothing about the merge. */
@@ -1032,41 +1022,44 @@ postgresSuite(
       },
     );
 
+    /** Merge once under a watched last check. */
+    const mergeWatched = Effect.fn(function* (world: World) {
+      const { request, authority } = yield* approved(world);
+
+      /** Count the merges that have arrived. */
+      function countWrites() {
+        return world.merge.forge.merges().length;
+      }
+
+      const watched = watchLastCheck(caller, authority, countWrites);
+
+      const services = servicesFor(world, {
+        store: watched.store,
+        caller: watched.caller,
+      });
+
+      const receipt = yield* mergeChange(request, authority, services);
+
+      return {
+        outcome: outcomeOf(world, receipt),
+        seen: watched.seen(),
+      };
+    });
+
+    /** Require one published merge whose approval was asked behind the last access facts. */
+    function expectMergeCheckedLast(observed: Effect.Success<ReturnType<typeof mergeWatched>>) {
+      expect(observed.outcome).toStrictEqual(publishedOnce);
+
+      expectCheckedLast(observed.seen);
+    }
+
     test(
       "asks for the approval of a merge behind the last access facts",
       /** A check that runs before the request that writes has a read of the facts behind it. */
       async function checkMergeLast() {
-        const observed = await inWorld(
-          Effect.fn(
-            /** Merge once under a watched last check. */
-            function* mergeOnce(world: World) {
-              const { request, authority } = yield* approved(world);
+        const observed = await inWorld(mergeWatched);
 
-              /** Count the merges that have arrived. */
-              function countWrites() {
-                return world.merge.forge.merges().length;
-              }
-
-              const watched = watchLastCheck(caller, authority, countWrites);
-
-              const services = servicesFor(world, {
-                store: watched.store,
-                caller: watched.caller,
-              });
-
-              const receipt = yield* mergeChange(request, authority, services);
-
-              return {
-                outcome: outcomeOf(world, receipt),
-                seen: watched.seen(),
-              };
-            },
-          ),
-        );
-
-        expect(observed.outcome).toStrictEqual(publishedOnce);
-
-        expectCheckedLast(observed.seen);
+        expectMergeCheckedLast(observed);
       },
     );
 

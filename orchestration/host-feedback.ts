@@ -29,6 +29,7 @@ import {
   type SelectedChange,
   type ShownComment,
 } from "../policies/host-feedback.ts";
+import { audienceRefusal } from "../policies/readers.ts";
 import { markBody, markerOf, splitMarker } from "../policies/review-request.ts";
 import { hidesCharacters, isVisibleAddress } from "../policies/visible-text.ts";
 import {
@@ -873,16 +874,20 @@ const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact:
 
   const checked = yield* inspectTarget(routed, contact);
 
-  // The readers come last, because the text is approved for them alone and leaves right after them.
+  // The text is approved for these readers alone, so they are the last read of the host before the
+  // write. Only the last check of the approval lies between them, which has to end within 30 seconds
+  // of the start of the mark.
   const visibility = yield* provider.visibility(api, path, request.destination.repositoryId);
 
-  if (visibility !== request.visibility) {
+  const refusal = audienceRefusal(request.visibility, visibility);
+
+  if (refusal !== undefined) {
     // Nobody can approve the text for other readers. The preview therefore shows only this reason,
     // without the page and without what the check of the target found.
     const exposed: Inspection = {
       visibility,
       url: null,
-      place: Result.fail("audience"),
+      place: Result.fail(refusal),
     };
 
     return exposed;

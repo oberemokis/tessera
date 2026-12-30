@@ -120,6 +120,11 @@ const digest = "0123456789abcdef".repeat(4);
  */
 const longTextLength = 31_000;
 
+/** Repeat one part as often as it fits into the long text length. */
+function longRun(part: string) {
+  return part.repeat(Math.floor(longTextLength / part.length));
+}
+
 /** Join the lines of one text. */
 function textOf(...lines: readonly string[]) {
   return lines.join("\n");
@@ -307,15 +312,15 @@ describe(
     );
 
     test.each<[string, string]>([
-      ["volume names", "/Volumes/a "],
-      ["mount names behind colons", ":/mnt/a "],
-      ["one name of many words", "/run/media/a b c d e f "],
+      ["volume names", `see ${longRun("/Volumes/a ")}`],
+      ["mount names behind colons", `see ${longRun(":/mnt/a ")}`],
+      ["one name of many words", `see ${longRun("/run/media/a b c d e f ")}`],
+      ["letters behind one place of volumes", `see /Volumes/${longRun("x")}`],
+      ["words behind one place of volumes", `see /Volumes/${longRun("word ")}`],
     ])(
       "judges a long text of %s without backtracking",
-      /** A search that is not linear exceeds the time limit of the case. */
-      function judgeLongText(_name, part) {
-        const text = `see ${part.repeat(Math.floor(longTextLength / part.length))}`;
-
+      /** A search that backtracks heavily exceeds the time limit of the case. */
+      function judgeLongText(_name, text) {
         const refusal = textRefusal(text);
 
         expectValue(refusal, undefined);

@@ -13,6 +13,7 @@ import {
 } from "./core/host-operation.ts";
 import type { RepositoryBinding } from "./core/repository.ts";
 import { sha256 } from "./digest.ts";
+import { storeAfterMark } from "./last-check-fixture.ts";
 import {
   controlledHost,
   type ControlledHostOptions,
@@ -32,7 +33,6 @@ import {
   type HostOutcome,
   type HostReply,
   type HostServices,
-  type HostStore,
   type KeepAccepted,
 } from "./orchestration/host-operation.ts";
 import { AccessDenied } from "./policies/access.ts";
@@ -753,19 +753,6 @@ function refusingListed(
   }
 
   return confirm;
-}
-
-/** Run a step after the real mark is committed and before its request leaves. */
-function markingThen(after: Effect.Effect<void>): HostStore {
-  /** Mark in the real store, then run the step. */
-  function markDispatched(...mark: Parameters<HostStore["markDispatched"]>) {
-    return Effect.tap(hostOperationStore.markDispatched(...mark), after);
-  }
-
-  return {
-    ...hostOperationStore,
-    markDispatched,
-  };
 }
 
 /** Leave every observation without an answer. */
@@ -2920,7 +2907,7 @@ function verifyWritePreparation({ approve, run, reconcile, runOn, operations }: 
       const services = servicesFor(scene, command, {
         adapter: preparingWith(recordingCalls(scene.host.comments, log), preparationIn(log)),
         confirm: recordingConfirmations(log),
-        store: markingThen(Effect.sync(noteMark)),
+        store: storeAfterMark(Effect.sync(noteMark)),
       });
 
       const observed = await run(command, services);
@@ -3087,7 +3074,7 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       const pause = await Effect.runPromise(Effect.gen(buildPause));
 
       const pausing = servicesFor(scene, command, {
-        store: markingThen(pause.wait),
+        store: storeAfterMark(pause.wait),
       });
 
       const sender = run(command, pausing);
@@ -3148,7 +3135,7 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       const pause = await Effect.runPromise(Effect.gen(buildPause));
 
       const pausing = servicesFor(scene, command, {
-        store: markingThen(pause.wait),
+        store: storeAfterMark(pause.wait),
       });
 
       const sender = runOn(frozen, command, pausing);
@@ -3237,7 +3224,7 @@ function verifyPausedSenders({ approve, run, reconcile, runOn, operations, elaps
       }
 
       const delayed = servicesFor(scene, command, {
-        store: markingThen(Effect.sync(passDelay)),
+        store: storeAfterMark(Effect.sync(passDelay)),
         noteUnconfirmed: Effect.sync(countNote),
       });
 

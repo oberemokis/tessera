@@ -1,17 +1,16 @@
-import { Effect, Option, Predicate, Result, Schema as S } from "effect";
+import { Effect, Option, Predicate, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
 import { jsonDigest } from "../digest.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { EnforcedCheck, MergeMethod, TargetRules } from "../policies/change-merge.ts";
 import type { MergeCommit, MergeProvider, MergeState, MergeTerms } from "./change-merge.ts";
-import { repositorySegments } from "./github-address.ts";
+import { repositorySegments, requireRepository } from "./github-address.ts";
 import {
   HostId,
   readReport,
   repositoryFailure,
   type ReadRefusal,
   type RepositoryApi,
-  type RepositoryFailure,
   type WriteRequest,
 } from "./repository-host.ts";
 import { readEntries, requireDecoded } from "./review-request.ts";
@@ -551,12 +550,6 @@ export function githubMerge(instance: RepositoryInstance): MergeProvider {
     return decoding.pipe(Effect.mapError(invalidReport));
   }
 
-  /** Refuse a path that is not an owner and a name. */
-  function requireRepository(path: readonly string[]): Result.Result<void, RepositoryFailure> {
-    // A further segment would address another resource of the API.
-    return path.length === 2 ? Result.succeed(undefined) : Result.fail(invalidReport());
-  }
-
   /** Read every page of the active rules of a branch and decode the known types. */
   const readBranchRules = Effect.fn(function* (
     api: RepositoryApi,
@@ -614,7 +607,7 @@ export function githubMerge(instance: RepositoryInstance): MergeProvider {
 
   /** Read the active rules of a branch, then the rulesets that they come from. */
   const rules = Effect.fn(function* (api: RepositoryApi, path: readonly string[], branch: string) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const found = yield* readBranchRules(api, path, branch);
 
@@ -637,7 +630,7 @@ export function githubMerge(instance: RepositoryInstance): MergeProvider {
 
   /** Read a pull request and then its target. An answer that shows another one is refused. */
   const state = Effect.fn(function* (api: RepositoryApi, path: readonly string[], change: string) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const pull = yield* readReport(api, instance, pullSegments(path, change), decodePull);
 
@@ -660,7 +653,7 @@ export function githubMerge(instance: RepositoryInstance): MergeProvider {
     head: string,
     tip: string,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const segments = [...repositorySegments(path), "compare", `${tip}...${head}`];
 
@@ -675,7 +668,7 @@ export function githubMerge(instance: RepositoryInstance): MergeProvider {
     path: readonly string[],
     sha: string,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const segments = [...repositorySegments(path), "git", "commits", sha];
 

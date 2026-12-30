@@ -107,6 +107,11 @@ function carriedAsJson(receipt: typeof CiReceipt.Type) {
   return S.decodeUnknownSync(CiReceipt)(JSON.parse(JSON.stringify(encoded)));
 }
 
+/** Require every field of the sent receipt, among them the note of the stored operation. */
+function expectStoredNoteKept(carried: typeof CiReceipt.Type, sent: typeof CiReceipt.Type) {
+  expect(carried).toStrictEqual(sent);
+}
+
 test(
   "keeps the note of a stored operation when a receipt travels as JSON",
   /** A client learns from the receipt that the operation is stored. */
@@ -122,7 +127,7 @@ test(
 
     const carried = carriedAsJson(receipt);
 
-    expect(carried).toStrictEqual(receipt);
+    expectStoredNoteKept(carried, receipt);
   },
 );
 

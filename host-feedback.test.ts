@@ -12,10 +12,11 @@ import {
   type FeedbackServices,
   type IssueUpdate,
 } from "./orchestration/host-feedback.ts";
+import { expectPublishedOnce, expectUnsentRefusal } from "./host-outcome-fixture.ts";
 import {
   checkThenChange,
   expectCheckedLast,
-  revokedCheck,
+  revokingStore,
   storeAfterReadChecks,
   storeCheckedBy,
   watchLastCheck,
@@ -23,9 +24,12 @@ import {
 import {
   approveWrite,
   callerAfter,
+  callerOnceAt,
   ownerServices,
   projectId,
   savedBinding,
+  withdrawDecision,
+  withdrawDecisionAndRead,
   type OwnerAuthority,
   type OwnerFacts,
 } from "./owner-fixture.ts";
@@ -40,8 +44,19 @@ import {
   feedbackRevision,
   unshownPath,
 } from "./runtime/host-feedback-fixture.ts";
-import { firstSite, repositoryServers, syntheticToken } from "./runtime/repository-host-fixture.ts";
-import { reviewTarget, type HostForm, type WriteMode } from "./runtime/review-request-fixture.ts";
+import {
+  firstSite,
+  repositoryServers,
+  routes as hostRoutes,
+  syntheticToken,
+  type ReceivedRequest,
+} from "./runtime/repository-host-fixture.ts";
+import {
+  addressFlaws,
+  reviewTarget,
+  type HostForm,
+  type WriteMode,
+} from "./runtime/review-request-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { readFeedbackReceipts, recordFeedback } from "./state/postgres-feedback.ts";
@@ -221,11 +236,6 @@ function sourceOf(captured: Captured | null): Partial<FeedbackServices> {
   return {
     source,
   };
-}
-
-/** Revoke the approval right before the store checks the marked request again. */
-function revokingStore(authority: OwnerAuthority): FeedbackServices["store"] {
-  return storeCheckedBy(revokedCheck, authority);
 }
 
 /** Receive the database of the suite. */
@@ -1632,6 +1642,10 @@ postgresSuite(
         kind: "change.finding",
         build: changeFinding,
       },
+      {
+        kind: "change.comment",
+        build: changeComment,
+      },
     ];
 
     test.each(atBothHosts(lateLosses))(
@@ -1723,32 +1737,22 @@ postgresSuite(
       async function refuseDecisionWithdrawnAfterLastCheck({ form }) {
         const { world, returned, passedChecks } = await publishAcrossLastCheck(form, noDecision);
 
-        const stored = await storedOutcomes(database);
+        const outcomes = await storedOutcomes(database);
+
+        const receipt = Result.getOrThrow(returned);
 
         expectEqual(passedChecks, 1);
 
-        expectEqual(world.forge.writes(), []);
+        expectUnsentRefusal(world.forge.writes(), receipt, outcomes.states, "disabled");
 
-        expectFields(returned, {
-          success: {
-            result: "refused",
-            reason: "disabled",
-            operationId: null,
-            stored: true,
-          },
-        });
-
-        expectFields(stored, {
-          states: [
-            {
-              state: "absent",
-            },
-          ],
+        expectFields(receipt, {
+          stored: true,
         });
       },
     );
 
-    // The test above, with a decision at the same moment, is the control of this one.
+    // refuseDecisionWithdrawnAfterLastCheck, with a decision at the same moment, is the control
+    // of this one.
     test.each(forms)(
       "publishes one comment when an equal decision is recorded after the last check at $form",
       /** An equal decision changes nothing about the write. */
@@ -1758,16 +1762,11 @@ postgresSuite(
           equalDecision,
         );
 
+        const receipt = Result.getOrThrow(returned);
+
         expectEqual(passedChecks, 1);
 
-        expectFields(returned, {
-          success: {
-            result: "published",
-            operationId: authority.grant,
-          },
-        });
-
-        expectEqual(world.forge.writes().length, 1);
+        expectPublishedOnce(world.forge.writes(), receipt, authority);
       },
     );
 
@@ -1811,6 +1810,7 @@ postgresSuite(
     const lastTargetReads: Partial<Record<Publication["kind"], RegExp>> = {
       "issue.update": new RegExp(`/issues/${feedbackIssue.number}$`, "u"),
       "change.finding": new RegExp(`/(?:pulls|merge_requests)/${feedbackChange.number}$`, "u"),
+      "change.comment": new RegExp(`/(?:pulls|merge_requests)/${feedbackChange.number}$`, "u"),
     };
 
     /** Publish an approved text and run a step after the last read of its issue or change. */
@@ -1826,33 +1826,30 @@ postgresSuite(
 
       const { caller: readerOf } = ownerServices(world.facts, authority);
 
-      let reached = false;
-
-      /** Run the step once, at the facts read of the request that follows that read. */
-      function runAfterRead() {
+      /** Give the last request of the server if it is the awaited read, or null. */
+      function matchTargetRead() {
         const last = world.servers.first.requests().at(-1);
 
         const wasRead = lastTargetReads[kind]?.test(last?.path ?? "") ?? false;
 
-        const isDue = !reached && wasRead;
+        return wasRead ? (last ?? null) : null;
+      }
 
-        if (!isDue) {
-          return Effect.void;
-        }
-
-        reached = true;
-
+      /** Build the step at the time of the awaited read. */
+      function runStep() {
         return during(world);
       }
 
+      const { caller, stateAtStep } = callerOnceAt(readerOf, matchTargetRead, runStep);
+
       // The facts of the repository wait until the step ran.
       const returned = await publish(database, world, request, authority, {
-        caller: callerAfter(readerOf, runAfterRead),
+        caller,
       });
 
       /** Say whether the step ran. */
       function wasReached() {
-        return reached;
+        return stateAtStep() !== null;
       }
 
       return {
@@ -1873,8 +1870,8 @@ postgresSuite(
       );
     }
 
-    /** Leave the repository as it is. */
-    function keepReaders() {
+    /** Change nothing at the step. */
+    function changeNothing() {
       return Effect.void;
     }
 
@@ -1888,7 +1885,7 @@ postgresSuite(
       );
     }
 
-    // The test with the unchanged readers, which runs a step at the same moment, is the control.
+    // publishUnchangedAudience, which runs a step at the same moment, is the control of this one.
     test.each(atBothHosts(lateLosses))(
       "writes no $kind at $form when another repository takes the path after the last read",
       /** The last read of the readers names the repository that was approved. */
@@ -1898,31 +1895,17 @@ postgresSuite(
           replaceRepository,
         );
 
-        const stored = await storedOutcomes(database);
+        const outcomes = await storedOutcomes(database);
+
+        const receipt = Result.getOrThrow(returned);
 
         expectEqual(wasReached(), true);
 
-        expectEqual(world.forge.writes(), []);
-
-        expectFields(returned, {
-          success: {
-            result: "refused",
-            reason: "unreachable",
-            operationId: null,
-          },
-        });
-
-        expectFields(stored, {
-          states: [
-            {
-              state: "absent",
-            },
-          ],
-        });
+        expectUnsentRefusal(world.forge.writes(), receipt, outcomes.states, "unreachable");
       },
     );
 
-    // The test below, with the same step and no change, is the control of this one.
+    // publishUnchangedAudience, with the same step and no change, is the control of this one.
     test.each(atBothHosts(lateLosses))(
       "writes no $kind at $form when the repository turns public after its last read",
       /** The readers of the repository are read after the issue or the change. */
@@ -1932,50 +1915,59 @@ postgresSuite(
           becomePublic,
         );
 
-        const stored = await storedOutcomes(database);
+        const outcomes = await storedOutcomes(database);
+
+        const receipt = Result.getOrThrow(returned);
 
         expectEqual(wasReached(), true);
 
-        expectEqual(world.forge.writes(), []);
+        expectUnsentRefusal(world.forge.writes(), receipt, outcomes.states, "audience");
 
-        expectFields(returned, {
-          success: {
-            result: "refused",
-            reason: "audience",
-            operationId: null,
-            effect: null,
-          },
-        });
-
-        expectFields(stored, {
-          states: [
-            {
-              state: "absent",
-            },
-          ],
+        expectFields(receipt, {
+          effect: null,
         });
       },
     );
 
+    /** Detect a read of the target repository itself, which also reports its readers. */
+    function readsRepository({ path }: ReceivedRequest) {
+      const inGithubForm = path.endsWith(hostRoutes.github.repository(reviewTarget.path));
+
+      const inGitlabForm = path.endsWith(hostRoutes.gitlab.repository(reviewTarget.path));
+
+      return inGithubForm || inGitlabForm;
+    }
+
+    /** Detect a request that changes something at the host. */
+    function changesHost({ method }: ReceivedRequest) {
+      return method !== "GET";
+    }
+
+    /** Give the request that arrived directly before the first write, as a list of at most one. */
+    function requestBeforeWrite(requests: readonly ReceivedRequest[]) {
+      const firstWrite = requests.findIndex(changesHost);
+
+      return requests.slice(firstWrite - 1, firstWrite);
+    }
+
     test.each(atBothHosts(lateLosses))(
       "writes one $kind at $form when the readers stay after its last read",
-      /** The same step runs at the same moment. */
+      /** The same step runs at the same moment. The readers are the last read before the write. */
       async function publishUnchangedAudience(lateCase) {
         const { world, authority, returned, wasReached } = await publishAcrossTargetRead(
           lateCase,
-          keepReaders,
+          changeNothing,
         );
+
+        const receipt = Result.getOrThrow(returned);
+
+        const lastRequest = requestBeforeWrite(world.servers.first.requests());
 
         expectEqual(wasReached(), true);
 
-        expectFields(returned, {
-          success: {
-            result: "published",
-            operationId: authority.grant,
-          },
-        });
+        expectPublishedOnce(world.forge.writes(), receipt, authority);
 
-        expectEqual(world.forge.writes().length, 1);
+        expectEqual(lastRequest.map(readsRepository), [true]);
       },
     );
 
@@ -2014,28 +2006,6 @@ postgresSuite(
       };
     }
 
-    /** Withdraw every recorded decision. */
-    function withdrawDecision(_world: World, routes: ReturnType<World["route"]>[]) {
-      return Effect.sync(
-        /** Remove them. */
-        function removeDecisions() {
-          routes.length = 0;
-        },
-      );
-    }
-
-    /** Withdraw every decision and end the read access to the repository at the same moment. */
-    function withdrawDecisionAndRead({ facts }: World, routes: ReturnType<World["route"]>[]) {
-      return Effect.sync(
-        /** Remove both. */
-        function removeBoth() {
-          routes.length = 0;
-
-          facts.readable.delete(reviewTarget.alias);
-        },
-      );
-    }
-
     test(
       "names a decision on a comment withdrawn after the reservation and keeps its receipt",
       /** The same command under the same approval publishes once the decision is back. */
@@ -2045,7 +2015,9 @@ postgresSuite(
 
         const outcomes = await storedOutcomes(database);
 
-        const kept = await receipts();
+        const receiptsBefore = await receipts();
+
+        const refused = Result.getOrThrow(returned);
 
         expectFields(returned, {
           success: {
@@ -2066,45 +2038,40 @@ postgresSuite(
           ],
         });
 
-        expectFields(kept, [
+        expectFields(receiptsBefore, [
           {
-            receipt: Result.getOrThrow(returned),
+            receipt: refused,
           },
         ]);
 
         const later = await publish(database, world, request, authority);
 
-        const stored = await receipts();
+        const receiptsAfter = await receipts();
 
-        expectFields(later, {
-          success: {
-            result: "published",
-            operationId: authority.grant,
-          },
-        });
+        const published = Result.getOrThrow(later);
 
-        expectEqual(world.forge.writes().length, 1);
+        expectPublishedOnce(world.forge.writes(), published, authority);
 
         // The newest receipt of the command is the one of the later publish.
-        expectFields(stored, [
+        expectFields(receiptsAfter, [
           {
-            receipt: Result.getOrThrow(returned),
+            receipt: refused,
           },
           {
-            receipt: Result.getOrThrow(later),
+            receipt: published,
           },
         ]);
       },
     );
 
-    // The test above, with the read access kept, is the control of this one.
+    // nameDecisionWithdrawnAfterReservation, with the read access kept, is the control of this one.
     test(
       "returns no receipt of a comment when read access ends with the decision",
       /** The stored operation is not named to a caller who may no longer read it. */
       async function denyWithdrawnAndUnreadable() {
         const { world, returned } = await publishAcrossReservation(withdrawDecisionAndRead);
 
-        const kept = await receipts();
+        const receiptsAfter = await receipts();
 
         expectFields(returned, {
           failure: {
@@ -2113,7 +2080,7 @@ postgresSuite(
           },
         });
 
-        expectEqual(kept, []);
+        expectEqual(receiptsAfter, []);
 
         expectEqual(world.forge.writes(), []);
       },
@@ -2139,7 +2106,7 @@ postgresSuite(
 
         const outcomes = await storedOutcomes(database);
 
-        const kept = await receipts();
+        const receiptsAfter = await receipts();
 
         expectFields(returned, {
           failure: {
@@ -2156,7 +2123,7 @@ postgresSuite(
           ],
         });
 
-        expectEqual(kept, []);
+        expectEqual(receiptsAfter, []);
 
         expectEqual(world.forge.writes(), []);
       },
@@ -2420,6 +2387,31 @@ postgresSuite(
           },
         });
 
+        const removed = changeFinding(world, {
+          requestId: "REQUEST-removed",
+          position: {
+            path: changedPath,
+            side: "old",
+            line: 4,
+          },
+        });
+
+        const removedAuthority = await approve(database, removed);
+
+        const shownRemoved = Result.getOrThrow(
+          await preview(database, world, removed, removedAuthority),
+        );
+
+        expectFields(shownRemoved, {
+          refusal: null,
+        });
+
+        expectExactly(shownRemoved.position, {
+          path: changedPath,
+          side: "old",
+          line: 4,
+        });
+
         const withoutRoute = Result.getOrThrow(
           await preview(database, world, request, authority, {
             routes: [],
@@ -2529,21 +2521,37 @@ postgresSuite(
       },
     ];
 
-    /** Name the characters that an approver does not see in an address. */
-    const addressFlaws = [
-      {
-        flaw: "a line break",
-        inserted: "\n",
+    test.each(atBothHosts(pages))(
+      "previews no address of $page for other readers at $form",
+      /** The same preview with the approved readers is the control. */
+      async function omitAddressForOthers({ form, build, show }) {
+        const world = await openWorld(form);
+
+        const request = build(world);
+
+        const authority = await approve(database, request);
+
+        const plain = `${world.webAddress}/a-page`;
+
+        show(world, plain);
+
+        const unchanged = Result.getOrThrow(await preview(database, world, request, authority));
+
+        world.forge.setVisibility("public");
+
+        const changed = Result.getOrThrow(await preview(database, world, request, authority));
+
+        expectFields(unchanged, {
+          refusal: null,
+          url: plain,
+        });
+
+        expectFields(changed, {
+          refusal: "audience",
+          url: null,
+        });
       },
-      {
-        flaw: "a space",
-        inserted: " ",
-      },
-      {
-        flaw: "a zero-width space",
-        inserted: "\u200B",
-      },
-    ] as const;
+    );
 
     /** Combine every page on both hosts with every unclear character. */
     function flawedPages() {
@@ -2716,7 +2724,7 @@ postgresSuite(
         // The request keeps the form in which a caller without types would send it.
         const undecoded = Object.assign({}, request, fields);
 
-        const requests = world.servers.first.requests().length;
+        const requestCount = world.servers.first.requests().length;
 
         expectFields(await publish(database, world, undecoded, authority), {
           success: {
@@ -2735,7 +2743,7 @@ postgresSuite(
           },
         });
 
-        expectEqual(world.servers.first.requests().length, requests);
+        expectEqual(world.servers.first.requests().length, requestCount);
 
         expectEqual((await storedRows(database)).text, before.text);
 

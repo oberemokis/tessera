@@ -33,7 +33,7 @@ const Server = S.Struct({
 });
 
 /** Receive the start that the test asks for. */
-const Request = S.Struct({
+const StartRequest = S.Struct({
   /** Identify the project whose policy governs the start. */
   projectId,
 
@@ -140,7 +140,7 @@ const Order = S.Struct({
   }),
 
   /** Receive the start. */
-  request: Request,
+  request: StartRequest,
 
   /** Receive the consumed approval. */
   authority: S.Struct({

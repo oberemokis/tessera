@@ -316,6 +316,11 @@ number with `accepted`. An entry names the operation, the action and the alias,
 but no content, revision, effect or host identifier. An accepted confirmation and
 a mark that is unsafe to repeat leave no entry.
 
+A `settle` entry with `absent` does not say why. A refusal by the host and a write
+that was held back after its mark look the same there. The receipt of the call names
+the reason. A review request and a comment also store that receipt. A push, a workflow
+start and a merge do not, so only that call learns their reason.
+
 An adapter must guarantee the following:
 
 - `installation` and `settings` name the installation that it was built for and
@@ -333,6 +338,9 @@ An adapter must guarantee the following:
   check. Nothing that waits comes between the answer and the write. For `false` the
   adapter sends nothing and answers `"refused"`, unless a write of the same
   delivery has started before.
+- An adapter that reads anything after an accepted answer runs `keepAccepted` first
+  if no later observation can attribute the effect. The effect is then known even if
+  the caller or the process stops during that read.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
 - An observation is `"absent"` only if no attempt up to the given number had an
@@ -390,7 +398,9 @@ refused as `disabled` until a decision names that origin.
 A decision can end during a call. It is judged at each check of the approval, right
 after the mark, and once more after the last check has passed. A call that finds no
 decision sends nothing. Its receipt says `refused` with the reason of the route, such
-as `disabled`. The rest depends on the moment at which the call finds this:
+as `disabled`. A decision that is missing only while a push is prepared does not end
+the push. The rest depends on the moment at which the call finds that the decision is
+missing:
 
 | Moment                         | Operation  | Receipt        | Same command later |
 | ------------------------------ | ---------- | -------------- | ------------------ |
@@ -402,6 +412,12 @@ The last column applies once the decision is back and while the approval is vali
 After the mark, another try needs a new request ID and a new approval. `stored` says
 that an operation without an effect exists. It does not tell the last two moments
 apart, and a receipt without it makes no statement.
+
+The alias of a push can also leave the configuration during the call. This is no
+missing decision, and nothing is sent. A call that finds it before the mark fails, and
+a stored operation stays `recorded`. A call that finds it after the mark refuses the
+push as `destination`, or as `unreachable` if the host is confirming the destination at
+that moment.
 
 A check of the approval that finds no decision leaves one denied entry in the audit
 trail with the reason `approval`. The entry names the actor, the action and the alias.
@@ -429,19 +445,29 @@ Check these conditions before you enable a route. The code does not enforce them
   and the commit to other users of the machine.
 - The owner accepts that a review request or a comment can start workflows and other
   automation, which can read its raw text.
-- The owner accepts that a review request, a comment and a push address the
-  repository by its path. An administrator can put another repository there, and that
-  one can then receive the text or the commits. For a review request or a comment, this
-  can happen after the last read before the write, which compares the ID of the
-  repository. For a push, it can happen after the identity check, because a push reads
-  no readers. A review request then stays `uncertain`, because the answer names the
-  other repository. The receipt of a comment or a push can say `published` with the
-  approved ID, because its answer names the repository by its path at most. The notice
-  `repository-by-name` tells the approver of a review request or a comment.
+- The owner accepts that every write addresses the repository by its path. An
+  administrator can put another repository there after the last read that compares the
+  ID of the repository, and that one can then receive the write. This gap is less than
+  30 seconds, because the last check has to end within 30 seconds of the start of the
+  mark. The kinds of write differ:
+  - A review request or a comment compares the ID in the last read before the write.
+    The answer to a review request names the other repository, so the request stays
+    `uncertain`. The receipt of a comment can say `published` with the approved ID,
+    because its answer names the repository by its path at most. The notice
+    `repository-by-name` tells the approver of both.
+  - A push compares the ID in its identity check, because it reads no readers. Its
+    receipt can say `published` with the approved ID for the same reason as that of a
+    comment.
+  - A workflow start compares the ID in its identity check. It names the workflow by
+    its ID, and compares the repository and the workflow of the run only after the
+    start. If one of them differs, the start stays `uncertain`. If the run cannot be
+    read, the receipt says `published` without this comparison.
+  - A merge compares the ID in its identity check. It sends the approved head, and the
+    host refuses another one.
 - The owner accepts that the visibility of the target of a review request or a comment
-  can change between the last read and the write. The text can then reach more readers
-  than the approval names. The notice `readers-can-change` tells the approver of a
-  review request, and `unconditional` tells the approver of a comment.
+  can change in the same gap. The text can then reach more readers than the approval
+  names. The notice `readers-can-change` tells the approver of a review request, and
+  `unconditional` tells the approver of a comment.
 
 ## Review requests
 
@@ -522,11 +548,11 @@ last check and the write. The approved bytes name what can happen in it as
 - `source-by-owner`: a host that finds the source by its owner and branch can take
   another repository of that owner. Every opening between two repositories has
   this notice.
-- `repository-by-name`: the host finds the repository by its path. The last read
-  before the write compares the ID of the repository. Another repository that is put
-  there after this read would receive the text.
-- `readers-can-change`: the visibility of the repository can change after the last
-  read. The text can then reach more readers than the approved ones.
+- `repository-by-name`: the host finds the repository by its path. Another repository
+  that is put there less than 30 seconds before the write would receive the text. The
+  [recorded decisions](#recorded-decisions) explain this gap.
+- `readers-can-change`: the visibility of the repository can change in the same gap.
+  The text can then reach more readers than the approved ones.
 
 The receipt says what is known about the write:
 
@@ -585,8 +611,9 @@ Known limits:
   it, and a lost answer then stays `uncertain`.
 - A review whose author was deleted attributes nothing. If one exists for the
   same branches, also a closed one, a lost answer stays `uncertain`.
-- An opening on GitHub does not allow the maintainers of the target to edit the
-  source branch.
+- An opening on GitHub sends `maintainer_can_modify: false`, which asks GitHub not to
+  let the maintainers of the target edit the source branch. The effect on a review from
+  a fork was not observed on a live host.
 - GitHub closes a review if its source branch is deleted. That is a decision of
   the host and no result of an operation.
 - The commits, the title and the body are not searched for credentials.

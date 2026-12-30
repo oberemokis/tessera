@@ -17,6 +17,7 @@ import {
 import { jsonDigest, sha256 } from "../digest.ts";
 import { AccessDenied } from "../policies/access.ts";
 import { coversTarget, type RouteTarget } from "../policies/host-write.ts";
+import { audienceRefusal } from "../policies/readers.ts";
 import {
   changeRefusal,
   gitlabRefusal,
@@ -889,11 +890,6 @@ function prepareReview(
     : prepareChange(routed, terms, contact, operationId);
 }
 
-/** Compare the approved readers of the destination with the present ones. */
-function audienceRefusal({ visibility }: ReviewTerms, present: Visibility) {
-  return present === visibility ? undefined : "audience";
-}
-
 /** Read who can read the approved destination now. Another repository at its path fails. */
 function presentReaders({ provider, request }: RoutedReview, { api, path }: Contact) {
   return provider.visibility(api, path, request.destination.repositoryId);
@@ -907,10 +903,12 @@ const prepareWrite = Effect.fn(function* (
 ) {
   const prepared = yield* prepareReview(routed, contact, operationId);
 
-  // The readers come last, because the text is approved for them alone and leaves right after them.
+  // The text is approved for these readers alone, so they are the last read of the host before the
+  // write. Only the last check of the approval lies between them, which has to end within 30 seconds
+  // of the start of the mark.
   const present = yield* presentReaders(routed, contact);
 
-  yield* stopAt(audienceRefusal(routed.terms, present));
+  yield* stopAt(audienceRefusal(routed.terms.visibility, present));
 
   return prepared;
 });
@@ -1602,10 +1600,12 @@ const inspectRouted = Effect.fn(function* (routed: RoutedReview) {
 
   const visibility = yield* readAudience(routed);
 
-  const refusal = audienceRefusal(terms, visibility);
+  const refusal = audienceRefusal(terms.visibility, visibility);
 
   // Nobody can approve the text for other readers, so they end the preview before a branch or a
-  // review is read. A write asks for its readers last, because its text leaves right after them.
+  // review is read. For a write the readers are the last read of the host. Only the last check of
+  // the approval lies between them and the write, and it has to end within 30 seconds of the start
+  // of the mark.
   const inspected = refusal === undefined ? yield* inspectReview(routed) : unreadReview(refusal);
 
   const preview: ReviewPreview = {

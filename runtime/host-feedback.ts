@@ -145,8 +145,8 @@ export type FeedbackProvider = {
 /** Say openly what no host can prevent. An approval covers these notices. */
 export type FeedbackNotice =
   /**
-   * No host offers a condition for a comment. The readers or the head can change between the last
-   * check and the write.
+   * No host offers a condition for a comment. The readers or the head can change after their last
+   * read, less than 30 seconds before the write leaves.
    */
   | "unconditional"
   /** A new comment changes the content version of an issue that another run was started from. */
@@ -154,7 +154,7 @@ export type FeedbackNotice =
   /**
    * The host finds the repository by its path. Another repository that is put there after the last
    * read of the readers would receive the text. That read compares the identifier of the
-   * repository, and it is the last request before the write.
+   * repository, and it ends less than 30 seconds before the write leaves.
    */
   | "repository-by-name";
 

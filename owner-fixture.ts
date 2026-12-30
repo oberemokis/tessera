@@ -10,6 +10,7 @@ import {
   type RepositoryCaller,
   type RepositoryHost,
 } from "./runtime/repository-host.ts";
+import { reviewTarget } from "./runtime/review-request-fixture.ts";
 import { decideApproval } from "./state/postgres-approvals.ts";
 import type { DatabaseFixture } from "./state/postgres-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
@@ -318,6 +319,44 @@ export function ownerServices(facts: OwnerFacts, { scope }: OwnerAuthority) {
   };
 }
 
+/**
+ * Withdraw every recorded decision.
+ * @param _world Host of the test, which this step leaves as it is.
+ * @param decisions Recorded decisions of the call.
+ * @returns The step.
+ */
+export function withdrawDecision(_world: unknown, decisions: unknown[]): Effect.Effect<void> {
+  /** Empty the list. */
+  function removeDecisions() {
+    decisions.length = 0;
+  }
+
+  return Effect.sync(removeDecisions);
+}
+
+/**
+ * Withdraw every recorded decision and end the read access to the review target at the same moment.
+ * @param world Host of the test with the facts of the owner.
+ * @param decisions Recorded decisions of the call.
+ * @returns The step.
+ */
+export function withdrawDecisionAndRead(
+  world: {
+    /** Supply the facts that lose the read right. */
+    readonly facts: OwnerFacts;
+  },
+  decisions: unknown[],
+): Effect.Effect<void> {
+  /** Remove both. */
+  function removeBoth() {
+    decisions.length = 0;
+
+    world.facts.readable.delete(reviewTarget.alias);
+  }
+
+  return Effect.sync(removeBoth);
+}
+
 /** Identify the reader of one saved repository. */
 export type ReaderOf = (saved: RepositoryBinding) => RepositoryCaller;
 
@@ -347,4 +386,40 @@ export function callerAfter(
   }
 
   return caller;
+}
+
+/**
+ * Run a step once, before the first awaited read of the access facts resolves.
+ * @param readerOf Reader whose facts are asked for.
+ * @param matchRead Describes the state at an awaited read, or gives null for every other read.
+ * @param step Step that runs at the awaited read.
+ * @returns The reader for the call, and a function that gives the state at the step or null.
+ */
+export function callerOnceAt<State>(
+  readerOf: ReaderOf,
+  matchRead: (saved: RepositoryBinding) => State | null,
+  step: () => Effect.Effect<void>,
+) {
+  let reached: State | null = null;
+
+  /** Run the step at the first read that matches, and nothing at any other one. */
+  function runOnce(saved: RepositoryBinding): Effect.Effect<void> {
+    if (reached !== null) {
+      return Effect.void;
+    }
+
+    reached = matchRead(saved);
+
+    return reached === null ? Effect.void : step();
+  }
+
+  /** Give the state at the step, or null while the step has not run. */
+  function stateAtStep() {
+    return reached;
+  }
+
+  return {
+    caller: callerAfter(readerOf, runOnce),
+    stateAtStep,
+  };
 }

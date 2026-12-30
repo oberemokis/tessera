@@ -8,7 +8,7 @@ import type {
   ShownComment,
   ShownIssue,
 } from "../policies/host-feedback.ts";
-import { repositorySegments } from "./github-address.ts";
+import { repositorySegments, requireRepository } from "./github-address.ts";
 import type { FeedbackProvider, FeedbackTarget } from "./host-feedback.ts";
 import {
   HostId,
@@ -19,7 +19,7 @@ import {
   type WriteObject,
   type WriteRequest,
 } from "./repository-host.ts";
-import { readReaders } from "./repository-readers.ts";
+import { readGithubReaders } from "./repository-readers.ts";
 import { pageAddress, readEntries, requireDecoded } from "./review-request.ts";
 
 /** Number the lines as an approved position does. */
@@ -391,16 +391,6 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
 
   const decodeFinding = S.decodeUnknownOption(findingForm(instance));
 
-  /** Refuse a path that is not an owner and a name. */
-  function requireRepository(path: readonly string[]): Result.Result<void, RepositoryFailure> {
-    // A further segment would address another resource of the API.
-    if (path.length !== 2) {
-      return Result.fail(repositoryFailure(instance, "InvalidReport"));
-    }
-
-    return Result.succeed(undefined);
-  }
-
   /** Refuse an answer about another object than the requested one. */
   function requireSame<A>(shown: A, requested: A): Result.Result<void, RepositoryFailure> {
     if (shown !== requested) {
@@ -451,15 +441,9 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
   }
 
   /** Read who can read the verified repository. */
-  const readVisibility = Effect.fn(function* (
-    api: RepositoryApi,
-    path: readonly string[],
-    repositoryId: string,
-  ) {
-    yield* Effect.fromResult(requireRepository(path));
-
-    return yield* readReaders(api, instance, repositorySegments(path), repositoryId);
-  });
+  function visibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readGithubReaders(api, instance, path, repositoryId);
+  }
 
   /** Read one issue, or null if its number belongs to a pull request. */
   const readIssue = Effect.fn(function* (
@@ -467,7 +451,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
     path: readonly string[],
     number: number,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const issue = yield* readReport(api, instance, issueSegments(path, number), decodeIssue);
 
@@ -483,7 +467,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
     number: number,
     repositoryId: string,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const pull = yield* readReport(api, instance, pullSegments(path, number), decodePull);
 
@@ -501,7 +485,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
     number: number,
     filePath: string,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const entries = yield* readEntries(api, instance, {
       segments: [...pullSegments(path, number), "files"],
@@ -522,7 +506,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
     kind: FeedbackKind,
     number: number,
   ) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const entries = yield* readEntries(api, instance, {
       segments: threadSegments(path, kind, number),
@@ -534,7 +518,7 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
 
   return {
     provider: "github",
-    visibility: readVisibility,
+    visibility,
     issue: readIssue,
     change: readChange,
     file: readFile,

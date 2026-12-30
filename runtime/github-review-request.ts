@@ -1,18 +1,11 @@
-import { Effect, Option, Result, Schema as S } from "effect";
+import { Effect, Option, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
 import type { TextChange } from "../core/review-request.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { ReviewOpening, ReviewState } from "../policies/review-request.ts";
-import { repositorySegments } from "./github-address.ts";
-import {
-  HostId,
-  readReport,
-  repositoryFailure,
-  type RepositoryApi,
-  type RepositoryFailure,
-  type WriteRequest,
-} from "./repository-host.ts";
-import { readReaders } from "./repository-readers.ts";
+import { repositorySegments, requireRepository } from "./github-address.ts";
+import { HostId, readReport, type RepositoryApi, type WriteRequest } from "./repository-host.ts";
+import { readGithubReaders } from "./repository-readers.ts";
 import {
   findReviews,
   orAbsent,
@@ -219,30 +212,14 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
     decode,
   };
 
-  /** Refuse a path that is not an owner and a name. */
-  function requireRepository(path: readonly string[]): Result.Result<void, RepositoryFailure> {
-    // A further segment would address another resource of the API.
-    if (path.length !== 2) {
-      return Result.fail(repositoryFailure(instance, "InvalidReport"));
-    }
-
-    return Result.succeed(undefined);
-  }
-
   /** Read who can read the verified repository. */
-  const readVisibility = Effect.fn(function* (
-    api: RepositoryApi,
-    path: readonly string[],
-    repositoryId: string,
-  ) {
-    yield* Effect.fromResult(requireRepository(path));
-
-    return yield* readReaders(api, instance, repositorySegments(path), repositoryId);
-  });
+  function visibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readGithubReaders(api, instance, path, repositoryId);
+  }
 
   /** Read the present commit of a branch. */
   const readTip = Effect.fn(function* (api: RepositoryApi, path: readonly string[], ref: string) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     const segments = [...repositorySegments(path), "branches", ref];
 
@@ -263,9 +240,9 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
     source: ReviewPlace,
     sourceRef: string,
   ) {
-    yield* Effect.fromResult(requireRepository(target.path));
+    yield* Effect.fromResult(requireRepository(instance, target.path));
 
-    yield* Effect.fromResult(requireRepository(source.path));
+    yield* Effect.fromResult(requireRepository(instance, source.path));
 
     return yield* findReviews(api, form, {
       segments: pullSegments(target.path),
@@ -281,14 +258,14 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
 
   /** Read one pull request by its number. */
   const read = Effect.fn(function* (api: RepositoryApi, path: readonly string[], number: number) {
-    yield* Effect.fromResult(requireRepository(path));
+    yield* Effect.fromResult(requireRepository(instance, path));
 
     return yield* readReview(api, form, [...pullSegments(path), String(number)], number);
   });
 
   return {
     provider: "github",
-    visibility: readVisibility,
+    visibility,
     tip,
     find,
     read,

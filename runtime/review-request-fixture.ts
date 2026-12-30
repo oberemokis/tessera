@@ -65,6 +65,22 @@ export const exchangedId = "109";
 
 const sites: readonly ReviewSite[] = [reviewTarget, reviewFork, reviewSibling];
 
+/** List characters in the address of a page that an approver cannot read clearly. */
+export const addressFlaws = [
+  {
+    flaw: "a line break",
+    inserted: "\n",
+  },
+  {
+    flaw: "a space",
+    inserted: " ",
+  },
+  {
+    flaw: "a zero-width space",
+    inserted: "\u200B",
+  },
+] as const;
+
 /** Number the first review apart from the sample change that every server answers. */
 const firstNumber = 21;
 
@@ -839,9 +855,12 @@ export function reviewHost(servers: Servers, form: HostForm) {
 
   const mappings = new Map(host.directory.mappings);
 
-  for (const site of sites) {
-    serveRepository(servers.first, site);
+  // The forge answers for the target itself, because its readers and its identity can change.
+  serveRepository(servers.first, reviewFork);
 
+  serveRepository(servers.first, reviewSibling);
+
+  for (const site of sites) {
     mappings.set(site.alias, {
       ...site,
       instance: first.id,

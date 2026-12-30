@@ -60,6 +60,23 @@ export function storeAfterReadChecks(step: Effect.Effect<void>): HostStore {
 }
 
 /**
+ * Supply the real store with a step after the committed mark and before the sender starts.
+ * @param step Step that runs outside the transaction of the mark. It fails nothing.
+ * @returns The store for one call.
+ */
+export function storeAfterMark(step: Effect.Effect<void>): HostStore {
+  /** Mark in the real store, then run the step. */
+  function markDispatched(...mark: Parameters<HostStore["markDispatched"]>) {
+    return Effect.tap(hostOperationStore.markDispatched(...mark), step);
+  }
+
+  return {
+    ...hostOperationStore,
+    markDispatched,
+  };
+}
+
+/**
  * Change something, then run the real check.
  * @param change Step that ends before the check begins.
  * @returns The check, which sees the change.
@@ -87,6 +104,27 @@ export function checkThenChange(change: () => void): LastCheck {
   return checked;
 }
 
+/** Describe when something changes around the last check of a write. */
+export type LastCheckMoment = {
+  /** Name the moment in the title. */
+  readonly moment: string;
+
+  /** Join the change with the real check in the order of the moment. */
+  readonly ordered: (change: () => void) => LastCheck;
+};
+
+/** List both moments around the last check. */
+export const lastCheckMoments: readonly LastCheckMoment[] = [
+  {
+    moment: "before the last check",
+    ordered: changeThenCheck,
+  },
+  {
+    moment: "after the last check passed",
+    ordered: checkThenChange,
+  },
+];
+
 /**
  * Ask the database for a table that it does not have, so that the step fails.
  * @returns The failing step.
@@ -109,7 +147,7 @@ export function failingStatement(): ConfirmStep {
  * @param duration Time below the limit of the preparation, or exactly at it.
  * @returns The check, which needs the layer of the test clock.
  */
-export function confirmAfter(duration: "29 seconds" | "30 seconds") {
+export function confirmThenWait(duration: "29 seconds" | "30 seconds") {
   /** Delay the answer of the real check. */
   function delayed(confirm: ConfirmStep): ConfirmStep {
     /** Move the test clock. */
@@ -144,6 +182,15 @@ export function revokedCheck(confirm: ConfirmStep, { scope }: OwnerAuthority): C
 }
 
 /**
+ * Supply the real store, but revoke the approval right before the last check of a marked request.
+ * @param authority Consumed approval of the write.
+ * @returns The store for one call, whose check denies the write.
+ */
+export function revokingStore(authority: OwnerAuthority): HostStore {
+  return storeCheckedBy(revokedCheck, authority);
+}
+
+/**
  * Revoke the approval and run the real check, then change something before its denial returns.
  * @param change Step that begins after the check has denied the write.
  * @returns The check, which denies the write and cannot see the change.
@@ -166,7 +213,7 @@ export type SeenCheck = {
   readonly factsBefore: number;
 
   /** Count the reads of the facts between a check and the first write that arrived. */
-  readonly factsBehind: number;
+  readonly factsAfterCheck: number;
 };
 
 /**
@@ -186,7 +233,7 @@ export function watchLastCheck(
 
   let factsBefore = 0;
 
-  let factsBehind = 0;
+  let factsAfterCheck = 0;
 
   /** Count one check that has ended. */
   function countCheck() {
@@ -202,7 +249,7 @@ export function watchLastCheck(
     }
 
     if (countWrites() === 0) {
-      factsBehind += 1;
+      factsAfterCheck += 1;
     }
   }
 
@@ -216,7 +263,7 @@ export function watchLastCheck(
     return {
       checks,
       factsBefore,
-      factsBehind,
+      factsAfterCheck,
     };
   }
 
@@ -231,12 +278,12 @@ export function watchLastCheck(
  * Require one last check that stands behind every read of the access facts before the write.
  * @param seen Observation of a call that wrote.
  */
-export function expectCheckedLast({ checks, factsBefore, factsBehind }: SeenCheck) {
+export function expectCheckedLast({ checks, factsBefore, factsAfterCheck }: SeenCheck) {
   expect(checks).toBe(1);
 
   expect(factsBefore).toBeGreaterThan(0);
 
-  expect(factsBehind).toBe(0);
+  expect(factsAfterCheck).toBe(0);
 }
 
 /** Describe a last check that stops the write. */
@@ -269,7 +316,7 @@ export const failedChecks: readonly FailedCheck[] = [
   },
   {
     cause: "a confirmed check takes 30 seconds",
-    check: confirmAfter("30 seconds"),
+    check: confirmThenWait("30 seconds"),
     expected: {
       reason: "unconfirmed",
     },
@@ -282,33 +329,3 @@ export const failedChecks: readonly FailedCheck[] = [
     },
   },
 ];
-
-/**
- * Require a refusal for this reason, with nothing written at the host and an absent operation.
- * @param writes Writes that arrived at the host, or their number.
- * @param receipt Receipt of the call.
- * @param rows Stored operations of the test.
- * @param reason Expected reason.
- */
-export function expectUnsentRefusal(
-  writes: number | readonly unknown[],
-  receipt: unknown,
-  rows: unknown,
-  reason: string,
-) {
-  const sent = typeof writes === "number" ? writes : writes.length;
-
-  expect(sent).toBe(0);
-
-  expect(receipt).toMatchObject({
-    result: "refused",
-    reason,
-    operationId: null,
-  });
-
-  expect(rows).toMatchObject([
-    {
-      state: "absent",
-    },
-  ]);
-}
