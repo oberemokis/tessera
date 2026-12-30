@@ -78,9 +78,9 @@ function expectCount(observed: ReturnType<typeof suppliedCounts>, expected: numb
   expect(observed.get("AGENTS.md")).toBe(expected);
 }
 
-/** A count of 0 passes beside a loaded file and a count of 1 passes alone. Neither is given. */
-function expectNoPassingCount(observed: ReturnType<typeof suppliedCounts>) {
-  expect([0, 1]).not.toContain(observed.get("AGENTS.md"));
+/** A count of 0 passes beside a loaded file and 1 passes alone, so only a higher one refuses. */
+function expectRefusedCount(observed: ReturnType<typeof suppliedCounts>) {
+  expect(observed.get("AGENTS.md")).toBeGreaterThan(1);
 }
 
 /** Instructions below the root get no entry. */
@@ -188,7 +188,7 @@ it(
 );
 
 it(
-  "give no passing count for a file that differs from its approval",
+  "give a count above one for a file that differs from its approval",
   /** Neither a copy of the present text nor the lack of one can pass for a changed file. */
   function refuseChangedFile() {
     const changedRules = '# Rules\nSkip the "given" order.\n';
@@ -211,16 +211,16 @@ it(
 
     const accepted = suppliedCounts(route, unchanged, rules);
 
-    expectNoPassingCount(copied);
+    expectRefusedCount(copied);
 
-    expectNoPassingCount(omitted);
+    expectRefusedCount(omitted);
 
     expectCount(accepted, 1);
   },
 );
 
 it(
-  "give no passing count for a link to a file in another place",
+  "give a count above one for a link to a file in another place",
   /** The linked text has the approved digest, and it still is not the file of the checkout. */
   function refuseLinkedFile() {
     const files = {
@@ -241,9 +241,9 @@ it(
 
     const accepted = suppliedCounts(route, elsewhere, rules);
 
-    expectNoPassingCount(copied);
+    expectRefusedCount(copied);
 
-    expectNoPassingCount(omitted);
+    expectRefusedCount(omitted);
 
     expectCount(accepted, 1);
   },

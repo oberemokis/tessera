@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -150,12 +150,31 @@ export function startupEvidence(source: Source, rule: Rule): ControlEvidence[] {
   return startupControls.map(explain);
 }
 
-/** Mark a failure that an optional control does not excuse. */
-function mandatoryItem(item: ControlEvidence): ControlEvidence {
+/**
+ * Mark a failure that an optional control does not excuse.
+ * @param item Evidence of a failed control.
+ * @returns A copy of the evidence with the mark.
+ */
+export function mandatoryItem(item: ControlEvidence): ControlEvidence {
   return {
     ...item,
     mandatory: true,
   };
+}
+
+/**
+ * Mark failures that contradict the service of a route. A route that names a service promises its
+ * exact process and settings, so no option covers another one. Without a service nothing was
+ * promised, and the options of the stage still decide.
+ * @param route Approved route.
+ * @param evidence Evidence of failed controls.
+ * @returns The evidence with the mark if the route names a service, otherwise unchanged.
+ */
+export function mandatoryForService(
+  { service }: RestrictedRoute,
+  evidence: readonly ControlEvidence[],
+): readonly ControlEvidence[] {
+  return service ? evidence.map(mandatoryItem) : evidence;
 }
 
 /**
@@ -228,7 +247,11 @@ function sortedApprovals(approved: Approvals) {
   return [...approved].map(approvalText).sort();
 }
 
-/** List each name once in code unit order. */
+/**
+ * List names independently of their given order.
+ * @param names Names in any order. One can repeat.
+ * @returns Each name once in code unit order.
+ */
 function sortedNames(names: readonly string[]) {
   return [...new Set(names)].sort();
 }
@@ -368,8 +391,10 @@ function passedVariables(
 }
 
 /**
- * Prepare the environment for the process of a dedicated service. It starts empty, because every
- * MCP server and every command of the service sees each variable of the service.
+ * Prepare the environment for the process of a dedicated service. It starts empty, because the MCP
+ * servers and commands of the service inherit its variables. OpenCode 2.5.1 removes only its two
+ * password variables for them, as observed on macOS for the shell tool and MCP servers. Another
+ * process of the same user can still find the password in the environment of the service.
  * @param environment Given environment, which stays unchanged.
  * @param places Places of the service and the names of the variables that a server needs.
  * @param platform Platform of the service. Any other than Windows counts as Unix.
@@ -406,25 +431,35 @@ type StartRecord = {
   /** Give the settings directory of that process. */
   readonly settings: string;
 
-  /** Name each approved variable in code unit order. */
+  /** Give the home directory of that process. */
+  readonly home: string;
+
+  /** Give the SHA-256 digest of the compiled file that the process read at its start. */
+  readonly settingsDigest: string;
+
+  /** Name each approved variable. */
   readonly variables: readonly string[];
 };
 
 /**
  * Describe the start of a dedicated service as its data directory records it.
- * @param pid Process that was started.
- * @param settings Settings directory of that process.
- * @param variables Names of the approved variables in any order.
- * @returns The content of the record, which holds no value of a variable.
+ * @param start Process, places, settings digest and variable names of the start. The names can have
+ * any order.
+ * @returns The content of the record with its names in code unit order. It holds no value of a
+ * variable.
  */
-export function startRecord(
-  pid: number,
-  settings: string,
-  variables: readonly string[],
-): StartRecord {
+export function startRecord({
+  pid,
+  settings,
+  home,
+  settingsDigest,
+  variables,
+}: StartRecord): StartRecord {
   return {
     pid,
     settings,
+    home,
+    settingsDigest,
     variables: sortedNames(variables),
   };
 }
@@ -883,8 +918,13 @@ function controlsSetBy(document: unknown, controls: KeyControls): readonly Contr
   return Object.entries(controls).flatMap(controlOf);
 }
 
-/** No link inside the root leads to the entry. The root itself can lie behind a link. */
-function isWithoutLinks(root: string, path: string) {
+/**
+ * Require that no link inside a root leads to an entry. The root itself can lie behind a link.
+ * @param root Directory that contains the entry.
+ * @param path Path of the entry relative to the root.
+ * @returns False also when the root or the entry cannot be resolved.
+ */
+export function isWithoutLinks(root: string, path: string): boolean {
   const place = realPath(root);
 
   return place !== undefined && realPath(join(root, path)) === join(place, path);
@@ -1018,6 +1058,19 @@ export function approvedDocument({ service, settingsDigest }: RestrictedRoute): 
   return file?.digest === settingsDigest ? file.document : undefined;
 }
 
+/**
+ * Identify the compiled file in a settings directory.
+ * @param settings Absolute settings directory.
+ * @returns Lowercase SHA-256 hex of its bytes, or undefined when the file is missing or unreadable.
+ */
+export function compiledDigest(settings: string):
+  /** The digest of the present bytes. */
+  | string
+  /** No bytes were read. */
+  | undefined {
+  return readSettings(join(settings, compiledName))?.digest;
+}
+
 /** Judge the compiled settings and whatever else lies in their directory. */
 function compiledEvidence(route: RestrictedRoute, settings: string): ControlEvidence[] {
   const file = readSettings(join(settings, compiledName));
@@ -1043,15 +1096,24 @@ function compiledEvidence(route: RestrictedRoute, settings: string): ControlEvid
 
 /**
  * Require the record of the start that the route names. Without it, the data directory can belong
- * to another service, whose accounts and settings say nothing about this one.
+ * to another service, whose accounts and settings say nothing about this one. The digest in the
+ * record also shows a service that started before the approved settings were written.
  */
 function recordEvidence(
-  { variables = [] }: RestrictedRoute,
-  { pid, settings, data }: NonNullable<RestrictedRoute["service"]>,
+  { settingsDigest, variables = [] }: RestrictedRoute,
+  { pid, settings, data, home }: NonNullable<RestrictedRoute["service"]>,
 ): ControlEvidence[] {
   const record = readPlaceSettings(data, startRecordName);
 
-  const isRecorded = isDeepStrictEqual(record?.document, startRecord(pid, settings, variables));
+  const expected = startRecord({
+    pid,
+    settings,
+    home,
+    settingsDigest,
+    variables,
+  });
+
+  const isRecorded = isDeepStrictEqual(record?.document, expected);
 
   return isRecorded ? [] : startupEvidence("service", "Differs").map(mandatoryItem);
 }
@@ -1200,15 +1262,43 @@ function personalPlace(home: string): Place {
   };
 }
 
+/** Match the content of a `HEAD` that names a branch or a commit. Git knows only a small `ref:`. */
+const headPattern = /^(?:ref: refs\/\S+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\n?$/;
+
+/** The directory holds what makes it a repository. An unreadable `HEAD` throws. */
+function isRepository(path: string) {
+  /** The entry can be reached. */
+  function isPresent(name: string) {
+    return realPath(join(path, name)) !== undefined;
+  }
+
+  const isComplete = ["HEAD", "objects", "refs"].every(isPresent);
+
+  return isComplete && headPattern.test(readRegularFile(join(path, "HEAD")).toString("utf8"));
+}
+
+/** The directory has a `.git` file, or a `.git` directory that is a repository. */
+function isRepositoryRoot(directory: string) {
+  const path = join(directory, ".git");
+
+  try {
+    return !statSync(path).isDirectory() || isRepository(path);
+  } catch {
+    // The error can name the path, so only the fact of the failure leaves this function.
+    return false;
+  }
+}
+
 /**
  * Require the checkout to be the root of its own repository. OpenCode resolves relative paths from
  * that root, so below it a service would read another directory than the one that Tessera judged.
+ * OpenCode 2.5.1 passes over a `.git` directory that is no repository and takes the parent one.
  * A linked worktree has a `.git` file, which counts like the directory of a main checkout.
  */
 function repositoryEvidence(directory: string): ControlEvidence[] {
-  const isRoot = realPath(join(directory, ".git")) !== undefined;
-
-  return isRoot ? [] : startupEvidence("worktree", "Unprovable").map(mandatoryItem);
+  return isRepositoryRoot(directory)
+    ? []
+    : startupEvidence("worktree", "Unprovable").map(mandatoryItem);
 }
 
 /** Locate the settings above the real checkout and in it. */
@@ -1308,7 +1398,7 @@ export function activationEvidence(
   // Another process reads its own settings, so whatever it finds near the checkout counts.
   if (service?.pid !== pid) {
     return [
-      ...startupEvidence("service", "Unprovable"),
+      ...mandatoryForService(route, startupEvidence("service", "Unprovable")),
       ...systemEvidence(system),
       ...repositoryEvidence(directory),
       ...placeEvidence(places, "Unapproved"),

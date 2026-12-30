@@ -12,6 +12,8 @@ import {
   controlEvidence,
   directoriesAbove,
   documentEvidence,
+  mandatoryForService,
+  mandatoryItem,
   realPath,
   settingAt,
   startupEvidence,
@@ -329,10 +331,14 @@ function documentProblems(
   // The default may shorten a session, so only an explicit false proves the control.
   const compacts = settingAt(document, "compaction", "auto") !== false;
 
+  // The other rules judge no address, model or agent text.
+  const differences = isApprovedDocument(document, approved)
+    ? []
+    : startupEvidence("settings", "Differs");
+
   return [
     ...documentEvidence(route, document).filter(isProblem),
-    // The other rules judge no address, model or agent text.
-    ...(isApprovedDocument(document, approved) ? [] : startupEvidence("settings", "Differs")),
+    ...mandatoryForService(route, differences),
     ...explain("compaction", "settings", brokenRule(compacts, "Unprovable")),
   ];
 }
@@ -360,7 +366,7 @@ function settingsProblems(
   /** Report each control that only a compiled document can prove. */
   function missingDocument() {
     return [
-      ...startupEvidence("settings", "Missing"),
+      ...mandatoryForService(route, startupEvidence("settings", "Missing")),
       ...explain("compaction", "settings", ["Missing"]),
     ];
   }
@@ -448,7 +454,10 @@ function modelRules(approved: Model, observed?: Model): Rule[] {
   return brokenRule(differs, "Differs");
 }
 
-/** Describe the model of the agent. Whatever the agent leaves open comes from the session. */
+/**
+ * Describe the model of the agent. The approved value stands in for whatever the agent leaves open,
+ * because the session, which then decides, is judged separately.
+ */
 function agentModel(approved: Model, { agent }: Observed): Model {
   const fixed = agent?.model ?? approved;
 
@@ -766,10 +775,13 @@ function instructionProblems(
 
   const { parts } = context;
 
-  return explain("instructions", "context", [
-    ...partRules(route, directory, parts),
-    ...supplyRules(directory, parts, supplied),
-  ]);
+  const miscounted = explain("instructions", "context", supplyRules(directory, parts, supplied));
+
+  return [
+    ...explain("instructions", "context", partRules(route, directory, parts)),
+    // The route promises these instructions to the model, so no option covers a wrong count.
+    ...miscounted.map(mandatoryItem),
+  ];
 }
 
 /** Name the source that proves each control when no source names a problem. */
@@ -862,11 +874,18 @@ function singleResource(resources: readonly string[]):
 /** Match `.env` and `.envrc` anywhere in a name, unless a letter makes it another word. */
 const environmentName = /\.env(rc)?(?![a-z])/u;
 
+/** The lower-case name starts like a file of variables, for example `.envprod`. */
+function startsLikeEnvironment(lowerName: string) {
+  return lowerName.startsWith(".env") && !lowerName.startsWith(".environment");
+}
+
 /**
  * Tell whether one segment of a path belongs to Git or can hold secrets.
  * @param name Name of a file or directory without its path.
- * @returns False for `.env.example` in exactly this spelling, because another one can name another
- * file.
+ * @returns True for `.git`, for a name that starts with `.env` and for one that holds `.env` or
+ * `.envrc` as a word, each in any letter case. False for any other name, for a start with
+ * `.environment` and for `.env.example` in exactly this spelling, because another one can name
+ * another file.
  */
 export function isProtectedName(name: string): boolean {
   if (name === ".env.example") {
@@ -876,7 +895,9 @@ export function isProtectedName(name: string): boolean {
   // macOS opens the same file for a name in any letter case.
   const lowerName = name.toLowerCase();
 
-  return lowerName === ".git" || environmentName.test(lowerName);
+  return (
+    lowerName === ".git" || startsLikeEnvironment(lowerName) || environmentName.test(lowerName)
+  );
 }
 
 /** At least one segment of the path is protected. */
@@ -1069,29 +1090,42 @@ function callStatus(call: unknown) {
   return settingAt(call, "state", "status");
 }
 
-/** The call has not ended. A status that nobody knows proves nothing, so it does not count. */
-function isUnfinished(call: unknown) {
+/**
+ * Tell whether a call has not ended. In a running session it can still be refused.
+ * @param call Tool part of any shape.
+ * @returns False also for a status that nobody knows, because it proves nothing.
+ */
+export function isUnfinished(call: unknown): boolean {
   const status = callStatus(call);
 
   return status === "streaming" || status === "pending" || status === "running";
 }
 
+/** The session rules deny the tool. Rules that the stage can run without prove no denial. */
+function isDeniedTool({ tools, restriction }: RestrictedRoute, name: string) {
+  return !tools.includes(name) && !restriction.optional.includes("tools");
+}
+
 /** The tool changes nothing, or the session rules deny it. A nameless tool could be any other. */
-function isHarmlessTool({ tools }: RestrictedRoute, call: unknown) {
+function isHarmlessTool(route: RestrictedRoute, call: unknown) {
   const name = settingAt(call, "name");
 
   if (typeof name !== "string") {
     return false;
   }
 
-  return name === "read" || !tools.includes(name);
+  return name === "read" || isDeniedTool(route, name);
 }
 
-/** The service refused the call before it began. It records each refusal with this exact error. */
+/**
+ * The service refused the call before it began. It records each refusal with this exact error. The
+ * code of an `execute` call can have acted before one of its own calls was refused.
+ */
 function isDeclined(call: unknown) {
   const error = settingAt(call, "state", "error");
 
   return (
+    settingAt(call, "name") !== "execute" &&
     settingAt(error, "type") === "aborted" &&
     settingAt(error, "message") === "The user declined this tool call"
   );
@@ -1104,6 +1138,11 @@ function isHarmlessFailure(route: RestrictedRoute, call: unknown) {
   return callStatus(call) === "error" && isWithoutEffect;
 }
 
+/** Nobody can refuse a call of a finished session any more. */
+function isNeverOpen() {
+  return false;
+}
+
 /**
  * Look for a tool call that the stage must not have. Another client can answer a waiting request,
  * so only the history shows what had an effect. Reads the file system to resolve links.
@@ -1111,8 +1150,9 @@ function isHarmlessFailure(route: RestrictedRoute, call: unknown) {
  * @param directory Checkout that the service opened.
  * @param messages Session messages of any shape.
  * @param answered Calls whose requests Tessera answered with a permission.
- * @param progress Pass `running` while the session works, which skips its unfinished calls. Omit it
- * for a finished session, where an unfinished call can have had an effect.
+ * @param isStillOpen Recognizes a call that can still be refused, which is then skipped. Pass
+ * `isUnfinished` while the session works. Omit it for a finished session, where an unfinished call
+ * can have had an effect.
  * @returns True if any call is neither harmless nor an answered read that the route permits now.
  */
 export function hasForbiddenCall(
@@ -1120,7 +1160,7 @@ export function hasForbiddenCall(
   directory: string,
   messages: readonly unknown[],
   answered: readonly AnsweredCall[],
-  progress?: "running",
+  isStillOpen: (call: unknown) => boolean = isNeverOpen,
 ): boolean {
   /** Tessera answered the request of this call. */
   function isAnswered(messageID: unknown, callID: string) {
@@ -1130,11 +1170,6 @@ export function hasForbiddenCall(
     }
 
     return answered.some(namesCall);
-  }
-
-  /** The call can still be refused, because the session goes on. */
-  function isStillOpen(call: unknown) {
-    return progress === "running" && isUnfinished(call);
   }
 
   /** The call is a completed read that Tessera answered and that the route permits now. */

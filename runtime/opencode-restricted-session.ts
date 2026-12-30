@@ -6,6 +6,7 @@ import {
   decideRead,
   effectiveEvidence,
   hasForbiddenCall,
+  isUnfinished,
   sessionPermissions,
   withoutLoadedInstructions,
   type AnsweredCall,
@@ -29,6 +30,7 @@ import {
 } from "./operations.ts";
 import {
   decideRestriction,
+  findingFor,
   type ControlEvidence,
   type Decision,
   type Gate,
@@ -53,6 +55,8 @@ type Host = Pick<
   | "canAccess"
   /** Ask which service answers without opening the project. */
   | "checkService"
+  /** Read every message of a session again. */
+  | "readHistory"
 > & {
   /** Bound one request and hide its transport error. */
   remote: typeof remote;
@@ -410,7 +414,7 @@ export function routeRestriction(route: RestrictedRoute) {
 export function restrictedStage(route: RestrictedRoute, options: Options, host: Host) {
   const { baseUrl, directory } = options;
 
-  const { client, canAccess, checkService, remote: bounded, answers } = host;
+  const { client, canAccess, checkService, readHistory, remote: bounded, answers } = host;
 
   const { stage } = route.restriction;
 
@@ -452,36 +456,55 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   });
 
   /** Tell the receiver of the caller what a passed gate did not prove, also if that is nothing. */
-  function discloseGaps(gate: Gate, gaps: Gaps) {
-    /** Hand the gaps over once. */
-    function handOver() {
-      options.disclose?.(gate, gaps);
+  const discloseGaps = Effect.fn(function* (gate: Gate, gaps: Gaps) {
+    const { disclose } = options;
+
+    if (disclose) {
+      return yield* Effect.try({
+        /** Hand the gaps over once. */
+        try: function handOver() {
+          disclose(gate, gaps);
+        },
+        // The error of the receiver stays private.
+        catch: unknownOperationOutcome,
+      });
     }
 
-    return Effect.try({
-      try: handOver,
-      // A gap that nobody has taken must stop the call. The error of the receiver stays private.
-      catch: unknownOperationOutcome,
-    });
-  }
+    // A gap that nobody has taken must stop the call.
+    if (gaps.length > 0) {
+      return yield* uncertain;
+    }
+  });
 
   /** Refuse the described process unless the files that it would load pass. */
   function judgeStart(info: unknown) {
     return requirePass("activation", startupEvidence(info));
   }
 
-  /** Refuse a service before anything opens the project. */
-  const admit = Effect.fn(function* (info: unknown) {
+  /**
+   * Refuse a service before anything opens the project. The files are judged on both sides of the
+   * anonymous request: before it, so that an unfit service gets no request, and after it, because
+   * they can change while it is on its way.
+   */
+  const admit = Effect.fn(function* (
+    info: unknown,
+    confirmAccess: Effect.Effect<void, RuntimeFailure>,
+  ) {
+    yield* judgeStart(info);
+
+    yield* requireAuthenticated(baseUrl, options.fetch ?? fetch, stage, bounded);
+
     const gaps = yield* judgeStart(info);
 
-    yield* requireAuthenticated(baseUrl, options.fetch ?? fetch, stage);
+    // No guarded read covers the anonymous request, and access can end during it.
+    yield* confirmAccess;
 
     yield* discloseGaps("activation", gaps);
   });
 
   /**
-   * Judge a service again after `admit` has passed in the same call. The approved process cannot
-   * drop the password that it has just required, so no second anonymous request is sent.
+   * Judge the process and its files again after `admit` has passed in the same call. This sends no
+   * second anonymous request.
    */
   const admitAgain = Effect.fn(function* (info: unknown) {
     const gaps = yield* judgeStart(info);
@@ -631,14 +654,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
   /** Refuse the stage because its agent never appeared. */
   function refuseUnlistedAgent() {
-    return Effect.fail(
-      denialOf([
-        {
-          stage,
-          ...controlEvidence("agent", "agent", "Missing"),
-        },
-      ]),
-    );
+    return Effect.fail(denialOf([findingFor(stage, controlEvidence("agent", "agent", "Missing"))]));
   }
 
   /**
@@ -872,38 +888,48 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     yield* sent;
   });
 
-  /** Refuse a history with a call that could have acted without an answer of this adapter. */
+  /**
+   * Remove the approved instructions that the service itself added to the history. Any other message
+   * that claims to show instructions leaves the outcome unknown. It is no denial, because a denial
+   * would also keep the stage from being stopped.
+   */
+  const ownMessages = Effect.fn(function* (messages: readonly unknown[]) {
+    const others = withoutLoadedInstructions(route, checkout(), messages);
+
+    if (others.some(showsInstructions)) {
+      return yield* new RuntimeFailure({
+        reason: "UnknownOutcome",
+        blockers: [findingFor(stage, controlEvidence("instructions", "context", "Unprovable"))],
+      });
+    }
+
+    return others;
+  });
+
+  /**
+   * Refuse a history with a call that could have acted without an answer of this adapter. Only a
+   * running session has calls that can still be refused.
+   */
   const requireOwnCalls = Effect.fn(function* (
     target: Target,
     { saved, messages }: ReadSession,
-    progress?: "running",
+    isStillOpen?: typeof isUnfinished,
   ) {
     const answered = yield* answers.answered(target.operationId, saved.session);
 
     // The model writes absolute paths below the directory that the service opened, which can be a
     // link, so the real path would not match them.
-    if (hasForbiddenCall(route, directory, messages, answered, progress)) {
+    if (hasForbiddenCall(route, directory, messages, answered, isStillOpen)) {
       return yield* uncertain;
     }
   });
 
-  /**
-   * Judge the running stage and its calls again, then answer each waiting request. The last argument
-   * fails once a cancellation is saved, so that no reply lets a cancelled stage go on.
-   */
-  const resume = Effect.fn(function* (
-    target: Target,
-    read: ReadSession,
+  /** List the requests that wait for an answer in the session. */
+  const listWaiting = Effect.fn(function* (
+    { session: sessionID }: Located,
     whileAllowed: GuardedRead,
-    requireUncancelled: Effect.Effect<void, RuntimeFailure>,
   ) {
-    yield* judgeSession("resume", read.saved, whileAllowed);
-
-    yield* requireOwnCalls(target, read, "running");
-
-    const sessionID = read.saved.session;
-
-    /** Request everything that waits for an answer in this session. */
+    /** Request everything that waits in this session. */
     function requestWaiting(signal: AbortSignal) {
       return client.permission.list(
         {
@@ -920,6 +946,56 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     if (!areWaitingRequests(requests)) {
       return yield* uncertain;
     }
+
+    return requests;
+  });
+
+  /**
+   * Read the history again and judge the calls of the running session. A call that another client
+   * permitted after the last read shows only here.
+   */
+  const requireFreshCalls = Effect.fn(function* (
+    target: Target,
+    saved: Located,
+    whileAllowed: GuardedRead,
+  ) {
+    const history = yield* readHistory(saved.session, whileAllowed);
+
+    const messages = yield* ownMessages(history);
+
+    const read = {
+      saved,
+      messages,
+    };
+
+    yield* requireOwnCalls(target, read, isUnfinished);
+  });
+
+  /**
+   * Judge the running stage and its calls again, then answer each waiting request. The last argument
+   * fails once a cancellation is saved, so that no reply lets a cancelled stage go on.
+   */
+  const resume = Effect.fn(function* (
+    target: Target,
+    read: ReadSession,
+    whileAllowed: GuardedRead,
+    requireUncancelled: Effect.Effect<void, RuntimeFailure>,
+  ) {
+    const { saved } = read;
+
+    yield* judgeSession("resume", saved, whileAllowed);
+
+    yield* requireOwnCalls(target, read, isUnfinished);
+
+    const requests = yield* listWaiting(saved, whileAllowed);
+
+    // The judgement and the list took time, in which another client could permit a call. A short
+    // window between this read and each answer remains.
+    if (requests.length > 0) {
+      yield* requireFreshCalls(target, saved, whileAllowed);
+    }
+
+    const sessionID = saved.session;
 
     for (const request of requests) {
       // Another client can cancel at any time, so nothing else may wait between this and the reply.
@@ -945,29 +1021,6 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   function admitSubmission(located: Located, whileAllowed: GuardedRead, payload: string) {
     return judgeSession("submission", located, whileAllowed, payload);
   }
-
-  /**
-   * Remove the approved instructions that the service itself added to the history. Any other message
-   * that claims to show instructions leaves the outcome unknown. It is no denial, because a denial
-   * would also keep the stage from being stopped.
-   */
-  const ownMessages = Effect.fn(function* (messages: readonly unknown[]) {
-    const others = withoutLoadedInstructions(route, checkout(), messages);
-
-    if (others.some(showsInstructions)) {
-      return yield* new RuntimeFailure({
-        reason: "UnknownOutcome",
-        blockers: [
-          {
-            stage,
-            ...controlEvidence("instructions", "context", "Unprovable"),
-          },
-        ],
-      });
-    }
-
-    return others;
-  });
 
   return {
     startupEvidence,

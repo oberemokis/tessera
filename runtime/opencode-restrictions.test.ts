@@ -10,6 +10,7 @@ import {
   effectiveEvidence,
   hasForbiddenCall,
   isProtectedName,
+  isUnfinished,
   isWithin,
   sessionPermissions,
   withoutLoadedInstructions,
@@ -1506,15 +1507,89 @@ it.each<{
   },
 );
 
-/** Report how often the root instructions are loaded, at most once, and supplied. */
-function rootInstructions(loaded: number, supplied: number): Observed {
+/** Let the stage of a route run without these controls. */
+function excusing(route: RestrictedRoute, ...optional: Control[]): RestrictedRoute {
+  return {
+    ...route,
+    restriction: {
+      ...route.restriction,
+      optional,
+    },
+  };
+}
+
+it.each<{
+  /** Name the state of the compiled document in the title. */
+  readonly state: string;
+
+  /** Supply the observation with that document. */
+  readonly observed: Observed;
+
+  /** Name the broken rule. */
+  readonly rule: ControlEvidence["rule"];
+}>([
+  {
+    state: "differs",
+    observed: loadedBeside({
+      ...detailedDocument(),
+      snapshots: false,
+    }),
+    rule: "Differs",
+  },
+  {
+    state: "is missing",
+    observed: observedWith({
+      config: [
+        {
+          type: "directory",
+          path: settings,
+        },
+      ],
+    }),
+    rule: "Missing",
+  },
+])(
+  "refuse a compiled document that $state with every control optional",
+  /** The route names a service, so no option excuses what that service loaded. */
+  function refuseExcusedDocument({ observed, rule }) {
+    const route = excusing(approvedRoute(), ...Control.literals);
+
+    const refused = judge(observed, route);
+
+    const accepted = judge(loadedBeside(detailedDocument()), route);
+
+    expectDecision(
+      refused,
+      refusal(
+        finding("plugins", rule, "settings"),
+        finding("mcp", rule, "settings"),
+        finding("hooks", rule, "settings"),
+        finding("warming", rule, "settings"),
+      ),
+    );
+
+    expectDecision(accepted, admission(route));
+  },
+);
+
+/** Count the copies of the root instruction in one observation. */
+type Copies = {
+  /** Count the copies that the service loads, which is none or one. */
+  readonly loaded: 0 | 1;
+
+  /** Count the copies that the submission holds. */
+  readonly supplied: number;
+};
+
+/** Report how often the root instructions are loaded and supplied. */
+function rootInstructions({ loaded, supplied }: Copies): Observed {
   return observedWith({
     context: liveContext(approvedRoute().tools, loaded === 1 ? [instructionPart()] : []),
     supplied: new Map([["AGENTS.md", supplied]]),
   });
 }
 
-it.each([
+it.each<Copies>([
   {
     loaded: 0,
     supplied: 1,
@@ -1526,23 +1601,21 @@ it.each([
 ])(
   "admit root instructions loaded $loaded and supplied $supplied times",
   /** The model gets the approved rules exactly once. */
-  function admitOneCopy({ loaded, supplied }) {
-    const observed = rootInstructions(loaded, supplied);
+  function admitOneCopy(copies) {
+    const observed = rootInstructions(copies);
 
     expectDecision(judge(observed), admission());
   },
 );
 
-it.each<{
-  /** Count the copies that the service loads. */
-  readonly loaded: number;
-
-  /** Count the copies that the submission holds. */
-  readonly supplied: number;
-
+/** Pair a wrong number of copies with the rule that it breaks. */
+type WrongCopies = Copies & {
   /** Name the broken rule. */
   readonly rule: ControlEvidence["rule"];
-}>([
+};
+
+/** Cover no copy and two copies of the root instruction. */
+const wrongCopies: WrongCopies[] = [
   {
     loaded: 0,
     supplied: 0,
@@ -1558,17 +1631,41 @@ it.each<{
     supplied: 2,
     rule: "Differs",
   },
-])(
+];
+
+/** The one supplied copy that every refusal is compared with. */
+const oneCopy: Copies = {
+  loaded: 0,
+  supplied: 1,
+};
+
+it.each(wrongCopies)(
   "refuse root instructions loaded $loaded and supplied $supplied times",
   /** One supplied copy alone passes. */
-  function refuseCopies({ loaded, supplied, rule }) {
-    const refused = judge(rootInstructions(loaded, supplied));
+  function refuseCopies({ rule, ...copies }) {
+    const refused = judge(rootInstructions(copies));
 
-    const accepted = judge(rootInstructions(0, 1));
+    const accepted = judge(rootInstructions(oneCopy));
 
     expectDecision(refused, refusal(finding("instructions", rule, "context")));
 
     expectDecision(accepted, admission());
+  },
+);
+
+it.each(wrongCopies)(
+  "refuse optional instructions loaded $loaded and supplied $supplied times",
+  /** No option excuses the number of copies of a root instruction. */
+  function refuseExcusedCopies({ rule, ...copies }) {
+    const route = excusing(approvedRoute(), "instructions");
+
+    const refused = judge(rootInstructions(copies), route);
+
+    const accepted = judge(rootInstructions(oneCopy), route);
+
+    expectDecision(refused, refusal(finding("instructions", rule, "context")));
+
+    expectDecision(accepted, admission(route));
   },
 );
 
@@ -1588,6 +1685,10 @@ it.each([
   ".env_local",
   ".envrc",
   ".envrc.local",
+  ".envs",
+  ".envprod",
+  ".envlocal",
+  ".ENVS",
   ".ENV.EXAMPLE",
   ".git",
   "process.env.ts",
@@ -1601,7 +1702,14 @@ it.each([
   },
 );
 
-it.each([".env.example", "environment.ts", ".environment", "env.ts", ".gitignore"])(
+it.each([
+  ".env.example",
+  "environment.ts",
+  ".environment",
+  ".environments",
+  "env.ts",
+  ".gitignore",
+])(
   "leave the name %s readable",
   /** The name only resembles a protected one, or is the approved example. */
   function keepName(name) {
@@ -2434,16 +2542,18 @@ function failedCall(name: string, type: string, message: string) {
 /** The text with which the service records a refusal. */
 const declined = "The user declined this tool call";
 
-/** Judge one call while the stage runs and after it, with a route that offers `edit`. */
-function judgeCall(part: unknown, answered: typeof answeredCalls = answeredCalls) {
+/** Judge one call while the stage runs and after it, by default with a route that offers `edit`. */
+function judgeCall(
+  part: unknown,
+  answered: typeof answeredCalls = answeredCalls,
+  route: RestrictedRoute = readRoute(["read", "edit"]),
+) {
   const { directory } = createCheckout();
-
-  const route = readRoute(["read", "edit"]);
 
   const messages = [assistantMessage(part)];
 
   return {
-    running: hasForbiddenCall(route, directory, messages, answered, "running"),
+    running: hasForbiddenCall(route, directory, messages, answered, isUnfinished),
     finished: hasForbiddenCall(route, directory, messages, answered),
   };
 }
@@ -2456,7 +2566,7 @@ function expectForbidden(
   expect(observed).toStrictEqual(expected);
 }
 
-/** Describe a call that never or always counts as forbidden. */
+/** Describe one call to judge during and after the stage. */
 type CallCase = {
   /** Name the call in the title. */
   readonly call: string;
@@ -2466,6 +2576,9 @@ type CallCase = {
 
   /** Supply other answered calls than those of the helpers. */
   readonly answered?: typeof answeredCalls;
+
+  /** Supply another route than the one that offers `edit`. */
+  readonly route?: RestrictedRoute;
 };
 
 /** Cover the calls without a forbidden effect. */
@@ -2551,16 +2664,42 @@ function forbiddenCalls(): CallCase[] {
       call: "a completed call of an offered tool",
       part: sourceCall("edit", "completed"),
     },
+    {
+      // The code of such a call can have acted before one of its own calls was refused.
+      call: "a declined execute call",
+      part: failedCall("execute", "aborted", declined),
+      route: readRoute(["read", "edit", "execute"]),
+    },
+    {
+      call: "a failed unnamed tool with tools optional",
+      part: failedCall("shell", "synthetic", "Synthetic failure."),
+      route: excusing(readRoute(["read", "edit"]), "tools"),
+    },
+    {
+      call: "a call of an unknown status",
+      part: sourceCall("read", "synthetic"),
+    },
+    {
+      call: "a failed call without a name",
+      part: {
+        type: "tool",
+        id: "call_synthetic",
+        state: {
+          status: "error",
+          input: {},
+        },
+      },
+    },
   ];
 }
 
 it.each(forbiddenCalls())(
   "forbid $call during and after the stage",
   /** An answered read of a source file passes beside each. */
-  function forbidCall({ part, answered }) {
-    const refused = judgeCall(part, answered);
+  function forbidCall({ part, answered, route }) {
+    const refused = judgeCall(part, answered, route);
 
-    const accepted = judgeCall(completedRead("src/a.ts"));
+    const accepted = judgeCall(completedRead("src/a.ts"), answeredCalls, route);
 
     expectForbidden(refused, {
       running: true,
@@ -2590,7 +2729,7 @@ it.each<CallCase>([
 ])(
   "forbid $call only after the stage",
   /** An unfinished call can still be refused while the stage runs. */
-  function awaitCall({ part }) {
+  function judgeUnfinishedCall({ part }) {
     const observed = judgeCall(part);
 
     expectForbidden(observed, {

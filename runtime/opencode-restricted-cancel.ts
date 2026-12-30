@@ -68,7 +68,7 @@ const isSessionRecord = S.is(sessionRecord);
 
 /**
  * Report that another process has taken the address. The stop must recognize this one failure,
- * because every other lost read still lets it go on.
+ * because every other lost read of the observation still lets it go on.
  */
 const otherProcess = new RuntimeFailure({
   reason: "UnknownOutcome",
@@ -158,7 +158,10 @@ export function restrictedCancellation(stage: Stage, host: Host) {
     }
   });
 
-  /** Judge the service again directly before the project opens, because both can change. */
+  /**
+   * Judge the service again directly before the project opens, because both can change. This neither
+   * waits for the service nor discloses anything, so it needs no access check of its own.
+   */
   const admitReading = Effect.fn(function* (info: unknown) {
     yield* stage.admitProcess(info).pipe(Effect.mapError(reportOtherProcess));
 

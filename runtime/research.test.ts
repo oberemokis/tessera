@@ -772,14 +772,26 @@ function presentApproval(
   );
 }
 
-/** Record each read that Tessera asks about, then answer with the given approval. */
-function countQuestions(approval: ReadApproval, questions: Target[]): ReadApproval {
-  /** Keep the target of the running check. */
-  function remember() {
-    questions.push(target);
+/** Count the consumptions of an approval of the first read, which the given approval answers. */
+function countConsumptions(approval: ReadApproval) {
+  let runs = 0;
+
+  /** Count one consumption. */
+  function countOne() {
+    runs++;
   }
 
-  return approvalOfFirstRead(Effect.andThen(Effect.sync(remember), askForFirstRead(approval)));
+  /** Report how often the approval was consumed. */
+  function countRuns() {
+    return runs;
+  }
+
+  const consume = Effect.andThen(Effect.sync(countOne), askForFirstRead(approval));
+
+  return {
+    approval: approvalOfFirstRead(consume),
+    countRuns,
+  };
 }
 
 /** Let the ledger check the approval, then end the same transaction in the given way. */
@@ -857,7 +869,7 @@ function countedConsumption(answer: boolean) {
   let runs = 0;
 
   /** Count one run and answer it. */
-  function answerOnce() {
+  function countAndAnswer() {
     runs++;
 
     return answer;
@@ -869,7 +881,7 @@ function countedConsumption(answer: boolean) {
   }
 
   return {
-    consume: Effect.sync(answerOnce),
+    consume: Effect.sync(countAndAnswer),
     countRuns,
   };
 }
@@ -971,6 +983,78 @@ test.each([true, false])(
   },
 );
 
+test(
+  "permit nothing with an expiry that is not a number",
+  /** The same read passes with a numbered expiry and consumes nothing without one. */
+  async function refuseUnknownExpiry() {
+    const refused = countedConsumption(true);
+
+    const accepted = countedConsumption(true);
+
+    const undated = approvalOfFirstRead(refused.consume, readDigest(profile()), Number.NaN);
+
+    const dated = approvalOfFirstRead(accepted.consume, readDigest(profile()), approvalExpiry);
+
+    setClock(approvalExpiry - 1);
+
+    const refusal = await Effect.runPromise(Effect.scoped(askForFirstRead(undated)));
+
+    const permission = await Effect.runPromise(Effect.scoped(askForFirstRead(dated)));
+
+    expectAnswer(refusal, false);
+
+    expectRuns(refused.countRuns(), 0);
+
+    expectAnswer(permission, true);
+
+    expectRuns(accepted.countRuns(), 1);
+  },
+);
+
+/** Describe a service that no test reaches, behind this transport. */
+function offlineOptions(send: typeof fetch): Options {
+  return {
+    baseUrl: "http://127.0.0.1:4096",
+    headers: {},
+    directory: "/checkout",
+    workspace: "left",
+    model: {
+      id: "fixture",
+      providerID: "probe",
+    },
+    allow: allowEverything,
+    fetch: send,
+  };
+}
+
+/** Permit every read without being an approval that the research module built. */
+function permitUnapproved(): SubmissionGuard {
+  return Effect.succeed(true);
+}
+
+/** Each of these layers was described. */
+function expectLayers(observed: readonly unknown[], expected: number) {
+  expect(observed).toHaveLength(expected);
+}
+
+test(
+  "demand a read approval that the research module built",
+  /** The typecheck holds both refusals, beside the call that compiles. Nothing is built. */
+  function demandBuiltApproval() {
+    const options = offlineOptions(fetch);
+
+    const layers = [
+      // @ts-expect-error The approval cannot be left out.
+      openCodeResearch(options, profile()),
+      // @ts-expect-error Only `readApproval` and `noReadApproval` supply an approval.
+      openCodeResearch(options, profile(), permitUnapproved),
+      openCodeResearch(options, profile(), noReadApproval),
+    ];
+
+    expectLayers(layers, 3);
+  },
+);
+
 /** The policy permits every action except the grant of a read. */
 function allowsAllButGrant(_: Target, action: string) {
   return action !== "grant";
@@ -1034,11 +1118,6 @@ function expectUngranted(observed: readonly unknown[]) {
   ]);
 }
 
-/** Tessera asked for an approval exactly this often. */
-function expectQuestions(observed: readonly Target[], expected: number) {
-  expect(observed).toHaveLength(expected);
-}
-
 /** The ledger gave these verdicts before each transaction stopped. */
 function expectVerdicts(observed: readonly boolean[], expected: readonly boolean[]) {
   expect(observed).toEqual(expected);
@@ -1084,18 +1163,7 @@ postgresSuite(
           });
         };
 
-        const plain: Options = {
-          baseUrl: "http://127.0.0.1:4096",
-          headers: {},
-          directory: "/checkout",
-          workspace: "left",
-          model: {
-            id: "fixture",
-            providerID: "probe",
-          },
-          allow: allowEverything,
-          fetch: countRequest,
-        };
+        const plain = offlineOptions(countRequest);
 
         const restricted: Options = {
           ...plain,
@@ -2618,9 +2686,9 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const questions: Target[] = [];
+            const counted = countConsumptions(presentApproval(sql, issued));
 
-            const approval = countQuestions(presentApproval(sql, issued), questions);
+            const { approval } = counted;
 
             native.request(profile());
 
@@ -2637,7 +2705,7 @@ postgresSuite(
 
             expectOutcome(await database().runPromise(nameOutcome(refused.grant)), "Denied");
 
-            expectQuestions(questions, 0);
+            expectRuns(counted.countRuns(), 0);
 
             expectNativeCalls(native.calls(), []);
 
@@ -2645,7 +2713,7 @@ postgresSuite(
 
             expectCompletedRead(await database().runPromise(first.finish), "completed");
 
-            expectQuestions(questions, 1);
+            expectRuns(counted.countRuns(), 1);
 
             native.request(profile());
 
@@ -2667,7 +2735,7 @@ postgresSuite(
 
             expectModelCalls(calls(), turns);
 
-            expectQuestions(questions, 1);
+            expectRuns(counted.countRuns(), 1);
 
             expectNativeCalls(native.calls(), [hit(session, "alice"), hit(saving, "alice")]);
           },
@@ -2850,9 +2918,9 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const questions: Target[] = [];
+            const counted = countConsumptions(presentApproval(sql, issued));
 
-            const approval = countQuestions(presentApproval(sql, issued), questions);
+            const { approval } = counted;
 
             const original = approvedRead(options, approval);
 
@@ -2888,7 +2956,7 @@ postgresSuite(
 
             expectNativeCalls(native.calls(), [hit(session, "alice")]);
 
-            expectQuestions(questions, 1);
+            expectRuns(counted.countRuns(), 1);
 
             expectOfferedTools(native.offered, [["YouTrack_get_issue"], ["YouTrack_get_issue"]]);
           },

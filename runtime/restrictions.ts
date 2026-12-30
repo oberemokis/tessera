@@ -225,8 +225,13 @@ function evidenceFor(control: Control, evidence: readonly ControlEvidence[]) {
   return supplied.length > 0 ? supplied : [missingEvidence(control)];
 }
 
-/** Copy only the public fields, so that a finding never carries a digest or the mandatory mark. */
-function findingFor(stage: string, item: ControlEvidence): Finding {
+/**
+ * Copy only the public fields, so that a finding never carries a digest or the mandatory mark.
+ * @param stage Name of the restricted stage.
+ * @param item Evidence to explain.
+ * @returns A frozen finding under the name of the stage.
+ */
+export function findingFor(stage: string, item: ControlEvidence): Finding {
   const { control, verdict, source, rule } = item;
 
   return Object.freeze({

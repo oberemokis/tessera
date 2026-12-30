@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,11 +15,16 @@ import { join, relative } from "node:path";
 import { inspect } from "node:util";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+import { sha256 } from "../digest.ts";
 import { startDedicatedService } from "./opencode-dedicated.ts";
+import { startRecordName } from "./opencode-settings.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
 /** Supply what one start needs. */
 type Plan = Parameters<typeof startDedicatedService>[0];
+
+/** Receive the running service of one start. */
+type Started = Effect.Success<ReturnType<typeof startDedicatedService>>;
 
 /** Hold the directories of one disposable service. */
 type Layout = {
@@ -62,6 +68,9 @@ type Report = {
   readonly environment: Readonly<Record<string, string>>;
 };
 
+/** The bytes of the compiled settings. The comment separates them from their decoded value. */
+const compiledSettings = '// Compiled by Tessera.\n{ "update": "disable" }\n';
+
 /** The temporary roots that the current test created. */
 const layouts: Layout[] = [];
 
@@ -81,14 +90,25 @@ function readReport({ report }: Layout): Report {
   return JSON.parse(readFileSync(report, "utf8"));
 }
 
-/** Kill a program that a failed test left behind and remove every temporary directory. */
+/** Kill a program of the layout that a failed test left behind. */
+function killLeftProgram(layout: Layout) {
+  if (!existsSync(layout.report)) {
+    return;
+  }
+
+  const { pid } = readReport(layout);
+
+  const isLeft = isAlive(pid);
+
+  if (isLeft) {
+    process.kill(pid, "SIGKILL");
+  }
+}
+
+/** Kill every program that still runs and remove every temporary directory. */
 function cleanUp() {
   for (const layout of layouts.splice(0)) {
-    const left = existsSync(layout.report) && isAlive(readReport(layout).pid);
-
-    if (left) {
-      process.kill(readReport(layout).pid, "SIGKILL");
-    }
+    killLeftProgram(layout);
 
     rmSync(layout.base, {
       recursive: true,
@@ -121,6 +141,12 @@ const stubbornProgram = `
   setInterval(() => {}, 1000);
 `;
 
+/** Change the compiled settings and only then print the address. */
+const rewritingProgram = `
+  writeFileSync(process.env.OPENCODE_CONFIG_DIR + "/opencode.jsonc", "{}");
+  ${servingProgram()}
+`;
+
 /** Write the program, which first reports what it got and then runs the given statements. */
 function writeProgram({ command, report }: Layout, statements: string) {
   const text = `#!${process.execPath}
@@ -147,7 +173,12 @@ ${statements}
   chmodSync(command, 0o755);
 }
 
-/** Create the directories of one service and its program. */
+/** Locate the compiled file in a settings directory. */
+function compiledPath(settings: string) {
+  return join(settings, "opencode.jsonc");
+}
+
+/** Create the directories of one service, its compiled settings and its program. */
 function createLayout(statements: string = servingProgram()): Layout {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "tessera-dedicated-")));
 
@@ -174,9 +205,20 @@ function createLayout(statements: string = servingProgram()): Layout {
     mkdirSync(path);
   }
 
+  writeFileSync(compiledPath(layout.settings), compiledSettings);
+
   writeProgram(layout, statements);
 
   return layout;
+}
+
+/** Create one more directory below the checkout of a layout. */
+function createBelow(checkout: string, name: string) {
+  const path = join(checkout, name);
+
+  mkdirSync(path);
+
+  return path;
 }
 
 /** Plan one start with synthetic secrets in the environment of the parent. */
@@ -201,10 +243,7 @@ function planFor({ command, checkout, directory, settings, data, home }: Layout)
 }
 
 /** Start the service, look at it while its scope is open, and close the scope. */
-function withService<A>(
-  plan: Plan,
-  look: (started: Effect.Success<ReturnType<typeof startDedicatedService>>) => A,
-) {
+function withService<A>(plan: Plan, look: (started: Started) => A) {
   const started = Effect.timeout(startDedicatedService(plan), "10 seconds");
 
   return Effect.runPromise(Effect.scoped(Effect.map(started, look)));
@@ -215,6 +254,40 @@ function failedStart(plan: Plan) {
   const started = Effect.timeout(startDedicatedService(plan), "10 seconds");
 
   return Effect.runPromise(Effect.scoped(Effect.flip(started)));
+}
+
+/** Keep nothing of a control start. */
+function ignoreService() {}
+
+/** Keep the host of the address. */
+function hostOf({ baseUrl }: Started) {
+  return new URL(baseUrl).host;
+}
+
+/** Keep the named service. */
+function serviceOf({ service }: Started) {
+  return service;
+}
+
+/** Locate the record of the start in the data directory. */
+function recordPath({ data }: Layout) {
+  return join(data, startRecordName);
+}
+
+/** Read the record of the start. */
+function readRecord(layout: Layout) {
+  return JSON.parse(readFileSync(recordPath(layout), "utf8"));
+}
+
+/** Read the started and the recorded process while the service runs. */
+function processesOf(layout: Layout) {
+  /** Pair the process of the service with the one that the record names. */
+  return function readProcesses({ service }: Started) {
+    return {
+      started: service.pid,
+      recorded: readRecord(layout).pid,
+    };
+  };
 }
 
 /** The program of the layout ends within a bounded time. */
@@ -233,15 +306,131 @@ async function expectGone(layout: Layout) {
     .toBe(false);
 }
 
-/** Read the password from a basic authorization header. */
+/** The start failed for this reason. */
+function expectFailure(failure: unknown, reason: RuntimeFailure["reason"]) {
+  expect(failure).toBeInstanceOf(RuntimeFailure);
+
+  expect(failure).toHaveProperty("reason", reason);
+}
+
+/** The plan was refused as unavailable and its program never ran. */
+function expectRefusedBeforeStart(failure: unknown, ran: boolean) {
+  expectFailure(failure, "Unavailable");
+
+  expect(ran).toBe(false);
+}
+
+/** The program of the layout ran. */
+function expectStarted({ report }: Layout) {
+  expect(existsSync(report)).toBe(true);
+}
+
+/** The data directory holds a record of the start or none. */
+function expectRecorded(layout: Layout, recorded: boolean) {
+  expect(existsSync(recordPath(layout))).toBe(recorded);
+}
+
+/** The failure repeats none of these texts. */
+function expectWithheld(failure: unknown, secrets: readonly string[]) {
+  const described = inspect(failure, {
+    depth: 10,
+  });
+
+  for (const secret of secrets) {
+    expect(described).not.toContain(secret);
+  }
+}
+
+/** The service is reached at this host. */
+function expectHost(observed: string, expected: string) {
+  expect(observed).toBe(expected);
+}
+
+/** Read the scheme and the password from a basic authorization header. */
 function passwordOf(authorization: string) {
   const [scheme, encoded = ""] = authorization.split(" ");
 
-  expect(scheme).toBe("Basic");
-
   const credentials = Buffer.from(encoded, "base64").toString("utf8");
 
-  return credentials.slice(credentials.indexOf(":") + 1);
+  return {
+    scheme,
+    password: credentials.slice(credentials.indexOf(":") + 1),
+  };
+}
+
+/** The client sends in the basic scheme the fresh password that the program got. */
+function expectSentPassword(sent: ReturnType<typeof passwordOf>, seen: string | undefined) {
+  expect(sent.scheme).toBe("Basic");
+
+  expect(sent.password).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+
+  expect(seen).toBe(sent.password);
+}
+
+/** The two starts have their own passwords. */
+function expectOtherPassword(later: string, earlier: string) {
+  expect(later).not.toBe(earlier);
+}
+
+/** The program got the standard input mode, a free loopback port and its own directory. */
+function expectLaunch({ args, directory }: Report, layout: Layout) {
+  expect(args).toStrictEqual(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"]);
+
+  expect(directory).toBe(layout.directory);
+}
+
+/** The program got its own places and the named variables, but no secret of the parent. */
+function expectOwnEnvironment({ environment }: Report, layout: Layout) {
+  expect(environment).toMatchObject({
+    HOME: layout.home,
+    XDG_DATA_HOME: layout.data,
+    OPENCODE_CONFIG_DIR: layout.settings,
+    PROBE_KEY: "synthetic-probe-key",
+    OTHER_KEY: "synthetic-other-key",
+  });
+
+  expect(environment).not.toHaveProperty("GITHUB_TOKEN");
+
+  expect(environment).not.toHaveProperty("OPENCODE_PASSWORD");
+}
+
+/** The result names exactly the started process and the places of the plan. */
+function expectService(observed: Started["service"], pid: number, layout: Layout) {
+  expect(observed).toStrictEqual({
+    pid,
+    settings: layout.settings,
+    data: layout.data,
+    home: layout.home,
+  });
+}
+
+/** The record holds exactly these fields. */
+function expectRecord(observed: unknown, expected: object) {
+  expect(observed).toStrictEqual(expected);
+}
+
+/** Each record names its own start, and the two processes differ. */
+function expectOwnRecords(
+  first: ReturnType<ReturnType<typeof processesOf>>,
+  second: ReturnType<ReturnType<typeof processesOf>>,
+) {
+  expect(first.recorded).toBe(first.started);
+
+  expect(second.recorded).toBe(second.started);
+
+  expect(second.started).not.toBe(first.started);
+}
+
+/** The target of the former link keeps its bytes, and the record is a file of its own. */
+function expectReplacedLink(path: string, target: string, content: string) {
+  expect(readFileSync(target, "utf8")).toBe(content);
+
+  expect(lstatSync(path).isSymbolicLink()).toBe(false);
+}
+
+/** The program ran while its scope was open. */
+function expectRunning(running: boolean) {
+  expect(running).toBe(true);
 }
 
 // The stand-in is a script with an interpreter line, which Windows does not run.
@@ -250,7 +439,7 @@ describe.skipIf(process.platform === "win32")(
   /** Cover the start and the end of one dedicated service. */
   function coverDedicatedService() {
     it.each<{
-      /** Name the refused place of the plan. */
+      /** Name the refused part of the plan. */
       readonly place: string;
 
       /** Turn the valid plan into the refused one. */
@@ -323,12 +512,8 @@ describe.skipIf(process.platform === "win32")(
         place: "a working directory in the checkout",
         /** Work below the checkout. */
         change: function workBelowCheckout({ checkout }) {
-          const directory = join(checkout, "below");
-
-          mkdirSync(directory);
-
           return {
-            directory,
+            directory: createBelow(checkout, "below"),
           };
         },
       },
@@ -349,16 +534,54 @@ describe.skipIf(process.platform === "win32")(
         place: "a link into the checkout",
         /** Work behind a link whose target lies below the checkout. */
         change: function workThroughLink({ base, checkout }) {
-          const target = join(checkout, "below");
+          const target = createBelow(checkout, "below");
 
           const directory = join(base, "link");
-
-          mkdirSync(target);
 
           symlinkSync(target, directory);
 
           return {
             directory,
+          };
+        },
+      },
+      {
+        place: "settings in the checkout",
+        /** Compile below the checkout, with a readable file so that only the place counts. */
+        change: function compileBelowCheckout({ checkout }) {
+          const settings = createBelow(checkout, "compiled");
+
+          writeFileSync(compiledPath(settings), compiledSettings);
+
+          return {
+            settings,
+          };
+        },
+      },
+      {
+        place: "a data directory in the checkout",
+        /** Keep the data below the checkout. */
+        change: function storeBelowCheckout({ checkout }) {
+          return {
+            data: createBelow(checkout, "data"),
+          };
+        },
+      },
+      {
+        place: "a home in the checkout",
+        /** Keep the home below the checkout. */
+        change: function liveBelowCheckout({ checkout }) {
+          return {
+            home: createBelow(checkout, "home"),
+          };
+        },
+      },
+      {
+        place: "a named OpenCode variable",
+        /** Name a variable that decides what the service loads. */
+        change: function nameServiceVariable() {
+          return {
+            variables: ["OPENCODE_CONFIG"],
           };
         },
       },
@@ -377,17 +600,59 @@ describe.skipIf(process.platform === "win32")(
 
         const ran = existsSync(layout.report);
 
-        await withService(
-          valid,
-          /** Keep nothing of the control start. */
-          function ignoreService() {},
-        );
+        await withService(valid, ignoreService);
 
-        expect(failure).toBeInstanceOf(RuntimeFailure);
+        expectRefusedBeforeStart(failure, ran);
 
-        expect(ran).toBe(false);
+        expectStarted(layout);
+      },
+      30000,
+    );
 
-        expect(existsSync(layout.report)).toBe(true);
+    it(
+      "refuse a plan without compiled settings before the program runs",
+      /** The same plan starts once the file is back. */
+      async function requireCompiledFile() {
+        const layout = createLayout();
+
+        const path = compiledPath(layout.settings);
+
+        rmSync(path);
+
+        const failure = await failedStart(planFor(layout));
+
+        const ran = existsSync(layout.report);
+
+        writeFileSync(path, compiledSettings);
+
+        await withService(planFor(layout), ignoreService);
+
+        expectRefusedBeforeStart(failure, ran);
+
+        expectStarted(layout);
+      },
+      30000,
+    );
+
+    it(
+      "report an unknown outcome when the settings change during the start",
+      /** Nobody can tell which bytes the service loaded, so no record names them. */
+      async function refuseChangedSettings() {
+        const layout = createLayout(rewritingProgram);
+
+        const control = createLayout();
+
+        const failure = await failedStart(planFor(layout));
+
+        await withService(planFor(control), ignoreService);
+
+        expectFailure(failure, "UnknownOutcome");
+
+        expectRecorded(layout, false);
+
+        expectRecorded(control, true);
+
+        await expectGone(layout);
       },
       30000,
     );
@@ -406,6 +671,10 @@ describe.skipIf(process.platform === "win32")(
       {
         behaviour: "prints a host name",
         statements: servingProgram("http://localhost:4096"),
+      },
+      {
+        behaviour: "prints an https loopback address",
+        statements: servingProgram("https://127.0.0.1:4096"),
       },
       {
         behaviour: "ends without an address",
@@ -429,27 +698,13 @@ describe.skipIf(process.platform === "win32")(
 
         const failure = await failedStart(planFor(layout));
 
-        const admitted = await withService(
-          planFor(control),
-          /** Keep the address of the control. */
-          function addressOf({ baseUrl }) {
-            return new URL(baseUrl).host;
-          },
-        );
+        const admitted = await withService(planFor(control), hostOf);
 
-        const described = inspect(failure, {
-          depth: 10,
-        });
+        expectFailure(failure, "UnknownOutcome");
 
-        expect(failure).toBeInstanceOf(RuntimeFailure);
+        expectWithheld(failure, ["synthetic-secret-output", layout.base]);
 
-        expect(failure).toHaveProperty("reason", "UnknownOutcome");
-
-        expect(described).not.toContain("synthetic-secret-output");
-
-        expect(described).not.toContain(layout.base);
-
-        expect(admitted).toBe("127.0.0.1:4096");
+        expectHost(admitted, "127.0.0.1:4096");
 
         await expectGone(layout);
       },
@@ -462,52 +717,28 @@ describe.skipIf(process.platform === "win32")(
       async function acceptIpv6() {
         const layout = createLayout(servingProgram("http://[::1]:4096"));
 
-        const host = await withService(
-          planFor(layout),
-          /** Keep the address. */
-          function addressOf({ baseUrl }) {
-            return new URL(baseUrl).host;
-          },
-        );
+        const host = await withService(planFor(layout), hostOf);
 
-        expect(host).toBe("[::1]:4096");
+        expectHost(host, "[::1]:4096");
       },
       30000,
     );
 
     it(
       "start the program with its own places and only the named variables",
-      /** The service gets the standard input mode on a free loopback port. */
+      /** The result names the same process and places as the program got. */
       async function startWithOwnPlaces() {
         const layout = createLayout();
 
-        const pid = await withService(
-          planFor(layout),
-          /** Keep the process that the start names. */
-          function processOf({ service }) {
-            return service.pid;
-          },
-        );
+        const service = await withService(planFor(layout), serviceOf);
 
-        const { args, directory, environment, pid: started } = readReport(layout);
+        const report = readReport(layout);
 
-        expect(pid).toBe(started);
+        expectService(service, report.pid, layout);
 
-        expect(args).toStrictEqual(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"]);
+        expectLaunch(report, layout);
 
-        expect(directory).toBe(layout.directory);
-
-        expect(environment).toMatchObject({
-          HOME: layout.home,
-          XDG_DATA_HOME: layout.data,
-          OPENCODE_CONFIG_DIR: layout.settings,
-          PROBE_KEY: "synthetic-probe-key",
-          OTHER_KEY: "synthetic-other-key",
-        });
-
-        expect(environment).not.toHaveProperty("GITHUB_TOKEN");
-
-        expect(environment).not.toHaveProperty("OPENCODE_PASSWORD");
+        expectOwnEnvironment(report, layout);
       },
       30000,
     );
@@ -520,10 +751,8 @@ describe.skipIf(process.platform === "win32")(
 
         const second = createLayout();
 
-        /** Read the password that the client must send. */
-        function sentPassword({
-          headers,
-        }: Effect.Success<ReturnType<typeof startDedicatedService>>) {
+        /** Read what the client must send. */
+        function sentPassword({ headers }: Started) {
           return passwordOf(headers.authorization);
         }
 
@@ -531,44 +760,100 @@ describe.skipIf(process.platform === "win32")(
 
         const later = await withService(planFor(second), sentPassword);
 
-        const firstSeen = readReport(first).environment.OPENCODE_SERVER_PASSWORD;
+        expectSentPassword(earlier, readReport(first).environment.OPENCODE_SERVER_PASSWORD);
 
-        const secondSeen = readReport(second).environment.OPENCODE_SERVER_PASSWORD;
+        expectSentPassword(later, readReport(second).environment.OPENCODE_SERVER_PASSWORD);
 
-        expect(earlier).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-
-        expect(later).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-
-        expect(later).not.toBe(earlier);
-
-        expect(firstSeen).toBe(earlier);
-
-        expect(secondSeen).toBe(later);
+        expectOtherPassword(later.password, earlier.password);
       },
       30000,
     );
 
     it(
-      "record the process, the settings and the sorted variable names without values",
+      "record the process, the places, the settings digest and the sorted variable names",
       /** The record lies in the data directory while the service runs. */
       async function recordStart() {
         const layout = createLayout();
 
-        const record = await withService(
-          planFor(layout),
-          /** Read the record while the scope is open. */
-          function readRecord() {
-            const text = readFileSync(join(layout.data, "tessera-service.json"), "utf8");
+        /** Read the record while the scope is open. */
+        function openRecord() {
+          return readRecord(layout);
+        }
 
-            return JSON.parse(text);
-          },
-        );
+        const record = await withService(planFor(layout), openRecord);
 
-        expect(record).toStrictEqual({
+        expectRecord(record, {
           pid: readReport(layout).pid,
           settings: layout.settings,
+          home: layout.home,
+          settingsDigest: sha256(compiledSettings),
           variables: ["OTHER_KEY", "PROBE_KEY"],
         });
+      },
+      30000,
+    );
+
+    it(
+      "record the second process after two starts on one data directory",
+      /** The record of an earlier service does not stop a later start. */
+      async function startTwice() {
+        const layout = createLayout();
+
+        const plan = planFor(layout);
+
+        const first = await withService(plan, processesOf(layout));
+
+        const second = await withService(plan, processesOf(layout));
+
+        expectOwnRecords(first, second);
+      },
+      30000,
+    );
+
+    it(
+      "replace a link at the path of the record and leave its target alone",
+      /** A link must not lead the record to another file. */
+      async function replaceLinkedRecord() {
+        const layout = createLayout();
+
+        const target = join(layout.base, "outside.json");
+
+        const path = recordPath(layout);
+
+        writeFileSync(target, "Synthetic content.");
+
+        symlinkSync(target, path);
+
+        await withService(planFor(layout), ignoreService);
+
+        expectReplacedLink(path, target, "Synthetic content.");
+      },
+      30000,
+    );
+
+    it(
+      "end the program when the data directory cannot take the record",
+      /** A directory holds the path of the record. The start passes once it is gone. */
+      async function refuseUnwritableRecord() {
+        const layout = createLayout();
+
+        const path = recordPath(layout);
+
+        mkdirSync(path);
+
+        const failure = await failedStart(planFor(layout));
+
+        expectFailure(failure, "UnknownOutcome");
+
+        await expectGone(layout);
+
+        rmSync(path, {
+          recursive: true,
+        });
+
+        await withService(planFor(layout), ignoreService);
+
+        expectRecorded(layout, true);
       },
       30000,
     );
@@ -594,15 +879,14 @@ describe.skipIf(process.platform === "win32")(
       async function endWithScope({ statements }) {
         const layout = createLayout(statements);
 
-        const running = await withService(
-          planFor(layout),
-          /** Ask whether the program runs now. */
-          function isRunning({ service }) {
-            return isAlive(service.pid);
-          },
-        );
+        /** Ask whether the program runs now. */
+        function isRunning({ service }: Started) {
+          return isAlive(service.pid);
+        }
 
-        expect(running).toBe(true);
+        const running = await withService(planFor(layout), isRunning);
+
+        expectRunning(running);
 
         await expectGone(layout);
       },

@@ -1,9 +1,12 @@
 import { dirname, join } from "node:path";
 import { sha256 } from "../digest.ts";
-import { approvedInstructions, realPath, type RestrictedRoute } from "./opencode-settings.ts";
+import { approvedInstructions, isWithoutLinks, type RestrictedRoute } from "./opencode-settings.ts";
 import { readRegularFile } from "./regular-file.ts";
 
-/** Count a file that is not the approved one. Beside no number of loaded files it gives one. */
+/**
+ * Count a file that is not the approved one. With any number of loaded copies the total is never
+ * one.
+ */
 const refusedCount = 2;
 
 /** The instruction lies directly in the root of the checkout. */
@@ -11,11 +14,9 @@ function isInRoot([path]: readonly [string, string]) {
   return dirname(path) === ".";
 }
 
-/** No link inside the checkout leads to the file. The checkout itself can lie behind a link. */
-function isOwnFile(checkout: string, path: string) {
-  const root = realPath(checkout);
-
-  return root !== undefined && realPath(join(checkout, path)) === join(root, path);
+/** List the approved instructions of the checkout root with their digests. */
+function rootInstructions(route: RestrictedRoute) {
+  return [...approvedInstructions(route)].filter(isInRoot);
 }
 
 /** Read the present text of one instruction and compare its bytes with the approved digest. */
@@ -31,7 +32,7 @@ function approvedText(
   try {
     const bytes = readRegularFile(join(checkout, path));
 
-    const isApproved = sha256(bytes) === digest && isOwnFile(checkout, path);
+    const isApproved = sha256(bytes) === digest && isWithoutLinks(checkout, path);
 
     return isApproved ? bytes.toString("utf8") : undefined;
   } catch {
@@ -40,12 +41,21 @@ function approvedText(
   }
 }
 
-/** Write a text as it stands between the quotes of a JSON string. */
+/**
+ * Write a text as it stands inside a JSON string.
+ * @param text Text of an instruction.
+ * @returns The escaped text without the quotes around it.
+ */
 function escapedText(text: string) {
   return JSON.stringify(text).slice(1, -1);
 }
 
-/** Count the copies of a text in the payload, both as it is and inside a JSON string. */
+/**
+ * Count the copies of a text in the payload, both as it is and inside a JSON string.
+ * @param payload Exact text of the submission.
+ * @param text Approved text of an instruction.
+ * @returns The number of copies that do not overlap. An empty text counts as one copy.
+ */
 function countCopies(payload: string, text: string) {
   // No payload can show whether it holds an empty text, and the model misses nothing without it.
   if (text === "") {
@@ -85,5 +95,5 @@ export function suppliedCounts(
     return [path, text === undefined ? refusedCount : countCopies(payload, text)];
   }
 
-  return new Map([...approvedInstructions(route)].filter(isInRoot).map(countInstruction));
+  return new Map(rootInstructions(route).map(countInstruction));
 }

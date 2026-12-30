@@ -92,8 +92,13 @@ export type Options = {
 
   /**
    * Receive what a passed gate of the restricted route did not prove, because the restriction
-   * excuses it. Every passed gate calls this, also with an empty list. A call whose receiver throws
-   * ends with an unknown outcome. Without a route nobody calls it.
+   * excuses it. These judgements call it, also with an empty list: the one before a call opens the
+   * project, the one of the process after the claim, and each one of the whole session. The claim
+   * itself, a repeated judgement during a creation and a cancellation do not.
+   *
+   * The receiver is synchronous, so nobody waits for a promise that it returns. A call ends with an
+   * unknown outcome if the receiver throws, or if there is a gap and no receiver. Without a route
+   * nobody calls it.
    */
   disclose?: (gate: Gate, gaps: Gaps) => void;
 
@@ -294,8 +299,14 @@ type Restriction = {
   }[];
 };
 
-/** Refuse the described service before anything opens the project. */
-export type Admission = (info: unknown) => Effect.Effect<void, RuntimeFailure>;
+/**
+ * Refuse the described service before anything opens the project. The second argument fails once
+ * access has ended. An admission that waits runs it before it tells anybody what it has found.
+ */
+export type Admission = (
+  info: unknown,
+  confirmAccess: Effect.Effect<void, RuntimeFailure>,
+) => Effect.Effect<void, RuntimeFailure>;
 
 /** What is known about the end of an attempt when somebody asks to cancel it. */
 export type KnownEnd =
@@ -311,7 +322,10 @@ type CreationGate = {
   /** Judge the service information, which is all that has been requested so far. */
   admit: Admission;
 
-  /** Ask again which process answers and judge it like `admit`. This opens no project. */
+  /**
+   * Ask again which process answers and judge its files. This opens no project, sends no anonymous
+   * request and discloses nothing.
+   */
   readmit: (target: Target) => Effect.Effect<void, RuntimeFailure>;
 
   /**
@@ -673,7 +687,8 @@ export function assignment(
     // Reading the location runs the project's plugins, so refuse an unfit service first.
     const info = yield* checkService(target, action);
 
-    yield* admit(info);
+    // The admission can wait for the service, and its blockers are private once access has ended.
+    yield* withholdFailure(admit(info, confirm(target, action)), target, action);
 
     const whileAllowed = guard(target, action);
 
@@ -1385,6 +1400,7 @@ function adapter(
       client,
       canAccess: assigned.canAccess,
       checkService,
+      readHistory,
       remote,
       answers: openCodeAnswers(sql),
     });
@@ -1597,7 +1613,9 @@ function adapter(
     const info = yield* checkService(target, "dispatch");
 
     if (stage) {
-      yield* stage.admit(info);
+      const admitting = stage.admit(info, confirm(target, "dispatch"));
+
+      yield* withholdFailure(admitting, target, "dispatch");
     }
 
     const whileAllowed = guard(target, "dispatch");

@@ -490,13 +490,13 @@ function scenarioService({ shared, inherit }: Variation) {
       ...(inherit ? process.env : {}),
       ...env,
       // The personal settings lie where OpenCode looks for them without this variable.
-      XDG_CONFIG_HOME: join(dirname(directory), ".config"),
+      XDG_CONFIG_HOME: join(installationAround(directory).home, ".config"),
     };
 
     return shared ? stdioService.start(directory, environment) : startStandIn();
   }
 
-  /** Release the dedicated service, then stop the supervised process. */
+  /** Signal the dedicated service to end, then stop the supervised process. */
   function stop(child: ChildProcessWithoutNullStreams, closed: Promise<void>) {
     ending.abort();
 
@@ -513,13 +513,13 @@ function scenarioService({ shared, inherit }: Variation) {
 
     const { directory } = supervised;
 
-    /** Describe the dedicated service with its own address, credentials and process. */
+    /** Run the test on the dedicated service with its own address, credentials and process. */
     function testDedicated({ service, baseUrl, headers }: DedicatedService) {
       return test({
         baseUrl,
         directory,
         headers,
-        pid: service.pid,
+        service,
       });
     }
 
@@ -549,18 +549,23 @@ function serverApprovals(place: Installation, { server }: Variation) {
   ];
 }
 
-/** Approve one read-only review of the first checkout with the settings as they are now. */
-function approvedRoute(place: Installation, pid: number, variation: Variation): RestrictedRoute {
-  const { home, settings, data } = place;
-
-  const { shared, approve } = variation;
+/**
+ * Approve one read-only review of the first checkout with the settings as they are now. Without a
+ * dedicated service the route names none.
+ */
+function approvedRoute(
+  place: Installation,
+  service: Attachment["service"],
+  variation: Variation,
+): RestrictedRoute {
+  const { approve } = variation;
 
   const approved: RestrictedRoute = {
     restriction: {
       stage: "STAGE-build",
       optional: [],
     },
-    settingsDigest: sha256(readFileSync(join(settings, "opencode.jsonc"))),
+    settingsDigest: sha256(readFileSync(join(place.settings, "opencode.jsonc"))),
     agent: "reviewer",
     tools: ["read"],
     skills: [],
@@ -574,24 +579,19 @@ function approvedRoute(place: Installation, pid: number, variation: Variation): 
     warming: false,
   };
 
-  const route = shared
-    ? approved
-    : {
+  const route = service
+    ? {
         ...approved,
         variables: approvedVariables,
-        service: {
-          pid,
-          settings,
-          data,
-          home,
-        },
-      };
+        service,
+      }
+    : approved;
 
   return approve ? approve(route) : route;
 }
 
-/** Describe a running service, which this fixture or one in another process started. */
-type Attachment = {
+/** Reach a running service that works for the first checkout. */
+type Connection = {
   /** Give the loopback address of the service. */
   baseUrl: string;
 
@@ -600,18 +600,39 @@ type Attachment = {
 
   /** Authenticate the client. */
   headers: Record<string, string>;
+};
 
+/** Describe a running service that this fixture started. */
+type Attachment = Connection & {
+  /** Identify a dedicated service exactly as its start returned it. */
+  service?: DedicatedService["service"];
+};
+
+/** Describe a running service that a fixture in another process started. */
+type RemoteAttachment = Connection & {
   /** Give the process ID of a dedicated service. */
   pid?: number;
 };
+
+/** Identify a dedicated service by its process, because its places follow from the installation. */
+function dedicatedService({ settings, data, home }: Installation, pid: number) {
+  return {
+    pid,
+    settings,
+    data,
+    home,
+  };
+}
 
 /**
  * Rebuild the installation, the options and the approval of a service in another process.
  * @param attachment Address, credentials and process of the service.
  * @returns The parts of `RestrictedService` that need no control of its model.
  */
-export function attachedService({ baseUrl, directory, headers, pid }: Attachment) {
+export function attachedService({ baseUrl, directory, headers, pid }: RemoteAttachment) {
   const place = installationAround(directory);
+
+  const service = pid === undefined ? undefined : dedicatedService(place, pid);
 
   /** List what has started in this installation. */
   function started() {
@@ -621,9 +642,7 @@ export function attachedService({ baseUrl, directory, headers, pid }: Attachment
   return {
     ...place,
     options: serviceOptions(baseUrl, directory, headers, fetch),
-    route: approvedRoute(place, pid ?? 0, {
-      shared: pid === undefined,
-    }),
+    route: approvedRoute(place, service, {}),
     started,
   };
 }
@@ -820,7 +839,7 @@ export async function restrictedFixture(
   }
 
   /** Give the test the running service with its own client. */
-  function runTest({ baseUrl, directory, headers, pid = 0 }: Attachment) {
+  function runTest({ baseUrl, directory, headers, service }: Attachment) {
     const place = installationAround(directory);
 
     /** List what has started in this installation. */
@@ -837,8 +856,7 @@ export async function restrictedFixture(
       ...place,
       ...model,
       options: serviceOptions(baseUrl, directory, headers, transport),
-      // A shared service has no process ID here, and its route names none.
-      route: approvedRoute(place, pid, variation),
+      route: approvedRoute(place, service, variation),
       client: OpenCode.make({
         baseUrl,
         headers,
