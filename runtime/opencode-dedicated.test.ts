@@ -121,15 +121,15 @@ function cleanUp() {
 
 afterEach(cleanUp);
 
-/** Print the address as the service does in its standard input mode. */
-function printAddress(url: string) {
+/** Give the statement that prints the address as the service does in its standard input mode. */
+function addressStatement(url: string) {
   return `console.log(JSON.stringify({ url: ${JSON.stringify(url)} }));`;
 }
 
 /** Print one address and end when standard input ends. */
 function servingProgram(url: string = "http://127.0.0.1:4096") {
   return `
-    ${printAddress(url)}
+    ${addressStatement(url)}
     process.stdin.resume();
     process.stdin.on("end", () => process.exit(0));
   `;
@@ -137,7 +137,7 @@ function servingProgram(url: string = "http://127.0.0.1:4096") {
 
 /** Print the address and end neither on the end of input nor on a polite signal. */
 const stubbornProgram = `
-  ${printAddress("http://127.0.0.1:4096")}
+  ${addressStatement("http://127.0.0.1:4096")}
   process.stdin.resume();
   process.on("SIGTERM", () => {});
   setInterval(() => {}, 1000);
@@ -231,9 +231,9 @@ function createLayout(statements: string = servingProgram()): Layout {
   return layout;
 }
 
-/** Create one more directory below the checkout of a layout. */
-function createBelow(checkout: string, name: string) {
-  const path = join(checkout, name);
+/** Create one more directory below a directory of a layout. */
+function createBelow(parent: string, name: string) {
+  const path = join(parent, name);
 
   mkdirSync(path);
 
@@ -284,18 +284,19 @@ function planFor({ command, checkout, directory, settings, data, home }: Layout)
   };
 }
 
+/** Start the service of a plan and give up after a limit, so that a hanging start fails. */
+function boundedStart(plan: Plan) {
+  return Effect.timeout(startDedicatedService(plan), "10 seconds");
+}
+
 /** Start the service, look at it while its scope is open, and close the scope. */
 function withService<A>(plan: Plan, look: (started: Started) => A) {
-  const started = Effect.timeout(startDedicatedService(plan), "10 seconds");
-
-  return Effect.runPromise(Effect.scoped(Effect.map(started, look)));
+  return Effect.runPromise(Effect.scoped(Effect.map(boundedStart(plan), look)));
 }
 
 /** Give the failure of a start that must not succeed. */
 function failedStart(plan: Plan) {
-  const started = Effect.timeout(startDedicatedService(plan), "10 seconds");
-
-  return Effect.runPromise(Effect.scoped(Effect.flip(started)));
+  return Effect.runPromise(Effect.scoped(Effect.flip(boundedStart(plan))));
 }
 
 /** Keep nothing of a control start. */
@@ -321,10 +322,19 @@ function readRecord(layout: Layout) {
   return JSON.parse(readFileSync(recordPath(layout), "utf8"));
 }
 
+/** Pair the process of one start with the process that its record names. */
+type Processes = {
+  /** The process ID of the started service. */
+  readonly started: number;
+
+  /** The process ID that the record of the start names. */
+  readonly recorded: number;
+};
+
 /** Read the started and the recorded process while the service runs. */
 function processesOf(layout: Layout) {
   /** Pair the process of the service with the one that the record names. */
-  return function readProcesses({ service }: Started) {
+  return function readProcesses({ service }: Started): Processes {
     return {
       started: service.pid,
       recorded: readRecord(layout).pid,
@@ -452,10 +462,7 @@ function expectRecord(observed: unknown, expected: object) {
 }
 
 /** Each record names its own start, and the two processes differ. */
-function expectOwnRecords(
-  first: ReturnType<ReturnType<typeof processesOf>>,
-  second: ReturnType<ReturnType<typeof processesOf>>,
-) {
+function expectOwnRecords(first: Processes, second: Processes) {
   expect(first.recorded).toBe(first.started);
 
   expect(second.recorded).toBe(second.started);
@@ -609,12 +616,8 @@ describe.skipIf(process.platform === "win32")(
         place: "a working directory in the data",
         /** Work below the data directory. */
         change: function workBelowData({ data }) {
-          const directory = join(data, "below");
-
-          mkdirSync(directory);
-
           return {
-            directory,
+            directory: createBelow(data, "below"),
           };
         },
       },
