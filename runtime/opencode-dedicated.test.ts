@@ -250,6 +250,30 @@ const leavingProgram = `
   ${servingProgram()}
 `;
 
+/** Write to both outputs in turn and leave a marker once nobody holds the other end of either. */
+const writeUntilClosed = `
+  trap "" PIPE
+
+  while echo x || echo x >&2; do
+    sleep 0.1
+  done
+
+  : > "$XDG_DATA_HOME/marker"
+`;
+
+/** Print the address and leave a child behind that writes to both outputs of the program. */
+const writingProgram = `
+  ${servingProgram()}
+  const child = require("node:child_process").spawn(
+    "/bin/sh",
+    ["-c", ${JSON.stringify(writeUntilClosed)}],
+    { detached: true, stdio: ["ignore", "inherit", "inherit"] },
+  );
+
+  child.unref();
+  writeFileSync(process.env.XDG_DATA_HOME + "/child.pid", String(child.pid));
+`;
+
 /** Write the program, which first reports what it got and then runs the given statements. */
 function writeProgram({ command, report }: Layout, statements: string) {
   const text = `#!${process.execPath}
@@ -440,6 +464,20 @@ async function expectGone(layout: Layout) {
       timeout: 5000,
     })
     .toBe(false);
+}
+
+/** A program or its child leaves the marker of the layout within a bounded time. */
+async function expectMarkerAppears(layout: Layout) {
+  /** Ask whether the marker exists. */
+  function hasMarker() {
+    return existsSync(markerPath(layout));
+  }
+
+  await expect
+    .poll(hasMarker, {
+      timeout: 5000,
+    })
+    .toBe(true);
 }
 
 /** The start failed for this reason. */
@@ -1446,23 +1484,27 @@ describe.skipIf(process.platform === "win32")(
     );
 
     it(
+      "let go of both outputs that a child of the program still writes to",
+      /** An end that stays open would keep this process alive for as long as the child runs. */
+      async function closeSharedOutputs() {
+        const layout = createLayout(writingProgram);
+
+        await withService(planFor(layout), ignoreService);
+
+        await expectMarkerAppears(layout);
+      },
+      30000,
+    );
+
+    it(
       "read the output that a program writes after its address",
       /** Unread output would fill the pipe and stop the program while it serves. */
       async function drainOutput() {
         const layout = createLayout(floodingProgram);
 
-        /** Ask whether the program has written all of its output. */
-        function hasMarker() {
-          return existsSync(markerPath(layout));
-        }
-
-        /** Wait until the program has left its marker. */
-        async function markerAppears() {
-          await expect
-            .poll(hasMarker, {
-              timeout: 5000,
-            })
-            .toBe(true);
+        /** Wait until the program has written all of its output. */
+        function markerAppears() {
+          return expectMarkerAppears(layout);
         }
 
         const drained = Effect.andThen(
