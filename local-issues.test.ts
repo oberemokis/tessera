@@ -628,6 +628,36 @@ function withdrawableApprover(session: ClientSession) {
   return withdraw;
 }
 
+/** Let a test withdraw the approver for the next question about authority only. */
+function withdrawingOnce(session: ClientSession) {
+  const withdraw = withdrawableApprover(session);
+
+  const present = session.guided.authority;
+
+  /** Answer as the withdrawable host does, then assign the approver again. */
+  const authority: ClientSession["guided"]["authority"] = Effect.fn(
+    /** Keep this answer and restore the assignment for later questions. */
+    function* answerThenRestore(scope, event) {
+      const current = yield* present(scope, event);
+
+      withdraw(false);
+
+      return current;
+    },
+  );
+
+  Object.assign(session.guided, {
+    authority,
+  });
+
+  /** Withdraw the approver until the host was asked once. */
+  function arm() {
+    withdraw(true);
+  }
+
+  return arm;
+}
+
 /** Keep the refusal of a step as a value that two runs can be compared by. */
 function refusedWith<E>(refusal: E) {
   return {
@@ -1695,6 +1725,40 @@ function withoutRemovalGrant(session: ClientSession): ClientSession {
     ...session,
     allow,
   };
+}
+
+/** Copy the session so that its removal grant is missing at the second question only. */
+function missingSecondRemovalGrant(session: ClientSession): ClientSession {
+  let asked = 0;
+
+  /** Count one question about a removal and tell whether the grant is there. */
+  function grantedNow() {
+    asked += 1;
+
+    return asked !== 2;
+  }
+
+  /** Answer about a removal by the count, and otherwise as the session does. */
+  function allow(resource: Parameters<ClientSession["allow"]>[0]) {
+    if (resource.operation === "removeSource") {
+      return grantedNow() && session.allow(resource);
+    }
+
+    return session.allow(resource);
+  }
+
+  return {
+    ...session,
+    allow,
+  };
+}
+
+/** Move a removal request to a project that the session does not belong to. */
+function underOtherProject(removal: typeof SourceRemoval.Type) {
+  return S.decodeUnknownSync(SourceRemoval)({
+    ...removal,
+    projectId: "PROJECT-other",
+  });
 }
 
 /** Read the audit rows of removals with one result. Only the database writes a bigint as JSON. */
@@ -3742,6 +3806,50 @@ postgresSuite(
     );
 
     test.each(hostNames)(
+      "keep a run of %s paused when the approver is back only for the transaction",
+      /** A resumption whose issue nobody judged stores nothing and withdraws nothing. */
+      function guardReturningApprover(host) {
+        return run(
+          Effect.gen(
+            /** Resume across the return of the approver, then with a readable issue. */
+            function* resumeUnjudged() {
+              const { api, session, issues, first } = yield* approveTwoRuns(host);
+
+              const paused = yield* api.control({
+                payload: pauseUnder(first, "REQUEST-pause-issue"),
+              });
+
+              const withdrawNext = withdrawingOnce(session);
+
+              issues.permit(false);
+
+              withdrawNext();
+
+              yield* refused(
+                api.control({
+                  payload: resumeUnder(paused.ticket, "REQUEST-resume-issue"),
+                }),
+                "ServiceUnavailable",
+              );
+
+              expectEqual(yield* phaseOf(session, paused.ticket), "paused");
+
+              expectEqual(yield* recordedVersion("REQUEST-resume-issue"), []);
+
+              issues.permit(true);
+
+              yield* api.control({
+                payload: resumeUnder(paused.ticket, "REQUEST-resume-issue-again"),
+              });
+
+              expectEqual(yield* phaseOf(session, paused.ticket), "ready");
+            },
+          ),
+        );
+      },
+    );
+
+    test.each(hostNames)(
       "continue under the first approval after the host of %s answers again",
       /** A silent host alone withdraws nothing. */
       function guardSilentHost(host) {
@@ -5320,6 +5428,13 @@ postgresSuite(
               );
 
               yield* refused(
+                api.plan({
+                  params: secondKey,
+                }),
+                "ServiceUnavailable",
+              );
+
+              yield* refused(
                 api.control({
                   payload: control(paused, "resume"),
                 }),
@@ -5349,6 +5464,10 @@ postgresSuite(
                 yield* approveSendingAndPaused(host);
 
               yield* api.runSource({
+                params: secondKey,
+              });
+
+              yield* api.plan({
                 params: secondKey,
               });
 
@@ -5804,6 +5923,184 @@ postgresSuite(
                 }),
                 "NotFound",
               );
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "refuse a removal that names another project and keep the text",
+      /** The refusal names neither run nor request, and the own project removes the text. */
+      function guardForeignRemoval() {
+        return run(
+          Effect.gen(
+            /** Ask under a foreign project, then under the own one. */
+            function* removeAcrossProjects() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              // The host of the fixture knows one project. Without its refusal only the project
+              // of the session can stop the request.
+              Object.assign(session.guided, {
+                /** Grant every action on every execution. */
+                allow: () => true,
+              });
+
+              const api = yield* listen(session);
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const payload = removalOf(firstExecution, "REQUEST-removal");
+
+              yield* refused(
+                api.removeSource({
+                  payload: underOtherProject(payload),
+                }),
+                "Forbidden",
+              );
+
+              const refusals = yield* removalRows("denied");
+
+              expectFields(refusals, [refusedRemoval]);
+
+              expectWithout(refusals, [start.runId, start.executionId, "REQUEST-removal"]);
+
+              expectEqual(yield* removalRows("allowed"), []);
+
+              expectEqual(
+                yield* api.runSource({
+                  params: firstExecution,
+                }),
+                shown,
+              );
+
+              yield* api.removeSource({
+                payload,
+              });
+
+              yield* refused(
+                api.runSource({
+                  params: firstExecution,
+                }),
+                "NotFound",
+              );
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "answer a removal of a lost source record as unavailable and audit nothing",
+      /** A run that named an issue is not reported as one without a text. */
+      function guardLostRecordRemoval() {
+        return run(
+          Effect.gen(
+            /** Delete the first record, then remove the text of both runs. */
+            function* removeLostRecord() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(session);
+
+              for (const command of [start, secondStart]) {
+                yield* api.start({
+                  payload: {
+                    ...command,
+                    issue: issues.reference,
+                  },
+                });
+              }
+
+              const sql = yield* SqlClient.SqlClient;
+
+              yield* sql`delete from tessera_run_sources
+                where execution_id = ${start.executionId}`;
+
+              yield* refused(
+                api.removeSource({
+                  payload: removalOf(firstExecution, "REQUEST-removal"),
+                }),
+                "ServiceUnavailable",
+              );
+
+              expectEqual(yield* removalRows("allowed"), []);
+
+              expectEqual(yield* removalRows("denied"), []);
+
+              yield* api.removeSource({
+                payload: removalOf(executionOf(secondStart), "REQUEST-removal"),
+              });
+
+              expectFields(yield* removalRows("allowed"), [
+                allowedRemoval(executionOf(secondStart), "REQUEST-removal", "write"),
+              ]);
+            },
+          ),
+        );
+      },
+    );
+
+    test(
+      "remove nothing when the session grant is missing once after the audit",
+      /** A grant that is back after the rollback does not turn the refusal into an answer. */
+      function guardInterruptedGrant() {
+        return run(
+          Effect.gen(
+            /** Ask while the grant is missing at its second question, then ask again. */
+            function* removeAcrossGap() {
+              const { session, issues } = yield* openIssueSession("github");
+
+              const api = yield* listen(missingSecondRemovalGrant(session));
+
+              yield* api.start({
+                payload: {
+                  ...start,
+                  issue: issues.reference,
+                },
+              });
+
+              const shown = yield* api.runSource({
+                params: firstExecution,
+              });
+
+              const payload = removalOf(firstExecution, "REQUEST-removal");
+
+              yield* refused(
+                api.removeSource({
+                  payload,
+                }),
+                "Forbidden",
+              );
+
+              expectEqual(
+                yield* api.runSource({
+                  params: firstExecution,
+                }),
+                shown,
+              );
+
+              expectEqual(yield* removalRows("allowed"), []);
+
+              expectFields(yield* removalRows("denied"), [refusedRemoval]);
+
+              const receipt = yield* api.removeSource({
+                payload,
+              });
+
+              expectFields(receipt, {
+                runId: start.runId,
+                executionId: start.executionId,
+                contentVersion: shown.version,
+              });
             },
           ),
         );

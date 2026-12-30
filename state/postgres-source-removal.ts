@@ -137,11 +137,16 @@ const removeOnce = Effect.fn(function* (removal: SourceRemoval) {
  * Remove the captured text of one execution. The link to its issue, the version, the digest and the
  * audit stay. The caller must have checked the grant of the actor.
  *
+ * A record that is present is emptied even if it is damaged. The receipt then holds the stored
+ * version and digest, which the text did not have to match.
+ *
  * The removal and its audit entry are one transaction, which joins the transaction of the caller.
  * The same actor, request key and reason receive the first receipt again, and the audit names the
  * repeat. After a removal any other request fails with `RequestConflict`, and so does a request key
- * with which the actor removed another text of the project. An execution without a source fails with
- * `RunSourceRefused`. A failure leaves no audit entry, so the caller records a refusal itself.
+ * with which the actor removed another text of the project. An execution without a row fails with
+ * `RunSourceRefused`: `Absent` if the run is unknown or named no issue, and `Damaged` if it named
+ * one, because its row is missing. A failure leaves no audit entry, so the caller records a refusal
+ * itself.
  *
  * A backup made before the removal still holds the text.
  */

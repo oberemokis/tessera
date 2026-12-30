@@ -38,7 +38,7 @@ import { loadRunSource } from "./postgres-issues.ts";
 import { removeRunSource } from "./postgres-source-removal.ts";
 import { insertSourcedExecution } from "./run-source-fixture.ts";
 import { readStatus, repairStatus } from "./postgres-status.ts";
-import { holdRestore } from "./restore-hold.ts";
+import { holdRestore, requireDatabase } from "./restore-hold.ts";
 import { inspectRestore, type RecoveryPoint } from "./restore.ts";
 
 /** Supply an asynchronous archive restore function that takes no arguments and returns nothing. */
@@ -1570,11 +1570,17 @@ postgresSuite(
         // The copy does not know about the removal and holds the text again.
         expectKeptSource(returned.source, savedIssue());
 
+        // The recovery order commits the hold before the migration. `restore` did so already.
+        await database().runPromise(holdRestore);
+
         expectNoFurtherMigrations(await database().runPromise(migrate), []);
 
         const repeated = await database().runPromise(removeRunSource(removalOfFirst()));
 
         expectRepeatedReceipt(repeated, first);
+
+        // The repeated removal ran on the held copy and did not release it.
+        await database().runPromise(requireDatabase("held"));
 
         await expectRemovedSource(database().runPromise(loadRunSource(sourceKey("a"))));
 

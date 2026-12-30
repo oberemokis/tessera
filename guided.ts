@@ -1513,6 +1513,7 @@ const admitHandoffUnderPolicy = Effect.fn(function* (
 
   // The failure ends the step before its own policy check. A withdrawal that nobody saved by then
   // would be forgotten as soon as the authority returns, and the old approval would count again.
+  // One gap remains: an interruption, for example by a timeout, is no failure, so it saves nothing.
   yield* admitHandoff(host, run, grant).pipe(Effect.tapError(saveWithdrawal));
 });
 

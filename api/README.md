@@ -204,7 +204,8 @@ again after the audit row is written. If the access ended by then, the server
 records the refusal and shows nothing. If the reference of `/issue-runs` names
 another issue by then, the answer is 503. An unknown alias returns 403, like a
 repository without access, and so does `/source` once the alias of the stored
-issue left the configuration.
+issue left the configuration. A removed text is the exception: `/source` returns
+404 for it without asking the host of the issue.
 
 After the last answer of the host, `/source` and `/plan` check that the store still
 holds the same record. If its text was removed by then, `/source` returns 404. If the
@@ -283,6 +284,12 @@ A step stops with `Denied` or `Uncertain`. Each `Denied` handoff leaves an audit
 row with the action `execution.handoff`, the actor who started the run and the
 granted operation, but no text of the issue. A check without an answer leaves none.
 
+A step that hands work to the agent asks for the issue first. If that fails, Tessera
+also asks the current policy, so it saves a withdrawal of the approval that happened
+meanwhile, and an error of the policy replaces the first one. A step that is interrupted
+while the host does not answer, for example by a timeout, saves no withdrawal: if the
+authority returns before the next step, the old approval counts again.
+
 After a conflict with reason `source`, read `/source`:
 
 1. If `brief` lists `conflicts` or `questions`, or counts `unreviewedComments`,
@@ -337,8 +344,12 @@ and reason to get the same receipt. Any other request after the removal returns 
 the reason `request`. A request ID belongs to one removal of an actor in a project, so its
 use for another execution returns the same 409 and removes nothing.
 
+A damaged record can be removed like any other, because the damage may be the very reason to
+remove it. The receipt then holds the stored version and digest, which the text did not have
+to match.
+
 Each permitted request leaves one audit row with the action `write.removeSource`, the run and
-the execution. Its event names the outcome:
+the execution, except after a 503. Its event names the outcome:
 
 | Event | Outcome |
 | --- | --- |
@@ -348,8 +359,9 @@ the execution. Its event names the outcome:
 | `absent` | 404: the run is unknown or has no issue. |
 
 A 403 leaves one row with the result `denied` that names neither the run nor the request ID.
-If the grant ended during the commit, the row of the outcome stays beside it. A damaged
-record and a failure of the database return 503 and leave no row. No row holds the reason.
+If the grant ended during the commit, the row of the outcome stays beside it. If the record
+of a run that named an issue is missing, or the database fails, the answer is 503 and there
+is no row. No row holds the reason.
 
 Afterwards the readers and commands answer like this:
 
@@ -369,13 +381,19 @@ Limits of a removal:
 - Tessera removes a text only on request. There is no period after which it does so.
 - A removal does not stop an agent that already works. It stops the next handoff, so cancel
   the run if it should not go on.
+- A step that already asks the host about its issue can still hand off its work, even if the
+  text is removed or replaced meanwhile. No text of the issue reaches the agent through
+  this, and the handoff after it stops.
+- A removal does not check whether the caller may read the issue at its host. The two grants
+  decide alone, and the receipt shows the version and the digest.
 - The history of the executor, such as an OpenCode session, is out of reach. So are the
   files of the checkout, the output of a terminal and the issue at its host.
 - Backups are out of reach as well. A restore from before the removal brings the text back
   until you [repeat the removal](../state/recovery.md#repeat-the-removals-of-captured-texts).
 - PostgreSQL can keep the old row on disk until a vacuum, and longer in archived logs.
-- The digest that stays is not salted. Somebody who knows the rest of the record can test
-  guesses for a short secret against it, so replace a leaked secret in any case.
+- The version and the digest that stay are not salted, and the version is a digest of the
+  content too. Somebody who knows the rest of the record can test guesses for a short secret
+  against both, so replace a leaked secret in any case.
 
 ## Images and documents
 

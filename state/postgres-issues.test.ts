@@ -1205,6 +1205,112 @@ postgresSuite(
     );
 
     test(
+      "keep a removal and its request key inside one project",
+      /** Both projects hold runs of the same names, and only the asked text goes. */
+      async function removeInsideProject() {
+        const other = quoting("A requirement of the second project");
+
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await store(sourceFor("a", other, "PROJECT-b"));
+
+        await store(sourceFor("b", other, "PROJECT-b"));
+
+        await removed(removalOf("a"));
+
+        expectEqual(await loadedSource(keyFor("a", "PROJECT-b")), other);
+
+        await removed(
+          removalOf("b", {
+            projectId: "PROJECT-b",
+            requestId: "REQUEST-remove-a",
+          }),
+        );
+
+        expectRefusedSource(await load(keyFor("b", "PROJECT-b")), "Removed");
+
+        expectEqual(await loadedSource(keyFor("b")), savedIssue());
+      },
+    );
+
+    test(
+      "answer a repeated removal only in the project that removed the text",
+      /** The second project has no such execution, so it learns nothing of the first one. */
+      async function repeatAcrossProjects() {
+        await store(sourceFor("a"));
+
+        const first = await removed(removalOf("a"));
+
+        const foreign = await remove(
+          removalOf("a", {
+            projectId: "PROJECT-b",
+          }),
+        );
+
+        expectRefusedSource(foreign, "Absent");
+
+        expectEqual(await removed(removalOf("a")), first);
+      },
+    );
+
+    test(
+      "remove a damaged record with its stored version and digest",
+      /** The text goes although it can no longer be read. */
+      async function removeDamagedRecord() {
+        await store(sourceFor("a"));
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        await database().runPromise(
+          sql`update tessera_run_sources
+            set source=set_byte(source,0,get_byte(source,0)#1) where run_id='RUN-a'`,
+        );
+
+        expectRefusedSource(await load(keyFor("a")), "Damaged");
+
+        const receipt = await removed(removalOf("a"));
+
+        expectEqual(receipt, {
+          runId: "RUN-a",
+          executionId: "EXEC-a",
+          contentVersion: savedIssue().contentVersion,
+          sourceDigest: storedDigest,
+          removedAt: expect.any(Number),
+        });
+
+        expectRefusedSource(await load(keyFor("a")), "Removed");
+      },
+    );
+
+    test(
+      "refuse to remove a lost record of a run that named an issue",
+      /** The refusal leaves no audit row, and a run beside it is removed. */
+      async function removeLostRecord() {
+        await store(sourceFor("a"));
+
+        await store(sourceFor("b"));
+
+        await database().runPromise(
+          Effect.fn(insertCommand)(keyFor("a"), {
+            issue: "widgets-a#7",
+          }),
+        );
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        await database().runPromise(sql`delete from tessera_run_sources where run_id='RUN-a'`);
+
+        expectRefusedSource(await remove(removalOf("a")), "Damaged");
+
+        expectEqual(await removalAudit(), []);
+
+        await removed(removalOf("b"));
+      },
+    );
+
+    test(
       "keep the text when the audit row of its removal cannot be written",
       /** The removal and its audit row are one transaction. */
       async function removeWithoutAudit() {

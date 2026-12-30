@@ -1,8 +1,9 @@
 import { Schema as S } from "effect";
 
 /**
- * Tell whether PostgreSQL can store a text unchanged. No column takes U+0000. A lone surrogate is
- * refused by `jsonb`, and a `text` column would receive another character in its place.
+ * Tell whether PostgreSQL can store a text unchanged. No `text` and no `jsonb` column takes U+0000,
+ * but a `bytea` column does. A lone surrogate is refused by `jsonb`, and a `text` column would
+ * receive another character in its place.
  * @param text Untrusted text of a client or of a model.
  * @returns `true` if a `text` or a `jsonb` column returns exactly this text.
  */

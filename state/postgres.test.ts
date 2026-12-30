@@ -20,6 +20,7 @@ import { sha256 } from "../digest.ts";
 import { savedIssue } from "../memory/repository-issue-fixture.ts";
 import { insertSourcedExecution } from "./run-source-fixture.ts";
 import { startExecution } from "./postgres.ts";
+import { recordRunSource } from "./postgres-issues.ts";
 import { holdRestore, requireDatabase } from "./restore-hold.ts";
 import { allowTestStart, denyTestStart } from "./start-fixture.ts";
 import { postgresSuite } from "./postgres-fixture.ts";
@@ -832,20 +833,59 @@ postgresSuite(
 
       /** Tell whether the answer was denied. */
       readonly denied: boolean;
+
+      /** Name the project of the run, when it is not the one of the usual start. */
+      readonly project?: string;
+
+      /** Name the answered execution, when it is not the first one of the run. */
+      readonly execution?: string;
     };
 
     /** Store one execution and the captured issue that it started from. */
-    function insertSourceExecution(run: string, source: ReturnType<typeof savedIssue>) {
+    function insertSourceExecution(
+      run: string,
+      source: ReturnType<typeof savedIssue>,
+      project: string = start.projectId,
+    ) {
       return insertSourcedExecution({
-        projectId: start.projectId,
+        projectId: project,
         actorId: start.actorId,
         run,
         source,
       });
     }
 
+    /** Store another execution of a stored run together with its own captured issue. */
+    function* insertSecondExecution(run: string, source: ReturnType<typeof savedIssue>) {
+      const sql = yield* SqlClient.SqlClient;
+
+      const runId = `RUN-${run}`;
+
+      const executionId = `EXEC-${run}-second`;
+
+      yield* sql`insert into tessera_executions
+        values(${start.projectId},${runId},${executionId},'running')`;
+
+      yield* recordRunSource({
+        projectId: start.projectId,
+        runId,
+        executionId,
+        actorId: start.actorId,
+        requestId: `REQUEST-${run}-second`,
+        profile: "default",
+        source,
+      });
+    }
+
     /** Store one approval command with the columns of the previous schema. */
-    function* insertEarlierAnswer({ run, request, version, denied }: StoredAnswer) {
+    function* insertEarlierAnswer({
+      run,
+      request,
+      version,
+      denied,
+      project = start.projectId,
+      execution = `EXEC-${run}`,
+    }: StoredAnswer) {
       const sql = yield* SqlClient.SqlClient;
 
       const command = JSON.stringify({
@@ -855,8 +895,8 @@ postgresSuite(
       yield* sql`insert into tessera_client_commands(
           project_id,actor_id,request_id,digest,run_id,execution_id,command,ticket,denied,
           content_version)
-        values(${start.projectId},'ACTOR-lead',${request},${sha256("synthetic approval")},
-          ${`RUN-${run}`},${`EXEC-${run}`},${command}::jsonb,'{}'::jsonb,${denied},${version})`;
+        values(${project},'ACTOR-lead',${request},${sha256("synthetic approval")},
+          ${`RUN-${run}`},${execution},${command}::jsonb,'{}'::jsonb,${denied},${version})`;
     }
 
     test(
@@ -959,6 +999,82 @@ postgresSuite(
     function expectBackfilledDigests(observed: readonly SqlConnection.Row[], expected: unknown) {
       expect(observed).toEqual(expected);
     }
+
+    test(
+      "take the digest of an earlier approval from its own project and execution",
+      /** Every record has the approved version, so only the keys tell the records apart. */
+      async function backfillOwnRecordDigests() {
+        await database().runPromise(beforeSourceBindings);
+
+        const captured = savedIssue();
+
+        const shorter = savedIssue({
+          statements: captured.statements.slice(0, 2),
+        });
+
+        const shortest = savedIssue({
+          statements: captured.statements.slice(0, 1),
+        });
+
+        await database().runPromise(insertSourceExecution("a", captured));
+
+        await database().runPromise(insertSourceExecution("a", shorter, "PROJECT-other"));
+
+        await database().runPromise(Effect.fn(insertSecondExecution)("a", shortest));
+
+        const approval = {
+          run: "a",
+          version: captured.contentVersion,
+          denied: false,
+        };
+
+        const answers: readonly StoredAnswer[] = [
+          {
+            ...approval,
+            request: "REQUEST-approve-a",
+          },
+          {
+            ...approval,
+            request: "REQUEST-approve-other",
+            project: "PROJECT-other",
+          },
+          {
+            ...approval,
+            request: "REQUEST-approve-second",
+            execution: "EXEC-a-second",
+          },
+        ];
+
+        for (const answer of answers) {
+          await database().runPromise(Effect.fn(insertEarlierAnswer)(answer));
+        }
+
+        expectLaterMigrations(await database().runPromise(migrate), [[15, "source_bindings"]]);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        expectBackfilledDigests(
+          await database().runPromise(
+            sql`select request_id,source_digest from tessera_client_commands
+              order by request_id collate "C"`,
+          ),
+          [
+            {
+              request_id: "REQUEST-approve-a",
+              source_digest: sha256(JSON.stringify(captured)),
+            },
+            {
+              request_id: "REQUEST-approve-other",
+              source_digest: sha256(JSON.stringify(shorter)),
+            },
+            {
+              request_id: "REQUEST-approve-second",
+              source_digest: sha256(JSON.stringify(shortest)),
+            },
+          ],
+        );
+      },
+    );
 
     test(
       "only one writer advances a run at the expected version",

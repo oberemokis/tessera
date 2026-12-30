@@ -800,7 +800,7 @@ const confirmAfterAudit = Effect.fn(function* <A>(
   return yield* Effect.fromResult(result);
 });
 
-/** A read of one execution, which names it by its key alone. */
+/** Select the reads of the plan, the status and the source of one execution. */
 type ExecutionQuery = Extract<
   Query,
   {
@@ -900,8 +900,9 @@ function refusalEvent(error: Effect.Error<ReturnType<typeof removeRunSource>>) {
  * Remove a captured text inside the transaction of the caller, then ask for the grant again.
  * @param removal Request to remove the text of one execution.
  * @param isPermitted Asks for the grant again, because the audit entry can wait past it.
- * @returns The receipt or the failure of the store as data, because a failure here would also undo
- * the audit entry of a refusal. Only a lost grant fails, so that the rollback puts the text back.
+ * @returns The receipt or a failure of the store as data, because a failure here would also undo
+ * the audit entry of a refusal. Only two cases fail: a lost grant, so that the rollback puts the
+ * text back, and an audit entry of a refusal that could not be written.
  */
 const removeUnderGrant = Effect.fn(function* (removal: Removal, isPermitted: () => boolean) {
   const result = yield* Effect.result(removeRunSource(removal));
