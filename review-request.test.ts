@@ -3517,6 +3517,61 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
   );
 
   test(
+    "returns no receipt when read access ends with the decision right after the reads are checked",
+    /** The denial of the approval checks no access, so the check before the receipt has to. */
+    async function denyUnreadableBeforeReceipt() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const routes = [routeTo(world)];
+
+      /** End both after the mark has checked the reads and before it asks for the approval. */
+      function markDispatched(
+        ...[ticket, command, checks, repeatable]: Parameters<
+          ReviewServices["store"]["markDispatched"]
+        >
+      ) {
+        const read = Effect.tap(checks.read, withdrawDecisionAndRead(world, routes));
+
+        return hostOperationStore.markDispatched(
+          ticket,
+          command,
+          {
+            ...checks,
+            read,
+          },
+          repeatable,
+        );
+      }
+
+      const returned = await publish(world, request, authority, {
+        routes,
+        store: {
+          ...hostOperationStore,
+          markDispatched,
+        },
+      });
+
+      expectEqual(returned, {
+        denied: "forbidden",
+      });
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "recorded",
+        },
+      ]);
+
+      expectEqual(await storedReceipts(), []);
+
+      expectEqual(world.forge.writes(), []);
+    },
+  );
+
+  test(
     "reads no source branch for a write whose decision is withdrawn right after the mark",
     /** The route is judged again before the sender prepares its request. */
     async function stopWithdrawnAfterMark() {

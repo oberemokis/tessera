@@ -863,6 +863,64 @@ postgresSuite(
       },
     );
 
+    /** Merge while the decision is withdrawn between the mark and the sender. */
+    const mergeAcrossMark = Effect.fn(function* (world: World) {
+      const { request, authority } = yield* approved(world);
+
+      const decisions = [world.merge.adoption(projectId)];
+
+      /** Remove every decision. */
+      function removeDecisions() {
+        decisions.length = 0;
+      }
+
+      /** Withdraw the decision once the mark is committed. */
+      function markDispatched(...mark: Parameters<MergeServices["store"]["markDispatched"]>) {
+        return Effect.tap(hostOperationStore.markDispatched(...mark), Effect.sync(removeDecisions));
+      }
+
+      const receipt = yield* mergeChange(
+        request,
+        authority,
+        servicesFor(world, {
+          adoptions: decisions,
+          store: {
+            ...hostOperationStore,
+            markDispatched,
+          },
+        }),
+      );
+
+      const sql = yield* SqlClient.SqlClient;
+
+      return {
+        receipt,
+        writes: world.merge.forge.merges().length,
+        rows: yield* sql`SELECT state FROM tessera_host_operations`,
+      };
+    });
+
+    test(
+      "sends no merge whose decision is withdrawn right after the mark and says it is stored",
+      /** The route is judged again before the sender starts, which leaves the operation stored. */
+      async function nameDecisionWithdrawnAfterMark() {
+        expect(await inWorld(mergeAcrossMark)).toMatchObject({
+          receipt: {
+            result: "refused",
+            reason: "notAdopted",
+            operationId: null,
+            stored: true,
+          },
+          writes: 0,
+          rows: [
+            {
+              state: "absent",
+            },
+          ],
+        });
+      },
+    );
+
     test.each([
       {
         difference: "nothing",

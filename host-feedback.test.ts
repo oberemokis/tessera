@@ -1940,6 +1940,66 @@ postgresSuite(
       },
     );
 
+    test(
+      "returns no receipt of a comment when read access ends right after the reads are checked",
+      /** The denial of the approval checks no access, so the check before the receipt has to. */
+      async function denyUnreadableBeforeReceipt() {
+        const world = await openWorld("github");
+
+        const request = changeComment(world);
+
+        const authority = await approve(database, request);
+
+        const routes = [world.route(projectId)];
+
+        /** End both after the mark has checked the reads and before it asks for the approval. */
+        function markDispatched(
+          ...[ticket, command, checks, repeatable]: Parameters<
+            FeedbackServices["store"]["markDispatched"]
+          >
+        ) {
+          const read = Effect.tap(checks.read, withdrawDecisionAndRead(world, routes));
+
+          return hostOperationStore.markDispatched(
+            ticket,
+            command,
+            {
+              ...checks,
+              read,
+            },
+            repeatable,
+          );
+        }
+
+        const returned = await publish(database, world, request, authority, {
+          routes,
+          store: {
+            ...hostOperationStore,
+            markDispatched,
+          },
+        });
+
+        expectFields(returned, {
+          failure: {
+            _tag: "HostDenied",
+            reason: "forbidden",
+          },
+        });
+
+        expectFields(await storedOutcomes(database), {
+          states: [
+            {
+              state: "recorded",
+            },
+          ],
+        });
+
+        expectEqual(await receipts(), []);
+
+        expectEqual(world.forge.writes(), []);
+      },
+    );
+
     test.each(forms)(
       "previews the exact comment and writes nothing at $form",
       /** Show the body, its address and readers, and publish exactly that body. */

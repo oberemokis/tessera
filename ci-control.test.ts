@@ -1220,8 +1220,8 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
   /** Give the decisions that replace the recorded one as the approval is checked last. */
   type LastChange = (decision: Decision) => readonly Decision[];
 
-  /** Start while the decisions change in the last check, after every read of the host. */
-  async function startWithDecisionChangedInLastCheck(form: CiForm, change: LastChange) {
+  /** Approve a start whose recorded decision changes in a step of the store. */
+  async function approveChangingStart(form: CiForm, change: LastChange) {
     const world = await openWorld(form);
 
     const request = startRequest(world);
@@ -1232,23 +1232,46 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
     const decisions = [decision];
 
+    /** Replace the decision. */
+    function replaceDecision() {
+      decisions.splice(0, 1, ...change(decision));
+    }
+
+    /** Start with this step in place of the one of the real store. */
+    function startWith(step: Partial<CiServices["store"]>) {
+      return receiptOf(world, request, authority, {
+        decisions,
+        store: {
+          ...hostOperationStore,
+          ...step,
+        },
+      });
+    }
+
+    return {
+      world,
+      replaceDecision,
+      startWith,
+    };
+  }
+
+  /** Start while the decisions change in the last check, after every read of the host. */
+  async function startWithDecisionChangedInLastCheck(form: CiForm, change: LastChange) {
+    const { world, replaceDecision, startWith } = await approveChangingStart(form, change);
+
     let checks = 0;
 
     /** Replace the decision, then run the real check of the marked request. */
     function confirmDispatched(...asked: Parameters<CiServices["store"]["confirmDispatched"]>) {
       checks += 1;
 
-      decisions.splice(0, 1, ...change(decision));
+      replaceDecision();
 
       return hostOperationStore.confirmDispatched(...asked);
     }
 
-    const receipt = await receiptOf(world, request, authority, {
-      decisions,
-      store: {
-        ...hostOperationStore,
-        confirmDispatched,
-      },
+    const receipt = await startWith({
+      confirmDispatched,
     });
 
     return {
@@ -1310,6 +1333,32 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
       const rows = await rowsOf("tessera_host_operations");
 
       expectEqual(checks, 1);
+
+      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, reason);
+
+      expectFields(receipt, {
+        hostRun: null,
+        stored: true,
+      });
+    },
+  );
+
+  test.each(inEveryForm(lastChanges))(
+    "sends nothing and names $reason when $cause right after the mark on the $form host",
+    /** The route is judged again before the sender starts, which leaves the operation stored. */
+    async function nameChangeAfterMark({ form, reason, change }) {
+      const { world, replaceDecision, startWith } = await approveChangingStart(form, change);
+
+      /** Replace the decision once the mark is committed. */
+      function markDispatched(...mark: Parameters<CiServices["store"]["markDispatched"]>) {
+        return Effect.tap(hostOperationStore.markDispatched(...mark), Effect.sync(replaceDecision));
+      }
+
+      const receipt = await startWith({
+        markDispatched,
+      });
+
+      const rows = await rowsOf("tessera_host_operations");
 
       expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, reason);
 
