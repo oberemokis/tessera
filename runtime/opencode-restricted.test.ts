@@ -21,7 +21,7 @@ import { migrate } from "../state/migrations.ts";
 import { postgresSuite } from "../state/postgres-fixture.ts";
 import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
-import { savedOperations } from "./access-fixture.ts";
+import { changeWhileQueued, savedOperations } from "./access-fixture.ts";
 import { controlledRuntime } from "./controlled-fixture.ts";
 import { negotiate } from "./negotiation.ts";
 import { activationEvidence, routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
@@ -6863,6 +6863,52 @@ postgresSuite(
             expectValue(await database().runPromise(cancel), "requested");
 
             expectValue(interrupts(requestsSince(service, earlier)), true);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "name no missing submission when access ends while a cancel reads the saved operation",
+      /** E-13:AC-08: an unknown outcome would tell what the saved operation says about the session. */
+      async function withholdSavedOperation() {
+        await scenario(
+          /** Hold the lookup of a session without a prompt until access has ended, then restore it. */
+          async function endAccessDuringLookup(service) {
+            const access = withdrawableAccess();
+
+            const options: Options = {
+              ...restrictedOptions(service),
+              allow: access.allow,
+            };
+
+            const session = await database().runPromise(
+              adapterCalls(options, service.route).create,
+            );
+
+            const { cancel } = workCalls(options, session);
+
+            const earlier = service.requests().length;
+
+            const locked = Promise.withResolvers<void>();
+
+            const holder = database().runPromise(
+              changeWhileQueued(locked.resolve, Effect.sync(access.withdraw)),
+            );
+
+            await locked.promise;
+
+            const [refused] = await Promise.all([database().runPromise(ending(cancel)), holder]);
+
+            expectValue(refused.reason, "Denied");
+
+            access.restore();
+
+            // With access the same session gives the outcome that the denial has withheld.
+            const answered = await database().runPromise(ending(cancel));
+
+            expectNoChange(answered, requestsSince(service, earlier));
           },
         );
       },
