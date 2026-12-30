@@ -2006,66 +2006,74 @@ async function rawRemoval(server: Listener, body: object) {
   return response.status;
 }
 
+/** One answer of the issue host that a test keeps back. */
+type Hold = {
+  /** Opens once the host was asked. */
+  readonly asked: Deferred.Deferred<void>;
+
+  /** Lets the answer pass once it is open. */
+  readonly released: Deferred.Deferred<void>;
+};
+
 /** Copy the session so that a test can hold the next answer about the access to a stored issue. */
-const holdingConfirm = Effect.fn(
-  /** Stop one answer of the issue host until the test releases it. */
-  function* holdAnswer(session: ClientSession) {
-    const { guided } = session;
+function holdingConfirm(session: ClientSession) {
+  const { guided } = session;
 
-    const asked = yield* Deferred.make<void>();
+  let next: Hold | undefined;
 
-    const released = yield* Deferred.make<void>();
-
-    let armed = false;
-
-    /** Keep only the chosen answer back. */
-    function pause() {
-      if (!armed) {
-        return Effect.void;
-      }
-
-      armed = false;
-
-      return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(released)));
+  /** Keep only the chosen answer back. */
+  function pause() {
+    if (!next) {
+      return Effect.void;
     }
 
-    /** Open the original source and delay one of its answers. */
-    function issues(caller: SourceCaller) {
-      const source = connectedSource(guided, caller);
+    const { asked, released } = next;
 
-      /** Check through the original source, then wait if the test asked for it. */
-      function confirm(saved: unknown) {
-        return source.confirm(saved).pipe(Effect.tap(Effect.suspend(pause)));
-      }
+    next = undefined;
 
-      return {
-        ...source,
-        confirm,
-      };
-    }
+    return Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(released)));
+  }
 
-    /** Hold the answer that comes next. */
-    function arm() {
-      armed = true;
+  /** Open the original source and delay one of its answers. */
+  function issues(caller: SourceCaller) {
+    const source = connectedSource(guided, caller);
+
+    /** Check through the original source, then wait if the test asked for it. */
+    function confirm(saved: unknown) {
+      return source.confirm(saved).pipe(Effect.tap(Effect.suspend(pause)));
     }
 
     return {
-      session: {
-        ...session,
-        guided: {
-          ...guided,
-          issues,
-        },
-      },
-      arm,
-      asked: Deferred.await(asked),
-      release: Deferred.succeed(released, undefined),
+      ...source,
+      confirm,
     };
-  },
-);
+  }
+
+  /** Hold the answer that comes next. */
+  function choose(hold: Hold) {
+    next = hold;
+
+    return hold;
+  }
+
+  return {
+    session: {
+      ...session,
+      guided: {
+        ...guided,
+        issues,
+      },
+    },
+    // Each hold is new. An open one stays open, so it would keep no second answer back.
+    arm: Effect.all({
+      asked: Deferred.make<void>(),
+      released: Deferred.make<void>(),
+    }).pipe(Effect.map(choose)),
+  };
+}
 
 /** Name the controls of one held answer. */
-type HeldAnswer = Effect.Success<ReturnType<typeof holdingConfirm>>;
+type HeldAnswer = ReturnType<typeof holdingConfirm>;
 
 /** Change state while the host's answer to one request is held, then release the answer. */
 const changeDuringConfirmation = Effect.fn(
@@ -2075,15 +2083,15 @@ const changeDuringConfirmation = Effect.fn(
     request: Effect.Effect<A, E, R>,
     change: Effect.Effect<unknown, F, Q>,
   ) {
-    held.arm();
+    const { asked, released } = yield* held.arm;
 
     const pending = yield* Effect.forkScoped(Effect.result(request));
 
-    yield* held.asked;
+    yield* Deferred.await(asked);
 
     yield* change;
 
-    yield* held.release;
+    yield* Deferred.succeed(released, undefined);
 
     return yield* Fiber.join(pending);
   },
@@ -6251,7 +6259,7 @@ postgresSuite(
             function* changeDuringRead() {
               const { session, issues } = yield* openIssueSession("github");
 
-              const held = yield* holdingConfirm(session);
+              const held = holdingConfirm(session);
 
               const api = yield* listen(held.session);
 
@@ -6291,7 +6299,7 @@ postgresSuite(
             function* changeDuringPlan() {
               const { session, issues } = yield* openIssueSession("github");
 
-              const held = yield* holdingConfirm(session);
+              const held = holdingConfirm(session);
 
               const api = yield* listen(held.session);
 
