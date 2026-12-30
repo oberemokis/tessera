@@ -75,7 +75,7 @@ export type RestrictedRoute = {
   /** Permit model calls that keep a session warm in the background. */
   warming: boolean;
 
-  /** Name the variant of the model. It is absent when the route approves none. */
+  /** Name the variant of the model. Without a name only the variant `default` passes. */
   variant?: string;
 
   /** Name each variable that a server needs besides those of every service, never its value. */
@@ -150,16 +150,30 @@ export function startupEvidence(source: Source, rule: Rule): ControlEvidence[] {
   return startupControls.map(explain);
 }
 
-/**
- * Mark a failure that an optional control does not excuse.
- * @param item Evidence of a failed control.
- * @returns A copy of the evidence with the mark.
- */
-export function mandatoryItem(item: ControlEvidence): ControlEvidence {
+/** Mark one failure that an optional control does not excuse. */
+function mandatoryItem(item: ControlEvidence): ControlEvidence {
   return {
     ...item,
     mandatory: true,
   };
+}
+
+/**
+ * Mark failures that an optional control does not excuse.
+ * @param evidence Evidence of failed controls.
+ * @returns A copy of each item with the mark, in the given order.
+ */
+export function mandatoryItems(evidence: readonly ControlEvidence[]): ControlEvidence[] {
+  return evidence.map(mandatoryItem);
+}
+
+/**
+ * Explain that another process answers than the one that a call has judged before.
+ * @returns One item for each startup control. No option excuses them, because the earlier judgement
+ * says nothing about this process.
+ */
+export function otherProcessEvidence(): ControlEvidence[] {
+  return mandatoryItems(startupEvidence("service", "Unprovable"));
 }
 
 /**
@@ -174,7 +188,7 @@ export function mandatoryForService(
   { service }: RestrictedRoute,
   evidence: readonly ControlEvidence[],
 ): readonly ControlEvidence[] {
-  return service ? evidence.map(mandatoryItem) : evidence;
+  return service ? mandatoryItems(evidence) : evidence;
 }
 
 /**
@@ -290,12 +304,10 @@ const unixVariables: ReadonlySet<string> = new Set(["PATH", "TMPDIR"]);
 /**
  * The variables that a program needs on Windows to find the system, its shell and temporary files.
  * A parent process adds each of them by itself when it is absent, and none holds a credential.
- * `USERPROFILE` belongs to them too, but the service gets its own.
+ * `USERPROFILE`, `HOMEDRIVE` and `HOMEPATH` belong to them too, but the service gets its own.
  */
 const windowsVariables: ReadonlySet<string> = new Set([
   "COMSPEC",
-  "HOMEDRIVE",
-  "HOMEPATH",
   "LOGONSERVER",
   "PATH",
   "PATHEXT",
@@ -322,15 +334,23 @@ type ServicePlaces = {
   readonly variables: readonly string[];
 };
 
+/** Name the private home under each variable with which Windows programs look for it. */
+function windowsHome(home: string) {
+  const { root } = win32.parse(home);
+
+  // The separator after the drive belongs to the path.
+  const drive = root.replace(/[\\/]$/u, "");
+
+  return {
+    USERPROFILE: home,
+    HOMEDRIVE: drive,
+    HOMEPATH: home.slice(drive.length),
+  };
+}
+
 /** Set what keeps a service on its own places and settings. */
 function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.Platform) {
-  // Windows programs look for the home directory under this name.
-  const profile =
-    platform === "win32"
-      ? {
-          USERPROFILE: home,
-        }
-      : {};
+  const profile = platform === "win32" ? windowsHome(home) : {};
 
   return {
     HOME: home,
@@ -378,13 +398,21 @@ function passedVariables(
     return isWindows ? name.toUpperCase() : name;
   }
 
-  const named = new Set(variables.map(comparedName));
+  /** The route names the variable. */
+  function isNamed(compared: string) {
+    /** Both spellings mean the same variable. */
+    function isSame(name: string) {
+      return comparedName(name) === compared;
+    }
+
+    return variables.some(isSame);
+  }
 
   /** The platform needs the variable, or the route names it. */
   function isPassed([name]: readonly [string, unknown]) {
     const compared = comparedName(name);
 
-    return needed.has(compared) || named.has(compared);
+    return needed.has(compared) || isNamed(compared);
   }
 
   return Object.fromEntries(Object.entries(environment).filter(isPassed));
@@ -431,6 +459,9 @@ type StartRecord = {
   /** Give the settings directory of that process. */
   readonly settings: string;
 
+  /** Give the data directory of that process. A copied record names another one. */
+  readonly data: string;
+
   /** Give the home directory of that process. */
   readonly home: string;
 
@@ -451,6 +482,7 @@ type StartRecord = {
 export function startRecord({
   pid,
   settings,
+  data,
   home,
   settingsDigest,
   variables,
@@ -458,6 +490,7 @@ export function startRecord({
   return {
     pid,
     settings,
+    data,
     home,
     settingsDigest,
     variables: sortedNames(variables),
@@ -1089,7 +1122,7 @@ function compiledEvidence(route: RestrictedRoute, settings: string): ControlEvid
   const isApproved = digest === route.settingsDigest;
 
   return [
-    ...(isApproved ? evidence : evidence.map(mandatoryItem)),
+    ...(isApproved ? evidence : mandatoryItems(evidence)),
     ...conflictEvidence(extraControls(settings).map(presenceConflict), "settings", "Unapproved"),
   ];
 }
@@ -1108,6 +1141,7 @@ function recordEvidence(
   const expected = startRecord({
     pid,
     settings,
+    data,
     home,
     settingsDigest,
     variables,
@@ -1115,7 +1149,7 @@ function recordEvidence(
 
   const isRecorded = isDeepStrictEqual(record?.document, expected);
 
-  return isRecorded ? [] : startupEvidence("service", "Differs").map(mandatoryItem);
+  return isRecorded ? [] : mandatoryItems(startupEvidence("service", "Differs"));
 }
 
 /** Find at least one row. The caller supplies a fixed table with an optional condition. */
@@ -1262,19 +1296,28 @@ function personalPlace(home: string): Place {
   };
 }
 
-/** Match the content of a `HEAD` that names a branch or a commit. Git knows only a small `ref:`. */
+/**
+ * Match the content of a `HEAD` that names a branch or a commit. Git knows only a lower-case
+ * `ref:`.
+ */
 const headPattern = /^(?:ref: refs\/\S+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\n?$/;
 
-/** The directory holds what makes it a repository. An unreadable `HEAD` throws. */
-function isRepository(path: string) {
+/** The directory has every entry that Git requires of a repository. */
+function hasRepositoryEntries(path: string) {
   /** The entry can be reached. */
   function isPresent(name: string) {
     return realPath(join(path, name)) !== undefined;
   }
 
-  const isComplete = ["HEAD", "objects", "refs"].every(isPresent);
+  return ["HEAD", "objects", "refs"].every(isPresent);
+}
 
-  return isComplete && headPattern.test(readRegularFile(join(path, "HEAD")).toString("utf8"));
+/** The directory holds what makes it a repository. An unreadable `HEAD` throws. */
+function isRepository(path: string) {
+  return (
+    hasRepositoryEntries(path) &&
+    headPattern.test(readRegularFile(join(path, "HEAD")).toString("utf8"))
+  );
 }
 
 /** The directory has a `.git` file, or a `.git` directory that is a repository. */
@@ -1298,7 +1341,7 @@ function isRepositoryRoot(directory: string) {
 function repositoryEvidence(directory: string): ControlEvidence[] {
   return isRepositoryRoot(directory)
     ? []
-    : startupEvidence("worktree", "Unprovable").map(mandatoryItem);
+    : mandatoryItems(startupEvidence("worktree", "Unprovable"));
 }
 
 /** Locate the settings above the real checkout and in it. */

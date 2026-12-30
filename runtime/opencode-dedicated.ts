@@ -2,10 +2,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
-import { Effect, Schema as S, type Scope } from "effect";
+import { type Cause, Effect, Exit, Schema as S, Scope } from "effect";
 import {
   compiledDigest,
   directoriesAbove,
@@ -20,11 +20,11 @@ import { uncertain, unknownOperationOutcome } from "./operations.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
 /**
- * Supply what one start needs. Every path is absolute, and every directory exists. No directory of
- * the service lies in the checkout, where work on the project could change it.
+ * Supply what one start needs. Every path is absolute and exists. Neither the program nor a
+ * directory of the service lies in the checkout, where work on the project could change it.
  */
 export type DedicatedPlan = {
-  /** Locate the OpenCode program. */
+  /** Locate the file of the OpenCode program. */
   readonly command: string;
 
   /** Locate the checkout that the service will open. */
@@ -42,7 +42,10 @@ export type DedicatedPlan = {
   /** Locate the private home directory. */
   readonly home: string;
 
-  /** Supply the variables to choose from. The service gets only the needed and the named ones. */
+  /**
+   * Supply the variables to choose from. The service gets only the needed and the named ones, and of
+   * `PATH` only the absolute entries that cannot lie in the checkout.
+   */
   readonly environment: NodeJS.ProcessEnv;
 
   /** Name each approved variable that a server needs, as the route does. */
@@ -83,12 +86,19 @@ function refusePlan() {
   });
 }
 
+/** List a path itself and every directory that its spelling names on the way. */
+function pathSteps(path: string) {
+  return [path, ...directoriesAbove(path)];
+}
+
 /**
- * Tell whether a path can lead into a directory. An unresolved path cannot disprove that.
+ * Tell whether a path can lead into a directory. Both its spelling and the place that its links
+ * lead to count, because whoever works in the directory can point a link there elsewhere. An
+ * unresolved path cannot disprove anything.
  * @param path Absolute path to judge, which can lead through links.
  * @param directory Absolute directory that it must not lead into.
- * @returns True if the path leads to the directory or below it, or if one of the two cannot be
- * resolved.
+ * @returns True if the path is spelled through the directory, if it leads to the directory or below
+ * it, or if one of the two cannot be resolved.
  */
 function mayLieWithin(path: string, directory: string) {
   const place = realPath(path);
@@ -99,7 +109,12 @@ function mayLieWithin(path: string, directory: string) {
     return true;
   }
 
-  return root === undefined || [place, ...directoriesAbove(place)].includes(root);
+  /** The step is the directory, however it is spelled. */
+  function isDirectory(step: string) {
+    return realPath(step) === root;
+  }
+
+  return root === undefined || [...pathSteps(path), ...pathSteps(place)].some(isDirectory);
 }
 
 /** Every path means the same for this process and the service. */
@@ -107,20 +122,23 @@ function areAbsolute({ command, checkout, directory, settings, data, home }: Ded
   return [command, checkout, directory, settings, data, home].every(isAbsolute);
 }
 
-/**
- * Nothing in the checkout can change what the service loads or records, and the service works on
- * neutral ground. In the checkout it would load that project, and in the data it would work on its
- * own state.
- */
-function areSeparate({ checkout, directory, settings, data, home }: DedicatedPlan) {
-  /** The place may belong to the project. */
+/** The program or a directory of the service may belong to the project. */
+function mayTouchCheckout({ command, checkout, directory, settings, data, home }: DedicatedPlan) {
+  /** Work on the project may change this place. */
   function mayLieInCheckout(place: string) {
     return mayLieWithin(place, checkout);
   }
 
-  const mayTouchCheckout = [directory, settings, data, home].some(mayLieInCheckout);
+  return [command, directory, settings, data, home].some(mayLieInCheckout);
+}
 
-  return !mayTouchCheckout && !mayLieWithin(directory, data);
+/**
+ * Nothing in the checkout can change what the service runs, loads or records, and the service works
+ * on neutral ground. In the checkout it would load that project, and in the data it would work on
+ * its own state.
+ */
+function areSeparate(plan: DedicatedPlan) {
+  return !mayTouchCheckout(plan) && !mayLieWithin(plan.directory, plan.data);
 }
 
 /** The service can use the places of the plan. */
@@ -128,9 +146,50 @@ function hasSafePaths(plan: DedicatedPlan) {
   return areAbsolute(plan) && areSeparate(plan);
 }
 
+/** The variable lists the directories of programs. Windows reads it under every spelling. */
+function isSearchPath(name: string) {
+  const compared = process.platform === "win32" ? name.toUpperCase() : name;
+
+  return compared === "PATH";
+}
+
+/** Keep the entries of a search path that work on the project cannot fill with programs. */
+function safeSearchPath(
+  searchPath: string,
+  checkout: string,
+):
+  /** The entries that are left, in their given order. */
+  | string
+  /** No entry is left. An empty text would mean the working directory. */
+  | undefined {
+  /** The entry means one directory for every process, and it lies outside of the checkout. */
+  function isSafe(entry: string) {
+    return isAbsolute(entry) && !mayLieWithin(entry, checkout);
+  }
+
+  const entries = searchPath.split(delimiter).filter(isSafe);
+
+  return entries.length > 0 ? entries.join(delimiter) : undefined;
+}
+
+/**
+ * Drop each unsafe entry of `PATH`. OpenCode 2.5.1 finds a server that is named without a path
+ * through such an entry, also through a relative one, as observed on macOS.
+ */
+function withSafeSearchPath(environment: NodeJS.ProcessEnv, checkout: string): NodeJS.ProcessEnv {
+  /** Judge only the search path. The start leaves out a variable without a value. */
+  function filterVariable([name, value]: [string, string | undefined]) {
+    const isJudged = value !== undefined && isSearchPath(name);
+
+    return [name, isJudged ? safeSearchPath(value, checkout) : value];
+  }
+
+  return Object.fromEntries(Object.entries(environment).map(filterVariable));
+}
+
 /** Build the environment of the service with its own password in place of any given one. */
 function serviceEnvironment(plan: DedicatedPlan, password: string): NodeJS.ProcessEnv {
-  const { environment, settings, data, home, variables } = plan;
+  const { environment, checkout, settings, data, home, variables } = plan;
 
   const places = {
     settings,
@@ -140,7 +199,7 @@ function serviceEnvironment(plan: DedicatedPlan, password: string): NodeJS.Proce
   };
 
   return {
-    ...restrictedEnvironment(environment, places),
+    ...withSafeSearchPath(restrictedEnvironment(environment, places), checkout),
     OPENCODE_SERVER_PASSWORD: password,
   };
 }
@@ -349,6 +408,7 @@ function writeRecord(
       const record = startRecord({
         pid,
         settings,
+        data,
         home,
         settingsDigest,
         variables,
@@ -378,65 +438,87 @@ function basicAuthorization(password: string) {
   return `Basic ${credentials.toString("base64")}`;
 }
 
+/** Check the plan, start the service, learn its address and record it, in this order. */
+const startService = Effect.fn(function* (plan: DedicatedPlan) {
+  if (!hasSafePaths(plan)) {
+    return yield* refusePlan();
+  }
+
+  const settingsDigest = yield* identifySettings(plan);
+
+  const password = randomBytes(32).toString("base64url");
+
+  const environment = yield* Effect.try({
+    /** Refuse a named variable of the service before the start. */
+    try: function buildEnvironment() {
+      return serviceEnvironment(plan, password);
+    },
+    catch: refusePlan,
+  });
+
+  const program = yield* ownProgram(plan, environment);
+
+  const baseUrl = yield* readAddress(program);
+
+  yield* requireSameSettings(plan, settingsDigest);
+
+  const { pid } = program;
+
+  yield* writeRecord(plan, pid, settingsDigest);
+
+  const { settings, data, home } = plan;
+
+  return {
+    service: {
+      pid,
+      settings,
+      data,
+      home,
+    },
+    baseUrl,
+    headers: {
+      authorization: basicAuthorization(password),
+    },
+  };
+});
+
 /**
  * Start OpenCode for one restricted stage with its own settings, data, home and password.
  * The end of the scope closes the input of the service and kills the program after 3 seconds if it
- * still runs. This also covers each failure after the start of the process.
- * @param plan Program, places and variables of the service. The result names the same places.
- * @returns The running service. The data directory then records its process, its settings directory,
- * its home, the digest of its compiled settings and the names of its variables. The effect fails
- * with `Unavailable` before anything starts in these cases: a path is relative, the working,
- * settings, data or home directory may lie in the checkout, the working directory may lie in the
- * data directory, the compiled settings cannot be read, or a named variable belongs to the service
- * itself. It fails with `UnknownOutcome` if the program cannot start, does not announce a loopback
- * address in time or cannot be recorded, or if the compiled settings changed during the start.
+ * still runs. A start that fails or is interrupted ends its program in the same way at once, while
+ * the scope of the caller stays open.
+ * @param plan Program, places and variables of the service. The result names the same places. Of
+ * `PATH` the service gets only the absolute entries that can be resolved and lie outside of the
+ * checkout, or no `PATH` when none is left.
+ * @returns The running service. The data directory then records its process, its settings, data and
+ * home directories, the digest of its compiled settings and the names of its variables. The effect
+ * fails with `Unavailable` before anything starts in these cases: a path is relative or cannot be
+ * resolved, the program or the working, settings, data or home directory may lie in the checkout,
+ * the working directory may lie in the data directory, the compiled settings cannot be read, or a
+ * named variable belongs to the service itself. A link in the checkout counts as a place in it,
+ * wherever it leads. The effect fails with `UnknownOutcome` if the program cannot start, does not
+ * announce a loopback address in time or cannot be recorded, or if the compiled settings changed
+ * during the start.
  */
 export function startDedicatedService(
   plan: DedicatedPlan,
 ): Effect.Effect<DedicatedService, RuntimeFailure, Scope.Scope> {
   return Effect.gen(
-    /** Check the plan, start the service, learn its address and record it, in this order. */
-    function* startService() {
-      if (!hasSafePaths(plan)) {
-        return yield* refusePlan();
+    /** Give the program a scope of its own, which otherwise ends with the scope of the caller. */
+    function* startInOwnScope() {
+      const callerScope = yield* Effect.scope;
+
+      const ownScope = yield* Scope.fork(callerScope);
+
+      /** End the program of a start that gave no service. */
+      function endFailedStart(cause: Cause.Cause<RuntimeFailure>) {
+        return Scope.close(ownScope, Exit.failCause(cause));
       }
 
-      const settingsDigest = yield* identifySettings(plan);
-
-      const password = randomBytes(32).toString("base64url");
-
-      const environment = yield* Effect.try({
-        /** Refuse a named variable of the service before the start. */
-        try: function buildEnvironment() {
-          return serviceEnvironment(plan, password);
-        },
-        catch: refusePlan,
-      });
-
-      const program = yield* ownProgram(plan, environment);
-
-      const baseUrl = yield* readAddress(program);
-
-      yield* requireSameSettings(plan, settingsDigest);
-
-      const { pid } = program;
-
-      yield* writeRecord(plan, pid, settingsDigest);
-
-      const { settings, data, home } = plan;
-
-      return {
-        service: {
-          pid,
-          settings,
-          data,
-          home,
-        },
-        baseUrl,
-        headers: {
-          authorization: basicAuthorization(password),
-        },
-      };
+      return yield* startService(plan).pipe(
+        Scope.provide(ownScope),
+        Effect.onError(endFailedStart),
+      );
     },
   );
 }

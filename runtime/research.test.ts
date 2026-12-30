@@ -720,6 +720,16 @@ function unavailableLedger() {
   });
 }
 
+/** Consume in the same way whatever terms the approval hands over. */
+function ignoringTerms(consume: SubmissionGuard) {
+  /** Give the consumption of this test. */
+  function consumeApproval() {
+    return consume;
+  }
+
+  return consumeApproval;
+}
+
 /** Build the standard approval of one read by the first operation. */
 function approvalOfFirstRead(
   consume: SubmissionGuard,
@@ -732,7 +742,7 @@ function approvalOfFirstRead(
       inputDigest,
       expiresAt,
     },
-    consume,
+    ignoringTerms(consume),
   );
 }
 
@@ -768,7 +778,7 @@ function presentApproval(
       inputDigest: terms.inputDigest,
       expiresAt: terms.expiresAt,
     },
-    consume,
+    ignoringTerms(consume),
   );
 }
 
@@ -1008,6 +1018,82 @@ test(
     expectAnswer(permission, true);
 
     expectRuns(accepted.countRuns(), 1);
+  },
+);
+
+/** The terms that an approval hands to its consumption. */
+type ConsumedTerms = {
+  /** Identify the only operation that may use the approval. */
+  readonly operationId: string;
+
+  /** Identify the only read that the approval permits. */
+  readonly inputDigest: string;
+
+  /** Refuse from this moment on, in milliseconds since the Unix epoch. */
+  readonly expiresAt: number;
+};
+
+/** The consumption got exactly these terms, once. */
+function expectConsumedTerms(observed: readonly ConsumedTerms[], expected: ConsumedTerms) {
+  expect(observed).toStrictEqual([expected]);
+}
+
+/** The approval ended without a failure and gave this answer. */
+function expectExitAnswer(observed: Exit.Exit<boolean, unknown>, expected: boolean) {
+  expect(observed).toEqual(Exit.succeed(expected));
+}
+
+test(
+  "hand the consumption the terms that the approval was built with",
+  /** A later change of the caller's object moves neither the consumption nor the approval. */
+  async function consumeBuiltTerms() {
+    const received: ConsumedTerms[] = [];
+
+    /** Keep what the approval hands over and permit the read. */
+    function recordTerms(terms: ConsumedTerms) {
+      received.push(terms);
+
+      return Effect.succeed(true);
+    }
+
+    const original = {
+      operationId: target.operationId,
+      inputDigest: readDigest(profile()),
+      expiresAt: approvalExpiry,
+    };
+
+    // The caller's object holds more than the terms, which the consumption must not get.
+    const given = {
+      ...original,
+      note: "synthetic-note",
+    };
+
+    const approval = readApproval(given, recordTerms);
+
+    given.operationId = work("two").operationId;
+
+    given.inputDigest = "b".repeat(64);
+
+    given.expiresAt = 0;
+
+    setClock(approvalExpiry - 1);
+
+    const permission = await Effect.runPromiseExit(Effect.scoped(askForFirstRead(approval)));
+
+    const refusal = await Effect.runPromiseExit(
+      Effect.scoped(
+        approval({
+          target: work("two"),
+          inputDigest: "b".repeat(64),
+        }),
+      ),
+    );
+
+    expectConsumedTerms(received, original);
+
+    expectExitAnswer(permission, true);
+
+    expectExitAnswer(refusal, false);
   },
 );
 

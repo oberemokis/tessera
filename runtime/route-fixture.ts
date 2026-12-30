@@ -1,0 +1,108 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { onTestFinished } from "vitest";
+import { sha256 } from "../digest.ts";
+import type { RestrictedRoute } from "./opencode-settings.ts";
+import type { Control, ControlEvidence } from "./restrictions.ts";
+
+/**
+ * List the controls that can act while a service starts, in their judged order. Tests compare the
+ * product with this list, so it does not come from the product.
+ */
+export const startupControls: readonly Control[] = ["plugins", "mcp", "hooks", "warming"];
+
+/**
+ * Let a stage run without some controls.
+ * @param route Approved route, which stays unchanged.
+ * @param optional The only controls that the new route excuses. Earlier ones become mandatory.
+ * @returns The route with the changed restriction.
+ */
+export function excusing(route: RestrictedRoute, ...optional: readonly Control[]): RestrictedRoute {
+  return {
+    ...route,
+    restriction: {
+      ...route.restriction,
+      optional,
+    },
+  };
+}
+
+/**
+ * Mark evidence that an optional control does not excuse.
+ * @param item Item of evidence, which stays unchanged.
+ * @returns The same item with the mandatory mark.
+ */
+export function mandatory(item: ControlEvidence): ControlEvidence {
+  return {
+    ...item,
+    mandatory: true,
+  };
+}
+
+/** Create an empty directory that the end of the test removes. */
+function temporaryDirectory() {
+  const directory = mkdtempSync(join(tmpdir(), "tessera-checkout-"));
+
+  /** Remove the directory with its content. */
+  function remove() {
+    rmSync(directory, {
+      recursive: true,
+      force: true,
+    });
+  }
+
+  onTestFinished(remove);
+
+  return directory;
+}
+
+/**
+ * Create a checkout that the end of the test removes. Call it only while a test runs.
+ * @param files Texts by their paths in the checkout.
+ * @returns The path of the checkout, which is no Git repository.
+ */
+export function checkoutWith(files: Readonly<Record<string, string>>) {
+  const checkout = temporaryDirectory();
+
+  for (const [path, text] of Object.entries(files)) {
+    const file = join(checkout, path);
+
+    mkdirSync(dirname(file), {
+      recursive: true,
+    });
+
+    writeFileSync(file, text);
+  }
+
+  return checkout;
+}
+
+/** Approve one file by the digest of its text. */
+function approval([path, text]: [string, string]) {
+  return {
+    path,
+    digest: sha256(text),
+  };
+}
+
+/**
+ * Restrict a stage that can load exactly these instructions.
+ * @param files Approved texts by their paths in the checkout.
+ * @returns A route without a service, whose controls are all mandatory.
+ */
+export function approving(files: Readonly<Record<string, string>>): RestrictedRoute {
+  return {
+    restriction: {
+      stage: "STAGE-build",
+      optional: [],
+    },
+    settingsDigest: "a".repeat(64),
+    agent: "build",
+    tools: ["read"],
+    skills: [],
+    servers: [],
+    instructions: Object.entries(files).map(approval),
+    warming: false,
+  };
+}

@@ -26,6 +26,7 @@ import {
 import { createAccessPolicy } from "./access-policy.ts";
 import { type ChildLimits, checkedLimits, judgeChildren } from "./child-limits.ts";
 import { correlation } from "./history.ts";
+import { requireDirectTransport } from "./local-transport.ts";
 import { openCodeAnswers } from "./opencode-answers.ts";
 import { attemptState, bindBackgroundWork } from "./opencode-background.ts";
 import { openCodeDecisions } from "./opencode-decisions.ts";
@@ -46,7 +47,14 @@ import {
   turnUnit,
   workLimit,
 } from "./opencode-work.ts";
-import { openCodeStore, operations, uncertain, type SubmissionGuard } from "./operations.ts";
+import {
+  isSubmittedTo,
+  openCodeStore,
+  operations,
+  otherProcess,
+  uncertain,
+  type SubmissionGuard,
+} from "./operations.ts";
 import { decideRecovery, type RecoveryFact, type SavedBinding } from "./recovery.ts";
 import type { Gate } from "./restrictions.ts";
 import { ownWorkHistory } from "./work-history.ts";
@@ -154,7 +162,8 @@ export type Work = {
 /**
  * Bound a service request without disclosing transport errors.
  * @param call - Operation receiving a signal for caller cancellation or the 15-second deadline.
- * @returns An effect preserving the shared denial and mapping other failures to an unknown outcome.
+ * @returns An effect preserving the shared denial and the failure for another process. It maps every
+ * other failure to an unknown outcome.
  */
 export function remote<A>(call: (signal: AbortSignal) => Promise<A>) {
   /** Call the service with caller cancellation and a 15-second timeout. */
@@ -162,9 +171,13 @@ export function remote<A>(call: (signal: AbortSignal) => Promise<A>) {
     return call(AbortSignal.any([signal, AbortSignal.timeout(15000)]));
   }
 
-  /** Preserve the runtime's access denial and classify other errors as uncertain. */
+  /** Keep the two failures that callers recognize by identity and classify others as uncertain. */
   function serviceFailure(error: unknown) {
-    return error === denied ? denied : uncertain;
+    if (error === denied) {
+      return denied;
+    }
+
+    return error === otherProcess ? otherProcess : uncertain;
   }
 
   return Effect.tryPromise({
@@ -323,16 +336,20 @@ type CreationGate = {
   admit: Admission;
 
   /**
-   * Ask again which process answers and judge its files. This opens no project, sends no anonymous
-   * request and discloses nothing.
+   * Ask again which process answers, judge its files and refuse another process than the admitted
+   * one. This opens no project, sends no anonymous request and discloses nothing.
    */
-  readmit: (target: Target) => Effect.Effect<void, RuntimeFailure>;
+  readmit: (target: Target, admitted: unknown) => Effect.Effect<void, RuntimeFailure>;
 
   /**
    * Open the project and wait until the service knows the agent of the session. The process is
-   * judged again before each read.
+   * judged again before each read and must stay the admitted one.
    */
-  awaitAgent: (target: Target, whileAllowed: GuardedRead) => Effect.Effect<void, RuntimeFailure>;
+  awaitAgent: (
+    target: Target,
+    admitted: unknown,
+    whileAllowed: GuardedRead,
+  ) => Effect.Effect<void, RuntimeFailure>;
 };
 
 /** Continue without a check or a request. */
@@ -442,9 +459,9 @@ export function isLoopbackHost(host: string) {
 }
 
 /**
- * Refuse a restricted stage on another machine, without repeating the address in the error.
- * The process ID and the files that prove the settings belong to this machine. The caller has
- * already checked that the URL is a bare origin.
+ * Refuse a restricted stage on another machine or behind a proxy, without repeating the address in
+ * the error. The process ID and the files that prove the settings belong to this machine. The caller
+ * has already checked that the URL is a bare origin.
  */
 function requireLocalService(baseUrl: string, route?: RestrictedRoute) {
   if (!route) {
@@ -454,6 +471,8 @@ function requireLocalService(baseUrl: string, route?: RestrictedRoute) {
   if (!isLoopbackHost(new URL(baseUrl).hostname)) {
     throw Error("Expected a loopback service origin for a restricted stage");
   }
+
+  requireDirectTransport(baseUrl, process.env);
 }
 
 /** The fields of a session record that recovery reads. */
@@ -645,7 +664,7 @@ export function assignment(
   function checkService(target: Target, action: string) {
     const whileAllowed = guard(target, action);
 
-    /** Report any service other than OpenCode 2.5.1 as uncertain. */
+    /** Report any service other than OpenCode 2.5.1 as another process. */
     async function requireSupportedVersion(signal: AbortSignal) {
       /** Request the version of the running service. */
       function requestServerInfo() {
@@ -662,7 +681,7 @@ export function assignment(
       }
 
       if (hasUnsupportedVersion()) {
-        throw uncertain;
+        throw otherProcess;
       }
 
       return info;
@@ -865,10 +884,13 @@ export function assignment(
 
   /** Reserve and create the target's session, then store and return its verified ID. */
   const create = Effect.fn(function* (target: Target, gate: CreationGate = openGate) {
-    const { store, project } = yield* check(target, "create", gate.admit);
+    // Only the process that passes here may create the session.
+    const { info, store, project } = yield* check(target, "create", gate.admit);
+
+    const awaiting = gate.awaitAgent(target, info, guard(target, "create"));
 
     // The wait can end between two guarded reads, so its refusal needs its own access check.
-    yield* withholdFailure(gate.awaitAgent(target, guard(target, "create")), target, "create");
+    yield* withholdFailure(awaiting, target, "create");
 
     // Before the reservation, so that the operation can start once the grant is removed.
     if (offersDecisions) {
@@ -880,7 +902,7 @@ export function assignment(
 
     // The reservation can wait so long that another process takes the address. A refusal here keeps
     // the operation spent on purpose, because a reservation is never reclaimed.
-    yield* withholdFailure(gate.readmit(target), target, "create");
+    yield* withholdFailure(gate.readmit(target, info), target, "create");
 
     const session = yield* remote(
       /** Reauthorize creation and request a fixed-title session with target metadata and applicable restrictions. */
@@ -1435,11 +1457,7 @@ function adapter(
   const locateWork = Effect.fn(function* ({ target, session }: Work, admit?: Admission) {
     const saved = yield* locate(target, "observe", admit);
 
-    if (!saved?.submitted) {
-      return yield* uncertain;
-    }
-
-    if (saved.session !== session) {
+    if (!isSubmittedTo(saved, session)) {
       return yield* uncertain;
     }
 
@@ -1570,7 +1588,7 @@ function adapter(
     // judgement sends requests that open the project, so the process must be proven before it.
     const info = yield* checkService(target, "dispatch");
 
-    yield* stage.admitAgain(info);
+    yield* stage.admitAgain(info, saved.info);
 
     const current = {
       ...saved,
@@ -2073,7 +2091,9 @@ function identifyOffering({ decisions }: Offering): readonly string[] {
 
 /**
  * Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction.
- * It throws for limits for children that bound nothing or stand beside a restricted route.
+ * For a restricted stage it throws when the service is not on a loopback address or when this
+ * process would reach it through a proxy. It throws for limits for children that bound nothing or
+ * stand beside a restricted route.
  */
 export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
   const approval = copyApproval(options);
@@ -2134,8 +2154,8 @@ function placeIdentity(place?: Place) {
 /**
  * Register OpenCode 2.5.1 as an agent executor without contacting the service.
  * It throws when the service URL is not a bare origin. For a restricted stage it also throws when
- * the service is not on a loopback address. It throws for limits for children that bound nothing or
- * stand beside a restricted route.
+ * the service is not on a loopback address or when this process would reach it through a proxy. It
+ * throws for limits for children that bound nothing or stand beside a restricted route.
  * Registration fixes the URL, the model, the approved route, the limits for children and the offer
  * of pending decisions. Each binding takes the current headers and access rule.
  */

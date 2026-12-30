@@ -1669,6 +1669,55 @@ it.each(wrongCopies)(
   },
 );
 
+/** Report a stored context, which proves nothing, beside these counted root instructions. */
+function storedContext(supplied: ReadonlyMap<string, number>): Observed {
+  return observedWith({
+    context: {
+      ...liveContext(approvedRoute().tools),
+      source: "stored",
+    },
+    supplied,
+  });
+}
+
+/** Describe the admission that discloses every control of an unobserved context as a gap. */
+function unobservedGaps(route: RestrictedRoute) {
+  return {
+    ...admission(route),
+    gaps: unobservedContext().blockers,
+  };
+}
+
+it.each([
+  {
+    supplied: 0,
+  },
+  {
+    supplied: 1,
+  },
+  {
+    supplied: 2,
+  },
+])(
+  "refuse $supplied supplied copies in a stored context with all controls optional",
+  /** No option excuses that nothing proves the number of copies of a root instruction. */
+  function refuseUnprovenCopies({ supplied }) {
+    const route = excusing(approvedRoute(), ...Control.literals);
+
+    const counted = storedContext(new Map([["AGENTS.md", supplied]]));
+
+    const uncounted = storedContext(new Map());
+
+    const refused = judge(counted, route);
+
+    const accepted = judge(uncounted, route);
+
+    expectDecision(refused, refusal(finding("instructions", "Missing", "context")));
+
+    expectDecision(accepted, unobservedGaps(route));
+  },
+);
+
 /** The name counts as protected or not. */
 function expectProtection(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);

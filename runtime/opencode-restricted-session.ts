@@ -16,6 +16,7 @@ import {
   activationEvidence,
   approvedDocument,
   controlEvidence,
+  otherProcessEvidence,
   realPath,
   routeDigest,
   settingAt,
@@ -23,6 +24,7 @@ import {
 } from "./opencode-settings.ts";
 import type { assignment, GuardedRead, Options, remote } from "./opencode.ts";
 import {
+  otherProcess,
   uncertain,
   unknownOperationOutcome,
   type operations,
@@ -503,23 +505,40 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   });
 
   /**
-   * Judge the process and its files again after `admit` has passed in the same call. This sends no
-   * second anonymous request.
+   * Judge the files again, then require the process that `admit` has passed in the same call. A route
+   * without a service names no process, and the password was proven only for the admitted one. The
+   * caller keeps that process, because one stage serves several calls at the same time.
    */
-  const admitAgain = Effect.fn(function* (info: unknown) {
+  const judgeAgain = Effect.fn(function* (info: unknown, admitted: unknown) {
     const gaps = yield* judgeStart(info);
+
+    // An unreadable process ID equals none, not even itself. A route with a service has refused
+    // another process above, so no blocker appears twice.
+    if (processId(info) !== processId(admitted)) {
+      return yield* requirePass("activation", otherProcessEvidence());
+    }
+
+    return gaps;
+  });
+
+  /**
+   * Judge the process and its files again after `admit` has passed in the same call. This sends no
+   * second anonymous request. The last argument is the service information that has passed.
+   */
+  const admitAgain = Effect.fn(function* (info: unknown, admitted: unknown) {
+    const gaps = yield* judgeAgain(info, admitted);
 
     yield* discloseGaps("activation", gaps);
   });
 
   /**
-   * Ask again which process answers during a creation, and judge its files. This belongs to the gate
-   * that `admit` has passed, so it discloses nothing.
+   * Ask again which process answers during a creation, and judge it and its files. This belongs to
+   * the gate that `admit` has passed with the given information, so it discloses nothing.
    */
-  const readmit = Effect.fn(function* (target: Target) {
+  const readmit = Effect.fn(function* (target: Target, admitted: unknown) {
     const info = yield* checkService(target, "create");
 
-    yield* judgeStart(info);
+    yield* judgeAgain(info, admitted);
   });
 
   /** Tell whether the described service may open the project. This contacts nothing. */
@@ -527,12 +546,21 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     return refusalAt("activation", startupEvidence(info)) === undefined;
   }
 
-  /** Require only the approved process, for a call that needs no proof of the settings. */
+  /**
+   * Require the approved process, for a call that needs no proof of the settings, and return its ID.
+   * A route without a service names no process, so there only an unreadable ID is refused.
+   */
   const admitProcess = Effect.fn(function* (info: unknown) {
-    // A route without a service approves no process. The failure names neither process.
-    if (route.service?.pid !== processId(info)) {
-      return yield* uncertain;
+    const answering = processId(info);
+
+    const approved = route.service?.pid ?? answering;
+
+    // An unreadable ID equals none, not even itself. The failure names neither process.
+    if (answering !== approved) {
+      return yield* otherProcess;
     }
+
+    return answering;
   });
 
   /** Send one request under the access rule of its operation and the common deadline. */
@@ -640,10 +668,14 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     return agent;
   });
 
-  /** Require the approved agent, and not another one in its place, from the approved process. */
-  const requireAgent = Effect.fn(function* (target: Target, whileAllowed: GuardedRead) {
+  /** Require the approved agent, and not another one in its place, from the admitted process. */
+  const requireAgent = Effect.fn(function* (
+    target: Target,
+    admitted: unknown,
+    whileAllowed: GuardedRead,
+  ) {
     // Another process can take the address between two reads, and this read opens the project.
-    yield* readmit(target);
+    yield* readmit(target, admitted);
 
     const agent = yield* readAgent(whileAllowed);
 
@@ -659,10 +691,10 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
   /**
    * Wait for the agent, because the service configures it shortly after the project opens. A denied
-   * process ends the wait at once.
+   * process ends the wait at once. Only the process of the given service information can pass.
    */
-  function awaitAgent(target: Target, whileAllowed: GuardedRead) {
-    return requireAgent(target, whileAllowed).pipe(
+  function awaitAgent(target: Target, admitted: unknown, whileAllowed: GuardedRead) {
+    return requireAgent(target, admitted, whileAllowed).pipe(
       Effect.retry({
         while: lacksAnswer,
         schedule: Schedule.spaced(100),
@@ -877,15 +909,24 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
       permitted = candidate;
     }
 
-    const sent = yield* Effect.exit(send(whileAllowed, reply));
+    const replying = Effect.gen(
+      /** Send the reply and record the permission that the service took. */
+      function* replyAndRecord() {
+        const sent = yield* Effect.exit(send(whileAllowed, reply));
 
-    // Access can end right after the service took the permission. The read happens all the same, so
-    // its record comes before that denial.
-    if (permitted) {
-      yield* answers.record(target.operationId, sessionID, permitted);
-    }
+        // Access can end right after the service took the permission. The read happens all the same,
+        // so its record comes before that denial.
+        if (permitted) {
+          yield* answers.record(target.operationId, sessionID, permitted);
+        }
 
-    yield* sent;
+        yield* sent;
+      },
+    );
+
+    // An interruption in between would lose the record of a read that happens all the same. The
+    // reply keeps its deadline, but a slow database delays the interruption until it has answered.
+    yield* Effect.uninterruptible(replying);
   });
 
   /**

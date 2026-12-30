@@ -3,13 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 import { correlation } from "./history.ts";
 import type { restrictedStage } from "./opencode-restricted-session.ts";
 import type { Admission, assignment, KnownEnd, remote, Work } from "./opencode.ts";
-import { uncertain } from "./operations.ts";
-import { RuntimeFailure, type Target } from "./runtime.ts";
+import { isSubmittedTo, otherProcess, uncertain } from "./operations.ts";
+import type { RuntimeFailure, Target } from "./runtime.ts";
 
 /** Borrow the two judgements of the stage that a stop needs. Neither sends a request. */
 type Stage = Pick<
   ReturnType<typeof restrictedStage>,
-  /** Require the approved process. */
+  /** Require the approved process and name it. */
   | "admitProcess"
   /** Tell whether the settings are proven. */
   | "mayOpenProject"
@@ -67,24 +67,12 @@ type SessionRecord = typeof sessionRecord.Type;
 const isSessionRecord = S.is(sessionRecord);
 
 /**
- * Report that another process has taken the address. The stop must recognize this one failure,
- * because every other lost read of the observation still lets it go on.
- */
-const otherProcess = new RuntimeFailure({
-  reason: "UnknownOutcome",
-});
-
-/** Give a refused process the failure that ends the stop. */
-function reportOtherProcess() {
-  return otherProcess;
-}
-
-/**
  * Find out what is known about the end of a restricted stage before it is stopped. A stop needs no
  * proof of the settings, but it must reach only the approved process and the own session.
  * @param stage Judgements of the approved route.
  * @param host Client, access rule, saved operation and reads of the adapter.
- * @returns The way to the known end. It saves nothing and sends no stop request.
+ * @returns The way to the known end. It saves no cancellation and sends no stop request. With proven
+ * settings the observation saves what it reads.
  */
 export function restrictedCancellation(stage: Stage, host: Host) {
   const { client, checkService, guard, confirm, ledger } = host;
@@ -149,45 +137,53 @@ export function restrictedCancellation(stage: Stage, host: Host) {
 
     const saved = yield* readSaved(target, record.projectID);
 
-    if (!saved?.submitted) {
-      return yield* uncertain;
-    }
-
-    if (saved.session !== session) {
+    if (!isSubmittedTo(saved, session)) {
       return yield* uncertain;
     }
   });
 
   /**
-   * Judge the service again directly before the project opens, because both can change. This neither
-   * waits for the service nor discloses anything, so it needs no access check of its own.
+   * Judge the process and its files again directly before the project opens, because both can
+   * change. This neither waits for the service nor discloses anything, so it needs no access check
+   * of its own.
    */
-  const admitReading = Effect.fn(function* (info: unknown) {
-    yield* stage.admitProcess(info).pipe(Effect.mapError(reportOtherProcess));
+  const admitReading = Effect.fn(function* (info: unknown, firstProcess: number) {
+    const answering = yield* stage.admitProcess(info);
+
+    // A route without a service names no process, so the first look of this call decides.
+    if (answering !== firstProcess) {
+      return yield* otherProcess;
+    }
 
     if (!stage.mayOpenProject(info)) {
       return yield* uncertain;
     }
   });
 
-  /** Observe the work, and let the saved record decide if that fails. */
-  function observedEnd(work: Work) {
+  /** Observe the work on the process of the first look, or let the saved record decide. */
+  function observedEnd(work: Work, firstProcess: number) {
+    /** Judge the service that answers the second look. */
+    function admitSecondLook(info: unknown) {
+      return admitReading(info, firstProcess);
+    }
+
     /** Look into the saved record, unless the stop would now reach another process. */
     function recall(failure: RuntimeFailure): Effect.Effect<KnownEnd, RuntimeFailure> {
       return failure === otherProcess ? Effect.fail(failure) : recallEnd(work.target, failure);
     }
 
-    return readEnd(work, admitReading).pipe(Effect.catch(recall));
+    return readEnd(work, admitSecondLook).pipe(Effect.catch(recall));
   }
 
   /**
    * Tell what is known about the end of the work. A failure means that no stop request may be sent:
-   * another process answers, the session belongs to other work, or access has ended.
+   * another process or version answers, the session belongs to other work, access has ended, or the
+   * service information, the session record or the saved operation cannot be read.
    */
   const knownEnd = Effect.fn(function* (work: Work) {
     const info = yield* checkService(work.target, "observe");
 
-    yield* stage.admitProcess(info);
+    const firstProcess = yield* stage.admitProcess(info);
 
     yield* requireOwnSession(work);
 
@@ -196,7 +192,7 @@ export function restrictedCancellation(stage: Stage, host: Host) {
       return yield* recallEnd(work.target, uncertain);
     }
 
-    return yield* observedEnd(work);
+    return yield* observedEnd(work, firstProcess);
   });
 
   return {

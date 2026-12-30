@@ -70,7 +70,10 @@ type Observation =
       provenance: Provenance;
     };
 
-/** Mark the approvals of this module. The key stays private, so no other function can carry it. */
+/**
+ * Mark the approvals of this module, so that no function without the mark is passed by accident. It
+ * is no proof, because a caller can copy it on purpose with `Object.assign`.
+ */
 const approvalMark = Symbol("tessera/ReadApproval");
 
 /** Name the read that asks for an approval. */
@@ -88,10 +91,10 @@ type ApprovalCheck = (call: RequestedRead) => SubmissionGuard;
 /**
  * Decide on the Tessera approval of one exact read. It runs in the transaction that records the
  * grant. False refuses the read and keeps the audit entry. A failure or an interruption rolls back
- * both. Only `readApproval` and `noReadApproval` supply one, so a caller cannot forget the terms.
+ * both. Only `readApproval` and `noReadApproval` build one, so nobody forgets the terms by accident.
  */
 export type ReadApproval = ApprovalCheck & {
-  /** Prove that a constructor of this module built the approval. */
+  /** Carry the mark that the constructors of this module set. */
   readonly [approvalMark]: true;
 };
 
@@ -114,13 +117,17 @@ function markApproval(check: ApprovalCheck): ReadApproval {
   } as const);
 }
 
+/** Consume the saved approval that has these terms. */
+type Consumption = (terms: ReadTerms) => SubmissionGuard;
+
 /**
  * Build the approval of one exact read.
  * @param terms Operation, read and expiry that the approval names. They are copied.
- * @param consume Consumption of the approval. It runs only for a read that matches the terms.
+ * @param consume Consumption of the approval. It runs only for a read that matches the terms, and it
+ * receives a copy of them. It must refuse a saved approval with other terms.
  * @returns An approval that refuses every other read without consuming anything.
  */
-export function readApproval(terms: ReadTerms, consume: SubmissionGuard): ReadApproval {
+export function readApproval(terms: ReadTerms, consume: Consumption): ReadApproval {
   const { operationId, inputDigest, expiresAt } = terms;
 
   /** The approval names this operation and this read. */
@@ -136,7 +143,17 @@ export function readApproval(terms: ReadTerms, consume: SubmissionGuard): ReadAp
     // Ask for validity instead of expiry, so that a moment that is not a number refuses too.
     const isApproved = namesRead(call) && now < expiresAt;
 
-    return isApproved ? yield* consume : false;
+    if (!isApproved) {
+      return false;
+    }
+
+    // A ledger can compare its entry with these terms. Without them, the consumption of one approval
+    // could serve two reads.
+    return yield* consume({
+      operationId,
+      inputDigest,
+      expiresAt,
+    });
   });
 
   return markApproval(consumeForRead);

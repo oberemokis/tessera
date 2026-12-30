@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { inspect } from "node:util";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
@@ -219,6 +219,29 @@ function createBelow(checkout: string, name: string) {
   mkdirSync(path);
 
   return path;
+}
+
+/**
+ * List PATH entries that lie in the checkout or can mean a directory of it: one below it, a relative
+ * one, an empty one and a link of the checkout that leads out of it.
+ */
+function checkoutEntries({ base, checkout }: Layout) {
+  const tools = createBelow(checkout, "tools");
+
+  const outside = join(base, "outside-tools");
+
+  const link = join(checkout, "linked-tools");
+
+  mkdirSync(outside);
+
+  symlinkSync(outside, link);
+
+  return [tools, "tools", "", link];
+}
+
+/** Ask whether the program of the layout runs now. */
+function isProgramRunning(layout: Layout) {
+  return isAlive(readReport(layout).pid);
 }
 
 /** Plan one start with synthetic secrets in the environment of the parent. */
@@ -433,6 +456,18 @@ function expectRunning(running: boolean) {
   expect(running).toBe(true);
 }
 
+/** The program had ended. */
+function expectStopped(running: boolean) {
+  expect(running).toBe(false);
+}
+
+/** The program got exactly this PATH, or none, beside a named variable that arrives anyway. */
+function expectSearchPath({ environment }: Report, expected: string | undefined) {
+  expect(environment).toHaveProperty("PROBE_KEY", "synthetic-probe-key");
+
+  expect(environment.PATH).toBe(expected);
+}
+
 // The stand-in is a script with an interpreter line, which Windows does not run.
 describe.skipIf(process.platform === "win32")(
   "startDedicatedService",
@@ -573,6 +608,38 @@ describe.skipIf(process.platform === "win32")(
         change: function liveBelowCheckout({ checkout }) {
           return {
             home: createBelow(checkout, "home"),
+          };
+        },
+      },
+      {
+        place: "a command in the checkout",
+        /** Launch a working program that lies below the checkout. */
+        change: function launchBelowCheckout(layout) {
+          const command = join(layout.checkout, "program");
+
+          writeProgram(
+            {
+              ...layout,
+              command,
+            },
+            servingProgram(),
+          );
+
+          return {
+            command,
+          };
+        },
+      },
+      {
+        place: "a command behind a link in the checkout",
+        /** Name the program by a link that work on the project can point elsewhere. */
+        change: function launchThroughCheckout({ checkout, command }) {
+          const link = join(checkout, "program-link");
+
+          symlinkSync(command, link);
+
+          return {
+            command: link,
           };
         },
       },
@@ -743,6 +810,90 @@ describe.skipIf(process.platform === "win32")(
       30000,
     );
 
+    it.each<{
+      /** Name what is left of the given PATH. */
+      readonly kept: string;
+
+      /** List the given entries that lie outside of the checkout. */
+      readonly system: readonly string[];
+
+      /** The PATH that the program gets, or nothing when it gets none. */
+      readonly expected: string | undefined;
+    }>([
+      {
+        kept: "the system directory",
+        system: ["/usr/bin"],
+        expected: "/usr/bin",
+      },
+      {
+        kept: "nothing",
+        system: [],
+        expected: undefined,
+      },
+    ])(
+      "pass on $kept of a PATH that otherwise leads into the checkout",
+      /** A program of the service is found by name only outside of the checkout. */
+      async function filterSearchPath({ system, expected }) {
+        const layout = createLayout();
+
+        const plan = planFor(layout);
+
+        const entries = [...checkoutEntries(layout), ...system];
+
+        await withService(
+          {
+            ...plan,
+            environment: {
+              ...plan.environment,
+              PATH: entries.join(delimiter),
+            },
+          },
+          ignoreService,
+        );
+
+        expectSearchPath(readReport(layout), expected);
+      },
+      30000,
+    );
+
+    it(
+      "end the program of a failed start before its scope closes",
+      /** The caller handles the failure in the same scope, where a started service still runs. */
+      async function endFailedStart() {
+        const layout = createLayout(rewritingProgram);
+
+        const control = createLayout();
+
+        /** Look at the program as soon as the failure arrives. */
+        function lookAfterFailure(failure: unknown) {
+          return {
+            failure,
+            running: isProgramRunning(layout),
+          };
+        }
+
+        /** Look at the program of the admitted start. */
+        function lookAfterStart() {
+          return isProgramRunning(control);
+        }
+
+        const started = Effect.timeout(startDedicatedService(planFor(layout)), "10 seconds");
+
+        const handled = Effect.map(Effect.flip(started), lookAfterFailure);
+
+        const { failure, running } = await Effect.runPromise(Effect.scoped(handled));
+
+        const admitted = await withService(planFor(control), lookAfterStart);
+
+        expectFailure(failure, "UnknownOutcome");
+
+        expectStopped(running);
+
+        expectRunning(admitted);
+      },
+      30000,
+    );
+
     it(
       "give each start a new password and pass on no password of the parent",
       /** The headers hold the same password as the program. */
@@ -785,6 +936,7 @@ describe.skipIf(process.platform === "win32")(
         expectRecord(record, {
           pid: readReport(layout).pid,
           settings: layout.settings,
+          data: layout.data,
           home: layout.home,
           settingsDigest: sha256(compiledSettings),
           variables: ["OTHER_KEY", "PROBE_KEY"],

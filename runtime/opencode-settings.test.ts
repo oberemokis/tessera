@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,7 @@ import {
   documentEvidence,
   restrictedEnvironment,
   routeDigest,
+  startRecord,
   startRecordName,
   systemSettings,
   type RestrictedRoute,
@@ -152,6 +154,9 @@ type StartRecord = {
   /** The settings directory of that process. */
   readonly settings: string;
 
+  /** The data directory of that process. */
+  readonly data: string;
+
   /** The private home of that process. */
   readonly home: string;
 
@@ -168,19 +173,20 @@ function recordPath(data: string) {
 }
 
 /** The record that matches a dedicated route with the compiled bytes that exist now. */
-function exactRecord({ settings, home }: Layout): StartRecord {
+function exactRecord({ settings, data, home }: Layout): StartRecord {
   return {
     pid,
     settings,
+    data,
     home,
     settingsDigest: sha256(readFileSync(join(settings, "opencode.jsonc"))),
     variables: [],
   };
 }
 
-/** Record one start in a data directory. */
+/** Record one start in a data directory with the fields that the service writes. */
 function writeRecord(data: string, record: StartRecord) {
-  writeText(recordPath(data), JSON.stringify(record));
+  writeText(recordPath(data), JSON.stringify(startRecord(record)));
 }
 
 /** Create the compiled settings, recorded clean data, a home and two checkouts with one parent. */
@@ -489,9 +495,23 @@ it(
   },
 );
 
+/** The private home of a service on Windows, which names a drive. */
+const windowsHome = "C:\\synthetic\\private-home";
+
+/** The variables with which Windows programs find that home. */
+const windowsProfile: NodeJS.ProcessEnv = {
+  HOME: windowsHome,
+  USERPROFILE: windowsHome,
+  HOMEDRIVE: "C:",
+  HOMEPATH: "\\synthetic\\private-home",
+};
+
 it.each<{
   /** Name the system in the title. */
   readonly platform: "darwin" | "linux" | "win32";
+
+  /** Supply the private home in the form of this system. */
+  readonly home: string;
 
   /** Supply the variables that only this system needs. */
   readonly needed: NodeJS.ProcessEnv;
@@ -501,6 +521,7 @@ it.each<{
 }>([
   {
     platform: "darwin",
+    home: servicePlaces.home,
     needed: {
       PATH: "/usr/bin",
       TMPDIR: "/synthetic/tmp",
@@ -509,6 +530,7 @@ it.each<{
   },
   {
     platform: "linux",
+    home: servicePlaces.home,
     needed: {
       PATH: "/usr/bin",
       TMPDIR: "/synthetic/tmp",
@@ -517,13 +539,10 @@ it.each<{
   },
   {
     platform: "win32",
-    profile: {
-      USERPROFILE: servicePlaces.home,
-    },
+    home: windowsHome,
+    profile: windowsProfile,
     needed: {
       ComSpec: "C:\\synthetic\\windows\\cmd.exe",
-      HomeDrive: "C:",
-      HomePath: "\\synthetic\\home",
       LogonServer: "\\\\SYNTHETIC",
       Path: "C:\\synthetic\\bin",
       PathExt: ".EXE;.CMD",
@@ -538,12 +557,14 @@ it.each<{
 ])(
   "pass no $platform variable that is neither needed nor named",
   /** A secret of another tool stays behind, while a needed or named variable arrives. */
-  function passOnlyNeeded({ platform, needed, profile }) {
+  function passOnlyNeeded({ platform, home, needed, profile }) {
     const given = {
       ...needed,
       PROBE_KEY: "synthetic-probe-key",
       HOME: "/synthetic/inherited-home",
       USERPROFILE: "/synthetic/inherited-profile",
+      HomeDrive: "D:",
+      HomePath: "\\synthetic\\inherited-home",
       ANTHROPIC_API_KEY: "synthetic-provider-key",
       OPENAI_API_KEY: "synthetic-provider-key",
       AWS_SECRET_ACCESS_KEY: "synthetic-cloud-key",
@@ -557,6 +578,7 @@ it.each<{
       given,
       {
         ...servicePlaces,
+        home,
         variables: ["PROBE_KEY"],
       },
       platform,
@@ -566,6 +588,63 @@ it.each<{
       ...fixedEnvironment(),
       ...profile,
       ...needed,
+      PROBE_KEY: "synthetic-probe-key",
+    });
+  },
+);
+
+/** Build the environment of a Windows service that names these variables. */
+function windowsEnvironment(given: NodeJS.ProcessEnv, variables: readonly string[]) {
+  return restrictedEnvironment(
+    given,
+    {
+      ...servicePlaces,
+      home: windowsHome,
+      variables,
+    },
+    "win32",
+  );
+}
+
+it(
+  "give a win32 service the drive and path of its private home",
+  /** The inherited pair would lead Windows programs to the home of the parent. */
+  function deriveWindowsHome() {
+    const given = {
+      HOMEDRIVE: "D:",
+      HOMEPATH: "\\synthetic\\inherited-home",
+    };
+
+    const restricted = windowsEnvironment(given, []);
+
+    expectEnvironment(restricted, {
+      ...fixedEnvironment(),
+      ...windowsProfile,
+    });
+  },
+);
+
+it.each(["homedrive", "HOMEPATH"])(
+  "refuse to name %s on win32, which belongs to the service",
+  /** Another approved variable of the same environment arrives. */
+  function refuseWindowsHomeName(name) {
+    const given = {
+      [name]: "synthetic-value",
+      PROBE_KEY: "synthetic-probe-key",
+    };
+
+    /** Build the environment that also names a part of the private home. */
+    function nameHomePart() {
+      return windowsEnvironment(given, [name]);
+    }
+
+    const allowed = windowsEnvironment(given, ["PROBE_KEY"]);
+
+    expect(nameHomePart).toThrow();
+
+    expectEnvironment(allowed, {
+      ...fixedEnvironment(),
+      ...windowsProfile,
       PROBE_KEY: "synthetic-probe-key",
     });
   },
@@ -2773,6 +2852,33 @@ it(
   },
 );
 
+it(
+  "refuse a copy of a data directory together with its record",
+  /** The record names the directory of its start, so the original alone passes. */
+  function refuseCopiedData() {
+    const layout = createLayout();
+
+    const copy = join(layout.base, "copied-data");
+
+    cpSync(layout.data, copy, {
+      recursive: true,
+    });
+
+    const copied = {
+      ...layout,
+      data: copy,
+    };
+
+    const original = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    const refused = activationEvidence(dedicatedRoute(copied), layout.first, pid);
+
+    expectEvidence(original, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(refused.filter(isFailure), startup.map(otherStart));
+  },
+);
+
 /** Make every startup control of one approved route optional. */
 function excuseStartup(route: RestrictedRoute): RestrictedRoute {
   return {
@@ -3393,6 +3499,9 @@ it(
     };
 
     const absolute = activationEvidence(dedicatedRoute(layout), layout.first, pid);
+
+    // The record names the same relative path, so that only the path itself is at fault.
+    writeRecord(layout.data, exactRecord(renamed));
 
     const refused = activationEvidence(dedicatedRoute(renamed), layout.first, pid);
 

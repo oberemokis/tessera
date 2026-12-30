@@ -58,9 +58,44 @@ export const uncertain = new RuntimeFailure({
   reason: "UnknownOutcome",
 });
 
+/**
+ * Report that another process or version answers at the address of the service. The stop of a
+ * restricted stage must recognize this one failure, because it goes on after any other lost read.
+ * Every other caller gets an unknown outcome without details.
+ */
+export const otherProcess = new RuntimeFailure({
+  reason: "UnknownOutcome",
+});
+
 /** A failed lookup, mutation or commit cannot prove which network actions are safe. */
 export function unknownOperationOutcome() {
   return uncertain;
+}
+
+/** Hold what ties the only prompt of an operation to its session. */
+type SavedSubmission = {
+  /** Identify the session that is attached to the operation. */
+  readonly session: string;
+
+  /** Tell whether the prompt was claimed. */
+  readonly submitted: boolean;
+};
+
+/**
+ * Tell whether an operation has claimed its only prompt for exactly this session.
+ * @param saved Saved operation, if there is one.
+ * @param session Session that the caller names.
+ * @returns True only for a submitted operation of the same session.
+ */
+export function isSubmittedTo<Saved extends SavedSubmission>(
+  saved:
+    /** The operation has a session. */
+    | Saved
+    /** No such operation is saved. */
+    | undefined,
+  session: string,
+): saved is Saved {
+  return saved !== undefined && saved.submitted && saved.session === session;
 }
 
 /**

@@ -51,14 +51,15 @@ operation ID. A missing session or a cancellation request does not establish
 termination. Unknown outcomes block repeat submission. Observations do not
 replace acceptance checks.
 
-A stage can carry a [restriction](#restricted-opencode-stages). The offer then
-reports the evidence about the startup controls in `observations` and the
-restriction that the adapter was built with in `Offer.restriction`. A refused
-result lists the failed controls in `blockers`. If the restriction of the adapter
-is not the one of the stage, the stage is refused as well, and `differences` names
-how they differ. A ready result describes the admitted restriction in
-`restriction`: its digest, the tolerated `gaps`, the `isolated` conflicts and the
-judged `gate`. That gate is always `activation`, so the later ones are still open.
+A stage can carry a [restriction](#restricted-opencode-stages). An adapter that
+was built for a route reports the evidence about the startup controls in
+`observations` and its own restriction in `Offer.restriction`, whatever the stage
+says. A refused result lists the failed controls in `blockers`. If the restriction
+of the adapter is not the one of the stage, the stage is refused as well, and
+`differences` names how they differ. A ready result describes the admitted
+restriction in `restriction`: its digest, the tolerated `gaps`, the `isolated`
+conflicts and the judged `gate`. That gate is always `activation`, so the later
+ones are still open.
 
 An adapter that can send [images and documents](../api/README.md#images-and-documents)
 implements the optional method `Dispatch.media`. It returns the media types, the context
@@ -783,10 +784,18 @@ While the adapter creates a session, it asks again which process answers: before
 each read of the agent and directly before it creates the session. A refusal
 after the reservation spends the operation.
 
+### Upgrade an existing database
+
+The answers to permission requests are saved in the table
+`tessera_opencode_answers`, which belongs to `migrateOperations` in
+[operations.ts](operations.ts). Run that step again on an existing database before
+this version runs, also if you use no restricted stage.
+
 ### Start a dedicated service
 
 A restricted stage needs a service that Tessera starts for it. Do not start one
-by hand, because the stage is refused without the record of the start.
+by hand, because a route that names a `service` is refused without the record of
+the start.
 
 1. Compile the settings into `opencode.jsonc` in a directory of its own. Nothing
    else may lie there. Use only the keys that `documentEvidence` accepts, switch
@@ -808,12 +817,22 @@ by hand, because the stage is refused without the record of the start.
    `opencode.jsonc` and the same `variables` as in the plan. If the stage uses a
    variant of the model, name it as `variant`.
 
+The program must lie outside of the checkout too. The service gets only those
+entries of `PATH` that are absolute and lie outside of the checkout. An entry that
+is spelled through the checkout or leads into it falls away. A link elsewhere that
+leads out again through a link in the checkout is not recognized. On Windows
+`HOMEDRIVE` and `HOMEPATH` name the private home of the service.
+
 The service gets a free port on `127.0.0.1` and a new password. The start is
 recorded in `tessera-service.json` in the data directory: the process ID, the
-settings directory, the home, the digest of the compiled settings and the names of
-the variables. If the settings change during the start, it fails as
-`UnknownOutcome` and writes no record. The end of the scope closes the input of the
-service and kills it after 3 seconds if it still runs.
+settings directory, the data directory, the home, the digest of the compiled
+settings and the names of the variables. If the settings change during the start,
+it fails as `UnknownOutcome` and writes no record. A failed start ends its program
+at once. The end of the scope closes the input of the service and kills it after
+3 seconds if it still runs.
+
+A saved session belongs to the address of its service. A restarted service gets
+another port and cannot continue the session, so the work needs a new attempt.
 
 The service loads no personal, ancestor or worktree settings and does not follow
 later changes of its settings file. New settings need a new service and a new
@@ -821,12 +840,32 @@ route.
 
 A dedicated service does not load the approved instructions at the root of the
 checkout, such as `AGENTS.md`. Put their approved text into the payload exactly
-once. Otherwise the submission is refused, and the refusal lists the blocker.
+once, for example with [`Plan.required`](../memory/packet.ts). Otherwise the
+submission is refused, and the refusal lists the blocker.
 
 The checkout must be the root of its own repository or linked worktree. A `.git`
-directory needs `HEAD`, `objects` and `refs`. The service must answer on `[::1]` or an IPv4 address that starts with `127.`. The
+directory needs `HEAD`, `objects` and `refs`. The content of a `.git` file is not
+checked. OpenCode 2.5.1 keeps the directory of such a file as its project, also if
+the file is unusable. This was observed on macOS.
+
+The service must answer on `[::1]` or an IPv4 address that starts with `127.`. The
 adapter throws for any other address when it is built, also for `localhost`,
 because a name can lead to two services.
+
+### Keep a proxy away from the service
+
+A proxy between Tessera and the service would receive its password. The adapter
+of a restricted stage therefore throws when it is built if the process of Tessera
+has a nonempty `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in any case of letters,
+and no exception covers the service.
+
+Set `NO_PROXY` to a comma-separated list that holds the exact host of the service,
+such as `127.0.0.1` or `[::1]`, or `*`. If `no_proxy` is set as well, both lists
+must cover the service, because runtimes prefer different ones.
+
+Bun 1.5.0 sends even a loopback request with its `Authorization` header to such a
+proxy. Node 24 does so only with `NODE_USE_ENV_PROXY=1`. The check does not depend
+on the runtime.
 
 ### Choose the variables of the service
 
@@ -868,10 +907,13 @@ These cases also block if the route names a `service`:
   ones, or none.
 - The data directory has no record of the start, or one of another start.
 
-Other gaps of an optional control do not block. Set `disclose` in the options of
-the adapter to receive them. A gap without a receiver ends the call as
-`UnknownOutcome`, and so does a receiver that throws. The receiver is synchronous:
-nobody waits for a promise that it returns.
+Without a `service` the route names no process. The stage is still refused if
+another process answers later within the same call.
+
+Set `disclose` in the options of the adapter to receive the other gaps of an
+optional control. With this receiver they do not block. A gap without a receiver
+ends the call as `UnknownOutcome`, and so does a receiver that throws. The receiver
+is synchronous: nobody waits for a promise that it returns.
 
 These judgements call it, also with an empty list:
 
@@ -913,8 +955,9 @@ requested path and the real path. It refuses:
 - A path with a protected name in it, in any case of letters: a file or directory
   named `.git`, a name that starts with `.env`, or a name that holds `.env` or
   `.envrc` with no further letter after it. `.envprod` and `process.env.ts` are
-  therefore refused. `.gitignore`, `.environment` and exactly `.env.example` stay
-  readable.
+  therefore refused. `.gitignore` and exactly `.env.example` stay readable. So do
+  names that start with `.environment`, unless a later part is an `.env` word, as
+  in `.environment.env`.
 - A file whose directory would add an unapproved `AGENTS.md`.
 - A request that does not name its call, because no record could prove its answer
   later.
@@ -955,14 +998,24 @@ Failed and cancelled sessions need no such proof.
 ### Cancel a restricted stage
 
 Cancellation needs no passing settings, so a refused stage can still be stopped.
-It first compares the process, the session with its place and metadata, and the
-saved operation with the approved ones. If one of them does not match, it sends
-nothing and the call fails.
+Before it sends a stop request, it checks:
 
-Without proven settings no request opens the project, and the saved record alone
-decides whether the stage has ended. Work that cannot be read is still stopped. If
-a saved record already proves the end, it keeps that result: the requests go out,
-and the call returns `UnknownOutcome`.
+- **The process.** It must be the one that the route names. Without a `service`
+  in the route, the call remembers the first process and compares it with the one
+  that answers its second look. A service of another version gets no stop request.
+- **The session.** Its place and metadata must be those of the target.
+- **The saved operation.** It must be submitted and name this session.
+
+If one of them does not match, or if the service information, the session record
+or the saved operation cannot be read, nothing is sent and the call fails. Work
+that cannot be observed for another reason is still stopped.
+
+Without proven settings the saved record alone decides whether the stage has
+ended. If it already proves the end, it keeps that result: the requests go out,
+and the call returns `UnknownOutcome`. The requests of such a cancellation are
+`server.info`, `session.get`, the list of child sessions, `session.active`,
+`job.list`, `job.cancel` and `interrupt`. None of them opens the project. This was
+observed with OpenCode 2.5.1 on macOS.
 
 ### Limits of a restricted stage
 
@@ -971,15 +1024,18 @@ and the call returns `UnknownOutcome`.
 - A short gap remains between the last answer of the service and the next
   request. Another process could take the address in that gap.
 - Another client can still answer a waiting read, and OpenCode then runs it. The
-  adapter stops its own answers and withholds the result. A short window remains
-  between its last look at the history and its answer. Give Tessera exclusive
-  control of the permission replies.
+  adapter stops its own answers once that call has finished, and it withholds the
+  result. A short window remains between its last look at the history and its
+  answer. Give Tessera exclusive control of the permission replies.
+- While the adapter answers a permission request, an interruption waits until the
+  answer is recorded. A slow database delays it.
 - Two approved root instructions are always refused if one contains the text of the
   other, because the shorter text then counts twice.
 - An MCP server can outlive a service that had to be killed. Tessera does not look
   for it.
 - The password of the service reaches neither the `shell` tool nor an MCP server.
-  Another process of the same user can still find it.
+  This was observed with OpenCode 2.5.1 on macOS. Other platforms are not verified.
+  Another process of the same user can still find the password.
 - A cancellation without proven settings still lists and cancels jobs, because
   `job.list` and `job.cancel` open no project.
 - `~/.agents/skills` stays visible to a dedicated service. The session denies the
@@ -1228,11 +1284,17 @@ available. Only the exact native call and arguments in the correlated
 history can receive `once`. A native request marked `metadata.required` needs
 human approval. Tessera returns `Denied` and leaves the request pending
 without recording a grant. The database fences both prompt and grant before
-sending. The third argument of `openCodeResearch` is a `ReadApproval`. Build it with
+sending.
+
+The third argument of `openCodeResearch` is a `ReadApproval`. Build it with
 `readApproval` to require one Tessera approval per read, or pass `noReadApproval`
 for a read that needs none. The approval is bound to the operation ID and the
-`readDigest` of the profile, and it has an expiry. It is consumed in the
-transaction that records the grant, so it serves one read. A refused approval leaves the native request pending, so the same `grant` works
+`readDigest` of the profile, and it has an expiry. Your function `consume`
+receives these three terms. Let it compare them with the saved approval and
+refuse any other one, so that one consumed approval serves one read. It runs in
+the transaction that records the grant.
+
+A refused approval leaves the native request pending, so the same `grant` works
 after a valid one. If access ends after that transaction, the approval is spent
 without a read. A new operation then needs a new approval. After a lost reply use
 `observe` with the original profile and target. Never replay a fenced operation.

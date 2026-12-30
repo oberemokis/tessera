@@ -2028,6 +2028,286 @@ function expectPrivate(observed: string, home: string) {
   expect(observed).not.toMatch(/[0-9a-f]{64}/u);
 }
 
+/** Answer one request of the adapter in the way of a test. */
+type Interception = (request: Request, send: () => Promise<Response>) => Promise<Response>;
+
+/** Hand each request of the adapter to the handler. */
+function interceptedOptions(options: Options, handle: Interception): Options {
+  const send = options.fetch ?? fetch;
+
+  /** Give the handler the request and a way to send it on. */
+  async function transport(...args: Parameters<typeof fetch>) {
+    const request = new Request(...args);
+
+    /** Send the same request to the service. */
+    function sendOn() {
+      return send(request);
+    }
+
+    return handle(request, sendOn);
+  }
+
+  return {
+    ...options,
+    fetch: transport,
+  };
+}
+
+/** Give other values for fields of the service information. */
+type InformationChange = (fields: Readonly<Record<string, unknown>>) => object;
+
+/** Change the service information of the second request with credentials, and count those. */
+function secondLookOptions(options: Options, change: InformationChange) {
+  let looks = 0;
+
+  /** Rewrite only the reply to the second look. */
+  async function handle(request: Request, send: () => Promise<Response>) {
+    const reply = await send();
+
+    const isLook = asksForInformation(request) && !isAnonymous(request);
+
+    if (!isLook) {
+      return reply;
+    }
+
+    looks++;
+
+    if (looks !== 2) {
+      return reply;
+    }
+
+    const fields = informationFields(await reply.json());
+
+    return Response.json({
+      ...fields,
+      ...change(fields),
+    });
+  }
+
+  return {
+    options: interceptedOptions(options, handle),
+
+    /** Count the looks of the adapter so far. */
+    looks: () => looks,
+  };
+}
+
+/** Keep every field of the service information. */
+function keepInformation() {
+  return {};
+}
+
+/** Name the next process in place of the one that answered. */
+function nextProcess({ pid }: Readonly<Record<string, unknown>>) {
+  return {
+    pid: Number(pid) + 1,
+  };
+}
+
+/** Report a version that the adapter does not support. */
+function otherVersion() {
+  return {
+    version: "2.5.2",
+  };
+}
+
+/** Approve a service that Tessera did not start, with every unprovable control excused. */
+function unhostedRoute(route: RestrictedRoute): RestrictedRoute {
+  const approved: RestrictedRoute = {
+    ...route,
+    restriction: {
+      ...route.restriction,
+      // Such a service may load what lies near the checkout, and nothing proves its settings.
+      optional: ["plugins", "mcp", "hooks", "warming", "agent", "instructions", "compaction"],
+    },
+  };
+
+  delete approved.service;
+
+  delete approved.variables;
+
+  return approved;
+}
+
+/** Restrict the adapter by the unhosted route and accept the gaps. */
+function unhostedOptions(service: RestrictedService): Options {
+  return {
+    ...restrictedOptions(service, unhostedRoute(service.route)),
+    disclose: silentReceiver,
+  };
+}
+
+/** Hold how a call with two looks ended and what it sent. */
+type AcrossLooks = {
+  /** Tell how the call ended. */
+  observed: Ending;
+
+  /** Count the requests that the call exists for. */
+  sent: number;
+};
+
+/** Require a denial for another process and nothing sent. */
+function expectLostProcess({ observed, sent }: AcrossLooks) {
+  expectBlocked(observed, {
+    source: "service",
+    rule: "Unprovable",
+  });
+
+  expectValue(sent, 0);
+}
+
+/** Require a released call that has sent its request once. */
+function expectSentOnce({ observed, sent }: AcrossLooks) {
+  expectReleased(observed);
+
+  expectValue(sent, 1);
+}
+
+/** Require that the call has asked for the service information again. */
+function expectSecondLook(looks: number) {
+  expect(looks).toBeGreaterThanOrEqual(2);
+}
+
+/** Require a released cancellation with one interrupt. */
+function expectOneStop(observed: Ending, sent: readonly string[]) {
+  expectReleased(observed);
+
+  expectValue(sent.filter(isInterruption).length, 1);
+}
+
+/** Require an unknown outcome without any request that changes state. */
+function expectNoChange(observed: Ending, sent: readonly string[]) {
+  expectValue(observed.reason, "UnknownOutcome");
+
+  expectValue(sent.filter(changesState), []);
+}
+
+/** List the writes of answers that wait for a lock. */
+const loadBlockedWrites = Effect.gen(
+  /** Select the locks on the table that are not granted. */
+  function* selectBlockedWrites() {
+    const sql = yield* SqlClient.SqlClient;
+
+    return yield* sql`select pid from pg_locks
+      where not granted and relation='tessera_opencode_answers'::regclass`;
+  },
+);
+
+const proxyVariables = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+];
+
+const syntheticProxy = "http://synthetic-proxy.invalid:3128";
+
+/** Describe the proxy environment of one build. */
+type ProxySetting = {
+  /** Complete the test title with what is set. */
+  setting: string;
+
+  /** Complete the test title with what happens. */
+  outcome: string;
+
+  /** Give the only proxy and exception variables of the process. */
+  variables: Readonly<Record<string, string>>;
+
+  /** Judge the build of the restricted adapter. */
+  judge: (build: Promise<unknown>) => Promise<void>;
+};
+
+/** Require a refused build whose error names neither the proxy nor the service. */
+async function expectRefusedBuild(build: Promise<unknown>) {
+  await expect(build).rejects.toThrow(Error);
+
+  await expect(build).rejects.not.toThrow(/synthetic-proxy|127\.0\.0\.1/u);
+}
+
+/** Require a build that succeeds. */
+async function expectBuilt(build: Promise<unknown>) {
+  await expect(build).resolves.toBeUndefined();
+}
+
+/** Describe a proxy variable that no exception list covers. */
+function uncoveredProxy(name: string): ProxySetting {
+  return {
+    setting: name,
+    outcome: "refuse",
+    variables: {
+      [name]: syntheticProxy,
+    },
+    judge: expectRefusedBuild,
+  };
+}
+
+const proxySettings: ProxySetting[] = [
+  uncoveredProxy("HTTP_PROXY"),
+  uncoveredProxy("http_proxy"),
+  uncoveredProxy("HTTPS_PROXY"),
+  uncoveredProxy("https_proxy"),
+  uncoveredProxy("ALL_PROXY"),
+  uncoveredProxy("all_proxy"),
+  {
+    setting: "an exception for another host",
+    outcome: "refuse",
+    variables: {
+      HTTP_PROXY: syntheticProxy,
+      NO_PROXY: "example.test",
+    },
+    judge: expectRefusedBuild,
+  },
+  {
+    setting: "one of two lists without the host",
+    outcome: "refuse",
+    variables: {
+      HTTP_PROXY: syntheticProxy,
+      NO_PROXY: "127.0.0.1",
+      no_proxy: "example.test",
+    },
+    judge: expectRefusedBuild,
+  },
+  {
+    setting: "the exact host excepted",
+    outcome: "build",
+    variables: {
+      HTTP_PROXY: syntheticProxy,
+      NO_PROXY: "example.test,127.0.0.1",
+    },
+    judge: expectBuilt,
+  },
+  {
+    setting: "every host excepted",
+    outcome: "build",
+    variables: {
+      HTTP_PROXY: syntheticProxy,
+      no_proxy: "*",
+    },
+    judge: expectBuilt,
+  },
+  {
+    setting: "no proxy",
+    outcome: "build",
+    variables: {},
+    judge: expectBuilt,
+  },
+];
+
+/** Remove every proxy variable of this process, then set those of one build. */
+function stubProxies(variables: Readonly<Record<string, string>>) {
+  for (const name of proxyVariables) {
+    vi.stubEnv(name, undefined);
+  }
+
+  for (const [name, value] of Object.entries(variables)) {
+    vi.stubEnv(name, value);
+  }
+}
+
 test(
   "identify a restricted executor by its approval",
   /** A changed approval must not reuse the operations of another one. */
@@ -5319,6 +5599,319 @@ postgresSuite(
           },
           {
             approve,
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Build the adapter of these options and contact no service. */
+    function buildAdapter(options: Options) {
+      return database().runPromise(Effect.void.pipe(Effect.provide(openCode(options))));
+    }
+
+    test.each(proxySettings)(
+      "$outcome a restricted adapter with $setting",
+      /** E-13:AC-05: a proxy would receive the password of the service. */
+      async function judgeProxy({ variables, judge }) {
+        const restricted: RestrictedRoute = {
+          restriction: {
+            stage: "STAGE-build",
+            optional: [],
+          },
+          settingsDigest: sha256("compiled settings"),
+          agent: "reviewer",
+          tools: ["read"],
+          skills: [],
+          servers: [],
+          instructions: [],
+          warming: false,
+        };
+
+        const options: Options = {
+          baseUrl: "http://127.0.0.1:4096",
+          headers: {},
+          model: {
+            id: "fixture",
+            providerID: "probe",
+          },
+          directory: "/checkout",
+          workspace: "left",
+
+          /** Permit every action. */
+          allow: () => true,
+        };
+
+        stubProxies(variables);
+
+        try {
+          await judge(
+            buildAdapter({
+              ...options,
+              restricted,
+            }),
+          );
+
+          // Without a route there is no restricted password to protect.
+          await expectBuilt(buildAdapter(options));
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+      60000,
+    );
+
+    /** Create a session, then submit its prompt through the judged options. */
+    async function submitAcross(service: RestrictedService, judged: Options): Promise<AcrossLooks> {
+      const session = await database().runPromise(
+        adapterCalls(unhostedOptions(service), service.route).create,
+      );
+
+      const observed = await database().runPromise(ending(workCalls(judged, session).submit));
+
+      return {
+        observed,
+        sent: promptRequests(service).length,
+      };
+    }
+
+    /** Create a session through the judged options. */
+    async function createAcross(service: RestrictedService, judged: Options): Promise<AcrossLooks> {
+      const { create } = adapterCalls(judged, service.route);
+
+      const observed = await database().runPromise(ending(create));
+
+      return {
+        observed,
+        sent: creationRequests(service).length,
+      };
+    }
+
+    test.each([
+      {
+        outcome: "send no prompt",
+        answering: "another process",
+        act: submitAcross,
+        change: nextProcess,
+        judge: expectLostProcess,
+      },
+      {
+        outcome: "send the prompt",
+        answering: "the same process",
+        act: submitAcross,
+        change: keepInformation,
+        judge: expectSentOnce,
+      },
+      {
+        outcome: "create no session",
+        answering: "another process",
+        act: createAcross,
+        change: nextProcess,
+        judge: expectLostProcess,
+      },
+      {
+        outcome: "create the session",
+        answering: "the same process",
+        act: createAcross,
+        change: keepInformation,
+        judge: expectSentOnce,
+      },
+    ])(
+      "$outcome when $answering answers the second look",
+      /** E-13:AC-04: a route without a service still keeps to the process that passed. */
+      async function keepPassedProcess({ act, change, judge }) {
+        await scenario(
+          /** Change the answer to the second look of one call. */
+          async function lookTwice(service) {
+            const { options } = secondLookOptions(unhostedOptions(service), change);
+
+            judge(await act(service, options));
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Submit one prompt and wait until the model holds its reply. */
+    async function runningStage(service: RestrictedService, options: Options) {
+      service.hold();
+
+      const session = await submitted(options, service.route);
+
+      /** The model has received the prompt. */
+      async function isHeld() {
+        return service.modelInputs().length === 1;
+      }
+
+      await waitUntil(isHeld);
+
+      return session;
+    }
+
+    test.each([
+      {
+        outcome: "send one interrupt",
+        answering: "the same process",
+        change: keepInformation,
+        judge: expectOneStop,
+      },
+      {
+        outcome: "change nothing",
+        answering: "another process",
+        change: nextProcess,
+        judge: expectNoChange,
+      },
+    ])(
+      "$outcome when $answering answers the second look of a cancel",
+      /** E-13:AC-10: a route without a service can still stop its own session. */
+      async function cancelUnhosted({ change, judge }) {
+        await scenario(
+          /** Cancel the running stage through the changed answer. */
+          async function cancelAcross(service) {
+            const options = unhostedOptions(service);
+
+            const session = await runningStage(service, options);
+
+            const changed = secondLookOptions(options, change);
+
+            const earlier = service.requests().length;
+
+            const { cancel } = workCalls(changed.options, session);
+
+            const observed = await database().runPromise(ending(cancel));
+
+            judge(observed, service.requests().slice(earlier));
+
+            // Without a second look no changed answer would reach the adapter.
+            expectSecondLook(changed.looks());
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "send no stop request when another version answers the second look",
+      /** E-13:AC-10: a stop reaches only the service that the adapter supports. */
+      async function keepSupportedVersion() {
+        await scenario(
+          /** Cancel through the changed answer, then through the real one. */
+          async function cancelTwice(service) {
+            const options = restrictedOptions(service);
+
+            const session = await runningStage(service, options);
+
+            const changed = secondLookOptions(options, otherVersion);
+
+            const earlier = service.requests().length;
+
+            const refused = await database().runPromise(
+              ending(workCalls(changed.options, session).cancel),
+            );
+
+            expectNoChange(refused, service.requests().slice(earlier));
+
+            const { cancel } = workCalls(options, session);
+
+            expectValue(await database().runPromise(cancel), "requested");
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Keep every write of an answer waiting until the returned function runs. */
+    async function lockAnswers() {
+      const sql = await database().runPromise(loadSql);
+
+      const releasing = new AbortController();
+
+      const released = once(releasing.signal, "abort");
+
+      let locked = false;
+
+      /** Wait until the test releases the lock. */
+      function awaitRelease() {
+        return released;
+      }
+
+      const holdLock = Effect.gen(
+        /** Take the lock and keep its transaction open. */
+        function* lockTable() {
+          yield* sql`lock table tessera_opencode_answers in share mode`;
+
+          locked = true;
+
+          yield* Effect.promise(awaitRelease);
+        },
+      );
+
+      const holding = database().runPromise(sql.withTransaction(holdLock));
+
+      /** The lock has been taken. */
+      async function isLocked() {
+        return locked;
+      }
+
+      await waitUntil(isLocked);
+
+      /** End the transaction that holds the lock. */
+      return async function release() {
+        releasing.abort();
+
+        await holding;
+      };
+    }
+
+    /** One write of an answer waits for the lock. */
+    async function isRecording() {
+      const blocked = await database().runPromise(loadBlockedWrites);
+
+      return blocked.length === 1;
+    }
+
+    test(
+      "keep the record of a sent answer when the observation is interrupted",
+      /** E-13:AC-09: the service has taken the permission, so its record must follow. */
+      async function recordDespiteInterruption() {
+        await scenario(
+          /** Interrupt the observation while the write of its answer waits. */
+          async function interruptRecording(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const release = await lockAnswers();
+
+            const interruption = new AbortController();
+
+            const observing = database().runPromise(workCalls(options, session).observe, {
+              signal: interruption.signal,
+            });
+
+            /** Read the answers as soon as the observation has ended. */
+            function readAnswers() {
+              return database().runPromise(loadAnswers);
+            }
+
+            const recorded = observing.then(readAnswers, readAnswers);
+
+            try {
+              await waitUntil(isRecording);
+
+              interruption.abort();
+
+              // An interruption that does not wait for the record ends while the lock holds.
+              await Promise.race([recorded, delay(1000)]);
+            } finally {
+              await release();
+            }
+
+            expectValue((await recorded).length, 1);
           },
         );
       },

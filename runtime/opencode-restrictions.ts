@@ -13,7 +13,7 @@ import {
   directoriesAbove,
   documentEvidence,
   mandatoryForService,
-  mandatoryItem,
+  mandatoryItems,
   realPath,
   settingAt,
   startupEvidence,
@@ -168,7 +168,8 @@ export type Observed = {
 
   /**
    * Count the copies that the submission itself holds of each approved instruction in the root of
-   * the checkout. An absent key leaves missing and repeated instructions unjudged.
+   * the checkout. `2` also stands for a missing, changed or linked file, because no count of loaded
+   * copies can then give one. An absent key leaves missing and repeated instructions unjudged.
    */
   supplied?: ReadonlyMap<string, number>;
 };
@@ -711,7 +712,12 @@ function isHarmlessOrigin(route: RestrictedRoute, { kind, source }: PartOrigin) 
   return isSessionContent(kind);
 }
 
-/** Locate a loaded instruction in the checkout. The service can name it by an absolute path. */
+/**
+ * Locate a loaded instruction in the checkout. The service can name it by an absolute path.
+ * @param directory Absolute path of the checkout.
+ * @param part Context part of the instruction, whose title is its path.
+ * @returns The path relative to the checkout. It starts with `..` for a file outside of it.
+ */
 function instructionPath(directory: string, { title }: ContextPart) {
   return relative(directory, resolve(directory, title));
 }
@@ -763,6 +769,14 @@ function supplyRules(
   return [...supplied].flatMap(judgeSupply);
 }
 
+/** Report a context that is not live, which shows no copy that the service has loaded. */
+function uncountedInstructions(supplied: ReadonlyMap<string, number>) {
+  const missing = explain("instructions", "context", ["Missing"]);
+
+  // The route promises counted instructions to the model, so no option covers an unknown count.
+  return supplied.size > 0 ? mandatoryItems(missing) : missing;
+}
+
 /** Judge every part of the context, and the number of copies if the caller has counted them. */
 function instructionProblems(
   route: RestrictedRoute,
@@ -770,7 +784,7 @@ function instructionProblems(
   { context, supplied = new Map<string, number>() }: Observed,
 ): ControlEvidence[] {
   if (context?.source !== "live") {
-    return explain("instructions", "context", ["Missing"]);
+    return uncountedInstructions(supplied);
   }
 
   const { parts } = context;
@@ -780,7 +794,7 @@ function instructionProblems(
   return [
     ...explain("instructions", "context", partRules(route, directory, parts)),
     // The route promises these instructions to the model, so no option covers a wrong count.
-    ...miscounted.map(mandatoryItem),
+    ...mandatoryItems(miscounted),
   ];
 }
 
@@ -883,9 +897,10 @@ function startsLikeEnvironment(lowerName: string) {
  * Tell whether one segment of a path belongs to Git or can hold secrets.
  * @param name Name of a file or directory without its path.
  * @returns True for `.git`, for a name that starts with `.env` and for one that holds `.env` or
- * `.envrc` as a word, each in any letter case. False for any other name, for a start with
- * `.environment` and for `.env.example` in exactly this spelling, because another one can name
- * another file.
+ * `.envrc` as a word, each in any letter case. A name that starts with `.environment` is excepted,
+ * unless a later part of it is such a word, for example `.environment.env`. False also for any
+ * other name and for `.env.example` in exactly this spelling, because another one can name another
+ * file.
  */
 export function isProtectedName(name: string): boolean {
   if (name === ".env.example") {
@@ -1153,7 +1168,8 @@ function isNeverOpen() {
  * @param isStillOpen Recognizes a call that can still be refused, which is then skipped. Pass
  * `isUnfinished` while the session works. Omit it for a finished session, where an unfinished call
  * can have had an effect.
- * @returns True if any call is neither harmless nor an answered read that the route permits now.
+ * @returns True if any call is neither harmless nor an answered read that the route permits now, or
+ * if the content of a model reply cannot be read.
  */
 export function hasForbiddenCall(
   route: RestrictedRoute,

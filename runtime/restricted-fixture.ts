@@ -110,12 +110,27 @@ export type RestrictedService = Installation & {
    */
   serverEnvironment: () => readonly string[];
 
+  /**
+   * Name the variables that the start of the service was offered, sorted and without any value. A
+   * name that the service lacks was filtered if it is here. Otherwise it was never there.
+   */
+  offeredVariables: () => readonly string[];
+
   /** List the method and path of each request that went through `options.fetch`. */
   requests: () => readonly string[];
 };
 
 /** Both checkouts have the same instructions, so one route can approve either of them. */
 export const instructionText = "Read before you judge.\n";
+
+/**
+ * Append the instructions that both checkouts have at their root.
+ * @param text Text that comes first, without a line break at its end.
+ * @returns The text and the unchanged instructions, which start on a new line.
+ */
+export function withRootInstructions(text: string) {
+  return `${text}\n${instructionText}`;
+}
 
 /** Locate every part of the installation around the first checkout. */
 function installationAround(first: string): Installation {
@@ -256,7 +271,10 @@ function namingServer(name: string, log: string) {
   };
 }
 
-/** Describe the approved MCP server. Its name follows its environment and so proves a whole log. */
+/**
+ * Describe the approved MCP server. It logs its environment before its name, so a logged name
+ * proves a complete environment log.
+ */
 function approvedServer(place: Installation) {
   const { servers, environment } = startLogs(place);
 
@@ -469,16 +487,24 @@ async function withDedicatedService(
     return Effect.promise(firstEnd);
   }
 
-  const session = Effect.flatMap(startDedicatedService(plan), holdService);
+  const serviceRun = Effect.flatMap(startDedicatedService(plan), holdService);
 
-  await Effect.runPromise(Effect.scoped(session));
+  await Effect.runPromise(Effect.scoped(serviceRun));
 
+  // Report the test's failure, and wait for a test that lost its service.
   await running;
 }
 
-/** Own the service of one scenario behind the process that the loopback fixture supervises. */
+/**
+ * Own the service of one scenario behind the process that the loopback fixture supervises.
+ * `startStandIn` and `openCodeProgram` work on macOS and Linux only, so Windows skips the suites.
+ */
 function scenarioService({ shared, inherit }: Variation) {
-  let environment: NodeJS.ProcessEnv = {};
+  let environment:
+    /** The start has offered these variables. */
+    | NodeJS.ProcessEnv
+    /** Nothing has started. */
+    | undefined;
 
   const ending = new AbortController();
 
@@ -503,14 +529,23 @@ function scenarioService({ shared, inherit }: Variation) {
     return stdioService.stop(child, closed);
   }
 
-  /** Give the test the shared service as it is, or a dedicated one in its place. */
-  async function serve(supervised: Attachment, test: (service: Attachment) => Promise<void>) {
-    if (shared) {
-      await test(supervised);
+  /** Give the environment of the start, or fail if nothing has started. */
+  function offeredEnvironment() {
+    assert(environment !== undefined);
 
-      return;
-    }
+    return environment;
+  }
 
+  /** Name the variables of the start in a stable order. */
+  function offeredVariables() {
+    return Object.keys(offeredEnvironment()).sort();
+  }
+
+  /** Give the test a dedicated service in place of the supervised process. */
+  async function serveDedicated(
+    supervised: RunningService,
+    test: (service: RunningService) => Promise<void>,
+  ) {
     const { directory } = supervised;
 
     /** Run the test on the dedicated service with its own address, credentials and process. */
@@ -523,15 +558,30 @@ function scenarioService({ shared, inherit }: Variation) {
       });
     }
 
-    const plan = dedicatedPlan(installationAround(directory), environment);
+    const plan = dedicatedPlan(installationAround(directory), offeredEnvironment());
 
     await withDedicatedService(plan, fixtureEnd, testDedicated);
+  }
+
+  /** Give the test the shared service as it is, or a dedicated one in its place. */
+  async function serve(
+    supervised: RunningService,
+    test: (service: RunningService) => Promise<void>,
+  ) {
+    if (shared) {
+      await test(supervised);
+
+      return;
+    }
+
+    await serveDedicated(supervised, test);
   }
 
   return {
     start,
     stop,
     serve,
+    offeredVariables,
   };
 }
 
@@ -549,13 +599,25 @@ function serverApprovals(place: Installation, { server }: Variation) {
   ];
 }
 
+/** Name the dedicated service in an approval, with the variables that its start lets through. */
+function dedicatedRoute(
+  approved: RestrictedRoute,
+  service: DedicatedService["service"],
+): RestrictedRoute {
+  return {
+    ...approved,
+    variables: approvedVariables,
+    service,
+  };
+}
+
 /**
  * Approve one read-only review of the first checkout with the settings as they are now. Without a
  * dedicated service the route names none.
  */
 function approvedRoute(
   place: Installation,
-  service: Attachment["service"],
+  service: RunningService["service"],
   variation: Variation,
 ): RestrictedRoute {
   const { approve } = variation;
@@ -579,13 +641,7 @@ function approvedRoute(
     warming: false,
   };
 
-  const route = service
-    ? {
-        ...approved,
-        variables: approvedVariables,
-        service,
-      }
-    : approved;
+  const route = service ? dedicatedRoute(approved, service) : approved;
 
   return approve ? approve(route) : route;
 }
@@ -603,13 +659,13 @@ type Connection = {
 };
 
 /** Describe a running service that this fixture started. */
-type Attachment = Connection & {
+type RunningService = Connection & {
   /** Identify a dedicated service exactly as its start returned it. */
   service?: DedicatedService["service"];
 };
 
 /** Describe a running service that a fixture in another process started. */
-type RemoteAttachment = Connection & {
+type Attachment = Connection & {
   /** Give the process ID of a dedicated service. */
   pid?: number;
 };
@@ -629,7 +685,7 @@ function dedicatedService({ settings, data, home }: Installation, pid: number) {
  * @param attachment Address, credentials and process of the service.
  * @returns The parts of `RestrictedService` that need no control of its model.
  */
-export function attachedService({ baseUrl, directory, headers, pid }: RemoteAttachment) {
+export function attachedService({ baseUrl, directory, headers, pid }: Attachment) {
   const place = installationAround(directory);
 
   const service = pid === undefined ? undefined : dedicatedService(place, pid);
@@ -829,7 +885,7 @@ export async function restrictedFixture(
 
   const { transport, requests } = recordedTransport();
 
-  const { start, stop, serve } = scenarioService(variation);
+  const { start, stop, serve, offeredVariables } = scenarioService(variation);
 
   /** Write the installation around the prepared directory, which becomes the first checkout. */
   function setup(_home: string, directory: string, provider: ProviderSettings) {
@@ -839,7 +895,7 @@ export async function restrictedFixture(
   }
 
   /** Give the test the running service with its own client. */
-  function runTest({ baseUrl, directory, headers, service }: Attachment) {
+  function runTest({ baseUrl, directory, headers, service }: RunningService) {
     const place = installationAround(directory);
 
     /** List what has started in this installation. */
@@ -864,6 +920,7 @@ export async function restrictedFixture(
       }),
       started,
       serverEnvironment,
+      offeredVariables,
       requests,
     });
   }
