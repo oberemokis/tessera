@@ -9,7 +9,9 @@ import {
   decodeReviewEdit,
   ReviewReceipt,
   type ObservedReview,
+  type ReviewChange,
   type ReviewReason,
+  type TextChange,
   type Tips,
 } from "../core/review-request.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
@@ -26,11 +28,9 @@ import {
   splitMarker,
   staleSides,
   updateRefusal,
-  type ReviewChange,
   type ReviewOpening,
   type ReviewState,
   type ShownSide,
-  type TextChange,
   type WrittenText,
 } from "../policies/review-request.ts";
 import { isVisibleAddress } from "../policies/visible-text.ts";
@@ -894,20 +894,23 @@ function audienceRefusal({ visibility }: ReviewTerms, present: Visibility) {
   return present === visibility ? undefined : "audience";
 }
 
+/** Read who can read the approved destination now. Another repository at its path fails. */
+function presentReaders({ provider, request }: RoutedReview, { api, path }: Contact) {
+  return provider.visibility(api, path, request.destination.repositoryId);
+}
+
 /** Check a write against the present host and build its request. */
 const prepareWrite = Effect.fn(function* (
   routed: RoutedReview,
   contact: Contact,
   operationId: string,
 ) {
-  const { provider, terms } = routed;
-
   const prepared = yield* prepareReview(routed, contact, operationId);
 
   // The readers come last, because the text is approved for them alone and leaves right after them.
-  const present = yield* provider.visibility(contact.api, contact.path);
+  const present = yield* presentReaders(routed, contact);
 
-  yield* stopAt(audienceRefusal(terms, present));
+  yield* stopAt(audienceRefusal(routed.terms, present));
 
   return prepared;
 });
@@ -1370,7 +1373,7 @@ function withholdReview(
     return services.record(receiptKey(request), kept);
   }
 
-  return keepWithheld(plan.intent, services, receipt, record);
+  return keepWithheld(plan.intent, services, stored, receipt, record);
 }
 
 /**
@@ -1583,16 +1586,14 @@ function inspectReview(routed: RoutedReview): Effect.Effect<InspectedReview, Rep
   return terms.kind === "open" ? inspectOpening(routed, terms) : inspectChange(routed, terms);
 }
 
-/** Read who can read the destination now. */
+/** Read who can read the destination now, with a connection of its own. */
 function readAudience(routed: RoutedReview) {
-  const { provider, request } = routed;
-
   /** Read the readers with the verified credential. */
-  function read({ api, path }: Contact) {
-    return provider.visibility(api, path);
+  function read(contact: Contact) {
+    return presentReaders(routed, contact);
   }
 
-  return readSaved(routed, request.destination, read);
+  return readSaved(routed, routed.request.destination, read);
 }
 
 /** Check a routed write against the present host without sending it. */

@@ -28,6 +28,7 @@ import {
   type repositoryServers,
 } from "./repository-host-fixture.ts";
 import {
+  exchangedId,
   reviewHost,
   reviewTarget,
   type HostForm,
@@ -210,6 +211,9 @@ type StoredComment = {
 
 /** Hold everything that a controlled host answers from. A test changes it between requests. */
 type ForgeState = {
+  /** Identify the repository that the host has at the path. */
+  repositoryId: string;
+
   /** Say who can read the repository. */
   visibility: Visibility;
 
@@ -925,7 +929,7 @@ function serveGithub(forge: Forge) {
   /** Read the repository with its present visibility. */
   function readRepository() {
     return success({
-      id: Number(reviewTarget.repositoryId),
+      id: Number(state.repositoryId),
       full_name: reviewTarget.path.join("/"),
       visibility: state.visibility,
     });
@@ -1008,7 +1012,7 @@ function serveGitlab(forge: Forge) {
   /** Read the project with its present visibility. */
   function readProject() {
     return success({
-      id: Number(reviewTarget.repositoryId),
+      id: Number(state.repositoryId),
       path_with_namespace: reviewTarget.path.join("/"),
       visibility: state.visibility,
     });
@@ -1128,6 +1132,7 @@ export function feedbackRevision(form: HostForm): DiffRevision {
 /** Build the state of a host that nobody has commented on. */
 function seedState(form: HostForm): ForgeState {
   return {
+    repositoryId: reviewTarget.repositoryId,
     visibility: "private",
     issue: {
       state: "open",
@@ -1279,6 +1284,11 @@ function feedbackForge(server: LoopbackServer, form: HostForm) {
   /** Choose who can read the repository. */
   function setVisibility(visibility: Visibility) {
     state.visibility = visibility;
+  }
+
+  /** Put another repository at the path. Its issue, its change and its files look the same. */
+  function exchangeRepository() {
+    state.repositoryId = exchangedId;
   }
 
   /** Replace fields of the issue. */
@@ -1441,6 +1451,7 @@ function feedbackForge(server: LoopbackServer, form: HostForm) {
 
   return {
     setVisibility,
+    exchangeRepository,
     changeIssue,
     changeChange,
     setFiles,

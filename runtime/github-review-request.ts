@@ -1,7 +1,8 @@
 import { Effect, Option, Result, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
+import type { TextChange } from "../core/review-request.ts";
 import { Revision } from "../evaluation/change-gate.ts";
-import type { ReviewOpening, ReviewState, TextChange } from "../policies/review-request.ts";
+import type { ReviewOpening, ReviewState } from "../policies/review-request.ts";
 import { repositorySegments } from "./github-address.ts";
 import {
   HostId,
@@ -228,11 +229,15 @@ export function githubReviews(instance: RepositoryInstance): ReviewProvider {
     return Result.succeed(undefined);
   }
 
-  /** Read who can read the repository. */
-  const readVisibility = Effect.fn(function* (api: RepositoryApi, path: readonly string[]) {
+  /** Read who can read the verified repository. */
+  const readVisibility = Effect.fn(function* (
+    api: RepositoryApi,
+    path: readonly string[],
+    repositoryId: string,
+  ) {
     yield* Effect.fromResult(requireRepository(path));
 
-    return yield* readReaders(api, instance, repositorySegments(path));
+    return yield* readReaders(api, instance, repositorySegments(path), repositoryId);
   });
 
   /** Read the present commit of a branch. */

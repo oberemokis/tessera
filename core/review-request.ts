@@ -82,21 +82,27 @@ export const ReviewReason = S.Literals([
 /** Receive why a review is not opened or changed. */
 export type ReviewReason = typeof ReviewReason.Type;
 
+/** Describe one new text of an existing review. */
+const TextEdit = S.Struct({
+  /** Select the text. */
+  field: S.Literals([
+    /** The change replaces the title. */
+    "title",
+    /** The change replaces the body. */
+    "body",
+  ]),
+
+  /** Supply the new text, without a marker. */
+  value: S.String,
+});
+
+/** Receive one new text of an existing review. */
+export type TextChange = typeof TextEdit.Type;
+
 /** Describe the change of one field of an existing review. */
 const ReviewEdit = S.Union([
   /** The title or the body gets another text. */
-  S.Struct({
-    /** Select the text. */
-    field: S.Literals([
-      /** The change replaces the title. */
-      "title",
-      /** The change replaces the body. */
-      "body",
-    ]),
-
-    /** Supply the new text, without a marker. */
-    value: S.String,
-  }),
+  TextEdit,
 
   /** The review changes between a draft and a ready one. */
   S.Struct({
@@ -107,6 +113,9 @@ const ReviewEdit = S.Union([
     value: S.Boolean,
   }),
 ]);
+
+/** Receive the change of one field of an existing review. */
+export type ReviewChange = typeof ReviewEdit.Type;
 
 /** Reject undeclared fields, since a dropped one could name a change that nobody approved. */
 export const decodeReviewEdit = S.decodeUnknownResult(ReviewEdit, {
@@ -239,8 +248,8 @@ export const ReviewReceipt = S.Struct({
 
   /**
    * State that an operation is stored, although the reason of a recorded decision ended the call.
-   * It has no effect. A missing field means "not stated", also in every receipt from before the
-   * field existed.
+   * The operation had no effect. A missing field means "not stated", also in every receipt from
+   * before the field existed.
    */
   stored: S.optionalKey(S.Literal(true)),
 

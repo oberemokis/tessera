@@ -56,6 +56,32 @@ type TextCase = {
   readonly accepted: string;
 };
 
+/** Pair a text at a documented limit of the path search with its neighbour inside the limit. */
+type LimitCase = {
+  /** Name the limit in the case title. */
+  readonly name: string;
+
+  /** Supply the text that reaches the limit. */
+  readonly text: string;
+
+  /** Name the result at the limit. */
+  readonly reason:
+    /** The text is refused for this reason. */
+    | FeedbackReason
+    /** The text passes. */
+    | undefined;
+
+  /** Supply the neighbouring text. */
+  readonly control: string;
+
+  /** Name the result of the neighbour. */
+  readonly controlReason:
+    /** The neighbour is refused for this reason. */
+    | FeedbackReason
+    /** The neighbour passes. */
+    | undefined;
+};
+
 /** Build one row of the text table. */
 function textCase(
   name: string,
@@ -218,6 +244,38 @@ describe(
       /** A volume name ends before a sentence or a comma. */
       function acceptMediaFile(_name, text) {
         expectValue(textRefusal(text), undefined);
+      },
+    );
+
+    test.each<LimitCase>([
+      {
+        name: "a home behind a volume name of five words passes",
+        text: "see /Volumes/My Very Old Backup Disk/Users/ada",
+        reason: undefined,
+        control: "see /Volumes/My Old Backup Disk/Users/ada",
+        controlReason: "path",
+      },
+      {
+        name: "a home behind a volume name with a comma passes",
+        text: "see /Volumes/Disk, backup/Users/ada",
+        reason: undefined,
+        control: "see /Volumes/Disk backup/Users/ada",
+        controlReason: "path",
+      },
+      {
+        name: "a media file four words before a relative home folder is refused",
+        text: "see /media/logo.svg is in docs/home/a.md",
+        reason: "path",
+        control: "see /media/logo.svg is kept in docs/home/a.md",
+        controlReason: undefined,
+      },
+    ])(
+      "keeps the documented limit that $name",
+      /** The control differs in the one trait that reaches the limit. */
+      function keepLimit({ text, reason, control, controlReason }) {
+        const observed = [textRefusal(text), textRefusal(control)];
+
+        expectValue(observed, [reason, controlReason]);
       },
     );
 

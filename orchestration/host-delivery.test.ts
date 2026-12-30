@@ -195,6 +195,15 @@ async function forgetFailedWrite() {
 
 test("keeps no answer after a write that fails with a refusal", forgetFailedWrite);
 
+/** Require a failed call that wrote nothing and left no answer to keep. */
+function expectWriteHeld(sent: Sent, writes: readonly WriteRequest[], progress: WriteProgress) {
+  expect(Result.isFailure(sent)).toBe(true);
+
+  expect(writes).toEqual([]);
+
+  expect(progress.answer).toBeNull();
+}
+
 /** The check of the approval comes before the write. */
 async function holdUnapprovedWrite() {
   const { api, writes } = writingApi(
@@ -209,11 +218,7 @@ async function holdUnapprovedWrite() {
 
   const sent = await sendTo(api, approval.mayStillSend, progress);
 
-  expect(Result.isFailure(sent)).toBe(true);
-
-  expect(writes).toEqual([]);
-
-  expect(progress.answer).toBeNull();
+  expectWriteHeld(sent, writes, progress);
 }
 
 test("sends nothing when the approval no longer covers the write", holdUnapprovedWrite);
@@ -318,6 +323,23 @@ async function sendAfterRefusedConfirmation() {
 
 test("sends once with the same progress after a refused approval", sendAfterRefusedConfirmation);
 
+/** Require one write by the first call and a second call that fails without a question. */
+function expectOnlyFirstSent(
+  first: Sent,
+  second: Sent,
+  asked: readonly boolean[],
+  writes: readonly WriteRequest[],
+  progress: WriteProgress,
+) {
+  expect(writes).toEqual([request]);
+
+  expect([Result.isSuccess(first), Result.isFailure(second)]).toEqual([true, true]);
+
+  expect(asked).toEqual([]);
+
+  expect(progress.answer).toEqual(effect);
+}
+
 /** A second call can start while the first one still waits for its approval. */
 async function refuseOverlappingSend() {
   const { api, writes } = writingApi(
@@ -364,13 +386,7 @@ async function refuseOverlappingSend() {
 
   const { first, second } = await Effect.runPromise(Effect.gen(overlapCalls));
 
-  expect(writes).toEqual([request]);
-
-  expect([Result.isSuccess(first), Result.isFailure(second)]).toEqual([true, true]);
-
-  expect(other.asked).toEqual([]);
-
-  expect(progress.answer).toEqual(effect);
+  expectOnlyFirstSent(first, second, other.asked, writes, progress);
 }
 
 test("sends once when a second call starts while the first one waits", refuseOverlappingSend);

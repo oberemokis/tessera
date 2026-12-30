@@ -125,8 +125,7 @@ to enable each route.
   write. A text with a hidden character is refused, because nobody could
   approve what it hides. No product workflow calls it yet. GitLab stays off
   until [G-20](https://github.com/oberemokis/tessera/issues/95).
-- One delivery sends its write once. A second use of it sends nothing,
-  whatever the first answer was.
+- One delivery sends its write at most once, whatever the answer was.
 - Before a decision enables a route, the owner checks the
   [conditions](../orchestration/README.md#recorded-decisions) that the code does
   not enforce.

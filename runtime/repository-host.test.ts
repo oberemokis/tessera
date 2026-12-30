@@ -4178,6 +4178,63 @@ it.live(
 );
 
 it.live(
+  "ask for no confirmation when the reads used up the call limit",
+  onServers(
+    Effect.fn(
+      /** A limit with one call for the write asks once, and one call less asks nothing. */
+      function* exhaustBeforeConfirmation(servers) {
+        const { host, sent } = counted(servers.host());
+
+        const saved = yield* savedTarget(host);
+
+        const log = stepLog();
+
+        logWrites(servers, log);
+
+        const work = writingWith(loggedConfirmation(log));
+
+        const before = sent();
+
+        yield* accepted(writeWithSaved(host, saved, callerFor(firstSite.alias), work));
+
+        const calls = sent() - before;
+
+        /** Limit the calls of one run. */
+        function limited(limit: number) {
+          return {
+            ...callerFor(firstSite.alias),
+            budget: budgetOf({
+              calls: limit,
+            }),
+          };
+        }
+
+        log.restart();
+
+        const enough = yield* accepted(writeWithSaved(host, saved, limited(calls), work));
+
+        expectEqual(expectAccepted(enough), acceptedWrite);
+
+        expectEqual(log.steps, ["confirmation", "request"]);
+
+        log.restart();
+
+        const short = yield* accepted(writeWithSaved(host, saved, limited(calls - 1), work));
+
+        expectRefusal(short, {
+          _tag: "RepositoryFailure",
+          reason: "Exhausted",
+        });
+
+        expectEqual(log.steps, []);
+
+        expectEqual(writesAt(servers.first).length, 2);
+      },
+    ),
+  ),
+);
+
+it.live(
   "refuse work for another provider without running it",
   onServers(
     Effect.fn(

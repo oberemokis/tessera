@@ -128,7 +128,7 @@ export type HostAdapter = {
    * Send one request. The host itself enforces the expected revision of the intent.
    * An adapter that asks the host anything first runs `mayStillSend` as its last check, and nothing
    * that waits comes between the answer and the write. For `false` it sends nothing and answers
-   * "refused", unless a write of the same call has started before.
+   * "refused", unless a write of the same delivery has started before.
    *
    * An adapter that reads anything after an accepted answer runs `keepAccepted` first if no later
    * observation can attribute the effect. A stored effect is still known if the caller or the
@@ -1047,7 +1047,8 @@ const perform = Effect.fn(function* (
  * repositories are confirmed after it, right before the request. A sender that needs `sendWithinMs`
  * or longer from the start of its mark sends nothing. An adapter that asks the host anything first
  * checks the authority again before its write, which must leave within `prepareWithinMs`. If one of
- * these limits or the store prevents a write, `noteUnconfirmed` runs and nothing is sent.
+ * these limits ends the attempt, or the store fails in that last check, `noteUnconfirmed` runs and
+ * nothing is sent. A reservation or a mark that fails ends the call without this note.
  *
  * Read access to the source and the destination is checked before the lookup, in the transaction
  * that commits the mark, and before any outcome is returned. Each check must answer for the actor

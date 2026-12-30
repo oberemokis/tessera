@@ -291,10 +291,13 @@ from the period in which a repeat is allowed.
 
 A delivery gives the reason `unconfirmed` if its sender needs those ten seconds, if
 its last check comes too late or if the store cannot complete that check. Nothing is
-sent in these cases, and the operation ends as `absent`. It stays `dispatched` if an
-earlier request can still have an effect. It also does if the store cannot save this
-outcome, and then the call fails. A check that denies the write is complete, so it
-never gives `unconfirmed`, even if it is slow.
+sent in these cases, and the operation ends as `absent`. If the store cannot save this
+outcome, the operation stays `dispatched` and the call fails. A check that denies the
+write is complete, so it never gives `unconfirmed`, even if it is slow.
+
+A reconciliation that repeats an open request can meet the same cases. It then sends
+nothing and reports no reason. The operation stays `dispatched`, because the earlier
+request can still have an effect.
 
 The [attempt trail](../state/postgres-host-attempts.ts) records each decision about
 an attempt, in the transaction that makes it. If the entry cannot be stored, the
@@ -328,8 +331,8 @@ An adapter must guarantee the following:
 - Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
 - An adapter that asks the host anything first runs `mayStillSend` as its last
   check. Nothing that waits comes between the answer and the write. For `false` the
-  adapter sends nothing and answers `"refused"`, unless a write of the same call
-  has started before.
+  adapter sends nothing and answers `"refused"`, unless a write of the same
+  delivery has started before.
 - The host itself enforces the expected revision.
 - `"refused"` means that this request has no effect.
 - An observation is `"absent"` only if no attempt up to the given number had an
@@ -384,10 +387,10 @@ the server, because the token and the commits go there and not to the API addres
 If the configuration moves the installation to another web origin, a new push is
 refused as `disabled` until a decision names that origin.
 
-A decision can end during a call. It is judged at each check of the approval and
-once more right after the mark. A call that finds no decision sends nothing. Its
-receipt says `refused` with the reason of the route, such as `disabled`. The rest
-depends on the moment at which the call finds this:
+A decision can end during a call. It is judged at each check of the approval, right
+after the mark, and once more after the last check has passed. A call that finds no
+decision sends nothing. Its receipt says `refused` with the reason of the route, such
+as `disabled`. The rest depends on the moment at which the call finds this:
 
 | Moment                         | Operation  | Receipt        | Same command later |
 | ------------------------------ | ---------- | -------------- | ------------------ |
@@ -400,10 +403,11 @@ After the mark, another try needs a new request ID and a new approval. `stored` 
 that an operation without an effect exists. It does not tell the last two moments
 apart, and a receipt without it makes no statement.
 
-A missing decision leaves one denied entry in the audit trail with the reason
-`approval`. The entry names the actor, the action and the alias. If the call finds
-it right after the mark, before the last check, there is only the `settle` entry
-with `absent`.
+A check of the approval that finds no decision leaves one denied entry in the audit
+trail with the reason `approval`. The entry names the actor, the action and the alias.
+A call that finds this after the mark leaves the `settle` entry with `absent`. It
+leaves the denied entry too only if the last check itself finds it. Right after the
+mark, and after the last check has passed, there is no denied entry.
 
 Check these conditions before you enable a route. The code does not enforce them:
 
@@ -426,15 +430,18 @@ Check these conditions before you enable a route. The code does not enforce them
 - The owner accepts that a review request or a comment can start workflows and other
   automation, which can read its raw text.
 - The owner accepts that a review request, a comment and a push address the
-  repository by its path. If an administrator puts another repository there after the
-  identity check, that one receives the text or the commits. A review request then
-  stays `uncertain`, because the answer names the other repository. The receipt of a
-  comment or a push can say `published` with the approved ID, because its answer names
-  the repository by its path at most. The notice `repository-by-name` tells the approver
-  of a review request or a comment.
+  repository by its path. An administrator can put another repository there, and that
+  one can then receive the text or the commits. For a review request or a comment, this
+  can happen after the last read before the write, which compares the ID of the
+  repository. For a push, it can happen after the identity check, because a push reads
+  no readers. A review request then stays `uncertain`, because the answer names the
+  other repository. The receipt of a comment or a push can say `published` with the
+  approved ID, because its answer names the repository by its path at most. The notice
+  `repository-by-name` tells the approver of a review request or a comment.
 - The owner accepts that the visibility of the target of a review request or a comment
   can change between the last read and the write. The text can then reach more readers
-  than the approval names.
+  than the approval names. The notice `readers-can-change` tells the approver of a
+  review request, and `unconditional` tells the approver of a comment.
 
 ## Review requests
 
@@ -515,10 +522,11 @@ last check and the write. The approved bytes name what can happen in it as
 - `source-by-owner`: a host that finds the source by its owner and branch can take
   another repository of that owner. Every opening between two repositories has
   this notice.
-- `repository-by-name`: the host finds the repository by its path. This gap begins
-  earlier, at the identity check at the start of the connection, before the readers,
-  the branches and the review are read. Another repository that is put there after
-  that check would receive the text.
+- `repository-by-name`: the host finds the repository by its path. The last read
+  before the write compares the ID of the repository. Another repository that is put
+  there after this read would receive the text.
+- `readers-can-change`: the visibility of the repository can change after the last
+  read. The text can then reach more readers than the approved ones.
 
 The receipt says what is known about the write:
 
@@ -577,6 +585,8 @@ Known limits:
   it, and a lost answer then stays `uncertain`.
 - A review whose author was deleted attributes nothing. If one exists for the
   same branches, also a closed one, a lost answer stays `uncertain`.
+- An opening on GitHub does not allow the maintainers of the target to edit the
+  source branch.
 - GitHub closes a review if its source branch is deleted. That is a decision of
   the host and no result of an operation.
 - The commits, the title and the body are not searched for credentials.
@@ -599,9 +609,10 @@ and the present readers. It needs read access to the destination and fails with
 
 `position` in the preview names the file, the side and the line of a finding, also of
 a refused one. It is `null` if the finding was refused before its body existed. `url`
-is `null` if the address of the page contains white space or a hidden character.
-`notices` lists what the host cannot prevent. One of them is `repository-by-name`,
-because a comment addresses the repository by its [path](#recorded-decisions).
+is `null` if the address of the page contains white space or a hidden character. It is
+also `null` if the present readers are not the approved ones. `notices` lists what the
+host cannot prevent. One of them is `repository-by-name`, because a comment addresses
+the repository by its [path](#recorded-decisions).
 
 The body names the run and the commit in its first line. The text follows in a
 fence, so a mention, a reference or HTML in it has no effect.
@@ -610,7 +621,8 @@ private path, a reference to an artifact, an HTML comment or a line that looks l
 command. It also refuses the same hidden characters as in a
 [review request](#review-requests), here as `hidden`. The path of a finding may
 contain none of them either, and no tab or line break. An update of an unknown kind
-is refused as `form` before a body exists. An address must lead to the destination.
+is refused as `form` before a body exists. So is a finding with an unknown side, or
+with a line that is no positive whole number. An address must lead to the destination.
 
 These checks come right before the write:
 
@@ -663,6 +675,10 @@ Known limits:
 - Private prose is not recognized, so the approval of the exact text is the control.
   The search for credentials also refuses harmless prose, such as a word behind
   `bearer`.
+- The search for private paths does not recognize the name of a volume folder with
+  more than four words, or with a comma or a semicolon.
+- The same search refuses a short phrase behind some paths although it names no home,
+  such as `/media/logo.svg is in docs/home/a.md`.
 - The readers and the head can change between the last check and the write.
 - A new request with a new approval posts a second comment.
 - A comment changes the content version of its issue, from which another run may
@@ -736,9 +752,11 @@ The receipt says what is known about the start:
   stopped the call [before the mark](#recorded-decisions) and the earlier one is back.
 - `uncertain` means that this call did not prove a run of the approved workflow.
   GitHub returns neither the inputs nor an ID of the request, and a title proves
-  nothing. So the operation stays `uncertain` for good, and nothing is sent again.
-  Check `readCi` first. If it shows no run, check the runs at GitHub before asking
-  for a start with a new request ID.
+  nothing. So the operation stays `uncertain` for good, unless another call of the
+  same request is still running. That call can store the receipt, and a repeat then
+  answers `published`. Nothing is sent again in either case. Check `readCi` first. If
+  it shows no run, check the runs at GitHub before asking for a start with a new
+  request ID.
 
 Once GitHub accepts a start and names its run, the call saves the ID of that run with
 the operation before anything else is read. A saved ID survives if the caller ends or
@@ -762,10 +780,12 @@ Known limits:
   the notice `branch-can-move`.
 - A started run costs minutes of the account, whatever its gate says.
 - A process that stops between the answer of GitHub and the commit of the ID leaves
-  no ID. A failed save does not end the call. No ID is left either if the caller or
-  the process then ends before the outcome is stored, if the outcome cannot be stored,
-  or if the run is not one of the approved workflow. `readCi` shows no run in all these
-  cases.
+  no ID. `readCi` then shows no run.
+- A caller who ends while the start request itself is still open leaves no ID, although
+  GitHub may have accepted the start. `readCi` then shows no run.
+- After a failed save the call goes on. No ID is left if the caller or the process then
+  ends before the outcome is stored, if the outcome cannot be stored, or if the run is
+  not one of the approved workflow. `readCi` then shows no run.
 - The save of an interrupted call goes on after the caller has ended, so `readCi` can
   show the run a moment later.
 - The digest does not cover what the workflow downloads while it runs.

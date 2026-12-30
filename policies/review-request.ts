@@ -1,4 +1,11 @@
-import type { ReviewPhase, ReviewReason, SideName, Tips } from "../core/review-request.ts";
+import type {
+  ReviewChange,
+  ReviewPhase,
+  ReviewReason,
+  SideName,
+  TextChange,
+  Tips,
+} from "../core/review-request.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
 import { namesBranch } from "./branch-publication.ts";
 import { hidesCharacters } from "./visible-text.ts";
@@ -39,38 +46,6 @@ export type ReviewOpening = ReviewText & {
     /** The review stays at the approved commit, which no host offers. */
     | "immutable";
 };
-
-/** Describe one new text of an existing review. */
-export type TextChange =
-  /** The title gets another text. */
-  | {
-      /** Select the title. */
-      readonly field: "title";
-
-      /** Supply the new title. */
-      readonly value: string;
-    }
-  /** The body gets another text. */
-  | {
-      /** Select the body. */
-      readonly field: "body";
-
-      /** Supply the new body, without a marker. */
-      readonly value: string;
-    };
-
-/** Describe the change of one field of an existing review. */
-export type ReviewChange =
-  /** The title or the body gets another text. */
-  | TextChange
-  /** The review changes between a draft and a ready one. */
-  | {
-      /** Select the draft state. */
-      readonly field: "draft";
-
-      /** Supply the new draft state. */
-      readonly value: boolean;
-    };
 
 /** Describe one side of a review as the host shows it. */
 export type ShownSide = {

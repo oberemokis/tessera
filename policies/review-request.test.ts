@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "vitest";
-import type { ReviewReason, SideName, Tips } from "../core/review-request.ts";
+import type { ReviewReason, SideName, Tips, ReviewChange } from "../core/review-request.ts";
 import {
   changeRefusal,
   gitlabRefusal,
@@ -8,7 +8,6 @@ import {
   markerOf,
   openingRefusal,
   openRefusal,
-  type ReviewChange,
   type ReviewOpening,
   type ReviewSide,
   type ReviewState,

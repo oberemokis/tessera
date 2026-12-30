@@ -6,13 +6,16 @@ import { Blocked } from "./core/guided.ts";
 import { HostDenied } from "./core/host-operation.ts";
 import type { Visibility } from "./core/readers.ts";
 import type { RepositoryBinding } from "./core/repository.ts";
-import type { ReviewReason, ReviewReceipt } from "./core/review-request.ts";
+import type { ReviewReason, ReviewReceipt, ReviewChange } from "./core/review-request.ts";
 import { jsonDigest } from "./digest.ts";
 import {
+  checkThenChange,
   confirmAfter,
-  deniedEntries,
+  expectUnsentRefusal,
   failedChecks,
   revokedCheck,
+  storeAfterReadChecks,
+  storeCheckedBy,
   type LastCheck,
 } from "./last-check-fixture.ts";
 import { deliverWrite, type HostWrite } from "./orchestration/host-delivery.ts";
@@ -29,6 +32,7 @@ import {
 import type { HostFailure } from "./orchestration/host-operation.ts";
 import {
   approveWrite,
+  callerAfter,
   ownerServices,
   projectId,
   savedBinding,
@@ -40,7 +44,6 @@ import {
   markerOf,
   reviewVersion,
   splitMarker,
-  type ReviewChange,
   type ReviewOpening,
 } from "./policies/review-request.ts";
 import {
@@ -63,7 +66,7 @@ import {
   type WriteMode,
 } from "./runtime/review-request-fixture.ts";
 import { migrate } from "./state/migrations.ts";
-import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
+import { type DatabaseFixture, deniedEntries, postgresSuite } from "./state/postgres-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
 import { readReviewReceipts, recordReview } from "./state/postgres-review-requests.ts";
 
@@ -298,28 +301,6 @@ function expectMore(observed: number, before: number) {
 /** Match a SHA-256 digest whose value the host state decides. */
 function expectDigest(): unknown {
   return expect.stringMatching(/^[0-9a-f]{64}$/u);
-}
-
-/** Require a refusal for this reason, with nothing written at the host and an absent operation. */
-function expectUnsentRefusal(
-  writes: readonly unknown[],
-  receipt: unknown,
-  rows: unknown,
-  reason: string,
-) {
-  expectEqual(writes, []);
-
-  expectFields(receipt, {
-    result: "refused",
-    reason,
-    operationId: null,
-  });
-
-  expectFields(rows, [
-    {
-      state: "absent",
-    },
-  ]);
 }
 
 /** Detect a read of the source branch of the fork. */
@@ -1897,17 +1878,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
   /** Revoke the approval right before the store checks the marked request again. */
   function revokingStore(authority: OwnerAuthority): ReviewServices["store"] {
-    /** Revoke, then confirm in the real store. */
-    function confirmDispatched(
-      ...marked: Parameters<ReviewServices["store"]["confirmDispatched"]>
-    ) {
-      return revokedCheck(hostOperationStore.confirmDispatched(...marked), authority);
-    }
-
-    return {
-      ...hostOperationStore,
-      confirmDispatched,
-    };
+    return storeCheckedBy(revokedCheck, authority);
   }
 
   test(
@@ -2095,7 +2066,13 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
           target: base,
         },
         review: null,
-        notices: ["moving-head", "duplicate-race", "source-by-owner", "repository-by-name"],
+        notices: [
+          "moving-head",
+          "duplicate-race",
+          "repository-by-name",
+          "readers-can-change",
+          "source-by-owner",
+        ],
       },
     },
     {
@@ -2111,7 +2088,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         review: {
           number: 21,
         },
-        notices: ["unconditional-edit", "repository-by-name"],
+        notices: ["unconditional-edit", "repository-by-name", "readers-can-change"],
       },
     },
     {
@@ -2195,7 +2172,13 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
           success: {
             refusal: "disabled",
             tips: null,
-            notices: ["moving-head", "duplicate-race", "source-by-owner", "repository-by-name"],
+            notices: [
+              "moving-head",
+              "duplicate-race",
+              "repository-by-name",
+              "readers-can-change",
+              "source-by-owner",
+            ],
           },
         },
       );
@@ -3135,13 +3118,21 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const countLooks = duringLaterLook(world, revoke);
 
-      expectEqual(await publish(world, request, authority), {
+      const denied = await publish(world, request, authority);
+
+      const refusalEntries = await hostRefusals(request);
+
+      const operations = await rowsOf("tessera_host_operations");
+
+      const receipts = await rowsOf("tessera_review_requests");
+
+      expectEqual(denied, {
         denied: "forbidden",
       });
 
       expectEqual(countLooks() > 0, true);
 
-      expectEqual(await hostRefusals(request), [
+      expectEqual(refusalEntries, [
         {
           actor_id: "ACTOR-owner",
           event: "result",
@@ -3150,20 +3141,22 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         },
       ]);
 
-      expectFields(await rowsOf("tessera_host_operations"), [
+      expectFields(operations, [
         {
           state: "observed",
         },
       ]);
 
-      expectEqual(await rowsOf("tessera_review_requests"), []);
+      expectEqual(receipts, []);
 
       // The later lookups keep the returned grant.
       duringLaterLook(world, keepGrant);
 
       world.facts.readable.add(alias);
 
-      expectFields(await publish(world, request, authority), {
+      const returned = await publish(world, request, authority);
+
+      expectFields(returned, {
         result: "published",
         operationId: authority.grant,
       });
@@ -3186,6 +3179,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const returned = await publish(world, request, authority);
 
+      const refusalEntries = await hostRefusals(request);
+
+      const receipts = await storedReceipts();
+
       expectFields(returned, {
         result: "published",
         operationId: authority.grant,
@@ -3193,9 +3190,9 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(countLooks() > 0, true);
 
-      expectEqual(await hostRefusals(request), []);
+      expectEqual(refusalEntries, []);
 
-      expectEqual(await storedReceipts(), [returned]);
+      expectEqual(receipts, [returned]);
     },
   );
 
@@ -3238,65 +3235,141 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     return path.endsWith("/user");
   }
 
-  /** Hold up the read of the destination's access facts that follows the last read of the host. */
-  function slowFactsBeforeWrite(
+  /** Detect a read of the target repository itself, which also reports its readers. */
+  function readsTarget({ path }: ReceivedRequest) {
+    const inGithubForm = path.endsWith(hostRoutes.github.repository(samplePath));
+
+    const inGitlabForm = path.endsWith(hostRoutes.gitlab.repository(samplePath));
+
+    return inGithubForm || inGitlabForm;
+  }
+
+  /** Give the requests since the last read of the account, or all of them without such a read. */
+  function sinceAccount(requests: readonly ReceivedRequest[]) {
+    const identified = requests.findLastIndex(namesAccount);
+
+    return requests.slice(identified + 1);
+  }
+
+  /** Give the requests behind the last matching read, or all of them without such a read. */
+  function behindLastMatch(requests: readonly ReceivedRequest[], matches: LastRead["matches"]) {
+    const last = requests.findLastIndex(matches);
+
+    return requests.slice(last + 1);
+  }
+
+  /** Give the requests behind the last read of a branch or review, or nothing before that read. */
+  function behindLastRead(requests: readonly ReceivedRequest[], lastRead: LastRead) {
+    const sinceIdentified = sinceAccount(requests);
+
+    const matching = sinceIdentified.filter(lastRead.matches);
+
+    if (matching.length !== lastRead.times) {
+      return null;
+    }
+
+    return behindLastMatch(sinceIdentified, lastRead.matches);
+  }
+
+  /** Say whether the requests that a step waits for have arrived behind the last read. */
+  type Arrived = (behind: readonly ReceivedRequest[]) => boolean;
+
+  /** Wait for nothing more, so that the step runs before the readers are read. */
+  function noMoreRequests() {
+    return true;
+  }
+
+  /** Wait for the read of the readers, so that the step runs directly before the write. */
+  function readersRead(behind: readonly ReceivedRequest[]) {
+    return behind.some(readsTarget);
+  }
+
+  /** Run a step once, at the first facts read of the target that finds these requests. */
+  function stepAtFacts(
     world: World,
     authority: OwnerAuthority,
     during: Effect.Effect<void>,
-    lastRead: LastRead = lastReads.open,
+    lastRead: LastRead,
+    arrived: Arrived,
   ) {
     const { caller: readerOf } = ownerServices(world.facts, authority);
 
-    let reached = false;
+    /** Record the reads of the readers and the writes that had arrived, once the step ran. */
+    let reached: {
+      /** Count the reads of the target repository behind the last read. */
+      readonly readersReads: number;
 
-    /** Detect the facts read of the request that follows the last read of a branch or review. */
-    function precedesWrite({ alias }: RepositoryBinding) {
-      const requests = world.servers.first.requests();
+      /** Count the writes. */
+      readonly writes: number;
+    } | null = null;
 
-      const identified = requests.findLastIndex(namesAccount);
+    /** Record what had arrived if this facts read is the awaited one. */
+    function arrivedAt({ alias }: RepositoryBinding) {
+      const behind = behindLastRead(world.servers.first.requests(), lastRead);
 
-      const matching = requests.slice(identified + 1).filter(lastRead.matches);
+      const isAwaited = behind !== null && arrived(behind);
 
-      const wasRead = matching.length === lastRead.times;
+      const isFirstOfTarget = reached === null && alias === reviewTarget.alias;
 
-      return !reached && wasRead && alias === reviewTarget.alias;
+      const isDue = isAwaited && isFirstOfTarget;
+
+      if (!isDue) {
+        return null;
+      }
+
+      return {
+        readersReads: behind.filter(readsTarget).length,
+        writes: world.forge.writes().length,
+      };
     }
 
-    /** Run the step once, before the facts of the write resolve. */
+    /** Run the step once, before the facts resolve. */
     function holdUp(saved: RepositoryBinding): Effect.Effect<void> {
-      if (!precedesWrite(saved)) {
+      const found = arrivedAt(saved);
+
+      if (found === null) {
         return Effect.void;
       }
 
-      reached = true;
+      reached = found;
 
       return during;
     }
 
-    /** Identify the reader of one repository, whose facts can be slow. */
-    function caller(saved: RepositoryBinding) {
-      const reader = readerOf(saved);
-
-      /** Decide at the time of the read whether it is held up. */
-      function delay() {
-        return holdUp(saved);
-      }
-
-      return {
-        ...reader,
-        facts: Effect.andThen(Effect.suspend(delay), reader.facts),
-      };
+    /** Say whether a facts read was held up. */
+    function wasReached() {
+      return reached !== null;
     }
 
-    /** Say whether the read of the write was held up. */
-    function wasReached() {
+    /** Give what had arrived when the step ran. */
+    function arrivedBefore() {
       return reached;
     }
 
     return {
-      caller,
+      caller: callerAfter(readerOf, holdUp),
       wasReached,
+      arrivedBefore,
     };
+  }
+
+  /** Run a step between the last read of a branch or review and the read of the readers. */
+  function stepBeforeReaders(
+    world: World,
+    authority: OwnerAuthority,
+    during: Effect.Effect<void>,
+    lastRead: LastRead,
+  ) {
+    return stepAtFacts(world, authority, during, lastRead, noMoreRequests);
+  }
+
+  /** Run a step at the facts read of the write, which follows the read of the readers. */
+  function stepBeforeWriteFacts(
+    world: World,
+    authority: OwnerAuthority,
+    during: Effect.Effect<void>,
+  ) {
+    return stepAtFacts(world, authority, during, lastReads.open, readersRead);
   }
 
   /** Lower the owner's role, so that the approval no longer covers the write. */
@@ -3339,7 +3412,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const routes = [routeTo(world)];
 
-    const slow = slowFactsBeforeWrite(world, authority, during(world, routes));
+    const slow = stepBeforeWriteFacts(world, authority, during(world, routes));
 
     const services = servicesFor(world, authority, {
       caller: slow.caller,
@@ -3356,8 +3429,19 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       world,
       authority,
       returned,
-      wasReached: slow.wasReached,
+      arrivedBefore: slow.arrivedBefore,
     };
+  }
+
+  /** Require that the step ran behind the read of the readers and before any write. */
+  function expectStepBeforeWrite(
+    arrived: ReturnType<Awaited<ReturnType<typeof publishWithSlowFacts>>["arrivedBefore"]>,
+  ) {
+    const readersWereRead = (arrived?.readersReads ?? 0) > 0;
+
+    expectEqual(readersWereRead, true);
+
+    expectEqual(arrived?.writes, 0);
   }
 
   test.each([
@@ -3387,11 +3471,11 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "sends nothing when $cause while the access facts are slow",
     /** The last check of the approval has to follow the facts, directly before the request. */
     async function sendNothingAfterSlowFacts({ during, expected }) {
-      const { world, returned, wasReached } = await publishWithSlowFacts(during);
+      const { world, returned, arrivedBefore } = await publishWithSlowFacts(during);
 
       const rows = await rowsOf("tessera_host_operations");
 
-      expectEqual(wasReached(), true);
+      expectStepBeforeWrite(arrivedBefore());
 
       expectUnsentRefusal(world.forge.writes(), returned, rows, expected.reason);
 
@@ -3403,9 +3487,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "publishes once when slow access facts change nothing before the write",
     /** The same delay without a cause keeps the approved write. */
     async function publishAfterSlowFacts() {
-      const { world, authority, returned, wasReached } = await publishWithSlowFacts(changeNothing);
+      const { world, authority, returned, arrivedBefore } =
+        await publishWithSlowFacts(changeNothing);
 
-      expectEqual(wasReached(), true);
+      expectStepBeforeWrite(arrivedBefore());
 
       expectFields(returned, {
         result: "published",
@@ -3432,17 +3517,12 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     const { caller: readerOf } = ownerServices(world.facts, authority);
 
     /** Run the step before the facts of one repository resolve. */
-    function caller(saved: RepositoryBinding) {
-      const reader = readerOf(saved);
-
-      return {
-        ...reader,
-        facts: Effect.andThen(during(world, routes), reader.facts),
-      };
+    function step() {
+      return during(world, routes);
     }
 
     const returned = await publish(world, request, authority, {
-      caller,
+      caller: callerAfter(readerOf, step),
       routes,
     });
 
@@ -3461,6 +3541,10 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       const { world, request, authority, returned } =
         await publishAcrossReservation(withdrawDecision);
 
+      const operations = await rowsOf("tessera_host_operations");
+
+      const kept = await storedReceipts();
+
       expectFields(returned, {
         result: "refused",
         reason: "disabled",
@@ -3470,20 +3554,27 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       expectEqual(world.forge.writes(), []);
 
-      expectFields(await rowsOf("tessera_host_operations"), [
+      expectFields(operations, [
         {
           state: "recorded",
         },
       ]);
 
-      expectEqual(await storedReceipts(), [returned]);
+      expectEqual(kept, [returned]);
 
-      expectFields(await publish(world, request, authority), {
+      const published = await publish(world, request, authority);
+
+      const receipts = await storedReceipts();
+
+      expectFields(published, {
         result: "published",
         operationId: authority.grant,
       });
 
       expectEqual(world.forge.writes().length, 1);
+
+      // Receipts are kept oldest first, so the last one of the command is the published one.
+      expectEqual(receipts, [returned, published]);
     },
   );
 
@@ -3506,11 +3597,13 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     async function denyWithdrawnAndUnreadable() {
       const { world, returned } = await publishAcrossReservation(withdrawDecisionAndRead);
 
+      const receipts = await storedReceipts();
+
       expectEqual(returned, {
         denied: "forbidden",
       });
 
-      expectEqual(await storedReceipts(), []);
+      expectEqual(receipts, []);
 
       expectEqual(world.forge.writes(), []);
     },
@@ -3528,44 +3621,27 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const routes = [routeTo(world)];
 
-      /** End both after the mark has checked the reads and before it asks for the approval. */
-      function markDispatched(
-        ...[ticket, command, checks, repeatable]: Parameters<
-          ReviewServices["store"]["markDispatched"]
-        >
-      ) {
-        const read = Effect.tap(checks.read, withdrawDecisionAndRead(world, routes));
-
-        return hostOperationStore.markDispatched(
-          ticket,
-          command,
-          {
-            ...checks,
-            read,
-          },
-          repeatable,
-        );
-      }
-
+      // Both end after the mark has checked the reads and before it asks for the approval.
       const returned = await publish(world, request, authority, {
         routes,
-        store: {
-          ...hostOperationStore,
-          markDispatched,
-        },
+        store: storeAfterReadChecks(withdrawDecisionAndRead(world, routes)),
       });
+
+      const operations = await rowsOf("tessera_host_operations");
+
+      const receipts = await storedReceipts();
 
       expectEqual(returned, {
         denied: "forbidden",
       });
 
-      expectFields(await rowsOf("tessera_host_operations"), [
+      expectFields(operations, [
         {
           state: "recorded",
         },
       ]);
 
-      expectEqual(await storedReceipts(), []);
+      expectEqual(receipts, []);
 
       expectEqual(world.forge.writes(), []);
     },
@@ -3652,16 +3728,8 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const authority = await approve(request);
 
-    /** Run the real check of the marked request through the case. */
-    function confirmDispatched(...asked: Parameters<ReviewServices["store"]["confirmDispatched"]>) {
-      return check(hostOperationStore.confirmDispatched(...asked), authority);
-    }
-
     const services = servicesFor(world, authority, {
-      store: {
-        ...hostOperationStore,
-        confirmDispatched,
-      },
+      store: storeCheckedBy(check, authority),
     });
 
     const call = publishReviewRequest(request, authority, services);
@@ -3700,6 +3768,84 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Publish an approved opening and replace its decisions right after the last check passed. */
+  async function publishAcrossLastCheck(later: (world: World) => readonly ReviewRoute[]) {
+    const world = await openWorld();
+
+    const request = openRequest(world);
+
+    const authority = await approve(request);
+
+    const routes = [routeTo(world)];
+
+    let passedChecks = 0;
+
+    /** Put the later decisions in place of the recorded ones. */
+    function replaceRoutes() {
+      passedChecks += 1;
+
+      routes.splice(0, routes.length, ...later(world));
+    }
+
+    const returned = await publish(world, request, authority, {
+      store: storeCheckedBy(checkThenChange(replaceRoutes), authority),
+      routes,
+    });
+
+    return {
+      world,
+      authority,
+      returned,
+      passedChecks,
+    };
+  }
+
+  /** Record no decision. */
+  function noRoute(): readonly ReviewRoute[] {
+    return [];
+  }
+
+  /** Record a decision equal to the first one. */
+  function equalRoute(world: World): readonly ReviewRoute[] {
+    return [routeTo(world)];
+  }
+
+  test(
+    "names a decision withdrawn after the last check passed as disabled and sends nothing",
+    /** The decisions are read again before the write leaves. */
+    async function refuseRouteWithdrawnAfterLastCheck() {
+      const { world, returned, passedChecks } = await publishAcrossLastCheck(noRoute);
+
+      const rows = await rowsOf("tessera_host_operations");
+
+      expectEqual(passedChecks, 1);
+
+      expectUnsentRefusal(world.forge.writes(), returned, rows, "disabled");
+
+      expectFields(returned, {
+        stored: true,
+      });
+    },
+  );
+
+  // The test above, with a decision at the same moment, is the control of this one.
+  test(
+    "publishes once when an equal decision is recorded after the last check passed",
+    /** An equal decision changes nothing about the write. */
+    async function publishUnderEqualRoute() {
+      const { world, authority, returned, passedChecks } = await publishAcrossLastCheck(equalRoute);
+
+      expectEqual(passedChecks, 1);
+
+      expectFields(returned, {
+        result: "published",
+        operationId: authority.grant,
+      });
+
+      expectEqual(world.forge.writes().length, 1);
+    },
+  );
+
   /** Publish an approved opening that is denied, and count the audit entries of that call. */
   async function publishAudited(world: World, changes: Partial<ReviewServices>) {
     const request = openRequest(world);
@@ -3732,9 +3878,11 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
       const { intent } = Result.getOrThrow(reviewPlan(request));
 
+      const entries = await deniedEntries(database);
+
       expectEqual(added, 1);
 
-      expectEqual(await deniedEntries(database), [
+      expectEqual(entries, [
         {
           actor_id: intent.actorId,
           action: intent.action,
@@ -3745,15 +3893,54 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         },
       ]);
 
-      expectFields(await publish(world, request, authority), {
+      const returned = await publish(world, request, authority);
+
+      expectFields(returned, {
         result: "published",
         operationId: authority.grant,
       });
     },
   );
 
+  /** Describe what a denied publication with unreadable access facts leaves. */
+  type UnresolvedDenial = {
+    /** Supply the end of the call. */
+    readonly returned: Answer;
+
+    /** Count the audit entries that the call added. */
+    readonly added: number;
+
+    /** Supply the denied entries of the audit. */
+    readonly entries: unknown;
+
+    /** List the writes that reached the host. */
+    readonly writes: readonly unknown[];
+  };
+
+  /** Require a denied approval, one audit entry of an unresolved actor and no write. */
+  function expectUnresolvedDenial({ returned, added, entries, writes }: UnresolvedDenial) {
+    expectEqual(returned, {
+      denied: "approval",
+    });
+
+    expectEqual(added, 1);
+
+    expectEqual(entries, [
+      {
+        actor_id: "unresolved",
+        action: "approval",
+        target: "redacted",
+        event: "retry",
+        result: "denied",
+        reason: "forbidden",
+      },
+    ]);
+
+    expectEqual(writes, []);
+  }
+
   test(
-    "keeps the entry of nobody when the access facts fail on an enabled route",
+    "audits an unresolved actor when the access facts fail on an enabled route",
     /** Only a missing decision names the write. */
     async function auditUnreadableFacts() {
       const world = await openWorld();
@@ -3766,24 +3953,14 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
         ),
       });
 
-      expectEqual(returned, {
-        denied: "approval",
+      const entries = await deniedEntries(database);
+
+      expectUnresolvedDenial({
+        returned,
+        added,
+        entries,
+        writes: world.forge.writes(),
       });
-
-      expectEqual(added, 1);
-
-      expectEqual(await deniedEntries(database), [
-        {
-          actor_id: "unresolved",
-          action: "approval",
-          target: "redacted",
-          event: "retry",
-          result: "denied",
-          reason: "forbidden",
-        },
-      ]);
-
-      expectEqual(world.forge.writes(), []);
     },
   );
 
@@ -3942,7 +4119,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const authority = await approve(request);
 
-    const slow = slowFactsBeforeWrite(world, authority, during(world), lastReads[kind]);
+    const slow = stepBeforeReaders(world, authority, during(world), lastReads[kind]);
 
     const returned = await publish(world, request, authority, {
       caller: slow.caller,
@@ -3971,6 +4148,39 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       expectEqual(wasReached(), true);
 
       expectUnsentRefusal(world.forge.writes(), returned, rows, "audience");
+
+      expectFields(returned, {
+        kind: audienceCase.kind,
+        effect: null,
+      });
+    },
+  );
+
+  /** Put another repository with the same readers at the approved path of the target. */
+  function exchangeTarget({ forge }: World) {
+    return Effect.sync(
+      /** Change the repository that the host has at the path from now on. */
+      function takePath() {
+        forge.exchangeTarget();
+      },
+    );
+  }
+
+  // The test below, with the same step and no change, is the control of this one as well.
+  test.each(audienceCases)(
+    "writes nothing for a $kind on $form when another repository takes the path after the last read",
+    /** The report of the readers has to name the approved repository. */
+    async function refuseOtherRepository(audienceCase) {
+      const { world, returned, wasReached } = await publishAcrossLastRead(
+        audienceCase,
+        exchangeTarget,
+      );
+
+      const rows = await rowsOf("tessera_host_operations");
+
+      expectEqual(wasReached(), true);
+
+      expectUnsentRefusal(world.forge.writes(), returned, rows, "unreachable");
 
       expectFields(returned, {
         kind: audienceCase.kind,

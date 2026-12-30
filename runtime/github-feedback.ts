@@ -450,11 +450,15 @@ export function githubFeedback(instance: RepositoryInstance): FeedbackProvider {
     return requireDecoded(instance, Option.isSome(files) ? files.value : undefined);
   }
 
-  /** Read who can read the repository. */
-  const readVisibility = Effect.fn(function* (api: RepositoryApi, path: readonly string[]) {
+  /** Read who can read the verified repository. */
+  const readVisibility = Effect.fn(function* (
+    api: RepositoryApi,
+    path: readonly string[],
+    repositoryId: string,
+  ) {
     yield* Effect.fromResult(requireRepository(path));
 
-    return yield* readReaders(api, instance, repositorySegments(path));
+    return yield* readReaders(api, instance, repositorySegments(path), repositoryId);
   });
 
   /** Read one issue, or null if its number belongs to a pull request. */

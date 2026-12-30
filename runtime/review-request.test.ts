@@ -2,7 +2,8 @@ import { inspect } from "node:util";
 import { expect, it } from "@effect/vitest";
 import { Effect, Result } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
-import type { ReviewOpening, ReviewState, TextChange } from "../policies/review-request.ts";
+import type { TextChange } from "../core/review-request.ts";
+import type { ReviewOpening, ReviewState } from "../policies/review-request.ts";
 import { githubReviews } from "./github-review-request.ts";
 import { gitlabReviews } from "./gitlab-review-request.ts";
 import {
@@ -402,7 +403,11 @@ function readAudiences({ reviews, repository, visibilityAsked }: Form) {
           visibility,
         });
 
-        const observed = yield* reviews.visibility(sound.api, targetPlace.path);
+        const observed = yield* reviews.visibility(
+          sound.api,
+          targetPlace.path,
+          targetPlace.repositoryId,
+        );
 
         expectEqual([observed, sound.asked], [visibility, [visibilityAsked]]);
       }
@@ -412,7 +417,23 @@ function readAudiences({ reviews, repository, visibilityAsked }: Form) {
         visibility: hostText,
       }).api;
 
-      expectInvalidReport(yield* Effect.result(reviews.visibility(unknown, targetPlace.path)));
+      expectInvalidReport(
+        yield* Effect.result(
+          reviews.visibility(unknown, targetPlace.path, targetPlace.repositoryId),
+        ),
+      );
+
+      // The words of the first loop, under the approved identifier, are the control.
+      const another = recordingApi({
+        ...repository,
+        id: 999,
+      }).api;
+
+      expectInvalidReport(
+        yield* Effect.result(
+          reviews.visibility(another, targetPlace.path, targetPlace.repositoryId),
+        ),
+      );
     },
   );
 }
@@ -985,7 +1006,9 @@ function refusePath({ path }: { /** List the unusable segments. */ readonly path
 
       const list = recordingApi([]);
 
-      expectInvalidReport(yield* Effect.result(reviews.visibility(list.api, path)));
+      expectInvalidReport(
+        yield* Effect.result(reviews.visibility(list.api, path, targetPlace.repositoryId)),
+      );
 
       expectInvalidReport(yield* Effect.result(reviews.tip(list.api, path, "feature/x")));
 
@@ -1265,11 +1288,13 @@ function openingTextOf(sourceRepository: string, notices: string, visibility = "
   );
 }
 
-const crossNotices = '"moving-head","duplicate-race","source-by-owner","repository-by-name"';
+const ownNotices = '"moving-head","duplicate-race","repository-by-name","readers-can-change"';
+
+const crossNotices = `${ownNotices},"source-by-owner"`;
 
 const openingText = openingTextOf("102", crossNotices);
 
-const ownOpeningText = openingTextOf("101", '"moving-head","duplicate-race","repository-by-name"');
+const ownOpeningText = openingTextOf("101", ownNotices);
 
 /** Describe the terms of a change of review 7. */
 function updateTerms(change: TextChange): ReviewTerms {
@@ -1289,7 +1314,7 @@ function updateText(field: string, value: string, visibility = "private") {
     '{"version":2,"action":"review.update","targetRepository":"101",' +
     `"visibility":"${visibility}","number":7,` +
     `"field":"${field}","value":"${value}","expected":"${version}",` +
-    '"notices":["unconditional-edit","repository-by-name"]}'
+    '"notices":["unconditional-edit","repository-by-name","readers-can-change"]}'
   );
 }
 

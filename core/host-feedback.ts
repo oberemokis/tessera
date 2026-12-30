@@ -199,8 +199,8 @@ export const FeedbackReceipt = S.Struct({
 
   /**
    * State that an operation is stored, although the reason of a recorded decision ended the call.
-   * It has no effect. A missing field means "not stated", also in every receipt from before the
-   * field existed.
+   * The operation had no effect. A missing field means "not stated", also in every receipt from
+   * before the field existed.
    */
   stored: S.optionalKey(S.Literal(true)),
 

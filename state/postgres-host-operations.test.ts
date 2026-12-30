@@ -2166,8 +2166,8 @@ postgresSuite(
       return database().runPromise(keepAccepted(ticket, effectId));
     }
 
-    /** Read the ID that each operation keeps, in the order of the request keys. */
-    async function keptIds() {
+    /** Read each operation's row with the ID that it keeps, in the order of the request keys. */
+    async function keptRows() {
       const sql = await database().runPromise(SqlClient.SqlClient);
 
       return database().runPromise(
@@ -2175,8 +2175,8 @@ postgresSuite(
       );
     }
 
-    /** Describe the ID that the operation of one request key keeps. */
-    function keptId(
+    /** Describe the row of one request key with the ID that its operation keeps. */
+    function keptRow(
       key: string,
       effectId:
         /** An accepted answer named this ID. */
@@ -2229,7 +2229,7 @@ postgresSuite(
 
           await expectBlocked(keep(restored.ticket, secondEffect));
 
-          expectValue(await keptIds(), [keptId("first", firstEffect), keptId("second", null)]);
+          expectValue(await keptRows(), [keptRow("first", firstEffect), keptRow("second", null)]);
         },
       );
 
@@ -2243,7 +2243,7 @@ postgresSuite(
 
           await keep(ticket, secondEffect);
 
-          expectValue(await keptIds(), [keptId("first", firstEffect)]);
+          expectValue(await keptRows(), [keptRow("first", firstEffect)]);
         },
       );
 
@@ -2269,7 +2269,7 @@ postgresSuite(
 
           await keep(repeated, secondEffect);
 
-          expectValue(await keptIds(), [keptId("first", secondEffect)]);
+          expectValue(await keptRows(), [keptRow("first", secondEffect)]);
         },
       );
 
@@ -2336,7 +2336,7 @@ postgresSuite(
 
           await keep(control.ticket, secondEffect);
 
-          expectValue(await keptIds(), [keptId("first", null), keptId("second", secondEffect)]);
+          expectValue(await keptRows(), [keptRow("first", null), keptRow("second", secondEffect)]);
         },
       );
 
@@ -2365,7 +2365,7 @@ postgresSuite(
             state,
           });
 
-          expectValue(await keptIds(), [keptId("first", firstEffect)]);
+          expectValue(await keptRows(), [keptRow("first", firstEffect)]);
         },
       );
     }

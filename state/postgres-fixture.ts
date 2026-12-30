@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { PgClient } from "@effect/sql-pg";
 import { ManagedRuntime, Redacted } from "effect";
+import { SqlClient } from "effect/sql";
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
 
@@ -18,7 +19,7 @@ type Database = ManagedRuntime.ManagedRuntime<
   /** Tests can use the PostgreSQL client for database-specific operations. */
   | PgClient.PgClient
   /** Tests can use the general SQL client to run queries. */
-  | import("effect/sql").SqlClient.SqlClient,
+  | SqlClient.SqlClient,
   import("effect/sql/SqlError").SqlError
 >;
 
@@ -255,5 +256,19 @@ export function postgresSuite(name: string, suite: (fixture: DatabaseFixture) =>
         },
       });
     },
+  );
+}
+
+/**
+ * Read the audit entries that deny something, without their times.
+ * @param database Database of the test.
+ * @returns The entries in the order in which they were stored.
+ */
+export async function deniedEntries(database: DatabaseFixture["database"]) {
+  const sql = await database().runPromise(SqlClient.SqlClient);
+
+  return database().runPromise(
+    sql`select actor_id,action,target,event,result,reason from tessera_audit
+      where result='denied' order by id`,
   );
 }

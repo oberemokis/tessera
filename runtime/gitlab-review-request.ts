@@ -1,7 +1,8 @@
 import { Effect, Option, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
+import type { TextChange } from "../core/review-request.ts";
 import { Revision } from "../evaluation/change-gate.ts";
-import type { ReviewOpening, ReviewState, TextChange } from "../policies/review-request.ts";
+import type { ReviewOpening, ReviewState } from "../policies/review-request.ts";
 import { HostId, readReport, type RepositoryApi, type WriteRequest } from "./repository-host.ts";
 import { readReaders } from "./repository-readers.ts";
 import {
@@ -212,9 +213,9 @@ export function gitlabReviews(instance: RepositoryInstance): ReviewProvider {
     decode,
   };
 
-  /** Read who can read the project. */
-  function readVisibility(api: RepositoryApi, path: readonly string[]) {
-    return readReaders(api, instance, projectSegments(path));
+  /** Read who can read the verified project. */
+  function readVisibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readReaders(api, instance, projectSegments(path), repositoryId);
   }
 
   /** Read the present commit of a branch. */

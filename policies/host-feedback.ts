@@ -191,15 +191,17 @@ const mountPlaces = "/(?:Volumes|mnt|media|run/media)";
 const folderWord = String.raw`[^/\s,;]{1,64}`;
 
 /**
- * Match a folder name of at most four words with exactly one space between them. A sentence behind
- * a path must not count as a folder name, because its next path would then look like a home folder
- * below the first one, as in `/media/logo.svg is used by docs/home/a.md`.
+ * Match a folder name of at most four words with exactly one space between them. The limit keeps
+ * most sentences behind a path from counting as a folder name, such as the one in
+ * `/media/logo.svg is used by docs/home/a.md`. A phrase of up to four words still counts as one, so
+ * `/media/logo.svg is in docs/home/a.md` is refused although it names no home directory.
  */
 const spacedFolder = `/${folderWord}(?: ${folderWord}){0,3}`;
 
 /**
- * Match a home directory below a volume whose name can contain a space, such as
- * `/Volumes/My Disk/Users/ada`. Every part has a limit, so the search stays linear.
+ * Match a home directory below a volume whose name has at most four words, such as
+ * `/Volumes/My Disk/Users/ada`. A longer name, or one with a comma or a semicolon, is not
+ * recognized. Every part has a limit, so the search stays linear.
  */
 const mountedHome = `${absoluteStart}${mountPlaces}(?:${spacedFolder}){1,4}/(?:Users|home)/`;
 

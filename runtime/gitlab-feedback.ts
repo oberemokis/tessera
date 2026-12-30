@@ -534,9 +534,9 @@ export function gitlabFeedback(instance: RepositoryInstance): FeedbackProvider {
     return isOfKind(kind, note) ? toComment(instance, thread, note) : undefined;
   }
 
-  /** Read who can read the project. */
-  function readVisibility(api: RepositoryApi, path: readonly string[]) {
-    return readReaders(api, instance, projectSegments(path));
+  /** Read who can read the verified project. */
+  function readVisibility(api: RepositoryApi, path: readonly string[], repositoryId: string) {
+    return readReaders(api, instance, projectSegments(path), repositoryId);
   }
 
   /** Read one issue. GitLab numbers merge requests apart, so none can answer here. */

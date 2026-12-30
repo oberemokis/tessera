@@ -916,7 +916,7 @@ function registrationFor(form: ProviderForm, instance: RepositoryInstance, offer
  * Build a complete host for two approved servers that already run. It starts no server, so another
  * process than the one of the servers can use it.
  * @param servers Addresses and identities of both servers.
- * @param options Wire format of each installation.
+ * @param options Wire format of each installation, and whether a controlled provider reports usage.
  * @param vault Credentials of both installations. By default the host holds the initial ones.
  * @returns The configured host.
  */

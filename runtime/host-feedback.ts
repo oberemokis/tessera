@@ -60,10 +60,11 @@ export type FeedbackProvider = {
   /** Name the provider as the adapter of the installation does. */
   readonly provider: string;
 
-  /** Read who can read the repository now. */
+  /** Read who can read the verified repository now. Another repository at the path fails. */
   readonly visibility: (
     api: RepositoryApi,
     path: readonly string[],
+    repositoryId: string,
   ) => Effect.Effect<Visibility, ReadRefusal>;
 
   /** Read one issue by its number. */
@@ -151,9 +152,9 @@ export type FeedbackNotice =
   /** A new comment changes the content version of an issue that another run was started from. */
   | "version-of-issue"
   /**
-   * The host finds the repository by its path. Another repository that is put there after the
-   * identity check at the start of the connection would receive the text. That check comes before
-   * the issue or the change and the readers are read.
+   * The host finds the repository by its path. Another repository that is put there after the last
+   * read of the readers would receive the text. That read compares the identifier of the
+   * repository, and it is the last request before the write.
    */
   | "repository-by-name";
 

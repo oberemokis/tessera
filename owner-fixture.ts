@@ -317,3 +317,34 @@ export function ownerServices(facts: OwnerFacts, { scope }: OwnerAuthority) {
     caller,
   };
 }
+
+/** Identify the reader of one saved repository. */
+type ReaderOf = (saved: RepositoryBinding) => RepositoryCaller;
+
+/**
+ * Run a step each time before the access facts of a repository resolve.
+ * @param readerOf Reader whose facts are asked for.
+ * @param step Step for the repository of the read. It runs at the time of the read.
+ * @returns The same reader with facts that wait for the step.
+ */
+export function callerAfter(
+  readerOf: ReaderOf,
+  step: (saved: RepositoryBinding) => Effect.Effect<void>,
+): ReaderOf {
+  /** Identify the reader, whose facts begin with the step. */
+  function caller(saved: RepositoryBinding) {
+    const reader = readerOf(saved);
+
+    /** Choose the step at the time of the read. */
+    function begin() {
+      return step(saved);
+    }
+
+    return {
+      ...reader,
+      facts: Effect.andThen(Effect.suspend(begin), reader.facts),
+    };
+  }
+
+  return caller;
+}

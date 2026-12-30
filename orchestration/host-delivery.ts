@@ -49,9 +49,9 @@ export type WriteProgress = {
     | HostEvidence
     /** The host refused the write. */
     | "rejected"
-    /** The write has started, and no answer proves its result. */
+    /** The write waits for its last check or was sent, and no answer proves its result. */
     | "unknown"
-    /** The write has not started. */
+    /** No write of this delivery has been claimed. */
     | null;
 };
 
@@ -145,7 +145,7 @@ export type DeliveryEnd<Reason extends string> =
         /** This call saw no reason. */
         | null;
 
-      /** Say whether the route ended the write. Its operation is stored, as for every other end. */
+      /** Say whether the route ended the write. Its operation is stored, as for every settled end. */
       readonly endedByRoute: boolean;
     };
 
@@ -171,7 +171,7 @@ type SettledEnd<Reason extends string> = Extract<
 export type StoredFact = {
   /**
    * State that an operation is stored, although the reason of a recorded decision ended the call.
-   * It has no effect. A missing field means "not stated".
+   * The operation had no effect. A missing field means "not stated".
    */
   readonly stored?: true;
 };
@@ -406,6 +406,24 @@ function writingAdapter<Reason extends string>({
     return replyOf(progress);
   }
 
+  /** Judge the route now, note why it cannot carry the write, and say whether it can. */
+  function noteRoute() {
+    const reason = write.withheld();
+
+    if (reason === undefined) {
+      return true;
+    }
+
+    delivery.withheld = reason;
+
+    return false;
+  }
+
+  /** Judge the route after a check that passed. A check that failed has its own reason. */
+  function judgePassed(allowed: boolean) {
+    return allowed && noteRoute();
+  }
+
   /** Write at most once. The answer to the write counts even if the access ends after it. */
   function dispatch(
     attempt: HostAttempt,
@@ -413,17 +431,13 @@ function writingAdapter<Reason extends string>({
     mayStillSend: Effect.Effect<boolean>,
     keepAccepted: KeepAccepted,
   ) {
+    // The decision can end while the last check waits for its answer. Nothing waits between this
+    // judgement and the write.
+    const mayStillLeave = mayStillSend.pipe(Effect.map(judgePassed));
+
     /** Judge the route once more, because a decision can be withdrawn after the mark. */
     function sendRouted(): Effect.Effect<void, Reason> {
-      const reason = write.withheld();
-
-      if (reason !== undefined) {
-        delivery.withheld = reason;
-
-        return Effect.void;
-      }
-
-      return write.send(attempt, mayStillSend, progress, keepAccepted);
+      return noteRoute() ? write.send(attempt, mayStillLeave, progress, keepAccepted) : Effect.void;
     }
 
     return Effect.suspend(sendRouted).pipe(Effect.catch(keepReason), Effect.flatMap(reply));
@@ -508,7 +522,7 @@ function judgedWrite<Reason extends string>({
  * @param noteStored Runs each time a reservation returns a ticket. A conflict does not run it.
  * @returns The same store with the noted reservation.
  */
-export function notingStore(store: HostStore, noteStored: () => void): HostStore {
+function notingStore(store: HostStore, noteStored: () => void): HostStore {
   /** Pass the answer of the reservation on after the note. */
   function note(reserved: Ticket | HostConflict) {
     // A conflict names the stored write of another command.
@@ -530,10 +544,33 @@ export function notingStore(store: HostStore, noteStored: () => void): HostStore
   };
 }
 
-/** Supply the services of the call that may write. Each of them notes what the call must report. */
-function writingServices<Reason extends string>(call: DeliveryCall<Reason>): HostServices {
-  const { write, delivery } = call;
+/** Keep the two facts that only the host operation can tell a delivery. */
+type OperationFacts = Pick<
+  Delivery<string>,
+  /** Say whether the store holds an operation for the write. */
+  | "stored"
+  /** Say whether the approval could not be confirmed in time. */
+  | "unconfirmed"
+>;
 
+/** Supply the services of the host operation that note a fact for the delivery. */
+type NotingServices = Required<
+  Pick<
+    HostServices,
+    /** Note a stored operation. */
+    | "store"
+    /** Note an approval that nothing confirmed. */
+    | "noteUnconfirmed"
+  >
+>;
+
+/**
+ * Let the host operation note its two facts in a delivery.
+ * @param store Durable store of the call.
+ * @param delivery Receives the facts while the operation runs.
+ * @returns The store and the note for the services of the host operation.
+ */
+export function notingServices(store: HostStore, delivery: OperationFacts): NotingServices {
   /** Remember that an operation is stored. */
   function noteStored() {
     delivery.stored = true;
@@ -545,12 +582,21 @@ function writingServices<Reason extends string>(call: DeliveryCall<Reason>): Hos
   }
 
   return {
+    store: notingStore(store, noteStored),
+    noteUnconfirmed: Effect.sync(noteUnconfirmed),
+  };
+}
+
+/** Supply the services of the call that may write. Each of them notes what the call must report. */
+function writingServices<Reason extends string>(call: DeliveryCall<Reason>): HostServices {
+  const { write, delivery } = call;
+
+  return {
     ...operationServices(write.services, writingAdapter(call)),
-    store: notingStore(write.services.store, noteStored),
+    ...notingServices(write.services.store, delivery),
     // The lookup of an earlier operation comes before the approval, so an earlier write keeps its
     // outcome. A check before the lookup would report a write that was sent as refused.
     write: judgedWrite(call),
-    noteUnconfirmed: Effect.sync(noteUnconfirmed),
   };
 }
 
@@ -777,11 +823,13 @@ const decodeOperationId = S.decodeUnknownResult(OperationId);
  * @returns The field of the receipt, or no field, because a receipt never denies an operation.
  */
 export function storedFact(stored: boolean): StoredFact {
-  return stored
-    ? {
-        stored,
-      }
-    : {};
+  if (!stored) {
+    return {};
+  }
+
+  return {
+    stored,
+  };
 }
 
 /**
@@ -827,17 +875,19 @@ export function settledFacts<Reason extends string>({
  * stored.
  *
  * A merge, a start and a push need no such second check of the reads. They store no receipt here,
- * their receipt repeats only what the caller sent, and the mark checks the reads directly before the
- * route.
+ * and the mark checks the reads directly before the route. Their receipt adds only the reason and
+ * `stored` to what the caller sent.
  * @param intent Write whose source and destination the caller must be able to read.
  * @param services Trusted services with the read check of the caller.
- * @param receipt Receipt of the refusal. Its field `stored` states a stored operation.
+ * @param stored Whether an operation is stored for the write.
+ * @param receipt Receipt of the refusal.
  * @param record Stores the receipt. It commits before it returns.
  * @returns The same receipt.
  */
-export function keepWithheld<Receipt extends StoredFact>(
+export function keepWithheld<Receipt>(
   intent: HostIntent,
   services: DeliveryServices,
+  stored: boolean,
   receipt: Receipt,
   record: (receipt: Receipt) => Effect.Effect<
     void,
@@ -861,7 +911,7 @@ export function keepWithheld<Receipt extends StoredFact>(
     /** Check the access, then store the receipt. */
     function* keep() {
       // Without an operation there is nothing to store, so the call can be repeated as it is.
-      if (receipt.stored === undefined) {
+      if (!stored) {
         return receipt;
       }
 

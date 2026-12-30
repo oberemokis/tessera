@@ -1,12 +1,12 @@
 import { Effect, Result, Schema as S } from "effect";
 import type { Visibility } from "../core/readers.ts";
 import type { RepositoryInstance } from "../core/repository.ts";
+import type { TextChange } from "../core/review-request.ts";
 import {
   splitMarker,
   type ReviewOpening,
   type ReviewState,
   type ShownSide,
-  type TextChange,
 } from "../policies/review-request.ts";
 import {
   repositoryFailure,
@@ -34,10 +34,11 @@ export type ReviewProvider = {
   /** Name the provider as the adapter of the installation does. */
   readonly provider: string;
 
-  /** Read who can read the repository now. */
+  /** Read who can read the verified repository now. Another repository at the path fails. */
   readonly visibility: (
     api: RepositoryApi,
     path: readonly string[],
+    repositoryId: string,
   ) => Effect.Effect<Visibility, ReadRefusal>;
 
   /** Read the present commit of a branch, or null if the branch is absent. */
@@ -101,30 +102,34 @@ export type ReviewNotice =
   /** An edit between the last check and the write is overwritten in the changed field. */
   | "unconditional-edit"
   /**
+   * The host finds the repository by its path. Another repository that is put there after the last
+   * read of the readers would receive the text. That read compares the identifier of the
+   * repository, and it is the last request before the write.
+   */
+  | "repository-by-name"
+  /**
+   * The readers of the target can change between the last check and the write, so more people than
+   * approved can read the text.
+   */
+  | "readers-can-change"
+  /**
    * The host finds the source by its owner and branch, so another repository of that owner can
    * become the source.
    */
-  | "source-by-owner"
-  /**
-   * The host finds the repository by its path. Another repository that is put there after the
-   * identity check at the start of the connection would receive the text. That check comes before
-   * the readers, the branches and the review are read.
-   */
-  | "repository-by-name";
+  | "source-by-owner";
 
 /** List the notices of an opening within one repository. */
 const sameRepositoryNotices: readonly ReviewNotice[] = [
   "moving-head",
   "duplicate-race",
   "repository-by-name",
+  "readers-can-change",
 ];
 
 /** List the notices of an opening between two repositories. */
 const crossRepositoryNotices: readonly ReviewNotice[] = [
-  "moving-head",
-  "duplicate-race",
+  ...sameRepositoryNotices,
   "source-by-owner",
-  "repository-by-name",
 ];
 
 /**
@@ -141,7 +146,11 @@ export function openingNotices(
 }
 
 /** List the notices of a change. */
-export const changeNotices: readonly ReviewNotice[] = ["unconditional-edit", "repository-by-name"];
+export const changeNotices: readonly ReviewNotice[] = [
+  "unconditional-edit",
+  "repository-by-name",
+  "readers-can-change",
+];
 
 /** Hold everything that the approved bytes of one write name. */
 export type ReviewTerms =

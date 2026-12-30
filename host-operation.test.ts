@@ -519,7 +519,7 @@ function replyingWith(adapter: HostAdapter, change: object): HostAdapter {
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
-    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
+    keepAccepted: KeepAccepted,
   ) {
     /** Keep a refusal and alter any effect. */
     function alter(reply: HostReply) {
@@ -549,7 +549,7 @@ function actingAfterReply(adapter: HostAdapter, after: Effect.Effect<void>): Hos
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
-    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
+    keepAccepted: KeepAccepted,
   ) {
     return Effect.tap(adapter.dispatch(attempt, payload, mayStillSend, keepAccepted), after);
   }
@@ -567,7 +567,7 @@ function askingBefore(adapter: HostAdapter, before: Effect.Effect<void>): HostAd
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
-    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
+    keepAccepted: KeepAccepted,
   ) {
     /** Refuse without the real adapter, or send through it. */
     function sendOrRefuse(allowed: boolean): ReturnType<HostAdapter["dispatch"]> {

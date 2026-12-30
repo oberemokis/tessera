@@ -527,7 +527,7 @@ function askForObjects(form: Form) {
     function* readEach() {
       const repository = recordingApi(form.repository);
 
-      const visibility = yield* form.feedback.visibility(repository.api, path);
+      const visibility = yield* form.feedback.visibility(repository.api, path, repositoryId);
 
       expectEqual([visibility, repository.asked], ["private", [form.visibilityAsked]]);
 
@@ -602,7 +602,7 @@ function readAudiences({ feedback, repository }: Form) {
           visibility,
         }).api;
 
-        expectEqual(yield* feedback.visibility(api, path), visibility);
+        expectEqual(yield* feedback.visibility(api, path, repositoryId), visibility);
       }
 
       const unknown = recordingApi({
@@ -610,7 +610,15 @@ function readAudiences({ feedback, repository }: Form) {
         visibility: hostText,
       }).api;
 
-      expectInvalidReport(yield* Effect.result(feedback.visibility(unknown, path)));
+      expectInvalidReport(yield* Effect.result(feedback.visibility(unknown, path, repositoryId)));
+
+      // The words of the loop above, under the approved identifier, are the control.
+      const another = recordingApi({
+        ...repository,
+        id: 999,
+      }).api;
+
+      expectInvalidReport(yield* Effect.result(feedback.visibility(another, path, repositoryId)));
     },
   );
 }
@@ -1776,11 +1784,13 @@ function refusePath({
     function* readUnusable() {
       const { feedback, repository } = githubForm;
 
-      yield* feedback.visibility(recordingApi(repository).api, path);
+      yield* feedback.visibility(recordingApi(repository).api, path, repositoryId);
 
       const api = recordingApi([]);
 
-      expectInvalidReport(yield* Effect.result(feedback.visibility(api.api, segments)));
+      expectInvalidReport(
+        yield* Effect.result(feedback.visibility(api.api, segments, repositoryId)),
+      );
 
       expectInvalidReport(yield* Effect.result(feedback.issue(api.api, segments, 7)));
 

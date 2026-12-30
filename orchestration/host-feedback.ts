@@ -259,8 +259,9 @@ export type FeedbackPreview = {
     /** The host shows the issue or the change here. */
     | string
     /**
-     * The issue or the change was not read, the number belongs to something else, or the address
-     * contains white space or a hidden character.
+     * The issue or the change was not read, the number belongs to something else, the repository has
+     * other readers than the approved ones, or the address contains white space or a hidden
+     * character.
      */
     | null;
 
@@ -866,13 +867,18 @@ function inspectTarget(
 
 /** Run every check that asks the verified destination. The preview and the write share them. */
 const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact: Contact) {
+  const { provider, request } = routed;
+
+  const { api, path } = contact;
+
   const checked = yield* inspectTarget(routed, contact);
 
   // The readers come last, because the text is approved for them alone and leaves right after them.
-  const visibility = yield* routed.provider.visibility(contact.api, contact.path);
+  const visibility = yield* provider.visibility(api, path, request.destination.repositoryId);
 
-  if (visibility !== routed.request.visibility) {
-    // Other readers are the reason to report, whatever the check of the target found.
+  if (visibility !== request.visibility) {
+    // Nobody can approve the text for other readers. The preview therefore shows only this reason,
+    // without the page and without what the check of the target found.
     const exposed: Inspection = {
       visibility,
       url: null,
@@ -1269,7 +1275,7 @@ function withholdFeedback(
     return services.record(receiptKey(request), kept);
   }
 
-  return keepWithheld(intent, services, receipt, record);
+  return keepWithheld(intent, services, stored, receipt, record);
 }
 
 /**
@@ -1360,7 +1366,11 @@ const unplannedView: ApprovedView = {
   position: null,
 };
 
-/** Keep only the parts of a position, because the one of a request can carry further fields. */
+/**
+ * Keep only the parts of a position, because the one of a request can carry further fields.
+ * @param position Approved line, as the request names it.
+ * @returns A new position with the file, the side and the line alone.
+ */
 function findingPosition({ path, side, line }: LinePosition): LinePosition {
   return {
     path,
@@ -1382,7 +1392,11 @@ function approvedView({ plan, terms }: PlannedFeedback): ApprovedView {
   };
 }
 
-/** Keep the address of a page only if an approver sees all of it. */
+/**
+ * Keep the address of a page only if an approver sees all of it.
+ * @param url Address as the host sent it, or null without one.
+ * @returns The same address, or null for one with white space or a hidden character.
+ */
 function clearAddress(url: FeedbackPreview["url"]): FeedbackPreview["url"] {
   if (url === null) {
     return null;

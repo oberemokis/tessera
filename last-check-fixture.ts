@@ -1,9 +1,10 @@
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import { TestClock } from "effect/testing";
+import { expect } from "vitest";
 import type { HostStore } from "./orchestration/host-operation.ts";
 import type { OwnerAuthority } from "./owner-fixture.ts";
-import type { DatabaseFixture } from "./state/postgres-fixture.ts";
+import { hostOperationStore } from "./state/postgres-host-operations.ts";
 
 /** Receive the step that the store takes as the last check of a marked request. */
 export type ConfirmStep = ReturnType<HostStore["confirmDispatched"]>;
@@ -12,10 +13,85 @@ export type ConfirmStep = ReturnType<HostStore["confirmDispatched"]>;
 export type LastCheck = (confirm: ConfirmStep, authority: OwnerAuthority) => ConfirmStep;
 
 /**
- * Ask the database for a table that it does not have, so that the check fails.
- * @returns The failing check.
+ * Supply the real store with another last check of a marked request.
+ * @param check Check that takes the place of the real one and can run it.
+ * @param authority Consumed approval of the write.
+ * @returns The store for one call.
  */
-export function failingCheck(): ConfirmStep {
+export function storeCheckedBy(check: LastCheck, authority: OwnerAuthority): HostStore {
+  /** Give the check the real step. */
+  function confirmDispatched(...marked: Parameters<HostStore["confirmDispatched"]>) {
+    return check(hostOperationStore.confirmDispatched(...marked), authority);
+  }
+
+  return {
+    ...hostOperationStore,
+    confirmDispatched,
+  };
+}
+
+/**
+ * Supply the real store with a step between the read checks of a mark and its approval.
+ * @param step Step that runs inside the transaction of the mark. It fails nothing.
+ * @returns The store for one call.
+ */
+export function storeAfterReadChecks(step: Effect.Effect<void>): HostStore {
+  /** Mark in the real store, with the step behind the read checks. */
+  function markDispatched(
+    ...[ticket, command, checks, idempotencyMs]: Parameters<HostStore["markDispatched"]>
+  ) {
+    const read = Effect.tap(checks.read, step);
+
+    return hostOperationStore.markDispatched(
+      ticket,
+      command,
+      {
+        ...checks,
+        read,
+      },
+      idempotencyMs,
+    );
+  }
+
+  return {
+    ...hostOperationStore,
+    markDispatched,
+  };
+}
+
+/**
+ * Change something, then run the real check.
+ * @param change Step that ends before the check begins.
+ * @returns The check, which sees the change.
+ */
+export function changeThenCheck(change: () => void): LastCheck {
+  /** Run both steps one after the other. */
+  function changed(confirm: ConfirmStep): ConfirmStep {
+    return Effect.andThen(Effect.sync(change), confirm);
+  }
+
+  return changed;
+}
+
+/**
+ * Run the real check, then change something before its answer returns.
+ * @param change Step that begins after the check has ended.
+ * @returns The check, which cannot see the change.
+ */
+export function checkThenChange(change: () => void): LastCheck {
+  /** Keep the answer of the check. */
+  function checked(confirm: ConfirmStep): ConfirmStep {
+    return Effect.tap(confirm, Effect.sync(change));
+  }
+
+  return checked;
+}
+
+/**
+ * Ask the database for a table that it does not have, so that the step fails.
+ * @returns The failing step.
+ */
+export function failingStatement(): ConfirmStep {
   /** Run the rejected statement. */
   function* readMissingTable() {
     const sql = yield* SqlClient.SqlClient;
@@ -90,7 +166,7 @@ type FailedCheck = {
 export const failedChecks: readonly FailedCheck[] = [
   {
     cause: "the database fails",
-    check: failingCheck,
+    check: failingStatement,
     expected: {
       reason: "unconfirmed",
     },
@@ -112,15 +188,31 @@ export const failedChecks: readonly FailedCheck[] = [
 ];
 
 /**
- * Read the audit entries that deny something, without their times.
- * @param database Database of the test.
- * @returns The entries in the order in which they were stored.
+ * Require a refusal for this reason, with nothing written at the host and an absent operation.
+ * @param writes Writes that arrived at the host, or their number.
+ * @param receipt Receipt of the call.
+ * @param rows Stored operations of the test.
+ * @param reason Expected reason.
  */
-export async function deniedEntries(database: DatabaseFixture["database"]) {
-  const sql = await database().runPromise(SqlClient.SqlClient);
+export function expectUnsentRefusal(
+  writes: number | readonly unknown[],
+  receipt: unknown,
+  rows: unknown,
+  reason: string,
+) {
+  const sent = typeof writes === "number" ? writes : writes.length;
 
-  return database().runPromise(
-    sql`select actor_id,action,target,event,result,reason from tessera_audit
-      where result='denied' order by id`,
-  );
+  expect(sent).toBe(0);
+
+  expect(receipt).toMatchObject({
+    result: "refused",
+    reason,
+    operationId: null,
+  });
+
+  expect(rows).toMatchObject([
+    {
+      state: "absent",
+    },
+  ]);
 }

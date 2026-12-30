@@ -218,12 +218,20 @@ function requireConnection() {
   return connection;
 }
 
-/** Describe a failure without the connection URL, which contains the password of the database. */
+/**
+ * Describe a failure without the connection URL, which contains the password of the database.
+ * @param cause Failure of the start.
+ * @param connection Connection URL. Each occurrence in the text is replaced.
+ * @returns The text of the failure for stderr.
+ */
 function failureText(cause: Cause.Cause<unknown>, connection: string) {
   return Cause.pretty(cause).replaceAll(connection, "[connection]");
 }
 
-/** Print the receipt of the order on stdin, or the reason of the failure with another exit code. */
+/**
+ * Read an order from stdin, perform its start and print the receipt to stdout. A failed start prints
+ * its reason to stderr and ends with the exit code 1.
+ */
 async function runOrder() {
   const connection = requireConnection();
 

@@ -1,8 +1,9 @@
 import { Result, Schema as S } from "effect";
 import { expect, test } from "vitest";
 import { RepositoryBinding } from "../core/repository.ts";
+import type { TextChange } from "../core/review-request.ts";
 import { jsonDigest, sha256 } from "../digest.ts";
-import type { ReviewOpening, TextChange } from "../policies/review-request.ts";
+import type { ReviewOpening } from "../policies/review-request.ts";
 import { reviewPlan, type OpenRequest, type UpdateRequest } from "./review-request.ts";
 
 const sourceCommit = "a".repeat(40);
@@ -191,12 +192,18 @@ const plannedOpenings: readonly PlannedOpening[] = [
   {
     place: "a fork",
     source: fork,
-    notices: ["moving-head", "duplicate-race", "source-by-owner", "repository-by-name"],
+    notices: [
+      "moving-head",
+      "duplicate-race",
+      "repository-by-name",
+      "readers-can-change",
+      "source-by-owner",
+    ],
   },
   {
     place: "the target repository",
     source: destination,
-    notices: ["moving-head", "duplicate-race", "repository-by-name"],
+    notices: ["moving-head", "duplicate-race", "repository-by-name", "readers-can-change"],
   },
 ];
 
@@ -264,7 +271,7 @@ test.each(textChanges)(
   "plans a change of the $field that an approval covers",
   /** Compare the whole plan with a written one. */
   function planChange({ field, value }) {
-    const notices = ["unconditional-edit", "repository-by-name"];
+    const notices = ["unconditional-edit", "repository-by-name", "readers-can-change"];
 
     const payload = JSON.stringify({
       version: 2,

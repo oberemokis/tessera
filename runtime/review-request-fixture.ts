@@ -60,6 +60,9 @@ export const reviewSibling: ReviewSite = {
   repositoryId: "104",
 };
 
+/** Identify the repository that an administrator can put at the path of the target. */
+export const exchangedId = "109";
+
 const sites: readonly ReviewSite[] = [reviewTarget, reviewFork, reviewSibling];
 
 /** Number the first review apart from the sample change that every server answers. */
@@ -469,10 +472,13 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
 
   let visibility: Visibility = "private";
 
-  /** Read the target repository with its present visibility. */
+  /** Hold the repository that the host has at the path of the target. */
+  let atTarget: ReviewSite = reviewTarget;
+
+  /** Read the repository at the path of the target with the present visibility. */
   function readTarget() {
     return success({
-      ...repositoryReport(reviewTarget),
+      ...repositoryReport(atTarget),
       visibility,
     });
   }
@@ -484,6 +490,14 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
   /** Choose who can read the target repository. */
   function setVisibility(next: Visibility) {
     visibility = next;
+  }
+
+  /** Put another repository at the path of the target. Its branches and reviews look the same. */
+  function exchangeTarget() {
+    atTarget = {
+      ...reviewTarget,
+      repositoryId: exchangedId,
+    };
   }
 
   /** Read the commit of a branch. */
@@ -757,6 +771,7 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
 
   return {
     setVisibility,
+    exchangeTarget,
     setBranch,
     open,
     change,

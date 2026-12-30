@@ -58,7 +58,7 @@ import {
   type PushAnswer,
   type Staging,
 } from "../workspace/publication.ts";
-import { notingStore, storedFact, unsentReason, type StoredFact } from "./host-delivery.ts";
+import { notingServices, storedFact, unsentReason, type StoredFact } from "./host-delivery.ts";
 import {
   checkReads,
   requireResultReads,
@@ -935,7 +935,7 @@ type Delivery = {
   /** Say whether the store holds an operation for the push. Only the reservation sets it. */
   stored: boolean;
 
-  /** Hold why the route could not carry the push. Only the facts for the approval set it. */
+  /** Hold why the route could not carry the push. Only the judgement of the route sets it. */
   withheld:
     /** No recorded decision enables the route. */
     | "disabled"
@@ -1048,16 +1048,46 @@ function pushOnce(staging: Staging, access: PushAccess, update: RefUpdate) {
 }
 
 /**
+ * Give the claim on the one push back. This is safe, because this call alone holds the claim and
+ * its push has not started.
+ */
+function giveBackClaim(delivery: Delivery) {
+  delivery.answer = null;
+}
+
+/** Note a route without a recorded decision, and say whether a decision enables the route now. */
+function noteRoute({ publication, delivery }: PushCall) {
+  if (hasEnabledRoute(publication)) {
+    return true;
+  }
+
+  delivery.withheld = "disabled";
+
+  return false;
+}
+
+/** Look at the configured path and at the decision without a wait, and keep what stops the push. */
+function mayLeaveNow(call: PushCall) {
+  const { publication, delivery } = call;
+
+  delivery.refusal = addressRefusal(publication) ?? null;
+
+  return noteRoute(call) && delivery.refusal === null;
+}
+
+/**
  * Run all checks and push once if they pass. The delivery receives the outcome. A call that finds
  * an answer after its checks leaves the delivery as it is, because another call has started the
  * push.
  */
 const pushChecked = Effect.fn(function* (
-  { publication, delivery }: PushCall,
+  call: PushCall,
   copy: CommitCopy,
   access: PushAccess,
   mayStillSend: Effect.Effect<boolean>,
 ) {
+  const { publication, delivery } = call;
+
   const { refusal } = yield* inspectPush(publication, copy, access);
 
   // One approval covers one push, and only the call that started it knows its end.
@@ -1079,11 +1109,19 @@ const pushChecked = Effect.fn(function* (
   // The authority can end while the host answers the checks, so it is the last step that waits.
   const denied = yield* checkAuthority(mayStillSend);
 
-  // The configured path can move during that step. Nothing waits between this look and the push.
-  delivery.refusal = denied ?? addressRefusal(publication) ?? null;
+  // A check that failed has its own reason, so nothing else is looked at.
+  if (denied !== null) {
+    delivery.refusal = denied;
 
-  if (delivery.refusal !== null) {
-    delivery.answer = null;
+    giveBackClaim(delivery);
+
+    return;
+  }
+
+  // The configured path can move during that step, and the decision can end. Nothing waits between
+  // this look and the push.
+  if (!mayLeaveNow(call)) {
+    giveBackClaim(delivery);
 
     return;
   }
@@ -1258,13 +1296,11 @@ function operationServices(call: PushCall): HostServices {
 
   /** Resolve the facts for the approval, or deny them on a route without a recorded decision. */
   function resolveWrite(): HostServices["write"] {
-    if (hasEnabledRoute(publication)) {
-      return write;
-    }
-
     // The lookup of an earlier operation comes before the approval, so an earlier push keeps its
     // outcome. A check before the lookup would report that push as refused.
-    delivery.withheld = "disabled";
+    if (noteRoute(call)) {
+      return write;
+    }
 
     return Effect.fail(
       new AccessDenied({
@@ -1273,23 +1309,12 @@ function operationServices(call: PushCall): HostServices {
     );
   }
 
-  /** Remember that an operation is stored. */
-  function noteStored() {
-    delivery.stored = true;
-  }
-
-  /** Remember that nothing confirmed the approval in time. */
-  function noteUnconfirmed() {
-    delivery.unconfirmed = true;
-  }
-
   return {
-    store: notingStore(store, noteStored),
+    ...notingServices(store, delivery),
     adapter: pushAdapter(call),
     confirm,
     write: Effect.suspend(resolveWrite),
     read,
-    noteUnconfirmed: Effect.sync(noteUnconfirmed),
   };
 }
 
