@@ -962,9 +962,10 @@ requested path and the real path. It refuses:
 - A request that does not name its call, because no record could prove its answer
   later.
 
-Every other request is rejected. The right to observe a stage is enough to reject
-a request. An actor that may observe but not read therefore rejects a waiting
-read.
+Every other request is rejected. OpenCode 2.5.1 ends the session at a rejection,
+so the stage then ends as `cancelled`. The right to observe a stage is enough to
+reject a request. An actor that may observe but not read therefore rejects a
+waiting read.
 
 If a running stage already holds a finished call that the rules below do not
 permit, the adapter answers no further request and returns `UnknownOutcome`. It

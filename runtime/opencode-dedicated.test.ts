@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { inspect } from "node:util";
 import { Effect } from "effect";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256 } from "../digest.ts";
 import { startDedicatedService } from "./opencode-dedicated.ts";
 import { startRecordName } from "./opencode-settings.ts";
@@ -105,8 +105,10 @@ function killLeftProgram(layout: Layout) {
   }
 }
 
-/** Kill every program that still runs and remove every temporary directory. */
+/** Kill every program that still runs, remove every temporary directory and restore variables. */
 function cleanUp() {
+  vi.unstubAllEnvs();
+
   for (const layout of layouts.splice(0)) {
     killLeftProgram(layout);
 
@@ -139,6 +141,23 @@ const stubbornProgram = `
   process.stdin.resume();
   process.on("SIGTERM", () => {});
   setInterval(() => {}, 1000);
+`;
+
+/** Stay alive without an address until the input ends. */
+const silentProgram = `
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));
+`;
+
+/** Write more messages than a pipe can hold, and only then print the address. */
+const talkativeProgram = `
+  let left = Buffer.alloc(1024 * 1024, "x");
+
+  while (left.length > 0) {
+    left = left.subarray(require("node:fs").writeSync(2, left));
+  }
+
+  ${servingProgram()}
 `;
 
 /** Change the compiled settings and only then print the address. */
@@ -451,6 +470,40 @@ function expectReplacedLink(path: string, target: string, content: string) {
   expect(lstatSync(path).isSymbolicLink()).toBe(false);
 }
 
+/** The program got only variables that the plan explains, and not the secret of this process. */
+function expectExplainedVariables({ environment }: Report) {
+  const explained = [
+    "PATH",
+    "PROBE_KEY",
+    "OTHER_KEY",
+    "HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_PROJECT_DISABLE",
+    "OPENCODE_DISABLE_CLAUDE_CODE",
+    "OPENCODE_FILEWATCHER_DISABLE",
+    "OPENCODE_SERVER_PASSWORD",
+    // macOS adds this one to a process by itself.
+    "__CF_USER_TEXT_ENCODING",
+  ];
+
+  /** Nothing in the plan accounts for the variable. */
+  function isUnexplained(name: string) {
+    return !explained.includes(name);
+  }
+
+  expect(Object.keys(environment).filter(isUnexplained)).toStrictEqual([]);
+
+  expect(environment).toHaveProperty("PROBE_KEY", "synthetic-probe-key");
+}
+
+/** The start ended well before the deadline of 15 seconds for an address. */
+function expectBeforeDeadline(milliseconds: number) {
+  expect(milliseconds).toBeLessThan(10000);
+}
+
 /** The program ran while its scope was open. */
 function expectRunning(running: boolean) {
   expect(running).toBe(true);
@@ -577,6 +630,15 @@ describe.skipIf(process.platform === "win32")(
 
           return {
             directory,
+          };
+        },
+      },
+      {
+        place: "a missing working directory",
+        /** Name a directory that nobody has created. */
+        change: function workNowhere({ base }) {
+          return {
+            directory: join(base, "missing"),
           };
         },
       },
@@ -1006,6 +1068,78 @@ describe.skipIf(process.platform === "win32")(
         await withService(planFor(layout), ignoreService);
 
         expectRecorded(layout, true);
+      },
+      30000,
+    );
+
+    it(
+      "keep every variable of this process away from the program",
+      /** Only the given environment reaches the program, never the one of the caller. */
+      async function withholdProcessEnvironment() {
+        const layout = createLayout();
+
+        vi.stubEnv("TESSERA_SYNTHETIC_SECRET", "synthetic-process-secret");
+
+        await withService(planFor(layout), ignoreService);
+
+        expectExplainedVariables(readReport(layout));
+      },
+      30000,
+    );
+
+    it(
+      "end a silent program as soon as its start is interrupted",
+      /** A start that ends with its input is the control of the cases below. */
+      async function endInterruptedStart() {
+        const layout = createLayout(silentProgram);
+
+        /** Ask whether the program has begun to report. */
+        function hasReport() {
+          return existsSync(layout.report);
+        }
+
+        /** Wait until the program runs. */
+        async function programStarted() {
+          await expect
+            .poll(hasReport, {
+              timeout: 5000,
+            })
+            .toBe(true);
+        }
+
+        /** Look at the program while the scope of the caller is still open. */
+        function lookAfterInterrupt() {
+          return isProgramRunning(layout);
+        }
+
+        // The wait wins the race, which interrupts the start.
+        const interrupted = Effect.raceFirst(
+          startDedicatedService(planFor(layout)),
+          Effect.promise(programStarted),
+        );
+
+        const began = Date.now();
+
+        const running = await Effect.runPromise(
+          Effect.scoped(Effect.map(interrupted, lookAfterInterrupt)),
+        );
+
+        expectStopped(running);
+
+        expectBeforeDeadline(Date.now() - began);
+      },
+      30000,
+    );
+
+    it(
+      "start a program that writes much before its address",
+      /** Unread messages would fill the pipe and stop the program before its address. */
+      async function drainMessages() {
+        const layout = createLayout(talkativeProgram);
+
+        const host = await withService(planFor(layout), hostOf);
+
+        expectHost(host, "127.0.0.1:4096");
       },
       30000,
     );
