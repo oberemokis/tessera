@@ -2198,6 +2198,56 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
     },
   );
 
+  /** Ask the database for a table that it does not have, so that the last check fails. */
+  function failingCheck(): ReturnType<PublicationServices["store"]["confirmDispatched"]> {
+    /** Run the rejected statement. */
+    function* readMissingTable() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`select * from tessera_no_such_table`;
+
+      return true;
+    }
+
+    return Effect.gen(readMissingTable);
+  }
+
+  test(
+    "names a last check that the database fails as unconfirmed and sends nothing",
+    /** The revoked approval is the control, because only a denied authority says "forbidden". */
+    async function nameFailedCheck() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      expectFields(
+        await publish(world, request, authority, {
+          store: {
+            ...hostOperationStore,
+            confirmDispatched: failingCheck,
+          },
+        }),
+        {
+          result: "refused",
+          reason: "unconfirmed",
+          attribution: "none",
+        },
+      );
+
+      expectEqual(world.git.pushes(), 0);
+
+      expectEqual(world.git.refs(world.path), new Map([[main, world.project.base]]));
+
+      expectFields(await storedRows(), [
+        {
+          state: "absent",
+        },
+      ]);
+    },
+  );
+
   test(
     "publishes when an equal route is recorded again in the last check",
     /** The replacement happens at the same moment as a withdrawal. */

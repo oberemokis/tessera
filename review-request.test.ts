@@ -3393,6 +3393,58 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
   );
 
   test(
+    "reads no source branch for a write whose decision is withdrawn right after the mark",
+    /** The route is judged again before the sender prepares its request. */
+    async function stopWithdrawnAfterMark() {
+      const world = await openWorld();
+
+      const request = openRequest(world);
+
+      const authority = await approve(request);
+
+      const routes = [routeTo(world)];
+
+      /** Withdraw the decision once the mark is committed. */
+      function markDispatched(...mark: Parameters<ReviewServices["store"]["markDispatched"]>) {
+        return Effect.tap(
+          hostOperationStore.markDispatched(...mark),
+          withdrawDecision(world, routes),
+        );
+      }
+
+      /** Detect the first read of a sender, which only a carried write needs. */
+      function readsSource(sent: ReturnType<typeof world.servers.first.requests>[number]) {
+        return sent.path.endsWith("/branches/feature");
+      }
+
+      const returned = await publish(world, request, authority, {
+        routes,
+        store: {
+          ...hostOperationStore,
+          markDispatched,
+        },
+      });
+
+      expectFields(returned, {
+        result: "refused",
+        reason: "disabled",
+        operationId: null,
+        stored: true,
+      });
+
+      expectEqual(world.servers.first.requests().filter(readsSource), []);
+
+      expectEqual(world.forge.writes(), []);
+
+      expectFields(await rowsOf("tessera_host_operations"), [
+        {
+          state: "absent",
+        },
+      ]);
+    },
+  );
+
+  test(
     "names a decision that is missing from the start without a stored operation",
     /** Nothing is reserved for a write that no decision enables. */
     async function nameMissingDecision() {
