@@ -401,6 +401,19 @@ export function variantField({ variant }: VariantChoice): VariantChoice {
 }
 
 /**
+ * Add the approved variant to a model.
+ * @param model Model that the caller has selected.
+ * @param choice Approval that can name a variant.
+ * @returns A copy of the model with the variant, or with no such key if the approval names none.
+ */
+export function withVariant(model: Options["model"], choice: VariantChoice) {
+  return {
+    ...model,
+    ...variantField(choice),
+  };
+}
+
+/**
  * Derive what each session of the route must keep.
  * @param route Approved route.
  * @returns The agent, the variant, the identity of the approval and the session rules.
@@ -428,10 +441,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
   const { stage } = route.restriction;
 
-  const approvedModel = {
-    ...options.model,
-    ...variantField(route),
-  };
+  const approvedModel = withVariant(options.model, route);
 
   const location = {
     directory,
@@ -513,6 +523,16 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     yield* discloseGaps("activation", gaps);
   });
 
+  /** Describe one piece of evidence as a finding of this stage. */
+  function stageFinding(evidence: ControlEvidence) {
+    return findingFor(stage, evidence);
+  }
+
+  /** Refuse a process that is not the admitted one. No option of the restriction excuses it. */
+  function refuseOtherProcess() {
+    return denialOf(otherProcessEvidence().map(stageFinding));
+  }
+
   /**
    * Judge the files again, then require the process that `admit` has passed in the same call. A route
    * without a service names no process, and the password was proven only for the admitted one. The
@@ -524,7 +544,7 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     // An unreadable process ID equals none, not even itself. A route with a service has refused
     // another process above, so no blocker appears twice.
     if (processId(info) !== processId(admitted)) {
-      return yield* requirePass("activation", otherProcessEvidence());
+      return yield* refuseOtherProcess();
     }
 
     return gaps;
@@ -543,14 +563,24 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   });
 
   /**
-   * Ask again which process answers during a creation, and judge it and its files. This belongs to
-   * the gate that `admit` has passed with the given information, so it discloses nothing.
+   * Ask again which process answers, and judge it and its files. This belongs to the gate that
+   * `admit` has passed with the given information in the same call, so it discloses nothing.
    */
-  const recheckCreation = Effect.fn(function* (target: Target, admitted: unknown) {
-    const info = yield* checkService(target, "create");
+  const recheckProcess = Effect.fn(function* (target: Target, action: string, admitted: unknown) {
+    const info = yield* checkService(target, action);
 
     yield* judgeAgain(info, admitted);
   });
+
+  /** Ask again during a creation, because another process can take the address meanwhile. */
+  function recheckCreation(target: Target, admitted: unknown) {
+    return recheckProcess(target, "create", admitted);
+  }
+
+  /** Ask again during an observation, whose judgement of the session takes several requests. */
+  function recheckObservation(target: Target, { info }: Located) {
+    return recheckProcess(target, "observe", info);
+  }
 
   /** Tell whether the described service may open the project. This contacts nothing. */
   function mayOpenProject(info: unknown) {
@@ -1026,8 +1056,10 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
   });
 
   /**
-   * Judge the running stage and its calls again, then answer each waiting request. The last argument
-   * fails once a cancellation is saved, so that no reply lets a cancelled stage go on.
+   * Judge the running stage and its calls again, then answer each waiting request. Before the first
+   * answer the admitted process must still be the one that answers. The history is read and judged
+   * again before every answer, because another client can permit a call at any time. The last
+   * argument fails once a cancellation is saved, so that no reply lets a cancelled stage go on.
    */
   const resume = Effect.fn(function* (
     target: Target,
@@ -1043,15 +1075,17 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
     const requests = yield* listWaiting(saved, whileAllowed);
 
-    // The judgement and the list took time, in which another client could permit a call. A short
-    // window between this read and each answer remains.
+    // The judgement took several requests, and an answer must not reach another process.
     if (requests.length > 0) {
-      yield* requireFreshCalls(target, saved, whileAllowed);
+      yield* recheckObservation(target, saved);
     }
 
     const sessionID = saved.session;
 
     for (const request of requests) {
+      // The answer before this one took time too. Only a short window before the reply remains.
+      yield* requireFreshCalls(target, saved, whileAllowed);
+
       // Another client can cancel at any time, so nothing else may wait between this and the reply.
       yield* requireUncancelled;
 
@@ -1059,7 +1093,10 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
     }
   });
 
-  /** Accept a finished session only with fresh proof of every control and only answered reads. */
+  /**
+   * Accept a finished session only with fresh proof of every control and only answered reads. At the
+   * end the admitted process must still be the one that answers, because it gave every proof.
+   */
   const confirmResult = Effect.fn(function* (
     target: Target,
     read: ReadSession,
@@ -1069,6 +1106,8 @@ export function restrictedStage(route: RestrictedRoute, options: Options, host: 
 
     // Another client can answer a waiting request, which passing settings do not show.
     yield* requireOwnCalls(target, read);
+
+    yield* recheckObservation(target, read.saved);
   });
 
   /** Judge everything before the only prompt of the session, whose exact text is the payload. */

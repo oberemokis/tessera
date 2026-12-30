@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { separatedEnvironment } from "./checkout-separation.ts";
 
@@ -27,6 +27,12 @@ type Layout = {
 
 /** A Windows machine splits a drive at `:`, so only the Windows rules run there. */
 const isWindowsMachine = process.platform === "win32";
+
+/**
+ * Tests run from the repository root, so this relative path names a real directory outside of every
+ * disposable checkout. Only its relative form can refuse it.
+ */
+const relativeDirectory = "runtime";
 
 /** The temporary roots that the current test created. */
 const temporaryDirectories: string[] = [];
@@ -109,7 +115,7 @@ it(
     const { checkout, tools, moreTools } = layout;
 
     // The relative entries name real directories outside of the checkout.
-    const entries = [join(checkout, "tools"), "runtime", tools, ".", "", moreTools];
+    const entries = [join(checkout, "tools"), relativeDirectory, tools, ".", "", moreTools];
 
     const given = {
       ...windowsEnvironment(layout),
@@ -124,6 +130,14 @@ it(
     });
   },
 );
+
+/** Give an environment with another value of one variable. */
+function withValue(environment: NodeJS.ProcessEnv, name: string, value: string): NodeJS.ProcessEnv {
+  return {
+    ...environment,
+    [name]: value,
+  };
+}
 
 it.each<{
   /** Name the problem in the title. */
@@ -179,8 +193,8 @@ it.each<{
     problem: "a relative SYSTEMROOT",
     name: "SystemRoot",
     /** Name a real directory outside of the checkout, which another process would not find. */
-    locate: function relativeRoot() {
-      return "runtime";
+    locate: function relativeRoot({ tools }) {
+      return relative(process.cwd(), tools);
     },
   },
 ])(
@@ -193,12 +207,7 @@ it.each<{
 
     const { [name]: _replaced, ...rest } = complete;
 
-    const changed = locate
-      ? {
-          ...rest,
-          [name]: locate(layout),
-        }
-      : rest;
+    const changed = locate ? withValue(rest, name, locate(layout)) : rest;
 
     /** Separate the environment with the one problem. */
     function separateChanged() {
@@ -210,6 +219,61 @@ it.each<{
     expectRefused(separateChanged, [layout.base, name, name.toUpperCase()]);
 
     expectEnvironment(admitted, complete);
+  },
+);
+
+/** Name one variable together with its value. */
+type Variable = readonly [string, string];
+
+/** Give the complete environment with exactly these spellings of `SYSTEMROOT`, in their order. */
+function withRoots(layout: Layout, roots: readonly Variable[]): NodeJS.ProcessEnv {
+  const { SystemRoot: _replaced, ...rest } = windowsEnvironment(layout);
+
+  return {
+    ...rest,
+    ...Object.fromEntries(roots),
+  };
+}
+
+it.each([
+  {
+    position: "after",
+    /** Keep the outside spelling first. */
+    arrange: function keepOrder(roots: readonly Variable[]) {
+      return roots;
+    },
+  },
+  {
+    position: "before",
+    /** Put the spelling in the checkout first. */
+    arrange: function reverseOrder(roots: readonly Variable[]) {
+      return [...roots].reverse();
+    },
+  },
+])(
+  "refuse a win32 SYSTEMROOT in the checkout listed $position one outside of it",
+  /** E-13:AC-04: a plain object holds both spellings, and either can reach the process. */
+  function refuseSecondSpelling({ arrange }) {
+    const layout = createLayout();
+
+    const { checkout, windows } = layout;
+
+    const outside: Variable = ["SystemRoot", windows];
+
+    const mixed = withRoots(layout, arrange([outside, ["SYSTEMROOT", join(checkout, "windows")]]));
+
+    const separate = withRoots(layout, arrange([outside, ["SYSTEMROOT", windows]]));
+
+    /** Separate the environment with the one spelling in the checkout. */
+    function separateMixed() {
+      return separatedEnvironment(mixed, checkout, "win32");
+    }
+
+    const admitted = separatedEnvironment(separate, checkout, "win32");
+
+    expectRefused(separateMixed, [layout.base]);
+
+    expectEnvironment(admitted, separate);
   },
 );
 
@@ -247,7 +311,7 @@ it.each(searchPathRules.filter(runsHere))(
 
     const { base, checkout, tools } = layout;
 
-    const unsafe = [join(checkout, "tools"), "runtime", ".", ""];
+    const unsafe = [join(checkout, "tools"), relativeDirectory, ".", ""];
 
     const { Path: _replaced, ...around } = windowsEnvironment(layout);
 
@@ -277,6 +341,105 @@ it.each(searchPathRules.filter(runsHere))(
     expectEnvironment(admitted, {
       ...around,
       PATH: tools,
+    });
+  },
+);
+
+/** Describe one way from an entry through two links to the programs. */
+type Chain = {
+  /** Name the form of the way in the title. */
+  readonly form: string;
+
+  /** Write the text of the first link, which leads to the second one. */
+  readonly targetOf: (base: string, second: string) => string;
+
+  /** Name what the entry spells below the first link. */
+  readonly below: string;
+};
+
+/** Spell the whole target of the first link. */
+function absoluteTarget(_base: string, second: string) {
+  return second;
+}
+
+/** Spell the target of the first link from its own directory. */
+function relativeTarget(base: string, second: string) {
+  return relative(base, second);
+}
+
+/**
+ * Lead from a first link beside the checkout through a second one in the holder to the programs.
+ * @returns The entry for a search path. Its spelling never names the holder.
+ */
+function linkThrough(
+  { base, tools }: Layout,
+  { targetOf, below }: Chain,
+  holder: string,
+  name: string,
+) {
+  const first = join(base, `${name}-first`);
+
+  const second = join(holder, `${name}-second`);
+
+  symlinkSync(tools, second);
+
+  symlinkSync(targetOf(base, second), first);
+
+  return join(first, below);
+}
+
+it.skipIf(isWindowsMachine).each<Chain>([
+  {
+    form: "an absolute first target",
+    targetOf: absoluteTarget,
+    below: "",
+  },
+  {
+    form: "a relative first target",
+    targetOf: relativeTarget,
+    below: "",
+  },
+  {
+    form: "a link in the middle of the path",
+    targetOf: absoluteTarget,
+    below: "bin",
+  },
+])(
+  "drop a linux PATH entry that passes a link in the checkout, with $form",
+  /** E-13:AC-04: work on the project can point that link elsewhere. */
+  function dropLinkedWay(chain) {
+    const layout = createLayout();
+
+    const { base, checkout, tools, moreTools } = layout;
+
+    mkdirSync(join(tools, "bin"));
+
+    const through = linkThrough(layout, chain, checkout, "inside");
+
+    const around = linkThrough(layout, chain, base, "outside");
+
+    const separated = separatedEnvironment(
+      {
+        PATH: [through, moreTools].join(":"),
+      },
+      checkout,
+      "linux",
+    );
+
+    const kept = separatedEnvironment(
+      {
+        PATH: [around, moreTools].join(":"),
+      },
+      checkout,
+      "linux",
+    );
+
+    expectEnvironment(separated, {
+      PATH: moreTools,
+    });
+
+    expectEnvironment(kept, {
+      PATH: `${around}:${moreTools}`,
     });
   },
 );

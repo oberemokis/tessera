@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
@@ -46,7 +46,8 @@ export type DedicatedPlan = {
 
   /**
    * Supply the variables to choose from. The service gets only the needed and the named ones, and of
-   * `PATH` only the absolute entries that cannot lie in the checkout. At least one must be left.
+   * `PATH` only the absolute entries that cannot lie in the checkout. A `PATH` that is given needs
+   * at least one such entry. The plan may leave `PATH` out except on Windows.
    */
   readonly environment: NodeJS.ProcessEnv;
 
@@ -114,13 +115,22 @@ function areSeparate(plan: DedicatedPlan) {
 
 /**
  * The home may be that of the current user. Its settings, logins and keys would then reach the
- * service, although the plan promises a private home.
+ * service, although the plan promises a private home. The home of the environment and that of the
+ * account both count, because `homedir()` follows `HOME`, or `USERPROFILE` on Windows. The caller
+ * has already resolved the home of the plan, so a missing home of the user never equals it.
  */
 function mayBeUserHome({ home }: DedicatedPlan) {
+  const place = realPath(home);
+
+  /** This home of the user is the one of the plan. An empty name leads to no place. */
+  function isPlace(userHome: string) {
+    return realPath(userHome) === place;
+  }
+
   try {
-    return realPath(home) === realPath(homedir());
+    return [homedir(), userInfo().homedir].some(isPlace);
   } catch {
-    // The lookup can fail for a user without a home, and then nothing tells the two apart.
+    // Either lookup can fail for a user without an entry, and then nothing tells the homes apart.
     return true;
   }
 }
@@ -150,7 +160,11 @@ function serviceEnvironment(plan: DedicatedPlan, password: string): NodeJS.Proce
 /** Ignore an event that the exit of the process or the missing address reports as well. */
 function ignoreFailure() {}
 
-/** Complete when the process has ended, even if another process still holds its output open. */
+/**
+ * Wait for the end of a process, even if another process still holds its output open.
+ * @param child Process that has just been started, because an earlier exit would go unseen.
+ * @returns A promise that completes when the process has ended. It never rejects.
+ */
 function exitOf(child: ChildProcessWithoutNullStreams) {
   return new Promise<void>(
     /** Subscribe at once, because the event comes only one time. */
@@ -360,9 +374,29 @@ function prepareTemporary({ data, checkout }: DedicatedPlan) {
   });
 }
 
-/** Record the start in the data directory, so that a route cannot name the data of another one. */
+/**
+ * Take the real path of the checkout, because a link can lead elsewhere later.
+ * @param checkout Path of the checkout, which can lead through links.
+ * @returns The path without any link.
+ * @throws An `Error` without the path when it cannot be resolved.
+ */
+function requireRealCheckout(checkout: string) {
+  const place = realPath(checkout);
+
+  if (place === undefined) {
+    throw new Error("The checkout cannot be resolved");
+  }
+
+  return place;
+}
+
+/**
+ * Record the start in the data directory, so that a route cannot name the data of another one or
+ * use the service for another checkout. The effect fails with `UnknownOutcome` if the checkout
+ * cannot be resolved any more or the file cannot be written.
+ */
 function writeRecord(
-  { data, settings, home, variables }: DedicatedPlan,
+  { checkout, data, settings, home, variables }: DedicatedPlan,
   pid: number,
   settingsDigest: string,
 ) {
@@ -373,6 +407,7 @@ function writeRecord(
 
       const record = startRecord({
         pid,
+        checkout: requireRealCheckout(checkout),
         settings,
         data,
         home,
@@ -459,15 +494,17 @@ const startService = Effect.fn(function* (plan: DedicatedPlan) {
  * `PATH` the service gets only the absolute entries that can be resolved and lie outside of the
  * checkout. Its temporary files go to `tmp` in the data directory. The start creates that directory
  * if it is missing and never empties it.
- * @returns The running service. The data directory then records its process, its settings, data and
- * home directories, the digest of its compiled settings and the names of its variables. The effect
- * fails with `Unavailable` before the program runs in these cases:
+ * @returns The running service. The data directory then records its process, the real path of the
+ * checkout, its settings, data and home directories, the digest of its compiled settings and the
+ * names of its variables. A route can use the service only for that checkout. The effect fails with
+ * `Unavailable` before the program runs in these cases:
  *
  * - A path is relative or cannot be resolved.
  * - The program or the working, settings, data, home or temporary directory may lie in the
- *   checkout. A link in the checkout counts as a place in it, wherever it leads.
+ *   checkout. A path that leads through the checkout by any link counts too, wherever it ends.
  * - The working directory may lie in the data directory.
- * - The home directory is that of the current user, or that one is unknown.
+ * - The home directory is that of the environment of this process or that of its account, or one of
+ *   the two is unknown.
  * - The compiled settings cannot be read, or the temporary directory cannot be created.
  * - A named variable belongs to the service itself or has no value.
  * - `PATH` is given and has no safe entry.

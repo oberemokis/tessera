@@ -12,12 +12,21 @@ function isPresent(exceptions: string | undefined) {
   return exceptions !== undefined;
 }
 
-/** Remove the spaces around one entry. */
+/**
+ * Remove the spaces around one entry.
+ * @param entry Text between two commas of the list.
+ * @returns The entry alone, which is empty if the text has only spaces.
+ */
 function trimEntry(entry: string) {
   return entry.trim();
 }
 
-/** Split one list of exceptions into its entries. */
+/**
+ * Split one list of exceptions into its entries.
+ * @param exceptions Value of the variable, with commas between the entries.
+ * @returns The entries in their order without spaces around them. An empty list gives one empty
+ * entry.
+ */
 function exceptionEntries(exceptions: string) {
   return exceptions.split(",").map(trimEntry);
 }

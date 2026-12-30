@@ -354,7 +354,11 @@ export function temporaryDirectory(data: string): string {
   return join(data, "tmp");
 }
 
-/** Name the private temporary directory under each variable with which programs look for it. */
+/**
+ * Name the private temporary directory under each variable with which programs look for it.
+ * @param data Absolute data directory of the service.
+ * @returns The same path under the names that Unix and Windows programs read.
+ */
 function temporaryVariables(data: string) {
   const temporary = temporaryDirectory(data);
 
@@ -383,13 +387,23 @@ function windowsHome(home: string) {
   };
 }
 
+/** Set what a service needs only on Windows. */
+function windowsOwnVariables(home: string) {
+  return {
+    ...windowsHome(home),
+    // Without it Windows starts an MCP server that is named without a path from the checkout before
+    // it reads `PATH`, as observed on `windows-2025` with OpenCode 2.5.1.
+    NoDefaultCurrentDirectoryInExePath: "1",
+  };
+}
+
 /** Set what keeps a service on its own places and settings. */
 function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.Platform) {
-  const profile = platform === "win32" ? windowsHome(home) : {};
+  const platformVariables = platform === "win32" ? windowsOwnVariables(home) : {};
 
   return {
     HOME: home,
-    ...profile,
+    ...platformVariables,
     ...temporaryVariables(data),
     XDG_DATA_HOME: data,
     XDG_CACHE_HOME: join(data, "cache"),
@@ -402,17 +416,25 @@ function ownVariables({ settings, data, home }: ServicePlaces, platform: NodeJS.
   };
 }
 
+/** Spell a name in upper case, so that two spellings of one variable compare equal. */
+function upperCaseName(name: string) {
+  return name.toUpperCase();
+}
+
 /**
  * Refuse a name that begins with `OPENCODE_` and one that the service sets itself, nothing more.
  * Any OpenCode variable can decide what the service loads, and a later version can add another, so
  * the prefix alone counts.
  */
 function requireForeignNames(variables: readonly string[], own: object) {
+  // Windows spells one of these names in mixed case.
+  const ownNames = new Set(Object.keys(own).map(upperCaseName));
+
   /** The service sets this variable itself or can read it as a setting, under any spelling. */
   function belongsToService(name: string) {
-    const upperName = name.toUpperCase();
+    const upperName = upperCaseName(name);
 
-    return upperName.startsWith("OPENCODE_") || Object.hasOwn(own, upperName);
+    return upperName.startsWith("OPENCODE_") || ownNames.has(upperName);
   }
 
   if (variables.some(belongsToService)) {
@@ -509,9 +531,10 @@ function passedVariables(
  * @param platform Platform of the service. Any other than Windows counts as Unix.
  * @returns The variables that the platform needs, the named ones and those of the service itself. It
  * holds no password. `TMPDIR`, `TMP` and `TEMP` name `tmp` in the data directory on every platform.
- * This function does not create that directory.
+ * This function does not create that directory. On Windows `NoDefaultCurrentDirectoryInExePath`
+ * keeps the search for programs out of the working directory.
  * @throws An `Error` without the name when a named variable begins with `OPENCODE_`, is one that
- * this function sets, or is absent or undefined in the given environment.
+ * this function sets under any spelling, or is absent or undefined in the given environment.
  */
 export function restrictedEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -540,6 +563,9 @@ type StartRecord = {
   /** Identify the process that was started. */
   readonly pid: number;
 
+  /** Give the real path of the checkout that the process was started for. A link could change. */
+  readonly checkout: string;
+
   /** Give the settings directory of that process. */
   readonly settings: string;
 
@@ -558,13 +584,14 @@ type StartRecord = {
 
 /**
  * Describe the start of a dedicated service as its data directory records it.
- * @param start Process, places, settings digest and variable names of the start. The names can have
- * any order.
+ * @param start Process, real checkout, places, settings digest and variable names of the start. The
+ * names can have any order.
  * @returns The content of the record with its names in code unit order. It holds no value of a
  * variable.
  */
 export function startRecord({
   pid,
+  checkout,
   settings,
   data,
   home,
@@ -573,6 +600,7 @@ export function startRecord({
 }: StartRecord): StartRecord {
   return {
     pid,
+    checkout,
     settings,
     data,
     home,
@@ -1212,26 +1240,55 @@ function compiledEvidence(route: RestrictedRoute, settings: string): ControlEvid
 }
 
 /**
- * Require the record of the start that the route names. Without it, the data directory can belong
- * to another service, whose accounts and settings say nothing about this one. The digest in the
- * record also shows a service that started before the approved settings were written.
+ * Describe the start that a service must have had to serve a checkout.
+ * @param route Approved route with the settings digest and the variable names.
+ * @param service Process and places that the route names.
+ * @param directory Checkout that the service would open. It can lead through links.
+ * @returns The expected record, or undefined when the checkout has no real path.
  */
-function recordEvidence(
+function expectedRecord(
   { settingsDigest, variables = [] }: RestrictedRoute,
   { pid, settings, data, home }: NonNullable<RestrictedRoute["service"]>,
-): ControlEvidence[] {
-  const record = readPlaceSettings(data, startRecordName);
+  directory: string,
+):
+  /** The record that a start for this checkout has written. */
+  | StartRecord
+  /** The checkout is missing or cannot be reached. */
+  | undefined {
+  const checkout = realPath(directory);
 
-  const expected = startRecord({
+  if (checkout === undefined) {
+    return undefined;
+  }
+
+  return startRecord({
     pid,
+    checkout,
     settings,
     data,
     home,
     settingsDigest,
     variables,
   });
+}
 
-  const isRecorded = isDeepStrictEqual(record?.document, expected);
+/**
+ * Require the record of the start that the route names. Without it, the data directory can belong
+ * to another service, whose accounts and settings say nothing about this one. The digest in the
+ * record also shows a service that started before the approved settings were written. The checkout
+ * in it shows a service whose places were kept apart from another project only.
+ */
+function recordEvidence(
+  route: RestrictedRoute,
+  service: NonNullable<RestrictedRoute["service"]>,
+  directory: string,
+): ControlEvidence[] {
+  const record = readPlaceSettings(service.data, startRecordName);
+
+  const expected = expectedRecord(route, service, directory);
+
+  // An unresolved checkout proves nothing, even if the record spells the same path.
+  const isRecorded = expected !== undefined && isDeepStrictEqual(record?.document, expected);
 
   return isRecorded ? [] : mandatoryItems(startupEvidence("service", "Differs"));
 }
@@ -1505,7 +1562,8 @@ function systemEvidence(paths: readonly string[]): ControlEvidence[] {
 /**
  * Judge the controls that must hold before a project opens. Reads files and contacts nothing.
  * @param route Approved route.
- * @param directory Checkout that the service would open.
+ * @param directory Checkout that the service would open. A link to it counts as the same checkout.
+ * The service of the route must have been started for exactly this one.
  * @param pid Process that answers at the address of the service.
  * @param system Absolute paths of the machine settings. Omit them to use those of this machine.
  * @returns Evidence from the compiled settings, the record of the start and the data directory, or
@@ -1534,7 +1592,7 @@ export function activationEvidence(
 
   return [
     ...compiledEvidence(route, service.settings),
-    ...recordEvidence(route, service),
+    ...recordEvidence(route, service, directory),
     ...accountEvidence(service.data),
     // A dedicated service loads these too, so they block instead of counting as isolated.
     ...systemEvidence(system),

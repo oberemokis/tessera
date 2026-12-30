@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { onTestFinished } from "vitest";
@@ -16,6 +16,15 @@ type ServiceDirectories = NonNullable<RestrictedRoute["service"]>;
  */
 export function compiledPath({ settings }: Pick<ServiceDirectories, "settings">) {
   return join(settings, "opencode.jsonc");
+}
+
+/**
+ * Identify the compiled file as it is now, the way a route approves it.
+ * @param place Installation, layout or service with this directory. The file must exist.
+ * @returns The SHA-256 digest of its bytes.
+ */
+export function compiledFileDigest(place: Pick<ServiceDirectories, "settings">) {
+  return sha256(readFileSync(compiledPath(place)));
 }
 
 /**
@@ -107,6 +116,11 @@ function approval([path, text]: [string, string]) {
   };
 }
 
+/** Approve each file by the digest of its text, in the given order. */
+function approvals(files: Readonly<Record<string, string>>) {
+  return Object.entries(files).map(approval);
+}
+
 /**
  * Restrict a stage that can load exactly these instructions.
  * @param files Approved texts by their paths in the checkout.
@@ -123,7 +137,7 @@ export function approving(files: Readonly<Record<string, string>>): RestrictedRo
     tools: ["read"],
     skills: [],
     servers: [],
-    instructions: Object.entries(files).map(approval),
+    instructions: approvals(files),
     warming: false,
   };
 }

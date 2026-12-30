@@ -11,25 +11,27 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import type * as OperatingSystem from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { inspect } from "node:util";
 import { Effect } from "effect";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { sha256 } from "../digest.ts";
 import { startDedicatedService } from "./opencode-dedicated.ts";
 import { compiledPath, recordPath } from "./route-fixture.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
 vi.mock(
-  import("node:os"),
+  "node:os",
   /** Let a test choose the home of the current user, so that the real one stays out of it. */
   async function chooseUserHome(load) {
-    const os = await load();
+    const os = await load<typeof OperatingSystem>();
 
     return {
       ...os,
       homedir: vi.fn(os.homedir),
+      userInfo: vi.fn(os.userInfo),
     };
   },
 );
@@ -148,6 +150,8 @@ function cleanUp() {
 
   vi.mocked(homedir).mockReset();
 
+  vi.mocked(userInfo).mockReset();
+
   for (const layout of layouts.splice(0)) {
     killLeftProgram(layout);
 
@@ -210,6 +214,12 @@ const rewritingProgram = `
 /** Leave a marker in the data directory. */
 const markStatement = 'writeFileSync(process.env.XDG_DATA_HOME + "/marker", "");';
 
+/** Let the program end without its child, and name the child so that a test can find it. */
+const keepChildStatement = `
+  child.unref();
+  writeFileSync(process.env.XDG_DATA_HOME + "/child.pid", String(child.pid));
+`;
+
 /** Print the address and leave a marker only when the input ends. */
 const markingProgram = `
   ${addressStatement("http://127.0.0.1:4096")}
@@ -245,12 +255,14 @@ const leavingProgram = `
     stdio: ["ignore", "inherit", "ignore"],
   });
 
-  child.unref();
-  writeFileSync(process.env.XDG_DATA_HOME + "/child.pid", String(child.pid));
+  ${keepChildStatement}
   ${servingProgram()}
 `;
 
-/** Write to both outputs in turn and leave a marker once nobody holds the other end of either. */
+/**
+ * Write to the standard output until that fails, and only then to the standard error. Leave a marker
+ * once both fail. The shell lives to do so only because it ignores `SIGPIPE`.
+ */
 const writeUntilClosed = `
   trap "" PIPE
 
@@ -270,8 +282,7 @@ const writingProgram = `
     { detached: true, stdio: ["ignore", "inherit", "inherit"] },
   );
 
-  child.unref();
-  writeFileSync(process.env.XDG_DATA_HOME + "/child.pid", String(child.pid));
+  ${keepChildStatement}
 `;
 
 /** Write the program, which first reports what it got and then runs the given statements. */
@@ -450,6 +461,89 @@ function processesOf(layout: Layout) {
   };
 }
 
+/** Read the record while the service runs. */
+function openRecord(layout: Layout) {
+  /** Read the record while the scope is open. */
+  return function readOpenRecord() {
+    return readRecord(layout);
+  };
+}
+
+/** The program of the layout begins to report within a bounded time. */
+async function expectReportAppears({ report }: Layout) {
+  /** Ask whether the program has begun to report. */
+  function hasReport() {
+    return existsSync(report);
+  }
+
+  await expect
+    .poll(hasReport, {
+      timeout: 5000,
+    })
+    .toBe(true);
+}
+
+/** Keep one deadline that a start asked for. */
+type Deadline = {
+  /** Give the requested limit. */
+  readonly milliseconds: number;
+
+  /** End the deadline at the moment that the test chooses. */
+  readonly controller: AbortController;
+};
+
+/**
+ * Replace the deadlines of this process by ones that only the test ends. The end of the test gives
+ * the real ones back.
+ * @returns The deadlines that were asked for, in their order.
+ */
+function holdDeadlines() {
+  const deadlines: Deadline[] = [];
+
+  /** Keep the requested limit and give a signal without a timer. */
+  function holdDeadline(milliseconds: number) {
+    const controller = new AbortController();
+
+    deadlines.push({
+      milliseconds,
+      controller,
+    });
+
+    return controller.signal;
+  }
+
+  const held = vi.spyOn(AbortSignal, "timeout").mockImplementation(holdDeadline);
+
+  /** Give the real deadlines back, also after a failed assertion. */
+  function restoreDeadlines() {
+    held.mockRestore();
+  }
+
+  onTestFinished(restoreDeadlines);
+
+  return deadlines;
+}
+
+/** Let one held deadline pass. */
+function passDeadline({ controller }: Deadline) {
+  controller.abort();
+}
+
+/** Keep the requested limit of a deadline. */
+function limitOf({ milliseconds }: Deadline) {
+  return milliseconds;
+}
+
+/** The start asked for exactly one limit of 15 seconds. */
+function expectAddressLimit(limits: readonly number[]) {
+  expect(limits).toStrictEqual([15000]);
+}
+
+/** The record names this checkout. */
+function expectRecordedCheckout(record: unknown, checkout: string) {
+  expect(record).toHaveProperty("checkout", checkout);
+}
+
 /** The program of the layout ends within a bounded time. */
 async function expectGone(layout: Layout) {
   const { pid } = readReport(layout);
@@ -520,21 +614,26 @@ function expectHost(observed: string, expected: string) {
   expect(observed).toBe(expected);
 }
 
-/** Read the scheme and the password from a basic authorization header. */
+/** Read the scheme, the user and the password from a basic authorization header. */
 function passwordOf(authorization: string) {
   const [scheme, encoded = ""] = authorization.split(" ");
 
   const credentials = Buffer.from(encoded, "base64").toString("utf8");
 
+  const separator = credentials.indexOf(":");
+
   return {
     scheme,
-    password: credentials.slice(credentials.indexOf(":") + 1),
+    user: credentials.slice(0, separator),
+    password: credentials.slice(separator + 1),
   };
 }
 
-/** The client sends in the basic scheme the fresh password that the program got. */
+/** The client sends in the basic scheme the fixed user and the fresh password of the program. */
 function expectSentPassword(sent: ReturnType<typeof passwordOf>, seen: string | undefined) {
   expect(sent.scheme).toBe("Basic");
+
+  expect(sent.user).toBe("opencode");
 
   expect(sent.password).toMatch(/^[A-Za-z0-9_-]{43}$/u);
 
@@ -697,13 +796,13 @@ describe.skipIf(process.platform === "win32")(
   function coverDedicatedService() {
     it.each<{
       /** Name the refused part of the plan. */
-      readonly place: string;
+      readonly part: string;
 
       /** Turn the valid plan into the refused one. */
       readonly change: (layout: Layout) => Partial<Plan>;
     }>([
       {
-        place: "a relative command path",
+        part: "a relative command path",
         /** Name the program from the directory of this process. */
         change: function relativeCommand({ command }) {
           return {
@@ -712,7 +811,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a relative checkout path",
+        part: "a relative checkout path",
         /** Name the checkout from the directory of this process. */
         change: function relativeCheckout({ checkout }) {
           return {
@@ -721,7 +820,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a relative working directory",
+        part: "a relative working directory",
         /** Name the working directory from the directory of this process. */
         change: function relativeDirectory({ directory }) {
           return {
@@ -730,7 +829,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a relative settings path",
+        part: "a relative settings path",
         /** Name the settings from the directory of this process. */
         change: function relativeSettings({ settings }) {
           return {
@@ -739,7 +838,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a relative data path",
+        part: "a relative data path",
         /** Name the data from the directory of this process. */
         change: function relativeData({ data }) {
           return {
@@ -748,7 +847,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a relative home path",
+        part: "a relative home path",
         /** Name the home from the directory of this process. */
         change: function relativeHome({ home }) {
           return {
@@ -757,7 +856,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "the checkout as working directory",
+        part: "the checkout as working directory",
         /** Work in the checkout itself. */
         change: function workInCheckout({ checkout }) {
           return {
@@ -766,7 +865,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a working directory in the checkout",
+        part: "a working directory in the checkout",
         /** Work below the checkout. */
         change: function workBelowCheckout({ checkout }) {
           return {
@@ -775,7 +874,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a working directory in the data",
+        part: "a working directory in the data",
         /** Work below the data directory. */
         change: function workBelowData({ data }) {
           return {
@@ -784,7 +883,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a link into the checkout",
+        part: "a link into the checkout",
         /** Work behind a link whose target lies below the checkout. */
         change: function workThroughLink({ base, checkout }) {
           const target = createBelow(checkout, "below");
@@ -799,7 +898,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a missing working directory",
+        part: "a missing working directory",
         /** Name a directory that nobody has created. */
         change: function workNowhere({ base }) {
           return {
@@ -808,7 +907,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "settings in the checkout",
+        part: "settings in the checkout",
         /** Compile below the checkout, with a readable file so that only the place counts. */
         change: function compileBelowCheckout({ checkout }) {
           const settings = createBelow(checkout, "compiled");
@@ -826,7 +925,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a data directory in the checkout",
+        part: "a data directory in the checkout",
         /** Keep the data below the checkout. */
         change: function storeBelowCheckout({ checkout }) {
           return {
@@ -835,7 +934,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a home in the checkout",
+        part: "a home in the checkout",
         /** Keep the home below the checkout. */
         change: function liveBelowCheckout({ checkout }) {
           return {
@@ -844,7 +943,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a command in the checkout",
+        part: "a command in the checkout",
         /** Launch a working program that lies below the checkout. */
         change: function launchBelowCheckout(layout) {
           const command = join(layout.checkout, "program");
@@ -863,7 +962,24 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a command behind a link in the checkout",
+        part: "a command behind a link in the checkout",
+        /** E-13:AC-04: neither the name of the program nor its last place lies in the checkout. */
+        change: function launchAroundCheckout({ base, checkout, command }) {
+          const inside = join(checkout, "program-link");
+
+          const outside = join(base, "outer-link");
+
+          symlinkSync(command, inside);
+
+          symlinkSync(inside, outside);
+
+          return {
+            command: outside,
+          };
+        },
+      },
+      {
+        part: "a command behind a link in the checkout",
         /** Name the program by a link that work on the project can point elsewhere. */
         change: function launchThroughCheckout({ checkout, command }) {
           const link = join(checkout, "program-link");
@@ -876,16 +992,20 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a named OpenCode variable",
-        /** Name a variable that decides what the service loads. */
-        change: function nameServiceVariable() {
+        part: "a named OpenCode variable",
+        /** Name a variable that decides what the service loads. It has a value, so only its name counts. */
+        change: function nameServiceVariable(layout) {
           return {
+            environment: {
+              ...planFor(layout).environment,
+              OPENCODE_CONFIG: "synthetic-config",
+            },
             variables: ["OPENCODE_CONFIG"],
           };
         },
       },
       {
-        place: "a missing checkout",
+        part: "a missing checkout",
         /** Name a checkout that nobody has created. */
         change: function openNowhere({ base }) {
           return {
@@ -894,7 +1014,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a PATH without a safe entry",
+        part: "a PATH without a safe entry",
         /** Every entry leads into the checkout or can mean a directory of it. */
         change: function searchOnlyCheckout(layout) {
           return {
@@ -906,7 +1026,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "an absent named variable",
+        part: "an absent named variable",
         /** Name a variable that the environment does not hold. */
         change: function nameAbsentVariable() {
           return {
@@ -915,7 +1035,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "the home of the current user",
+        part: "the home of the current user",
         /** Keep the service in the home of whoever starts it. */
         change: function liveInUserHome({ base }) {
           const home = createBelow(base, "user-home");
@@ -928,7 +1048,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a link to the home of the current user",
+        part: "a link to the home of the current user",
         /** Name the same home by another path. */
         change: function linkToUserHome({ base }) {
           const userHome = createBelow(base, "user-home");
@@ -945,7 +1065,39 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a home when that of the user is unknown",
+        part: "the account home under another HOME",
+        /** E-13:AC-04: a changed `HOME` moves what the system calls home, not the account. */
+        change: function liveInAccountHome({ base }) {
+          const home = createBelow(base, "account-home");
+
+          vi.mocked(homedir).mockReturnValue(createBelow(base, "user-home"));
+
+          vi.mocked(userInfo).mockReturnValue({
+            ...userInfo(),
+            homedir: home,
+          });
+
+          return {
+            home,
+          };
+        },
+      },
+      {
+        part: "a home beside an unknown account home",
+        /** E-13:AC-04: fail once, so that the valid plan afterwards finds the account. */
+        change: function hideAccountHome() {
+          vi.mocked(userInfo).mockImplementationOnce(
+            /** Fail as the system does for a user without an entry. */
+            function failAccount() {
+              throw new Error("Synthetic failure.");
+            },
+          );
+
+          return {};
+        },
+      },
+      {
+        part: "a home when that of the user is unknown",
         /** Fail once, so that the valid plan afterwards finds the home of the user. */
         change: function hideUserHome() {
           vi.mocked(homedir).mockImplementationOnce(
@@ -959,7 +1111,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a tmp that leads into the checkout",
+        part: "a tmp that leads into the checkout",
         /** Point the temporary directory at a place that work on the project can change. */
         change: function linkTemporaryIntoCheckout({ base, checkout }) {
           const data = createBelow(base, "other-data");
@@ -972,7 +1124,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        place: "a tmp that is a file",
+        part: "a tmp that is a file",
         /** Occupy the path of the temporary directory. */
         change: function occupyTemporaryPath({ base }) {
           const data = createBelow(base, "other-data");
@@ -985,9 +1137,9 @@ describe.skipIf(process.platform === "win32")(
         },
       },
     ])(
-      "refuse $place before the program runs",
+      "refuse $part before the program runs",
       /** The unchanged plan starts the same program afterwards. */
-      async function refusePlace({ change }) {
+      async function refusePlanPart({ change }) {
         const layout = createLayout();
 
         const valid = planFor(layout);
@@ -1338,21 +1490,40 @@ describe.skipIf(process.platform === "win32")(
       async function recordStart() {
         const layout = createLayout();
 
-        /** Read the record while the scope is open. */
-        function openRecord() {
-          return readRecord(layout);
-        }
-
-        const record = await withService(planFor(layout), openRecord);
+        const record = await withService(planFor(layout), openRecord(layout));
 
         expectRecord(record, {
           pid: readReport(layout).pid,
+          checkout: layout.checkout,
           settings: layout.settings,
           data: layout.data,
           home: layout.home,
           settingsDigest: sha256(compiledSettings),
           variables: ["OTHER_KEY", "PROBE_KEY"],
         });
+      },
+      30000,
+    );
+
+    it(
+      "record the real path of a checkout that the plan names through a link",
+      /** E-13:AC-04: a link can move later, so only the real path says which checkout was meant. */
+      async function recordRealCheckout() {
+        const layout = createLayout();
+
+        const link = join(layout.base, "checkout-link");
+
+        symlinkSync(layout.checkout, link);
+
+        const record = await withService(
+          {
+            ...planFor(layout),
+            checkout: link,
+          },
+          openRecord(layout),
+        );
+
+        expectRecordedCheckout(record, layout.checkout);
       },
       30000,
     );
@@ -1523,18 +1694,9 @@ describe.skipIf(process.platform === "win32")(
       async function endInterruptedStart() {
         const layout = createLayout(silentProgram);
 
-        /** Ask whether the program has begun to report. */
-        function hasReport() {
-          return existsSync(layout.report);
-        }
-
         /** Wait until the program runs. */
-        async function programStarted() {
-          await expect
-            .poll(hasReport, {
-              timeout: 5000,
-            })
-            .toBe(true);
+        function programStarted() {
+          return expectReportAppears(layout);
         }
 
         /** Look at the program while the scope of the caller is still open. */
@@ -1557,6 +1719,45 @@ describe.skipIf(process.platform === "win32")(
         expectStopped(running);
 
         expectBeforeDeadline(Date.now() - began);
+      },
+      30000,
+    );
+
+    it(
+      "report an unknown outcome when no address arrives within its deadline",
+      /** E-13:AC-04: nobody interrupts the start, which gives up by itself and ends its program. */
+      async function missAddress() {
+        const layout = createLayout(silentProgram);
+
+        const control = createLayout();
+
+        const deadlines = holdDeadlines();
+
+        // The bounded start of the other cases has a limit of its own, which would hide this one.
+        const refused = Effect.runPromise(
+          Effect.scoped(Effect.flip(startDedicatedService(planFor(layout)))),
+        );
+
+        await expectReportAppears(layout);
+
+        deadlines.forEach(passDeadline);
+
+        const failure = await refused;
+
+        const limits = deadlines.map(limitOf);
+
+        const recorded = existsSync(recordPath(layout));
+
+        // The same held deadline admits a program that announces its address.
+        const admitted = await withService(planFor(control), hostOf);
+
+        expectFailedWithoutRecord(failure, recorded);
+
+        expectAddressLimit(limits);
+
+        expectHost(admitted, "127.0.0.1:4096");
+
+        await expectGone(layout);
       },
       30000,
     );

@@ -185,7 +185,7 @@ type Behavior = {
   readonly extension: boolean;
 
   /** Supply what every probe adds to its offer about a restricted stage, or no key. */
-  readonly restrictedOffer: Pick<
+  readonly restrictionClaims: Pick<
     Offer,
     /** Add what the probe observed about the controls. */
     | "observations"
@@ -268,14 +268,14 @@ function offeredSupport(
 }
 
 /** Build a probe that reads the ledger, because only an existing session can prove a capability. */
-function probing(ledger: Ledger, { support, proves, restrictedOffer }: Behavior) {
+function probing(ledger: Ledger, { support, proves, restrictionClaims }: Behavior) {
   /** Report the operation's current support, without limits or estimates. */
   function probe(target: Target, phase: Offer["phase"]) {
     const proven = proves && ledger.created.includes(target.operationId);
 
     return Effect.succeed({
       ...offeredSupport(support, proven),
-      ...restrictedOffer,
+      ...restrictionClaims,
       target,
       phase,
       hard: {},
@@ -507,7 +507,7 @@ export function controlledRuntime() {
       support,
       proves,
       extension,
-      restrictedOffer: {
+      restrictionClaims: {
         ...declareObservations(options),
         ...declareRestriction(options),
       },

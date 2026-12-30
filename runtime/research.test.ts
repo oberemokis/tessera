@@ -38,6 +38,7 @@ import {
 import { RuntimeFailure, Sessions, Target } from "./runtime.ts";
 import { awaitingSessionOutcome, fixture, recoveryFixture } from "./service-fixture.ts";
 import { expectCommandTraffic } from "./command-transport-fixture.ts";
+import { offlineOptions } from "./transport-fixture.ts";
 
 /** Pending requests for one session on the running OpenCode server. */
 type PendingRequests = Awaited<ReturnType<typeof pendingRequests>>;
@@ -730,20 +731,18 @@ function ignoringTerms(consume: SubmissionGuard) {
   return consumeApproval;
 }
 
+/** Name the terms of the standard approval of one read by the first operation. */
+function termsOfFirstRead(expiresAt = Date.UTC(2099, 0, 1)) {
+  return {
+    operationId: target.operationId,
+    inputDigest: readDigest(profile()),
+    expiresAt,
+  };
+}
+
 /** Build the standard approval of one read by the first operation. */
-function approvalOfFirstRead(
-  consume: SubmissionGuard,
-  inputDigest = readDigest(profile()),
-  expiresAt = Date.UTC(2099, 0, 1),
-): ReadApproval {
-  return readApproval(
-    {
-      operationId: target.operationId,
-      inputDigest,
-      expiresAt,
-    },
-    ignoringTerms(consume),
-  );
+function approvalOfFirstRead(consume: SubmissionGuard, expiresAt?: number): ReadApproval {
+  return readApproval(termsOfFirstRead(expiresAt), ignoringTerms(consume));
 }
 
 /** Ask an approval of the first read for that same read. */
@@ -754,31 +753,48 @@ function askForFirstRead(approval: ReadApproval) {
   });
 }
 
-/** Offer an issued approval for one operation, checked through the given database client. */
-function presentApproval(
+/** Consume the saved approval for the terms that a read approval hands over. */
+type Consumption = Parameters<typeof readApproval>[1];
+
+/** Consume an issued approval of the ledger for one operation through the given database client. */
+function ledgerConsumption(
   sql: SqlClient.SqlClient,
   { terms, bind, operationId }: IssuedApproval,
   task = target,
+): Consumption {
+  /** Judge the saved entry against the read and the expiry that the approval hands over. */
+  function consumeSaved({ inputDigest, expiresAt }: ConsumedTerms) {
+    const presented = {
+      ...terms,
+      candidate: bind(task),
+      inputDigest,
+      expiresAt,
+    };
+
+    // The ledger judges the approval inside the caller's transaction.
+    return judgeApproval(presented, operationId).pipe(
+      Effect.map(isValidVerdict),
+      Effect.mapError(unavailableLedger),
+      Effect.provideService(SqlClient.SqlClient, sql),
+    );
+  }
+
+  return consumeSaved;
+}
+
+/** Offer an issued approval for one operation, checked through the given database client. */
+function presentApproval(
+  sql: SqlClient.SqlClient,
+  issued: IssuedApproval,
+  task = target,
 ): ReadApproval {
-  const presented = {
-    ...terms,
-    candidate: bind(task),
-  };
-
-  // The ledger judges the approval inside the caller's transaction.
-  const consume = judgeApproval(presented, operationId).pipe(
-    Effect.map(isValidVerdict),
-    Effect.mapError(unavailableLedger),
-    Effect.provideService(SqlClient.SqlClient, sql),
-  );
-
   return readApproval(
     {
       operationId: task.operationId,
-      inputDigest: terms.inputDigest,
-      expiresAt: terms.expiresAt,
+      inputDigest: issued.terms.inputDigest,
+      expiresAt: issued.terms.expiresAt,
     },
-    ignoringTerms(consume),
+    ledgerConsumption(sql, issued, task),
   );
 }
 
@@ -802,32 +818,47 @@ function countingConsumption(answering: SubmissionGuard) {
   };
 }
 
-/** Count the consumptions of an approval of the first read, which the given approval answers. */
-function countingApproval(approval: ReadApproval) {
-  const { consume, countRuns } = countingConsumption(askForFirstRead(approval));
+/** Build an approval with these terms that counts the runs of the given consumption. */
+function countingApproval(consume: Consumption, terms = termsOfFirstRead()) {
+  let runs = 0;
+
+  /** Count one run, then consume the terms that the approval hands over. */
+  function consumeCounted(consumed: ConsumedTerms) {
+    runs++;
+
+    return consume(consumed);
+  }
+
+  /** Report how often the consumption ran. */
+  function countRuns() {
+    return runs;
+  }
 
   return {
-    approval: approvalOfFirstRead(consume),
+    approval: readApproval(terms, consumeCounted),
     countRuns,
   };
 }
 
 /** Let the ledger check the approval, then end the same transaction in the given way. */
 function stopAfterCheck(
-  approval: ReadApproval,
+  consume: Consumption,
   verdicts: boolean[],
   ending: Effect.Effect<never, RuntimeFailure>,
 ): ReadApproval {
-  const stopped = Effect.gen(
-    /** Record the verdict before the failure or interruption. */
-    function* verifyThenStop() {
-      verdicts.push(yield* askForFirstRead(approval));
+  /** Stop the consumption of these terms after the ledger has given its verdict. */
+  function consumeThenStop(consumed: ConsumedTerms) {
+    return Effect.gen(
+      /** Record the verdict before the failure or interruption. */
+      function* verifyThenStop() {
+        verdicts.push(yield* consume(consumed));
 
-      return yield* ending;
-    },
-  );
+        return yield* ending;
+      },
+    );
+  }
 
-  return approvalOfFirstRead(stopped);
+  return readApproval(termsOfFirstRead(), consumeThenStop);
 }
 
 /** Prepare a read that Tessera permits only with the given approval. */
@@ -934,11 +965,7 @@ test.each<{
   async function refuseOtherRead({ task, inputDigest, now }) {
     const consumption = countingConsumption(Effect.succeed(true));
 
-    const approval = approvalOfFirstRead(
-      consumption.consume,
-      readDigest(profile()),
-      approvalExpiry,
-    );
+    const approval = approvalOfFirstRead(consumption.consume, approvalExpiry);
 
     setClock(now);
 
@@ -963,11 +990,7 @@ test.each([true, false])(
   async function consumeMatchingRead(expected) {
     const consumption = countingConsumption(Effect.succeed(expected));
 
-    const approval = approvalOfFirstRead(
-      consumption.consume,
-      readDigest(profile()),
-      approvalExpiry,
-    );
+    const approval = approvalOfFirstRead(consumption.consume, approvalExpiry);
 
     setClock(approvalExpiry - 1);
 
@@ -987,9 +1010,9 @@ test(
 
     const accepted = countingConsumption(Effect.succeed(true));
 
-    const undated = approvalOfFirstRead(refused.consume, readDigest(profile()), Number.NaN);
+    const undated = approvalOfFirstRead(refused.consume, Number.NaN);
 
-    const dated = approvalOfFirstRead(accepted.consume, readDigest(profile()), approvalExpiry);
+    const dated = approvalOfFirstRead(accepted.consume, approvalExpiry);
 
     setClock(approvalExpiry - 1);
 
@@ -1082,22 +1105,6 @@ test(
     expectExitAnswer(refusal, false);
   },
 );
-
-/** Describe a service that no test reaches, behind this transport. */
-function offlineOptions(send: typeof fetch): Options {
-  return {
-    baseUrl: "http://127.0.0.1:4096",
-    headers: {},
-    directory: "/checkout",
-    workspace: "left",
-    model: {
-      id: "fixture",
-      providerID: "probe",
-    },
-    allow: allowEverything,
-    fetch: send,
-  };
-}
 
 /** Permit every read without being an approval that the research module built. */
 function permitUnapproved(): SubmissionGuard {
@@ -2758,9 +2765,7 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const counted = countingApproval(presentApproval(sql, issued));
-
-            const { approval } = counted;
+            const { approval, countRuns } = countingApproval(ledgerConsumption(sql, issued));
 
             native.request(profile());
 
@@ -2777,7 +2782,7 @@ postgresSuite(
 
             expectOutcome(await database().runPromise(nameOutcome(refused.grant)), "Denied");
 
-            expectRuns(counted.countRuns(), 0);
+            expectRuns(countRuns(), 0);
 
             expectNativeCalls(native.calls(), []);
 
@@ -2785,7 +2790,7 @@ postgresSuite(
 
             expectCompletedRead(await database().runPromise(first.finish), "completed");
 
-            expectRuns(counted.countRuns(), 1);
+            expectRuns(countRuns(), 1);
 
             native.request(profile());
 
@@ -2807,7 +2812,7 @@ postgresSuite(
 
             expectModelCalls(calls(), turns);
 
-            expectRuns(counted.countRuns(), 1);
+            expectRuns(countRuns(), 1);
 
             expectNativeCalls(native.calls(), [hit(session, "alice"), hit(saving, "alice")]);
           },
@@ -2849,6 +2854,25 @@ postgresSuite(
             await database().runPromise(otherKey.submit);
 
             expectOutcome(await database().runPromise(nameOutcome(otherKey.grant)), "Denied");
+
+            // E-13:AC-03: this approval names the asking read, so only the saved entry can refuse.
+            const renamed = countingApproval(ledgerConsumption(sql, issued, work("entry")), {
+              operationId: work("entry").operationId,
+              inputDigest: readDigest(selector),
+              expiresAt: issued.terms.expiresAt,
+            });
+
+            native.request(selector);
+
+            const unsaved = approvedRead(options, renamed.approval, work("entry"), selector);
+
+            await database().runPromise(unsaved.submit);
+
+            expectOutcome(await database().runPromise(nameOutcome(unsaved.grant)), "Denied");
+
+            expectRuns(renamed.countRuns(), 1);
+
+            expectNativeCalls(native.calls(), []);
 
             native.account("bob");
 
@@ -2921,7 +2945,7 @@ postgresSuite(
               approveRead("read", byOperation, target.operationId, readDigest(profile())),
             );
 
-            const approval = presentApproval(sql, issued);
+            const consume = ledgerConsumption(sql, issued);
 
             const verdicts: boolean[] = [];
 
@@ -2929,7 +2953,7 @@ postgresSuite(
 
             const session = await database().runPromise(read(options).submit);
 
-            const broken = stopAfterCheck(approval, verdicts, Effect.fail(unavailableLedger()));
+            const broken = stopAfterCheck(consume, verdicts, Effect.fail(unavailableLedger()));
 
             const failing = approvedRead(options, broken);
 
@@ -2938,7 +2962,7 @@ postgresSuite(
               "UnknownOutcome",
             );
 
-            const stopped = stopAfterCheck(approval, verdicts, Effect.interrupt);
+            const stopped = stopAfterCheck(consume, verdicts, Effect.interrupt);
 
             const interrupted = approvedRead(options, stopped);
 
@@ -2990,9 +3014,7 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const counted = countingApproval(presentApproval(sql, issued));
-
-            const { approval } = counted;
+            const { approval, countRuns } = countingApproval(ledgerConsumption(sql, issued));
 
             const original = approvedRead(options, approval);
 
@@ -3028,7 +3050,7 @@ postgresSuite(
 
             expectNativeCalls(native.calls(), [hit(session, "alice")]);
 
-            expectRuns(counted.countRuns(), 1);
+            expectRuns(countRuns(), 1);
 
             expectOfferedTools(native.offered, [["YouTrack_get_issue"], ["YouTrack_get_issue"]]);
           },

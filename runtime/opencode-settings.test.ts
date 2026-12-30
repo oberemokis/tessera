@@ -34,7 +34,14 @@ import {
   type Control,
   type ControlEvidence,
 } from "./restrictions.ts";
-import { compiledPath, excusing, mandatory, recordPath, startupControls } from "./route-fixture.ts";
+import {
+  compiledFileDigest,
+  compiledPath,
+  excusing,
+  mandatory,
+  recordPath,
+  startupControls,
+} from "./route-fixture.ts";
 
 /** Name a place that a shared service would read besides the compiled settings. */
 type Place =
@@ -145,40 +152,22 @@ function writeDatabase(data: string, statements: string) {
 }
 
 /** Describe the start that the service records in its data directory. */
-type StartRecord = {
-  /** The process that was started. */
-  readonly pid: number;
+type StartRecord = Parameters<typeof startRecord>[0];
 
-  /** The settings directory of that process. */
-  readonly settings: string;
-
-  /** The data directory of that process. */
-  readonly data: string;
-
-  /** The private home of that process. */
-  readonly home: string;
-
-  /** The digest of the compiled bytes that stood there during the start. */
-  readonly settingsDigest: string;
-
-  /** The names of the variables that the process got besides the needed ones. */
-  readonly variables: readonly string[];
-};
-
-/** The record that matches a dedicated route with the compiled bytes that exist now. */
-function exactRecord({ settings, data, home }: Layout): StartRecord {
+/**
+ * The record that matches a dedicated route with the compiled bytes that exist now, of a service
+ * that was started for the first checkout.
+ */
+function exactRecord({ settings, data, home, first }: Layout): StartRecord {
   return {
     pid,
     settings,
     data,
     home,
-    settingsDigest: sha256(
-      readFileSync(
-        compiledPath({
-          settings,
-        }),
-      ),
-    ),
+    checkout: first,
+    settingsDigest: compiledFileDigest({
+      settings,
+    }),
     variables: [],
   };
 }
@@ -297,13 +286,9 @@ function dedicatedRoute({ settings, data, home }: Layout): RestrictedRoute {
       data,
       home,
     },
-    settingsDigest: sha256(
-      readFileSync(
-        compiledPath({
-          settings,
-        }),
-      ),
-    ),
+    settingsDigest: compiledFileDigest({
+      settings,
+    }),
   };
 }
 
@@ -459,7 +444,7 @@ const servicePlaces = {
 
 /**
  * Give what a restricted environment holds on every platform besides the variables that it lets
- * through. Windows has `USERPROFILE` too.
+ * through. A Windows service also gets the variables of {@link windowsAdditions}.
  */
 function fixedEnvironment(): NodeJS.ProcessEnv {
   return {
@@ -510,12 +495,16 @@ it(
 /** The private home of a service on Windows, which names a drive. */
 const windowsHome = "C:\\synthetic\\private-home";
 
-/** The variables with which Windows programs find that home. */
-const windowsProfile: NodeJS.ProcessEnv = {
+/**
+ * What only a Windows service gets: the variables with which programs find that home, and the one
+ * without which Windows looks for a program in the checkout before it reads `PATH`.
+ */
+const windowsAdditions: NodeJS.ProcessEnv = {
   HOME: windowsHome,
   USERPROFILE: windowsHome,
   HOMEDRIVE: "C:",
   HOMEPATH: "\\synthetic\\private-home",
+  NoDefaultCurrentDirectoryInExePath: "1",
 };
 
 it.each<{
@@ -529,7 +518,7 @@ it.each<{
   readonly needed: NodeJS.ProcessEnv;
 
   /** Supply the variables of the service that only this system has. */
-  readonly profile: NodeJS.ProcessEnv;
+  readonly additions: NodeJS.ProcessEnv;
 }>([
   {
     platform: "darwin",
@@ -537,7 +526,7 @@ it.each<{
     needed: {
       PATH: "/usr/bin",
     },
-    profile: {},
+    additions: {},
   },
   {
     platform: "linux",
@@ -545,12 +534,12 @@ it.each<{
     needed: {
       PATH: "/usr/bin",
     },
-    profile: {},
+    additions: {},
   },
   {
     platform: "win32",
     home: windowsHome,
-    profile: windowsProfile,
+    additions: windowsAdditions,
     needed: {
       ComSpec: "C:\\synthetic\\windows\\cmd.exe",
       LogonServer: "\\\\SYNTHETIC",
@@ -566,7 +555,7 @@ it.each<{
 ])(
   "pass no $platform variable that is neither needed nor named",
   /** A secret of another tool stays behind, while a needed or named variable arrives. */
-  function passOnlyNeeded({ platform, home, needed, profile }) {
+  function passOnlyNeeded({ platform, home, needed, additions }) {
     const given = {
       ...needed,
       PROBE_KEY: "synthetic-probe-key",
@@ -598,7 +587,7 @@ it.each<{
 
     expectEnvironment(restricted, {
       ...fixedEnvironment(),
-      ...profile,
+      ...additions,
       ...needed,
       PROBE_KEY: "synthetic-probe-key",
     });
@@ -625,18 +614,22 @@ function windowsEnvironment(given: NodeJS.ProcessEnv, variables: readonly string
 
 it(
   "give a win32 service the drive and path of its private home",
-  /** The inherited pair would lead Windows programs to the home of the parent. */
+  /**
+   * The inherited pair would lead Windows programs to the home of the parent. E-13:AC-04: an
+   * inherited spelling of the search switch would compete with the one of the service.
+   */
   function deriveWindowsHome() {
     const given = {
       HOMEDRIVE: "D:",
       HOMEPATH: "\\synthetic\\inherited-home",
+      nodefaultcurrentdirectoryinexepath: "0",
     };
 
     const restricted = windowsEnvironment(given, []);
 
     expectEnvironment(restricted, {
       ...fixedEnvironment(),
-      ...windowsProfile,
+      ...windowsAdditions,
     });
   },
 );
@@ -653,13 +646,21 @@ it(
 
     expectEnvironment(restricted, {
       ...fixedEnvironment(),
-      ...windowsProfile,
+      ...windowsAdditions,
       PROBE_KEY: "synthetic-probe-key",
     });
   },
 );
 
-it.each(["homedrive", "HOMEPATH", "home", "userprofile", "temp"])(
+it.each([
+  "homedrive",
+  "HOMEPATH",
+  "home",
+  "userprofile",
+  "temp",
+  "NoDefaultCurrentDirectoryInExePath",
+  "nodefaultcurrentdirectoryinexepath",
+])(
   "refuse to name %s on win32, which belongs to the service",
   /** Another approved variable of the same environment arrives. */
   function refuseWindowsOwnName(name) {
@@ -679,7 +680,7 @@ it.each(["homedrive", "HOMEPATH", "home", "userprofile", "temp"])(
 
     expectEnvironment(allowed, {
       ...fixedEnvironment(),
-      ...windowsProfile,
+      ...windowsAdditions,
       PROBE_KEY: "synthetic-probe-key",
     });
   },
@@ -758,22 +759,22 @@ it.each<{
   readonly home: string;
 
   /** Supply the variables of the service that only this system has. */
-  readonly profile: NodeJS.ProcessEnv;
+  readonly additions: NodeJS.ProcessEnv;
 }>([
   {
     platform: "linux",
     home: servicePlaces.home,
-    profile: {},
+    additions: {},
   },
   {
     platform: "win32",
     home: windowsHome,
-    profile: windowsProfile,
+    additions: windowsAdditions,
   },
 ])(
   "refuse a $platform environment whose named variable is absent or undefined",
   /** The same name with a value arrives. */
-  function refuseValuelessVariable({ platform, home, profile }) {
+  function refuseValuelessVariable({ platform, home, additions }) {
     const places = {
       ...servicePlaces,
       home,
@@ -811,7 +812,7 @@ it.each<{
     expectEnvironment(allowed, {
       ...fixedEnvironment(),
       HOME: home,
-      ...profile,
+      ...additions,
       PROBE_KEY: "synthetic-probe-key",
     });
   },
@@ -2900,6 +2901,16 @@ it.each<{
     },
   },
   {
+    record: "another checkout",
+    /** E-13:AC-04: record a process that was started for the second checkout. */
+    damage: function recordOtherCheckout(layout) {
+      writeRecord(layout.data, {
+        ...exactRecord(layout),
+        checkout: layout.second,
+      });
+    },
+  },
+  {
     record: "another settings digest",
     /** Record a process during whose start other compiled bytes stood there. */
     damage: function recordOtherBytes(layout) {
@@ -2979,6 +2990,62 @@ it(
   },
 );
 
+it(
+  "refuse the service of the first checkout for the second one",
+  /**
+   * E-13:AC-04: the record names the checkout of its start, so a link that leads there passes and
+   * another checkout does not.
+   */
+  function refuseForeignCheckout() {
+    const layout = createLayout();
+
+    const link = join(layout.parent, "first-link");
+
+    symlinkSync(layout.first, link, "junction");
+
+    const route = dedicatedRoute(layout);
+
+    const started = activationEvidence(route, layout.first, pid);
+
+    const linked = activationEvidence(route, link, pid);
+
+    const other = activationEvidence(route, layout.second, pid);
+
+    expectEvidence(started, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectEvidence(linked, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectOtherStart(other);
+  },
+);
+
+/** The record refuses each startup control, whatever the other sources report. */
+function expectRefusingRecord(observed: readonly ControlEvidence[]) {
+  expectEvidence(observed.filter(isFromService), startupControls.map(otherStart));
+}
+
+it(
+  "refuse the service of a checkout that no longer exists",
+  /** E-13:AC-04: a path without a real place proves nothing, although the record spells it too. */
+  function refuseRemovedCheckout() {
+    const layout = createLayout();
+
+    const route = dedicatedRoute(layout);
+
+    const present = activationEvidence(route, layout.first, pid);
+
+    rmSync(layout.first, {
+      recursive: true,
+    });
+
+    const removed = activationEvidence(route, layout.first, pid);
+
+    expectEvidence(present, compiledEvidence(JSON.stringify(cleanDocument)));
+
+    expectRefusingRecord(removed);
+  },
+);
+
 /** The record has the name that earlier starts gave it. */
 function expectRecordName(observed: string, expected: string) {
   expect(observed).toBe(expected);
@@ -3019,67 +3086,44 @@ it(
   },
 );
 
-it(
-  "refuse one changed byte with every startup control optional",
-  /** The unchanged file passes with the same optional controls. */
-  function refuseChangedByte() {
-    const layout = createLayout();
-
-    const route = excusing(dedicatedRoute(layout), ...startupControls);
-
-    const { restriction } = route;
-
-    const unchanged = activationEvidence(route, layout.first, pid);
-
-    writeText(compiledPath(layout), `${JSON.stringify(cleanDocument)}\n`);
-
-    const changed = activationEvidence(route, layout.first, pid);
-
-    const admitted = decideRestriction(restriction, unchanged, "activation");
-
-    const blocked = decideRestriction(restriction, changed, "activation");
-
-    /** Describe the finding of one changed control, which does not repeat the mandatory key. */
-    function stageFinding(control: Control) {
-      return finding(restriction.stage, problem(control, "Differs"));
-    }
-
-    expectDecision(admitted, {
-      admitted: true,
-      digest: restrictionDigest(restriction),
-      gaps: [],
-      isolated: [],
-    });
-
-    expectDecision(blocked, {
-      admitted: false,
-      blockers: startupControls.map(stageFinding),
-    });
-  },
-);
-
 it.each<{
-  /** Name the loss of the approved bytes in the title. */
-  readonly loss: string;
+  /** Name the damage of the approved bytes in the title. */
+  readonly damage: string;
 
   /** Take the approved bytes away from the compiled file. */
-  readonly lose: (path: string) => void;
+  readonly apply: (path: string) => void;
+
+  /** Name the rule that each startup control then breaks. */
+  readonly rule: "Differs" | "Unprovable";
 }>([
   {
-    loss: "one byte that breaks the JSON",
-    /** Replace the closing brace with a space. */
-    lose: function breakObject(path) {
-      writeFileSync(path, JSON.stringify(cleanDocument).replace(/\}$/u, " "));
+    damage: "one added byte",
+    /** Add a line break, which leaves the decoded value as it was. */
+    apply: function addLineBreak(path) {
+      writeText(path, `${JSON.stringify(cleanDocument)}\n`);
     },
+    rule: "Differs",
   },
   {
-    loss: "a removed file",
-    lose: rmSync,
+    damage: "one byte that breaks the JSON",
+    /** Replace the closing brace with a space. */
+    apply: function breakObject(path) {
+      writeFileSync(path, JSON.stringify(cleanDocument).replace(/\}$/u, " "));
+    },
+    rule: "Unprovable",
+  },
+  {
+    damage: "a removed file",
+    apply: rmSync,
+    rule: "Unprovable",
   },
 ])(
-  "refuse $loss with every startup control optional",
-  /** Without the approved bytes, an unprovable control is as unapproved as a differing one. */
-  function refuseLostBytes({ lose }) {
+  "refuse $damage with every startup control optional",
+  /**
+   * The unchanged file passes with the same optional controls. Without the approved bytes, an
+   * unprovable control is as unapproved as a differing one.
+   */
+  function refuseDamagedBytes({ apply, rule }) {
     const layout = createLayout();
 
     const route = excusing(dedicatedRoute(layout), ...startupControls);
@@ -3088,17 +3132,17 @@ it.each<{
 
     const unchanged = activationEvidence(route, layout.first, pid);
 
-    lose(compiledPath(layout));
+    apply(compiledPath(layout));
 
-    const lost = activationEvidence(route, layout.first, pid);
+    const damaged = activationEvidence(route, layout.first, pid);
 
     const admitted = decideRestriction(restriction, unchanged, "activation");
 
-    const blocked = decideRestriction(restriction, lost, "activation");
+    const blocked = decideRestriction(restriction, damaged, "activation");
 
-    /** Describe the finding of one unprovable control. */
+    /** Describe the finding of one control, which does not repeat the mandatory key. */
     function stageFinding(control: Control) {
-      return finding(restriction.stage, problem(control, "Unprovable"));
+      return finding(restriction.stage, problem(control, rule));
     }
 
     expectDecision(admitted, {
@@ -3386,7 +3430,7 @@ it.each<{
     },
   },
 ])(
-  "refuse a checkout without a .git entry, not with a .git $entry",
+  "accept a .git $entry and refuse a checkout without one",
   /** A service would read a directory above such a checkout as part of its project. */
   function requireGitEntry({ create }) {
     const layout = createLayout();
@@ -3645,7 +3689,9 @@ it.each<{
 
     expectEvidence(after.filter(isFromService), lost);
 
-    expectDecision(decideRestriction(restriction, withoutRecord, "activation"), {
+    const judged = decideRestriction(restriction, withoutRecord, "activation");
+
+    expectDecision(judged, {
       admitted: false,
       blockers: expectedBlockers(),
     });

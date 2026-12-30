@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { delimiter, dirname, join } from "node:path";
@@ -16,7 +15,7 @@ import {
 } from "./opencode-dedicated.ts";
 import type { RestrictedRoute } from "./opencode-settings.ts";
 import type { Options } from "./opencode.ts";
-import { compiledPath } from "./route-fixture.ts";
+import { compiledFileDigest, compiledPath } from "./route-fixture.ts";
 import {
   complete,
   serviceOptions,
@@ -86,6 +85,9 @@ export type RestrictedService = Installation & {
    * A child session takes none of them: it writes `child.txt` and answers.
    */
   script: (...calls: ModelCall[]) => void;
+
+  /** Let the model make all of these calls at once in one next step, so that they wait together. */
+  scriptTogether: (...calls: ModelCall[]) => void;
 
   /** Keep the next model reply open. */
   hold: () => void;
@@ -483,14 +485,14 @@ async function withDedicatedService(
 
   /** Keep the scope of the service open for as long as the test needs it. */
   function holdService(service: DedicatedService) {
-    /** Wait for the first end. The failure of the test is reported after the release. */
-    async function firstEnd() {
+    /** Run the test until it or the fixture ends. Its failure is reported after the release. */
+    async function runUntilTestOrFixtureEnds() {
       running = test(service);
 
       await Promise.race([Promise.allSettled([running]), fixtureEnd]);
     }
 
-    return Effect.promise(firstEnd);
+    return Effect.promise(runUntilTestOrFixtureEnds);
   }
 
   const serviceRun = Effect.flatMap(startDedicatedService(plan), holdService);
@@ -512,9 +514,7 @@ function scenarioService({ shared, inherit }: Variation) {
     /** Nothing has started. */
     | undefined;
 
-  const ending = new AbortController();
-
-  const fixtureEnd = once(ending.signal, "abort");
+  const { promise: fixtureEnd, resolve: endFixture } = Promise.withResolvers<void>();
 
   /** Start the shared service in the first checkout, or the stand-in of a dedicated one. */
   function start(directory: string, env: NodeJS.ProcessEnv) {
@@ -530,7 +530,7 @@ function scenarioService({ shared, inherit }: Variation) {
 
   /** Signal the dedicated service to end, then stop the supervised process. */
   function stop(child: ChildProcessWithoutNullStreams, closed: Promise<void>) {
-    ending.abort();
+    endFixture();
 
     return stdioService.stop(child, closed);
   }
@@ -633,7 +633,7 @@ function approvedRoute(
       stage: "STAGE-build",
       optional: [],
     },
-    settingsDigest: sha256(readFileSync(compiledPath(place))),
+    settingsDigest: compiledFileDigest(place),
     agent: "reviewer",
     tools: ["read"],
     skills: [],
@@ -677,7 +677,7 @@ type Attachment = Connection & {
 };
 
 /** Identify a dedicated service by its process, because its places follow from the installation. */
-function dedicatedService({ settings, data, home }: Installation, pid: number) {
+function serviceIdentity({ settings, data, home }: Installation, pid: number) {
   return {
     pid,
     settings,
@@ -694,7 +694,7 @@ function dedicatedService({ settings, data, home }: Installation, pid: number) {
 export function attachedService({ baseUrl, directory, headers, pid }: Attachment) {
   const place = installationAround(directory);
 
-  const service = pid === undefined ? undefined : dedicatedService(place, pid);
+  const service = pid === undefined ? undefined : serviceIdentity(place, pid);
 
   /** List what has started in this installation. */
   function started() {
@@ -709,24 +709,34 @@ export function attachedService({ baseUrl, directory, headers, pid }: Attachment
   };
 }
 
-/** Give each call its own ID, because one session can make several calls. */
-function callReply(call: ModelCall, id: string) {
-  const { delta, finish } = toolReply(call);
+/** Hold the calls that the model makes at once. */
+type ModelStep = readonly ModelCall[];
 
-  /** Replace the ID that every built reply shares. */
-  function identify(toolCall: (typeof delta.tool_calls)[number]) {
-    return {
-      ...toolCall,
-      id,
-    };
+/**
+ * Make every call of one step. Each call gets its own ID, because one session can make several
+ * calls.
+ */
+function stepReply(step: ModelStep, id: string) {
+  /** Describe one call with its place in the step. */
+  function describeCall(call: ModelCall, index: number) {
+    /** Replace the place and the ID that every built reply shares. */
+    function identify(toolCall: ReturnType<typeof toolReply>["delta"]["tool_calls"][number]) {
+      return {
+        ...toolCall,
+        index,
+        id: `${id}_${index}`,
+      };
+    }
+
+    return toolReply(call).delta.tool_calls.map(identify);
   }
 
   return {
     delta: {
-      ...delta,
-      tool_calls: delta.tool_calls.map(identify),
+      role: "assistant",
+      tool_calls: step.flatMap(describeCall),
     },
-    finish,
+    finish: "tool_calls",
   };
 }
 
@@ -747,14 +757,14 @@ function childReply(input: string) {
     }),
   };
 
-  return callReply(call, "call_child");
+  return stepReply([call], "call_child");
 }
 
 /** Answer each model request as the test planned and keep its body. */
 function scriptedModel() {
   const inputs: string[] = [];
 
-  const planned: ModelCall[] = [];
+  const planned: ModelStep[] = [];
 
   let holding = false;
 
@@ -764,20 +774,27 @@ function scriptedModel() {
     /** No reply waits. */
     | undefined;
 
-  /** Plan one call for each next step. */
-  function script(...calls: ModelCall[]) {
-    planned.push(...calls);
+  /** Plan one step with all of these calls. */
+  function scriptTogether(...calls: ModelCall[]) {
+    planned.push(calls);
   }
 
-  /** Make the next planned call, or finish the turn with text. */
+  /** Plan one call for each next step. */
+  function script(...calls: ModelCall[]) {
+    for (const call of calls) {
+      scriptTogether(call);
+    }
+  }
+
+  /** Make the calls of the next planned step, or finish the turn with text. */
   function nextReply(input: string) {
     if (input.includes(childPrompt)) {
       return childReply(input);
     }
 
-    const call = planned.shift();
+    const step = planned.shift();
 
-    return call ? callReply(call, `call_${inputs.length}`) : textReply();
+    return step ? stepReply(step, `call_${inputs.length}`) : textReply();
   }
 
   /** Read one request and answer it, unless the test holds this reply. */
@@ -827,6 +844,7 @@ function scriptedModel() {
   return {
     respond,
     script,
+    scriptTogether,
     hold,
     release,
     modelInputs,

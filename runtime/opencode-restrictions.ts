@@ -436,7 +436,11 @@ function agentProblems(route: RestrictedRoute, { agent, session }: Observed) {
   ];
 }
 
-/** Name the variant that a model runs with. */
+/**
+ * Name the variant that a model runs with.
+ * @param model Model as the route, the agent or the session names it.
+ * @returns Its variant, or `default` for a model that names none.
+ */
 function variantOf({ variant = "default" }: Model) {
   return variant;
 }
@@ -713,16 +717,31 @@ function isHarmlessOrigin(route: RestrictedRoute, { kind, source }: PartOrigin) 
 }
 
 /**
- * Locate a loaded instruction in the checkout. The service can name it by an absolute path.
+ * Locate a loaded instruction in the checkout. The service can name it by an absolute path and
+ * through links, but only the real file tells which instruction it is.
  * @param directory Absolute path of the checkout.
  * @param part Context part of the instruction, whose title is its path.
- * @returns The path relative to the checkout. It starts with `..` for a file outside of it.
+ * @returns The path relative to the checkout after every link is resolved. A file that is gone keeps
+ * its spelled path. The result starts with `..` for a file outside of the checkout.
  */
 function instructionPath(directory: string, { title }: ContextPart) {
-  return relative(directory, resolve(directory, title));
+  const spelled = resolve(directory, title);
+
+  const place = realPath(spelled);
+
+  if (place === undefined) {
+    return relative(directory, spelled);
+  }
+
+  return relative(realPath(directory) ?? directory, place);
 }
 
-/** Judge an instruction file by its text, and any other part by its origin. */
+/** Identify the text of a part. An absent one gets no digest, so it never equals an approved one. */
+function textDigest({ text }: ContextPart) {
+  return text === undefined ? "" : sha256(text);
+}
+
+/** Judge an instruction file by its place and text, and any other part by its origin. */
 function partRules(route: RestrictedRoute, directory: string, parts: readonly ContextPart[]) {
   const approved = approvedInstructions(route);
 
@@ -732,10 +751,7 @@ function partRules(route: RestrictedRoute, directory: string, parts: readonly Co
       return brokenRule(!isHarmlessOrigin(route, part.ref), "Unprovable");
     }
 
-    // An absent text gets no digest, so it never equals an approved one.
-    const digest = part.text === undefined ? "" : sha256(part.text);
-
-    return approvalRules(approved, instructionPath(directory, part), digest);
+    return approvalRules(approved, instructionPath(directory, part), textDigest(part));
   }
 
   return parts.flatMap(judgePart);
@@ -750,20 +766,38 @@ function copyRules(copies: number): Rule[] {
   return brokenRule(copies > 1, "Differs");
 }
 
-/** Require each counted instruction exactly once, either loaded or in the submission. */
+/**
+ * Require each counted instruction exactly once, either loaded or in the submission.
+ * @param route Approved route with the digest of each instruction.
+ * @param directory Absolute path of the checkout.
+ * @param parts Parts of the live context.
+ * @param supplied Number of copies in the submission by the path of the instruction.
+ * @returns For each instruction the broken rule, or nothing. A loaded copy with another text than
+ * the approved one gives `Differs`, whatever the number of copies.
+ */
 function supplyRules(
+  route: RestrictedRoute,
   directory: string,
   parts: readonly ContextPart[],
   supplied: ReadonlyMap<string, number>,
 ) {
-  /** Require one copy of one instruction. */
-  function judgeSupply([path, copies]: readonly [string, number]) {
+  const approved = approvedInstructions(route);
+
+  /** Require one copy of one instruction, with the approved text. */
+  function judgeSupply([path, copies]: readonly [string, number]): Rule[] {
     /** The service has loaded this file, whatever text it holds. */
     function isLoadedFile(part: ContextPart) {
       return isInstructionFile(part.ref) && instructionPath(directory, part) === path;
     }
 
-    return copyRules(copies + parts.filter(isLoadedFile).length);
+    /** The model gets other rules than the approved ones under the name of this file. */
+    function hasOtherText(part: ContextPart) {
+      return textDigest(part) !== approved.get(path);
+    }
+
+    const loaded = parts.filter(isLoadedFile);
+
+    return loaded.some(hasOtherText) ? ["Differs"] : copyRules(copies + loaded.length);
   }
 
   return [...supplied].flatMap(judgeSupply);
@@ -789,12 +823,12 @@ function instructionProblems(
 
   const { parts } = context;
 
-  const miscounted = explain("instructions", "context", supplyRules(directory, parts, supplied));
+  const supplyProblems = supplyRules(route, directory, parts, supplied);
 
   return [
     ...explain("instructions", "context", partRules(route, directory, parts)),
-    // The route promises these instructions to the model, so no option covers a wrong count.
-    ...mandatoryItems(miscounted),
+    // The route promises these instructions to the model, so no option covers a wrong count or text.
+    ...mandatoryItems(explain("instructions", "context", supplyProblems)),
   ];
 }
 
@@ -826,8 +860,9 @@ function problemsOf(control: Control, problems: readonly ControlEvidence[]) {
 }
 
 /**
- * Judge every control of the stage from the answers of the service. Pure: paths are compared as
- * given, so the caller supplies real paths.
+ * Judge every control of the stage from the answers of the service. Reads the file system only to
+ * resolve the links to a loaded instruction. Every other path is compared as given, so the caller
+ * supplies real paths.
  * @param route Approved route.
  * @param model Approved model.
  * @param directory Checkout that the service opened.

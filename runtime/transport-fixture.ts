@@ -30,8 +30,35 @@ export function interceptedOptions(options: Options, handle: Interception): Opti
   };
 }
 
+/** Grant every action, so that access refuses nothing. */
+function allowEverything() {
+  return true;
+}
+
 /**
- * Build a handler that rewrites the JSON of some replies and leaves every other reply untouched.
+ * Describe a service that no test reaches, for a case that only builds an adapter.
+ * @param send Transport of the adapter. A test can count its calls to prove that none was made.
+ * @returns Options with full access to the workspace `left` and without a restricted route.
+ */
+export function offlineOptions(send: typeof fetch): Options {
+  return {
+    baseUrl: "http://127.0.0.1:4096",
+    headers: {},
+    directory: "/checkout",
+    workspace: "left",
+    model: {
+      id: "fixture",
+      providerID: "probe",
+    },
+    allow: allowEverything,
+    fetch: send,
+  };
+}
+
+/**
+ * Build a handler that rewrites the JSON of some replies and leaves every other reply untouched. A
+ * rewritten reply loses its status and headers and becomes a plain success, so rewrite only those
+ * that succeed.
  * @param matches Accepts a request whose reply is rewritten. It can keep state between requests.
  * @param revive Replaces each value of the reply, like the second argument of `JSON.parse`.
  * @returns A handler for `interceptedOptions`.

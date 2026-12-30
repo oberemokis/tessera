@@ -62,6 +62,11 @@ it.each<{
     payload: `${rules}${rules}`,
     count: 2,
   },
+  {
+    form: "the escaped text twice",
+    payload: JSON.stringify([rules, rules]),
+    count: 2,
+  },
 ])(
   "count $count for a payload with $form",
   /** Each copy counts, whether the payload holds it as it is or inside a JSON string. */
@@ -126,87 +131,69 @@ it(
   },
 );
 
-it(
-  "give a count above one for a file that differs from its approval",
-  /** Neither a copy of the present text nor the lack of one can pass for a changed file. */
-  function refuseChangedFile() {
-    const changedRules = '# Rules\nSkip the "given" order.\n';
+/** Hold the approved rules with another order, under the same quotes and line breaks. */
+const changedRules = '# Rules\nSkip the "given" order.\n';
 
-    const approved = {
-      "AGENTS.md": rules,
-    };
+/** Create a checkout whose instructions at the root have another text. */
+function changedCheckout() {
+  return checkoutWith({
+    "AGENTS.md": changedRules,
+  });
+}
 
-    const route = approving(approved);
+/** Create a checkout without instructions. */
+function bareCheckout() {
+  return checkoutWith({});
+}
 
-    const changed = checkoutWith({
-      "AGENTS.md": changedRules,
-    });
+/** Create a checkout whose instructions are a link to a file elsewhere with the approved text. */
+function linkedCheckout() {
+  const elsewhere = checkoutWith({
+    "AGENTS.md": rules,
+  });
 
-    const unchanged = checkoutWith(approved);
+  const linked = checkoutWith({});
 
-    const copied = suppliedCounts(route, changed, changedRules);
+  symlinkSync(join(elsewhere, "AGENTS.md"), join(linked, "AGENTS.md"));
 
-    const omitted = suppliedCounts(route, changed, "Check the tests.");
+  return linked;
+}
 
-    const accepted = suppliedCounts(route, unchanged, rules);
-
-    expectRefusedCount(copied);
-
-    expectRefusedCount(omitted);
-
-    expectCount(accepted, 1);
+it.each([
+  {
+    problem: "a file that differs from its approval",
+    createRefused: changedCheckout,
+    copy: changedRules,
   },
-);
-
-it(
-  "give a count above one for an approved file that the checkout does not have",
-  /** A copy of the approved text cannot stand for the missing file, and neither can none. */
-  function refuseMissingFile() {
+  {
+    problem: "an approved file that the checkout does not have",
+    createRefused: bareCheckout,
+    copy: rules,
+  },
+  {
+    problem: "a link to a file in another place",
+    createRefused: linkedCheckout,
+    copy: rules,
+  },
+])(
+  "give a count above one for $problem",
+  /** Neither a copy of the text nor the lack of one can pass for the approved file. */
+  function refuseOtherFile({ createRefused, copy }) {
     const approved = {
       "AGENTS.md": rules,
     };
 
     const route = approving(approved);
 
-    const bare = checkoutWith({});
+    const other = createRefused();
 
     const whole = checkoutWith(approved);
 
-    const copied = suppliedCounts(route, bare, rules);
+    const copied = suppliedCounts(route, other, copy);
 
-    const omitted = suppliedCounts(route, bare, "Check the tests.");
+    const omitted = suppliedCounts(route, other, "Check the tests.");
 
     const accepted = suppliedCounts(route, whole, rules);
-
-    expectRefusedCount(copied);
-
-    expectRefusedCount(omitted);
-
-    expectCount(accepted, 1);
-  },
-);
-
-it(
-  "give a count above one for a link to a file in another place",
-  /** The linked text has the approved digest, and it still is not the file of the checkout. */
-  function refuseLinkedFile() {
-    const files = {
-      "AGENTS.md": rules,
-    };
-
-    const route = approving(files);
-
-    const elsewhere = checkoutWith(files);
-
-    const linked = checkoutWith({});
-
-    symlinkSync(join(elsewhere, "AGENTS.md"), join(linked, "AGENTS.md"));
-
-    const copied = suppliedCounts(route, linked, rules);
-
-    const omitted = suppliedCounts(route, linked, "Check the tests.");
-
-    const accepted = suppliedCounts(route, elsewhere, rules);
 
     expectRefusedCount(copied);
 

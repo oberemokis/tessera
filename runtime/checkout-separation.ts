@@ -1,4 +1,5 @@
-import { posix, win32 } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
+import { dirname, posix, win32 } from "node:path";
 import { comparedName, directoriesAbove, realPath, variableValues } from "./opencode-settings.ts";
 
 /**
@@ -11,15 +12,65 @@ function pathSteps(path: string) {
 }
 
 /**
- * Tell whether a path can lead into a directory. Both its spelling and the place that its links
- * lead to count, because whoever works in the directory can point a link there elsewhere. An
- * unresolved path cannot disprove anything.
+ * Spell a path as this system reads it, without a repeated separator or one at the end. A look at a
+ * path with a separator at its end would follow a link instead of finding it.
+ * @param path Absolute path, or a path that starts in the holder.
+ * @param holder Absolute directory.
+ * @returns The absolute path. Its links stay unresolved.
+ */
+function absoluteWay(path: string, holder: string) {
+  // Windows drops `..` together with the name before it, and a target can lack the drive.
+  if (process.platform === "win32") {
+    return win32.resolve(holder, path);
+  }
+
+  const whole = posix.isAbsolute(path) ? path : `${holder}/${path}`;
+
+  // Here `..` leaves the place that the name before it leads to, so only empty names may go.
+  return `/${whole.split("/").filter(Boolean).join("/")}`;
+}
+
+/** The entry itself is a link. An unreadable entry throws. */
+function isLink(path: string) {
+  return lstatSync(path).isSymbolicLink();
+}
+
+/**
+ * Replace the first link on a path, seen from the root, with the path that it names.
+ * @param path Absolute path, which can lead through links.
+ * @returns The path behind that link, or undefined when no link is on the way.
+ * @throws The error of the file system, which can name the path, when an entry cannot be read.
+ */
+function followFirstLink(path: string):
+  /** The path behind the link, which can lead through further ones. */
+  | string
+  /** The path has no link. */
+  | undefined {
+  const way = absoluteWay(path, dirname(path));
+
+  const link = pathSteps(way).reverse().find(isLink);
+
+  if (link === undefined) {
+    return undefined;
+  }
+
+  const rest = way.slice(link.length);
+
+  return absoluteWay(`${readlinkSync(link)}${rest}`, dirname(link));
+}
+
+/**
+ * Tell whether a path can lead into a directory. Every place on the way counts, not only the last
+ * one, because whoever works in the directory can point a link there elsewhere. An unresolved path
+ * cannot disprove anything.
  * @param path Absolute path to judge, which can lead through links.
  * @param directory Absolute directory that it must not lead into.
- * @returns True if the path is spelled through the directory, if it leads to the directory or below
- * it, or if one of the two cannot be resolved.
+ * @returns True if the path or the path that any link on the way names is spelled through the
+ * directory, if it leads to the directory or below it, or if an entry on the way or one of the two
+ * cannot be resolved.
  */
 export function mayLieWithin(path: string, directory: string): boolean {
+  // A loop of links has no real path, so the walk below always ends.
   const place = realPath(path);
 
   const root = realPath(directory);
@@ -28,15 +79,34 @@ export function mayLieWithin(path: string, directory: string): boolean {
     return true;
   }
 
+  if (root === undefined) {
+    return true;
+  }
+
   /** The step is the directory, however it is spelled. */
   function isDirectory(step: string) {
     return realPath(step) === root;
   }
 
-  return root === undefined || [...pathSteps(path), ...pathSteps(place)].some(isDirectory);
+  if ([...pathSteps(path), ...pathSteps(place)].some(isDirectory)) {
+    return true;
+  }
+
+  try {
+    const next = followFirstLink(path);
+
+    return next !== undefined && mayLieWithin(next, directory);
+  } catch {
+    // The error can name the path, so only the fact of the failure leaves this function.
+    return true;
+  }
 }
 
-/** Choose the path rules of a platform, which can differ from those of this process. */
+/**
+ * Choose the path rules of a platform, which can differ from those of this process.
+ * @param platform Platform whose paths are judged.
+ * @returns The rules of Windows for `win32`, and those of Unix for any other platform.
+ */
 function pathRules(platform: NodeJS.Platform) {
   return platform === "win32" ? win32 : posix;
 }

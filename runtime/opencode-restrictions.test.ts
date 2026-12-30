@@ -23,7 +23,7 @@ import {
   restrictionDigest,
   type ControlEvidence,
 } from "./restrictions.ts";
-import { compiledPath, excusing } from "./route-fixture.ts";
+import { checkoutWith, compiledPath, excusing, startupControls } from "./route-fixture.ts";
 
 /** One part of the context that a session loads. */
 type ContextPart = NonNullable<Observed["context"]>["parts"][number];
@@ -263,9 +263,13 @@ function withServer(name: string, status: string): Observed {
   });
 }
 
-/** Judge an observation the way a submission does. */
-function judge(observed: Observed, route: RestrictedRoute = approvedRoute()) {
-  const evidence = effectiveEvidence(route, approvedModel, checkout, observed);
+/** Judge an observation the way a submission does, in the synthetic checkout or in a given one. */
+function judge(
+  observed: Observed,
+  route: RestrictedRoute = approvedRoute(),
+  directory: string = checkout,
+) {
+  const evidence = effectiveEvidence(route, approvedModel, directory, observed);
 
   return decideRestriction(route.restriction, evidence, "submission");
 }
@@ -1369,14 +1373,14 @@ it(
   "miss the skill tool of approved skills",
   /** A route with the tool or without skills passes. */
   function requireSkillTool() {
-    const toolless = approvedRoute(["read"]);
+    const withoutSkillTool = approvedRoute(["read"]);
 
     const skillless: RestrictedRoute = {
-      ...toolless,
+      ...withoutSkillTool,
       skills: [],
     };
 
-    const refused = judge(compatible(toolless), toolless);
+    const refused = judge(compatible(withoutSkillTool), withoutSkillTool);
 
     expectDecision(refused, refusal(finding("skills", "Missing", "context")));
 
@@ -1576,6 +1580,81 @@ it.each<{
   },
 );
 
+/** Report one startup control when nothing tells the compiled entries from foreign ones. */
+function unnamedGaps(control: Control) {
+  return [
+    finding(control, "Missing", "settings"),
+    // The compiled directory and its document each count as a personal entry then.
+    finding(control, "Unapproved", "personal"),
+    finding(control, "Unapproved", "personal"),
+  ];
+}
+
+/** Report one startup control when no settings entry is loaded at all. */
+function missingGaps(control: Control) {
+  return [finding(control, "Missing", "settings")];
+}
+
+it.each<{
+  /** Name the state of the loaded document in the title. */
+  readonly state: string;
+
+  /** Supply the observation with that document. */
+  readonly observed: Observed;
+
+  /** Describe the gaps of one startup control without a service. */
+  readonly gapsOf: (control: Control) => ReturnType<typeof finding>[];
+
+  /** Name the rule that the same observation breaks with a service. */
+  readonly rule: ControlEvidence["rule"];
+}>([
+  {
+    state: "differs",
+    observed: loadedBeside({
+      ...detailedDocument(),
+      snapshots: false,
+    }),
+    gapsOf: unnamedGaps,
+    rule: "Differs",
+  },
+  {
+    state: "is missing",
+    observed: observedWith({
+      config: [],
+    }),
+    gapsOf: missingGaps,
+    rule: "Missing",
+  },
+])(
+  "keep a compiled document that $state excusable without a service",
+  /** E-13:AC-07: only a route that names a service promises what that service loaded. */
+  function excuseUnnamedDocument({ observed, gapsOf, rule }) {
+    // Without a document nothing proves the compaction, so its control is excused too.
+    const named = excusing(approvedRoute(), ...startupControls, "compaction");
+
+    const { service: _service, ...unnamed } = named;
+
+    const admitted = judge(observed, unnamed);
+
+    const refused = judge(observed, named);
+
+    expectDecision(admitted, {
+      ...admission(unnamed),
+      gaps: [...startupControls.flatMap(gapsOf), finding("compaction", "Missing", "settings")],
+    });
+
+    expectDecision(
+      refused,
+      refusal(
+        finding("plugins", rule, "settings"),
+        finding("mcp", rule, "settings"),
+        finding("hooks", rule, "settings"),
+        finding("warming", rule, "settings"),
+      ),
+    );
+  },
+);
+
 /** Count the copies of the root instruction in one observation. */
 type Copies = {
   /** Count the copies that the service loads, which is none, one or two. */
@@ -1749,6 +1828,114 @@ it.each(wrongCopies)(
     expectDecision(refused, refusal(finding("instructions", rule, "context")));
 
     expectDecision(accepted, admission(route));
+  },
+);
+
+/** Approve the usual review, which can run without its instruction rules. */
+function lenientRoute() {
+  return excusing(approvedRoute(), "instructions");
+}
+
+/** Judge one loaded copy of the root instruction beside this many supplied ones. */
+function judgeLoadedRoot(part: ContextPart, supplied: number, directory: string = checkout) {
+  const route = lenientRoute();
+
+  const observed = observedWith({
+    context: liveContext(route.tools, [part]),
+    supplied: new Map([["AGENTS.md", supplied]]),
+  });
+
+  return judge(observed, route, directory);
+}
+
+/** Report the root instruction as a part that holds no text. */
+function textlessPart(): ContextPart {
+  const { text: _text, ...part } = instructionPart();
+
+  return part;
+}
+
+it.each([
+  {
+    state: "an old text",
+    part: {
+      ...instructionPart(),
+      text: "Read the old rules.",
+    },
+  },
+  {
+    state: "no text",
+    part: textlessPart(),
+  },
+])(
+  "refuse optional root instructions loaded with $state",
+  /** E-13:AC-02: the manifest names the approved text, so another loaded one is never excused. */
+  function refuseStaleCopy({ part }) {
+    const refused = judgeLoadedRoot(part, 0);
+
+    const accepted = judgeLoadedRoot(instructionPart(), 0);
+
+    expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
+
+    expectDecision(accepted, admission(lenientRoute()));
+  },
+);
+
+/** Create a checkout with these files and give its real path, as a service opens one. */
+function realCheckoutWith(files: Readonly<Record<string, string>>) {
+  return realpathSync(checkoutWith(files));
+}
+
+it(
+  "refuse a supplied copy of root instructions loaded through a link from outside",
+  /** E-13:AC-02: the real file counts, so the same part passes only without a supplied copy. */
+  function refuseLinkedCopy() {
+    const directory = realCheckoutWith({
+      "AGENTS.md": instructionText,
+    });
+
+    const link = join(realCheckoutWith({}), "link");
+
+    symlinkSync(directory, link, "junction");
+
+    const part = {
+      ...instructionPart(),
+      title: join(link, "AGENTS.md"),
+    };
+
+    const refused = judgeLoadedRoot(part, 1, directory);
+
+    const accepted = judgeLoadedRoot(part, 0, directory);
+
+    expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
+
+    expectDecision(accepted, admission(lenientRoute()));
+  },
+);
+
+it(
+  "miss root instructions that are a link to a file outside of the checkout",
+  /** E-13:AC-02: the loaded file is another one, although its text equals the approved one. */
+  function missReplacedRoot() {
+    const regular = realCheckoutWith({
+      "AGENTS.md": instructionText,
+    });
+
+    const elsewhere = realCheckoutWith({
+      "rules.md": instructionText,
+    });
+
+    const linked = realCheckoutWith({});
+
+    symlinkSync(join(elsewhere, "rules.md"), join(linked, "AGENTS.md"));
+
+    const refused = judgeLoadedRoot(instructionPart(), 0, linked);
+
+    const accepted = judgeLoadedRoot(instructionPart(), 0, regular);
+
+    expectDecision(refused, refusal(finding("instructions", "Missing", "context")));
+
+    expectDecision(accepted, admission(lenientRoute()));
   },
 );
 
@@ -2435,7 +2622,10 @@ const answeredCalls = [
   },
 ];
 
-/** A finished history passes if it holds no forbidden call and Tessera answered its reads. */
+/**
+ * A finished history passes if it holds no forbidden call. The judgement takes the call
+ * `call_synthetic`, which the helpers above build, as one that Tessera answered.
+ */
 function hasPermittedHistory(
   route: RestrictedRoute,
   directory: string,

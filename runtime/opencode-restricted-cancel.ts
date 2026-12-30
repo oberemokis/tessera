@@ -156,7 +156,7 @@ export function restrictedCancellation(stage: StageGates, host: Host) {
   });
 
   /** Observe the work on the process of the first look, or let the saved record decide. */
-  function observedEnd(work: Work, firstProcess: number) {
+  function observeOnFirstProcess(work: Work, firstProcess: number) {
     /** Judge the service that answers the second look. */
     function admitSecondLook(info: unknown) {
       return admitReading(info, firstProcess);
@@ -187,7 +187,7 @@ export function restrictedCancellation(stage: StageGates, host: Host) {
       return yield* recallEnd(work.target, uncertain);
     }
 
-    return yield* observedEnd(work, firstProcess);
+    return yield* observeOnFirstProcess(work, firstProcess);
   });
 
   return {

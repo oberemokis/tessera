@@ -34,10 +34,10 @@ import { restrictedCancellation } from "./opencode-restricted-cancel.ts";
 import {
   restrictedStage,
   routeRestriction,
-  variantField,
+  withVariant,
   type Gaps,
 } from "./opencode-restricted-session.ts";
-import { routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
+import { realPath, routeDigest, type RestrictedRoute } from "./opencode-settings.ts";
 import { stopWork } from "./opencode-stop.ts";
 import { bindUsageReport, sessionUsage, UsageReport } from "./opencode-usage.ts";
 import {
@@ -102,7 +102,8 @@ export type Options = {
    * Receive what a passed gate of the restricted route did not prove, because the restriction
    * excuses it. These judgements call it, also with an empty list: the one before a call opens the
    * project, the one of the process after the claim, and each one of the whole session. The claim
-   * itself, a repeated judgement during a creation and a cancellation do not.
+   * itself, a repeated judgement of the process during a creation or an observation, and a
+   * cancellation do not.
    *
    * The receiver is synchronous, so nobody waits for a promise that it returns. A call ends with an
    * unknown outcome if the receiver throws, or if there is a gap and no receiver. Without a route
@@ -419,12 +420,7 @@ function sessionRestrictions(restriction?: Restriction, children?: ChildLimits) 
  * the model without it, because the profile of the route already covers the variant.
  */
 function sessionModel(model: Options["model"], restriction?: Restriction) {
-  return restriction
-    ? {
-        ...model,
-        ...variantField(restriction),
-      }
-    : model;
+  return restriction ? withVariant(model, restriction) : model;
 }
 
 /** The project has no saved grant. An unreadable reply does not prove that. */
@@ -580,14 +576,28 @@ function isSavedSession(
 }
 
 /**
+ * Tell whether two paths lead to the same existing place.
+ * @param first Absolute path, which can lead through links.
+ * @param second Path to compare with it.
+ * @returns False also when either path cannot be resolved, because then nothing proves the place.
+ */
+function isSamePlace(first: string, second: string) {
+  const place = realPath(first);
+
+  return place !== undefined && place === realPath(second);
+}
+
+/**
  * Common service, project and operation fences for dedicated OpenCode sessions. Only the checked
- * copy of the limits allows child sessions. The key in the options alone does not.
+ * copy of the limits allows child sessions, and only the copied route requires that the project is
+ * the checkout. The keys in the options alone do neither.
  */
 export function assignment(
   options: Options,
   sql: SqlClient.SqlClient,
   restriction?: Restriction,
   children?: ChildLimits,
+  route?: RestrictedRoute,
 ) {
   const { baseUrl, headers, directory, workspace, model, allow } = options;
 
@@ -697,6 +707,14 @@ export function assignment(
     return bind(target, baseUrl, directory, model, research);
   }
 
+  /**
+   * The project of a restricted stage is not its checkout. A `core.worktree` in `.git/config` moves
+   * the project of OpenCode 2.5.1 to another directory, while the location still names the checkout.
+   */
+  function isForeignProject(projectDirectory: string) {
+    return route !== undefined && !isSamePlace(directory, projectDirectory);
+  }
+
   /** Verify access, the service and the project, then describe them with the target's store. */
   const check = Effect.fn(function* (
     target: Target,
@@ -736,6 +754,10 @@ export function assignment(
         }
 
         if (hasInvalidProjectLocation()) {
+          throw uncertain;
+        }
+
+        if (isForeignProject(location.project.directory)) {
           throw uncertain;
         }
 
@@ -1398,7 +1420,7 @@ function adapter(
   permit: SubmissionGuard,
   { restricted: route, children }: Approval,
 ) {
-  const assigned = assignment(options, sql, route && routeRestriction(route), children);
+  const assigned = assignment(options, sql, route && routeRestriction(route), children, route);
 
   requireLocalService(options.baseUrl, route);
 
@@ -2091,9 +2113,10 @@ function identifyOffering({ decisions }: Offering): readonly string[] {
 
 /**
  * Bind one assignment to OpenCode 2.5.1. The guard runs inside the submission transaction.
- * For a restricted stage it throws when the service is not on a loopback address or when this
- * process would reach it through a proxy. It throws for limits for children that bound nothing or
- * stand beside a restricted route.
+ * For a restricted stage it throws when the service is not on a loopback address. It also throws
+ * when this process has a proxy and no exception covers the service, even where the runtime would
+ * not use that proxy. It throws for limits for children that bound nothing or stand beside a
+ * restricted route.
  */
 export function openCode(options: Options, permit: SubmissionGuard = Effect.succeed(true)) {
   const approval = copyApproval(options);
@@ -2157,8 +2180,9 @@ function placeIdentity(place?: Place) {
 /**
  * Register OpenCode 2.5.1 as an agent executor without contacting the service.
  * It throws when the service URL is not a bare origin. For a restricted stage it also throws when
- * the service is not on a loopback address or when this process would reach it through a proxy. It
- * throws for limits for children that bound nothing or stand beside a restricted route.
+ * the service is not on a loopback address, and when this process has a proxy and no exception
+ * covers the service, even where the runtime would not use that proxy. It throws for limits for
+ * children that bound nothing or stand beside a restricted route.
  * Registration fixes the URL, the model, the approved route, the limits for children and the offer
  * of pending decisions. Each binding takes the current headers, transport, access rule and receiver
  * of gaps. None of these is part of the identity.

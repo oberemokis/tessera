@@ -812,38 +812,44 @@ the start.
 2. Call [startDedicatedService](opencode-dedicated.ts). Every path in its plan is
    absolute, and every directory exists. The working directory, `settings`, `data`
    and `home` lie outside of the checkout, and the working directory also lies
-   outside of `data`. `home` is not the home of the current user, also not through
-   a link. A plan that breaks these rules, or whose compiled settings cannot be
-   read, fails as `Unavailable` before the program runs. No other service may use
-   the data directory.
+   outside of `data`. `home` is neither the home that the environment of Tessera
+   names nor that of the account, also not through a link. A plan that breaks these
+   rules, or whose compiled settings cannot be read, fails as `Unavailable` before
+   the program runs. No other service may use the data directory.
 3. Give the adapter the returned `baseUrl` and `headers`. Put the returned
    `service` into the route, with the SHA-256 digest of the compiled
    `opencode.jsonc` and the same `variables` as in the plan. If the stage uses a
    variant of the model, name it as `variant`.
 
 The program must lie outside of the checkout too. The service gets only those
-entries of `PATH` that are absolute and lie outside of the checkout. An entry that
-is spelled through the checkout or leads into it falls away. A link elsewhere that
-leads out again through a link in the checkout is not recognized. If a given `PATH`
-has no entry left, the start fails as `Unavailable`.
+entries of `PATH` that are absolute and lie outside of the checkout. A path that
+leads through the checkout by any link does not count as outside, even if it leads
+out again. The start refuses such a path in the plan, and such an entry of `PATH`
+falls away. If a given `PATH` has no entry left, the start fails as `Unavailable`.
 
 On Windows the plan must also give `PATH`, `COMSPEC`, `SYSTEMROOT` and `WINDIR`,
 because the parent process would add its own value for a missing one. The last three
 must be absolute and lie outside of the checkout. Otherwise the start fails as
 `Unavailable`. `HOMEDRIVE` and `HOMEPATH` name the private home of the service there.
+Tessera also sets `NoDefaultCurrentDirectoryInExePath` on Windows, so that an MCP
+server that is named without a path is not taken from the checkout.
 
 Temporary files of the service go to `tmp` in the data directory. The start creates
-this directory with access for the current user only and fails as `Unavailable` if it
-cannot, or if the path may lead into the checkout. Tessera never empties the
-directory, so remove old files yourself while no service uses it.
+this directory and fails as `Unavailable` if it cannot, or if the path may lead into
+the checkout. On macOS and Linux only the current user has access to it. On Windows
+it inherits the access of its parent directory. Tessera never empties the directory,
+so remove old files yourself while no service uses it.
 
 The service gets a free port on `127.0.0.1` and a new password. The start is
 recorded in `tessera-service.json` in the data directory: the process ID, the
-settings directory, the data directory, the home, the digest of the compiled
-settings and the names of the variables. If the settings change during the start,
-it fails as `UnknownOutcome` and writes no record. A failed start ends its program
-at once. The end of the scope closes the input of the service and kills it after
-3 seconds if it still runs.
+checkout, the settings directory, the data directory, the home, the digest of the
+compiled settings and the names of the variables. If the settings change during the
+start, it fails as `UnknownOutcome` and writes no record. A failed start ends its
+program at once. The end of the scope closes the input of the service and kills it
+after 3 seconds if it still runs.
+
+A service serves only the checkout that it was started for. Another checkout needs
+a service of its own.
 
 A saved session belongs to the address of its service. A restarted service gets
 another port and cannot continue the session, so the work needs a new attempt.
@@ -857,11 +863,19 @@ checkout, such as `AGENTS.md`. Put their approved text into the payload exactly
 once, for example with [`Plan.required`](../memory/packet.ts). Otherwise the
 submission is refused, and the refusal lists the blocker.
 
+Any other service can load such a file itself. This copy counts only with the
+approved text and at its real place, which is where its links lead. A loaded copy
+with another text blocks the submission, whatever the payload holds.
+
 The checkout must be the root of its own repository or linked worktree. A `.git`
 directory needs `HEAD`, `objects` and `refs`. `HEAD` must name a ref below `refs/`
 or hold a commit of 40 or 64 hexadecimal digits. The content of a `.git` file is not
 checked. OpenCode 2.5.1 keeps the directory of such a file as its project, also if
 the file is unusable. This was observed on macOS.
+
+OpenCode must also report the checkout as the directory of its project. If
+`core.worktree` in the Git settings names another directory, the call ends as
+`UnknownOutcome`. This check comes only after the project has opened.
 
 The service must answer on `[::1]` or an IPv4 address that starts with `127.`. The
 adapter throws for any other address when it is built, also for `localhost`,
@@ -888,18 +902,20 @@ The environment of the service starts empty. These variables reach it:
 
 - `PATH`, or on Windows the variables that every program needs.
 - Its own `HOME`, data, cache, state and temporary directories, OpenCode settings
-  and password.
+  and password. On Windows also `NoDefaultCurrentDirectoryInExePath`.
 - Each variable that you list in `variables`. Proxies and provider keys are
   missing unless you name them.
 
 A listed name that begins with `OPENCODE_` or that the service sets itself ends
 the start as `Unavailable`. The names `TMPDIR`, `TMP` and `TEMP` belong to the
-service on every platform, so you cannot list them. Each listed variable must have a
-value in the `environment` of the plan. Otherwise the service does not start, and the
-failure is `Unavailable` too. The route and the record hold only names, never
-values. Treat each named variable as visible to the `shell` tool and to every MCP
-server of the service. That the real service and its MCP servers can read a named
-variable is not proven.
+service on every platform, so you cannot list them. On Windows the same holds for
+`NoDefaultCurrentDirectoryInExePath`, in any case of letters.
+
+Each listed variable must have a value in the `environment` of the plan. Otherwise
+the service does not start, and the failure is `Unavailable` too. The route and the
+record hold only names, never values. Treat each named variable as visible to the
+`shell` tool and to every MCP server of the service. That the real service and its
+MCP servers can read a named variable is not proven.
 
 ### What an optional control does not excuse
 
@@ -927,10 +943,19 @@ These cases also block if the route names a `service`:
   start.
 - The service has loaded other settings from the compiled file than the approved
   ones, or none.
-- The data directory has no record of the start, or one of another start.
+- The data directory has no record of the start, or one of another start or for
+  another checkout.
 
 Without a `service` the route names no process. The stage is still refused if
-another process answers later within the same call.
+another process answers when the same call asks again. These calls ask again:
+
+- A creation, before each read of the agent and directly before the session.
+- A submission, after its claim.
+- A cancellation, at its second look.
+- An observation, before its first answer to a waiting request and at the end of a
+  completed stage.
+
+A listing of the models asks only once.
 
 Set `disclose` in the options of the adapter to receive the other gaps of an
 optional control. With this receiver they do not block. A gap without a receiver
@@ -945,9 +970,13 @@ These judgements call it, also with an empty list:
 - Every `submission` and every `resume`.
 
 One submission passes `activation`, `submission`, `activation` and `submission`,
-in this order. The claim itself and a repeated judgement during a creation
-disclose nothing. A cancellation neither sends the anonymous request nor discloses
-anything. If access has ended in the meantime, a refusal names no blockers.
+in this order. A submission with inputs also lists the models before the first
+`submission`, and each listing passes one more `activation`. The adapter repeats
+the listing every 250 milliseconds for up to 5 seconds, until it names the model.
+
+The claim itself and a repeated judgement of the process during a creation or an
+observation disclose nothing. A cancellation neither sends the anonymous request nor
+discloses anything. If access has ended in the meantime, a refusal names no blockers.
 
 ### Conflicting settings
 
@@ -991,7 +1020,8 @@ waiting read.
 
 If a running stage already holds a finished call that the rules below do not
 permit, the adapter answers no further request and returns `UnknownOutcome`. It
-reads the history once more after it has listed the waiting requests.
+reads the history again before each answer, not only once after it has listed the
+waiting requests.
 
 A completed session counts only if the settings still pass and its history holds
 nothing but permitted parts:
@@ -1032,8 +1062,10 @@ Before it sends a stop request, it checks:
 - **The saved operation.** It must be submitted and name this session.
 
 If one of them does not match, or if the service information, the session record
-or the saved operation cannot be read, nothing is sent and the call fails. Work
-that cannot be observed for another reason is still stopped.
+or the saved operation cannot be read, nothing is sent and the call fails. Nothing
+is sent either if access has ended, or if the work cannot be observed and the saved
+record that then decides cannot be read. Work that cannot be observed for another
+reason is still stopped.
 
 With proven settings the call opens the project to observe the work. It does so
 without the anonymous `GET /api/info` that any other call sends before it opens
@@ -1050,8 +1082,9 @@ observed with OpenCode 2.5.1 on macOS.
 
 - The process ID is what the answering service reports about itself. It does not
   prove what the program does. Tessera trusts the installed OpenCode 2.5.1.
-- A short gap remains between the last answer of the service and the next
-  request. Another process could take the address in that gap.
+- The adapter asks again which process answers only at
+  [certain points](#what-an-optional-control-does-not-excuse) of a call. Another
+  process could take the address between such an answer and a later request.
 - Another client can still answer a waiting read, and OpenCode then runs it. The
   adapter stops its own answers once that call has finished, and it withholds the
   result. A short window remains between its last look at the history and its
@@ -1067,10 +1100,12 @@ observed with OpenCode 2.5.1 on macOS.
   Another process of the same user can still find the password.
 - A cancellation without proven settings still lists and cancels jobs, because
   `job.list` and `job.cancel` open no project.
-- `~/.agents/skills` stays visible to a dedicated service. The session denies the
-  tool `skill` unless the route names it. With the tool, every listed skill needs an
-  approval. Without it, a route that approves a skill is refused, so approve none
-  and put the text into the payload.
+- A dedicated service lists the skills in `.agents/skills` of its private home. It
+  lists neither those of the checkout nor those in the home of the user. This was
+  observed with OpenCode 2.5.1 on macOS. The session denies the tool `skill` unless
+  the route names it. With the tool, every listed skill needs an approval. Without
+  it, a route that approves a skill is refused, so approve none and put the text
+  into the payload.
 - The diagnosis of conflicts does not list the skills in `.agents` directories.
 - The diagnosis of personal settings reads `.config` in the home directory of the
   route and does not follow `XDG_CONFIG_HOME`. A dedicated service loads neither.
