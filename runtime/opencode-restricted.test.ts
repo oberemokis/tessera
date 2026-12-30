@@ -4868,6 +4868,67 @@ postgresSuite(
       60000,
     );
 
+    test(
+      "create the session of an ordinary stage whose project is another directory",
+      /** E-13:AC-04: only an approved route ties the project to the checkout. */
+      async function allowOtherProject() {
+        await scenario(
+          /** Create once under the route and once without any. */
+          async function createBoth(service) {
+            const restricted = adapterCalls(restrictedOptions(service), service.route);
+
+            const ordinary = adapterCalls(service.options, service.route);
+
+            const refused = await database().runPromise(ending(restricted.create));
+
+            const created = await database().runPromise(ending(ordinary.create));
+
+            expectValue(refused.reason, "UnknownOutcome");
+
+            expectValue(created.reason, "Released");
+
+            expectValue(creationRequests(service).length, 1);
+          },
+          {
+            /** Move the project before anything opens it. */
+            prepare: function moveProject(place) {
+              nameWorktree(place, besideCheckout(place));
+            },
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "create the session in a checkout that the adapter names through a link",
+      /** E-13:AC-04: OpenCode reports the real directory of the project, which is the same place. */
+      async function createThroughLink() {
+        await scenario(
+          /** Name the first checkout by a link that lies beside it. */
+          async function createInLinkedCheckout(service) {
+            const link = join(service.home, "checkout-link");
+
+            symlinkSync(service.first, link);
+
+            const options = {
+              ...restrictedOptions(service),
+              directory: link,
+            };
+
+            const { create } = adapterCalls(options, service.route);
+
+            const observed = await database().runPromise(ending(create));
+
+            expectValue(observed.reason, "Released");
+
+            expectValue(creationRequests(service).length, 1);
+          },
+        );
+      },
+      60000,
+    );
+
     /** Keep the recorded answers. */
     async function keepAnswers() {}
 

@@ -211,6 +211,12 @@ const rewritingProgram = `
   ${servingProgram()}
 `;
 
+/** Remove the checkout, which lies beside the data directory, and only then print the address. */
+const removingProgram = `
+  require("node:fs").rmdirSync(process.env.XDG_DATA_HOME + "/../checkout");
+  ${servingProgram()}
+`;
+
 /** Leave a marker in the data directory. */
 const markStatement = 'writeFileSync(process.env.XDG_DATA_HOME + "/marker", "");';
 
@@ -1185,11 +1191,26 @@ describe.skipIf(process.platform === "win32")(
       30000,
     );
 
-    it(
-      "report an unknown outcome when the settings change during the start",
-      /** Nobody can tell which bytes the service loaded, so no record names them. */
-      async function refuseChangedSettings() {
-        const layout = createLayout(rewritingProgram);
+    it.each<{
+      /** Name what happens while the program starts. */
+      readonly change: string;
+
+      /** Supply the statements of the program. */
+      readonly statements: string;
+    }>([
+      {
+        change: "the settings change",
+        statements: rewritingProgram,
+      },
+      {
+        change: "the checkout disappears",
+        statements: removingProgram,
+      },
+    ])(
+      "report an unknown outcome when $change during the start",
+      /** Nobody can tell what the service loaded or which checkout it serves, so nothing records it. */
+      async function refuseChangedPlace({ statements }) {
+        const layout = createLayout(statements);
 
         const control = createLayout();
 

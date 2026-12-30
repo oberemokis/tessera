@@ -1886,30 +1886,55 @@ function realCheckoutWith(files: Readonly<Record<string, string>>) {
   return realpathSync(checkoutWith(files));
 }
 
+/** Create a checkout with the approved root instructions and a link to it in another place. */
+function linkedCheckout() {
+  const directory = realCheckoutWith({
+    "AGENTS.md": instructionText,
+  });
+
+  const link = join(realCheckoutWith({}), "link");
+
+  symlinkSync(directory, link, "junction");
+
+  return {
+    directory,
+    link,
+  };
+}
+
+/** The loaded part is one copy, so it passes only without a supplied one. */
+function expectOneLoadedCopy(part: ContextPart, directory: string) {
+  const refused = judgeLoadedRoot(part, 1, directory);
+
+  const accepted = judgeLoadedRoot(part, 0, directory);
+
+  expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
+
+  expectDecision(accepted, admission(lenientRoute()));
+}
+
 it(
   "refuse a supplied copy of root instructions loaded through a link from outside",
-  /** E-13:AC-02: the real file counts, so the same part passes only without a supplied copy. */
+  /** E-13:AC-02: the real file counts, not the path in the title of the part. */
   function refuseLinkedCopy() {
-    const directory = realCheckoutWith({
-      "AGENTS.md": instructionText,
-    });
-
-    const link = join(realCheckoutWith({}), "link");
-
-    symlinkSync(directory, link, "junction");
+    const { directory, link } = linkedCheckout();
 
     const part = {
       ...instructionPart(),
       title: join(link, "AGENTS.md"),
     };
 
-    const refused = judgeLoadedRoot(part, 1, directory);
+    expectOneLoadedCopy(part, directory);
+  },
+);
 
-    const accepted = judgeLoadedRoot(part, 0, directory);
+it(
+  "refuse a supplied copy of root instructions loaded in a checkout named by a link",
+  /** E-13:AC-02: the adapter can name its checkout by a link, and the loaded file is still inside. */
+  function refuseCopyInLinkedCheckout() {
+    const { link } = linkedCheckout();
 
-    expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
-
-    expectDecision(accepted, admission(lenientRoute()));
+    expectOneLoadedCopy(instructionPart(), link);
   },
 );
 
