@@ -782,21 +782,29 @@ function presentApproval(
   );
 }
 
-/** Count the consumptions of an approval of the first read, which the given approval answers. */
-function countConsumptions(approval: ReadApproval) {
+/** Build a consumption that counts its runs and then answers as the given one does. */
+function countingConsumption(answering: SubmissionGuard) {
   let runs = 0;
 
-  /** Count one consumption. */
+  /** Count one run. */
   function countOne() {
     runs++;
   }
 
-  /** Report how often the approval was consumed. */
+  /** Report how often the consumption ran. */
   function countRuns() {
     return runs;
   }
 
-  const consume = Effect.andThen(Effect.sync(countOne), askForFirstRead(approval));
+  return {
+    consume: Effect.andThen(Effect.sync(countOne), answering),
+    countRuns,
+  };
+}
+
+/** Count the consumptions of an approval of the first read, which the given approval answers. */
+function countingApproval(approval: ReadApproval) {
+  const { consume, countRuns } = countingConsumption(askForFirstRead(approval));
 
   return {
     approval: approvalOfFirstRead(consume),
@@ -874,28 +882,6 @@ function restoreClock() {
   vi.useRealTimers();
 }
 
-/** Build a consumption that counts its runs and then gives this answer. */
-function countedConsumption(answer: boolean) {
-  let runs = 0;
-
-  /** Count one run and answer it. */
-  function countAndAnswer() {
-    runs++;
-
-    return answer;
-  }
-
-  /** Report how often the consumption ran. */
-  function countRuns() {
-    return runs;
-  }
-
-  return {
-    consume: Effect.sync(countAndAnswer),
-    countRuns,
-  };
-}
-
 /** The approval gives exactly this answer. */
 function expectAnswer(observed: boolean, expected: boolean) {
   expect(observed).toBe(expected);
@@ -946,7 +932,7 @@ test.each<{
   "permit no other operation, input or expired approval: $condition",
   /** The approval refuses by its own terms, so it consumes nothing. */
   async function refuseOtherRead({ task, inputDigest, now }) {
-    const consumption = countedConsumption(true);
+    const consumption = countingConsumption(Effect.succeed(true));
 
     const approval = approvalOfFirstRead(
       consumption.consume,
@@ -975,7 +961,7 @@ test.each([true, false])(
   "consume a matching approval one millisecond before expiry, answer %s",
   /** The matching read runs the consumption once, and its answer is the answer of the approval. */
   async function consumeMatchingRead(expected) {
-    const consumption = countedConsumption(expected);
+    const consumption = countingConsumption(Effect.succeed(expected));
 
     const approval = approvalOfFirstRead(
       consumption.consume,
@@ -997,9 +983,9 @@ test(
   "permit nothing with an expiry that is not a number",
   /** The same read passes with a numbered expiry and consumes nothing without one. */
   async function refuseUnknownExpiry() {
-    const refused = countedConsumption(true);
+    const refused = countingConsumption(Effect.succeed(true));
 
-    const accepted = countedConsumption(true);
+    const accepted = countingConsumption(Effect.succeed(true));
 
     const undated = approvalOfFirstRead(refused.consume, readDigest(profile()), Number.NaN);
 
@@ -2772,7 +2758,7 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const counted = countConsumptions(presentApproval(sql, issued));
+            const counted = countingApproval(presentApproval(sql, issued));
 
             const { approval } = counted;
 
@@ -3004,7 +2990,7 @@ postgresSuite(
               approveRead("read", bySnapshot, target.snapshot, readDigest(profile())),
             );
 
-            const counted = countConsumptions(presentApproval(sql, issued));
+            const counted = countingApproval(presentApproval(sql, issued));
 
             const { approval } = counted;
 

@@ -1,10 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import { sha256 } from "../digest.ts";
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
 import { suppliedCounts } from "./opencode-instructions.ts";
-import type { RestrictedRoute } from "./opencode-settings.ts";
+import { approving, checkoutWith } from "./route-fixture.ts";
 
 /** Hold the characters that a JSON string escapes: quotes and line breaks. */
 const rules = '# Rules\nKeep the "given" order.\n';
@@ -13,65 +11,6 @@ const nestedRules = '# Documents\nCite the "source".\n';
 
 /** Hold no character that a JSON string escapes. */
 const plainRules = "Keep the given order.";
-
-/** Create an empty directory that the end of the test removes. */
-function temporaryDirectory() {
-  const directory = mkdtempSync(join(tmpdir(), "tessera-instructions-"));
-
-  /** Remove the directory with its content. */
-  function remove() {
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  onTestFinished(remove);
-
-  return directory;
-}
-
-/** Create a checkout with these texts, each under its path in the checkout. */
-function checkoutWith(files: Readonly<Record<string, string>>) {
-  const checkout = temporaryDirectory();
-
-  for (const [path, text] of Object.entries(files)) {
-    const file = join(checkout, path);
-
-    mkdirSync(dirname(file), {
-      recursive: true,
-    });
-
-    writeFileSync(file, text);
-  }
-
-  return checkout;
-}
-
-/** Approve one file by the digest of its text. */
-function approval([path, text]: [string, string]) {
-  return {
-    path,
-    digest: sha256(text),
-  };
-}
-
-/** Restrict a stage that can load exactly these instructions. */
-function approving(files: Readonly<Record<string, string>>): RestrictedRoute {
-  return {
-    restriction: {
-      stage: "STAGE-build",
-      optional: [],
-    },
-    settingsDigest: "a".repeat(64),
-    agent: "build",
-    tools: ["read"],
-    skills: [],
-    servers: [],
-    instructions: Object.entries(files).map(approval),
-    warming: false,
-  };
-}
 
 /** The instructions at the root have exactly this count. */
 function expectCount(observed: ReturnType<typeof suppliedCounts>, expected: number) {
@@ -259,7 +198,7 @@ it(
 
     const elsewhere = checkoutWith(files);
 
-    const linked = temporaryDirectory();
+    const linked = checkoutWith({});
 
     symlinkSync(join(elsewhere, "AGENTS.md"), join(linked, "AGENTS.md"));
 

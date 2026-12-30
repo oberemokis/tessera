@@ -80,7 +80,7 @@ import { type GuidedHost, readGuided, stepGuided } from "./guided.ts";
 import { initial, listen, owner, start } from "./local-api-fixture.ts";
 import { migrateOperations, uncertain } from "./runtime/operations.ts";
 import { configureModel } from "./runtime/loopback-fixture.ts";
-import { instructionText } from "./runtime/restricted-fixture.ts";
+import { withRootInstructions } from "./runtime/restricted-fixture.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
 import { savedOperations } from "./runtime/access-fixture.ts";
@@ -2847,7 +2847,7 @@ function restrictedWork(service: Hosted, session: string) {
         return dispatch.submit({
           ...work,
           // The service does not load the root instructions, so the prompt has to supply them.
-          payload: `Review\n${instructionText}`,
+          payload: withRootInstructions("Review"),
           enabled: ["loadSession"],
           hard: {},
         });

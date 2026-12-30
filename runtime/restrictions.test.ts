@@ -9,6 +9,7 @@ import {
   type ControlEvidence,
   type Gate,
 } from "./restrictions.ts";
+import { mandatory } from "./route-fixture.ts";
 
 /** List every control in the order in which the decision judges them. */
 const controls: readonly Control[] = [
@@ -81,14 +82,6 @@ function replaced(control: Control, ...items: readonly ControlEvidence[]) {
   }
 
   return allAllowed().flatMap(substitute);
-}
-
-/** Mark one item of evidence as one that an optional control does not excuse. */
-function markedMandatory(item: ControlEvidence): ControlEvidence {
-  return {
-    ...item,
-    mandatory: true,
-  };
 }
 
 /** Describe the finding that the decision reports for one item of evidence. */
@@ -191,15 +184,15 @@ it.each(refusalCases())(
 
     const tolerant = restrictionOf([control]);
 
-    const mandatory = decideRestriction(restrictionOf(), evidence, "submission");
+    const asMandatory = decideRestriction(restrictionOf(), evidence, "submission");
 
-    const optional = decideRestriction(tolerant, evidence, "submission");
+    const asOptional = decideRestriction(tolerant, evidence, "submission");
 
     const expected = finding(refused(control, verdict));
 
-    expectDecision(mandatory, blockedDecision([expected]));
+    expectDecision(asMandatory, blockedDecision([expected]));
 
-    expectDecision(optional, admittedDecision(tolerant, [expected]));
+    expectDecision(asOptional, admittedDecision(tolerant, [expected]));
   },
 );
 
@@ -211,7 +204,7 @@ it.each(verdictsFor("mcp"))(
 
     const unmarked = refused(control, verdict);
 
-    const marked = markedMandatory(unmarked);
+    const marked = mandatory(unmarked);
 
     const refusal = decideRestriction(tolerant, replaced(control, marked), "submission");
 
@@ -229,14 +222,14 @@ it(
   function ignoreMarkOnIsolatedItem() {
     const tolerant = restrictionOf(controls);
 
-    const isolated = markedMandatory({
+    const isolated = mandatory({
       control: "mcp",
       verdict: "allow",
       source: "personal",
       rule: "Isolated",
     });
 
-    const loaded = markedMandatory(refused("mcp", "deny", "personal"));
+    const loaded = mandatory(refused("mcp", "deny", "personal"));
 
     const admission = decideRestriction(tolerant, replaced("mcp", isolated), "submission");
 
@@ -256,17 +249,17 @@ it(
 
     const tolerant = restrictionOf(["grants"]);
 
-    const mandatory = decideRestriction(restrictionOf(), incomplete, "submission");
+    const asMandatory = decideRestriction(restrictionOf(), incomplete, "submission");
 
-    const optional = decideRestriction(tolerant, incomplete, "submission");
+    const asOptional = decideRestriction(tolerant, incomplete, "submission");
 
     const complete = decideRestriction(restrictionOf(), allAllowed(), "submission");
 
     const silent = decideRestriction(restrictionOf(), [], "submission");
 
-    expectDecision(mandatory, blockedDecision([unobserved("grants")]));
+    expectDecision(asMandatory, blockedDecision([unobserved("grants")]));
 
-    expectDecision(optional, admittedDecision(tolerant, [unobserved("grants")]));
+    expectDecision(asOptional, admittedDecision(tolerant, [unobserved("grants")]));
 
     expectDecision(complete, admittedDecision(restrictionOf()));
 

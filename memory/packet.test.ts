@@ -1,14 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Effect, Result, Schema as S } from "effect";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it } from "vitest";
 import { discoverSkills } from "../agents/skills.ts";
 import { Manifest } from "../core/input.ts";
 import { resolveRun, type Layer } from "../orchestration/settings.ts";
 import { suppliedCounts } from "../runtime/opencode-instructions.ts";
-import type { RestrictedRoute } from "../runtime/opencode-settings.ts";
+import { approving, checkoutWith } from "../runtime/route-fixture.ts";
 import { assemble, selectInputs, type Plan } from "./packet.ts";
 import { failedReply } from "./reply.ts";
 import type { Access, Need } from "./retrieval.ts";
@@ -1320,47 +1317,6 @@ const quotedRules = {
   text: '# Rules\nKeep the "given" order.\n',
 };
 
-/** Create a checkout that holds one instruction, and remove it when the test ends. */
-function checkoutWith({ id, text }: typeof quotedRules) {
-  const checkout = mkdtempSync(join(tmpdir(), "tessera-packet-"));
-
-  /** Remove the checkout with its content. */
-  function remove() {
-    rmSync(checkout, {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  onTestFinished(remove);
-
-  writeFileSync(join(checkout, id), text);
-
-  return checkout;
-}
-
-/** Restrict a stage that can load exactly this instruction. */
-function approving({ id, text }: typeof quotedRules): RestrictedRoute {
-  return {
-    restriction: {
-      stage: "STAGE-check",
-      optional: [],
-    },
-    settingsDigest: digestOf("Synthetic compiled settings."),
-    agent: "build",
-    tools: ["read"],
-    skills: [],
-    servers: [],
-    instructions: [
-      {
-        path: id,
-        digest: digestOf(text),
-      },
-    ],
-    warming: false,
-  };
-}
-
 /** The submission supplies the instruction at the root this often. */
 function expectRootCopies(observed: ReturnType<typeof suppliedCounts>, expected: number) {
   expect(observed.get("AGENTS.md")).toBe(expected);
@@ -1370,13 +1326,17 @@ it(
   "count the required root instruction of a real packet once",
   /** The payload holds the text inside a JSON string, and the count still finds it. */
   async function countPackedInstruction() {
-    const checkout = checkoutWith(quotedRules);
+    const files = {
+      [quotedRules.id]: quotedRules.text,
+    };
+
+    const checkout = checkoutWith(files);
 
     const packet = await ready({
       required: [quotedRules],
     });
 
-    const counts = suppliedCounts(approving(quotedRules), checkout, packet.payload);
+    const counts = suppliedCounts(approving(files), checkout, packet.payload);
 
     expectRootCopies(counts, 1);
   },

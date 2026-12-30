@@ -23,6 +23,7 @@ import {
   restrictionDigest,
   type ControlEvidence,
 } from "./restrictions.ts";
+import { excusing } from "./route-fixture.ts";
 
 /** One part of the context that a session loads. */
 type ContextPart = NonNullable<Observed["context"]>["parts"][number];
@@ -1518,17 +1519,6 @@ it.each<{
     expectDecision(accepted, admission());
   },
 );
-
-/** Let the stage of a route run without these controls. */
-function excusing(route: RestrictedRoute, ...optional: Control[]): RestrictedRoute {
-  return {
-    ...route,
-    restriction: {
-      ...route.restriction,
-      optional,
-    },
-  };
-}
 
 it.each<{
   /** Name the state of the compiled document in the title. */

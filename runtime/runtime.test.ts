@@ -2071,7 +2071,7 @@ function withAdapterRestriction<A, E, R>(work: Effect.Effect<A, E, R>) {
       const runtime = yield* AgentRuntime;
 
       /** Add the restriction to one offer of the bound runtime. */
-      function declare(offered: Offer): Offer {
+      function addRestriction(offered: Offer): Offer {
         return {
           ...offered,
           restriction,
@@ -2080,7 +2080,7 @@ function withAdapterRestriction<A, E, R>(work: Effect.Effect<A, E, R>) {
 
       /** Probe the bound runtime and report what its adapter was built for. */
       function probe(probed: Target, phase: Offer["phase"]) {
-        return runtime.probe(probed, phase).pipe(Effect.map(declare));
+        return runtime.probe(probed, phase).pipe(Effect.map(addRestriction));
       }
 
       return yield* work.pipe(

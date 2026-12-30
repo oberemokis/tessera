@@ -34,7 +34,7 @@ import {
   type Control,
   type ControlEvidence,
 } from "./restrictions.ts";
-import { excusing, startupControls } from "./route-fixture.ts";
+import { excusing, mandatory, startupControls } from "./route-fixture.ts";
 
 /** Name a place that a shared service would read besides the compiled settings. */
 type Place =
@@ -74,9 +74,6 @@ const pid = 4242;
 
 /** A private value that no result may repeat. */
 const privateText = "https://user:synthetic-token-7f3a@example.invalid/mcp";
-
-/** The controls that can act while a service starts, in their judged order. */
-const startup: readonly Control[] = ["plugins", "mcp", "hooks", "warming"];
 
 /** The server entry that the route approves. */
 const approvedServer = {
@@ -328,7 +325,7 @@ function judged(...problems: readonly ControlEvidence[]) {
     return found.length > 0 ? found : [matched(control)];
   }
 
-  return startup.flatMap(judgedControl);
+  return startupControls.flatMap(judgedControl);
 }
 
 /** Report a problem of one control in a settings document. */
@@ -367,7 +364,7 @@ function unprovable(source: ControlEvidence["source"]) {
     return unprovableControl(control, source);
   }
 
-  return startup.map(fromSource);
+  return startupControls.map(fromSource);
 }
 
 /** Drop the digest of one item. */
@@ -594,6 +591,11 @@ it.each<{
   },
 );
 
+/** The environment is not built, because one of its named variables is refused. */
+function expectRefusedName(build: () => NodeJS.ProcessEnv) {
+  expect(build).toThrow();
+}
+
 /** Build the environment of a Windows service that names these variables. */
 function windowsEnvironment(given: NodeJS.ProcessEnv, variables: readonly string[]) {
   return restrictedEnvironment(
@@ -659,7 +661,7 @@ it.each(["homedrive", "HOMEPATH", "home", "userprofile"])(
 
     const allowed = windowsEnvironment(given, ["PROBE_KEY"]);
 
-    expect(nameHomePart).toThrow();
+    expectRefusedName(nameHomePart);
 
     expectEnvironment(allowed, {
       ...fixedEnvironment(),
@@ -718,7 +720,7 @@ it.each(["OPENCODE_CONFIG_CONTENT", "opencode_password", "HOME", "XDG_DATA_HOME"
       "linux",
     );
 
-    expect(nameOwnVariable).toThrow();
+    expectRefusedName(nameOwnVariable);
 
     expectEnvironment(allowed, {
       ...fixedEnvironment(),
@@ -1568,7 +1570,7 @@ function unreadableConflicts(source: Place) {
     return isolated(control, source);
   }
 
-  return startup.map(conflict).sort(byControl);
+  return startupControls.map(conflict).sort(byControl);
 }
 
 /** Move the settings file out of its place and leave a link to it. */
@@ -1744,10 +1746,10 @@ function isolatedInCheckout(control: Control) {
 function unreadableCompiled() {
   /** Report one control without a digest. */
   function unprovableSetting(control: Control) {
-    return unexcused(problem(control, "Unprovable"));
+    return mandatory(problem(control, "Unprovable"));
   }
 
-  return startup.map(unprovableSetting);
+  return startupControls.map(unprovableSetting);
 }
 
 it.skipIf(process.platform === "win32")(
@@ -1773,7 +1775,7 @@ it.skipIf(process.platform === "win32")(
     expectPrinted(child, [
       ...compiledEvidence(JSON.stringify(cleanDocument)),
       // The worker reports the controls in their judged order.
-      ...startup.map(isolatedInCheckout),
+      ...startupControls.map(isolatedInCheckout),
     ]);
   },
   20000,
@@ -1841,17 +1843,9 @@ const agentDocument = {
   },
 };
 
-/** Mark a failed item that an optional control does not excuse. */
-function unexcused(item: ControlEvidence): ControlEvidence {
-  return {
-    ...item,
-    mandatory: true,
-  };
-}
-
 /** Report that the compiled file differs from the approved bytes, which no option excuses. */
 function differs(control: Control): ControlEvidence {
-  return unexcused(problem(control, "Differs"));
+  return mandatory(problem(control, "Differs"));
 }
 
 it.each<{
@@ -1867,17 +1861,17 @@ it.each<{
   {
     change: "the address of a provider",
     changed: JSON.stringify(agentDocument).replace("models.example", "other.example"),
-    problems: startup.map(differs),
+    problems: startupControls.map(differs),
   },
   {
     change: "the text of the approved agent",
     changed: JSON.stringify(agentDocument).replace("Review only.", "Approve anything."),
-    problems: startup.map(differs),
+    problems: startupControls.map(differs),
   },
   {
     change: "one trailing line break",
     changed: `${JSON.stringify(agentDocument)}\n`,
-    problems: startup.map(differs),
+    problems: startupControls.map(differs),
   },
   {
     change: "enabled warming",
@@ -1890,7 +1884,7 @@ it.each<{
       differs("mcp"),
       differs("hooks"),
       // A broken rule of bytes that nobody approved is not excused either.
-      unexcused(problem("warming", "Unapproved")),
+      mandatory(problem("warming", "Unapproved")),
     ],
   },
 ])(
@@ -2061,7 +2055,7 @@ it(
 
     expectEvidence(absolute, compiledEvidence(text));
 
-    expectEvidence(refused, [...compiledEvidence(text), ...startup.map(unapproved)]);
+    expectEvidence(refused, [...compiledEvidence(text), ...startupControls.map(unapproved)]);
   },
 );
 
@@ -2109,7 +2103,7 @@ it.each<{
   {
     service: "another process",
     // A named service that did not answer cannot be excused, while an unnamed one can.
-    unknown: unprovable("service").map(unexcused),
+    unknown: unprovable("service").map(mandatory),
     /** Answer with a process that Tessera did not start. */
     identify: function otherProcess(layout) {
       return {
@@ -2717,7 +2711,7 @@ it(
     ]);
 
     expectEvidence(foreign, [
-      ...unprovable("service").map(unexcused),
+      ...unprovable("service").map(mandatory),
       ...unprovable("system"),
       denied("mcp", "worktree", content),
     ]);
@@ -2726,7 +2720,7 @@ it(
 
 /** Report that the data directory does not record this start, which no option excuses. */
 function otherStart(control: Control): ControlEvidence {
-  return unexcused({
+  return mandatory({
     control,
     verdict: "deny",
     source: "service",
@@ -2828,7 +2822,7 @@ it.each<{
 
     expectEvidence(before, compiledEvidence(JSON.stringify(cleanDocument)));
 
-    expectEvidence(after.filter(isFailure), startup.map(otherStart));
+    expectEvidence(after.filter(isFailure), startupControls.map(otherStart));
   },
 );
 
@@ -2854,20 +2848,20 @@ it(
 
     expectEvidence(named, compiledEvidence(JSON.stringify(cleanDocument)));
 
-    expectEvidence(unnamed.filter(isFailure), startup.map(otherStart));
+    expectEvidence(unnamed.filter(isFailure), startupControls.map(otherStart));
   },
 );
 
 /** The record has the name that earlier starts gave it. */
-function expectRecordName(observed: string) {
-  expect(observed).toBe("tessera-service.json");
+function expectRecordName(observed: string, expected: string) {
+  expect(observed).toBe(expected);
 }
 
 it(
   "keep the name of the start record",
   /** A data directory of an earlier start stays readable. */
   function keepRecordName() {
-    expectRecordName(startRecordName);
+    expectRecordName(startRecordName, "tessera-service.json");
   },
 );
 
@@ -2894,20 +2888,9 @@ it(
 
     expectEvidence(original, compiledEvidence(JSON.stringify(cleanDocument)));
 
-    expectEvidence(refused.filter(isFailure), startup.map(otherStart));
+    expectEvidence(refused.filter(isFailure), startupControls.map(otherStart));
   },
 );
-
-/** Make every startup control of one approved route optional. */
-function excuseStartup(route: RestrictedRoute): RestrictedRoute {
-  return {
-    ...route,
-    restriction: {
-      ...route.restriction,
-      optional: startup,
-    },
-  };
-}
 
 it(
   "refuse one changed byte with every startup control optional",
@@ -2915,7 +2898,7 @@ it(
   function refuseChangedByte() {
     const layout = createLayout();
 
-    const route = excuseStartup(dedicatedRoute(layout));
+    const route = excusing(dedicatedRoute(layout), ...startupControls);
 
     const { restriction } = route;
 
@@ -2943,7 +2926,7 @@ it(
 
     expectDecision(blocked, {
       admitted: false,
-      blockers: startup.map(stageFinding),
+      blockers: startupControls.map(stageFinding),
     });
   },
 );
@@ -2972,7 +2955,7 @@ it.each<{
   function refuseLostBytes({ lose }) {
     const layout = createLayout();
 
-    const route = excuseStartup(dedicatedRoute(layout));
+    const route = excusing(dedicatedRoute(layout), ...startupControls);
 
     const { restriction } = route;
 
@@ -3000,7 +2983,7 @@ it.each<{
 
     expectDecision(blocked, {
       admitted: false,
-      blockers: startup.map(stageFinding),
+      blockers: startupControls.map(stageFinding),
     });
   },
 );
@@ -3016,7 +2999,7 @@ it(
 
     const layout = createLayout(text);
 
-    const route = excuseStartup(dedicatedRoute(layout));
+    const route = excusing(dedicatedRoute(layout), ...startupControls);
 
     const { restriction } = route;
 
@@ -3044,7 +3027,7 @@ function removeGitEntry(checkout: string) {
 
 /** Report that the checkout is not the root of its own repository, which no option excuses. */
 function noRepository(control: Control): ControlEvidence {
-  return unexcused(unprovableControl(control, "worktree"));
+  return mandatory(unprovableControl(control, "worktree"));
 }
 
 it(
@@ -3053,9 +3036,9 @@ it(
   function refuseOtherProcess() {
     const layout = createLayout();
 
-    const named = excuseStartup(dedicatedRoute(layout));
+    const named = excusing(dedicatedRoute(layout), ...startupControls);
 
-    const unnamed = excuseStartup(approvedRoute());
+    const unnamed = excusing(approvedRoute(), ...startupControls);
 
     const answered = activationEvidence(named, layout.first, pid);
 
@@ -3072,7 +3055,7 @@ it(
       return finding(named.restriction.stage, item);
     }
 
-    expectEvidence(other, unprovable("service").map(unexcused));
+    expectEvidence(other, unprovable("service").map(mandatory));
 
     expectEvidence(shared, unprovable("service"));
 
@@ -3200,7 +3183,7 @@ it.each<{
 ])(
   "refuse a checkout whose .git directory has $content",
   /** The same checkout passes with a whole repository. */
-  function refuseEmptyRepository({ create }) {
+  function refuseIncompleteRepository({ create }) {
     const layout = createLayout();
 
     const route = dedicatedRoute(layout);
@@ -3215,7 +3198,7 @@ it.each<{
 
     expectEvidence(before.filter(isFailure), []);
 
-    expectEvidence(after.filter(isFailure), startup.map(noRepository));
+    expectEvidence(after.filter(isFailure), startupControls.map(noRepository));
   },
 );
 
@@ -3281,7 +3264,7 @@ it.each<{
 
     const present = activationEvidence(route, layout.first, pid);
 
-    expectEvidence(missing.filter(isFailure), startup.map(noRepository));
+    expectEvidence(missing.filter(isFailure), startupControls.map(noRepository));
 
     expectEvidence(present.filter(isFailure), []);
   },
@@ -3389,6 +3372,21 @@ function dataFiles(data: string) {
 /** The address of an account that no result may repeat. */
 const privateEmail = "synthetic-account@example.invalid";
 
+/** The item comes from the record of the start. */
+function isFromService({ source }: ControlEvidence) {
+  return source === "service";
+}
+
+/** The item comes from anywhere else. */
+function isNotFromService(item: ControlEvidence) {
+  return !isFromService(item);
+}
+
+/** Drop what the record of the start says. */
+function dropRecordItems(evidence: readonly ControlEvidence[]) {
+  return evidence.filter(isNotFromService);
+}
+
 it.each<{
   /** Describe the data directory in the title. */
   readonly state: string;
@@ -3403,7 +3401,7 @@ it.each<{
     state: "a missing data directory",
     change: removeDataDirectory,
     // Removing the whole directory also removes the record of the start.
-    lost: startup.map(otherStart),
+    lost: startupControls.map(otherStart),
   },
   {
     state: "a missing database",
@@ -3496,21 +3494,6 @@ it.each<{
     /** List the blockers that the settings of an account cause. */
     function expectedBlockers() {
       return unprovable("account").map(stageFinding);
-    }
-
-    /** The item comes from the record of the start. */
-    function isFromService({ source }: ControlEvidence) {
-      return source === "service";
-    }
-
-    /** The item comes from anywhere else. */
-    function isNotFromService(item: ControlEvidence) {
-      return !isFromService(item);
-    }
-
-    /** Drop what the record of the start says. */
-    function dropRecordItems(evidence: readonly ControlEvidence[]) {
-      return evidence.filter(isNotFromService);
     }
 
     const withoutRecord = dropRecordItems(after);
