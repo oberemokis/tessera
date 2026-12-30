@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { Effect, Result } from "effect";
 import type { SqlClient } from "effect/sql";
 import { Blocked } from "../core/guided.ts";
@@ -233,7 +234,7 @@ type ApprovedMerge = MergeRoute & {
 
 /** Hold one merge that a recorded decision permits to send. */
 type RoutedMerge = ApprovedMerge & {
-  /** Supply the decision of the owner for the target. */
+  /** Supply a copy of the owner's decision for the target, as it was when this route was judged. */
   readonly adoption: MergeAdoption;
 };
 
@@ -469,7 +470,8 @@ function routedMerge(planned: PlannedMerge): Result.Result<RoutedMerge, MergeRea
 
   const routed: RoutedMerge = {
     ...approved.success,
-    adoption: adoption.success,
+    // The recorded object can change in place while a host answers, so the checks use a copy.
+    adoption: structuredClone(adoption.success),
   };
 
   return Result.succeed(routed);
@@ -898,6 +900,13 @@ type MergeCall = {
   /** State whether this call started the checks that end with the write. */
   started: boolean;
 
+  /** Hold the decision that the checks of this call use. */
+  decision:
+    /** The reviews, the discussions and the checks are judged under these terms. */
+    | MergeAdoption
+    /** The checks have not started. */
+    | undefined;
+
   /** State whether this call looked for an effect, which it does only after a write can be out. */
   observed: boolean;
 
@@ -947,13 +956,27 @@ function routeRefusal(planned: PlannedMerge):
   return Result.isFailure(routed) ? routed.failure : undefined;
 }
 
+/**
+ * Detect a decision that changed after the checks of a call began. The reviews and the checks were
+ * judged under the earlier terms, so they prove nothing about the present ones.
+ */
+function hasNewTerms({ decision }: MergeCall, { adoption }: RoutedMerge) {
+  return decision !== undefined && !isDeepStrictEqual(decision, adoption);
+}
+
 /** Describe a planned merge for the shared delivery. */
 function hostWriteOf(planned: PlannedMerge, call: MergeCall): HostWrite<MergeReason> {
   const { plan, services } = planned;
 
-  /** Judge the route again for each use. */
+  /** Judge the route again for each use, and refuse terms that the checks did not use. */
   function withheld() {
-    return routeRefusal(planned);
+    const routed = routedMerge(planned);
+
+    if (Result.isFailure(routed)) {
+      return routed.failure;
+    }
+
+    return hasNewTerms(call, routed.success) ? "notAdopted" : undefined;
   }
 
   /** Look for the merge that an earlier write can have caused. */
@@ -973,9 +996,14 @@ function hostWriteOf(planned: PlannedMerge, call: MergeCall): HostWrite<MergeRea
 
     const routed = routedMerge(planned);
 
-    return Result.isFailure(routed)
-      ? Effect.fail(routed.failure)
-      : contactDestination(routed.success, attempt, mayStillSend, progress);
+    if (Result.isFailure(routed)) {
+      return Effect.fail(routed.failure);
+    }
+
+    // The route is judged again after the last check and must then find the same decision.
+    call.decision = routed.success.adoption;
+
+    return contactDestination(routed.success, attempt, mayStillSend, progress);
   }
 
   return {
@@ -1114,6 +1142,7 @@ function deliverMerge(
     function deliver() {
       const call: MergeCall = {
         started: false,
+        decision: undefined,
         observed: false,
         foreign: false,
       };
@@ -1147,8 +1176,9 @@ function deliverMerge(
  * that head and names the operation. Without this proof the outcome stays uncertain.
  *
  * A merge that no decision permits leaves no operation in the store, and its approval stays usable.
- * If the decision is withdrawn only after the operation was stored, the receipt can say so in
- * `stored`. A receipt without this field makes no statement about an operation.
+ * If the decision is withdrawn only after the operation was stored, or its terms change after the
+ * checks of the merge began, the receipt can say in `stored` that the operation is stored. A
+ * receipt without this field makes no statement about an operation.
  * @param request Requested merge with the approved candidate.
  * @param authority Terms and grant of the approval.
  * @param services Trusted stores, configuration, credentials, decisions and checks.

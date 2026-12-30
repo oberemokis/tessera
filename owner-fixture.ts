@@ -10,7 +10,6 @@ import {
   type RepositoryCaller,
   type RepositoryHost,
 } from "./runtime/repository-host.ts";
-import { reviewTarget } from "./runtime/review-request-fixture.ts";
 import { decideApproval } from "./state/postgres-approvals.ts";
 import type { DatabaseFixture } from "./state/postgres-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
@@ -320,41 +319,53 @@ export function ownerServices(facts: OwnerFacts, { scope }: OwnerAuthority) {
 }
 
 /**
+ * Put other decisions in place of the recorded ones, in the list that the running call reads.
+ * @param decisions Recorded decisions of the call.
+ * @param later Decisions that are recorded from now on.
+ */
+export function replaceDecisions<Decision>(decisions: Decision[], later: readonly Decision[]) {
+  decisions.splice(0, decisions.length, ...later);
+}
+
+/**
  * Withdraw every recorded decision.
- * @param _world Host of the test, which this step leaves as it is.
  * @param decisions Recorded decisions of the call.
  * @returns The step.
  */
-export function withdrawDecision(_world: unknown, decisions: unknown[]): Effect.Effect<void> {
-  /** Empty the list. */
+export function withdrawDecision(decisions: unknown[]): Effect.Effect<void> {
+  /** Leave no decision. */
   function removeDecisions() {
-    decisions.length = 0;
+    replaceDecisions(decisions, []);
   }
 
   return Effect.sync(removeDecisions);
 }
 
 /**
- * Withdraw every recorded decision and end the read access to the review target at the same moment.
- * @param world Host of the test with the facts of the owner.
- * @param decisions Recorded decisions of the call.
- * @returns The step.
+ * Withdraw every recorded decision and end the read access to one alias at the same moment.
+ * @param alias Alias that the owner may no longer read.
+ * @returns The step for the decisions of a call and the world with the facts of the owner.
  */
-export function withdrawDecisionAndRead(
-  world: {
-    /** Supply the facts that lose the read right. */
-    readonly facts: OwnerFacts;
-  },
-  decisions: unknown[],
-): Effect.Effect<void> {
-  /** Remove both. */
-  function removeBoth() {
-    decisions.length = 0;
+export function withdrawDecisionAndReadAccess(alias: string) {
+  /** Build the step for one call. */
+  function withdrawBoth(
+    decisions: unknown[],
+    world: {
+      /** Supply the facts that lose the read right. */
+      readonly facts: OwnerFacts;
+    },
+  ): Effect.Effect<void> {
+    /** Remove both. */
+    function removeBoth() {
+      replaceDecisions(decisions, []);
 
-    world.facts.readable.delete(reviewTarget.alias);
+      world.facts.readable.delete(alias);
+    }
+
+    return Effect.sync(removeBoth);
   }
 
-  return Effect.sync(removeBoth);
+  return withdrawBoth;
 }
 
 /** Identify the reader of one saved repository. */
@@ -366,7 +377,7 @@ export type ReaderOf = (saved: RepositoryBinding) => RepositoryCaller;
  * @param step Step for the repository of the read. It runs at the time of the read.
  * @returns The same reader with facts that wait for the step.
  */
-export function callerAfter(
+export function callerSteppingBeforeFacts(
   readerOf: ReaderOf,
   step: (saved: RepositoryBinding) => Effect.Effect<void>,
 ): ReaderOf {
@@ -419,7 +430,7 @@ export function callerOnceAt<State>(
   }
 
   return {
-    caller: callerAfter(readerOf, runOnce),
+    caller: callerSteppingBeforeFacts(readerOf, runOnce),
     stateAtStep,
   };
 }

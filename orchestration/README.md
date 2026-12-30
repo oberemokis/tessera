@@ -333,7 +333,7 @@ An adapter must guarantee the following:
   use up the time limits. It asks no host and never fails. `dispatch` reports what
   went wrong. The adapter of a [publication](../workspace/README.md#publishing-a-branch)
   copies the accepted commit here.
-- Each call of `dispatch` sends one request. A missing reply is `HostUnknown`.
+- Each call of `dispatch` sends at most one request. A missing reply is `HostUnknown`.
 - An adapter that asks the host anything first runs `mayStillSend` as its last
   check. Nothing that waits comes between the answer and the write. For `false` the
   adapter sends nothing and answers `"refused"`, unless a write of the same
@@ -413,6 +413,11 @@ After the mark, another try needs a new request ID and a new approval. `stored` 
 that an operation without an effect exists. It does not tell the last two moments
 apart, and a receipt without it makes no statement.
 
+A merge also compares the terms of its decision. If they change after the checks of the
+merge began, the call ends as if the decision were gone, with the reason `notAdopted`.
+These checks begin after the mark. A decision that changes before the mark does not end
+the call, because the checks then use the new terms.
+
 The alias of a push can also leave the configuration during the call. This is no
 missing decision, and nothing is sent. A call that finds it before the mark fails, and
 a stored operation stays `recorded`. A call that finds it after the mark refuses the
@@ -447,9 +452,11 @@ Check these conditions before you enable a route. The code does not enforce them
   automation, which can read its raw text.
 - The owner accepts that every write addresses the repository by its path. An
   administrator can put another repository there after the last read that compares the
-  ID of the repository, and that one can then receive the write. This gap is less than
-  30 seconds, because the last check has to end within 30 seconds of the start of the
-  mark. The kinds of write differ:
+  ID of the repository, and that one can then receive the write. For a write through the
+  API of the host this gap is less than 30 seconds, because the last check has to end
+  within 30 seconds of the start of the mark. For a push the gap can last up to 60
+  seconds more, because Git reads the branches again and uploads after the last check.
+  The kinds of write differ:
   - A review request or a comment compares the ID in the last read before the write.
     The answer to a review request names the other repository, so the request stays
     `uncertain`. The receipt of a comment can say `published` with the approved ID,
@@ -706,7 +713,8 @@ Known limits:
   more than four words, or with a comma or a semicolon.
 - The same search refuses a short phrase behind some paths although it names no home,
   such as `/media/logo.svg is in docs/home/a.md`.
-- The readers and the head can change between the last check and the write.
+- The readers and the head can change after their last read, less than 30 seconds before
+  the write leaves.
 - A new request with a new approval posts a second comment.
 - A comment changes the content version of its issue, from which another run may
   have been started.
@@ -791,6 +799,12 @@ the process stops while the run is read. It settles nothing: the `state` of such
 start stays `dispatched`, and a repeat still answers `uncertain` with `hostRun: null`
 and sends nothing. `readCi` shows the run with its present state and its gate.
 
+The call compares the repository and the workflow of the run with the approved ones only
+after this save. If the call ended before that comparison, the saved ID alone does not
+show that the run belongs to the approved workflow. `readCi` makes the same comparison
+each time it reads the run, and the `gate` below is `mismatch` if the repository or
+the workflow differs.
+
 `gate` in the answer of `readCi` says what a run proves about the approved commit:
 
 - `eligible`: the approved attempt finished with success on the approved commit.
@@ -849,9 +863,9 @@ and the message of the commit. Any change of them needs a new approval.
 
 [The policy](../policies/change-merge.ts) names every reason for a refusal. Two of
 them can follow from the request and the configuration alone. Before the operation is
-stored, they leave no operation, and the approval stays usable. If the decision ends
-later in the call, the reason is always `notAdopted`, and there is
-[an operation](#recorded-decisions). The two reasons are:
+stored, they leave no operation, and the approval stays usable. If the merge stops later
+in the call because its decision [ended or changed](#recorded-decisions), the reason is
+always `notAdopted`, and there is an operation. The two reasons are:
 
 - `notAdopted`: no decision names this target and method, or the installation has
   no provider or no reader. Squash, rebase and a direct move of the branch always

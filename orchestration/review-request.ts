@@ -903,9 +903,9 @@ const prepareWrite = Effect.fn(function* (
 ) {
   const prepared = yield* prepareReview(routed, contact, operationId);
 
-  // The text is approved for these readers alone, so they are the last read of the host before the
-  // write. Only the last check of the approval lies between them, which has to end within 30 seconds
-  // of the start of the mark.
+  // The text is approved for these readers alone, so they are the last read of the repository
+  // before the write. The access facts of the caller and the last check of the approval still lie
+  // between them. All of it has to end within 30 seconds of the start of the mark.
   const present = yield* presentReaders(routed, contact);
 
   yield* stopAt(audienceRefusal(routed.terms.visibility, present));
@@ -1603,9 +1603,7 @@ const inspectRouted = Effect.fn(function* (routed: RoutedReview) {
   const refusal = audienceRefusal(terms.visibility, visibility);
 
   // Nobody can approve the text for other readers, so they end the preview before a branch or a
-  // review is read. For a write the readers are the last read of the host. Only the last check of
-  // the approval lies between them and the write, and it has to end within 30 seconds of the start
-  // of the mark.
+  // review is read. A write reads them last instead, as `prepareWrite` explains.
   const inspected = refusal === undefined ? yield* inspectReview(routed) : unreadReview(refusal);
 
   const preview: ReviewPreview = {

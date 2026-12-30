@@ -453,6 +453,14 @@ function adapterFor(
   };
 }
 
+/**
+ * Ignore the accepted ID of a write, for a call that stores no operation.
+ * @returns A step that does nothing.
+ */
+export function keepNothing(): Effect.Effect<void> {
+  return Effect.void;
+}
+
 /** Hold one request in front of the host until the test lets it pass. */
 export type RequestGate = {
   /** Wait until the request stands at the gate. The host has not acted yet. */

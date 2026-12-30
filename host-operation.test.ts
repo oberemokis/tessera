@@ -16,6 +16,7 @@ import { sha256 } from "./digest.ts";
 import { storeAfterMark } from "./last-check-fixture.ts";
 import {
   controlledHost,
+  keepNothing,
   type ControlledHostOptions,
   type LedgerEffect,
   type RequestGate,
@@ -1605,53 +1606,89 @@ function verifyTwoClients({
     },
   );
 
+  /** Hold one reconciliation, let a second one settle the write, and then end a read access. */
+  async function reconcileAcrossLostRead() {
+    const scene = sceneWith({
+      storesOperation: true,
+      finalAbsence: true,
+    });
+
+    const command = await approve("first");
+
+    const services = servicesFor(scene, command);
+
+    scene.host.loseNextRequest();
+
+    const unanswered = await run(command, services);
+
+    const gate = await Effect.runPromise(scene.host.holdNext());
+
+    const first = reconcile(command, services);
+
+    await heldAtHost(gate, first);
+
+    const successor = await reconcile(command, services);
+
+    scene.world.readable.delete("widgets");
+
+    await Effect.runPromise(gate.open);
+
+    const late = await first;
+
+    return {
+      scene,
+      command,
+      unanswered,
+      successor,
+      late,
+      counts: trafficOf(scene),
+      rows: await operations(),
+      deniedEntries: await denials(command),
+    };
+  }
+
+  /** Require a forbidden late answer, one effect, and the lost place only in the audit. */
+  function expectHiddenLostPlace({
+    scene,
+    command,
+    unanswered,
+    successor,
+    late,
+    counts,
+    rows,
+    deniedEntries,
+  }: Awaited<ReturnType<typeof reconcileAcrossLostRead>>) {
+    expectValue(unanswered, uncertain);
+
+    expectValue(successor, observedBy(scene, command));
+
+    expectValue(late, refusedAs("forbidden"));
+
+    expectValue(counts, traffic(3, 1));
+
+    expectValue(rows, [observedRow(scene, command)]);
+
+    // A stored absence takes a number too, so the held call sent attempt 3 after attempt 1. The
+    // audit keeps the lost place that the caller is not told about.
+    expectValue(deniedEntries, [
+      {
+        event: "settle",
+        reason: "stale attempt 3",
+      },
+      {
+        event: "result",
+        reason: "forbidden",
+      },
+    ]);
+  }
+
   it(
     "a reconciliation that lost its place is forbidden once its read access ends",
     /** The stale step must not tell a caller without access that the operation moved on. */
     async function hideLostPlace() {
-      const scene = sceneWith({
-        storesOperation: true,
-        finalAbsence: true,
-      });
+      const lostPlace = await reconcileAcrossLostRead();
 
-      const command = await approve("first");
-
-      const services = servicesFor(scene, command);
-
-      scene.host.loseNextRequest();
-
-      expectValue(await run(command, services), uncertain);
-
-      const gate = await Effect.runPromise(scene.host.holdNext());
-
-      const first = reconcile(command, services);
-
-      await heldAtHost(gate, first);
-
-      expectValue(await reconcile(command, services), observedBy(scene, command));
-
-      scene.world.readable.delete("widgets");
-
-      await Effect.runPromise(gate.open);
-
-      expectValue(await first, refusedAs("forbidden"));
-
-      expectValue(trafficOf(scene), traffic(3, 1));
-
-      expectValue(await operations(), [observedRow(scene, command)]);
-
-      // A stored absence takes a number too, so the held call sent attempt 3 after attempt 1. The
-      // audit keeps the lost place that the caller is not told about.
-      expectValue(await denials(command), [
-        {
-          event: "settle",
-          reason: "stale attempt 3",
-        },
-        {
-          event: "result",
-          reason: "forbidden",
-        },
-      ]);
+      expectHiddenLostPlace(lostPlace);
     },
   );
 
@@ -4642,11 +4679,6 @@ it(
     /** Ask the comment adapter what it shows up to one attempt. */
     function observe(attempt: number) {
       return Effect.runPromise(host.comments.observe(numbered(attempt)));
-    }
-
-    /** Ignore an accepted ID, because this scenario stores no operation. */
-    function keepNothing() {
-      return Effect.void;
     }
 
     /** Send one attempt through the comment adapter. */

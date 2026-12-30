@@ -282,6 +282,44 @@ export const routes = {
   },
 };
 
+/**
+ * Build the detector of a read of one repository itself, which also reports its readers.
+ * @param repositoryPath Path of the repository at GitHub or GitLab.
+ * @returns The detector.
+ */
+export function readsRepositoryAt(repositoryPath: readonly string[]) {
+  /** Match the route of either provider at the end of the address. */
+  function readsRepository({ path }: ReceivedRequest) {
+    const inGithubForm = path.endsWith(routes.github.repository(repositoryPath));
+
+    const inGitlabForm = path.endsWith(routes.gitlab.repository(repositoryPath));
+
+    return inGithubForm || inGitlabForm;
+  }
+
+  return readsRepository;
+}
+
+/** Detect a request that changes something at the host. */
+function changesHost({ method }: ReceivedRequest) {
+  return method !== "GET";
+}
+
+/**
+ * Detect a write whose directly preceding request read the readers of one repository.
+ * @param requests Requests in the order of their arrival.
+ * @param repositoryPath Path of the repository.
+ * @returns False as well without a write, or if the first request is one.
+ */
+export function readersWereReadLast(
+  requests: readonly ReceivedRequest[],
+  repositoryPath: readonly string[],
+) {
+  const beforeWrite = requests[requests.findIndex(changesHost) - 1];
+
+  return beforeWrite !== undefined && readsRepositoryAt(repositoryPath)(beforeWrite);
+}
+
 /** Serve the account route that GitHub and GitLab share, with the release header of GitHub. */
 function sharedAnswers({ principalId }: Identities): (readonly [string, Answer])[] {
   const account = success(

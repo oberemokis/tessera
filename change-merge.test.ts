@@ -3,14 +3,15 @@ import { SqlClient } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
 import { RepositoryBinding } from "./core/repository.ts";
 import { sha256 } from "./digest.ts";
+import { expectUnsentRefusal } from "./host-outcome-fixture.ts";
 import {
   checkThenChange,
+  countingStore,
   expectCheckedLast,
   storeAfterMark,
-  storeCheckedBy,
   watchLastCheck,
 } from "./last-check-fixture.ts";
-import { callerAfter } from "./owner-fixture.ts";
+import { callerSteppingBeforeFacts, replaceDecisions, withdrawDecision } from "./owner-fixture.ts";
 import { decodeApproval } from "./policies/approval.ts";
 import { accounts, checkBody, moment, refusal } from "./runtime/change-inspection-fixture.ts";
 import {
@@ -810,17 +811,12 @@ postgresSuite(
 
     /** Identify the caller and withdraw every decision before its facts resolve. */
     function withdrawingCaller(decisions: Decisions) {
-      /** Remove every decision. */
-      function removeDecisions() {
-        decisions.length = 0;
-      }
-
       /** Withdraw before the facts of one request to the host. */
       function beforeFacts() {
-        return Effect.sync(removeDecisions);
+        return withdrawDecision(decisions);
       }
 
-      return callerAfter(caller, beforeFacts);
+      return callerSteppingBeforeFacts(caller, beforeFacts);
     }
 
     /**
@@ -887,14 +883,9 @@ postgresSuite(
 
       const decisions = [world.merge.adoption(projectId)];
 
-      /** Remove every decision. */
-      function removeDecisions() {
-        decisions.length = 0;
-      }
-
       const services = servicesFor(world, {
         adoptions: decisions,
-        store: storeAfterMark(Effect.sync(removeDecisions)),
+        store: storeAfterMark(withdrawDecision(decisions)),
       });
 
       const receipt = yield* mergeChange(request, authority, services);
@@ -908,14 +899,10 @@ postgresSuite(
 
     /** Require a refusal of a stored operation that nothing sent after its mark. */
     function expectUnsentAfterMark(observed: Effect.Success<ReturnType<typeof mergeAcrossMark>>) {
-      expect(observed).toMatchObject({
-        receipt: refusedAsStored,
-        writes: 0,
-        rows: [
-          {
-            state: "absent",
-          },
-        ],
+      expectUnsentRefusal(observed.writes, observed.receipt, observed.rows, "notAdopted");
+
+      expect(observed.receipt).toMatchObject({
+        stored: true,
       });
     }
 
@@ -929,8 +916,16 @@ postgresSuite(
       },
     );
 
-    /** Merge and replace the recorded decisions right after the last check passed. */
-    function mergeAcrossLastCheck(laterDecisions: (world: World) => Decisions) {
+    /** Put the later decisions in place of the recorded ones, in the list that the call reads. */
+    function replaceAll(decisions: Decisions, later: Decisions) {
+      replaceDecisions(decisions, later);
+    }
+
+    /** Merge and change the recorded decisions right after the last check passed. */
+    function mergeAcrossLastCheck(
+      laterDecisions: (world: World) => Decisions,
+      record: (decisions: Decisions, later: Decisions) => void = replaceAll,
+    ) {
       return inWorld(
         Effect.fn(
           /** Merge once with decisions that change behind the last check. */
@@ -939,24 +934,22 @@ postgresSuite(
 
             const decisions: Decisions = [world.merge.adoption(projectId)];
 
-            let passedChecks = 0;
-
-            /** Put the later decisions in place of the recorded ones. */
-            function replaceDecisions() {
-              passedChecks += 1;
-
-              decisions.splice(0, decisions.length, ...laterDecisions(world));
+            /** Record the later decisions from now on. */
+            function recordLater() {
+              record(decisions, laterDecisions(world));
             }
+
+            const { store, countChecks } = countingStore(checkThenChange, recordLater, authority);
 
             const services = servicesFor(world, {
               adoptions: decisions,
-              store: storeCheckedBy(checkThenChange(replaceDecisions), authority),
+              store,
             });
 
             const receipt = yield* mergeChange(request, authority, services);
 
             return {
-              passedChecks,
+              passedChecks: countChecks(),
               receipt,
               outcome: outcomeOf(world, receipt),
               rows: yield* storedStates,
@@ -1017,6 +1010,106 @@ postgresSuite(
       /** An equal decision changes nothing about the merge. */
       async function mergeUnderEqualDecision() {
         const observed = await mergeAcrossLastCheck(equalDecision);
+
+        expectMergedOnce(observed);
+      },
+    );
+
+    /** Record the first decision with some of its terms changed. */
+    function changedDecision(changes: Parameters<MergeHost["adoption"]>[1]) {
+      /** Build the changed decision for one world. */
+      function later({ merge }: World): Decisions {
+        return [merge.adoption(projectId, changes)];
+      }
+
+      return later;
+    }
+
+    // `mergeUnderEqualDecision` records an equal decision at the same moment, so it is the control of
+    // these rows.
+    test.each([
+      {
+        change: "asks for two approvals",
+        changes: {
+          approvals: 2,
+        },
+      },
+      {
+        change: "no longer asks for resolved discussions",
+        changes: {
+          resolvedDiscussions: false,
+        },
+      },
+      {
+        change: "requires one more check",
+        changes: {
+          checks: {
+            candidate: {
+              kind: "head",
+            },
+            checks: [
+              {
+                kind: "check",
+                appId: mergeCheck.producerId,
+                name: mergeCheck.name,
+              },
+              {
+                kind: "check",
+                appId: mergeCheck.producerId,
+                name: "audit",
+              },
+            ],
+          },
+        },
+      },
+    ] as const)(
+      "sends no merge when the decision $change after the last check passed",
+      /** The approval and the checks used the earlier terms. */
+      async function refuseChangedDecision({ changes }) {
+        const observed = await mergeAcrossLastCheck(changedDecision(changes));
+
+        expectUnsentAfterPassedCheck(observed);
+      },
+    );
+
+    /** Change the terms of the recorded object itself, which stays in the list. */
+    function changeInPlace([recorded]: Decisions) {
+      if (recorded === undefined) {
+        throw Error("No decision is recorded");
+      }
+
+      Object.assign(recorded, {
+        approvals: 2,
+      });
+    }
+
+    // `mergeUnderEqualDecision` is the control of this test.
+    test(
+      "sends no merge when the recorded decision is changed in place after the last check passed",
+      /** The same object in the list asks for more than the checks used. */
+      async function refuseDecisionChangedInPlace() {
+        const observed = await mergeAcrossLastCheck(noDecision, changeInPlace);
+
+        expectUnsentAfterPassedCheck(observed);
+      },
+    );
+
+    /** Record the first decision together with one for another branch. */
+    function addedDecision({ merge }: World): Decisions {
+      return [
+        merge.adoption(projectId),
+        merge.adoption(projectId, {
+          targetBranch: "release",
+        }),
+      ];
+    }
+
+    // Control of `refuseChangedDecision`: a decision that does not cover this merge changes nothing.
+    test(
+      "merges once when a decision for another branch is added after the last check passed",
+      /** The decision of this merge stays as it was. */
+      async function mergeUnderAddedDecision() {
+        const observed = await mergeAcrossLastCheck(addedDecision);
 
         expectMergedOnce(observed);
       },

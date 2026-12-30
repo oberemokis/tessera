@@ -9,6 +9,7 @@ import type { HostIntent } from "./core/host-operation.ts";
 import { sha256 } from "./digest.ts";
 import {
   confirmThenWait,
+  countingStore,
   expectCheckedLast,
   failedChecks,
   failingStatement,
@@ -27,9 +28,10 @@ import { ciPlan, previewCi, readCi, startCi, type CiServices } from "./orchestra
 import {
   approvalFacts,
   approveWrite,
-  callerAfter,
+  callerSteppingBeforeFacts,
   ownerServices,
   projectId,
+  replaceDecisions,
   savedBinding,
   type OwnerAuthority,
   type OwnerFacts,
@@ -826,7 +828,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
     /** Put the decisions of the case in place of the recorded ones. */
     function applyChange() {
-      decisions.splice(0, decisions.length, ...change(decision));
+      replaceDecisions(decisions, change(decision));
     }
 
     /** Change the decisions before the facts of the repository resolve. */
@@ -836,7 +838,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
     const changed = await receiptOf(world, request, authority, {
       decisions,
-      caller: callerAfter(readerOf, beforeFacts),
+      caller: callerSteppingBeforeFacts(readerOf, beforeFacts),
     });
 
     const launches = world.ci.forge.launches().length;
@@ -1187,18 +1189,23 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     },
   );
 
+  /** Require one started run at the host and a published receipt without a reason. */
+  function expectStartedOnce(launches: readonly unknown[], receipt: unknown) {
+    expectFields(receipt, {
+      result: "published",
+      reason: null,
+    });
+
+    expectEqual(launches.length, 1);
+  }
+
   test.each(forms)(
     "starts once on the %s host when an equal decision replaces the recorded one",
     /** The replacement happens at the same moment as a changed one. */
     async function startWithEqualCopy(form) {
       const { world, receipt } = await startAcrossChange(form, withEqualCopy);
 
-      expectFields(receipt, {
-        result: "published",
-        reason: null,
-      });
-
-      expectEqual(world.ci.forge.launches().length, 1);
+      expectStartedOnce(world.ci.forge.launches(), receipt);
     },
   );
 
@@ -1214,9 +1221,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
     const decisions = [decision];
 
-    /** Replace the decision. */
-    function replaceDecision() {
-      decisions.splice(0, 1, ...change(decision));
+    /** Put the decisions of the case in place of the recorded one. */
+    function applyChange() {
+      replaceDecisions(decisions, change(decision));
     }
 
     /** Start with this step in place of the one of the real store. */
@@ -1233,7 +1240,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     return {
       world,
       authority,
-      replaceDecision,
+      applyChange,
       startWith,
     };
   }
@@ -1260,28 +1267,18 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
   async function startWithDecisionChangedInLastCheck(
     form: CiForm,
     change: DecisionChange,
-    ordered: LastCheckMoment["ordered"],
+    joinWithCheck: LastCheckMoment["joinWithCheck"],
   ) {
-    const { world, authority, replaceDecision, startWith } = await approveChangingStart(
-      form,
-      change,
-    );
+    const { world, authority, applyChange, startWith } = await approveChangingStart(form, change);
 
-    let checks = 0;
+    const { store, countChecks } = countingStore(joinWithCheck, applyChange, authority);
 
-    /** Count the last checks and replace the decision. */
-    function replaceCounted() {
-      checks += 1;
-
-      replaceDecision();
-    }
-
-    const receipt = await startWith(storeCheckedBy(ordered(replaceCounted), authority));
+    const receipt = await startWith(store);
 
     return {
       world,
       receipt,
-      checks,
+      checks: countChecks(),
     };
   }
 
@@ -1297,26 +1294,36 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     ];
   }
 
+  /** Require a refused start that sent nothing and left a stored operation without a run. */
+  function expectUnsentStoredStart(
+    launches: readonly unknown[],
+    receipt: unknown,
+    rows: unknown,
+    reason: string,
+  ) {
+    expectUnsentRefusal(launches, receipt, rows, reason);
+
+    expectFields(receipt, {
+      hostRun: null,
+      stored: true,
+    });
+  }
+
   test.each(inEveryForm(atBothMoments(decisionChanges)))(
     "sends nothing and names $reason when $cause $moment on the $form host",
     /** The operation is marked already, so the receipt says that it is stored. */
-    async function nameDecisionChange({ form, reason, change, ordered }) {
+    async function nameDecisionChange({ form, reason, change, joinWithCheck }) {
       const { world, receipt, checks } = await startWithDecisionChangedInLastCheck(
         form,
         change,
-        ordered,
+        joinWithCheck,
       );
 
       const rows = await rowsOf("tessera_host_operations");
 
       expectEqual(checks, 1);
 
-      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, reason);
-
-      expectFields(receipt, {
-        hostRun: null,
-        stored: true,
-      });
+      expectUnsentStoredStart(world.ci.forge.launches(), receipt, rows, reason);
     },
   );
 
@@ -1324,39 +1331,29 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     "sends nothing and names $reason when $cause right after the mark on the $form host",
     /** The route is judged again before the sender starts, which leaves the operation stored. */
     async function nameChangeAfterMark({ form, reason, change }) {
-      const { world, replaceDecision, startWith } = await approveChangingStart(form, change);
+      const { world, applyChange, startWith } = await approveChangingStart(form, change);
 
-      const receipt = await startWith(storeAfterMark(Effect.sync(replaceDecision)));
+      const receipt = await startWith(storeAfterMark(Effect.sync(applyChange)));
 
       const rows = await rowsOf("tessera_host_operations");
 
-      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, reason);
-
-      expectFields(receipt, {
-        hostRun: null,
-        stored: true,
-      });
+      expectUnsentStoredStart(world.ci.forge.launches(), receipt, rows, reason);
     },
   );
 
   test.each(inEveryForm(lastCheckMoments))(
     "starts once on the $form host when an equal decision arrives $moment",
     /** The replacement happens at the same moment as a changed one. */
-    async function startAcrossEqualCopy({ form, ordered }) {
+    async function startAcrossEqualCopy({ form, joinWithCheck }) {
       const { world, receipt, checks } = await startWithDecisionChangedInLastCheck(
         form,
         recordedAgain,
-        ordered,
+        joinWithCheck,
       );
 
       expectEqual(checks, 1);
 
-      expectFields(receipt, {
-        result: "published",
-        reason: null,
-      });
-
-      expectEqual(world.ci.forge.launches().length, 1);
+      expectStartedOnce(world.ci.forge.launches(), receipt);
     },
   );
 
@@ -1402,6 +1399,18 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     ...failedChecks,
   ];
 
+  /** Require a refused start that sent nothing and whose receipt does not report it as stored. */
+  function expectUnsentStartWithoutStoredFlag(
+    launches: readonly unknown[],
+    receipt: unknown,
+    rows: unknown,
+    reason: string,
+  ) {
+    expectUnsentRefusal(launches, receipt, rows, reason);
+
+    expect(receipt).not.toHaveProperty("stored");
+  }
+
   test.each(inEveryForm(startFailedChecks))(
     "names $expected.reason when $cause in the last check on the $form host",
     /** Only a check that denied the authority says "forbidden". */
@@ -1410,9 +1419,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       const rows = await rowsOf("tessera_host_operations");
 
-      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, expected.reason);
-
-      expect(receipt).not.toHaveProperty("stored");
+      expectUnsentStartWithoutStoredFlag(world.ci.forge.launches(), receipt, rows, expected.reason);
     },
   );
 
@@ -1425,14 +1432,24 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
         confirmThenWait("29 seconds"),
       );
 
-      expectFields(receipt, {
-        result: "published",
-        reason: null,
-      });
-
-      expectEqual(world.ci.forge.launches().length, 1);
+      expectStartedOnce(world.ci.forge.launches(), receipt);
     },
   );
+
+  /** Require one published start whose approval was asked behind the last access facts. */
+  function expectStartCheckedLast(
+    launches: readonly unknown[],
+    receipt: unknown,
+    seen: Parameters<typeof expectCheckedLast>[0],
+  ) {
+    expectFields(receipt, {
+      result: "published",
+    });
+
+    expectEqual(launches.length, 1);
+
+    expectCheckedLast(seen);
+  }
 
   test.each(forms)(
     "asks for the approval of a start on the %s host behind the last access facts",
@@ -1458,13 +1475,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
         caller,
       });
 
-      expectFields(receipt, {
-        result: "published",
-      });
+      const observedCheck = seen();
 
-      expectEqual(world.ci.forge.launches().length, 1);
-
-      expectCheckedLast(seen());
+      expectStartCheckedLast(world.ci.forge.launches(), receipt, observedCheck);
     },
   );
 
@@ -1521,7 +1534,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
       return Effect.sync(stepInLook);
     }
 
-    return callerAfter(caller, beforeFacts);
+    return callerSteppingBeforeFacts(caller, beforeFacts);
   }
 
   /** Answer every request of the look with an outage, after a step of the test. */
@@ -2217,6 +2230,13 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     },
   ] as const;
 
+  /** Require one start at the host and an operation that keeps no run ID. */
+  function expectNoKeptId(kept: readonly unknown[], launches: readonly unknown[]) {
+    expectEqual(kept, [null]);
+
+    expectEqual(launches.length, 1);
+  }
+
   test.each(inEveryForm(unprovenAnswers))(
     "keeps no run ID after the answer $mode on the $form host",
     /** No answer names an accepted run. */
@@ -2233,11 +2253,50 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       const kept = await keptIds();
 
-      expectEqual(kept, [null]);
-
-      expectEqual(world.ci.forge.launches().length, 1);
+      expectNoKeptId(kept, world.ci.forge.launches());
     },
   );
+
+  /** Describe what remains of a start whose accepted answer names a run that was not approved. */
+  type ForeignStart = {
+    /** Supply the receipt of the start. */
+    readonly receipt: unknown;
+
+    /** List the IDs that the operations keep. */
+    readonly kept: readonly unknown[];
+
+    /** Supply the answer of the read. */
+    readonly shown: unknown;
+
+    /** List the starts that reached the host. */
+    readonly launches: readonly unknown[];
+  };
+
+  /** Require an uncertain start that keeps the run ID, shows a mismatch and sent once. */
+  function expectForeignRunShown({ receipt, kept, shown, launches }: ForeignStart) {
+    expectFields(receipt, {
+      result: "uncertain",
+      hostRun: null,
+    });
+
+    expectEqual(kept, [keptRunId]);
+
+    expectFields(shown, {
+      success: {
+        operations: [
+          {
+            state: "dispatched",
+            run: {
+              id: "51600000001",
+            },
+            gate: "mismatch",
+          },
+        ],
+      },
+    });
+
+    expectEqual(launches.length, 1);
+  }
 
   test.each(inEveryForm(foreignRuns))(
     "shows a run of another $other as a mismatch on the $form host",
@@ -2257,28 +2316,12 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       const shown = await read(world, authority);
 
-      expectFields(receipt, {
-        result: "uncertain",
-        hostRun: null,
+      expectForeignRunShown({
+        receipt,
+        kept,
+        shown,
+        launches: world.ci.forge.launches(),
       });
-
-      expectEqual(kept, [keptRunId]);
-
-      expectFields(shown, {
-        success: {
-          operations: [
-            {
-              state: "dispatched",
-              run: {
-                id: "51600000001",
-              },
-              gate: "mismatch",
-            },
-          ],
-        },
-      });
-
-      expectEqual(world.ci.forge.launches().length, 1);
     },
   );
 
@@ -2361,6 +2404,16 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     };
   }
 
+  /** Require a process that ended well and printed the receipt of the only start. */
+  function expectStartedProcess(exit: unknown, printed: string, launches: readonly unknown[]) {
+    expectFields(exit, {
+      code: 0,
+    });
+
+    // The exit is required first, so that a failed process shows its diagnostics.
+    expectStartedOnce(launches, JSON.parse(printed));
+  }
+
   test(
     "publishes a start that runs in a process of its own",
     /** The control of the stopped process. The host holds nothing. */
@@ -2375,16 +2428,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       const exit = await started.closed;
 
-      expectFields(exit, {
-        code: 0,
-      });
+      const printed = started.printed();
 
-      expectFields(JSON.parse(started.printed()), {
-        result: "published",
-        reason: null,
-      });
-
-      expectEqual(world.ci.forge.launches().length, 1);
+      expectStartedProcess(exit, printed, world.ci.forge.launches());
     },
     30000,
   );

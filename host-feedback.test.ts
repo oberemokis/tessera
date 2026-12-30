@@ -9,27 +9,29 @@ import {
   publishFeedback,
   type ChangeComment,
   type ChangeFinding,
+  type FeedbackPreview,
   type FeedbackServices,
   type IssueUpdate,
 } from "./orchestration/host-feedback.ts";
 import { expectPublishedOnce, expectUnsentRefusal } from "./host-outcome-fixture.ts";
 import {
   checkThenChange,
+  countingStore,
   expectCheckedLast,
   revokingStore,
   storeAfterReadChecks,
-  storeCheckedBy,
   watchLastCheck,
 } from "./last-check-fixture.ts";
 import {
   approveWrite,
-  callerAfter,
+  callerSteppingBeforeFacts,
   callerOnceAt,
   ownerServices,
   projectId,
+  replaceDecisions,
   savedBinding,
   withdrawDecision,
-  withdrawDecisionAndRead,
+  withdrawDecisionAndReadAccess,
   type OwnerAuthority,
   type OwnerFacts,
 } from "./owner-fixture.ts";
@@ -46,10 +48,9 @@ import {
 } from "./runtime/host-feedback-fixture.ts";
 import {
   firstSite,
+  readersWereReadLast,
   repositoryServers,
-  routes as hostRoutes,
   syntheticToken,
-  type ReceivedRequest,
 } from "./runtime/repository-host-fixture.ts";
 import {
   addressFlaws,
@@ -60,6 +61,9 @@ import {
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { readFeedbackReceipts, recordFeedback } from "./state/postgres-feedback.ts";
+
+/** Withdraw the decisions of a call and end the read access to its repository. */
+const withdrawTargetDecisionAndAccess = withdrawDecisionAndReadAccess(reviewTarget.alias);
 
 /** Start the controlled servers. They close when the test ends. */
 function openServers() {
@@ -1671,6 +1675,9 @@ postgresSuite(
           observed: null,
         });
 
+        // A denied check is no ended decision.
+        expect(receipt).not.toHaveProperty("stored");
+
         expectEqual(world.forge.writes(), []);
 
         expectEqual((await storedRows(database)).operations, 1);
@@ -1699,25 +1706,23 @@ postgresSuite(
 
       const routes = [world.route(projectId)];
 
-      let passedChecks = 0;
-
-      /** Put the later decisions in place of the recorded ones. */
-      function replaceDecisions() {
-        passedChecks += 1;
-
-        routes.splice(0, routes.length, ...later(world));
+      /** Record the later decisions from now on. */
+      function recordLater() {
+        replaceDecisions(routes, later(world));
       }
+
+      const { store, countChecks } = countingStore(checkThenChange, recordLater, authority);
 
       const returned = await publish(database, world, request, authority, {
         routes,
-        store: storeCheckedBy(checkThenChange(replaceDecisions), authority),
+        store,
       });
 
       return {
         world,
         authority,
         returned,
-        passedChecks,
+        passedChecks: countChecks(),
       };
     }
 
@@ -1876,7 +1881,7 @@ postgresSuite(
     }
 
     /** Put another repository with equal readers at the approved path. */
-    function replaceRepository({ forge }: World) {
+    function exchangeRepository({ forge }: World) {
       return Effect.sync(
         /** Change which repository the host reports from now on. */
         function exchange() {
@@ -1892,7 +1897,7 @@ postgresSuite(
       async function refuseExchangedRepository(lateCase) {
         const { world, returned, wasReached } = await publishAcrossTargetRead(
           lateCase,
-          replaceRepository,
+          exchangeRepository,
         );
 
         const outcomes = await storedOutcomes(database);
@@ -1929,27 +1934,6 @@ postgresSuite(
       },
     );
 
-    /** Detect a read of the target repository itself, which also reports its readers. */
-    function readsRepository({ path }: ReceivedRequest) {
-      const inGithubForm = path.endsWith(hostRoutes.github.repository(reviewTarget.path));
-
-      const inGitlabForm = path.endsWith(hostRoutes.gitlab.repository(reviewTarget.path));
-
-      return inGithubForm || inGitlabForm;
-    }
-
-    /** Detect a request that changes something at the host. */
-    function changesHost({ method }: ReceivedRequest) {
-      return method !== "GET";
-    }
-
-    /** Give the request that arrived directly before the first write, as a list of at most one. */
-    function requestBeforeWrite(requests: readonly ReceivedRequest[]) {
-      const firstWrite = requests.findIndex(changesHost);
-
-      return requests.slice(firstWrite - 1, firstWrite);
-    }
-
     test.each(atBothHosts(lateLosses))(
       "writes one $kind at $form when the readers stay after its last read",
       /** The same step runs at the same moment. The readers are the last read before the write. */
@@ -1961,13 +1945,13 @@ postgresSuite(
 
         const receipt = Result.getOrThrow(returned);
 
-        const lastRequest = requestBeforeWrite(world.servers.first.requests());
+        const requests = world.servers.first.requests();
 
         expectEqual(wasReached(), true);
 
         expectPublishedOnce(world.forge.writes(), receipt, authority);
 
-        expectEqual(lastRequest.map(readsRepository), [true]);
+        expectEqual(readersWereReadLast(requests, reviewTarget.path), true);
       },
     );
 
@@ -1976,7 +1960,7 @@ postgresSuite(
      * which it first does between the reservation and the mark.
      */
     async function publishAcrossReservation(
-      during: (world: World, routes: ReturnType<World["route"]>[]) => Effect.Effect<void>,
+      during: (routes: ReturnType<World["route"]>[], world: World) => Effect.Effect<void>,
     ) {
       const world = await openWorld("github");
 
@@ -1990,11 +1974,11 @@ postgresSuite(
 
       /** Build the step at the time of one read of the facts. */
       function step() {
-        return during(world, routes);
+        return during(routes, world);
       }
 
       const returned = await publish(database, world, request, authority, {
-        caller: callerAfter(readerOf, step),
+        caller: callerSteppingBeforeFacts(readerOf, step),
         routes,
       });
 
@@ -2069,7 +2053,7 @@ postgresSuite(
       "returns no receipt of a comment when read access ends with the decision",
       /** The stored operation is not named to a caller who may no longer read it. */
       async function denyWithdrawnAndUnreadable() {
-        const { world, returned } = await publishAcrossReservation(withdrawDecisionAndRead);
+        const { world, returned } = await publishAcrossReservation(withdrawTargetDecisionAndAccess);
 
         const receiptsAfter = await receipts();
 
@@ -2101,7 +2085,7 @@ postgresSuite(
         // Both end after the mark has checked the reads and before it asks for the approval.
         const returned = await publish(database, world, request, authority, {
           routes,
-          store: storeAfterReadChecks(withdrawDecisionAndRead(world, routes)),
+          store: storeAfterReadChecks(withdrawTargetDecisionAndAccess(routes, world)),
         });
 
         const outcomes = await storedOutcomes(database);
@@ -2351,80 +2335,95 @@ postgresSuite(
       },
     );
 
-    test.each(forms)(
-      "previews the path, side and line of a finding at $form",
-      /** Name the line to the approver, also when the finding is refused. */
-      async function previewLine({ form }) {
-        const world = await openWorld(form);
+    /** Describe one finding whose line the preview has to name. */
+    type PreviewedLine = {
+      /** Say the situation in the title. */
+      readonly situation: string;
 
-        const request = changeFinding(world);
+      /** Select the side of the changed file. */
+      readonly side: "old" | "new";
 
-        const authority = await approve(database, request);
+      /** Number the line on that side. */
+      readonly line: number;
 
-        expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
-          refusal: null,
-          position: {
-            path: changedPath,
-            side: "new",
-            line: 5,
-          },
-        });
+      /** Replace some services of the preview. */
+      readonly changes: Partial<FeedbackServices>;
 
-        const outside = changeFinding(world, {
-          position: {
-            path: changedPath,
-            side: "new",
-            line: 40,
-          },
-        });
+      /** Name the expected reason against the write, or null without one. */
+      readonly refusal: FeedbackReason | null;
+    };
 
-        expectFields(Result.getOrThrow(await preview(database, world, outside, authority)), {
-          refusal: "position",
-          position: {
-            path: changedPath,
-            side: "new",
-            line: 40,
-          },
-        });
+    const previewedLines: readonly PreviewedLine[] = [
+      {
+        situation: "a finding",
+        side: "new",
+        line: 5,
+        changes: {},
+        refusal: null,
+      },
+      {
+        situation: "a refused finding",
+        side: "new",
+        line: 40,
+        changes: {},
+        refusal: "position",
+      },
+      {
+        situation: "a finding on a removed line",
+        side: "old",
+        line: 4,
+        changes: {},
+        refusal: null,
+      },
+      {
+        situation: "a finding without its decision",
+        side: "new",
+        line: 5,
+        changes: {
+          routes: [],
+        },
+        refusal: "disabled",
+      },
+    ];
 
-        const removed = changeFinding(world, {
-          requestId: "REQUEST-removed",
-          position: {
-            path: changedPath,
-            side: "old",
-            line: 4,
-          },
-        });
+    /** Approve one finding and preview it with the facts of this moment. */
+    async function previewFinding(
+      form: HostForm,
+      build: (world: World) => Publication,
+      changes: Partial<FeedbackServices>,
+    ) {
+      const world = await openWorld(form);
 
-        const removedAuthority = await approve(database, removed);
+      const request = build(world);
 
-        const shownRemoved = Result.getOrThrow(
-          await preview(database, world, removed, removedAuthority),
-        );
+      const authority = await approve(database, request);
 
-        expectFields(shownRemoved, {
-          refusal: null,
-        });
+      return Result.getOrThrow(await preview(database, world, request, authority, changes));
+    }
 
-        expectExactly(shownRemoved.position, {
+    /** Require the reason against a previewed finding and nothing but the parts of its line. */
+    function expectPreviewedLine(
+      shown: Awaited<ReturnType<typeof previewFinding>>,
+      refusal: FeedbackReason | null,
+      position: ChangeFinding["position"],
+    ) {
+      expectFields(shown, {
+        refusal,
+      });
+
+      expectExactly(shown.position, position);
+    }
+
+    test.each(atBothHosts(previewedLines))(
+      "previews the path, side and line of $situation at $form",
+      /** Name the line to the approver, whatever the answer about the write is. */
+      async function previewLine({ form, side, line, changes, refusal }) {
+        const shown = await previewFinding(form, findingAt(changedPath, side, line), changes);
+
+        expectPreviewedLine(shown, refusal, {
           path: changedPath,
-          side: "old",
-          line: 4,
-        });
-
-        const withoutRoute = Result.getOrThrow(
-          await preview(database, world, request, authority, {
-            routes: [],
-          }),
-        );
-
-        expectFields(withoutRoute, {
-          refusal: "disabled",
-          position: {
-            path: changedPath,
-            side: "new",
-            line: 5,
-          },
+          side,
+          line,
         });
       },
     );
@@ -2468,23 +2467,117 @@ postgresSuite(
       },
     );
 
+    /** Publish one request and receive its result with the body that reached the host. */
+    async function sendOne(world: World, request: Publication) {
+      const receipt = await publishApproved(database, world, request);
+
+      const bodies = world.forge
+        .writes()
+        .slice(-1)
+        .map(
+          /** Give the marker of every operation the same text, because their IDs differ. */
+          function unmarked({ body }) {
+            return body.replaceAll(markerOf(String(receipt.operationId)), "<operation>");
+          },
+        );
+
+      return {
+        result: receipt.result,
+        bodies,
+      };
+    }
+
+    /** Publish a finding and then the same finding with two unknown fields. */
+    async function sendWithUnknownKeys(form: HostForm) {
+      const world = await openWorld(form);
+
+      const request = changeFinding(world);
+
+      // Both objects keep the form in which a caller without types would send them.
+      const position = Object.assign({}, request.position, {
+        note: "unapproved-position-value",
+      });
+
+      const undecoded = Object.assign({}, request, {
+        requestId: "REQUEST-unknown",
+        position,
+        note: "unapproved-request-value",
+      });
+
+      const clean = await sendOne(world, request);
+
+      const unknown = await sendOne(world, undecoded);
+
+      return {
+        clean,
+        unknown,
+        writes: world.forge.writes().length,
+      };
+    }
+
+    /** Require that the unknown fields changed nothing of what reached the host. */
+    function expectOnlyApprovedFields({
+      clean,
+      unknown,
+      writes,
+    }: Awaited<ReturnType<typeof sendWithUnknownKeys>>) {
+      expectEqual([clean.result, unknown.result], ["published", "published"]);
+
+      expectEqual(writes, 2);
+
+      expectEqual(unknown.bodies, clean.bodies);
+
+      expectWithout(unknown.bodies.join(), [
+        "unapproved-position-value",
+        "unapproved-request-value",
+      ]);
+    }
+
+    test.each(forms)(
+      "sends only the approved fields of a comment with unknown keys at $form",
+      /** The same finding without the unknown keys is the control. */
+      async function sendApprovedFields({ form }) {
+        const observed = await sendWithUnknownKeys(form);
+
+        expectOnlyApprovedFields(observed);
+      },
+    );
+
+    /** Preview both other kinds and a finding without a body, under the approval of a finding. */
+    async function previewWithoutLine(form: HostForm) {
+      const world = await openWorld(form);
+
+      const authority = await approve(database, changeFinding(world));
+
+      const unplanned = changeFinding(world, {
+        text: "",
+      });
+
+      const previews: FeedbackPreview[] = [];
+
+      for (const request of [issueUpdate(world), changeComment(world), unplanned]) {
+        previews.push(Result.getOrThrow(await preview(database, world, request, authority)));
+      }
+
+      return previews;
+    }
+
+    /** Require that no preview names a line. */
+    function expectNoPosition(previews: readonly FeedbackPreview[]) {
+      for (const shown of previews) {
+        expectFields(shown, {
+          position: null,
+        });
+      }
+    }
+
     test.each(forms)(
       "previews no line without a line comment or a body at $form",
       /** Keep the field empty for the other kinds and for a request without a body. */
       async function previewNoLine({ form }) {
-        const world = await openWorld(form);
+        const previews = await previewWithoutLine(form);
 
-        const authority = await approve(database, changeFinding(world));
-
-        const unplanned = changeFinding(world, {
-          text: "",
-        });
-
-        for (const request of [issueUpdate(world), changeComment(world), unplanned]) {
-          expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
-            position: null,
-          });
-        }
+        expectNoPosition(previews);
       },
     );
 
@@ -2660,6 +2753,89 @@ postgresSuite(
       },
     );
 
+    /**
+     * Publish and preview a request with undecoded fields, observe what that left behind and only
+     * then publish the decoded request under the same approval.
+     */
+    async function sendUndecodedThenDecoded(build: (world: World) => Publication, fields: object) {
+      const world = await openWorld("github");
+
+      const request = build(world);
+
+      const authority = await approve(database, request);
+
+      const rowsBefore = await storedRows(database);
+
+      // The request keeps the form in which a caller without types would send it.
+      const undecoded = Object.assign({}, request, fields);
+
+      const requestsBefore = world.servers.first.requests().length;
+
+      const answer = await publish(database, world, undecoded, authority);
+
+      const shown = await preview(database, world, undecoded, authority);
+
+      const requestsAfter = world.servers.first.requests().length;
+
+      const rowsAfter = await storedRows(database);
+
+      const storedReceipts = await receipts();
+
+      const decoded = await publish(database, world, request, authority);
+
+      return {
+        answer,
+        shown,
+        requestsBefore,
+        requestsAfter,
+        textBefore: rowsBefore.text,
+        textAfter: rowsAfter.text,
+        storedReceipts,
+        decoded,
+      };
+    }
+
+    /** Require a refusal before a payload without any trace, and a published decoded request. */
+    function expectRefusedUndecoded({
+      answer,
+      shown,
+      requestsBefore,
+      requestsAfter,
+      textBefore,
+      textAfter,
+      storedReceipts,
+      decoded,
+    }: Awaited<ReturnType<typeof sendUndecodedThenDecoded>>) {
+      expectFields(answer, {
+        success: {
+          result: "refused",
+          reason: "form",
+          operationId: null,
+          payloadDigest: null,
+        },
+      });
+
+      expectFields(shown, {
+        success: {
+          refusal: "form",
+          body: null,
+          position: null,
+        },
+      });
+
+      expectEqual(requestsAfter, requestsBefore);
+
+      expectEqual(textAfter, textBefore);
+
+      expectEqual(storedReceipts, []);
+
+      expectFields(decoded, {
+        success: {
+          result: "published",
+        },
+      });
+    }
+
     test.each([
       {
         name: "an unknown update",
@@ -2713,47 +2889,9 @@ postgresSuite(
       "sends and stores nothing for $name",
       /** The decoded request under the same approval is the control. */
       async function refuseUndecoded({ build, fields }) {
-        const world = await openWorld("github");
+        const observed = await sendUndecodedThenDecoded(build, fields);
 
-        const request = build(world);
-
-        const authority = await approve(database, request);
-
-        const before = await storedRows(database);
-
-        // The request keeps the form in which a caller without types would send it.
-        const undecoded = Object.assign({}, request, fields);
-
-        const requestCount = world.servers.first.requests().length;
-
-        expectFields(await publish(database, world, undecoded, authority), {
-          success: {
-            result: "refused",
-            reason: "form",
-            operationId: null,
-            payloadDigest: null,
-          },
-        });
-
-        expectFields(await preview(database, world, undecoded, authority), {
-          success: {
-            refusal: "form",
-            body: null,
-            position: null,
-          },
-        });
-
-        expectEqual(world.servers.first.requests().length, requestCount);
-
-        expectEqual((await storedRows(database)).text, before.text);
-
-        expectEqual(await receipts(), []);
-
-        expectFields(await publish(database, world, request, authority), {
-          success: {
-            result: "published",
-          },
-        });
+        expectRefusedUndecoded(observed);
       },
     );
   },

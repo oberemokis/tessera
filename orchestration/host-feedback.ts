@@ -866,6 +866,29 @@ function inspectTarget(
   });
 }
 
+/**
+ * Describe a destination with other readers than the approved ones. Nobody can approve the text for
+ * them, so the page and what the check of the target found stay out of the preview.
+ */
+function withheldInspection(
+  refusal: FeedbackReason,
+  visibility: Inspection["visibility"],
+): Inspection {
+  return {
+    visibility,
+    url: null,
+    place: Result.fail(refusal),
+  };
+}
+
+/** Describe a destination with the approved readers by what the check of the target found. */
+function readInspection(checked: TargetCheck, visibility: Inspection["visibility"]): Inspection {
+  return {
+    ...checked,
+    visibility,
+  };
+}
+
 /** Run every check that asks the verified destination. The preview and the write share them. */
 const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact: Contact) {
   const { provider, request } = routed;
@@ -874,31 +897,16 @@ const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact:
 
   const checked = yield* inspectTarget(routed, contact);
 
-  // The text is approved for these readers alone, so they are the last read of the host before the
-  // write. Only the last check of the approval lies between them, which has to end within 30 seconds
-  // of the start of the mark.
+  // The text is approved for these readers alone, so they are the last read of the repository
+  // before the write. The access facts of the caller and the last check of the approval still lie
+  // between them. All of it has to end within 30 seconds of the start of the mark.
   const visibility = yield* provider.visibility(api, path, request.destination.repositoryId);
 
   const refusal = audienceRefusal(request.visibility, visibility);
 
-  if (refusal !== undefined) {
-    // Nobody can approve the text for other readers. The preview therefore shows only this reason,
-    // without the page and without what the check of the target found.
-    const exposed: Inspection = {
-      visibility,
-      url: null,
-      place: Result.fail(refusal),
-    };
-
-    return exposed;
-  }
-
-  const inspection: Inspection = {
-    ...checked,
-    visibility,
-  };
-
-  return inspection;
+  return refusal === undefined
+    ? readInspection(checked, visibility)
+    : withheldInspection(refusal, visibility);
 });
 
 /** Require that every check at the destination passed. */

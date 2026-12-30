@@ -534,6 +534,43 @@ function isPush({ method, path }: ServerRequest) {
   return method === "POST" && path.endsWith("/git-receive-pack");
 }
 
+/** Detect the request with which a client asks for the refs that it could fetch. */
+function isListing({ method, path }: ServerRequest) {
+  return method === "GET" && path.endsWith("/info/refs?service=git-upload-pack");
+}
+
+/** Hold requests until enough of them wait at the same time. */
+function meetingPoint() {
+  const met = Promise.withResolvers<void>();
+
+  let missing = 0;
+
+  /** Hold every later request until this many have arrived. The ones after them pass at once. */
+  function expect(count: number) {
+    missing = count;
+  }
+
+  /** Wait for the other requests. Without an expected number, nothing waits. */
+  async function join() {
+    if (missing === 0) {
+      return;
+    }
+
+    missing -= 1;
+
+    if (missing === 0) {
+      met.resolve();
+    }
+
+    await met.promise;
+  }
+
+  return {
+    expect,
+    join,
+  };
+}
+
 /** Read the port of a listening server. */
 function listeningPort(server: Server) {
   const address = server.address();
@@ -570,6 +607,8 @@ function serverControls() {
 
   const steps: PushStep[] = [];
 
+  const listings = meetingPoint();
+
   /** Answer the next requests in this mode. Only a redirect and a report use the detail. */
   function control(mode: ServerMode, detail = closedAddress) {
     setting = {
@@ -603,6 +642,8 @@ function serverControls() {
     current,
     beforePush,
     runStep,
+    holdListings: listings.expect,
+    joinListings: listings.join,
   };
 }
 
@@ -674,6 +715,10 @@ function requestHandler(
       requestCredential(response);
 
       return;
+    }
+
+    if (isListing(description)) {
+      await controls.joinListings();
     }
 
     const body = await readBody(request);
@@ -786,6 +831,10 @@ export async function gitServer() {
     pushes: handler.pushes,
     control: controls.control,
     beforePush: controls.beforePush,
+
+    /** Hold the lists of refs for a fetch until this many clients have asked for one. */
+    holdListings: controls.holdListings,
+
     close,
   };
 }
@@ -868,6 +917,11 @@ export async function publicationProject(root: string) {
     }
   }
 
+  /** Send every later push through a Git remote to this address. The fetch URL stays. */
+  function movePushUrl(name: string, url: string) {
+    runGit(root, ["remote", "set-url", "--push", name, url]);
+  }
+
   /**
    * Commit files on top of a base without a ref, and return the commit ID. The commit keeps the
    * other files of the base. A null content removes the path.
@@ -894,6 +948,7 @@ export async function publicationProject(root: string) {
   return {
     ...delivery,
     addRemote,
+    movePushUrl,
     commitOn,
     snapshot,
   };

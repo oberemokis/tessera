@@ -3,7 +3,7 @@ import { SqlClient } from "effect/sql";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 import type { HostStore } from "./orchestration/host-operation.ts";
-import { callerAfter, type OwnerAuthority, type ReaderOf } from "./owner-fixture.ts";
+import { callerSteppingBeforeFacts, type OwnerAuthority, type ReaderOf } from "./owner-fixture.ts";
 import { hostOperationStore } from "./state/postgres-host-operations.ts";
 
 /** Receive the step that the store takes as the last check of a marked request. */
@@ -104,24 +104,56 @@ export function checkThenChange(change: () => void): LastCheck {
   return checked;
 }
 
+/**
+ * Supply the real store with a counted last check that is joined with a change.
+ * @param joinWithCheck Orders the change and the check.
+ * @param change Change that runs with each last check.
+ * @param authority Consumed approval of the write.
+ * @returns The store for one call, and a function that gives the number of last checks.
+ */
+export function countingStore(
+  joinWithCheck: (change: () => void) => LastCheck,
+  change: () => void,
+  authority: OwnerAuthority,
+) {
+  let checks = 0;
+
+  /** Count the check that this change belongs to. */
+  function changeCounted() {
+    checks += 1;
+
+    change();
+  }
+
+  /** Give the number of last checks so far. */
+  function countChecks() {
+    return checks;
+  }
+
+  return {
+    store: storeCheckedBy(joinWithCheck(changeCounted), authority),
+    countChecks,
+  };
+}
+
 /** Describe when something changes around the last check of a write. */
 export type LastCheckMoment = {
   /** Name the moment in the title. */
   readonly moment: string;
 
   /** Join the change with the real check in the order of the moment. */
-  readonly ordered: (change: () => void) => LastCheck;
+  readonly joinWithCheck: (change: () => void) => LastCheck;
 };
 
 /** List both moments around the last check. */
 export const lastCheckMoments: readonly LastCheckMoment[] = [
   {
     moment: "before the last check",
-    ordered: changeThenCheck,
+    joinWithCheck: changeThenCheck,
   },
   {
     moment: "after the last check passed",
-    ordered: checkThenChange,
+    joinWithCheck: checkThenChange,
   },
 ];
 
@@ -269,7 +301,7 @@ export function watchLastCheck(
 
   return {
     store: storeCheckedBy(checkThenChange(countCheck), authority),
-    caller: callerAfter(readerOf, beforeFacts),
+    caller: callerSteppingBeforeFacts(readerOf, beforeFacts),
     seen,
   };
 }

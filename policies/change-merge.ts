@@ -5,7 +5,10 @@ import { coversTarget, type RouteTarget } from "./host-write.ts";
 
 /** Name why a merge is not available. No reason contains a value of the request or the host. */
 export const MergeReason = S.Literals([
-  /** No recorded decision names this project, repository, account, target branch and method. */
+  /**
+   * No recorded decision names this project, repository, account, target branch and method, or the
+   * decision has changed since the checks of the merge began.
+   */
   "notAdopted",
   /** The merge would go through a queue, which no decision can adopt. */
   "queue",

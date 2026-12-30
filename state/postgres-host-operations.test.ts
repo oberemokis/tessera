@@ -2192,28 +2192,67 @@ postgresSuite(
 
     /** Declare the cases of the ID that an accepted answer leaves. */
     function declareAcceptedIds() {
+      /** Read every stored operation and every entry of the trail. */
+      async function storeState() {
+        const rows = await operations();
+
+        const trail = await everyAuditEntry();
+
+        return {
+          rows,
+          trail,
+        };
+      }
+
+      /** Require that the stored operations and the trail are the same as before. */
+      function expectSameStore(
+        after: Awaited<ReturnType<typeof storeState>>,
+        before: Awaited<ReturnType<typeof storeState>>,
+      ) {
+        expectValue(after.rows, before.rows);
+
+        expectValue(after.trail, before.trail);
+      }
+
+      /** Require the first ID as the only change of the stored row, and the trail of before. */
+      function expectOnlyIdStored(
+        after: Awaited<ReturnType<typeof storeState>>,
+        before: Awaited<ReturnType<typeof storeState>>,
+      ) {
+        const [row] = before.rows;
+
+        expectValue(after.rows, [
+          {
+            ...row,
+            accepted_effect_id: firstEffect,
+          },
+        ]);
+
+        expectValue(after.trail, before.trail);
+      }
+
       test(
         "stores the ID for the current ticket and changes nothing else",
         /** The version, the state, the receipt and the audit stay. */
         async function storeId() {
           const { ticket } = await marked("first");
 
-          const [before] = await operations();
-
-          const trail = await everyAuditEntry();
+          const before = await storeState();
 
           await keep(ticket, firstEffect);
 
-          expectValue(await operations(), [
-            {
-              ...before,
-              accepted_effect_id: firstEffect,
-            },
-          ]);
+          const after = await storeState();
 
-          expectValue(await everyAuditEntry(), trail);
+          expectOnlyIdStored(after, before);
         },
       );
+
+      /** Require a blocked call, and the ID of the live database only. */
+      async function expectOnlyLiveId(refused: Promise<unknown>, kept: unknown) {
+        await expectBlocked(refused);
+
+        expectValue(kept, [keptRow("first", firstEffect), keptRow("second", null)]);
+      }
 
       test(
         "refuses a restored copy and stores nothing there",
@@ -2227,11 +2266,21 @@ postgresSuite(
 
           await database().runPromise(holdRestore);
 
-          await expectBlocked(keep(restored.ticket, secondEffect));
+          const refused = keep(restored.ticket, secondEffect);
 
-          expectValue(await keptRows(), [keptRow("first", firstEffect), keptRow("second", null)]);
+          // The rows are read only after the call ended.
+          await Promise.allSettled([refused]);
+
+          const kept = await keptRows();
+
+          await expectOnlyLiveId(refused, kept);
         },
       );
+
+      /** Require that the first operation alone is stored, with the first ID. */
+      function expectFirstIdKept(kept: unknown) {
+        expectValue(kept, [keptRow("first", firstEffect)]);
+      }
 
       test(
         "keeps the first of two IDs",
@@ -2243,9 +2292,40 @@ postgresSuite(
 
           await keep(ticket, secondEffect);
 
-          expectValue(await keptRows(), [keptRow("first", firstEffect)]);
+          const kept = await keptRows();
+
+          expectFirstIdKept(kept);
         },
       );
+
+      /** Offer an ID with a ticket that may keep none, and then another one with the control. */
+      async function keepBesideControl(ignored: Ticket, control: Ticket) {
+        const before = await storeState();
+
+        await keep(ignored, firstEffect);
+
+        const after = await storeState();
+
+        await keep(control, secondEffect);
+
+        const kept = await keptRows();
+
+        return {
+          before,
+          after,
+          kept,
+        };
+      }
+
+      /** Require that the first call changed nothing, and these kept IDs after the control. */
+      function expectOnlyControlKept(
+        { before, after, kept }: Awaited<ReturnType<typeof keepBesideControl>>,
+        rows: readonly object[],
+      ) {
+        expectSameStore(after, before);
+
+        expectValue(kept, rows);
+      }
 
       test(
         "stores nothing for a stale ticket",
@@ -2257,19 +2337,9 @@ postgresSuite(
 
           const repeated = sendingTicket(await mark(sent, command, minute));
 
-          const stored = await operations();
+          const observed = await keepBesideControl(sent, repeated);
 
-          const trail = await everyAuditEntry();
-
-          await keep(sent, firstEffect);
-
-          expectValue(await operations(), stored);
-
-          expectValue(await everyAuditEntry(), trail);
-
-          await keep(repeated, secondEffect);
-
-          expectValue(await keptRows(), [keptRow("first", secondEffect)]);
+          expectOnlyControlKept(observed, [keptRow("first", secondEffect)]);
         },
       );
 
@@ -2324,21 +2394,24 @@ postgresSuite(
 
           const control = await marked("second");
 
-          const stored = await operations();
+          const observed = await keepBesideControl(closed, control.ticket);
 
-          const trail = await everyAuditEntry();
-
-          await keep(closed, firstEffect);
-
-          expectValue(await operations(), stored);
-
-          expectValue(await everyAuditEntry(), trail);
-
-          await keep(control.ticket, secondEffect);
-
-          expectValue(await keptRows(), [keptRow("first", null), keptRow("second", secondEffect)]);
+          expectOnlyControlKept(observed, [
+            keptRow("first", null),
+            keptRow("second", secondEffect),
+          ]);
         },
       );
+
+      /** Require the settled ticket in this state, and the first ID still in its row. */
+      function expectSettledBesideId(settled: Ticket, kept: unknown, state: Ticket["state"]) {
+        expectFields(settled, {
+          fence: 2,
+          state,
+        });
+
+        expectFirstIdKept(kept);
+      }
 
       test.each<
         [
@@ -2360,12 +2433,11 @@ postgresSuite(
 
           await keep(ticket, firstEffect);
 
-          expectFields(await settle(ticket, outcome), {
-            fence: 2,
-            state,
-          });
+          const settled = await settle(ticket, outcome);
 
-          expectValue(await keptRows(), [keptRow("first", firstEffect)]);
+          const kept = await keptRows();
+
+          expectSettledBesideId(settled, kept, state);
         },
       );
     }

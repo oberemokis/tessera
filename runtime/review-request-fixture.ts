@@ -509,7 +509,7 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
   }
 
   /** Put another repository at the path of the target. Its branches and reviews look the same. */
-  function exchangeTarget() {
+  function exchangeRepository() {
     atTarget = {
       ...reviewTarget,
       repositoryId: exchangedId,
@@ -787,7 +787,7 @@ function reviewForge(server: LoopbackServer, form: HostForm) {
 
   return {
     setVisibility,
-    exchangeTarget,
+    exchangeRepository,
     setBranch,
     open,
     change,
@@ -812,6 +812,11 @@ function repositoryReport({ path, repositoryId }: ReviewSite) {
     full_name: path.join("/"),
     path_with_namespace: path.join("/"),
   };
+}
+
+/** Detect a site whose identity never changes. The forge answers for the target itself. */
+function keepsIdentity(site: ReviewSite) {
+  return site !== reviewTarget;
 }
 
 /** Serve the identity of one repository in both wire formats. */
@@ -855,10 +860,12 @@ export function reviewHost(servers: Servers, form: HostForm) {
 
   const mappings = new Map(host.directory.mappings);
 
-  // The forge answers for the target itself, because its readers and its identity can change.
-  serveRepository(servers.first, reviewFork);
+  /** Serve the unchanging identity of one site. */
+  function serveSite(site: ReviewSite) {
+    serveRepository(servers.first, site);
+  }
 
-  serveRepository(servers.first, reviewSibling);
+  sites.filter(keepsIdentity).forEach(serveSite);
 
   for (const site of sites) {
     mappings.set(site.alias, {

@@ -3925,6 +3925,95 @@ it.live(
   ),
 );
 
+/** Build the confirmation of two writes, which succeeds only once both of them have asked. */
+function confirmationForBoth(bothAsked: Deferred.Deferred<void>) {
+  let asked = 0;
+
+  /** Count the question, and release both writes at the second one. */
+  function ask() {
+    asked += 1;
+
+    return asked === 2 ? Effect.asVoid(Deferred.succeed(bothAsked, undefined)) : Effect.void;
+  }
+
+  return Effect.andThen(Effect.suspend(ask), Deferred.await(bothAsked));
+}
+
+/** Start two writes of one run at once, and release their confirmations together. */
+function writeTogether(servers: Servers) {
+  return Effect.gen(
+    /** Run both writes in one run and count what arrived. */
+    function* writeBoth() {
+      const host = servers.host();
+
+      const saved = yield* savedTarget(host);
+
+      servers.first.answerWrite("POST", sampleWriteRoute, createdPull);
+
+      const confirmation = confirmationForBoth(yield* Deferred.make<void>());
+
+      /** Start both writes and keep both outcomes. */
+      function run({ api }: VerifiedWrite) {
+        const attempt = Effect.result(api.write(sampleWrite, confirmation));
+
+        return Effect.all([attempt, attempt], {
+          concurrency: "unbounded",
+        });
+      }
+
+      const outcomes = yield* accepted(
+        writeWithSaved(host, saved, callerFor(firstSite.alias), githubWork(run)),
+      );
+
+      return {
+        outcomes,
+        writes: writesAt(servers.first).length,
+      };
+    },
+  );
+}
+
+/** Require one accepted answer, one exhausted refusal and one write, whichever call won. */
+function expectOneWriteOfTwo({
+  outcomes,
+  writes,
+}: Effect.Success<ReturnType<typeof writeTogether>>) {
+  const answers = outcomes.filter(Result.isSuccess);
+
+  const refusals = outcomes.filter(Result.isFailure);
+
+  expect(answers).toMatchObject([
+    {
+      success: acceptedWrite,
+    },
+  ]);
+
+  expect(refusals).toMatchObject([
+    {
+      failure: {
+        _tag: "RepositoryFailure",
+        reason: "Exhausted",
+      },
+    },
+  ]);
+
+  expectEqual(writes, 1);
+}
+
+it.live(
+  "send one of two writes of a run that wait for their confirmation at the same time",
+  onServers(
+    Effect.fn(
+      /** `writeTwice` is the control for writes in a row. */
+      function* sendOneOfTwo(servers) {
+        const observed = yield* writeTogether(servers);
+
+        expectOneWriteOfTwo(observed);
+      },
+    ),
+  ),
+);
+
 /** Record the steps of a write in the order in which they happen. */
 function stepLog() {
   const steps: string[] = [];

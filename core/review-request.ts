@@ -83,7 +83,7 @@ export const ReviewReason = S.Literals([
 export type ReviewReason = typeof ReviewReason.Type;
 
 /** Describe one new text of an existing review. */
-const TextEdit = S.Struct({
+const TextChange = S.Struct({
   /** Select the text. */
   field: S.Literals([
     /** The change replaces the title. */
@@ -97,12 +97,12 @@ const TextEdit = S.Struct({
 });
 
 /** Receive one new text of an existing review. */
-export type TextChange = typeof TextEdit.Type;
+export type TextChange = typeof TextChange.Type;
 
 /** Describe the change of one field of an existing review. */
-const ReviewEdit = S.Union([
+const ReviewChange = S.Union([
   /** The title or the body gets another text. */
-  TextEdit,
+  TextChange,
 
   /** The review changes between a draft and a ready one. */
   S.Struct({
@@ -115,10 +115,10 @@ const ReviewEdit = S.Union([
 ]);
 
 /** Receive the change of one field of an existing review. */
-export type ReviewChange = typeof ReviewEdit.Type;
+export type ReviewChange = typeof ReviewChange.Type;
 
 /** Reject undeclared fields, since a dropped one could name a change that nobody approved. */
-export const decodeReviewEdit = S.decodeUnknownResult(ReviewEdit, {
+export const decodeReviewEdit = S.decodeUnknownResult(ReviewChange, {
   onExcessProperty: "error",
 });
 
@@ -255,7 +255,8 @@ export const ReviewReceipt = S.Struct({
 
   /**
    * Supply what was read after the outcome, and null if nothing was read or a value of the host does
-   * not fit here.
+   * not fit here. A page address with white space or a hidden character does not fit, so it drops
+   * the whole description.
    */
   observed: S.NullOr(
     S.Struct({

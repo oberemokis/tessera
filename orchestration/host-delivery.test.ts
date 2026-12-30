@@ -255,7 +255,10 @@ async function sendToSoundAndRefusing() {
 
   const refused = await sendTo(refusing, unneeded.mayStillSend, progress);
 
-  const questions = [sound.asked.length, unneeded.asked.length];
+  const questions = {
+    sound: sound.asked.length,
+    refused: unneeded.asked.length,
+  };
 
   return {
     sent,
@@ -266,10 +269,7 @@ async function sendToSoundAndRefusing() {
   };
 }
 
-/**
- * Require a sound call that succeeds and a refused call that never asks for the approval. The
- * questions are those of the sound call and of the refused one.
- */
+/** Require a sound call that succeeds and a refused call that never asks for the approval. */
 function expectRefusalWithoutQuestion({
   sent,
   refused,
@@ -281,7 +281,10 @@ function expectRefusalWithoutQuestion({
 
   expect(refused).toEqual(Result.fail(refusal));
 
-  expect(questions).toEqual([1, 0]);
+  expect(questions).toEqual({
+    sound: 1,
+    refused: 0,
+  });
 
   expect(progress.answer).toBeNull();
 }

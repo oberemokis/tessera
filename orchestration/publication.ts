@@ -1274,6 +1274,8 @@ function pushAdapter(call: PushCall): HostAdapter {
 /**
  * Start the delivery of one publication, which pushes at most once however often it is dispatched.
  * Of two overlapping dispatches, the one that finds the push started reports the shared answer.
+ * A second dispatch can answer `refused` while the first one still inspects the branches. This says
+ * nothing about the push of the first one, which can still start.
  * Run `prepare` before the dispatch, because a push without a prepared copy is refused.
  * No production code calls this function. Tests use it to dispatch one delivery twice.
  * @param publication Planned publication with its trusted services.
