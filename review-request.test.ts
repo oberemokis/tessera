@@ -10,6 +10,7 @@ import type { ReviewReason, ReviewReceipt, ReviewChange } from "./core/review-re
 import { jsonDigest } from "./digest.ts";
 import {
   checkThenChange,
+  denyThenChange,
   confirmAfter,
   expectUnsentRefusal,
   failedChecks,
@@ -3768,8 +3769,11 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  /** Publish an approved opening and replace its decisions right after the last check passed. */
-  async function publishAcrossLastCheck(later: (world: World) => readonly ReviewRoute[]) {
+  /** Publish an approved opening and replace its decisions around the last check. */
+  async function publishAcrossLastCheck(
+    later: (world: World) => readonly ReviewRoute[],
+    ordered: (change: () => void) => LastCheck = checkThenChange,
+  ) {
     const world = await openWorld();
 
     const request = openRequest(world);
@@ -3778,17 +3782,17 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
 
     const routes = [routeTo(world)];
 
-    let passedChecks = 0;
+    let lastChecks = 0;
 
     /** Put the later decisions in place of the recorded ones. */
     function replaceRoutes() {
-      passedChecks += 1;
+      lastChecks += 1;
 
       routes.splice(0, routes.length, ...later(world));
     }
 
     const returned = await publish(world, request, authority, {
-      store: storeCheckedBy(checkThenChange(replaceRoutes), authority),
+      store: storeCheckedBy(ordered(replaceRoutes), authority),
       routes,
     });
 
@@ -3796,7 +3800,7 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
       world,
       authority,
       returned,
-      passedChecks,
+      lastChecks,
     };
   }
 
@@ -3814,11 +3818,11 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     "names a decision withdrawn after the last check passed as disabled and sends nothing",
     /** The decisions are read again before the write leaves. */
     async function refuseRouteWithdrawnAfterLastCheck() {
-      const { world, returned, passedChecks } = await publishAcrossLastCheck(noRoute);
+      const { world, returned, lastChecks } = await publishAcrossLastCheck(noRoute);
 
       const rows = await rowsOf("tessera_host_operations");
 
-      expectEqual(passedChecks, 1);
+      expectEqual(lastChecks, 1);
 
       expectUnsentRefusal(world.forge.writes(), returned, rows, "disabled");
 
@@ -3828,14 +3832,28 @@ function testReviewRequests({ database, reconnect }: DatabaseFixture) {
     },
   );
 
-  // The test above, with a decision at the same moment, is the control of this one.
+  test(
+    "names a denied last check and not a decision that is withdrawn right after it",
+    /** The check already gave the reason, so the decisions are not read again. */
+    async function nameDenialBeforeDecision() {
+      const { world, returned, lastChecks } = await publishAcrossLastCheck(noRoute, denyThenChange);
+
+      const rows = await rowsOf("tessera_host_operations");
+
+      expectEqual(lastChecks, 1);
+
+      expectUnsentRefusal(world.forge.writes(), returned, rows, "forbidden");
+    },
+  );
+
+  // The test of the withdrawn decision, at the same moment, is the control of this one.
   test(
     "publishes once when an equal decision is recorded after the last check passed",
     /** An equal decision changes nothing about the write. */
     async function publishUnderEqualRoute() {
-      const { world, authority, returned, passedChecks } = await publishAcrossLastCheck(equalRoute);
+      const { world, authority, returned, lastChecks } = await publishAcrossLastCheck(equalRoute);
 
-      expectEqual(passedChecks, 1);
+      expectEqual(lastChecks, 1);
 
       expectFields(returned, {
         result: "published",

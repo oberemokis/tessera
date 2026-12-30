@@ -143,6 +143,20 @@ export function revokedCheck(confirm: ConfirmStep, { scope }: OwnerAuthority): C
   return Effect.gen(revokeThenConfirm);
 }
 
+/**
+ * Revoke the approval and run the real check, then change something before its denial returns.
+ * @param change Step that begins after the check has denied the write.
+ * @returns The check, which denies the write and cannot see the change.
+ */
+export function denyThenChange(change: () => void): LastCheck {
+  /** Put the change behind the denied check. */
+  function denied(confirm: ConfirmStep, authority: OwnerAuthority): ConfirmStep {
+    return checkThenChange(change)(revokedCheck(confirm, authority), authority);
+  }
+
+  return denied;
+}
+
 /** Describe a last check that stops the write. */
 type FailedCheck = {
   /** Name the cause in the title. */

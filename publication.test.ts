@@ -16,6 +16,7 @@ import type {
 import {
   changeThenCheck,
   checkThenChange,
+  denyThenChange,
   failingStatement,
   revokedCheck,
   storeAfterReadChecks,
@@ -2486,6 +2487,33 @@ function testPublications({ database, reconnect }: DatabaseFixture) {
       expectEqual(count(), 1);
 
       expectEqual(world.git.refs(world.path), new Map([[main, world.project.base]]));
+    },
+  );
+
+  test(
+    "names a denied last check and not a decision that is withdrawn right after it",
+    /** The check already gave the reason, so the decisions are not read again. */
+    async function nameDenialBeforeRoute() {
+      const world = await openWorld();
+
+      const request = requestFor(world);
+
+      const authority = await approve(world, request);
+
+      const routes = [routeTo(world)];
+
+      const { store, count } = reroutingStore(authority, routes, [], denyThenChange);
+
+      const answer = await publish(world, request, authority, {
+        routes,
+        store,
+      });
+
+      const rows = await storedRows();
+
+      expectEqual(count(), 1);
+
+      expectUnsentRefusal(world.git.pushes(), answer, rows, "forbidden");
     },
   );
 
