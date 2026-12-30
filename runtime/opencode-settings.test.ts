@@ -34,6 +34,7 @@ import {
   type Control,
   type ControlEvidence,
 } from "./restrictions.ts";
+import { excusing, startupControls } from "./route-fixture.ts";
 
 /** Name a place that a shared service would read besides the compiled settings. */
 type Place =
@@ -624,7 +625,25 @@ it(
   },
 );
 
-it.each(["homedrive", "HOMEPATH"])(
+it(
+  "pass a win32 variable that the route names in another letter case",
+  /** Windows reads a variable under every spelling, and the given one arrives. */
+  function passOtherCase() {
+    const given = {
+      PROBE_KEY: "synthetic-probe-key",
+    };
+
+    const restricted = windowsEnvironment(given, ["probe_key"]);
+
+    expectEnvironment(restricted, {
+      ...fixedEnvironment(),
+      ...windowsProfile,
+      PROBE_KEY: "synthetic-probe-key",
+    });
+  },
+);
+
+it.each(["homedrive", "HOMEPATH", "home", "userprofile"])(
   "refuse to name %s on win32, which belongs to the service",
   /** Another approved variable of the same environment arrives. */
   function refuseWindowsHomeName(name) {
@@ -3071,6 +3090,54 @@ it(
   },
 );
 
+it(
+  "refuse a missing repository without a service, with startup controls optional",
+  /** The options excuse the unknown service, but never the missing repository. */
+  function refuseUnnamedWithoutRepository() {
+    const layout = createLayout();
+
+    const route = excusing(approvedRoute(), ...startupControls);
+
+    const { restriction } = route;
+
+    const present = activationEvidence(route, layout.first, pid);
+
+    removeGitEntry(layout.first);
+
+    const missing = activationEvidence(route, layout.first, pid);
+
+    const admitted = decideRestriction(restriction, present, "activation");
+
+    const blocked = decideRestriction(restriction, missing, "activation");
+
+    /** Describe the excused finding of one control of the unknown service. */
+    function serviceFinding(control: Control) {
+      return finding(restriction.stage, unprovableControl(control, "service"));
+    }
+
+    /** Describe the finding of one control that the missing repository blocks. */
+    function repositoryFinding(control: Control) {
+      return finding(restriction.stage, unprovableControl(control, "worktree"));
+    }
+
+    expectEvidence(present, unprovable("service"));
+
+    expectEvidence(missing, [...unprovable("service"), ...startupControls.map(noRepository)]);
+
+    expectDecision(admitted, {
+      admitted: true,
+      digest: restrictionDigest(restriction),
+      gaps: startupControls.map(serviceFinding),
+      isolated: [],
+    });
+
+    expectDecision(blocked, {
+      admitted: false,
+      blockers: startupControls.map(repositoryFinding),
+    });
+  },
+);
+
 it.each<{
   /** Describe the refused Git directory in the title. */
   readonly content: string;
@@ -3106,6 +3173,28 @@ it.each<{
       createRepository(path);
 
       rmSync(join(path, "HEAD"));
+    },
+  },
+  {
+    content: "no refs",
+    /** Keep HEAD and the object directory alone. */
+    create: function createWithoutRefs(path) {
+      createRepository(path);
+
+      rmSync(join(path, "refs"), {
+        recursive: true,
+      });
+    },
+  },
+  {
+    content: "no objects",
+    /** Keep HEAD and the ref directory alone. */
+    create: function createWithoutObjects(path) {
+      createRepository(path);
+
+      rmSync(join(path, "objects"), {
+        recursive: true,
+      });
     },
   },
 ])(

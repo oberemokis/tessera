@@ -2,6 +2,8 @@ import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import { requireAuthenticated } from "./opencode-authentication.ts";
 import { remote } from "./opencode.ts";
+import type { Control } from "./restrictions.ts";
+import { startupControls } from "./route-fixture.ts";
 import { RuntimeFailure } from "./runtime.ts";
 
 /** The synthetic origin of the service. */
@@ -74,20 +76,24 @@ function requireOver(send: typeof fetch) {
   return requireAuthenticated(baseUrl, send, stage, remote);
 }
 
-/** The service is refused with blockers under the name of the stage. */
+/** Describe the blocker of one startup control for a service that anybody can control. */
+function openBlocker(control: Control) {
+  return {
+    stage,
+    control,
+    verdict: "deny",
+    source: "service",
+    rule: "Unapproved",
+  };
+}
+
+/** The service is refused with one blocker for each startup control, and no other one. */
 function expectDenied(failure: unknown) {
   expect(failure).toBeInstanceOf(RuntimeFailure);
 
   expect(failure).toHaveProperty("reason", "Denied");
 
-  expect(failure).toHaveProperty(
-    "blockers",
-    expect.arrayContaining([
-      expect.objectContaining({
-        stage,
-      }),
-    ]),
-  );
+  expect(failure).toHaveProperty("blockers", startupControls.map(openBlocker));
 }
 
 /** The outcome of the request is unknown. */

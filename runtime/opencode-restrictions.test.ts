@@ -1428,29 +1428,41 @@ it.each<{
   /** Supply the approved model. */
   readonly approved: VariantModel;
 
-  /** Supply the model that runs. */
-  readonly used: VariantModel;
+  /** Supply the model of the agent. */
+  readonly agent: VariantModel;
+
+  /** Supply the model of the session. */
+  readonly session: VariantModel;
 }>([
   {
     pair: "no variant and the default one",
     approved: approvedModel,
-    used: defaultModel,
+    agent: defaultModel,
+    session: defaultModel,
   },
   {
     pair: "the default variant and none",
     approved: defaultModel,
-    used: approvedModel,
+    agent: approvedModel,
+    session: approvedModel,
   },
   {
     pair: "the same named variant",
     approved: highModel,
-    used: highModel,
+    agent: highModel,
+    session: highModel,
+  },
+  {
+    pair: "a variant that the agent leaves open",
+    approved: highModel,
+    agent: approvedModel,
+    session: highModel,
   },
 ])(
   "admit a model with $pair",
-  /** An absent variant equals `default`. */
-  function admitVariant({ approved, used }) {
-    const decision = judgeModels(approved, used, used);
+  /** An absent variant equals `default`, and an agent without one keeps the approved variant. */
+  function admitVariant({ approved, agent, session }) {
+    const decision = judgeModels(approved, agent, session);
 
     expectDecision(decision, admission());
   },
@@ -1653,6 +1665,69 @@ it.each(wrongCopies)(
   },
 );
 
+it(
+  "admit root instructions beside one loaded nested instruction",
+  /** Each loaded part counts only for its own path. */
+  function admitNestedBesideRoot() {
+    const nestedText = "Write plainly.";
+
+    const root = approvedRoute();
+
+    const route: RestrictedRoute = {
+      ...root,
+      instructions: [
+        ...root.instructions,
+        {
+          path: "docs/AGENTS.md",
+          digest: sha256(nestedText),
+        },
+      ],
+    };
+
+    const nested: ContextPart = {
+      ...instructionPart(),
+      title: "docs/AGENTS.md",
+      text: nestedText,
+    };
+
+    const observed = observedWith({
+      context: liveContext(route.tools, [instructionPart(), nested]),
+      supplied: new Map([["AGENTS.md", 0]]),
+    });
+
+    const decision = judge(observed, route);
+
+    expectDecision(decision, admission(route));
+  },
+);
+
+/** Load the root instruction under its absolute path beside this many supplied copies. */
+function absoluteRootInstruction(supplied: number): Observed {
+  const part: ContextPart = {
+    ...instructionPart(),
+    title: join(checkout, "AGENTS.md"),
+  };
+
+  return observedWith({
+    context: liveContext(approvedRoute().tools, [part]),
+    supplied: new Map([["AGENTS.md", supplied]]),
+  });
+}
+
+it(
+  "refuse a supplied copy of root instructions loaded under an absolute path",
+  /** The same part passes while the submission holds no copy. */
+  function refuseAbsoluteCopy() {
+    const refused = judge(absoluteRootInstruction(1));
+
+    const accepted = judge(absoluteRootInstruction(0));
+
+    expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
+
+    expectDecision(accepted, admission());
+  },
+);
+
 it.each(wrongCopies)(
   "refuse optional instructions loaded $loaded and supplied $supplied times",
   /** No option excuses the number of copies of a root instruction. */
@@ -1728,6 +1803,7 @@ it.each([
   ".ENV",
   ".env.production",
   "production.env",
+  "production.envrc",
   "PRODUCTION.ENV",
   ".env-prod",
   ".Env-Prod",

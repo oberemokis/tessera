@@ -220,6 +220,34 @@ it(
 );
 
 it(
+  "give a count above one for an approved file that the checkout does not have",
+  /** A copy of the approved text cannot stand for the missing file, and neither can none. */
+  function refuseMissingFile() {
+    const approved = {
+      "AGENTS.md": rules,
+    };
+
+    const route = approving(approved);
+
+    const bare = checkoutWith({});
+
+    const whole = checkoutWith(approved);
+
+    const copied = suppliedCounts(route, bare, rules);
+
+    const omitted = suppliedCounts(route, bare, "Check the tests.");
+
+    const accepted = suppliedCounts(route, whole, rules);
+
+    expectRefusedCount(copied);
+
+    expectRefusedCount(omitted);
+
+    expectCount(accepted, 1);
+  },
+);
+
+it(
   "give a count above one for a link to a file in another place",
   /** The linked text has the approved digest, and it still is not the file of the checkout. */
   function refuseLinkedFile() {
