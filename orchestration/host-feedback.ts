@@ -6,7 +6,7 @@ import {
   DiffRevision,
   type FeedbackReason,
   FeedbackReceipt,
-  type LinePosition,
+  LinePosition,
   UpdateKind,
   type Visibility,
 } from "../core/host-feedback.ts";
@@ -52,6 +52,7 @@ import {
 import {
   deliverWrite,
   inspectBetweenReads,
+  keepWithheld,
   sendPrepared,
   settledFacts,
   storedFact,
@@ -246,7 +247,7 @@ export type FeedbackPreview = {
     /** The request was refused before a body existed. */
     | null;
 
-  /** Receive the line that the comment belongs to, also for a refused finding. */
+  /** Receive the line that the comment belongs to. A refused finding with a body has it too. */
   readonly position:
     /** The approval covers this line. */
     | LinePosition
@@ -259,7 +260,7 @@ export type FeedbackPreview = {
     | string
     /**
      * The issue or the change was not read, the number belongs to something else, or the address
-     * contains a hidden character.
+     * contains white space or a hidden character.
      */
     | null;
 
@@ -281,6 +282,30 @@ const decodeUpdate = S.decodeUnknownResult(UpdateKind);
 function hasUnknownUpdate(request: FeedbackRequest) {
   // A caller can pass data that no type has checked, and the body would repeat it as approved.
   return request.kind === "issue.update" && Result.isFailure(decodeUpdate(request.update));
+}
+
+/** Name and number a line as an approved position does. */
+const { side: lineSide, line: lineNumber } = LinePosition.fields;
+
+/** Validate the side and the number of a line. The path is left out, as it has its own reason. */
+const decodeLine = S.decodeUnknownResult(
+  S.Struct({
+    /** Select the side whose numbers count. */
+    side: lineSide,
+
+    /** Supply the number of the line on that side. */
+    line: lineNumber,
+  }),
+);
+
+/** Detect a finding on a line that no file can have. Any other text names no line. */
+function hasMalformedLine(request: FeedbackRequest) {
+  return request.kind === "change.finding" && Result.isFailure(decodeLine(request.position));
+}
+
+/** Detect a value of another form than its type promises. */
+function hasUnknownForm(request: FeedbackRequest) {
+  return hasUnknownUpdate(request) || hasMalformedLine(request);
 }
 
 /** Find a tab or a line feed, which a text may contain but a path may not. */
@@ -322,7 +347,7 @@ function formRefusal(request: FeedbackRequest):
   | FeedbackReason
   /** The form is acceptable. */
   | undefined {
-  if (hasUnknownUpdate(request)) {
+  if (hasUnknownForm(request)) {
     return "form";
   }
 
@@ -814,7 +839,7 @@ const inspectFinding = Effect.fn(function* (
     side: position.side,
   };
 
-  // The change comes last, so that a push during the read of the file is still noticed.
+  // The change is read after the file, so that a push during the read of the file is still noticed.
   return yield* inspectChange(routed, contact, terms, place);
 });
 
@@ -841,9 +866,13 @@ function inspectTarget(
 
 /** Run every check that asks the verified destination. The preview and the write share them. */
 const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact: Contact) {
+  const checked = yield* inspectTarget(routed, contact);
+
+  // The readers come last, because the text is approved for them alone and leaves right after them.
   const visibility = yield* routed.provider.visibility(contact.api, contact.path);
 
   if (visibility !== routed.request.visibility) {
+    // Other readers are the reason to report, whatever the check of the target found.
     const exposed: Inspection = {
       visibility,
       url: null,
@@ -854,7 +883,7 @@ const inspectDestination = Effect.fn(function* (routed: RoutedFeedback, contact:
   }
 
   const inspection: Inspection = {
-    ...(yield* inspectTarget(routed, contact)),
+    ...checked,
     visibility,
   };
 
@@ -1146,10 +1175,16 @@ function rememberedComment({ comment }: AnswerMemory, effectId: string) {
 /** Check a description of the host against the form that a receipt accepts. */
 const decodeObserved = S.decodeUnknownOption(FeedbackReceipt.fields.observed);
 
+/** Accept a missing description, or one whose page address a person sees completely. */
+function hasClearAddress(observed: FeedbackReceipt["observed"]) {
+  return observed === null || isVisibleAddress(observed.url);
+}
+
 /** Keep a description that a receipt can hold, and drop any other one as a whole. */
 function storableObservation(observed: FeedbackReceipt["observed"]): FeedbackReceipt["observed"] {
-  // The text of a host can be anything, and it must not cost the receipt of a sent write.
-  return Option.getOrNull(decodeObserved(observed));
+  // The text of a host can be anything, and it must not cost the receipt of a sent write. The form
+  // of a receipt still permits a hidden character in an address, so that one is checked apart.
+  return Option.getOrNull(Option.filter(decodeObserved(observed), hasClearAddress));
 }
 
 /** Describe the comment behind a published text. A failed read never changes the result. */
@@ -1218,7 +1253,7 @@ function refusedReceipt(
 }
 
 /** Describe a comment that no route carries, and store the receipt if its operation is stored. */
-const withholdFeedback = Effect.fn(function* (
+function withholdFeedback(
   { request, plan, services }: PlannedFeedback,
   { reason, stored }: WithheldEnd<FeedbackReason>,
 ) {
@@ -1229,18 +1264,13 @@ const withholdFeedback = Effect.fn(function* (
     ...storedFact(stored),
   };
 
-  // Without an operation there is nothing to store, so the call can be repeated as it is.
-  if (!stored) {
-    return receipt;
+  /** Store the receipt under the command of the request. */
+  function record(kept: FeedbackReceipt) {
+    return services.record(receiptKey(request), kept);
   }
 
-  // The denial of the approval returns without a check of the access.
-  yield* requireResultReads(intent, services);
-
-  yield* services.record(receiptKey(request), receipt);
-
-  return receipt;
-});
+  return keepWithheld(intent, services, receipt, record);
+}
 
 /**
  * Publish one approved text as a new comment, or return what is known about an earlier attempt.
@@ -1330,19 +1360,18 @@ const unplannedView: ApprovedView = {
   position: null,
 };
 
-/** Name the line of a finding. Any other text belongs to no line. */
-function positionOf(terms: FeedbackTerms): FeedbackPreview["position"] {
-  if (terms.kind !== "change.finding") {
-    return null;
-  }
-
-  const { path, side, line } = terms.position;
-
+/** Keep only the parts of a position, because the one of a request can carry further fields. */
+function findingPosition({ path, side, line }: LinePosition): LinePosition {
   return {
     path,
     side,
     line,
   };
+}
+
+/** Name the line of a finding. Any other text belongs to no line. */
+function positionOf(terms: FeedbackTerms): FeedbackPreview["position"] {
+  return terms.kind === "change.finding" ? findingPosition(terms.position) : null;
 }
 
 /** Show the body and the line of a planned write. */

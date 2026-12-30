@@ -2223,7 +2223,8 @@ export type WritingApi = RepositoryApi & {
    *
    * `confirm` is the last check of the caller. It runs after the access facts and the call budget
    * have admitted the write, and nothing waits between it and the request. If it fails, the write
-   * fails the same way, and the run can still write once.
+   * fails the same way. It has then used one call of the limit, so the run can still write once
+   * only if the limit leaves another call.
    */
   readonly write: (
     request: WriteRequest,

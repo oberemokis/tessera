@@ -86,7 +86,10 @@ export type LinePosition = typeof LinePosition.Type;
 
 /** Name why a text is not published. No reason contains a value of the request or the host. */
 export const FeedbackReason = S.Literals([
-  /** The kind of an update is not a known one. */
+  /**
+   * The kind of an update is not a known one, or a finding names an unknown side or a line number
+   * that is no positive integer.
+   */
   "form",
   /** The text contains nothing but whitespace. */
   "blank",
@@ -201,7 +204,11 @@ export const FeedbackReceipt = S.Struct({
    */
   stored: S.optionalKey(S.Literal(true)),
 
-  /** Supply the comment that was read after the outcome, and null if none was read. */
+  /**
+   * Supply the published comment. It was read after the outcome, or comes from the answer to this
+   * call if that read failed. Null means that neither shows it or that a value of the host does not
+   * fit here, such as an address with white space or a hidden character.
+   */
   observed: S.NullOr(
     S.Struct({
       /** Supply the identifier of the comment. */

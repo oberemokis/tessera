@@ -12,7 +12,8 @@ import { hostAt } from "./runtime/repository-host-fixture.ts";
 import { readRunOperations } from "./state/postgres-host-operations.ts";
 
 // This program performs one approved start, so that a test can stop the process during the start.
-// It reads the order as JSON from stdin and prints the receipt as one JSON line.
+// It reads the order as JSON from stdin and prints the receipt as one JSON line. It works only with
+// GitHub, because it uses `githubCi` and the default wire form of `hostAt`.
 
 const { projectId, actorId, requestId, runId, destination } = HostIntent.fields;
 

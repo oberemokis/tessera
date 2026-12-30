@@ -106,8 +106,9 @@ export type ReviewNotice =
    */
   | "source-by-owner"
   /**
-   * The host finds the repository by its path. Another repository that is put there between the last
-   * check and the write would receive the text.
+   * The host finds the repository by its path. Another repository that is put there after the
+   * identity check at the start of the connection would receive the text. That check comes before
+   * the readers, the branches and the review are read.
    */
   | "repository-by-name";
 

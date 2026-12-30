@@ -10,6 +10,7 @@ import type {
   CiRun,
 } from "../policies/ci-control.ts";
 import type { CiProvider, CiWorkflow, LaunchTerms } from "./ci-control.ts";
+import { repositorySegments } from "./github-address.ts";
 import {
   HostId,
   readReport,
@@ -159,11 +160,6 @@ const githubLimits: CiLimits = new Map<CiAction, CiReason>([
   ["ci.retry", "attemptUnbound"],
   ["ci.cancel", "attemptUnbound"],
 ]);
-
-/** Address a repository. */
-function repositorySegments(path: readonly string[]) {
-  return ["repos", ...path];
-}
 
 /** Address a workflow. */
 function workflowSegments(path: readonly string[], id: string) {

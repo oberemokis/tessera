@@ -33,6 +33,7 @@ import {
   type HostReply,
   type HostServices,
   type HostStore,
+  type KeepAccepted,
 } from "./orchestration/host-operation.ts";
 import { AccessDenied } from "./policies/access.ts";
 import { decodeApproval, type Approval } from "./policies/approval.ts";
@@ -700,7 +701,7 @@ function recordingCalls(adapter: HostAdapter, log: string[]): HostAdapter {
     attempt: HostAttempt,
     payload: Uint8Array,
     mayStillSend: Effect.Effect<boolean>,
-    keepAccepted: Parameters<HostAdapter["dispatch"]>[3],
+    keepAccepted: KeepAccepted,
   ) {
     /** Add the request to the log. */
     function note() {
@@ -1336,6 +1337,17 @@ function clientFor({ database }: DatabaseFixture) {
     );
   }
 
+  /** Read each denied entry of one command, including those of the attempt trail. */
+  async function denials({ intent }: HostCommand) {
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    return database().runPromise(
+      sql`select event,reason from tessera_audit
+        where project_id=${intent.projectId} and request_id=${intent.requestId}
+        and result='denied' order by id`,
+    );
+  }
+
   /** Read where the calls of one command are audited, whatever project their entries name. */
   async function callerTrail({ intent }: HostCommand) {
     const sql = await database().runPromise(SqlClient.SqlClient);
@@ -1395,6 +1407,7 @@ function clientFor({ database }: DatabaseFixture) {
     auditRows,
     refusals,
     trail,
+    denials,
     callerTrail,
     everyRow,
     expire,
@@ -1473,7 +1486,15 @@ function verifyRecord({ approve, run, operations, records, everyRow }: Client) {
 }
 
 /** Two participants never repeat an effect. */
-function verifyTwoClients({ approve, run, reconcile, operations, refusals, trail }: Client) {
+function verifyTwoClients({
+  approve,
+  run,
+  reconcile,
+  operations,
+  refusals,
+  trail,
+  denials,
+}: Client) {
   it(
     "two racing runs of one command give one row, one request and one effect",
     /** The loser learns nothing false, and a later run returns the receipt. */
@@ -1631,6 +1652,19 @@ function verifyTwoClients({ approve, run, reconcile, operations, refusals, trail
       expectValue(trafficOf(scene), traffic(3, 1));
 
       expectValue(await operations(), [observedRow(scene, command)]);
+
+      // A stored absence takes a number too, so the held call sent attempt 3 after attempt 1. The
+      // audit keeps the lost place that the caller is not told about.
+      expectValue(await denials(command), [
+        {
+          event: "settle",
+          reason: "stale attempt 3",
+        },
+        {
+          event: "result",
+          reason: "forbidden",
+        },
+      ]);
     },
   );
 

@@ -88,6 +88,12 @@ const keyBlock = [
 
 const digest = "0123456789abcdef".repeat(4);
 
+/**
+ * Size a text that is long enough to expose backtracking and stays below the limit of 32,000 units,
+ * so that its length does not end the judgment before the search.
+ */
+const longTextLength = 31_000;
+
 /** Join the lines of one text. */
 function textOf(...lines: readonly string[]) {
   return lines.join("\n");
@@ -173,6 +179,18 @@ describe(
         "see /run/media/ada/My Disk/home/ada",
         "see /run/media/ada/My Disk/notes.txt",
       ),
+      textCase(
+        "a volume name of four words",
+        "path",
+        "see /Volumes/My Old Backup Disk/Users/ada/x",
+        "see /Volumes/My Old Backup Disk/notes.txt",
+      ),
+      textCase(
+        "a file address of a Windows home",
+        "path",
+        "file:///mnt/c/Users/ada/x",
+        "https://git.example.test/x/home/a",
+      ),
       textCase("an artifact reference", "artifact", "artifact:RUN-1/x", "artifacts are ready"),
       textCase("a digest beside 63 digits", "artifact", digest, digest.slice(1)),
       textCase("a digest beside 65 digits", "artifact", `sha ${digest}`, `sha ${digest}0`),
@@ -188,6 +206,18 @@ describe(
       /** Only the one cause decides between the reason and no reason. */
       function refuseText({ reason, refused, accepted }) {
         expectValue([textRefusal(refused), textRefusal(accepted)], [reason, undefined]);
+      },
+    );
+
+    // The row "a medium name with a space" above is the control, which refuses a home on a medium.
+    test.each<[string, string]>([
+      ["words", "see /media/logo.png is served from src/home/index.ts"],
+      ["a comma", "see /media/logo.png, then docs/home/index.md"],
+    ])(
+      "accepts a media file and a relative home folder parted by %s",
+      /** A volume name ends before a sentence or a comma. */
+      function acceptMediaFile(_name, text) {
+        expectValue(textRefusal(text), undefined);
       },
     );
 
@@ -226,7 +256,7 @@ describe(
       "judges a long text of %s without backtracking",
       /** A search that is not linear exceeds the time limit of the case. */
       function judgeLongText(_name, part) {
-        const text = `see ${part.repeat(Math.floor(31_000 / part.length))}`;
+        const text = `see ${part.repeat(Math.floor(longTextLength / part.length))}`;
 
         const refusal = textRefusal(text);
 

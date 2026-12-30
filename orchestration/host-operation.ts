@@ -86,7 +86,8 @@ export type HostAttempt = {
 
 /**
  * Store the effect that the host named in an accepted answer, before anything else is read. It never
- * fails and settles nothing. An effect that could not be stored is lost only if the process stops.
+ * fails and settles nothing. An effect that could not be stored is lost if the process stops, if
+ * the caller is interrupted before the settlement, or if the settlement fails.
  */
 export type KeepAccepted = (effectId: string) => Effect.Effect<void>;
 
@@ -129,8 +130,9 @@ export type HostAdapter = {
    * that waits comes between the answer and the write. For `false` it sends nothing and answers
    * "refused", unless a write of the same call has started before.
    *
-   * An adapter that reads anything after an accepted answer runs `keepAccepted` first, so that the
-   * effect is still known if the caller or the process stops during that read.
+   * An adapter that reads anything after an accepted answer runs `keepAccepted` first if no later
+   * observation can attribute the effect. A stored effect is still known if the caller or the
+   * process stops during that read.
    */
   readonly dispatch: (
     attempt: HostAttempt,

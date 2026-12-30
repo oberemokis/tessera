@@ -21,6 +21,7 @@ import {
   type OwnerFacts,
 } from "./owner-fixture.ts";
 import { AccessDenied } from "./policies/access.ts";
+import type { RepositoryBinding } from "./core/repository.ts";
 import { isOwnEcho } from "./policies/host-feedback.ts";
 import { markerOf } from "./policies/review-request.ts";
 import {
@@ -320,23 +321,23 @@ function duringLaterLook({ host, forge }: World, step: () => void) {
   };
 }
 
-/** Show the address of every general comment with a space in it. */
-function spacingAddresses({ host }: World) {
-  let spaced = 0;
+/** Show the address of every general comment with a character put into it. */
+function markingAddresses({ host }: World, inserted: string) {
+  let marked = 0;
 
   const fetch = new Proxy(host.fetch, {
-    /** Send the request and put the space into its answer. */
+    /** Send the request and put the character into its answer. */
     async apply(target, self, parameters: [URL, RequestInit]) {
       const response: Response = await Reflect.apply(target, self, parameters);
 
       const text = await response.text();
 
-      const distorted = text.replaceAll("#issuecomment-", " #issuecomment-");
+      const distorted = text.replaceAll("#issuecomment-", `${inserted}#issuecomment-`);
 
       const changed = distorted !== text;
 
       if (changed) {
-        spaced += 1;
+        marked += 1;
       }
 
       const headers = new Headers(response.headers);
@@ -350,9 +351,9 @@ function spacingAddresses({ host }: World) {
     },
   });
 
-  /** Count the answers that showed a spaced address. */
+  /** Count the answers that showed a marked address. */
   function count() {
-    return spaced;
+    return marked;
   }
 
   return {
@@ -1046,17 +1047,27 @@ postgresSuite(
       },
     );
 
-    test(
-      "keeps the receipt of a comment whose address github shows with a space",
+    // The test "publishes one $kind at $form" is the control, which keeps the observed address.
+    test.each([
+      {
+        flaw: "a space",
+        inserted: " ",
+      },
+      {
+        flaw: "a hidden character",
+        inserted: "\u202E",
+      },
+    ])(
+      "keeps the receipt of a comment whose address github shows with $flaw",
       /** An address that a receipt cannot hold leaves only the description out. */
-      async function keepSpacedAddress() {
+      async function keepUnclearAddress({ inserted }) {
         const world = await openWorld("github");
 
         const request = changeComment(world);
 
         const authority = await approve(database, request);
 
-        const { services, count } = spacingAddresses(world);
+        const { services, count } = markingAddresses(world, inserted);
 
         const first = await publish(database, world, request, authority, services);
 
@@ -1669,6 +1680,266 @@ postgresSuite(
       },
     );
 
+    /** Match the last read of the issue or of the change that each kind makes before its write. */
+    const lastTargetReads: Partial<Record<Publication["kind"], RegExp>> = {
+      "issue.update": new RegExp(`/issues/${feedbackIssue.number}$`, "u"),
+      "change.finding": new RegExp(`/(?:pulls|merge_requests)/${feedbackChange.number}$`, "u"),
+    };
+
+    /** Publish an approved text and run a step after the last read of its issue or change. */
+    async function publishAcrossTargetRead(
+      { form, kind, build }: ReturnType<typeof atBothHosts<LateLoss>>[number],
+      during: (world: World) => Effect.Effect<void>,
+    ) {
+      const world = await openWorld(form);
+
+      const request = build(world);
+
+      const authority = await approve(database, request);
+
+      const { caller: readerOf } = ownerServices(world.facts, authority);
+
+      let reached = false;
+
+      /** Run the step once, at the facts read of the request that follows that read. */
+      function runAfterRead() {
+        const last = world.servers.first.requests().at(-1);
+
+        const wasRead = lastTargetReads[kind]?.test(last?.path ?? "") ?? false;
+
+        const isDue = !reached && wasRead;
+
+        if (!isDue) {
+          return Effect.void;
+        }
+
+        reached = true;
+
+        return during(world);
+      }
+
+      /** Hold up the facts of the repository until the step ran. */
+      function caller(saved: RepositoryBinding) {
+        const reader = readerOf(saved);
+
+        return {
+          ...reader,
+          facts: Effect.andThen(Effect.suspend(runAfterRead), reader.facts),
+        };
+      }
+
+      const returned = await publish(database, world, request, authority, {
+        caller,
+      });
+
+      /** Say whether the step ran. */
+      function wasReached() {
+        return reached;
+      }
+
+      return {
+        world,
+        authority,
+        returned,
+        wasReached,
+      };
+    }
+
+    /** Open the repository to everyone. */
+    function becomePublic({ forge }: World) {
+      return Effect.sync(
+        /** Change what the host reports from now on. */
+        function publishRepository() {
+          forge.setVisibility("public");
+        },
+      );
+    }
+
+    /** Leave the repository as it is. */
+    function keepReaders() {
+      return Effect.void;
+    }
+
+    // The test below, with the same step and no change, is the control of this one.
+    test.each(atBothHosts(lateLosses))(
+      "writes no $kind at $form when the repository turns public after its last read",
+      /** The readers of the repository are read after the issue or the change. */
+      async function refuseLateAudience(lateCase) {
+        const { world, returned, wasReached } = await publishAcrossTargetRead(
+          lateCase,
+          becomePublic,
+        );
+
+        expectEqual(wasReached(), true);
+
+        expectEqual(world.forge.writes(), []);
+
+        expectFields(returned, {
+          success: {
+            result: "refused",
+            reason: "audience",
+            operationId: null,
+            effect: null,
+          },
+        });
+
+        expectFields(await storedOutcomes(database), {
+          states: [
+            {
+              state: "absent",
+            },
+          ],
+        });
+      },
+    );
+
+    test.each(atBothHosts(lateLosses))(
+      "writes one $kind at $form when the readers stay after its last read",
+      /** The same step runs at the same moment. */
+      async function publishUnchangedAudience(lateCase) {
+        const { world, authority, returned, wasReached } = await publishAcrossTargetRead(
+          lateCase,
+          keepReaders,
+        );
+
+        expectEqual(wasReached(), true);
+
+        expectFields(returned, {
+          success: {
+            result: "published",
+            operationId: authority.grant,
+          },
+        });
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    /**
+     * Publish an approved comment and run a step each time the host lookup asks for access facts,
+     * which it first does between the reservation and the mark.
+     */
+    async function publishAcrossReservation(
+      during: (world: World, routes: ReturnType<World["route"]>[]) => Effect.Effect<void>,
+    ) {
+      const world = await openWorld("github");
+
+      const request = changeComment(world);
+
+      const authority = await approve(database, request);
+
+      const routes = [world.route(projectId)];
+
+      const { caller: readerOf } = ownerServices(world.facts, authority);
+
+      /** Run the step before the facts of the repository resolve. */
+      function caller(saved: RepositoryBinding) {
+        const reader = readerOf(saved);
+
+        return {
+          ...reader,
+          facts: Effect.andThen(during(world, routes), reader.facts),
+        };
+      }
+
+      const returned = await publish(database, world, request, authority, {
+        caller,
+        routes,
+      });
+
+      return {
+        world,
+        request,
+        authority,
+        returned,
+      };
+    }
+
+    /** Withdraw every recorded decision. */
+    function withdrawDecision(_world: World, routes: ReturnType<World["route"]>[]) {
+      return Effect.sync(
+        /** Remove them. */
+        function removeDecisions() {
+          routes.length = 0;
+        },
+      );
+    }
+
+    /** Withdraw every decision and end the read access to the repository at the same moment. */
+    function withdrawDecisionAndRead({ facts }: World, routes: ReturnType<World["route"]>[]) {
+      return Effect.sync(
+        /** Remove both. */
+        function removeBoth() {
+          routes.length = 0;
+
+          facts.readable.delete(reviewTarget.alias);
+        },
+      );
+    }
+
+    test(
+      "names a decision on a comment withdrawn after the reservation and keeps its receipt",
+      /** The same command under the same approval publishes once the decision is back. */
+      async function nameDecisionWithdrawnAfterReservation() {
+        const { world, request, authority, returned } =
+          await publishAcrossReservation(withdrawDecision);
+
+        expectFields(returned, {
+          success: {
+            result: "refused",
+            reason: "disabled",
+            operationId: null,
+            stored: true,
+          },
+        });
+
+        expectEqual(world.forge.writes(), []);
+
+        expectFields(await storedOutcomes(database), {
+          states: [
+            {
+              state: "recorded",
+            },
+          ],
+        });
+
+        expectFields(await receipts(), [
+          {
+            receipt: Result.getOrThrow(returned),
+          },
+        ]);
+
+        expectFields(await publish(database, world, request, authority), {
+          success: {
+            result: "published",
+            operationId: authority.grant,
+          },
+        });
+
+        expectEqual(world.forge.writes().length, 1);
+      },
+    );
+
+    // The test above, with the read access kept, is the control of this one.
+    test(
+      "returns no receipt of a comment when read access ends with the decision",
+      /** The stored operation is not named to a caller who may no longer read it. */
+      async function denyWithdrawnAndUnreadable() {
+        const { world, returned } = await publishAcrossReservation(withdrawDecisionAndRead);
+
+        expectFields(returned, {
+          failure: {
+            _tag: "HostDenied",
+            reason: "forbidden",
+          },
+        });
+
+        expectEqual(await receipts(), []);
+
+        expectEqual(world.forge.writes(), []);
+      },
+    );
+
     test.each(forms)(
       "previews the exact comment and writes nothing at $form",
       /** Show the body, its address and readers, and publish exactly that body. */
@@ -1983,17 +2254,51 @@ postgresSuite(
       },
     ];
 
-    test.each(atBothHosts(pages))(
-      "previews no address of $page with a line break at $form",
+    /** Name the characters that an approver does not see in an address. */
+    const addressFlaws = [
+      {
+        flaw: "a line break",
+        inserted: "\n",
+      },
+      {
+        flaw: "a space",
+        inserted: " ",
+      },
+      {
+        flaw: "a zero-width space",
+        inserted: "\u200B",
+      },
+    ] as const;
+
+    /** Combine every page on both hosts with every unclear character. */
+    function flawedPages() {
+      return addressFlaws.flatMap(
+        /** Add one character to each page. */
+        function withFlaw(addressFlaw) {
+          return atBothHosts(pages).map(
+            /** Add the character to one page. */
+            function addFlaw(page) {
+              return {
+                ...page,
+                ...addressFlaw,
+              };
+            },
+          );
+        },
+      );
+    }
+
+    test.each(flawedPages())(
+      "previews no address of $page with $flaw at $form",
       /** Leave out the address alone and still publish the comment. */
-      async function omitAddress({ form, build, show }) {
+      async function omitAddress({ form, build, show, inserted }) {
         const world = await openWorld(form);
 
         const request = build(world);
 
         const authority = await approve(database, request);
 
-        show(world, `${world.webAddress}/a\npage`);
+        show(world, `${world.webAddress}/a${inserted}page`);
 
         expectFields(Result.getOrThrow(await preview(database, world, request, authority)), {
           refusal: null,
@@ -2010,7 +2315,7 @@ postgresSuite(
           url: plain,
         });
 
-        show(world, `${world.webAddress}/a\npage`);
+        show(world, `${world.webAddress}/a${inserted}page`);
 
         expectFields(Result.getOrThrow(await publish(database, world, request, authority)), {
           result: "published",
@@ -2025,30 +2330,65 @@ postgresSuite(
     test.each([
       {
         name: "an unknown update",
+        build: issueUpdate,
         fields: {
           update: "closed",
         },
       },
       {
         name: "an unknown update and no text",
+        build: issueUpdate,
         fields: {
           update: "closed",
           text: "",
         },
       },
+      {
+        name: "a line as text",
+        build: changeFinding,
+        fields: {
+          position: {
+            path: changedPath,
+            side: "new",
+            line: "7",
+          },
+        },
+      },
+      {
+        name: "line zero",
+        build: changeFinding,
+        fields: {
+          position: {
+            path: changedPath,
+            side: "new",
+            line: 0,
+          },
+        },
+      },
+      {
+        name: "an unknown side",
+        build: changeFinding,
+        fields: {
+          position: {
+            path: changedPath,
+            side: "left",
+            line: 5,
+          },
+        },
+      },
     ])(
       "sends and stores nothing for $name",
-      /** The known update under the same approval is the control. */
-      async function refuseUndecoded({ fields }) {
+      /** The decoded request under the same approval is the control. */
+      async function refuseUndecoded({ build, fields }) {
         const world = await openWorld("github");
 
-        const request = issueUpdate(world);
+        const request = build(world);
 
         const authority = await approve(database, request);
 
         const before = await storedRows(database);
 
-        // The update keeps the form in which a caller without types would send it.
+        // The request keeps the form in which a caller without types would send it.
         const undecoded = Object.assign({}, request, fields);
 
         const requests = world.servers.first.requests().length;

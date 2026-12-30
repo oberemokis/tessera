@@ -7,6 +7,14 @@ import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { childExit, stopChild } from "./api/cli-fixture.ts";
 import type { HostIntent } from "./core/host-operation.ts";
 import { sha256 } from "./digest.ts";
+import {
+  confirmAfter,
+  failedChecks,
+  failingCheck as failingStatement,
+  revokedCheck,
+  type ConfirmStep,
+  type LastCheck,
+} from "./last-check-fixture.ts";
 import { launchArguments } from "./launch.ts";
 import { ciPlan, previewCi, readCi, startCi, type CiServices } from "./orchestration/ci-control.ts";
 import {
@@ -181,6 +189,28 @@ function expectFields(observed: unknown, expected: object) {
 /** Require a value to be absent from a text. */
 function expectWithout(text: string, secret: string) {
   expect(text).not.toContain(secret);
+}
+
+/** Require a refusal for this reason, with nothing written at the host and an absent operation. */
+function expectUnsentRefusal(
+  writes: readonly unknown[],
+  receipt: unknown,
+  rows: unknown,
+  reason: string,
+) {
+  expectEqual(writes, []);
+
+  expectFields(receipt, {
+    result: "refused",
+    reason,
+    operationId: null,
+  });
+
+  expectFields(rows, [
+    {
+      state: "absent",
+    },
+  ]);
 }
 
 /** Locate the program that performs one start in a process of its own. */
@@ -785,6 +815,127 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     },
   );
 
+  /** Receive the decisions that a case changes while a start runs. */
+  type Decisions = ReturnType<World["ci"]["decision"]>[];
+
+  /**
+   * Start while a step changes the decisions after the reservation, which the first request for
+   * access facts follows, and start again with the original decision.
+   */
+  async function startAcrossReservation(change: (world: World, decisions: Decisions) => void) {
+    const world = await openWorld();
+
+    const request = startRequest(world);
+
+    const authority = await approve(world, request);
+
+    const decisions: Decisions = [world.ci.decision(projectId)];
+
+    const { caller: readerOf } = ownerServices(world.facts, authority);
+
+    /** Change the decisions before the facts of the repository resolve. */
+    function caller(saved: Parameters<typeof readerOf>[0]) {
+      const reader = readerOf(saved);
+
+      const apply = Effect.sync(
+        /** Run the step of the case. */
+        function applyChange() {
+          change(world, decisions);
+        },
+      );
+
+      return {
+        ...reader,
+        facts: Effect.andThen(apply, reader.facts),
+      };
+    }
+
+    const changed = await receiptOf(world, request, authority, {
+      decisions,
+      caller,
+    });
+
+    const launches = world.ci.forge.launches().length;
+
+    const rows = await rowsOf("tessera_host_operations");
+
+    const restored = await receiptOf(world, request, authority);
+
+    return {
+      world,
+      authority,
+      changed,
+      launches,
+      rows,
+      restored,
+    };
+  }
+
+  /** Require a stored operation that nothing sent, and one run with the original decision. */
+  function expectStoredThenStarted(
+    observed: Awaited<ReturnType<typeof startAcrossReservation>>,
+    reason: string,
+  ) {
+    expectFields(observed.changed, {
+      result: "refused",
+      reason,
+      operationId: null,
+      stored: true,
+    });
+
+    expectEqual(observed.launches, 0);
+
+    expectFields(observed.rows, [
+      {
+        state: "recorded",
+      },
+    ]);
+
+    expectFields(observed.restored, {
+      result: "published",
+      operationId: observed.authority.grant,
+    });
+
+    expectEqual(observed.world.ci.forge.launches().length, 1);
+  }
+
+  /** Remove every decision. */
+  function withdrawDecisions(_world: World, decisions: Decisions) {
+    decisions.length = 0;
+  }
+
+  /** Replace the decision with one that records another definition. */
+  function redefineDecision({ ci }: World, decisions: Decisions) {
+    const redefined = ci.decision(projectId, {
+      workflow: {
+        id: "466375730",
+        path: ".github/workflows/inert.yml",
+        digest: sha256("another definition"),
+      },
+    });
+
+    decisions.splice(0, decisions.length, redefined);
+  }
+
+  test.each([
+    {
+      change: "withdrawn",
+      apply: withdrawDecisions,
+      reason: "notAdopted",
+    },
+    {
+      change: "recording another definition",
+      apply: redefineDecision,
+      reason: "definition",
+    },
+  ])(
+    "names a decision $change after the reservation and starts once it is back",
+    /** The same command sends the stored operation under the same approval. */
+    async function nameChangedDecision({ apply, reason }) {
+      expectStoredThenStarted(await startAcrossReservation(apply), reason);
+    },
+  );
+
   /** Start once with a sound approval and give everything that a later step needs. */
   async function startedWorld(form: CiForm = "github") {
     const world = await openWorld(form);
@@ -1070,7 +1221,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
   type LastChange = (decision: Decision) => readonly Decision[];
 
   /** Start while the decisions change in the last check, after every read of the host. */
-  async function startAcrossLastCheck(form: CiForm, change: LastChange) {
+  async function startWithDecisionChangedInLastCheck(form: CiForm, change: LastChange) {
     const world = await openWorld(form);
 
     const request = startRequest(world);
@@ -1154,25 +1305,18 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     "sends nothing and names $reason when $cause last on the $form host",
     /** The operation is marked already, so the receipt says that it is stored. */
     async function nameLastChange({ form, reason, change }) {
-      const { world, receipt, checks } = await startAcrossLastCheck(form, change);
+      const { world, receipt, checks } = await startWithDecisionChangedInLastCheck(form, change);
+
+      const rows = await rowsOf("tessera_host_operations");
 
       expectEqual(checks, 1);
 
-      expectEqual(world.ci.forge.launches(), []);
+      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, reason);
 
       expectFields(receipt, {
-        result: "refused",
-        reason,
-        operationId: null,
         hostRun: null,
         stored: true,
       });
-
-      expectFields(await rowsOf("tessera_host_operations"), [
-        {
-          state: "absent",
-        },
-      ]);
     },
   );
 
@@ -1180,7 +1324,10 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     "starts once on the %s host when an equal decision arrives in the last check",
     /** The replacement happens at the same moment as a changed one. */
     async function startAcrossEqualCopy(form) {
-      const { world, receipt, checks } = await startAcrossLastCheck(form, recordedAgain);
+      const { world, receipt, checks } = await startWithDecisionChangedInLastCheck(
+        form,
+        recordedAgain,
+      );
 
       expectEqual(checks, 1);
 
@@ -1193,58 +1340,8 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     },
   );
 
-  /** Receive the step that the store takes as the last check of a marked request. */
-  type ConfirmStep = ReturnType<CiServices["store"]["confirmDispatched"]>;
-
-  /** Give the last check of one start in place of the real one. */
-  type LastCheck = (confirm: ConfirmStep, authority: OwnerAuthority) => ConfirmStep;
-
-  /** Ask the database for a table that it does not have, so that the check fails. */
-  function failingCheck(): ConfirmStep {
-    /** Run the rejected statement. */
-    function* readMissingTable() {
-      const sql = yield* SqlClient.SqlClient;
-
-      yield* sql`select * from tessera_no_such_table`;
-
-      return true;
-    }
-
-    return Effect.gen(readMissingTable);
-  }
-
-  /** Confirm, then let this time pass on the test clock before the answer returns. */
-  function confirmAfter(duration: "29 seconds" | "30 seconds") {
-    /** Delay the answer of the real check. */
-    function delayed(confirm: ConfirmStep): ConfirmStep {
-      /** Move the test clock. */
-      function pass() {
-        return TestClock.adjust(duration);
-      }
-
-      return Effect.tap(confirm, pass);
-    }
-
-    return delayed;
-  }
-
-  /** Revoke the approval, then run the real check. */
-  function revokedCheck(confirm: ConfirmStep, { scope }: OwnerAuthority): ConfirmStep {
-    /** Run both steps one after the other. */
-    function* revokeThenConfirm() {
-      const sql = yield* SqlClient.SqlClient;
-
-      yield* sql`update tessera_approvals set status='revoked'
-        where approval_id=${scope.approvalId}`;
-
-      return yield* confirm;
-    }
-
-    return Effect.gen(revokeThenConfirm);
-  }
-
-  /** Start on a test clock with this last check. */
-  async function startWithLastCheck(form: CiForm, check: LastCheck) {
+  /** Start on a test clock with this check in place of the last one. */
+  async function startWithReplacedLastCheck(form: CiForm, check: LastCheck) {
     const world = await openWorld(form);
 
     const request = startRequest(world);
@@ -1275,49 +1372,33 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     };
   }
 
-  const failedChecks = [
+  /** Revoke the approval, run the real check and let 30 seconds pass before its answer. */
+  function revokedSlowCheck(confirm: ConfirmStep, authority: OwnerAuthority): ConfirmStep {
+    const delay = confirmAfter("30 seconds");
+
+    return delay(revokedCheck(confirm, authority));
+  }
+
+  const startFailedChecks = [
     {
-      cause: "the database fails",
-      check: failingCheck,
-      expected: {
-        reason: "unconfirmed",
-      },
-    },
-    {
-      cause: "a confirmed check takes 30 seconds",
-      check: confirmAfter("30 seconds"),
-      expected: {
-        reason: "unconfirmed",
-      },
-    },
-    {
-      cause: "the approval is revoked",
-      check: revokedCheck,
+      cause: "the approval is revoked and 30 seconds pass",
+      check: revokedSlowCheck,
       expected: {
         reason: "forbidden",
       },
     },
+    ...failedChecks,
   ];
 
-  test.each(inEveryForm(failedChecks))(
+  test.each(inEveryForm(startFailedChecks))(
     "names $expected.reason when $cause in the last check on the $form host",
     /** Only a check that denied the authority says "forbidden". */
     async function nameFailedCheck({ form, check, expected }) {
-      const { world, receipt } = await startWithLastCheck(form, check);
+      const { world, receipt } = await startWithReplacedLastCheck(form, check);
 
-      expectEqual(world.ci.forge.launches(), []);
+      const rows = await rowsOf("tessera_host_operations");
 
-      expectFields(receipt, {
-        result: "refused",
-        operationId: null,
-        ...expected,
-      });
-
-      expectFields(await rowsOf("tessera_host_operations"), [
-        {
-          state: "absent",
-        },
-      ]);
+      expectUnsentRefusal(world.ci.forge.launches(), receipt, rows, expected.reason);
     },
   );
 
@@ -1325,7 +1406,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     "starts once on the %s host when the last check takes 29 seconds",
     /** The control of the slow check. */
     async function startAfterSlowCheck(form) {
-      const { world, receipt } = await startWithLastCheck(form, confirmAfter("29 seconds"));
+      const { world, receipt } = await startWithReplacedLastCheck(form, confirmAfter("29 seconds"));
 
       expectFields(receipt, {
         result: "published",
@@ -1822,43 +1903,84 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     expectEqual(Exit.hasInterrupts(ended), true);
   }
 
-  /** Read the ID that one row keeps from an accepted answer. A missing column keeps none. */
-  function keptIdOf(row: object) {
-    return "accepted_effect_id" in row ? row.accepted_effect_id : null;
+  /** Describe the column of one operation that names its accepted effect. */
+  type KeptRow = {
+    /** Identify the effect of the accepted answer, or nothing. */
+    readonly accepted_effect_id: string | null;
+  };
+
+  /** Read the ID that one row keeps from an accepted answer. */
+  function keptIdOf({ accepted_effect_id }: KeptRow) {
+    return accepted_effect_id;
   }
 
   /** Read the ID that each operation keeps from an accepted answer. */
   async function keptIds() {
-    const rows = await rowsOf("tessera_host_operations");
+    const sql = await database().runPromise(SqlClient.SqlClient);
+
+    const rows = await database().runPromise(
+      sql<KeptRow>`select accepted_effect_id from tessera_host_operations`,
+    );
 
     return rows.map(keptIdOf);
   }
 
+  /** Name the ID of the first run with its attempt, as an operation keeps it. */
+  const keptRunId = "51600000001/1";
+
   /** Require the ID of the started run in the only operation. */
   async function expectKeptId() {
-    expectEqual(await keptIds(), ["51600000001/1"]);
+    expectEqual(await keptIds(), [keptRunId]);
   }
 
   /**
-   * Require an open operation that shows its run with the gate of the approved commit, and that a
-   * repeated command settles and sends nothing.
+   * Note the open operation, complete its run at the host, read the run and repeat the command.
+   * @returns What each of these steps saw.
    */
-  async function expectKeptRun(world: World, request: Request, authority: OwnerAuthority) {
-    expectFields(await rowsOf("tessera_host_operations"), [
-      {
-        state: "dispatched",
-        receipt: null,
-      },
-    ]);
+  async function readKeptRun(world: World, request: Request, authority: OwnerAuthority) {
+    const stored = await rowsOf("tessera_host_operations");
 
-    await expectKeptId();
+    const kept = await keptIds();
 
     world.ci.forge.setRun("51600000001", {
       phase: "completed",
       conclusion: "success",
     });
 
-    expectFields(await read(world, authority), {
+    const shown = await read(world, authority);
+
+    const repeated = await receiptOf(world, request, authority);
+
+    return {
+      stored,
+      kept,
+      shown,
+      repeated,
+      launches: world.ci.forge.launches(),
+    };
+  }
+
+  /**
+   * Require an open operation that shows its run with the gate of the approved commit, and that a
+   * repeated command settles and sends nothing.
+   */
+  function expectKeptRun({
+    stored,
+    kept,
+    shown,
+    repeated,
+    launches,
+  }: Awaited<ReturnType<typeof readKeptRun>>) {
+    expectFields(stored, [
+      {
+        state: "dispatched",
+        receipt: null,
+      },
+    ]);
+
+    expectEqual(kept, [keptRunId]);
+
+    expectFields(shown, {
       success: {
         operations: [
           {
@@ -1874,12 +1996,12 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
       },
     });
 
-    expectFields(await receiptOf(world, request, authority), {
+    expectFields(repeated, {
       result: "uncertain",
       hostRun: null,
     });
 
-    expectEqual(world.ci.forge.launches().length, 1);
+    expectEqual(launches.length, 1);
   }
 
   test.each(forms)(
@@ -1909,7 +2031,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       held.release();
 
-      await expectKeptRun(world, request, authority);
+      const seen = await readKeptRun(world, request, authority);
+
+      expectKeptRun(seen);
     },
   );
 
@@ -1949,7 +2073,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
         timeout: 10_000,
       });
 
-      await expectKeptRun(world, request, authority);
+      const seen = await readKeptRun(world, request, authority);
+
+      expectKeptRun(seen);
     },
   );
 
@@ -1969,7 +2095,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
       function keepAccepted(...[, effectId]: Parameters<CiServices["store"]["keepAccepted"]>) {
         asked.push(effectId);
 
-        return Effect.asVoid(failingCheck());
+        return Effect.asVoid(failingStatement());
       }
 
       const receipt = await receiptOf(world, request, authority, {
@@ -1979,7 +2105,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
         },
       });
 
-      expectEqual(asked, ["51600000001/1"]);
+      expectEqual(asked, [keptRunId]);
 
       expectFields(receipt, {
         result: "published",
@@ -2045,7 +2171,7 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
         hostRun: null,
       });
 
-      expectEqual(await keptIds(), ["51600000001/1"]);
+      expectEqual(await keptIds(), [keptRunId]);
 
       expectFields(await read(world, authority), {
         success: {
@@ -2084,7 +2210,10 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
     };
   }
 
-  /** Build the order of one approved start for a process of its own. */
+  /**
+   * Build the order of one approved start for a process of its own. The start program supports only
+   * GitHub.
+   */
   function orderOf(world: World, request: Request, authority: OwnerAuthority) {
     const { first, second } = world.servers;
 
@@ -2196,7 +2325,9 @@ function testCiControl({ database, reconnect, connection }: DatabaseFixture) {
 
       await reconnect();
 
-      await expectKeptRun(world, request, authority);
+      const seen = await readKeptRun(world, request, authority);
+
+      expectKeptRun(seen);
     },
     30000,
   );

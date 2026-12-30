@@ -8,6 +8,7 @@ import type {
   ShownComment,
   ShownIssue,
 } from "../policies/host-feedback.ts";
+import { repositorySegments } from "./github-address.ts";
 import type { FeedbackProvider, FeedbackTarget } from "./host-feedback.ts";
 import {
   HostId,
@@ -309,11 +310,6 @@ function toFinding(finding: Finding): ShownComment {
     position: positionOf(finding),
     outdated: finding.line === null,
   };
-}
-
-/** Address a repository. */
-function repositorySegments(path: readonly string[]) {
-  return ["repos", ...path];
 }
 
 /** Address one issue. A pull request has its general comments under the same address. */

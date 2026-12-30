@@ -788,8 +788,8 @@ function keepStarted(progress: WriteProgress, keepAccepted: KeepAccepted): Effec
 }
 
 /**
- * Run all checks and start once if they pass. The progress receives the answer, and the ID of an
- * accepted start is stored before the run is read.
+ * Run all checks and start once if they pass. The progress receives the answer. The call tries to
+ * store the ID of an accepted start before it reads the run.
  */
 function startChecked(
   routed: RoutedStart,
@@ -831,13 +831,15 @@ function startChecked(
         inputs: request.inputs,
       });
 
-      // An interrupted caller must not lose the ID either, so it is stored however the start ends.
-      // Such a caller does not wait for it, because the credential's consumer has its own runtime.
+      // An interrupted caller should not lose the ID either, so the save runs however the start
+      // ends. Such a caller does not wait for it, because the credential's consumer has its own
+      // runtime.
       yield* sendPrepared(api, launch, mayStillSend, progress, learn).pipe(
         Effect.ensuring(keepStarted(progress, keepAccepted)),
       );
 
-      // The ID of the run is stored already, so this step can only add to it.
+      // The save of the ID was attempted above and can have failed. This step adds the commit of
+      // the run to the answer, but a run of something else leaves the outcome open.
       yield* identifyRun(routed, verified, progress);
 
       return undefined;

@@ -151,8 +151,9 @@ export type FeedbackNotice =
   /** A new comment changes the content version of an issue that another run was started from. */
   | "version-of-issue"
   /**
-   * The host finds the repository by its path. Another repository that is put there between the last
-   * check and the write would receive the text.
+   * The host finds the repository by its path. Another repository that is put there after the
+   * identity check at the start of the connection would receive the text. That check comes before
+   * the issue or the change and the readers are read.
    */
   | "repository-by-name";
 

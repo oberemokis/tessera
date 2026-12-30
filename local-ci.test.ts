@@ -2,7 +2,7 @@ import { Effect, Redacted, Result, Schedule, Schema as S, type Scope } from "eff
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { type Connection, interruptedConnection, terminal } from "./api/cli-fixture.ts";
-import { CiStart } from "./api/operations.ts";
+import { CiReceipt, CiStart } from "./api/operations.ts";
 import type { HostIntent } from "./core/host-operation.ts";
 import { listen, owner, setup, sessionGrant, start } from "./local-api-fixture.ts";
 import type { ClientSession } from "./local-api.ts";
@@ -98,6 +98,32 @@ const denyWrite = Effect.fail(
   new AccessDenied({
     reason: "grant",
   }),
+);
+
+/** Encode a receipt, carry it as JSON and decode it again. */
+function carriedAsJson(receipt: typeof CiReceipt.Type) {
+  const encoded = S.encodeUnknownSync(CiReceipt)(receipt);
+
+  return S.decodeUnknownSync(CiReceipt)(JSON.parse(JSON.stringify(encoded)));
+}
+
+test(
+  "keeps the note of a stored operation when a receipt travels as JSON",
+  /** A client learns from the receipt that the operation is stored. */
+  function keepStoredNote() {
+    const receipt = {
+      action: "ci.run",
+      result: "refused",
+      reason: "notAdopted",
+      operationId: null,
+      stored: true,
+      hostRun: null,
+    } as const;
+
+    const carried = carriedAsJson(receipt);
+
+    expect(carried).toStrictEqual(receipt);
+  },
 );
 
 /** Build a host with the workflow and the trusted access of a session to it. */

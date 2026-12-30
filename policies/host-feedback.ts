@@ -187,11 +187,21 @@ const nestedHome = String.raw`${absoluteStart}(?:/[^/\s]{1,64}){1,4}/(?:Users|ho
 /** List the folders below which a system mounts volumes. A person names those, often with a space. */
 const mountPlaces = "/(?:Volumes|mnt|media|run/media)";
 
+/** Match one word of a folder name. It holds no white space, no comma and no semicolon. */
+const folderWord = String.raw`[^/\s,;]{1,64}`;
+
+/**
+ * Match a folder name of at most four words with exactly one space between them. A sentence behind
+ * a path must not count as a folder name, because its next path would then look like a home folder
+ * below the first one, as in `/media/logo.svg is used by docs/home/a.md`.
+ */
+const spacedFolder = `/${folderWord}(?: ${folderWord}){0,3}`;
+
 /**
  * Match a home directory below a volume whose name can contain a space, such as
- * `/Volumes/My Disk/Users/ada`. The same two limits keep the search linear.
+ * `/Volumes/My Disk/Users/ada`. Every part has a limit, so the search stays linear.
  */
-const mountedHome = String.raw`${absoluteStart}${mountPlaces}(?:/[^/\n]{1,64}){1,4}/(?:Users|home)/`;
+const mountedHome = `${absoluteStart}${mountPlaces}(?:${spacedFolder}){1,4}/(?:Users|home)/`;
 
 /** List the beginnings of the paths that name a person or a machine. */
 const privatePlaces = [

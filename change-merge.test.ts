@@ -1,4 +1,5 @@
 import { Effect, Schema as S } from "effect";
+import { SqlClient } from "effect/sql";
 import { beforeEach, expect, test } from "vitest";
 import { RepositoryBinding } from "./core/repository.ts";
 import { sha256 } from "./digest.ts";
@@ -776,6 +777,89 @@ postgresSuite(
         });
 
         expect(observed).toStrictEqual(unsent("notAdopted"));
+      },
+    );
+
+    /** Identify the caller and withdraw every decision before its facts resolve. */
+    function withdrawingCaller(decisions: ReturnType<World["merge"]["adoption"]>[]) {
+      /** Name the caller of one request to the host. */
+      return function identify() {
+        const identified = caller();
+
+        const withdraw = Effect.sync(
+          /** Remove every decision. */
+          function removeDecisions() {
+            decisions.length = 0;
+          },
+        );
+
+        return {
+          ...identified,
+          facts: Effect.andThen(withdraw, identified.facts),
+        };
+      };
+    }
+
+    /**
+     * Merge while the decision is withdrawn after the reservation, which the first request for
+     * access facts follows, and merge again once it is back.
+     */
+    const mergeAcrossWithdrawal = Effect.fn(function* (world: World) {
+      const { request, authority } = yield* approved(world);
+
+      const decisions = [world.merge.adoption(projectId)];
+
+      const services = servicesFor(world, {
+        adoptions: decisions,
+        caller: withdrawingCaller(decisions),
+      });
+
+      const withdrawn = yield* mergeChange(request, authority, services);
+
+      const writes = world.merge.forge.merges().length;
+
+      const sql = yield* SqlClient.SqlClient;
+
+      const rows = yield* sql`SELECT state FROM tessera_host_operations`;
+
+      const restored = yield* mergeChange(request, authority, servicesFor(world));
+
+      return {
+        withdrawn,
+        writes,
+        rows,
+        restored: outcomeOf(world, restored),
+      };
+    });
+
+    /** Require a stored operation that nothing sent, and one merge once the decision is back. */
+    function expectStoredThenMerged(
+      observed: Effect.Success<ReturnType<typeof mergeAcrossWithdrawal>>,
+    ) {
+      // The merge names a disabled write `notAdopted`, as in the test above.
+      expect(observed.withdrawn).toMatchObject({
+        result: "refused",
+        reason: "notAdopted",
+        operationId: null,
+        stored: true,
+      });
+
+      expect(observed.writes).toBe(0);
+
+      expect(observed.rows).toMatchObject([
+        {
+          state: "recorded",
+        },
+      ]);
+
+      expect(observed.restored).toStrictEqual(publishedOnce);
+    }
+
+    test(
+      "names a decision withdrawn after the reservation and merges once it is back",
+      /** The same command sends the stored operation under the same approval. */
+      async function nameWithdrawnDecision() {
+        expectStoredThenMerged(await inWorld(mergeAcrossWithdrawal));
       },
     );
 

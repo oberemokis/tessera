@@ -58,7 +58,7 @@ import {
   type PushAnswer,
   type Staging,
 } from "../workspace/publication.ts";
-import { notingStore, storedFact, type StoredFact } from "./host-delivery.ts";
+import { notingStore, storedFact, unsentReason, type StoredFact } from "./host-delivery.ts";
 import {
   checkReads,
   requireResultReads,
@@ -382,29 +382,37 @@ function refuseFailure(failure: PublicationFailure) {
   );
 }
 
-/** Compare the approved address with the one that the configuration gives now. */
-function addressRefusal({ address }: PublicationPlan, configured: PushTarget) {
+/**
+ * Compare the approved address with the one that the configuration gives at the time of the call.
+ * Call it again after a step that waits, because the configured path can move meanwhile.
+ */
+function addressRefusal({ plan, services }: Publication) {
+  const configured = selectConfigured(services.host.directory, plan.intent.destination.alias);
+
   /** Detect a configured repository at the approved address. */
   function isUnmoved() {
-    return Result.isSuccess(configured) && publicationAddress(configured.success) === address;
+    return Result.isSuccess(configured) && publicationAddress(configured.success) === plan.address;
   }
 
   return isUnmoved() ? undefined : "destination";
 }
 
 /** Require that the configuration and the Git remote lead to the approved destination now. */
-const requireDestination = Effect.fn(function* ({ request, plan, services }: Publication) {
-  const { host, routes } = services;
-
-  const { directory } = host;
+const requireDestination = Effect.fn(function* (publication: Publication) {
+  const { request, plan, services } = publication;
 
   const { projectId, destination } = plan.intent;
-
-  const configured = selectConfigured(directory, destination.alias);
 
   const addresses = yield* remoteAddresses(request.project, request.remote).pipe(
     Effect.catch(refuseFailure),
   );
+
+  const { host, routes } = services;
+
+  // Git answers the read above from another process, so the configuration is read only after it.
+  const { directory } = host;
+
+  const configured = selectConfigured(directory, destination.alias);
 
   /** Select the configured repository behind one push address. */
   function selectPushed(address: string): PushTarget {
@@ -428,7 +436,7 @@ const requireDestination = Effect.fn(function* ({ request, plan, services }: Pub
   });
 
   // The push goes to the approved address, so a path that moved since the plan must stop it.
-  const reason = refused ?? addressRefusal(plan, configured);
+  const reason = refused ?? addressRefusal(publication);
 
   if (reason !== undefined) {
     yield* new PublicationRefused({
@@ -740,7 +748,8 @@ function unreadPreview(refusal: PublicationReason): PublicationPreview {
 }
 
 /**
- * Check a push up to the point where it would be sent. A preview and a push share these checks.
+ * Check a push up to the point where it would be sent. A preview and a push share these checks. A
+ * moved address ends them before the first request to the Git server.
  * @param publication Planned publication.
  * @param copy Private repository to which the accepted commit was copied.
  * @param access Address and credential of the destination.
@@ -756,7 +765,17 @@ function inspectPush(
     return Effect.succeed(unreadPreview(failureReason(failure)));
   }
 
-  return runChecks(publication, copy, access).pipe(Effect.catch(reportFailure));
+  /** Compare the address first, because Git would send the token to the approved one. */
+  function inspect() {
+    // The configured path can move while the host confirms the destination.
+    const moved = addressRefusal(publication);
+
+    return moved === undefined
+      ? runChecks(publication, copy, access).pipe(Effect.catch(reportFailure))
+      : Effect.succeed(unreadPreview(moved));
+  }
+
+  return Effect.suspend(inspect);
 }
 
 /** Require that the caller may read the source and the destination now. */
@@ -1057,9 +1076,11 @@ const pushChecked = Effect.fn(function* (
   // An interruption while the authority is asked leaves the outcome open.
   delivery.answer = "unknown";
 
-  // The authority can end while the host answers the checks, so nothing comes between it and the
-  // push.
-  delivery.refusal = yield* checkAuthority(mayStillSend);
+  // The authority can end while the host answers the checks, so it is the last step that waits.
+  const denied = yield* checkAuthority(mayStillSend);
+
+  // The configured path can move during that step. Nothing waits between this look and the push.
+  delivery.refusal = denied ?? addressRefusal(publication) ?? null;
 
   if (delivery.refusal !== null) {
     delivery.answer = null;
@@ -1199,6 +1220,7 @@ function pushAdapter(call: PushCall): HostAdapter {
  * Start the delivery of one publication, which pushes at most once however often it is dispatched.
  * Of two overlapping dispatches, the one that finds the push started reports the shared answer.
  * Run `prepare` before the dispatch, because a push without a prepared copy is refused.
+ * No production code calls this function. Tests use it to dispatch one delivery twice.
  * @param publication Planned publication with its trusted services.
  * @param lifetime Owns the private repository of the push until it closes.
  * @returns The adapter that carries out the push. It does not check the approval by itself.
@@ -1362,19 +1384,12 @@ function refusedReceipt(
 
 /**
  * Name the reason that this call saw for a push without an effect. The answer of the push comes
- * first. A denied or an incomplete last check reaches the push as a missing authority, so the
- * reasons that name its cause come before the refusal.
+ * first.
  */
-function seenReason({ withheld, unconfirmed, refusal, answer }: Delivery) {
-  if (answer !== null) {
-    return answerRefusal(answer);
-  }
+function seenReason(delivery: Delivery): Delivery["refusal"] {
+  const { answer } = delivery;
 
-  if (withheld !== null) {
-    return withheld;
-  }
-
-  return unconfirmed ? "unconfirmed" : refusal;
+  return answer === null ? unsentReason(delivery) : answerRefusal(answer);
 }
 
 /** Report a push without an effect, and state the operation that a disabled route left stored. */

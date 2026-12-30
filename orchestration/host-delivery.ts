@@ -1,5 +1,7 @@
 import { Effect, Result, Schema as S } from "effect";
 import type { SqlClient } from "effect/sql";
+import type { SqlError } from "effect/sql/SqlError";
+import type { Blocked } from "../core/guided.ts";
 import {
   HostUnknown,
   type HostConflict,
@@ -26,6 +28,7 @@ import {
 import {
   checkReads,
   reconcileHostOperation,
+  requireResultReads,
   runHostOperation,
   type HostAdapter,
   type HostAttempt,
@@ -96,7 +99,8 @@ export type HostWrite<Reason extends string> = {
   /**
    * Check the target, then send at most once. A failure names the reason. The progress receives the
    * answer to the write, because the answer counts even if this step fails after it. A step that
-   * reads anything after an accepted answer runs `keepAccepted` first.
+   * reads anything after an accepted answer runs `keepAccepted` first if no later look can
+   * attribute the effect. A merge does not need it, because its commit names the operation.
    */
   readonly send: (
     attempt: HostAttempt,
@@ -141,11 +145,8 @@ export type DeliveryEnd<Reason extends string> =
         /** This call saw no reason. */
         | null;
 
-      /**
-       * Say whether the route ended the write after its operation was stored. It is false for every
-       * other end, although each settled write has an operation.
-       */
-      readonly stored: boolean;
+      /** Say whether the route ended the write. Its operation is stored, as for every other end. */
+      readonly endedByRoute: boolean;
     };
 
 /** Receive the end of a delivery that no route carries. */
@@ -212,11 +213,8 @@ type SettledFacts<Reason extends string> = StoredFact & {
     | null;
 };
 
-/** Keep what one call learns, so that a failure after it cannot hide it. */
-type Delivery<Reason extends string> = {
-  /** Say whether the store holds an operation for the write. Only the reservation sets it. */
-  stored: boolean;
-
+/** Keep why a write did not start, as far as one call learns it. */
+type UnsentFacts<Reason extends string> = {
   /** Hold why the route could not carry the write. Only the judgement of the route sets it. */
   withheld:
     /** The route stopped the write for this reason. */
@@ -233,6 +231,12 @@ type Delivery<Reason extends string> = {
     | Reason
     /** Nothing has refused the write. */
     | null;
+};
+
+/** Keep what one call learns, so that a failure after it cannot hide it. */
+type Delivery<Reason extends string> = UnsentFacts<Reason> & {
+  /** Say whether the store holds an operation for the write. Only the reservation sets it. */
+  stored: boolean;
 
   /** Hold the answer to the write. */
   readonly progress: WriteProgress;
@@ -647,30 +651,41 @@ function explainDenial<Reason extends string>(
 }
 
 /** Detect a write that the route stopped before it started. */
-function endedByRoute({ withheld, progress }: Delivery<string>) {
+function stoppedByRoute({ withheld, progress }: Delivery<string>) {
   return withheld !== null && progress.answer === null;
 }
 
 /**
- * Name the reason for a write without an effect. The answer of the host comes first. A denied or an
- * incomplete last check reaches the dispatch as a missing approval, so the reasons that name its
- * cause come before the one of the dispatch.
+ * Name the reason for a write that did not start. A denied or an incomplete last check reaches the
+ * sender as a missing approval, so the reasons that name its cause come before the refusal.
+ * @param facts What the call learned. The caller handles the answer of its host first.
+ * @returns The ended decision, else the unconfirmed approval, else the refusal of the check.
  */
-function seenReason<Reason extends string>({
+export function unsentReason<Reason extends string>({
   withheld,
   unconfirmed,
   refusal,
-  progress,
-}: Delivery<Reason>): SettledEnd<Reason>["reason"] {
-  if (progress.answer === "rejected") {
-    return progress.answer;
-  }
-
+}: UnsentFacts<Reason>):
+  /** The route or a check gave this reason. */
+  | Reason
+  /** The last check of the approval could not be completed in time. */
+  | "unconfirmed"
+  /** The call saw no reason. */
+  | null {
   if (withheld !== null) {
     return withheld;
   }
 
   return unconfirmed ? "unconfirmed" : refusal;
+}
+
+/** Name the reason for a write without an effect. The answer of the host comes first. */
+function seenReason<Reason extends string>(
+  delivery: Delivery<Reason>,
+): SettledEnd<Reason>["reason"] {
+  const { answer } = delivery.progress;
+
+  return answer === "rejected" ? answer : unsentReason(delivery);
 }
 
 /** Run a write, and withhold it like a malformed request if its route cannot carry it. */
@@ -686,7 +701,7 @@ function runRoutedWrite<Reason extends string>(
       kind: "settled",
       outcome,
       reason: seenReason(delivery),
-      stored: endedByRoute(delivery),
+      endedByRoute: stoppedByRoute(delivery),
     };
   }
 
@@ -777,7 +792,7 @@ export function storedFact(stored: boolean): StoredFact {
 export function settledFacts<Reason extends string>({
   outcome,
   reason,
-  stored,
+  endedByRoute,
 }: SettledEnd<Reason>): SettledFacts<Reason> {
   if (outcome.result === "observed") {
     return {
@@ -795,7 +810,7 @@ export function settledFacts<Reason extends string>({
       reason,
       operationId: null,
       effect: null,
-      ...storedFact(stored),
+      ...storedFact(endedByRoute),
     };
   }
 
@@ -805,6 +820,59 @@ export function settledFacts<Reason extends string>({
     operationId: null,
     effect: null,
   };
+}
+
+/**
+ * Return the receipt of a write that no route carries, and store it first if its operation is
+ * stored.
+ *
+ * A merge, a start and a push need no such second check of the reads. They store no receipt here,
+ * their receipt repeats only what the caller sent, and the mark checks the reads directly before the
+ * route.
+ * @param intent Write whose source and destination the caller must be able to read.
+ * @param services Trusted services with the read check of the caller.
+ * @param receipt Receipt of the refusal. Its field `stored` states a stored operation.
+ * @param record Stores the receipt. It commits before it returns.
+ * @returns The same receipt.
+ */
+export function keepWithheld<Receipt extends StoredFact>(
+  intent: HostIntent,
+  services: DeliveryServices,
+  receipt: Receipt,
+  record: (receipt: Receipt) => Effect.Effect<
+    void,
+    /** The database fails, so nothing is known to be committed. */
+    | SqlError
+    /** The step runs inside a transaction or on a restored copy. */
+    | Blocked,
+    SqlClient.SqlClient
+  >,
+): Effect.Effect<
+  Receipt,
+  /** The caller may not read the source or the destination now. */
+  | HostDenied
+  /** The database fails, so the receipt or the denial may not be stored. */
+  | SqlError
+  /** The store cannot be used here. */
+  | Blocked,
+  SqlClient.SqlClient
+> {
+  return Effect.gen(
+    /** Check the access, then store the receipt. */
+    function* keep() {
+      // Without an operation there is nothing to store, so the call can be repeated as it is.
+      if (receipt.stored === undefined) {
+        return receipt;
+      }
+
+      // The denial of the approval returns without a check of the access.
+      yield* requireResultReads(intent, services);
+
+      yield* record(receipt);
+
+      return receipt;
+    },
+  );
 }
 
 /** Require that the caller may read the source and the destination now. */

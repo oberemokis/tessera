@@ -60,6 +60,7 @@ import {
 import {
   deliverWrite,
   inspectBetweenReads,
+  keepWithheld,
   sendPrepared,
   settledFacts,
   storedFact,
@@ -211,7 +212,10 @@ export type ReviewPreview = {
   readonly review:
     /** The host shows this review. */
     | ObservedReview
-    /** No review was read or found, or the address of its page contains a hidden character. */
+    /**
+     * No review was read or found, or the address of its page contains white space or a hidden
+     * character.
+     */
     | null;
 
   /**
@@ -828,7 +832,7 @@ const prepareOpening = Effect.fn(function* (
 ) {
   const { reviews, target } = yield* readPair(routed, contact, opening);
 
-  // The source comes last, because its branch is the one that moves most often.
+  // The source is the last branch to be read, because it is the one that moves most often.
   const source = yield* readSourceTip(routed, opening.source.ref);
 
   const tips: Tips = {
@@ -898,12 +902,14 @@ const prepareWrite = Effect.fn(function* (
 ) {
   const { provider, terms } = routed;
 
-  // The readers come first, because the text is approved for them alone.
+  const prepared = yield* prepareReview(routed, contact, operationId);
+
+  // The readers come last, because the text is approved for them alone and leaves right after them.
   const present = yield* provider.visibility(contact.api, contact.path);
 
   yield* stopAt(audienceRefusal(terms, present));
 
-  return yield* prepareReview(routed, contact, operationId);
+  return prepared;
 });
 
 /** Hold the review that the answer to the write of one call shows, whatever it proves. */
@@ -1285,10 +1291,18 @@ const lookAgain = Effect.fn(function* (
 /** Check a description of the host against the form that a receipt accepts. */
 const decodeObserved = S.decodeUnknownOption(ReviewReceipt.fields.observed);
 
+/** Accept a description without a review, or one whose page address a person sees completely. */
+function hasClearAddress(observed: ReviewReceipt["observed"]) {
+  const url = observed?.review?.url;
+
+  return url === undefined || isVisibleAddress(url);
+}
+
 /** Keep a description that a receipt can hold, and drop any other one as a whole. */
 function storableObservation(observed: ReviewReceipt["observed"]): ReviewReceipt["observed"] {
-  // The text of a host can be anything, and it must not cost the receipt of a sent write.
-  return Option.getOrNull(decodeObserved(observed));
+  // The text of a host can be anything, and it must not cost the receipt of a sent write. The form
+  // of a receipt still permits a hidden character in an address, so that one is checked apart.
+  return Option.getOrNull(Option.filter(decodeObserved(observed), hasClearAddress));
 }
 
 /** Describe the host after the outcome. Any failure leaves it unread and changes nothing. */
@@ -1342,7 +1356,7 @@ function refusedReceipt(request: ReviewRequest, reason: ReviewReason): ReviewRec
 }
 
 /** Describe a review that no route carries, and store the receipt if its operation is stored. */
-const withholdReview = Effect.fn(function* (
+function withholdReview(
   { request, plan, services }: PlannedReview,
   { reason, stored }: WithheldEnd<ReviewReason>,
 ) {
@@ -1351,18 +1365,13 @@ const withholdReview = Effect.fn(function* (
     ...storedFact(stored),
   };
 
-  // Without an operation there is nothing to store, so the call can be repeated as it is.
-  if (!stored) {
-    return receipt;
+  /** Store the receipt under the command of the request. */
+  function record(kept: ReviewReceipt) {
+    return services.record(receiptKey(request), kept);
   }
 
-  // The denial of the approval returns without a check of the access.
-  yield* requireResultReads(plan.intent, services);
-
-  yield* services.record(receiptKey(request), receipt);
-
-  return receipt;
-});
+  return keepWithheld(plan.intent, services, receipt, record);
+}
 
 /**
  * Open or change one review, or return what is known about an earlier attempt.
@@ -1503,7 +1512,8 @@ function describeForApprover(
     return null;
   }
 
-  // A described review requires an address, so a hidden character costs the whole description.
+  // A described review requires an address, so white space or a hidden character in the address
+  // costs the whole description.
   return isVisibleAddress(described.url) ? described : null;
 }
 
@@ -1593,7 +1603,8 @@ const inspectRouted = Effect.fn(function* (routed: RoutedReview) {
 
   const refusal = audienceRefusal(terms, visibility);
 
-  // Other readers end the write before a branch or a review is read, so the preview stops as well.
+  // Nobody can approve the text for other readers, so they end the preview before a branch or a
+  // review is read. A write asks for its readers last, because its text leaves right after them.
   const inspected = refusal === undefined ? yield* inspectReview(routed) : unreadReview(refusal);
 
   const preview: ReviewPreview = {

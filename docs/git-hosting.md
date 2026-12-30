@@ -116,13 +116,7 @@ to enable each route.
   A recorded decision enables it for one project, one repository, one
   account and one web origin, which receives the token and the commits. Any
   other target answers `disabled`, also after the configuration moves the
-  installation to another web origin. The decision states three facts. The
-  account cannot bypass branch protections or rulesets. Agents run as another
-  user or in a container with its own process namespace, where they can
-  neither read the token of a running Git process nor change the settings or
-  hooks in the Git directory of the project. The installation serves the
-  smart HTTP protocol of Git. Without it Git can fall back to WebDAV, which
-  ignores the expected value.
+  installation to another web origin.
   No product workflow calls it yet, so no route is enabled.
 - A [review request](../orchestration/README.md#review-requests) is a write of
   its own with its own approval, never a consequence of a push. A recorded
@@ -133,24 +127,9 @@ to enable each route.
   until [G-20](https://github.com/oberemokis/tessera/issues/95).
 - One delivery sends its write once. A second use of it sends nothing,
   whatever the first answer was.
-- These [conditions](../orchestration/README.md#recorded-decisions) apply before
-  a route is enabled. The code does not enforce them:
-  - The caller owns the run that a review, a comment or a workflow start names.
-  - The source of a push is the repository of the checkout. The code does not
-    compare the two.
-  - Both sources of read access use one policy.
-  - No process below the project can read the environment of Git, which holds
-    the token.
-  - The owner accepts that the arguments of Git show paths, the address, the
-    branch and the commit to other users of the machine.
-  - The owner accepts that a review request or a comment can start workflows
-    and other automation, which can read its raw text.
-  - The owner accepts that a review request and a comment address the repository
-    by its path. Another repository that an administrator puts there after the
-    identity check would receive the text, and the result would stay
-    `uncertain`. The notice `repository-by-name` tells the approver.
-  - The owner accepts that the visibility of the target can change between the
-    last read and the write.
+- Before a decision enables a route, the owner checks the
+  [conditions](../orchestration/README.md#recorded-decisions) that the code does
+  not enforce.
 - Record each remote intent in PostgreSQL before dispatch. Consume a
   required approval once for that action and input. After interruption,
   inspect the original target and receipts. If a matching result cannot be

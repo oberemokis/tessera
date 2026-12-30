@@ -4,6 +4,7 @@ import { jsonDigest } from "../digest.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { EnforcedCheck, MergeMethod, TargetRules } from "../policies/change-merge.ts";
 import type { MergeCommit, MergeProvider, MergeState, MergeTerms } from "./change-merge.ts";
+import { repositorySegments } from "./github-address.ts";
 import {
   HostId,
   readReport,
@@ -247,11 +248,6 @@ const setParameters: ReadonlySet<string> = new Set([
 
 /** Begin the full name of every branch. The name of a tag begins in another way. */
 const branchPrefix = "refs/heads/";
-
-/** Address a repository. */
-function repositorySegments(path: readonly string[]) {
-  return ["repos", ...path];
-}
 
 /** Address a pull request. */
 function pullSegments(path: readonly string[], change: string) {

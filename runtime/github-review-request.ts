@@ -2,6 +2,7 @@ import { Effect, Option, Result, Schema as S } from "effect";
 import type { RepositoryInstance } from "../core/repository.ts";
 import { Revision } from "../evaluation/change-gate.ts";
 import type { ReviewOpening, ReviewState, TextChange } from "../policies/review-request.ts";
+import { repositorySegments } from "./github-address.ts";
 import {
   HostId,
   readReport,
@@ -132,11 +133,6 @@ function toReview(pull: PullRequest): ReviewState {
       ref: base.ref,
     },
   };
-}
-
-/** Address a repository. */
-function repositorySegments(path: readonly string[]) {
-  return ["repos", ...path];
 }
 
 /** Address the pull requests of a repository. */
