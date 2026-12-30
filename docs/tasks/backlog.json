@@ -10694,18 +10694,33 @@
       "goal": "Save every withdrawal, bind an approval to the exact stored record, and let an authorized person remove or safely read captured issue text.",
       "rationale": "No production host registers issues yet. These gaps are cheaper to close before real issue text and real approvers meet.",
       "outputs": [
-        "guided.ts",
-        "local-api.ts",
-        "local-issues.test.ts",
-        "local-cli.test.ts",
-        "local-views.ts",
-        "api/cli.ts",
         "api/README.md",
+        "api/cli-client.ts",
+        "api/cli.ts",
+        "api/contract.ts",
+        "api/http.ts",
+        "api/install.test.ts",
+        "api/install.ts",
+        "api/operations.ts",
+        "api/terminal-text.test.ts",
+        "api/terminal-text.ts",
+        "core/decision.ts",
+        "guided.ts",
+        "local-access.ts",
+        "local-api.ts",
+        "local-cli.test.ts",
+        "local-issues.test.ts",
+        "state/README.md",
         "state/migrations.ts",
         "state/postgres-commands.ts",
-        "state/postgres-issues.ts",
         "state/postgres-issues.test.ts",
+        "state/postgres-issues.ts",
+        "state/postgres-source-removal.ts",
         "state/postgres.test.ts",
+        "state/recovery.md",
+        "state/restore.test.ts",
+        "state/restore.ts",
+        "state/run-source-fixture.ts",
         "docs/reports.json#/G-23"
       ],
       "acceptance": [
@@ -10770,7 +10785,45 @@
         "docs/specs/security.json#/verification/1",
         "docs/specs/mcp.json#/verification/2"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-23:AC-01",
+          "revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
+          "result": "pass",
+          "check": "Withdraw the authority of an approver while the issue host is silent, run one step, restore both and run the next step; compare it with a run without an issue, and use a silent host alone as the control.",
+          "artifact": "docs/reports.json#/G-23/01"
+        },
+        {
+          "acceptance_id": "G-23:AC-02",
+          "revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
+          "result": "pass",
+          "check": "Replace the stored record of an approved run under the same version and ask for the source, the resume and the next handoff; repeat it with an untouched record and with a record replaced before the approval, and compare the digest that the upgrade gives to earlier approvals.",
+          "artifact": "docs/reports.json#/G-23/01"
+        },
+        {
+          "acceptance_id": "G-23:AC-03",
+          "revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
+          "result": "pass",
+          "check": "Lose the access to the issue while a start stores its command, after the last check inside its transaction, count the runs, then restore the access and repeat the request.",
+          "artifact": "docs/reports.json#/G-23/01"
+        },
+        {
+          "acceptance_id": "G-23:AC-04",
+          "revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
+          "result": "pass",
+          "check": "Print an issue with control characters, marks of the reading direction and line separators in the terminal client; search the raw line and compare the parsed line with the answer of the API.",
+          "artifact": "docs/reports.json#/G-23/01"
+        },
+        {
+          "acceptance_id": "G-23:AC-05",
+          "revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
+          "result": "pass",
+          "check": "Remove the captured text with and without the grant, for a known run, an unknown run and a run without an issue; ask every reader afterwards, search the answers and the audit for the text, and restore a later backup.",
+          "artifact": "docs/reports.json#/G-23/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-23/01",
+      "verified_revision": "df4bfc6acd31fe5b36b1cd17621a51a7b394baac",
       "scope": "proposal",
       "area": "G"
     },

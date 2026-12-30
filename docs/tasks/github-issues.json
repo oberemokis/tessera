@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "63a65ce082fe7d87bc44b8ae57f37db39f17a8120d36902e0f72bfb30d98f0b7",
+  "contract_sha256": "ca5af4226e850c0b8d96f918e52eb9e592ed414520a9c7f0831481cbe6140323",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
