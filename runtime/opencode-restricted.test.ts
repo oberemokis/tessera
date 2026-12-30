@@ -1679,15 +1679,22 @@ function isInstructionMessage(value: unknown): value is object {
 }
 
 /**
- * Add these fields to each instruction message of a listed history, and count those messages, so
- * that a test can tell that the adapter has read one. Without fields the history stays as it was.
+ * Add these fields to each instruction message of a listed history, from the first accepted request
+ * on. Count those messages, so that a test can tell that the adapter has read one. Without fields
+ * the history stays as it was.
  */
-function historyOptions(service: RestrictedService, added: object) {
+function historyOptions(
+  service: RestrictedService,
+  added: object,
+  isFirst: (request: Request) => boolean,
+) {
   const options = restrictedOptions(service);
 
   const send = options.fetch ?? fetch;
 
   let found = 0;
+
+  let started = false;
 
   /** Add the fields to one instruction message and keep every other value. */
   function withFields(_key: string, value: unknown) {
@@ -1707,11 +1714,11 @@ function historyOptions(service: RestrictedService, added: object) {
   async function transport(...args: Parameters<typeof fetch>) {
     const request = new Request(...args);
 
-    const listsMessages = /^\/api\/session\/[^/]+\/message$/u.test(new URL(request.url).pathname);
+    started ||= isFirst(request);
 
     const reply = await send(request);
 
-    const rewrites = request.method === "GET" && listsMessages;
+    const rewrites = started && listsMessages(request);
 
     if (!rewrites) {
       return reply;
@@ -2248,18 +2255,29 @@ postgresSuite(
         added: {
           unapproved: "Synthetic unapproved note.",
         },
+        isFirst: listsMessages,
+        expectEnd: expectUnprovableStage,
+      },
+      {
+        outcome: "leave the next read unanswered",
+        form: "an unknown form only behind the list of waiting requests",
+        added: {
+          unapproved: "Synthetic unapproved note.",
+        },
+        isFirst: listsWaiting,
         expectEnd: expectUnprovableStage,
       },
       {
         outcome: "answer the next read",
         form: "their known form",
         added: {},
+        isFirst: listsMessages,
         expectEnd: expectAnsweredStage,
       },
     ])(
       "$outcome when loaded instructions have $form",
       /** E-13:AC-07: an instruction message of an unknown form proves nothing about the instructions. */
-      async function judgeInstructionForm({ added, expectEnd }) {
+      async function judgeInstructionForm({ added, isFirst, expectEnd }) {
         await scenario(
           /** Load nested instructions, then observe while a second read waits. */
           async function observeAfterLoading(service) {
@@ -2275,7 +2293,7 @@ postgresSuite(
 
             await awaitRequests(service, session, 2, 1);
 
-            const judged = historyOptions(service, added);
+            const judged = historyOptions(service, added, isFirst);
 
             const { observe, cancel } = workCalls(judged.options, session);
 
@@ -4469,6 +4487,54 @@ postgresSuite(
           },
           {
             prepare: writeProtectedFiles,
+          },
+        );
+      },
+      60000,
+    );
+
+    /** Let the adapter answer the waiting read. */
+    async function observeRead(service: RestrictedService, session: string) {
+      await database().runPromise(workCalls(restrictedOptions(service), session).observe);
+    }
+
+    test.each([
+      {
+        outcome: "report no running stage",
+        client: "another client",
+        permit: answerOnce,
+        state: "UnknownOutcome",
+      },
+      {
+        outcome: "report a running stage",
+        client: "the adapter",
+        permit: observeRead,
+        state: "running",
+      },
+    ])(
+      "$outcome while nothing waits after $client permitted a read",
+      /** E-13:AC-06: a foreign answer counts too if no request asks for another reading. */
+      async function judgeWithoutRequest({ permit, state }) {
+        await scenario(
+          /** Permit the only read, then observe while the model works. */
+          async function observeWorkingModel(service) {
+            const options = restrictedOptions(service);
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            service.hold();
+
+            await permit(service, session);
+
+            await awaitRequests(service, session, 2, 0);
+
+            const { observe } = workCalls(options, session);
+
+            expectValue(await database().runPromise(stateName(observe)), state);
           },
         );
       },
