@@ -1866,6 +1866,35 @@ function commandCall(id: string, shell: string) {
   });
 }
 
+/** Write a command call which still runs. It has not named its shell yet. */
+function openCall(id: string) {
+  return {
+    type: "tool",
+    id,
+    name: "shell",
+    state: {
+      status: "running",
+      input: {},
+    },
+  };
+}
+
+/** Write a command call which an interrupt ended after its command had got a shell. */
+function interruptedCall(id: string, shell: string) {
+  return {
+    type: "tool",
+    id,
+    name: "shell",
+    state: {
+      status: "error",
+      input: {},
+      metadata: {
+        shellID: shell,
+      },
+    },
+  };
+}
+
 /** Write an entry which says that a session came to rest. */
 function rest(id: string) {
   return {
@@ -2552,6 +2581,35 @@ function strayScene(messages: readonly object[], answer: CommandReport = forgott
     ]),
   };
 }
+
+/** One history of a session without a start that lacks its end. */
+type UnendedRow = {
+  /** Name the last entry of the history. */
+  readonly last: string;
+
+  /** Write the entries of the session. */
+  readonly messages: readonly object[];
+};
+
+/** The histories which can be read between an interrupt and the rest that it leads to. */
+const unendedStrays: readonly UnendedRow[] = [
+  {
+    last: "its prompt",
+    messages: [task("msg_c1")],
+  },
+  {
+    last: "a call that still runs",
+    messages: [task("msg_c1"), reply("msg_c2", openCall("call_1"))],
+  },
+  {
+    last: "a finished answer",
+    messages: [task("msg_c1"), reply("msg_c2")],
+  },
+  {
+    last: "an answer after an earlier rest",
+    messages: [task("msg_c1"), reply("msg_c2"), rest("msg_c3"), reply("msg_c4")],
+  },
+];
 
 /** A running parent that has not yet named the session below it, whose command runs. */
 const unnamedChildScene: Scene = {
@@ -3640,6 +3698,82 @@ postgresSuite(
               "jobs ses_parent",
               "active",
             ],
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each<UnendedRow>(unendedStrays)(
+      "wait for a session without a start whose last entry is $last",
+      /** No session is active, and the control differs only in the rest behind the history. */
+      async function awaitStrayRest({ messages }) {
+        await prepare();
+
+        const open = strayScene(messages);
+
+        const closed = strayScene([...messages, endedRest("msg_c9", "interrupted")]);
+
+        const service = fakeService(open);
+
+        const held = await observe(service, open);
+
+        const rested = await observe(service, closed);
+
+        expectFacts(
+          {
+            held,
+            released: releasesLease(held),
+            rested,
+          },
+          {
+            held: unconfirmed("ses_c"),
+            released: false,
+            rested: passedAdvance,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "keep waiting for the command that a session without a start leaves at its rest",
+      /** Only the end of the interrupted call names the shell, whose process still runs. */
+      async function followInterruptedStray() {
+        await prepare();
+
+        const open = strayScene([task("msg_c1"), reply("msg_c2", openCall("call_1"))]);
+
+        const ended = [
+          task("msg_c1"),
+          reply("msg_c2", interruptedCall("call_1", "sh_c")),
+          endedRest("msg_c3", "interrupted"),
+        ];
+
+        const running = strayScene(ended, stillRunning);
+
+        const killed = strayScene(ended, {
+          status: "killed",
+        });
+
+        const service = fakeService(open);
+
+        const first = await observe(service, open);
+
+        const second = await observe(service, running);
+
+        const third = await observe(service, killed);
+
+        expectFacts(
+          {
+            first,
+            second,
+            third,
+          },
+          {
+            first: unconfirmed("ses_c"),
+            second: waitingForStray,
+            third: passedAdvance,
           },
         );
       },

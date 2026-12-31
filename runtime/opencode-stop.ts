@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import type { PlacedBelow } from "./opencode-placement.ts";
 import type { RunningJob, WorkReader } from "./opencode-work.ts";
 import { uncertain } from "./operations.ts";
 import type { RuntimeFailure } from "./runtime.ts";
@@ -9,16 +10,20 @@ export const stopPasses = 5;
 /** Give OpenCode time to deliver results before the next pass, in milliseconds. */
 export const stopPause = 250;
 
+/** Bound all passes together, because a walk through many sessions can take many requests. */
+export const stopDeadline = "2 minutes";
+
 /** Read what still runs and ask OpenCode to stop it. Every request needs access. */
 export type WorkStopper = Pick<
   WorkReader,
   /** List the running jobs of a session and of all sessions below it. */
   | "jobs"
-  /** Read every session below a session, each with the session directly above it. */
-  | "descendants"
   /** Read the IDs of all active sessions. */
   | "active"
 > & {
+  /** Place every session below a session that can be placed, and tell whether some cannot. */
+  readonly placed: (session: string) => Effect.Effect<PlacedBelow, RuntimeFailure>;
+
   /** Ask OpenCode to cancel a job. An accepted request does not prove the end of its process. */
   readonly cancelJob: (job: string) => Effect.Effect<void, RuntimeFailure>;
 
@@ -76,8 +81,8 @@ type Activity = Progress & {
   /** List the running jobs below the parent. */
   readonly jobs: Answer<readonly RunningJob[]>;
 
-  /** Hold every session below the parent, each with the session directly above it. */
-  readonly below: Answer<ReadonlyMap<string, string>>;
+  /** Hold the sessions placed below the parent. An answer that leaves some out is still one. */
+  readonly below: Answer<PlacedBelow>;
 
   /** Hold the IDs of all active sessions, also of those that do not belong to the parent. */
   readonly active: Answer<ReadonlySet<string>>;
@@ -123,7 +128,12 @@ function knownJobs(jobs: Activity["jobs"]): readonly RunningJob[] {
 
 /** List the sessions below the parent. A lost answer names none. */
 function placedSessions(below: Activity["below"]): readonly string[] {
-  return below === "lost" ? [] : [...below.keys()];
+  return below === "lost" ? [] : [...below.sessions.keys()];
+}
+
+/** Tell whether every session below the parent has a place. A lost answer does not show it. */
+function isFullyPlaced(below: Activity["below"]) {
+  return below !== "lost" && below.complete;
 }
 
 /** Add the placed sessions of one pass to the known descendants. A lost answer removes none. */
@@ -135,7 +145,7 @@ function rememberDescendants({ parent, descendants }: Progress, below: Activity[
 const readActivity = Effect.fn(function* (stopper: WorkStopper, progress: Progress) {
   const jobs = yield* ask(stopper.jobs(progress.parent));
 
-  const below = yield* ask(stopper.descendants(progress.parent));
+  const below = yield* ask(stopper.placed(progress.parent));
 
   // Read last, so that a session that wakes up during the earlier reads cannot look quiet.
   const active = yield* ask(stopper.active);
@@ -181,10 +191,15 @@ function readsOf({ jobs, below, active }: Activity): readonly unknown[] {
   return [jobs, below, active];
 }
 
-/** Tell whether every read was answered and shows neither a job nor a working session. */
+/** Tell whether every read was answered in full and shows neither a job nor a working session. */
 function isQuiet(activity: Activity) {
   // A lost answer can hide work, so it never proves that nothing runs.
   if (readsOf(activity).some(isLost)) {
+    return false;
+  }
+
+  // An active session without a place looks like one of other work, so nothing else reveals it.
+  if (!isFullyPlaced(activity.below)) {
     return false;
   }
 
@@ -324,16 +339,27 @@ function concludeStop({ accepted }: Progress): Effect.Effect<"requested", Runtim
   return accepted ? Effect.succeed("requested") : Effect.fail(uncertain);
 }
 
+/** Leave the outcome open, because a request sent before the deadline can still take effect. */
+function endAtDeadline() {
+  return Effect.fail(uncertain);
+}
+
 /**
  * Ask OpenCode to stop a session together with all of its background work. A request whose answer
  * was lost is not sent again during this call. An answered one is, if a later read shows the work.
- * Only the session itself and the sessions that OpenCode places below it get requests. A job of any
- * other session gets none, and it keeps the call from confirming the stop.
+ * Only the session itself and the sessions that OpenCode places below it get requests, also those
+ * in another directory. A job of any other session gets none, and it keeps the call from confirming
+ * the stop. So does a session below that cannot be placed: it gets no request, while all placed
+ * ones still get theirs.
+ *
+ * All passes share one deadline. Each pass places the sessions before it sends a request, so a
+ * deadline that expires during the first walk has sent nothing that stops work.
  * @param stopper Reads what still runs and sends the requests.
  * @param session The session that Tessera prompted.
  * @returns The confirmation that a request was accepted and nothing is active any more. It does
  * not prove the end of a process. Work that goes on after the last pass is an unknown outcome,
- * and so is a pass without any answer. A denial ends the call at once and stays as it is.
+ * and so are a pass without any answer and a call over its deadline. A denial ends the call at once
+ * and stays as it is.
  */
 export function stopWork(
   stopper: WorkStopper,
@@ -368,5 +394,10 @@ export function stopWork(
 
       return yield* uncertain;
     },
+  ).pipe(
+    Effect.timeoutOrElse({
+      duration: stopDeadline,
+      orElse: endAtDeadline,
+    }),
   );
 }

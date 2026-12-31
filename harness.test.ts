@@ -59,10 +59,26 @@ import { claudeInstallation } from "./runtime/claude-fixture.ts";
 import { liveInstallation, liveProgram } from "./runtime/claude-live-fixture.ts";
 import { claudeStore } from "./runtime/claude-store.ts";
 import { configureModel } from "./runtime/loopback-fixture.ts";
-import { AgentRuntime, Cancellation, Reconciliation } from "./runtime/runtime.ts";
+import {
+  AgentRuntime,
+  Cancellation,
+  type ObservationResult,
+  Reconciliation,
+  RuntimeFailure,
+  Sessions,
+  type Target,
+} from "./runtime/runtime.ts";
+import type { ChildLimits } from "./runtime/child-limits.ts";
+import { workStore } from "./runtime/work-store.ts";
 import { harnessTarget } from "./orchestration/harness.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
-import { awaitingSessionOutcome, fixture } from "./runtime/service-fixture.ts";
+import { awaitingSessionOutcome, fixture, type Scenario } from "./runtime/service-fixture.ts";
+import {
+  interceptedOptions,
+  listsMessages,
+  readsSession,
+  rewritingReplies,
+} from "./runtime/transport-fixture.ts";
 import { migrate } from "./state/migrations.ts";
 import { type DatabaseFixture, postgresSuite } from "./state/postgres-fixture.ts";
 import { startExecution } from "./state/postgres.ts";
@@ -2074,6 +2090,275 @@ function interruptClient(options: Options, sendInterrupt: typeof fetch) {
   };
 }
 
+/**
+ * Count the interrupts of one client and leave every reply as it is.
+ * @param options - Service connection for this run.
+ * @returns A client and its live interrupt counter.
+ */
+function countingClient(options: Options) {
+  let attempts = 0;
+
+  /** Count an interrupt before dispatch, so an immediate failure cannot hide it. */
+  async function countInterrupt(request: Parameters<typeof fetch>[0], init?: RequestInit) {
+    if (targetsCommand(request, "/interrupt")) {
+      attempts++;
+    }
+
+    return fetch(request, init);
+  }
+
+  const host = client({
+    ...options,
+    fetch: countInterrupt,
+  });
+
+  /** Read how many interrupts this client has sent. */
+  function interrupts() {
+    return attempts;
+  }
+
+  return {
+    host,
+    interrupts,
+  };
+}
+
+/** Write the entry of one listed session, which rested at once and used nothing. */
+function listedChild(id: string, parentID: string, directory: string) {
+  return {
+    id,
+    parentID,
+    location: {
+      directory,
+    },
+    cost: 0,
+    tokens: {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: {
+        read: 0,
+        write: 0,
+      },
+    },
+    time: {
+      created: 1,
+      updated: 1,
+      idle: 1,
+    },
+  };
+}
+
+/** Sessions that the transport of a test adds to those of the service. */
+type ShownTree = {
+  /** Identify a real session that answers the interrupt of an invented one. */
+  readonly standIn: string;
+
+  /** Hold the children of each session whose list the test replaces. */
+  readonly lists: ReadonlyMap<string, readonly ReturnType<typeof listedChild>[]>;
+
+  /** Name the sessions that work until they are interrupted. */
+  readonly working: readonly string[];
+};
+
+/** Read the activity reply, which names each working session by its ID. */
+const activityReply = S.Struct({
+  /** Hold the entry of each working session. */
+  data: S.Record(S.String, S.Unknown),
+});
+
+/** Name one working session as the service lists its activity. */
+function runningEntry(session: string): [string, unknown] {
+  return [
+    session,
+    {
+      type: "running",
+    },
+  ];
+}
+
+/** Say in the reply to an interrupt that its target was working. */
+function reportWorking(name: string, value: unknown) {
+  return name === "interrupted" ? true : value;
+}
+
+/**
+ * Show sessions below the prompted one that only the transport of a test knows.
+ * @param options - Service connection for this run.
+ * @param tree - Lists to replace and sessions that work until they are interrupted.
+ * @returns Options that show these sessions and the targets of all interrupts.
+ */
+function shownSessions(options: Options, { standIn, lists, working }: ShownTree) {
+  const interrupted: string[] = [];
+
+  const busy = new Set(working);
+
+  /** Answer one replaced list, whose archived part is empty. */
+  function replacedList(children: readonly ReturnType<typeof listedChild>[], archived: boolean) {
+    return Response.json({
+      data: archived ? [] : children,
+      cursor: {
+        next: null,
+      },
+    });
+  }
+
+  /** Add the sessions that still work to the activity of the real ones. */
+  async function addWorking(reply: Response) {
+    const { data } = S.decodeUnknownSync(activityReply)(await reply.json());
+
+    return Response.json({
+      data: {
+        ...data,
+        ...Object.fromEntries([...busy].map(runningEntry)),
+      },
+    });
+  }
+
+  /** Record an interrupt and let its target rest from then on. */
+  async function hearInterrupt(target: string, request: Request, send: () => Promise<Response>) {
+    interrupted.push(target);
+
+    const wasWorking = busy.delete(target);
+
+    const isInvented = target.startsWith("ses_invented");
+
+    // The service does not know an invented session, so a real one answers for it.
+    const reply = isInvented
+      ? await fetch(new Request(request.url.replace(target, standIn), request))
+      : await send();
+
+    return wasWorking ? Response.json(JSON.parse(await reply.text(), reportWorking)) : reply;
+  }
+
+  /** Answer for the shown sessions and send every other request to the service. */
+  async function showTree(request: Request, send: () => Promise<Response>) {
+    const { pathname, searchParams } = new URL(request.url);
+
+    const listsSessions = request.method === "GET" && pathname === "/api/session";
+
+    const children = listsSessions ? lists.get(searchParams.get("parentID") ?? "") : undefined;
+
+    if (children) {
+      return replacedList(children, searchParams.has("archived"));
+    }
+
+    const target = pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/u)?.[1];
+
+    if (target !== undefined) {
+      return hearInterrupt(target, request, send);
+    }
+
+    return pathname === "/api/session/active" ? addWorking(await send()) : send();
+  }
+
+  return {
+    options: interceptedOptions(options, showTree),
+    interrupted,
+  };
+}
+
+/** Require one interrupt for each of these sessions and none for any other. */
+function expectInterrupted(observed: readonly string[], expected: readonly string[]) {
+  expect(observed.toSorted()).toEqual(expected.toSorted());
+}
+
+/** Name the submitted attempt as the harness names it to the runtime. */
+const submittedAttempt = Effect.fn(function* (run: HarnessRun, workspace: string) {
+  const work = run.progress.attempts.at(-1);
+
+  if (work?._tag !== "observe") {
+    throw Error("Expected an outstanding dispatch");
+  }
+
+  const target = yield* harnessTarget(run, work, workspace);
+
+  return {
+    target,
+    session: work.session,
+  };
+});
+
+/** Give the attempt a unit that no read reports, so that the runtime cannot decide about it. */
+const enrollUnreportedUnit = Effect.fn(function* (target: Target) {
+  const sql = yield* SqlClient.SqlClient;
+
+  return yield* workStore(sql).enroll(
+    target,
+    {
+      key: "unreported-command",
+      kind: "command",
+      needs: "outcome",
+      native: {
+        shell: "sh_unreported",
+        session: "ses_unreported",
+      },
+    },
+    1,
+  );
+});
+
+/** Ask the runtime once for the state of the submitted attempt. */
+function reconciledState(
+  options: Options,
+  handle: Effect.Success<ReturnType<typeof submittedAttempt>>,
+) {
+  /** Reconcile the named attempt without advancing the harness. */
+  const probe = Effect.gen(function* () {
+    const resolver = yield* Reconciliation;
+
+    return yield* resolver.reconcile(handle);
+  });
+
+  return probe.pipe(Effect.provide(openCode(options)));
+}
+
+/** List the attempts of the execution whose cancellation the runtime has saved. */
+const cancelledAttempts = Effect.fn(function* (target: Target) {
+  const sql = yield* SqlClient.SqlClient;
+
+  const attempts = yield* workStore(sql).read(target);
+
+  const identifiers: string[] = [];
+
+  for (const { attemptId, record } of attempts) {
+    if (record.cancelled) {
+      identifiers.push(attemptId);
+    }
+  }
+
+  return identifiers;
+});
+
+/** Refuse the right to advance, which a step needs before it can send anything. */
+function refuseAdvance(
+  _key: Parameters<HarnessHost["allow"]>[0],
+  action: Parameters<HarnessHost["allow"]>[1],
+) {
+  return action !== "advance";
+}
+
+/** Require the state that the runtime reports for the attempt. */
+function expectRuntimeState(
+  observed: {
+    /** The state reported by reconciliation. */
+    readonly state: string;
+  },
+  expected: string,
+) {
+  expect(observed.state).toBe(expected);
+}
+
+/** Require the number of interrupts that one client has sent. */
+function expectInterruptCount(observed: number, expected: number) {
+  expect(observed).toBe(expected);
+}
+
+/** Require exactly these attempts to carry a saved cancellation. */
+function expectCancelledAttempts(observed: readonly string[], expected: readonly string[]) {
+  expect(observed).toEqual(expected);
+}
+
 /** Reconcile a lost interrupt before and after the runtime accepts it. */
 function interruptRecovery({
   database,
@@ -2269,6 +2554,1094 @@ function interruptRecovery({
         },
       );
     },
+  );
+
+  /**
+   * Reach an agent whose prompt the provider holds.
+   * @param host - Client that started this run.
+   * @param service - Provider fixture with the connection and the request signal.
+   * @returns The last observation and the name of the attempt at the runtime.
+   */
+  async function reachWorkingAgent(
+    host: HarnessHost,
+    service: {
+      /** Connect to the isolated service. */
+      options: Options;
+
+      /** Resolve when the provider receives the request. */
+      waitForRequest: () => Promise<void>;
+    },
+  ) {
+    const active = await until(host, "observe");
+
+    await service.waitForRequest();
+
+    const handle = await database().runPromise(submittedAttempt(active, service.options.workspace));
+
+    return {
+      active,
+      handle,
+    };
+  }
+
+  /**
+   * Reach a running agent whose state the runtime cannot decide, and prove that state.
+   * @param host - Client that started this run.
+   * @param service - Provider fixture with the connection and the request signal.
+   * @returns The last observation and the name of the attempt at the runtime.
+   */
+  async function reachUnknownAgent(...[host, service]: Parameters<typeof reachWorkingAgent>) {
+    const reached = await reachWorkingAgent(host, service);
+
+    await database().runPromise(enrollUnreportedUnit(reached.handle.target));
+
+    expectRuntimeState(
+      await database().runPromise(reconciledState(service.options, reached.handle)),
+      "unknown",
+    );
+
+    return reached;
+  }
+
+  /** Step a requested interruption and require that its cancellation was saved and handed on. */
+  async function passInterruptionOn(requested: HarnessTicket, host: HarnessHost, target: Target) {
+    const stopping = await step(requested, host);
+
+    expectHarnessState(await read(host), {
+      ticket: stopping,
+      status: "stopping",
+      pending: {
+        _tag: "draining",
+      },
+    });
+
+    expectCancelledAttempts(await database().runPromise(cancelledAttempts(target)), [
+      target.attemptId,
+    ]);
+  }
+
+  test(
+    "pass an interruption on while the state of the agent is unknown",
+
+    /** Watching stays blocked, but a requested cancellation still reaches the runtime. */
+    async function interruptUnknownAgent() {
+      await fixture(
+        /** Step once without a cancellation, then once with it. */
+        async function interruptThroughHarness(service) {
+          const { host, interrupts } = countingClient(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachUnknownAgent(host, service);
+
+          await expectHarnessRejection(step(active.ticket, host), {
+            reason: "Uncertain",
+          });
+
+          expectInterruptCount(interrupts(), 0);
+
+          const requested = await cancel(active.ticket, host);
+
+          const stopping = await step(requested, host);
+
+          expectHarnessState(await read(host), {
+            ticket: stopping,
+            status: "stopping",
+            pending: {
+              _tag: "draining",
+            },
+          });
+
+          expectInterruptCount(interrupts(), 1);
+
+          expectCancelledAttempts(await database().runPromise(cancelledAttempts(handle.target)), [
+            handle.target.attemptId,
+          ]);
+
+          expectServiceCount(service.calls(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "send nothing for a caller without the right while the state is unknown",
+
+    /** A pending interrupt gives a caller no right that the host refuses. */
+    async function refuseUnknownInterrupt() {
+      await fixture(
+        /** Request the cancellation with the right, then step without it. */
+        async function stepWithoutRight(service) {
+          const { host, interrupts } = countingClient(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachUnknownAgent(host, service);
+
+          const requested = await cancel(active.ticket, host);
+
+          const pending = await read(host);
+
+          await expectHarnessRejection(
+            step(requested, {
+              ...host,
+              allow: refuseAdvance,
+            }),
+            {
+              reason: "Denied",
+            },
+          );
+
+          expectInterruptCount(interrupts(), 0);
+
+          expectCancelledAttempts(
+            await database().runPromise(cancelledAttempts(handle.target)),
+            [],
+          );
+
+          expectUnchangedSnapshot(await read(host), pending);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
+    "send no second interruption while a cancellation is under way",
+
+    /** A lost reply leaves the cancellation under way, also while the state is unknown. */
+    async function keepUnknownCancellation() {
+      await fixture(
+        /** Lose the reply to the first interrupt, then step again. */
+        async function stepDuringCancellation(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachUnknownAgent(host, service);
+
+          const requested = await cancel(active.ticket, host);
+
+          const { pending, disconnected, interrupts } = await loseInterrupt(
+            requested,
+            service.options,
+            fetch,
+          );
+
+          expectRuntimeState(
+            await database().runPromise(reconciledState(service.options, handle)),
+            "unknown",
+          );
+
+          await expectHarnessRejection(step(pending.ticket, disconnected), {
+            reason: "Uncertain",
+          });
+
+          expectUnchangedSnapshot(await read(host), pending);
+
+          expectInterruptCount(interrupts(), 1);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Configure the fixture model and let the agent use every tool. */
+  function allowEveryTool(home: string, directory: string, model: object) {
+    return configureModel(home, directory, {
+      ...model,
+      permissions: [
+        {
+          action: "*",
+          resource: "*",
+          effect: "allow",
+        },
+      ],
+    });
+  }
+
+  /** Start one child in the background with the first reply and finish every later turn. */
+  function oneBackgroundChild(): Scenario {
+    let asked = 0;
+
+    /** Call the tool for the first request, which is the prompt of the harness. */
+    function respond() {
+      asked += 1;
+
+      return asked === 1
+        ? {
+            name: "subagent",
+            arguments: JSON.stringify({
+              agent: "general",
+              description: "first",
+              prompt: "work",
+              background: true,
+            }),
+          }
+        : undefined;
+    }
+
+    return {
+      setup: allowEveryTool,
+      respond,
+    };
+  }
+
+  /** Read the ID of the first child that the service lists below a session. */
+  async function firstChildOf({ baseUrl, headers }: Options, parent: string) {
+    const reply = await fetch(new URL(`/api/session?parentID=${parent}`, baseUrl), {
+      headers,
+    });
+
+    const listed = S.Struct({
+      /** Hold the listed sessions. */
+      data: S.NonEmptyArray(
+        S.Struct({
+          /** Identify the session. */
+          id: S.String,
+        }),
+      ),
+    });
+
+    const { data } = S.decodeUnknownSync(listed)(await reply.json());
+
+    return data[0].id;
+  }
+
+  /** Read the type of the newest entry that the first child of a session has at the service. */
+  async function newestEntryOfFirstChild(options: Options, parent: string) {
+    const childSession = await firstChildOf(options, parent);
+
+    const path = `/api/session/${childSession}/message?order=desc`;
+
+    const reply = await fetch(new URL(path, options.baseUrl), {
+      headers: options.headers,
+    });
+
+    const history = S.Struct({
+      /** Hold the entries, newest first. */
+      data: S.NonEmptyArray(
+        S.Struct({
+          /** Name the kind of the entry. */
+          type: S.String,
+        }),
+      ),
+    });
+
+    const { data } = S.decodeUnknownSync(history)(await reply.json());
+
+    return data[0].type;
+  }
+
+  /** Answer the history of an invented session as empty and leave the rest to the given answer. */
+  function showEmptyHistory(
+    session: string,
+    answer: (request: Request, send: () => Promise<Response>) => Promise<Response>,
+  ) {
+    /** Answer for the invented session, which the service does not know. */
+    async function answerHistories(request: Request, send: () => Promise<Response>) {
+      const { pathname } = new URL(request.url);
+
+      if (pathname === `/api/session/${session}/message`) {
+        return Response.json({
+          data: [],
+          cursor: {
+            next: null,
+          },
+        });
+      }
+
+      return answer(request, send);
+    }
+
+    return answerHistories;
+  }
+
+  /** Show in the history of a child a running call that started a further session. */
+  function showNestedCall(childSession: string, grandchild: string) {
+    /** Accept the reads of the history of the child. */
+    function readsChildHistory(request: Request) {
+      return listsMessages(request) && request.url.includes(childSession);
+    }
+
+    /** Put the call behind the parts of the reply of the child. */
+    function addCall(name: string, value: unknown) {
+      const holdsParts = name === "content" && Array.isArray(value);
+
+      if (!holdsParts) {
+        return value;
+      }
+
+      return [
+        ...value,
+        {
+          type: "tool",
+          id: "call_nested",
+          name: "subagent",
+          state: {
+            status: "completed",
+            metadata: {
+              status: "running",
+              sessionID: grandchild,
+            },
+          },
+        },
+      ];
+    }
+
+    return showEmptyHistory(grandchild, rewritingReplies(readsChildHistory, addCall));
+  }
+
+  // No case comes near these limits by accident: one hour and a million tokens.
+  const generousLimits: ChildLimits = {
+    elapsedMs: 3_600_000,
+    cost: {
+      unit: "tokens",
+      atMost: 1_000_000,
+    },
+  };
+
+  /**
+   * Reach an agent whose child has answered, without a reconciliation. Such a read would save the
+   * ends of the tree, and a saved end wins over a later cancellation.
+   * @param options - Service connection for this run.
+   * @returns The last observation, the name of the attempt, its child and the options of the run.
+   */
+  async function reachAnsweredChild(options: Options) {
+    // The limits are part of the approval, so every client and read of the run names them.
+    const bounded = {
+      ...options,
+      children: generousLimits,
+    };
+
+    const host = client(bounded);
+
+    await start(plan(route), host);
+
+    const active = await until(host, "observe");
+
+    const handle = await database().runPromise(submittedAttempt(active, bounded.workspace));
+
+    /** Watch the child at the service itself. */
+    function newestChildEntry() {
+      return newestEntryOfFirstChild(bounded, handle.session);
+    }
+
+    await expect
+      .poll(newestChildEntry, {
+        timeout: 30000,
+      })
+      .toBe("idle");
+
+    return {
+      active,
+      handle,
+      bounded,
+      childSession: await firstChildOf(bounded, handle.session),
+    };
+  }
+
+  test(
+    "pass an interruption on while a child of a child keeps the state unknown",
+
+    /** The call of the child blocks watching before any list names the session that it started. */
+    async function interruptNestedChild() {
+      await fixture(
+        /** Show a working child with a call that started a further session. */
+        async function interruptTree(service) {
+          const { active, handle, bounded, childSession } = await reachAnsweredChild(
+            service.options,
+          );
+
+          const tree = shownSessions(bounded, {
+            standIn: childSession,
+            lists: new Map(),
+            working: [childSession],
+          });
+
+          // Without the added call the same tree is decided.
+          expectRuntimeState(
+            await database().runPromise(reconciledState(tree.options, handle)),
+            "running",
+          );
+
+          const options = interceptedOptions(
+            tree.options,
+            showNestedCall(childSession, "ses_invented_1"),
+          );
+
+          const nestedHost = client(options);
+
+          expectRuntimeState(
+            await database().runPromise(reconciledState(options, handle)),
+            "unknown",
+          );
+
+          await expectHarnessRejection(step(active.ticket, nestedHost), {
+            reason: "Uncertain",
+          });
+
+          expectInterrupted(tree.interrupted, []);
+
+          const requested = await cancel(active.ticket, nestedHost);
+
+          await passInterruptionOn(requested, nestedHost, handle.target);
+
+          expectInterrupted(tree.interrupted, [handle.session, childSession]);
+        },
+        oneBackgroundChild(),
+      );
+    },
+    120000,
+  );
+
+  test(
+    "leave an interruption unconfirmed after the limits stopped a child of a child",
+
+    /** The limits have saved the cancellation and stopped the tree, so nothing is left to stop. */
+    async function interruptStoppedTree() {
+      await fixture(
+        /** List the further session, so that the limits for children apply to it. */
+        async function interruptTree(service) {
+          const { active, handle, bounded, childSession } = await reachAnsweredChild(
+            service.options,
+          );
+
+          const grandchild = "ses_invented_1";
+
+          const tree = shownSessions(bounded, {
+            standIn: childSession,
+            lists: new Map([
+              [childSession, [listedChild(grandchild, childSession, bounded.directory)]],
+              [grandchild, []],
+            ]),
+            working: [childSession, grandchild],
+          });
+
+          const nestedHost = client(
+            interceptedOptions(tree.options, showNestedCall(childSession, grandchild)),
+          );
+
+          await expectHarnessRejection(step(active.ticket, nestedHost), {
+            reason: "Uncertain",
+          });
+
+          expectInterrupted(
+            [...new Set(tree.interrupted)],
+            [handle.session, childSession, grandchild],
+          );
+
+          expectCancelledAttempts(await database().runPromise(cancelledAttempts(handle.target)), [
+            handle.target.attemptId,
+          ]);
+
+          const sentByLimits = [...tree.interrupted];
+
+          const requested = await cancel(active.ticket, nestedHost);
+
+          await expectHarnessRejection(step(requested, nestedHost), {
+            reason: "UnknownOutcome",
+          });
+
+          expectHarnessState(await read(nestedHost), {
+            status: "stopping",
+            pending: {
+              _tag: "cancelling",
+            },
+          });
+
+          expectInterrupted(tree.interrupted, sentByLimits);
+        },
+        oneBackgroundChild(),
+      );
+    },
+    120000,
+  );
+
+  test(
+    "pass an interruption on while nobody can read the children of the agent",
+
+    /** A child in another directory makes the read fail, but not the cancellation. */
+    async function interruptUnreadableTree() {
+      await fixture(
+        /** Show a working child that runs in another directory. */
+        async function interruptTree(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(host, service);
+
+          // Without the shown child the same agent is decided.
+          expectRuntimeState(
+            await database().runPromise(reconciledState(service.options, handle)),
+            "running",
+          );
+
+          const childSession = "ses_invented_1";
+
+          const elsewhere = `${service.options.directory}/elsewhere`;
+
+          const tree = shownSessions(service.options, {
+            standIn: handle.session,
+            lists: new Map([
+              [handle.session, [listedChild(childSession, handle.session, elsewhere)]],
+              [childSession, []],
+            ]),
+            working: [childSession],
+          });
+
+          const treeHost = client(tree.options);
+
+          await expect(
+            database().runPromise(reconciledState(tree.options, handle)),
+          ).rejects.toMatchObject({
+            reason: "UnknownOutcome",
+          });
+
+          await expectHarnessRejection(step(active.ticket, treeHost), {
+            reason: "UnknownOutcome",
+          });
+
+          expectInterrupted(tree.interrupted, []);
+
+          const requested = await cancel(active.ticket, treeHost);
+
+          await passInterruptionOn(requested, treeHost, handle.target);
+
+          expectInterrupted(tree.interrupted, [handle.session, childSession]);
+        },
+      );
+    },
+    120000,
+  );
+
+  /**
+   * Require a refused step to leave the pending interruption as it was, then send it for real.
+   * @param requested - Ticket of the pending interruption.
+   * @param blocked - Client whose reads fail.
+   * @param options - Service connection that works.
+   * @param target - Attempt that the interruption is for.
+   */
+  async function keepPendingUntilReadable(
+    requested: HarnessTicket,
+    blocked: HarnessHost,
+    options: Options,
+    target: Target,
+  ) {
+    const pending = await read();
+
+    await expectHarnessRejection(step(requested, blocked), {
+      reason: "UnknownOutcome",
+    });
+
+    expectUnchangedSnapshot(await read(), pending);
+
+    expectHarnessState(pending, {
+      pending: {
+        _tag: "interrupt",
+      },
+    });
+
+    expectCancelledAttempts(await database().runPromise(cancelledAttempts(target)), []);
+
+    const { host, interrupts } = countingClient(options);
+
+    await passInterruptionOn(requested, host, target);
+
+    expectInterruptCount(interrupts(), 1);
+  }
+
+  /** Fail a request before it reaches the service. */
+  function refuseConnection(): Promise<Response> {
+    return Promise.reject(Error("Connection refused"));
+  }
+
+  test(
+    "keep the interruption pending while the service cannot be reached",
+
+    /** Without any answer nothing is saved, and the same ticket works later. */
+    async function interruptUnreachableService() {
+      await fixture(
+        /** Step through a client without a connection, then through one with it. */
+        async function interruptAfterOutage(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(host, service);
+
+          const requested = await cancel(active.ticket, host);
+
+          const unreachable = client(interceptedOptions(service.options, refuseConnection));
+
+          await keepPendingUntilReadable(requested, unreachable, service.options, handle.target);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Refuse the list of children, and every read of a session once that list was asked for. */
+  function loseAgentAfterList() {
+    let listed = false;
+
+    let interrupts = 0;
+
+    let refusedReads = 0;
+
+    /** Answer the list with a page that holds no list and lose the session from then on. */
+    async function loseReads(request: Request, send: () => Promise<Response>) {
+      const { pathname } = new URL(request.url);
+
+      const listsSessions = request.method === "GET" && pathname === "/api/session";
+
+      if (listsSessions) {
+        listed = true;
+
+        return Response.json({
+          data: null,
+        });
+      }
+
+      const isLostRead = listed && readsSession(request);
+
+      if (isLostRead) {
+        refusedReads++;
+
+        throw Error("Lost the session");
+      }
+
+      if (targetsCommand(request, "/interrupt")) {
+        interrupts++;
+      }
+
+      return send();
+    }
+
+    /** Read how many interrupts passed this transport. */
+    function sent() {
+      return interrupts;
+    }
+
+    /** Read how often the session was refused after the list was asked for. */
+    function refused() {
+      return refusedReads;
+    }
+
+    return {
+      loseReads,
+      sent,
+      refused,
+    };
+  }
+
+  /** The lookup of the session was tried and refused, so the step did not just stop early. */
+  function expectRefusedReads(observed: number) {
+    expect(observed).toBeGreaterThan(0);
+  }
+
+  test(
+    "send nothing when the agent cannot be found after a failed read",
+
+    /** An interruption needs the saved session, so it stays pending without it. */
+    async function interruptLostAgent() {
+      await fixture(
+        /** Lose the session together with its children, then read both again. */
+        async function interruptAfterLoss(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(host, service);
+
+          const requested = await cancel(active.ticket, host);
+
+          const { loseReads, sent, refused } = loseAgentAfterList();
+
+          const blocked = client(interceptedOptions(service.options, loseReads));
+
+          await keepPendingUntilReadable(requested, blocked, service.options, handle.target);
+
+          expectRefusedReads(refused());
+
+          expectInterruptCount(sent(), 0);
+        },
+      );
+    },
+    120000,
+  );
+
+  /** Answer one read of the session as the harness receives it. */
+  type ReadAnswer = Effect.Effect<
+    /** Report what the runtime saw. */
+    | ObservationResult
+    /** Report that no prompt exists. */
+    | {
+        /** Only this answer proves absence. */
+        state: "absent";
+      },
+    RuntimeFailure
+  >;
+
+  /** Say what the replaced services of one step answer. */
+  type ScriptedAnswers = {
+    /** Answer every read of the session. */
+    readonly read: ReadAnswer;
+
+    /** Answer the lookup of the session. An absent key lets the runtime name it. */
+    readonly lookup?: Effect.Effect<string | undefined, RuntimeFailure>;
+
+    /** Answer a request to cancel. An absent key lets the runtime take it. */
+    readonly cancel?: Effect.Effect<"requested", RuntimeFailure>;
+  };
+
+  /** Replace the read, the lookup and the cancellation of a runtime, and keep every request. */
+  function scriptingReads(registration: Registration<Executor>, answers: ScriptedAnswers) {
+    const { bind } = registration.implementation;
+
+    const requests: string[] = [];
+
+    /** Bind the original services and replace the three that a read can lead to. */
+    function bindScripted(...[place, permit]: Parameters<Executor["bind"]>) {
+      const bound = bind(place, permit);
+
+      /** Wrap the bound services so that each request leaves a record. */
+      const services = Effect.gen(function* () {
+        const context = yield* ServiceLayer.build(bound);
+
+        const { create, locate } = Context.get(context, Sessions);
+
+        const { cancel: cancelAtRuntime } = Context.get(context, Cancellation);
+
+        /** Record the read and give the scripted answer. */
+        function readScripted() {
+          requests.push("read");
+
+          return answers.read;
+        }
+
+        /** Record the lookup, then answer as scripted or as the runtime does. */
+        function locateScripted(target: Target) {
+          requests.push("lookup");
+
+          return answers.lookup ?? locate(target);
+        }
+
+        /** Record the cancellation, then answer as scripted or as the runtime does. */
+        function cancelScripted(...request: Parameters<typeof cancelAtRuntime>) {
+          requests.push("cancel");
+
+          return answers.cancel ?? cancelAtRuntime(...request);
+        }
+
+        return context.pipe(
+          Context.add(Reconciliation, {
+            reconcile: readScripted,
+          }),
+          Context.add(Sessions, {
+            create,
+            locate: locateScripted,
+          }),
+          Context.add(Cancellation, {
+            cancel: cancelScripted,
+          }),
+        );
+      });
+
+      return ServiceLayer.effectContext(services);
+    }
+
+    return {
+      registration: {
+        ...registration,
+        implementation: {
+          ...registration.implementation,
+          bind: bindScripted,
+        },
+      },
+      requests,
+    };
+  }
+
+  /** Trust only the given runtime, as the default, so that a case needs no agent service. */
+  function controlledOnly(registration: Registration<Executor>): HarnessHost {
+    return {
+      ...withExecutors(client(), registration),
+      place: {
+        directory: "/controlled",
+        workspace: "WORKSPACE-controlled",
+      },
+      fallback: controlledDefault,
+    };
+  }
+
+  /** Submit the prompt of a controlled stage through the normal answers of its runtime. */
+  async function watchControlledPrompt() {
+    const registration = controlledRuntime().executor();
+
+    const host = controlledOnly(registration);
+
+    await start(plan([agent]), host);
+
+    const observing = await until(host, "observe");
+
+    return {
+      registration,
+      host,
+      ticket: observing.ticket,
+    };
+  }
+
+  /** A run whose submitted prompt is under observation. */
+  type ControlledRun = Awaited<ReturnType<typeof watchControlledPrompt>>;
+
+  const lostReply = Effect.fail(
+    new RuntimeFailure({
+      reason: "UnknownOutcome",
+    }),
+  );
+
+  const refusal = Effect.fail(
+    new RuntimeFailure({
+      reason: "Denied",
+    }),
+  );
+
+  const running: ReadAnswer = Effect.succeed({
+    state: "running",
+  });
+
+  const passedOn = {
+    status: "fulfilled",
+  };
+
+  /** Describe a step that gives its caller a failure with this reason. */
+  function failedFor(reason: string) {
+    return {
+      status: "rejected",
+      reason: {
+        reason,
+      },
+    };
+  }
+
+  /** The step ends for its caller as described. */
+  function expectStepEnd(observed: unknown, expected: object) {
+    expect(observed).toMatchObject(expected);
+  }
+
+  /** Request a cancellation, step once through these answers and list the requests of the step. */
+  async function stepCancellation(run: ControlledRun, answers: ScriptedAnswers, ended: object) {
+    const requested = await cancel(run.ticket, run.host);
+
+    const scripted = scriptingReads(run.registration, answers);
+
+    const [outcome] = await Promise.allSettled([
+      step(requested, controlledOnly(scripted.registration)),
+    ]);
+
+    expectStepEnd(outcome, ended);
+
+    return scripted.requests;
+  }
+
+  /** Describe one answer to a new interruption and what the step does with it. */
+  type InterruptedRead = {
+    /** State the outcome of the row. */
+    readonly title: string;
+
+    /** Script the services of the step. */
+    readonly answers: ScriptedAnswers;
+
+    /** Describe how the step ends for its caller. */
+    readonly ended: object;
+
+    /** List the requests of the step in their order. */
+    readonly requests: readonly string[];
+
+    /** Name the action that is pending after the step. */
+    readonly pending:
+      /** The cancellation was saved and handed on. */
+      | "draining"
+      /** Nothing was saved. */
+      | "interrupt";
+  };
+
+  const interruptedReads: readonly InterruptedRead[] = [
+    {
+      title: "pass the interruption on when the lookup names the session of unreadable work",
+      answers: {
+        read: lostReply,
+      },
+      ended: passedOn,
+      requests: ["read", "lookup", "cancel"],
+      pending: "draining",
+    },
+    {
+      title: "send nothing when the lookup names another session after a lost read",
+      answers: {
+        read: lostReply,
+        lookup: Effect.succeed("controlled-another"),
+      },
+      ended: failedFor("UnknownOutcome"),
+      requests: ["read", "lookup"],
+      pending: "interrupt",
+    },
+    {
+      title: "send nothing when the lookup names no session after a lost read",
+      answers: {
+        read: lostReply,
+        lookup: Effect.succeed(undefined),
+      },
+      ended: failedFor("UnknownOutcome"),
+      requests: ["read", "lookup"],
+      pending: "interrupt",
+    },
+    {
+      title: "send nothing when the lookup is lost like the read",
+      answers: {
+        read: lostReply,
+        lookup: lostReply,
+      },
+      ended: failedFor("UnknownOutcome"),
+      requests: ["read", "lookup"],
+      pending: "interrupt",
+    },
+    {
+      title: "give the caller the denial of the lookup and send nothing",
+      answers: {
+        read: lostReply,
+        lookup: refusal,
+      },
+      ended: failedFor("Denied"),
+      requests: ["read", "lookup"],
+      pending: "interrupt",
+    },
+    {
+      title: "give the caller a denied read without looking the session up",
+      answers: {
+        read: refusal,
+      },
+      ended: failedFor("Denied"),
+      requests: ["read"],
+      pending: "interrupt",
+    },
+    {
+      title: "pass the interruption on when the read answers unknown",
+      answers: {
+        read: Effect.succeed({
+          state: "unknown",
+        }),
+      },
+      ended: passedOn,
+      requests: ["read", "cancel"],
+      pending: "draining",
+    },
+    {
+      title: "send nothing when the read reports that no prompt exists",
+      answers: {
+        read: Effect.succeed({
+          state: "absent",
+        }),
+      },
+      ended: failedFor("Uncertain"),
+      requests: ["read"],
+      pending: "interrupt",
+    },
+  ];
+
+  test.each(interruptedReads)(
+    "$title",
+
+    /** Only the step under test reads through the scripted services. */
+    async function interruptAfterScriptedRead({ answers, ended, requests, pending }) {
+      const run = await watchControlledPrompt();
+
+      const observed = await stepCancellation(run, answers, ended);
+
+      expectStoredValue(observed, requests);
+
+      expectHarnessState(await read(run.host), {
+        pending: {
+          _tag: pending,
+        },
+      });
+    },
+    60000,
+  );
+
+  /** Leave the submitted prompt under observation. */
+  function leaveWatched(_run: ControlledRun) {
+    return Promise.resolve();
+  }
+
+  /** Lose the reply to a cancellation, which leaves it under way. */
+  async function loseCancellationReply(run: ControlledRun) {
+    const answers = {
+      read: running,
+      cancel: lostReply,
+    };
+
+    await stepCancellation(run, answers, failedFor("UnknownOutcome"));
+  }
+
+  /** Hand a cancellation on to a working agent, which leaves the run draining. */
+  async function drainCancellation(run: ControlledRun) {
+    const answers = {
+      read: running,
+    };
+
+    await stepCancellation(run, answers, passedOn);
+  }
+
+  test.each([
+    {
+      title: "keep the read failure while a submitted prompt is watched",
+      reach: leaveWatched,
+      pending: "observe",
+    },
+    {
+      title: "keep the read failure while a cancellation is under way",
+      reach: loseCancellationReply,
+      pending: "cancelling",
+    },
+    {
+      title: "keep the read failure while a cancelled run drains",
+      reach: drainCancellation,
+      pending: "draining",
+    },
+  ])(
+    "$title",
+
+    /** Without a pending interruption a lost read leads to no lookup and no cancellation. */
+    async function keepReadFailure({ reach, pending }) {
+      const run = await watchControlledPrompt();
+
+      await reach(run);
+
+      const before = await read(run.host);
+
+      expectHarnessState(before, {
+        pending: {
+          _tag: pending,
+        },
+      });
+
+      const scripted = scriptingReads(run.registration, {
+        read: lostReply,
+      });
+
+      await expectHarnessRejection(step(before.ticket, controlledOnly(scripted.registration)), {
+        reason: "UnknownOutcome",
+      });
+
+      expectStoredValue(scripted.requests, ["read"]);
+
+      expectUnchangedSnapshot(await read(run.host), before);
+    },
+    60000,
   );
 
   test(

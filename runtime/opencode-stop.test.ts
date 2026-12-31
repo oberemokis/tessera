@@ -46,6 +46,9 @@ type Script = {
   /** Place each session below the prompted one under the session above it. */
   readonly below?: ReadonlyMap<string, string>;
 
+  /** Say that some session below has no place. An absent key means that each one has a place. */
+  readonly unplaced?: true;
+
   /** List the changes. Equal requests take them in their order. */
   readonly changes?: readonly Change[];
 
@@ -60,7 +63,8 @@ type Script = {
 function controlledService({
   jobs: first,
   active: busy,
-  below: placed = new Map<string, string>(),
+  below: places = new Map<string, string>(),
+  unplaced,
   changes = [],
   idle = [],
   faults = [],
@@ -69,7 +73,7 @@ function controlledService({
 
   let active = busy;
 
-  let below = placed;
+  let below = places;
 
   const pending = [...changes];
 
@@ -157,9 +161,12 @@ function controlledService({
     return new Set(active);
   }
 
-  /** Return the sessions below the prompted one. */
-  function currentBelow() {
-    return below;
+  /** Return the sessions below the prompted one and tell whether each one has its place. */
+  function currentPlaces() {
+    return {
+      sessions: below,
+      complete: unplaced === undefined,
+    };
   }
 
   /** List the running jobs. */
@@ -169,7 +176,7 @@ function controlledService({
 
   /** List the sessions below a session. */
   function listDescendants(session: string) {
-    return accept(`descendants ${session}`, currentBelow);
+    return accept(`descendants ${session}`, currentPlaces);
   }
 
   /** Cancel one job. */
@@ -200,7 +207,7 @@ function controlledService({
 
   const stopper: WorkStopper = {
     jobs: listJobs,
-    descendants: listDescendants,
+    placed: listDescendants,
     active: accept("active", currentActive),
     cancelJob,
     interrupt,
@@ -1263,6 +1270,141 @@ it.effect.each<AnswerRow>([
         answer,
         calls,
       });
+    },
+  ),
+);
+
+/** A parent with a working child that both rest after the interrupt of the parent. */
+const workingChild: Script = {
+  jobs: [],
+  active: ["ses_parent", "ses_a"],
+  below: childrenOfParent("ses_a"),
+  changes: [silenceAfterParent],
+};
+
+it.effect(
+  "stay unconfirmed while a session below has no place",
+  Effect.fn(
+    /** The placed sessions still get their interrupts. The control has a place for each one. */
+    function* refuseIncompletePlaces() {
+      const incomplete = yield* stopScripted({
+        ...workingChild,
+        unplaced: true,
+      });
+
+      const complete = yield* stopScripted(workingChild);
+
+      const firstPass = [...reads, "interrupt ses_a", "interrupt ses_parent"];
+
+      expectStop(
+        {
+          incomplete,
+          complete,
+        },
+        {
+          incomplete: {
+            answer: "UnknownOutcome",
+            calls: [...firstPass, ...parentOnly, ...parentOnly, ...parentOnly, ...parentOnly],
+          },
+          complete: {
+            answer: "requested",
+            calls: [...firstPass, ...reads],
+          },
+        },
+      );
+    },
+  ),
+);
+
+/** Stop the work of a service whose list of descendants takes the given milliseconds. */
+function stopSlowly(script: Script, delay: number) {
+  return Effect.gen(
+    /** Let more time pass than any deadline of the call. */
+    function* stopAndWait() {
+      const service = controlledService(script);
+
+      /** Answer the list of descendants only after the delay. */
+      function listLate(session: string) {
+        return Effect.delay(service.stopper.placed(session), delay);
+      }
+
+      const stopper: WorkStopper = {
+        ...service.stopper,
+        placed: listLate,
+      };
+
+      const fiber = yield* Effect.forkChild(answerOf(stopWork(stopper, "ses_parent")));
+
+      yield* TestClock.adjust("10 minutes");
+
+      return {
+        answer: yield* Fiber.join(fiber),
+        calls: service.calls,
+      };
+    },
+  );
+}
+
+it.effect(
+  "end a call over its deadline as an unknown outcome",
+  Effect.fn(
+    /** A list of three minutes outlasts the call, and one of a second does not. */
+    function* boundSlowList() {
+      const slow = yield* stopSlowly(workingParent, 180_000);
+
+      const fast = yield* stopSlowly(workingParent, 1_000);
+
+      expectStop(
+        {
+          slow,
+          fast,
+        },
+        {
+          slow: {
+            answer: "UnknownOutcome",
+            calls: ["jobs ses_parent"],
+          },
+          fast: {
+            answer: "requested",
+            calls: [...parentOnly, ...reads],
+          },
+        },
+      );
+    },
+  ),
+);
+
+it.effect(
+  "count one deadline over all passes of a call",
+  Effect.fn(
+    /** Lists of 50 seconds fit two passes. A third pass would end after two minutes. */
+    function* boundAllPasses() {
+      const lasting = yield* stopSlowly(
+        {
+          jobs: [],
+          active: ["ses_parent"],
+        },
+        50_000,
+      );
+
+      const resting = yield* stopSlowly(workingParent, 50_000);
+
+      expectStop(
+        {
+          lasting,
+          resting,
+        },
+        {
+          lasting: {
+            answer: "UnknownOutcome",
+            calls: [...parentOnly, ...parentOnly, "jobs ses_parent"],
+          },
+          resting: {
+            answer: "requested",
+            calls: [...parentOnly, ...reads],
+          },
+        },
+      );
     },
   ),
 );

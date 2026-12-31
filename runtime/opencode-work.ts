@@ -1152,9 +1152,33 @@ function unconfirmedSession(work: ObservedWork) {
   return hasConfirmedRest(work) ? undefined : work.session;
 }
 
+/** Tell whether a session was prompted and its last call has no proven end. */
+function lacksEnd(history: WorkHistory) {
+  // Nobody has prompted a session without entries, so it has nothing that could end.
+  return history.ids.length > 0 && endsPending(history);
+}
+
+/** Name the first session without a start whose last call has no proven end. */
+function unendedStray({ strays }: WorkSnapshot) {
+  /** Tell whether the end of one of these sessions is missing. */
+  function isUnended(session: string) {
+    const history = strays.get(session);
+
+    // An interrupted session leaves the active ones a moment before its history shows the rest.
+    return history !== undefined && lacksEnd(history);
+  }
+
+  return [...strays.keys()].find(isUnended);
+}
+
 /** Name what can still go on although every saved end is proven. The first rule counts. */
 function openWork(work: ObservedWork, snapshot: WorkSnapshot) {
-  return listedJob(snapshot) ?? workingSession(snapshot) ?? unconfirmedSession(work);
+  return (
+    listedJob(snapshot) ??
+    workingSession(snapshot) ??
+    unendedStray(snapshot) ??
+    unconfirmedSession(work)
+  );
 }
 
 /** Hold an attempt that could advance while this read still shows work. */

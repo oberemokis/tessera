@@ -5,7 +5,13 @@ import type { SqlError } from "effect/sql/SqlError";
 import type { ExecutionKey } from "./adapters.ts";
 import { ensureCommitted, uncertain, unknownOperationOutcome } from "./operations.ts";
 import { type RuntimeFailure, Target } from "./runtime.ts";
-import { mergeObservation, WorkObservation, type WorkRecord, WorkUnit } from "./work.ts";
+import {
+  decideWork,
+  mergeObservation,
+  WorkObservation,
+  type WorkRecord,
+  WorkUnit,
+} from "./work.ts";
 
 /** Name the work at its host, so that a restarted Tessera finds the same work again. */
 export type NativeIdentity = Readonly<Record<string, string>>;
@@ -66,8 +72,17 @@ export type WorkStore = {
     RuntimeFailure
   >;
 
-  /** Record that the attempt is to be cancelled. This is never undone. */
-  readonly cancel: (target: Target) => Effect.Effect<void, RuntimeFailure>;
+  /**
+   * Record that the attempt is to be cancelled. This is never undone. Nothing is written once every
+   * end of the attempt is saved, so that it keeps its result. An attempt without a unit fails.
+   */
+  readonly cancel: (target: Target) => Effect.Effect<
+    /** The cancellation is saved, by this call or by an earlier one. */
+    | "cancelled"
+    /** The request came too late, because every end was saved without a cancellation. */
+    | "ended",
+    RuntimeFailure
+  >;
 
   /** Read the work of every attempt of an execution, in the order of enrollment. */
   readonly read: (key: ExecutionKey) => Effect.Effect<readonly SavedWork[], RuntimeFailure>;
@@ -339,15 +354,20 @@ function groupByAttempt(units: readonly SavedUnit[]) {
   return Map.groupBy(units, attemptOf);
 }
 
+/** Collect what the decision on an attempt needs from all of its units. */
+function recordOf(units: readonly SavedUnit[]): WorkRecord {
+  return {
+    units: listUnits(units),
+    observations: listReports(units),
+    cancelled: isCancelled(units),
+  };
+}
+
 /** Describe everything that is saved about one attempt. */
 function describeAttempt([attemptId, units]: [Target["attemptId"], SavedUnit[]]): SavedWork {
   return {
     attemptId,
-    record: {
-      units: listUnits(units),
-      observations: listReports(units),
-      cancelled: isCancelled(units),
-    },
+    record: recordOf(units),
     native: indexIdentities(units),
   };
 }
@@ -506,6 +526,27 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
     return "recorded" as const;
   });
 
+  /** Mark the units of an attempt, unless it is cancelled already or every end is saved. */
+  const cancelLocked = Effect.fn(function* (target: Target) {
+    const units = yield* load(statements.ofAttempt(target));
+
+    const saved = recordOf(units);
+
+    // Asked first, because a cancelled attempt can advance too once all of its ends are saved.
+    if (saved.cancelled) {
+      return "cancelled" as const;
+    }
+
+    // The caller can have read the work before another client saved its last end.
+    if (decideWork(saved).decision === "advance") {
+      return "ended" as const;
+    }
+
+    yield* requireChange(statements.markCancelled(target));
+
+    return "cancelled" as const;
+  });
+
   /** Commit the enrollment of one unit. */
   function enroll(target: Target, work: NewWork, limit: number) {
     return commitWrite(target, enrollLocked(target, work, limit));
@@ -518,7 +559,7 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
 
   /** Commit the cancellation of an attempt. It fails without a unit that could carry the mark. */
   function cancel(target: Target) {
-    return commitWrite(target, requireChange(statements.markCancelled(target)));
+    return commitWrite(target, cancelLocked(target));
   }
 
   /** Read with one statement and no transaction, so that a caller can read inside its own. */

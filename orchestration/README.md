@@ -116,6 +116,10 @@ running prompt.
 An uncertain session, submission or interrupt blocks automatic progress.
 Reconcile the original operation before continuing with the latest ticket.
 Only an explicit cancellation can re-arm an unacknowledged interrupt.
+A newly requested interrupt is also sent while the state of the agent is
+unknown, or cannot be read but the service still names its session. If the
+service cannot be reached, the interrupt stays pending and a later step can
+send it.
 The deadline bounds admission and result acceptance, not remote termination.
 
 ## Private run settings

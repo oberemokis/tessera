@@ -13,7 +13,15 @@ import {
 } from "../core/harness.ts";
 import type { Move } from "../core/harness-moves.ts";
 import type { Support } from "../runtime/adapters.ts";
-import { Cancellation, Dispatch, Reconciliation, Sessions, Target } from "../runtime/runtime.ts";
+import {
+  Cancellation,
+  Dispatch,
+  type ObservationResult,
+  Reconciliation,
+  type RuntimeFailure,
+  Sessions,
+  Target,
+} from "../runtime/runtime.ts";
 import { admitPreparation, negotiate } from "../runtime/negotiation.ts";
 import type { AttemptOperation } from "./tools.ts";
 
@@ -166,17 +174,65 @@ const attach = Effect.fn(function* (target: Target, work: Pending, save: Save) {
   return yield* save(attached(session));
 });
 
+/** Name the remote session of one attempt. */
+type SessionHandle = {
+  /** Identify the execution that owns the remote session. */
+  readonly target: Target;
+
+  /** Identify the runtime session that the attempt is bound to. */
+  readonly session: string;
+};
+
+/** The state of a session that exists but cannot be read now. */
+const unreadState: ObservationResult = {
+  state: "unknown",
+};
+
+/**
+ * Take a lost read for an unknown state if the runtime still names the bound session. Otherwise
+ * the read keeps its failure, because the stop could not reach the session either.
+ */
+const confirmSession = Effect.fn(function* (handle: SessionHandle, failure: RuntimeFailure) {
+  if (failure.reason !== "UnknownOutcome") {
+    return yield* failure;
+  }
+
+  /** Report a denied lookup as it is. Any other failure adds nothing to the lost read. */
+  function keepReadFailure(lookup: RuntimeFailure) {
+    return lookup.reason === "Denied" ? lookup : failure;
+  }
+
+  const sessions = yield* Sessions;
+
+  const session = yield* sessions.locate(handle.target).pipe(Effect.mapError(keepReadFailure));
+
+  if (session !== handle.session) {
+    return yield* failure;
+  }
+
+  return unreadState;
+});
+
+/** Read the state of the work. Only a new interruption can go on after a lost read. */
+const readState = Effect.fn(function* (handle: SessionHandle, work: Assigned) {
+  const resolver = yield* Reconciliation;
+
+  const reading = resolver.reconcile(handle);
+
+  if (work._tag !== "interrupt") {
+    return yield* reading;
+  }
+
+  /** Ask for the session once, because work that nobody can read must still be stoppable. */
+  function recoverRead(failure: RuntimeFailure) {
+    return confirmSession(handle, failure);
+  }
+
+  return yield* reading.pipe(Effect.catch(recoverRead));
+});
+
 /** Only a newly requested interrupt can send a cancellation to the runtime. */
-const interruptRunning = Effect.fn(function* (
-  handle: {
-    /** Identify the execution that owns the remote session. */
-    target: Target;
-    /** Bound runtime session to interrupt. */
-    session: string;
-  },
-  work: Assigned,
-  save: Save,
-) {
+const interruptRunning = Effect.fn(function* (handle: SessionHandle, work: Assigned, save: Save) {
   // Retrying an unacknowledged cancellation could interrupt a replacement operation.
   if (work._tag === "cancelling") {
     return yield* uncertain;
@@ -196,7 +252,19 @@ const interruptRunning = Effect.fn(function* (
   return yield* save(draining(), pending.ticket);
 });
 
-/** Reconcile session state, block on uncertainty, and evaluate only observed completions with references. */
+/** Pass a new interruption on without a known state. All other work has to wait for one. */
+const settleUnknown = Effect.fn(function* (handle: SessionHandle, work: Assigned, save: Save) {
+  if (work._tag !== "interrupt") {
+    return yield* uncertain;
+  }
+
+  return yield* interruptRunning(handle, work, save);
+});
+
+/**
+ * Reconcile session state and evaluate only observed completions with references. Uncertainty
+ * blocks everything except a new interruption.
+ */
 const settle = Effect.fn(function* (
   target: Target,
   work: Assigned,
@@ -209,17 +277,15 @@ const settle = Effect.fn(function* (
     session: work.session,
   };
 
-  const resolver = yield* Reconciliation;
+  const result = yield* readState(handle, work);
 
-  const result = yield* resolver.reconcile(handle);
-
-  /** The runtime reports an unknown operation state or an absent operation. */
-  function isUnknownOrAbsent() {
-    return result.state === "unknown" || result.state === "absent";
+  // An absent operation has nothing to interrupt, but it contradicts the saved submission.
+  if (result.state === "absent") {
+    return yield* uncertain;
   }
 
-  if (isUnknownOrAbsent()) {
-    return yield* uncertain;
+  if (result.state === "unknown") {
+    return yield* settleUnknown(handle, work, save);
   }
 
   if (result.state === "running") {

@@ -126,6 +126,12 @@ const onlyChild = {
   ]),
 };
 
+const succeededTurnReport: WorkObservation = {
+  key: "turn-1",
+  outcome: "succeeded",
+  process: "exited",
+};
+
 const succeededReport: WorkObservation = {
   key: "msg_2/call_1",
   outcome: "succeeded",
@@ -688,6 +694,135 @@ postgresSuite(
       60000,
     );
 
+    /** Enroll the turn and its child, and save the end of the turn only. */
+    function saveTurnEnd(store: WorkStore) {
+      return Effect.all([
+        store.enroll(target, turn, 4),
+        store.enroll(target, child, 4),
+        store.record(target, succeededTurnReport),
+      ]);
+    }
+
+    test(
+      "refuse a cancellation once every end is saved",
+      /** The saved record proves both ends, so the cancellation writes nothing. */
+      async function keepSavedEnds() {
+        await prepare();
+
+        await withStore(
+          /** Save the end of every unit of the attempt. */
+          function saveEveryEnd(store) {
+            return Effect.andThen(saveTurnEnd(store), store.record(target, succeededReport));
+          },
+        );
+
+        const before = await readSaved();
+
+        const answer = await withStore(
+          /** Cancel the finished attempt through a new store. */
+          function cancelFinished(store) {
+            return store.cancel(target);
+          },
+        );
+
+        const after = await readSaved();
+
+        expectFacts(
+          {
+            answer,
+            ends: entryOf(after, target)?.record.observations,
+            after,
+          },
+          {
+            answer: "ended",
+            ends: [succeededTurnReport, succeededReport],
+            after: before,
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
+        saved: "no report",
+        reports: [],
+      },
+      {
+        saved: "only a running report",
+        reports: [pendingReport],
+      },
+    ])(
+      "cancel an attempt whose child has $saved",
+      /** One end is not proven, so the cancellation is written beside the saved end of the turn. */
+      async function cancelUnfinished({ reports }) {
+        await prepare();
+
+        const answer = await withStore(
+          /** Save what is known and cancel the attempt. */
+          function cancelWithOpenChild(store) {
+            /** Save one report about the child. */
+            function saveReport(report: WorkObservation) {
+              return store.record(target, report);
+            }
+
+            return saveTurnEnd(store).pipe(
+              Effect.andThen(Effect.forEach(reports, saveReport)),
+              Effect.andThen(store.cancel(target)),
+            );
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            answer,
+            marked: entryOf(saved, target)?.record.cancelled,
+          },
+          {
+            answer: "cancelled",
+            marked: true,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "answer a repeated cancellation of a cancelled attempt as before",
+      /** The end that was saved after the cancellation does not make the second call too late. */
+      async function repeatCancellation() {
+        await prepare();
+
+        const answers = await withStore(
+          /** Cancel, save the end and cancel again. */
+          function cancelAroundEnd(store) {
+            return Effect.all([
+              store.enroll(target, child, 4),
+              store.cancel(target),
+              store.record(target, succeededReport),
+              store.cancel(target),
+            ]);
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            answers,
+            marked: entryOf(saved, target)?.record.cancelled,
+          },
+          {
+            answers: ["enrolled", "cancelled", "recorded", "cancelled"],
+            marked: true,
+          },
+        );
+      },
+      60000,
+    );
+
     test(
       "fail to cancel an attempt without units",
       /** An attempt with a unit can be cancelled in the same execution. */
@@ -699,8 +834,8 @@ postgresSuite(
           function cancelBoth(store) {
             return Effect.all([
               answerOf(store.enroll(target, child, 4)),
-              answerOf(Effect.as(store.cancel(secondTarget), "cancelled")),
-              answerOf(Effect.as(store.cancel(target), "cancelled")),
+              answerOf(store.cancel(secondTarget)),
+              answerOf(store.cancel(target)),
             ]);
           },
         );
@@ -715,7 +850,7 @@ postgresSuite(
       return Effect.all({
         enroll: answerOf(store.enroll(target, command, 4)),
         record: answerOf(store.record(target, succeededReport)),
-        cancel: answerOf(Effect.as(store.cancel(target), "cancelled")),
+        cancel: answerOf(store.cancel(target)),
       });
     }
 

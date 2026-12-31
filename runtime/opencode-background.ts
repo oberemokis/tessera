@@ -1,6 +1,14 @@
 import { isShellNotFoundError } from "@opencode/client";
 import { Effect, Schema as S } from "effect";
 import type { ChildUse } from "./child-limits.ts";
+import {
+  archivedChildren,
+  type ChildList,
+  childPageLimit,
+  currentChildren,
+  placeBelow,
+  type SessionPage,
+} from "./opencode-placement.ts";
 import type { WorkStopper } from "./opencode-stop.ts";
 import { amount, usageFields } from "./opencode-usage.ts";
 import type { CommandReport, ObservedAttempt, RunningJob, WorkReader } from "./opencode-work.ts";
@@ -12,9 +20,6 @@ import { stageObservation } from "./work.ts";
 
 /** Bound the sessions below one session. An attempt has room for far fewer children. */
 const descendantLimit = 256;
-
-/** Bound the pages of both lists of one session, because a service could always name a next one. */
-const childPageLimit = 64;
 
 /** Ask for many children at once, so that nearly every list needs only one page. */
 const childPageSize = 100;
@@ -135,17 +140,32 @@ const sessionUse = S.Struct({
 /** Receive the use of a session whose fields are checked. */
 type SessionUse = typeof sessionUse.Type;
 
+/** Describe how a page leads to the other pages of its list. */
+const pageCursor = S.Struct({
+  /** Name the next page. The last page has no such key or holds null. */
+  next: S.optionalKey(S.NullOr(S.String)),
+});
+
 /** Describe one page of a list of child sessions. */
 const sessionPage = S.Struct({
   /** Hold the sessions of this page. */
   data: S.Array(listedSession),
 
   /** Lead to the other pages. */
-  cursor: S.Struct({
-    /** Name the next page. The last page has no such key or holds null. */
-    next: S.optionalKey(S.NullOr(S.String)),
-  }),
+  cursor: pageCursor,
 });
+
+/** Describe the same page for a stop, which judges each entry alone. */
+const entryPage = S.Struct({
+  /** Hold the entries of this page unchecked. */
+  data: S.Array(S.Unknown),
+
+  /** Lead to the other pages. */
+  cursor: pageCursor,
+});
+
+/** Receive a page whose entries are unchecked. */
+type EntryPage = typeof entryPage.Type;
 
 /** Describe the reply to an interrupt. */
 const interruptReply = S.Struct({
@@ -164,6 +184,9 @@ const decodeJobs = S.decodeUnknownEffect(S.Array(listedJob));
 
 /** Refuse the whole page if one session is unclear, because leaving it out would hide work. */
 const decodeSessions = S.decodeUnknownEffect(sessionPage);
+
+/** Refuse only a page of another shape, because one unclear entry must not hold back a stop. */
+const decodeEntries = S.decodeUnknownEffect(entryPage);
 
 /** Refuse a session whose use is unclear, because its limit could not be judged. */
 const decodeUse = S.decodeUnknownEffect(sessionUse);
@@ -255,30 +278,6 @@ function readJobs(reply: unknown) {
   return decodeJobs(reply).pipe(Effect.map(runningJobs), Effect.mapError(unknownOperationOutcome));
 }
 
-/** Choose one of the two lists that together hold every child of a session. */
-type ChildList = {
-  /** Identify the session above the children. */
-  readonly parentID: string;
-
-  /** Ask for the archived children. An absent key asks for all others. */
-  readonly archived?: true;
-};
-
-/** Choose the children that nobody archived. */
-function currentChildren(parentID: string): ChildList {
-  return {
-    parentID,
-  };
-}
-
-/** Choose the archived children, because an archived session can still work. */
-function archivedChildren(parentID: string): ChildList {
-  return {
-    parentID,
-    archived: true,
-  };
-}
-
 /** One checked page of a list of children. */
 type ChildPage = {
   /** Hold the children in their order. */
@@ -304,8 +303,24 @@ function childQuery(list: ChildList, cursor: ChildPage["next"]) {
 }
 
 /** Name the page after this one. OpenCode names one even after the last session. */
-function nextPage({ data, cursor }: typeof sessionPage.Type) {
+function nextPage({ data, cursor }: EntryPage) {
   return data.length === 0 ? undefined : (cursor.next ?? undefined);
+}
+
+/** Translate a page with unchecked entries into the terms of a walk. */
+function pageOfEntries(page: EntryPage): SessionPage {
+  return {
+    entries: page.data,
+    next: nextPage(page),
+  };
+}
+
+/** Read one page for a stop and leave the judgement of its entries to the walk. */
+function readEntryPage(reply: unknown) {
+  return decodeEntries(reply).pipe(
+    Effect.map(pageOfEntries),
+    Effect.mapError(unknownOperationOutcome),
+  );
 }
 
 /** Read one page of children. A session of another parent or project makes the page unusable. */
@@ -670,7 +685,34 @@ export function bindBackgroundWork(transport: Transport) {
   }
 
   /** Bind every stop request to the access of one target. The reader tells what still runs. */
-  function workStopper(target: Target, { jobs, descendants, active }: WorkReader): WorkStopper {
+  function workStopper(target: Target, { jobs, active }: WorkReader): WorkStopper {
+    const whileAllowed = guard(target, "observe");
+
+    /** Read one page of a list without a check of its entries. */
+    function readPage(list: ChildList, cursor: SessionPage["next"]) {
+      /** Check access before the request and after its reply. */
+      function sendGuarded(signal: AbortSignal) {
+        /** Request the page. */
+        function requestPage() {
+          return client.session.list(childQuery(list, cursor), {
+            signal,
+          });
+        }
+
+        return whileAllowed(requestPage);
+      }
+
+      return bounded(sendGuarded).pipe(Effect.flatMap(readEntryPage));
+    }
+
+    /**
+     * Place every session below a session. Unlike the reader, it also reaches a session in another
+     * directory, one beside an unclear entry and one beyond the limit of an observation.
+     */
+    function placed(session: string) {
+      return placeBelow(session, readPage);
+    }
+
     /** Send one stop request under the common deadline. */
     function sendStop<A>(request: (signal: AbortSignal) => Promise<A>) {
       /** Check access directly before the request, because its effect cannot be undone. */
@@ -719,7 +761,7 @@ export function bindBackgroundWork(transport: Transport) {
 
     return {
       jobs,
-      descendants,
+      placed,
       active,
       cancelJob,
       interrupt,

@@ -1856,11 +1856,25 @@ function adapter(
     return yield* knownEnd(work, saved);
   });
 
-  /** Save the cancellation. An attempt of an older version may not have a turn to carry it yet. */
+  /**
+   * Save the cancellation unless every end is saved already, and tell which of the two holds.
+   * An attempt of an older version may not have a turn to carry the cancellation yet.
+   */
   const saveCancellation = Effect.fn(function* (work: Work) {
     yield* enrollTurn(work, "requestCancellation");
 
-    yield* withholdFailure(store.cancel(work.target), work.target, "requestCancellation");
+    return yield* withholdFailure(store.cancel(work.target), work.target, "requestCancellation");
+  });
+
+  /** Save the cancellation of unfinished work and tell whether the attempt carries it now. */
+  const cancelUnfinished = Effect.fn(function* (work: Work, end: KnownEnd) {
+    if (end !== "unfinished") {
+      return false;
+    }
+
+    const answer = yield* saveCancellation(work);
+
+    return answer === "cancelled";
   });
 
   /** Ask OpenCode to stop the work. The caller has saved the cancellation if there is one to save. */
@@ -1895,7 +1909,8 @@ function adapter(
   const stopAtLimit = Effect.fn(function* (work: Work) {
     yield* confirm(work.target, "requestCancellation");
 
-    // Saved before any stop request, because the reply to one can be lost.
+    // Saved before any stop request, because the reply to one can be lost. The answer does not
+    // matter here, because the next read decides from the saved record.
     yield* saveCancellation(work);
 
     yield* requestStop(work).pipe(Effect.catch(forgiveLostStop));
@@ -1951,8 +1966,9 @@ function adapter(
   /**
    * Stop unfinished work and all of its background work. Work that this read proves finished gets
    * no request. If the work cannot be read completely, the requests are sent all the same, because
-   * work that nobody can read could otherwise never be stopped. The cancellation is then saved only
-   * without a saved end, so that a lost read never turns a finished attempt into a cancelled one.
+   * work that nobody can read could otherwise never be stopped. The cancellation is saved only while
+   * an end is missing from the saved record, so that neither a lost read nor an old one turns a
+   * finished attempt into a cancelled one. Without a saved cancellation the outcome stays unknown.
    */
   const cancel = Effect.fn(function* (work: Work) {
     const { target } = work;
@@ -1966,14 +1982,13 @@ function adapter(
     yield* confirm(target, "requestCancellation");
 
     // Saved before any stop request, because the reply to one can be lost.
-    if (end === "unfinished") {
-      yield* saveCancellation(work);
-    }
+    const isCancelled = yield* cancelUnfinished(work, end);
 
     const answer = yield* requestStop(work);
 
-    // No cancellation is saved for this attempt, so none may be confirmed.
-    if (end === "finished earlier") {
+    // Every end was saved before this request, by this client or by another one since the read
+    // above. The attempt keeps its result, so no cancellation may be confirmed.
+    if (!isCancelled) {
       return yield* uncertain;
     }
 

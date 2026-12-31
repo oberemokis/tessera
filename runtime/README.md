@@ -468,7 +468,12 @@ therefore needs the right `requestCancellation`. Without it, the observation
 returns `Denied` once a limit is reached. If the use of any child cannot be
 read, the observation returns `UnknownOutcome` and stops nothing. An attempt
 that has already ended at the observation keeps its result, even if its children
-used more than a limit.
+used more than a limit. If every end of the recorded work is saved but a session
+of another client still works, the reached limit stops that session and the
+attempt keeps its result. Its reference can then name a later idle event.
+
+Once the limits have stopped everything, `requestCancellation` finds nothing to
+stop and returns `UnknownOutcome`. The cancellation is saved all the same.
 
 No session of a stage without a restricted route gets the tools for automations,
 with or without `children`. An automation could start work after the stage ended.
@@ -499,10 +504,11 @@ These rules hold for OpenCode 2.5.1:
   The adapter follows such a command and every background command until OpenCode
   reports the end.
 - A session below the prompted one that has no recorded start blocks the stage
-  while it works or lacks a result of its own work. Its commands hold the stage
-  until they end, but their exit codes do not count. OpenCode also gives each
-  answer of such a session to the session above it. The stage then stays blocked,
-  because no recorded start explains that result.
+  while it works, while its last call has no proven end or while it lacks a
+  result of its own work. Its commands hold the stage until they end, but their
+  exit codes do not count. OpenCode also gives each answer of such a session to
+  the session above it. The stage then stays blocked, because no recorded start
+  explains that result. A session that nobody has prompted holds nothing back.
 - A session that OpenCode does not place below the prompted one is never read.
   Neither it nor its jobs get a stop request. While such a job is listed, a
   cancellation does not return `requested`.
@@ -524,15 +530,33 @@ These rules hold for OpenCode 2.5.1:
   fixed port. After a start on another port the work stays blocked until the
   service answers at its old address.
 
-`requestCancellation` sends nothing and returns `UnknownOutcome` if the attempt
-has already ended. Otherwise it saves the cancellation, cancels the jobs of
-commands and interrupts the active sessions, in at most five passes 250 ms apart.
-It does so even when the work cannot be read completely. Only if a saved record
-already proves the end does it keep that result: it sends the requests, saves no
-cancellation and returns `UnknownOutcome`. A request whose answer was lost is not
-sent again in the same call, but the other requests still go out. The work behind
-it can therefore go on until you request the cancellation again. If the call has
-not seen everything at rest by the last pass, it also returns `UnknownOutcome`.
+`requestCancellation` sends nothing and returns `UnknownOutcome` if it reads that
+the attempt has already ended. Otherwise it saves the cancellation, cancels the
+jobs of commands and interrupts the active sessions, in at most five passes
+250 ms apart. It does so even when the work cannot be read completely. A request
+whose answer was lost is not sent again in the same call, but the other requests
+still go out. The work behind it can therefore go on until you request the
+cancellation again. If the call has not seen everything at rest by the last pass,
+it also returns `UnknownOutcome`.
+
+A saved end wins over a later cancellation. If every end is saved before the
+cancellation, also by another client during the call, the attempt keeps its
+result. The call then saves no cancellation, still sends the requests and returns
+`UnknownOutcome`.
+
+A stop reaches more sessions than an observation can read:
+
+- It reaches the prompted session and every session that OpenCode places below
+  it, also archived ones and those in another directory. A session that cannot be
+  placed gets no request, and the call then does not return `requested`.
+- Each pass places at most 1024 sessions and stops looking after three lost
+  pages. The sessions that it found by then still get their requests.
+- The whole call ends after two minutes. Each pass looks for sessions before it
+  sends a request, so a deadline that expires during the first look has sent
+  nothing. The cancellation is saved all the same.
+- An observation returns `UnknownOutcome` if a session below the prompted one is
+  in another directory or if there are more than 256 of them. The stop does not
+  change that: the attempt stays unknown and its lease stays held.
 
 `UnknownOutcome` does not say whether the cancellation was saved. Observe first.
 If the stage has not ended, request the cancellation again. A repeat is safe. The
