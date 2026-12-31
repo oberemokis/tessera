@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Key } from "../core/guided.ts";
 import { auditSourceRemoval, lockRequest, RequestConflict } from "./postgres-commands.ts";
-import { refuseMissingSource } from "./postgres-issues.ts";
+import { missingSource, startNamedIssue } from "./postgres-issues.ts";
 
 /** Say who asked for a removal, under which request key and why. */
 type RemovalRequest = {
@@ -79,8 +79,12 @@ function isSameRequest(stored: RemovalRequest, requested: RemovalRequest) {
   );
 }
 
-/** Load what the first removal kept, but only for a repeat of the same request. */
-const loadRemoved = Effect.fn(function* (removal: SourceRemoval) {
+/**
+ * Load what the first removal kept, but only for a repeat of the same request. Without a row the
+ * record is lost if the start named an issue, and otherwise there was none to remove. A text that
+ * arrived after the update counts as no row.
+ */
+const loadRemoved = Effect.fn(function* (removal: SourceRemoval, namedIssue: boolean) {
   const sql = yield* SqlClient.SqlClient;
 
   const { projectId, runId, executionId } = removal;
@@ -90,10 +94,11 @@ const loadRemoved = Effect.fn(function* (removal: SourceRemoval) {
     content_version as "contentVersion",source_digest as "sourceDigest",
     floor(extract(epoch from removed_at)*1000)::float8 as "removedAt"
     from tessera_run_sources
-    where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}`;
+    where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}
+    and removed_at is not null`;
 
   if (!row) {
-    return yield* refuseMissingSource(removal);
+    return yield* missingSource(namedIssue);
   }
 
   if (!isSameRequest(row, removal)) {
@@ -124,9 +129,13 @@ const removeOnce = Effect.fn(function* (removal: SourceRemoval) {
 
   yield* refuseReusedKey(removal);
 
+  // Ask before the update. A start commits together with its record, so a record that is missing
+  // after its start was visible is really lost.
+  const namedIssue = yield* startNamedIssue(removal);
+
   const emptied = yield* emptySource(removal);
 
-  const removed = emptied ?? (yield* loadRemoved(removal));
+  const removed = emptied ?? (yield* loadRemoved(removal, namedIssue));
 
   yield* auditSourceRemoval(removal, emptied ? "write" : "replay");
 
@@ -145,8 +154,9 @@ const removeOnce = Effect.fn(function* (removal: SourceRemoval) {
  * repeat. After a removal any other request fails with `RequestConflict`, and so does a request key
  * with which the actor removed another text of the project. An execution without a row fails with
  * `RunSourceRefused`: `Absent` if the run is unknown or named no issue, and `Damaged` if it named
- * one, because its row is missing. A failure leaves no audit entry, so the caller records a refusal
- * itself.
+ * one, because its row is missing. `Absent` also covers a start that commits during the removal,
+ * after its look for the text, and the same request can be repeated then. A failure leaves no audit
+ * entry, so the caller records a refusal itself.
  *
  * A backup made before the removal still holds the text.
  */

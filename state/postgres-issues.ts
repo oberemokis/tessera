@@ -93,15 +93,20 @@ function removedSource() {
   });
 }
 
-/** Refuse an execution without a stored source: `Damaged` if its start named an issue. */
-export const refuseMissingSource = Effect.fn(function* ({
+/** Report an execution without a stored source: `Damaged` if its start named an issue. */
+export function missingSource(namedIssue: boolean) {
+  // A deleted row must not read as "no issue", or the run goes on without a check of its issue.
+  return namedIssue ? damagedSource() : absentSource();
+}
+
+/** Tell whether a stored start of the execution named an issue. */
+export const startNamedIssue = Effect.fn(function* ({
   projectId,
   runId,
   executionId,
 }: ExecutionKey) {
   const sql = yield* SqlClient.SqlClient;
 
-  // A deleted row must not read as "no issue", or the run goes on without a check of its issue.
   // Only a start that named an issue has this text field in its stored command.
   const starts = yield* sql`
     select 1 from tessera_client_commands
@@ -109,11 +114,14 @@ export const refuseMissingSource = Effect.fn(function* ({
     and jsonb_typeof(command->'issue')='string'
     limit 1`;
 
-  if (starts.length) {
-    return yield* damagedSource();
-  }
+  return starts.length > 0;
+});
 
-  return yield* absentSource();
+/** Refuse an execution whose source was looked for and not found. */
+const refuseMissingSource = Effect.fn(function* (key: ExecutionKey) {
+  const namedIssue = yield* startNamedIssue(key);
+
+  return yield* missingSource(namedIssue);
 });
 
 /** Detect bytes that are not the recorded ones. */

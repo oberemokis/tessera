@@ -294,7 +294,7 @@ function namesakeExecution(): RunSource {
 /** Build the removal of the second execution of the run `a` under a request key. */
 function removalOfSecondExecution(requestId: string) {
   return removalOf("a", {
-    executionId: "EXEC-second",
+    executionId: secondExecution().executionId,
     requestId,
   });
 }
@@ -427,15 +427,15 @@ type LockWaiters = {
   readonly waiting: number;
 };
 
-/** Wait until both competing removals wait for a lock, and require that they do. */
-const waitForTwoWaiters = Effect.fn(
+/** Wait until this many competing statements wait for a lock, and require that they do. */
+const waitForWaiters = Effect.fn(
   /** Read the live lock table, which a transaction does not cache. */
-  function* countWaiters() {
+  function* countWaiters(expected: number) {
     const sql = yield* SqlClient.SqlClient;
 
-    /** Ask again until both removals wait. */
+    /** Ask again until all of them wait. */
     function stillArriving([row]: readonly LockWaiters[]) {
-      return row?.waiting !== 2;
+      return row?.waiting !== expected;
     }
 
     const [row] = yield* sql<LockWaiters>`
@@ -447,7 +447,7 @@ const waitForTwoWaiters = Effect.fn(
       }),
     );
 
-    expectEqual(row?.waiting, 2);
+    expectEqual(row?.waiting, expected);
   },
 );
 
@@ -464,10 +464,72 @@ const holdSources = Effect.fn(
       // The work starts outside this fiber, so that it does not share the transaction.
       yield* Effect.sync(begin);
 
-      yield* waitForTwoWaiters();
+      yield* waitForWaiters(2);
     }
 
     yield* sql.withTransaction(Effect.gen(lockAndBegin));
+  },
+);
+
+/** Keep every reader of the stored commands waiting until this transaction ends. */
+const lockCommands = Effect.gen(
+  /** Take the only table lock that also stops a read. */
+  function* lockTable() {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`lock table tessera_client_commands in access exclusive mode`;
+  },
+);
+
+/** Let every later update of the sources wait at its end while `lockUpdates` holds the lock. */
+const pauseAfterUpdate = Effect.gen(
+  /** Wait in a trigger of the statement, which also fires if the update matched no row. */
+  function* waitInTrigger() {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`create function pause_after_update() returns trigger language plpgsql as
+      'begin perform pg_advisory_xact_lock(1); return null; end'`;
+
+    yield* sql`create trigger pause_after_update after update on tessera_run_sources
+      for each statement execute function pause_after_update()`;
+  },
+);
+
+/** Keep every update behind `pauseAfterUpdate` waiting until this transaction ends. */
+const lockUpdates = Effect.gen(
+  /** Take the lock that the trigger asks for. */
+  function* lockTrigger() {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`select pg_advisory_xact_lock(1)`;
+  },
+);
+
+/** Commit a started run only once the work that was begun before the commit waits for this lock. */
+const holdStart = Effect.fn(
+  /** Keep the start uncommitted in one transaction of the test. */
+  function* writeStart(source: RunSource, lock: typeof lockCommands, begin: () => void) {
+    const sql = yield* SqlClient.SqlClient;
+
+    /** Hold the lock while the start is written and the work arrives. */
+    function* writeAndBegin() {
+      yield* lock;
+
+      yield* Effect.fn(insertExecution)(source);
+
+      yield* recordRunSource(source);
+
+      yield* Effect.fn(insertCommand)(source, {
+        issue: "widgets-a#7",
+      });
+
+      // The work starts outside this fiber, so that it does not share the transaction.
+      yield* Effect.sync(begin);
+
+      yield* waitForWaiters(1);
+    }
+
+    yield* sql.withTransaction(Effect.gen(writeAndBegin));
   },
 );
 
@@ -522,7 +584,7 @@ function expectConflict(observed: Result.Result<unknown, unknown>) {
 }
 
 /** Require the refusal of a source under one category. */
-function expectRefusedSource(observed: Result.Result<unknown, unknown>, reason: string) {
+function expectRefusedSource(observed: unknown, reason: string) {
   expect(observed).toMatchObject({
     _tag: "Failure",
     failure: {
@@ -1248,7 +1310,55 @@ postgresSuite(
       },
     );
 
-    /** Store a source without a journal event, whose ID and sequence its neighbor may hold. */
+    /** Remove the text of the run `a`, whose start commits once the removal waits for this lock. */
+    async function removeDuringStart(lock: typeof lockCommands) {
+      const pending: ReturnType<typeof remove>[] = [];
+
+      /** Ask for the removal. */
+      function begin() {
+        pending.push(remove(removalOf("a")));
+      }
+
+      await database().runPromise(holdStart(sourceFor("a"), lock, begin));
+
+      return Promise.all(pending);
+    }
+
+    test(
+      "remove a text whose start commits while the removal looks for it",
+      /** A start that commits in between is no lost record, so its text is removed. */
+      async function removeCommittedText() {
+        const results = await removeDuringStart(lockCommands);
+
+        expectEqual(results.map(Result.isSuccess), [true]);
+
+        expectEqual(await removalAudit(), [allowedRemovalRow("write")]);
+
+        expectRefusedSource(await load(keyFor("a")), "Removed");
+      },
+    );
+
+    test(
+      "refuse a removal as absent when the start commits after its update",
+      /** The text was not there yet, which is no conflict. The same request removes it later. */
+      async function removeBeforeStart() {
+        await database().runPromise(pauseAfterUpdate);
+
+        const [result] = await removeDuringStart(lockUpdates);
+
+        expectRefusedSource(result, "Absent");
+
+        expectEqual(await removalAudit(), []);
+
+        expectEqual(await loadedSource(keyFor("a")), savedIssue());
+
+        await removed(removalOf("a"));
+
+        expectEqual((await removalAudit()).map(eventOf), ["write"]);
+      },
+    );
+
+    /** Skip the journal event, because a neighbor may already hold its ID and sequence. */
     async function storeNeighbor(source: RunSource) {
       const { projectId, runId, executionId } = source;
 
@@ -1323,9 +1433,11 @@ postgresSuite(
 
         const namesake = await wholeRow(namesakeExecution());
 
-        expectConflict(await remove(removalOfSecondExecution("REQUEST-remove-a")));
+        const usedKey = removalOf("a").requestId;
 
-        expectConflict(await remove(removalOfNamesake("REQUEST-remove-a")));
+        expectConflict(await remove(removalOfSecondExecution(usedKey)));
+
+        expectConflict(await remove(removalOfNamesake(usedKey)));
 
         expectEqual(await wholeRow(secondExecution()), second);
 

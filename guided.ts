@@ -1465,29 +1465,29 @@ function recordRefusedHandoff({ ticket, start }: Run, grant: Work["grant"]) {
 
 /**
  * Require the record that the host was asked about, because it can be replaced, emptied or lost
- * while the host answers. One gap stays open: a removal or replacement between this look and the
- * prompt has the effect of one right after the prompt.
+ * while the host and the authority answer. One gap stays open: a removal or replacement between
+ * this look and the prompt has the effect of one right after the prompt.
  */
 const requireSameSource = Effect.fn(function* (run: Run, digest: string) {
   const current = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
-
   if (current?.digest !== digest) {
     return yield* uncertain;
   }
 });
 
 /**
- * Withhold the work once the actor who started the run may not read its issue any more, or once the
- * record of the issue changed while its host was asked.
+ * Withhold the work once the actor who started the run may not read its issue any more. Otherwise
+ * return the digest of the record that the host was asked about, or nothing if the step hands off
+ * no work or the run has no record.
  */
 const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
   if (!handsOffWork(run)) {
-    return;
+    return undefined;
   }
 
   const stored = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
   if (!stored) {
-    return;
+    return undefined;
   }
 
   const issues = openRunIssues(host, run);
@@ -1507,12 +1507,14 @@ const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Wor
     return yield* uncertain;
   }
 
-  // Only after an allow, because a refusal must be recorded even if the record changed meanwhile.
-  yield* requireSameSource(run, stored.digest);
+  return stored.digest;
 });
 
 /** Name the expected errors of an admission. */
 type AdmissionError = Effect.Error<ReturnType<typeof admitHandoff>>;
+
+/** Name the end of an admission. A success can hold the digest of the admitted record. */
+type AdmissionExit = Exit.Exit<Effect.Success<ReturnType<typeof admitHandoff>>, AdmissionError>;
 
 /** Tell an end that holds an interruption or a defect, also beside an expected error. */
 function isInterruptedOrBroken(cause: Cause.Cause<AdmissionError>) {
@@ -1546,16 +1548,27 @@ const endStoppedStep = Effect.fn(function* (
 });
 
 /**
- * Ask the current policy once after every end of the admission. A success returns the policy that
- * the check read, and every other end ends the step.
+ * Let an admitted step go on with the current policy, unless the policy refuses it or the record
+ * with this digest changed. Without a digest there is no record to compare.
  */
-const endAdmission = Effect.fn(function* (
-  host: GuidedHost,
-  run: Run,
-  exit: Exit.Exit<unknown, AdmissionError>,
-) {
+const continueAdmittedStep = Effect.fn(function* (host: GuidedHost, run: Run, digest?: string) {
+  const current = yield* currentPolicy(host, run);
+
+  // The policy check can take long, so the look at the record comes last.
+  if (digest !== undefined) {
+    yield* requireSameSource(run, digest);
+  }
+
+  return current;
+});
+
+/**
+ * Ask the current policy once after every end of the admission. A success returns the policy that
+ * the check read if the record is still the admitted one, and every other end ends the step.
+ */
+const endAdmission = Effect.fn(function* (host: GuidedHost, run: Run, exit: AdmissionExit) {
   if (exit._tag === "Success") {
-    return yield* currentPolicy(host, run);
+    return yield* continueAdmittedStep(host, run, exit.value);
   }
 
   const { cause } = exit;
@@ -1578,14 +1591,12 @@ const admitHandoffUnderPolicy = Effect.fn(function* (
   grant: Work["grant"],
 ) {
   /** Ask the policy after the host, then pass it on or end the step. */
-  function end(exit: Exit.Exit<unknown, AdmissionError>) {
+  function end(exit: AdmissionExit) {
     return endAdmission(host, run, exit);
   }
 
-  // A withdrawal that the step does not save is forgotten once the authority returns, and the old
-  // approval counts again. So the check follows every end, and no interruption reaches it.
-  // Two gaps remain, and both save nothing: a process that stops while the host is silent, and a
-  // policy check that fails itself, for example without a database.
+  // If a withdrawal is not saved, the old approval counts again once the authority returns. So the
+  // check follows every end of the admission, and no interruption reaches it.
   return yield* Effect.uninterruptibleMask(
     /** Let an interruption reach the admission, but not the policy check after it. */
     function admitThenCheck(restore) {

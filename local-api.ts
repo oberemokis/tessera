@@ -1663,9 +1663,9 @@ function isRefusal(error: unknown): error is Blocked {
 }
 
 /**
- * The run holds an issue that the preparation did not judge. A grant can return, the start of the
- * run can commit or its record can change between the preparation and the lock. The digest tells,
- * because another record can carry the same version.
+ * The stored record is not the one that the preparation judged. Until the lock a grant can return,
+ * the start of the run can commit, or its record can change or vanish. The digest tells, because
+ * another record can carry the same version. A run without an issue has nothing on both sides.
  */
 const lacksJudgement = Effect.fn(function* (input: PlanAction, judged?: JudgedSource) {
   if (!reliesOnIssue(input)) {
@@ -1674,7 +1674,7 @@ const lacksJudgement = Effect.fn(function* (input: PlanAction, judged?: JudgedSo
 
   const stored = yield* findRunSource(input);
 
-  return stored !== undefined && stored.digest !== judged?.digest;
+  return stored?.digest !== judged?.digest;
 });
 
 /** Fail a step on an issue that nobody judged, so that the rollback removes the step. */
@@ -2118,7 +2118,7 @@ function inspectSource(
   return action === "approve" ? compareSource(issues, source) : confirmStanding(issues, source);
 }
 
-/** End a command by its issue. Only a caller who may see the run learns about the conflict. */
+/** Answer with the `source` conflict. Only a caller who may see the run learns of it. */
 const blockBySource = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
   const audited = yield* auditConflict(access, input, "source");
 
@@ -2169,9 +2169,8 @@ const judgeAction = Effect.fn(function* (
   input: IssueAction,
   stored: JudgedSource,
 ) {
-  // Compare before the issue host is asked. A mismatch is already certain, so a silent or refusing
-  // host must not replace the conflict with 503 or 403. The transaction needs no comparison of its
-  // own, because `requireJudgement` proves under the lock that the stored record is still this one.
+  // A mismatch is already certain, so a silent or refusing host must not turn it into 503 or 403.
+  // `requireJudgement` compares the stored record again under the lock.
   if (namesOtherRecord(input, stored)) {
     return yield* blockBySource(access, input);
   }
@@ -2428,7 +2427,7 @@ function conflictFailure(
     | "request"
     /** The execution has advanced since the submitted version. */
     | "version"
-    /** The approver has to read the issue of the run again before the approval. */
+    /** The issue of the run, or the record that the approval names, does not allow the approval. */
     | "source"
     /** The listed inputs are too large together. */
     | "inputs",

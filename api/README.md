@@ -299,14 +299,20 @@ happened meanwhile. An error of the policy replaces an error of the host check. 
 is interrupted meanwhile, for example by a timeout, saves the withdrawal as well and still
 ends as interrupted.
 
-Two cases save no withdrawal: the server stops while the host is silent, or the policy check
-itself fails, for example because the database cannot be reached. If the authority returns
-before the next step, the old approval counts again.
+Three cases save no withdrawal:
+
+- The server stops while the host is silent. If the authority returns before the next step,
+  the old approval counts again.
+- The policy check itself fails, for example because the database cannot be reached. The old
+  approval then counts again in the same way.
+- The authority is withdrawn and returns before the policy check, for example while the host
+  is still silent. Tessera does not notice this withdrawal.
 
 After a conflict with reason `source`, read `/source` again:
 
-1. If it returns 404, there is no record to name: the run has no issue, or its text was
-   removed since.
+1. If it returns 404, there is no record to name, and `/plan` tells why. Without `issue` the
+   run has none, so approve without `sourceDigest`. With `issue: "withheld"` the text was
+   removed, so the run cannot be approved. Reject it.
 2. If `sourceDigest` is not the one that you sent, review the record that is shown now
    before you approve with its digest.
 3. If `brief` lists `conflicts` or `questions`, or counts `unreviewedComments`,
@@ -320,8 +326,9 @@ Known limits:
   because the host adapter owns the prompt.
 - An edit between the check and the commit of an approval passes.
 - One step can still go out right after access ended.
-- A caller who may decide on the run but lost access to the issue can tell by 409 or 403
-  whether a digest is the stored one.
+- A caller who may decide on the run but lost access to the issue can tell whether a digest
+  is the stored one, because only a wrong one gets 409. A wrong digest and a refused access
+  leave an audit row. A 503 leaves none.
 - A `resume` that waits for a silent host saves no withdrawal of the approval. The run stays
   paused.
 - The GitLab reader was checked only against a controlled server. Keep its
@@ -403,10 +410,11 @@ Limits of a removal:
 - A removal does not stop an agent that already works. It stops the next handoff, so cancel
   the run if it should not go on.
 - A step that asks the host about its issue looks at the record again after the host allowed
-  the handoff. It stops with `Uncertain` if the record was removed or replaced meanwhile. If
-  the host refuses, it still stops with `Denied`. A removal or replacement in the short time
-  between this look and the prompt has the effect of one right after the prompt: the handoff
-  happens and the next one stops. No text of the issue reaches the agent through this.
+  the handoff and the current policy was checked. It stops with `Uncertain` if the record was
+  removed or replaced meanwhile. If the host refuses, it still stops with `Denied`. A removal
+  or replacement in the short time between this look and the prompt has the effect of one
+  right after the prompt: the handoff happens and the next one stops. No text of the issue
+  reaches the agent through this.
 - A removal does not check whether the caller may read the issue at its host. The two grants
   decide alone, and the receipt shows the version and the digest.
 - The history of the executor, such as an OpenCode session, is out of reach. So are the

@@ -1371,7 +1371,7 @@ function expectSentDigest(observed: readonly string[], sourceDigest: string) {
 
 /** Refuse other texts and a rejection before any request, and send a well formed digest. */
 const verifySourceDigestForm = Effect.gen(
-  /** Count the requests that the server received after each command. */
+  /** No request follows the refused commands, and one follows the accepted one. */
   function* judgeDigestTexts() {
     const { requests, ipc } = yield* serveReceipt(
       /** Send the declared receipt in full. */

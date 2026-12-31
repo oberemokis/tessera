@@ -406,7 +406,7 @@ function requestedRecord(sourceDigest: string) {
   };
 }
 
-/** Return the digest of the captured record, or an empty object when the flag is absent. */
+/** Build the part of the payload that names a record. It is empty when the flag is absent. */
 function namedRecord(sourceDigest: Option.Option<string>) {
   return Option.isSome(sourceDigest) ? requestedRecord(sourceDigest.value) : noRecord();
 }
