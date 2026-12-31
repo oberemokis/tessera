@@ -1464,21 +1464,22 @@ function recordRefusedHandoff({ ticket, start }: Run, grant: Work["grant"]) {
 }
 
 /**
- * Require the record that the host was asked about, because it can be replaced, emptied or lost
- * while the host and the authority answer. One gap stays open: a removal or replacement between
- * this look and the prompt has the effect of one right after the prompt.
+ * Require the record with this `sourceDigest`, which the host was asked about, because it can be
+ * replaced, emptied or lost while the host and the authority answer. One gap stays open: a removal
+ * or replacement between this look and the prompt has the effect of one right after the prompt.
  */
-const requireSameSource = Effect.fn(function* (run: Run, digest: string) {
+const requireSameSource = Effect.fn(function* (run: Run, sourceDigest: string) {
   const current = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
-  if (current?.digest !== digest) {
+  if (current?.digest !== sourceDigest) {
     return yield* uncertain;
   }
 });
 
 /**
- * Withhold the work once the actor who started the run may not read its issue any more. Otherwise
- * return the digest of the record that the host was asked about, or nothing if the step hands off
- * no work or the run has no record.
+ * Fail with `Denied`, after an audit row, once the actor who started the run may not read its issue
+ * any more. Fail with `Uncertain` if the record or the access cannot be confirmed, or if that row
+ * cannot be written. Otherwise return the digest of the record that the host was asked about, or
+ * nothing if the step hands off no work or the run has no record.
  */
 const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
   if (!handsOffWork(run)) {
@@ -1521,6 +1522,11 @@ function isInterruptedOrBroken(cause: Cause.Cause<AdmissionError>) {
   return Cause.hasInterrupts(cause) || Cause.hasDies(cause);
 }
 
+/** Let the policy check save a withdrawal of the approval. Pass its error on and drop its policy. */
+const saveWithdrawal = Effect.fn(function* (host: GuidedHost, run: Run) {
+  yield* currentPolicy(host, run);
+});
+
 /**
  * End a step that failed with an expected error. It keeps this error, unless the policy check fails
  * too and replaces it.
@@ -1530,7 +1536,8 @@ const endFailedStep = Effect.fn(function* (
   run: Run,
   cause: Cause.Cause<AdmissionError>,
 ) {
-  yield* currentPolicy(host, run);
+  // Without this check, a withdrawal is forgotten once the authority returns.
+  yield* saveWithdrawal(host, run);
 
   return yield* Effect.failCause(cause);
 });
@@ -1542,21 +1549,25 @@ const endStoppedStep = Effect.fn(function* (
   cause: Cause.Cause<AdmissionError>,
 ) {
   // Only what the check saves matters here. Its failure must not replace the end of the step.
-  yield* Effect.exit(currentPolicy(host, run));
+  yield* Effect.exit(saveWithdrawal(host, run));
 
   return yield* Effect.failCause(cause);
 });
 
 /**
  * Let an admitted step go on with the current policy, unless the policy refuses it or the record
- * with this digest changed. Without a digest there is no record to compare.
+ * with this `sourceDigest` changed. Without a `sourceDigest` there is no record to compare.
  */
-const continueAdmittedStep = Effect.fn(function* (host: GuidedHost, run: Run, digest?: string) {
+const continueAdmittedStep = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  sourceDigest?: string,
+) {
   const current = yield* currentPolicy(host, run);
 
   // The policy check can take long, so the look at the record comes last.
-  if (digest !== undefined) {
-    yield* requireSameSource(run, digest);
+  if (sourceDigest !== undefined) {
+    yield* requireSameSource(run, sourceDigest);
   }
 
   return current;
@@ -1584,6 +1595,9 @@ const endAdmission = Effect.fn(function* (host: GuidedHost, run: Run, exit: Admi
  * Admit the handoff, then ask the current policy whatever the issue host answered, and return the
  * policy that the rest of the step decides with. The check saves a withdrawal of the approval. Its
  * error replaces an error of the admission, but no interruption and no defect.
+ *
+ * An interruption that arrives during the policy check waits for it. The step can then end with the
+ * refusal of the check, or with the earlier error of the admission, beside the interruption.
  */
 const admitHandoffUnderPolicy = Effect.fn(function* (
   host: GuidedHost,

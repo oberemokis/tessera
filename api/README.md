@@ -296,8 +296,9 @@ granted operation, but no text of the issue. A check without an answer leaves no
 A step that hands work to the agent asks for the issue first. Tessera then asks the
 current policy, whatever the host answered, and saves a withdrawal of the approval that
 happened meanwhile. An error of the policy replaces an error of the host check. A step that
-is interrupted meanwhile, for example by a timeout, saves the withdrawal as well and still
-ends as interrupted.
+is interrupted while the host is asked, for example by a timeout, saves the withdrawal as
+well and still ends as interrupted. An interruption that arrives during the policy check
+waits for it. The step can then end with a refusal beside the interruption.
 
 Three cases save no withdrawal:
 
@@ -359,7 +360,8 @@ removed text there.
 execution. No other grant includes `removeSource`. If the `session.allow` of an existing host
 allows operations that it does not know, check its rule before the upgrade. Without both
 grants the answer is 403, whether or not the run exists. With both, an unknown run and a run
-without an issue return 404.
+without an issue return 404. A run whose start commits while the removal runs can return 404
+too. Send the same request again then.
 
 Tessera asks for both grants again after it wrote the audit entry and once more after the
 commit. If one ended before the commit, the text stays. If one ended during the commit, the
@@ -389,7 +391,9 @@ the execution, unless the database fails. Its event names the outcome:
 
 A 403 leaves one row with the result `denied` that names neither the run nor the request ID.
 If the grant ended during the commit, the row of the outcome stays beside it. If the database
-fails, the answer is 503 and there is no row. No row holds the reason.
+fails, the answer is 503 and there is no row. Only a failure during the commit can leave a
+completed removal with its row. A repeat of the same request then returns the first receipt.
+No row holds the reason.
 
 Afterwards the readers and commands answer like this:
 

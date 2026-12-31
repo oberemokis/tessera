@@ -14,6 +14,7 @@ import {
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { bearer } from "./api/local-fixture.ts";
+import { openCode } from "./api/opencode-fixture.ts";
 import { Control, Decision, SourceRemoval, Start } from "./api/operations.ts";
 import { legacyAdapter } from "./core/binding.ts";
 import type { Key, Ticket } from "./core/guided.ts";
@@ -1066,6 +1067,51 @@ const storedCommand = Effect.fn(
   },
 );
 
+/** Send an approval as the approver and keep its outcome and what it left behind. */
+const observeApproval = Effect.fn(
+  /** Read the run before and after the decision. */
+  function* sendAndObserve(
+    { session, lead }: Decisions,
+    ticket: Ticket,
+    payload: ReturnType<typeof approvalNaming>,
+  ) {
+    const phaseBefore = yield* phaseOf(session, ticket);
+
+    const outcome = yield* Effect.result(
+      lead.decide({
+        payload,
+      }),
+    );
+
+    return {
+      outcome,
+      phaseBefore,
+      phaseAfter: yield* phaseOf(session, ticket),
+      storedCommands: yield* recordedDigest(payload.requestId),
+      audit: yield* newestAudit(payload.requestId),
+    };
+  },
+);
+
+/** Require an approval that was refused for its source, audited as such and not stored. */
+function expectRefusedBySource({
+  outcome,
+  phaseBefore,
+  phaseAfter,
+  storedCommands,
+  audit,
+}: Effect.Success<ReturnType<typeof observeApproval>>) {
+  expectSourceConflict(outcome);
+
+  expectUndecided(phaseAfter, phaseBefore, storedCommands);
+
+  expectFields(audit, [
+    {
+      event: "source",
+    },
+  ]);
+}
+
 /** Name an alias that no configuration registers. */
 const unknownReference = "widgets-unknown#7";
 
@@ -1139,6 +1185,19 @@ const replaceStoredIssue = Effect.fn(
       profile: stored.profile,
       source: change(stored.source),
     });
+  },
+);
+
+/**
+ * Put a captured record back in the place of the stored one. `replaceStoredIssue` cannot do this,
+ * because it loads the record first, and a load refuses a replaced record that was approved.
+ */
+const restoreRecord = Effect.fn(
+  /** Delete the row, then record the captured one again. */
+  function* recordAgain(captured: Parameters<typeof recordRunSource>[0]) {
+    yield* loseFirstRecord();
+
+    yield* recordRunSource(captured);
   },
 );
 
@@ -2030,7 +2089,10 @@ const unstorableReasons = [
 /** Name the address and the credential of one local listener. */
 type Listener = Effect.Success<ReturnType<typeof listen>>["server"];
 
-/** Post a body as raw JSON, so that no schema of a client checks it or drops a field first. */
+/**
+ * Post a body as raw JSON, so that no schema of a client checks it or drops a field first.
+ * Return the HTTP status of the answer.
+ */
 async function postRaw(server: Listener, route: string, body: object) {
   const response = await fetch(`${server.origin}${route}`, {
     method: "POST",
@@ -2062,8 +2124,11 @@ const makeHold = Effect.all({
 /** Name the issue source that a session was connected to. */
 type ConnectedSource = ReturnType<typeof connectedSource>;
 
-/** Build an issue source like the connected one, with another answer about the access. */
-function confirmingAs(
+/**
+ * Return the function that opens an issue source. Its sources are like the connected one, with
+ * another answer about the access.
+ */
+function issuesWithConfirm(
   guided: ClientSession["guided"],
   replaceConfirm: (source: ConnectedSource) => ConnectedSource["confirm"],
 ) {
@@ -2109,7 +2174,7 @@ function holdingConfirm(session: ClientSession) {
     return confirm;
   }
 
-  const issues = confirmingAs(guided, delayed);
+  const issues = issuesWithConfirm(guided, delayed);
 
   /** Hold the answer that comes next. */
   function choose(hold: Hold) {
@@ -2134,16 +2199,14 @@ function holdingConfirm(session: ClientSession) {
 /** Name the controls of one held answer. */
 type HeldAnswer = ReturnType<typeof holdingConfirm>;
 
-/** Change state while the host's answer to one request is held, then release the answer. */
-const changeDuringConfirmation = Effect.fn(
+/** Change state while one request waits at a hold, then release it and return its outcome. */
+const changeWhileHeld = Effect.fn(
   /** Keep the request running beside the change. */
-  function* holdRequest<A, E, R, F, Q>(
-    held: HeldAnswer,
+  function* runBesideChange<A, E, R, F, Q>(
+    { asked, released }: Hold,
     request: Effect.Effect<A, E, R>,
     change: Effect.Effect<unknown, F, Q>,
   ) {
-    const { asked, released } = yield* held.arm;
-
     const pending = yield* Effect.forkScoped(Effect.result(request));
 
     yield* Deferred.await(asked);
@@ -2153,6 +2216,20 @@ const changeDuringConfirmation = Effect.fn(
     yield* Deferred.succeed(released, undefined);
 
     return yield* Fiber.join(pending);
+  },
+);
+
+/** Change state while the host's answer to one request is held, then release the answer. */
+const changeDuringConfirmation = Effect.fn(
+  /** Hold the answer that the host gives next. */
+  function* holdAnswer<A, E, R, F, Q>(
+    held: HeldAnswer,
+    request: Effect.Effect<A, E, R>,
+    change: Effect.Effect<unknown, F, Q>,
+  ) {
+    const hold = yield* held.arm;
+
+    return yield* changeWhileHeld(hold, request, change);
   },
 );
 
@@ -2193,7 +2270,7 @@ const unansweredConfirm = Effect.fn(
     }
 
     Object.assign(session.guided, {
-      issues: confirmingAs(original, unanswered),
+      issues: issuesWithConfirm(original, unanswered),
     });
 
     return hold;
@@ -2241,11 +2318,15 @@ const stepEnds: StepEnd[] = [
   },
 ];
 
-/** List every case on every host. */
+/**
+ * List every case on every host.
+ * @param cases Cases that do not name a host.
+ * @returns One copy of each case for every host, with the name of that host.
+ */
 function onEveryHost<Case extends object>(cases: readonly Case[]) {
-  /** Meet every case on one host. */
+  /** List every case with the name of one host. */
   function casesOn(host: HostName) {
-    /** Add the server to one case. */
+    /** Add the name of the host to one case. */
     function onHost(testCase: Case) {
       return {
         host,
@@ -2324,6 +2405,7 @@ const interruptCheckedStep = Effect.fn(
   function* interruptDuringCheck(session: ClientSession, ticket: Ticket, change: () => void) {
     const { asked, released } = yield* heldAuthority(session);
 
+    // A handoff asks only the issue source before its policy check rechecks the authority.
     // The copy takes the held authority along, so it is made after the replacement.
     const asking = changingAtConfirm(session, Effect.sync(change));
 
@@ -2346,23 +2428,16 @@ const interruptCheckedStep = Effect.fn(
 
 /** Change state while the policy check of one step is held, then release the check. */
 const changeDuringPolicyCheck = Effect.fn(
-  /** Keep the step running beside the change. */
+  /** Hold the question about the authority that the step asks first. */
   function* holdStep<A, E, R>(
     session: ClientSession,
     ticket: Ticket,
     change: Effect.Effect<A, E, R>,
   ) {
-    const { asked, released } = yield* heldAuthority(session);
+    // A handoff asks only the issue source before its policy check rechecks the authority.
+    const hold = yield* heldAuthority(session);
 
-    const pending = yield* Effect.forkScoped(Effect.result(stepGuided(session.guided, ticket)));
-
-    yield* Deferred.await(asked);
-
-    yield* change;
-
-    yield* Deferred.succeed(released, undefined);
-
-    return yield* Fiber.join(pending);
+    return yield* changeWhileHeld(hold, stepGuided(session.guided, ticket), change);
   },
 );
 
@@ -2442,6 +2517,48 @@ function expectKeptWithdrawal({
   expectEqual(issueStep, plainStep);
 
   expectEqual(issuePhase, plainPhase);
+}
+
+/** Name what a test needs to step two runs around the return of the approver. */
+type Restoration = {
+  /** Supply the session whose guided host steps both runs. */
+  readonly session: ClientSession;
+
+  /** Withdraw the approver, or assign them again. */
+  readonly withdraw: ReturnType<typeof withdrawableApprover>;
+
+  /** Name the run that started from an issue. */
+  readonly first: Ticket;
+
+  /** Name the run without an issue. */
+  readonly plain: Ticket;
+};
+
+/** Step the plain run while the approver is withdrawn, then both runs after their return. */
+const stepAcrossRestoration = Effect.fn(
+  /** Keep what the runs show before and after the return. */
+  function* stepAroundReturn({ session, withdraw, first, plain }: Restoration) {
+    const whileWithdrawn = yield* outcomeOf(stepGuided(session.guided, plain));
+
+    withdraw(false);
+
+    const restored = yield* stepBothRuns(session, first, plain);
+
+    return {
+      whileWithdrawn,
+      restored,
+    };
+  },
+);
+
+/** Require that the withdrawal was saved, so that the returned approver revives no approval. */
+function expectSavedWithdrawal({
+  whileWithdrawn,
+  restored,
+}: Effect.Success<ReturnType<typeof stepAcrossRestoration>>) {
+  expectFields(whileWithdrawn, guidedRefusal);
+
+  expectKeptWithdrawal(restored);
 }
 
 /** Step the run once and read its phase before and after. */
@@ -2571,8 +2688,8 @@ const loseFirstRecord = Effect.fn(
   },
 );
 
-/** Delete the stored record of the first run and the command that started it. */
-const loseFirstRun = Effect.fn(
+/** Delete the stored record of the first run and its stored commands. */
+const loseFirstRecordAndStart = Effect.fn(
   /** Leave no row that ties the run to an issue. */
   function* deleteBothRows() {
     const sql = yield* SqlClient.SqlClient;
@@ -2632,7 +2749,7 @@ function changingAtConfirm(session: ClientSession, change: Effect.Effect<unknown
     ...session,
     guided: {
       ...guided,
-      issues: confirmingAs(guided, changing),
+      issues: issuesWithConfirm(guided, changing),
     },
   };
 }
@@ -4245,17 +4362,16 @@ postgresSuite(
 
               const ended = yield* endStepAtHost(session, first, finish, withdrawalBy(withdraw));
 
-              const whileWithdrawn = yield* outcomeOf(stepGuided(session.guided, plain));
-
-              withdraw(false);
-
-              const restored = yield* stepBothRuns(session, first, plain);
+              const observed = yield* stepAcrossRestoration({
+                session,
+                withdraw,
+                first,
+                plain,
+              });
 
               expectExit(ended);
 
-              expectFields(whileWithdrawn, guidedRefusal);
-
-              expectKeptWithdrawal(restored);
+              expectSavedWithdrawal(observed);
             },
           ),
         );
@@ -4310,17 +4426,16 @@ postgresSuite(
 
               answerRepository(servers, host);
 
-              const whileWithdrawn = yield* outcomeOf(stepGuided(session.guided, plain));
-
-              withdraw(false);
-
-              const restored = yield* stepBothRuns(session, first, plain);
+              const observed = yield* stepAcrossRestoration({
+                session,
+                withdraw,
+                first,
+                plain,
+              });
 
               expectInterruptedRefusal(ended, "Denied");
 
-              expectFields(whileWithdrawn, guidedRefusal);
-
-              expectKeptWithdrawal(restored);
+              expectSavedWithdrawal(observed);
             },
           ),
         );
@@ -4373,17 +4488,16 @@ postgresSuite(
 
               const ended = yield* interruptCheckedStep(session, first, withdrawalBy(withdraw));
 
-              const whileWithdrawn = yield* outcomeOf(stepGuided(session.guided, plain));
-
-              withdraw(false);
-
-              const restored = yield* stepBothRuns(session, first, plain);
+              const observed = yield* stepAcrossRestoration({
+                session,
+                withdraw,
+                first,
+                plain,
+              });
 
               expectInterruptedRefusal(ended, "Denied");
 
-              expectFields(whileWithdrawn, guidedRefusal);
-
-              expectKeptWithdrawal(restored);
+              expectSavedWithdrawal(observed);
             },
           ),
         );
@@ -4414,7 +4528,7 @@ postgresSuite(
     );
 
     test.each(hostNames)(
-      "do not notice a withdrawal of a step of %s that ends before the policy check",
+      "do not notice a withdrawal that is taken back before the policy check of a step of %s",
       /**
        * Record a documented limit: only the policy check saves a withdrawal, so one that ends while
        * the host is asked leaves no trace.
@@ -4468,17 +4582,16 @@ postgresSuite(
 
               const bare = yield* stepWithoutExecutor(session, first, withdrawalBy(withdraw));
 
-              const whileWithdrawn = yield* outcomeOf(stepGuided(session.guided, plain));
-
-              withdraw(false);
-
-              const restored = yield* stepBothRuns(session, first, plain);
+              const observed = yield* stepAcrossRestoration({
+                session,
+                withdraw,
+                first,
+                plain,
+              });
 
               expectFields(bare, guidedRefusal);
 
-              expectFields(whileWithdrawn, guidedRefusal);
-
-              expectKeptWithdrawal(restored);
+              expectSavedWithdrawal(observed);
             },
           ),
         );
@@ -6464,6 +6577,53 @@ postgresSuite(
       },
     );
 
+    test(
+      "keep a withdrawal of a handoff whose record is replaced while the host confirms it",
+      /** The policy check saves the withdrawal although the confirmed record is gone. */
+      function guardReplacedHandoffWithdrawal() {
+        return run(
+          Effect.gen(
+            /** Replace and withdraw during the confirmation, then restore both and step again. */
+            function* withdrawDuringReplacement() {
+              const { session, runtime, sending } = yield* approveSendingAndPaused("github");
+
+              const withdraw = withdrawableApprover(session);
+
+              // The copy takes the guided host along, so it is made after the replacement.
+              const held = holdingConfirm(session);
+
+              const captured = {
+                ...firstExecution,
+                ...(yield* loadRunSource(firstExecution)),
+              };
+
+              const replaceAndWithdraw = replaceStoredIssue(firstExecution, underSameVersion).pipe(
+                Effect.andThen(Effect.sync(withdrawalBy(withdraw))),
+              );
+
+              const step = yield* changeDuringConfirmation(
+                held,
+                stepGuided(held.session.guided, sending),
+                replaceAndWithdraw,
+              );
+
+              withdraw(false);
+
+              yield* restoreRecord(captured);
+
+              const next = yield* Effect.result(stepGuided(session.guided, sending));
+
+              expectBlocked(step, "Denied");
+
+              expectBlocked(next, "Denied");
+
+              expectEqual(runtime.prompts(), 0);
+            },
+          ),
+        );
+      },
+    );
+
     test.each(hostNames)(
       "approve and continue a record of %s that was replaced before the approval",
       /** The approval records the digest of the bytes that were judged for it. */
@@ -6563,6 +6723,30 @@ postgresSuite(
       },
     );
 
+    /** The host received as many requests after the step as before it. */
+    function expectHostNotAsked(observed: number, expected: number) {
+      expectEqual(observed, expected);
+    }
+
+    /** Name what the accepted approval of a stored record shows. */
+    type AcceptedApproval = {
+      /** Count the requests to the host since before the refused approval. */
+      readonly hostQuestions: number;
+
+      /** Supply the source digest that the command recorded. */
+      readonly recorded: unknown;
+
+      /** Supply the digest of the stored record. */
+      readonly stored: unknown;
+    };
+
+    /** Require an approval that asked the host and recorded the digest of the stored record. */
+    function expectAcceptedRecord({ hostQuestions, recorded, stored }: AcceptedApproval) {
+      expectSome(hostQuestions);
+
+      expectEqual(recorded, stored);
+    }
+
     test.each(hostNames)(
       "refuse an approval of %s that names a record replaced under the same version",
       /** The refusal asks the host nothing and leaves the request key free. */
@@ -6581,31 +6765,13 @@ postgresSuite(
 
               yield* replaceStoredIssue(firstExecution, underSameVersion);
 
-              const phase = yield* phaseOf(world.session, ticket);
-
               const asked = world.servers[host].requests().length;
 
               const payload = approvalNaming(ticket, shown.sourceDigest);
 
-              yield* blockedBySource(
-                world.lead.decide({
-                  payload,
-                }),
-              );
+              const refusal = yield* observeApproval(world, ticket, payload);
 
-              expectEqual(world.servers[host].requests().length, asked);
-
-              expectUndecided(
-                yield* phaseOf(world.session, ticket),
-                phase,
-                yield* recordedDigest(payload.requestId),
-              );
-
-              expectFields(yield* newestAudit(payload.requestId), [
-                {
-                  event: "source",
-                },
-              ]);
+              const askedAfterRefusal = world.servers[host].requests().length;
 
               const current = yield* world.api.runSource({
                 params: firstExecution,
@@ -6616,12 +6782,17 @@ postgresSuite(
                 payload: approvalNaming(ticket, current.sourceDigest),
               });
 
-              expectSome(world.servers[host].requests().length - asked);
+              const accepted = {
+                hostQuestions: world.servers[host].requests().length - asked,
+                recorded: yield* recordedDigest(payload.requestId),
+                stored: yield* storedDigest(firstExecution),
+              };
 
-              expectEqual(
-                yield* recordedDigest(payload.requestId),
-                yield* storedDigest(firstExecution),
-              );
+              expectRefusedBySource(refusal);
+
+              expectHostNotAsked(askedAfterRefusal, asked);
+
+              expectAcceptedRecord(accepted);
             },
           ),
         );
@@ -6644,29 +6815,13 @@ postgresSuite(
                 params: firstExecution,
               });
 
-              const phase = yield* phaseOf(world.session, ticket);
-
               editTitle(world.servers, host);
 
               const payload = approvalNaming(ticket, shown.sourceDigest);
 
-              yield* blockedBySource(
-                world.lead.decide({
-                  payload,
-                }),
-              );
+              const refusal = yield* observeApproval(world, ticket, payload);
 
-              expectUndecided(
-                yield* phaseOf(world.session, ticket),
-                phase,
-                yield* recordedDigest(payload.requestId),
-              );
-
-              expectFields(yield* newestAudit(payload.requestId), [
-                {
-                  event: "source",
-                },
-              ]);
+              expectRefusedBySource(refusal);
             },
           ),
         );
@@ -6694,7 +6849,7 @@ postgresSuite(
                   world.lead.decide({
                     payload,
                   }),
-                  loseFirstRun(),
+                  loseFirstRecordAndStart(),
                   "tessera_audit",
                 ),
                 "ServiceUnavailable",
@@ -6739,23 +6894,12 @@ postgresSuite(
                 "Forbidden",
               );
 
-              yield* blockedBySource(
-                world.lead.decide({
-                  payload,
-                }),
-              );
+              const refusal = yield* observeApproval(world, ticket, payload);
 
-              expectFields(yield* newestAudit(payload.requestId), [
-                {
-                  event: "source",
-                },
-              ]);
+              // The refusal of the barred caller must not have moved the run either.
+              expectEqual(refusal.phaseBefore, phase);
 
-              expectUndecided(
-                yield* phaseOf(world.session, ticket),
-                phase,
-                yield* recordedDigest(payload.requestId),
-              );
+              expectRefusedBySource(refusal);
 
               yield* world.lead.decide({
                 payload: answer(ticket, "approve"),
@@ -6765,6 +6909,16 @@ postgresSuite(
         );
       },
     );
+
+    /** Require the refusal of a request key that already names another command. */
+    function expectRequestConflict(observed: Result.Result<unknown, unknown>) {
+      expectFields(observed, {
+        failure: {
+          _tag: "Conflict",
+          reason: "request",
+        },
+      });
+    }
 
     test(
       "refuse the key of an approval that is repeated with another digest",
@@ -6794,19 +6948,15 @@ postgresSuite(
 
               expectEqual(repeated, first);
 
-              expectFields(
-                yield* Effect.result(
-                  world.lead.decide({
-                    payload: approvalNaming(ticket, jsonDigest("another record")),
-                  }),
-                ),
-                {
-                  failure: {
-                    _tag: "Conflict",
-                    reason: "request",
-                  },
-                },
+              const altered = approvalNaming(ticket, jsonDigest("another record"));
+
+              const conflicted = yield* Effect.result(
+                world.lead.decide({
+                  payload: altered,
+                }),
               );
+
+              expectRequestConflict(conflicted);
 
               const kept = yield* world.lead.decide({
                 payload,
@@ -6817,6 +6967,56 @@ postgresSuite(
           ),
         );
       },
+    );
+
+    test(
+      "approve a run of an issue in OpenCode with the digest that its source showed",
+      /** The plugin must pass the named digest on unchanged. */
+      function approveThroughPlugin() {
+        return run(
+          Effect.gen(
+            /** Read the source through the API, then approve it in OpenCode. */
+            function* approveWithPlugin() {
+              const world = yield* openDecisions("github");
+
+              const ticket = yield* startFromSample(world, start);
+
+              const shown = yield* world.api.runSource({
+                params: firstExecution,
+              });
+
+              const approver = yield* openCode(world.lead.server, {
+                ...owner,
+                actorId: initial.approverId,
+              });
+
+              const input = {
+                runId: start.runId,
+                executionId: start.executionId,
+                action: "approve",
+                requestId: "REQUEST-decision",
+                digest: ticket.digest,
+                expectedVersion: ticket.cursor,
+                sourceDigest: shown.sourceDigest,
+              };
+
+              yield* approver.call("decide", input);
+
+              expectEqual(
+                yield* recordedDigest(input.requestId),
+                yield* storedDigest(firstExecution),
+              );
+
+              expectFields(yield* storedCommand(input.requestId), [
+                {
+                  named: true,
+                },
+              ]);
+            },
+          ),
+        );
+      },
+      45000,
     );
 
     test(
@@ -6831,7 +7031,10 @@ postgresSuite(
 
               const ticket = yield* startFromSample(world, start);
 
-              const { actorId, requestId, profile, source } = yield* loadRunSource(firstExecution);
+              const captured = {
+                ...firstExecution,
+                ...(yield* loadRunSource(firstExecution)),
+              };
 
               const shown = yield* world.api.runSource({
                 params: firstExecution,
@@ -6853,15 +7056,7 @@ postgresSuite(
                 "ServiceUnavailable",
               );
 
-              yield* loseFirstRecord();
-
-              yield* recordRunSource({
-                ...firstExecution,
-                actorId,
-                requestId,
-                profile,
-                source,
-              });
+              yield* restoreRecord(captured);
 
               const repeated = yield* world.lead.decide({
                 payload,
@@ -7471,6 +7666,47 @@ postgresSuite(
       },
     );
 
+    /** Send one removal and keep its outcome beside the allowed audit rows that it left. */
+    const observeRemoval = Effect.fn(
+      /** Read the rows after the answer. */
+      function* sendAndReadRows<A, E, R>(removal: Effect.Effect<A, E, R>) {
+        return {
+          outcome: yield* Effect.result(removal),
+          allowed: yield* removalRows("allowed"),
+        };
+      },
+    );
+
+    /** Name what two removals of a lost record showed. */
+    type LostAnswers = {
+      /** Supply the outcome and the rows of the first removal. */
+      readonly first: Effect.Success<ReturnType<typeof observeRemoval>>;
+
+      /** Supply the outcome and the rows of the repeat. */
+      readonly second: Effect.Success<ReturnType<typeof observeRemoval>>;
+
+      /** Supply the denied audit rows after both removals. */
+      readonly denied: unknown;
+    };
+
+    /** Require two unavailable answers, each audited as the removal of a lost record. */
+    function expectAuditedAsLost({ first, second, denied }: LostAnswers, lost: object) {
+      expectRefused(first.outcome, "ServiceUnavailable");
+
+      expectFields(first.allowed, [lost]);
+
+      expectRefused(second.outcome, "ServiceUnavailable");
+
+      expectFields(second.allowed, [lost, lost]);
+
+      expectEqual(denied, []);
+    }
+
+    /** Require that the removal of the other run added its own row after the lost ones. */
+    function expectWrittenBeside(observed: unknown, lost: object, written: object) {
+      expectFields(observed, [lost, lost, written]);
+    }
+
     test(
       "answer a removal of a lost source record as unavailable and audit it as lost",
       /** A run that named an issue is not reported as one without a text. */
@@ -7500,30 +7736,70 @@ postgresSuite(
 
               const lost = allowedRemoval(firstExecution, "REQUEST-removal", "lost");
 
-              yield* refused(removeLost, "ServiceUnavailable");
-
-              expectFields(yield* removalRows("allowed"), [lost]);
-
-              yield* refused(removeLost, "ServiceUnavailable");
-
-              expectFields(yield* removalRows("allowed"), [lost, lost]);
-
-              expectEqual(yield* removalRows("denied"), []);
+              const answers = {
+                first: yield* observeRemoval(removeLost),
+                second: yield* observeRemoval(removeLost),
+                denied: yield* removalRows("denied"),
+              };
 
               yield* api.removeSource({
                 payload: removalOf(executionOf(secondStart), "REQUEST-removal"),
               });
 
-              expectFields(yield* removalRows("allowed"), [
-                lost,
+              const rows = yield* removalRows("allowed");
+
+              expectAuditedAsLost(answers, lost);
+
+              expectWrittenBeside(
+                rows,
                 lost,
                 allowedRemoval(executionOf(secondStart), "REQUEST-removal", "write"),
-              ]);
+              );
             },
           ),
         );
       },
     );
+
+    /** Name what a removal that the database could not make left behind. */
+    type FailedRemoval = {
+      /** Supply the answer to the removal. */
+      readonly outcome: Result.Result<unknown, unknown>;
+
+      /** Supply the allowed audit rows. */
+      readonly allowed: unknown;
+
+      /** Supply the denied audit rows. */
+      readonly denied: unknown;
+
+      /** Supply the source as it reads afterwards. */
+      readonly source: unknown;
+    };
+
+    /** Require an unavailable answer that audited nothing and left the source as it was. */
+    function expectUnauditedFailure(
+      { outcome, allowed, denied, source }: FailedRemoval,
+      shown: unknown,
+    ) {
+      expectRefused(outcome, "ServiceUnavailable");
+
+      expectEqual(allowed, []);
+
+      expectEqual(denied, []);
+
+      expectEqual(source, shown);
+    }
+
+    /** Require that the repeat removed the text of the first run and audited it once. */
+    function expectRemovedOnRepeat(receipt: unknown, rows: unknown, version: unknown) {
+      expectFields(receipt, {
+        runId: start.runId,
+        executionId: start.executionId,
+        contentVersion: version,
+      });
+
+      expectFields(rows, [allowedRemoval(firstExecution, "REQUEST-removal", "write")]);
+    }
 
     test(
       "audit no removal that the database could not make, and make it on a repeat",
@@ -7556,27 +7832,22 @@ postgresSuite(
 
               const repair = yield* breakRecordUpdates();
 
-              yield* refused(removeSource, "ServiceUnavailable");
-
-              expectEqual(yield* removalRows("allowed"), []);
-
-              expectEqual(yield* removalRows("denied"), []);
-
-              expectEqual(yield* readSource, shown);
+              const failed = {
+                outcome: yield* Effect.result(removeSource),
+                allowed: yield* removalRows("allowed"),
+                denied: yield* removalRows("denied"),
+                source: yield* readSource,
+              };
 
               yield* repair;
 
               const receipt = yield* removeSource;
 
-              expectFields(receipt, {
-                runId: start.runId,
-                executionId: start.executionId,
-                contentVersion: shown.version,
-              });
+              const rows = yield* removalRows("allowed");
 
-              expectFields(yield* removalRows("allowed"), [
-                allowedRemoval(firstExecution, "REQUEST-removal", "write"),
-              ]);
+              expectUnauditedFailure(failed, shown);
+
+              expectRemovedOnRepeat(receipt, rows, shown.version);
             },
           ),
         );

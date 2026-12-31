@@ -100,7 +100,7 @@ export function missingSource(namedIssue: boolean) {
 }
 
 /** Tell whether a stored start of the execution named an issue. */
-export const startNamedIssue = Effect.fn(function* ({
+export const startedWithIssue = Effect.fn(function* ({
   projectId,
   runId,
   executionId,
@@ -119,7 +119,7 @@ export const startNamedIssue = Effect.fn(function* ({
 
 /** Refuse an execution whose source was looked for and not found. */
 const refuseMissingSource = Effect.fn(function* (key: ExecutionKey) {
-  const namedIssue = yield* startNamedIssue(key);
+  const namedIssue = yield* startedWithIssue(key);
 
   return yield* missingSource(namedIssue);
 });

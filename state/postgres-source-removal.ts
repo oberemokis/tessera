@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Key } from "../core/guided.ts";
 import { auditSourceRemoval, lockRequest, RequestConflict } from "./postgres-commands.ts";
-import { missingSource, startNamedIssue } from "./postgres-issues.ts";
+import { missingSource, startedWithIssue } from "./postgres-issues.ts";
 
 /** Say who asked for a removal, under which request key and why. */
 type RemovalRequest = {
@@ -131,7 +131,7 @@ const removeOnce = Effect.fn(function* (removal: SourceRemoval) {
 
   // Ask before the update. A start commits together with its record, so a record that is missing
   // after its start was visible is really lost.
-  const namedIssue = yield* startNamedIssue(removal);
+  const namedIssue = yield* startedWithIssue(removal);
 
   const emptied = yield* emptySource(removal);
 

@@ -1,5 +1,6 @@
 import { Effect, Result, Schedule } from "effect";
 import { SqlClient, type SqlConnection } from "effect/sql";
+import type { SqlError } from "effect/sql/SqlError";
 import { beforeEach, expect, test } from "vitest";
 import { sha256 } from "../digest.ts";
 import { savedIssue } from "../memory/repository-issue-fixture.ts";
@@ -267,17 +268,17 @@ function removalOf(run: string, changes: Partial<Removal> = {}): Removal {
 }
 
 /** Build a captured record with a quote and a content version of its own. */
-function recordNamed(name: string): SavedIssue {
+function recordQuoting(quote: string): SavedIssue {
   return {
-    ...quoting(name),
-    contentVersion: sha256(name),
+    ...quoting(quote),
+    contentVersion: sha256(quote),
   };
 }
 
 /** Name the second execution of the run `a`, with a record of its own. */
 function secondExecution(): RunSource {
   return {
-    ...sourceFor("a", recordNamed("A requirement of the second execution")),
+    ...sourceFor("a", recordQuoting("A requirement of the second execution")),
     executionId: "EXEC-second",
     requestId: "REQUEST-second",
   };
@@ -286,7 +287,7 @@ function secondExecution(): RunSource {
 /** Name the run `b` whose execution has the ID of the execution of the run `a`. */
 function namesakeExecution(): RunSource {
   return {
-    ...sourceFor("b", recordNamed("A requirement of the other run")),
+    ...sourceFor("b", recordQuoting("A requirement of the other run")),
     executionId: sourceFor("a").executionId,
   };
 }
@@ -451,28 +452,62 @@ const waitForWaiters = Effect.fn(
   },
 );
 
-/** Lock every stored source, start the competing work and release once all of it waits. */
-const holdSources = Effect.fn(
-  /** Keep the rows locked in one transaction of the test. */
-  function* lockSources(begin: () => void) {
+/** Name what one held transaction does while the competing work waits for it. */
+type HeldWork<E, R> = {
+  /** Take the locks and write what must stay uncommitted. */
+  readonly prepare: Effect.Effect<unknown, E, R>;
+
+  /** Count the statements that must wait before the release. */
+  readonly waiters: number;
+
+  /** Start the competing work. */
+  readonly begin: () => void;
+};
+
+/** Prepare a transaction, start the competing work and release once all of it waits. */
+const holdUntilWaiting = Effect.fn(
+  /** Keep the preparation uncommitted in one transaction of the test. */
+  function* holdTransaction<E, R>({ prepare, waiters, begin }: HeldWork<E, R>) {
     const sql = yield* SqlClient.SqlClient;
 
-    /** Lock the rows before the work starts, so that no removal finishes early. */
-    function* lockAndBegin() {
-      yield* sql`select 1 from tessera_run_sources for update`;
+    /** Prepare before the work starts, so that no part of it finishes early. */
+    function* prepareAndBegin() {
+      yield* prepare;
 
       // The work starts outside this fiber, so that it does not share the transaction.
       yield* Effect.sync(begin);
 
-      yield* waitForWaiters(2);
+      yield* waitForWaiters(waiters);
     }
 
-    yield* sql.withTransaction(Effect.gen(lockAndBegin));
+    yield* sql.withTransaction(Effect.gen(prepareAndBegin));
   },
 );
 
+/** Name an effect that takes one lock for the transaction around it. */
+type OneLock = Effect.Effect<void, SqlError, SqlClient.SqlClient>;
+
+/** Lock the rows of all stored sources. */
+const lockSources: OneLock = Effect.gen(
+  /** Lock them as an update would. */
+  function* lockRows() {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`select 1 from tessera_run_sources for update`;
+  },
+);
+
+/** Lock every stored source, start two removals and release once both wait. */
+function holdSources(begin: () => void) {
+  return holdUntilWaiting({
+    prepare: lockSources,
+    waiters: 2,
+    begin,
+  });
+}
+
 /** Keep every reader of the stored commands waiting until this transaction ends. */
-const lockCommands = Effect.gen(
+const lockCommands: OneLock = Effect.gen(
   /** Take the only table lock that also stops a read. */
   function* lockTable() {
     const sql = yield* SqlClient.SqlClient;
@@ -481,14 +516,18 @@ const lockCommands = Effect.gen(
   },
 );
 
+/** Identify the advisory lock that the trigger of `pauseAfterUpdate` asks for. */
+const updateLock = 1;
+
 /** Let every later update of the sources wait at its end while `lockUpdates` holds the lock. */
 const pauseAfterUpdate = Effect.gen(
-  /** Wait in a trigger of the statement, which also fires if the update matched no row. */
-  function* waitInTrigger() {
+  /** Add a trigger of the statement, which also fires if the update matched no row. */
+  function* installPause() {
     const sql = yield* SqlClient.SqlClient;
 
-    yield* sql`create function pause_after_update() returns trigger language plpgsql as
-      'begin perform pg_advisory_xact_lock(1); return null; end'`;
+    // The body is a string literal, where a bound parameter cannot stand.
+    yield* sql.unsafe(`create function pause_after_update() returns trigger language plpgsql as
+      'begin perform pg_advisory_xact_lock(${updateLock}); return null; end'`);
 
     yield* sql`create trigger pause_after_update after update on tessera_run_sources
       for each statement execute function pause_after_update()`;
@@ -496,42 +535,39 @@ const pauseAfterUpdate = Effect.gen(
 );
 
 /** Keep every update behind `pauseAfterUpdate` waiting until this transaction ends. */
-const lockUpdates = Effect.gen(
+const lockUpdates: OneLock = Effect.gen(
   /** Take the lock that the trigger asks for. */
   function* lockTrigger() {
     const sql = yield* SqlClient.SqlClient;
 
-    yield* sql`select pg_advisory_xact_lock(1)`;
+    yield* sql`select pg_advisory_xact_lock(${updateLock}::bigint)`;
+  },
+);
+
+/** Take a lock, then write a started run, which stays uncommitted with the transaction. */
+const writeStart = Effect.fn(
+  /** Write the execution, its source and the command that names its issue. */
+  function* writeRows(source: RunSource, lock: OneLock) {
+    yield* lock;
+
+    yield* Effect.fn(insertExecution)(source);
+
+    yield* recordRunSource(source);
+
+    yield* Effect.fn(insertCommand)(source, {
+      issue: "widgets-a#7",
+    });
   },
 );
 
 /** Commit a started run only once the work that was begun before the commit waits for this lock. */
-const holdStart = Effect.fn(
-  /** Keep the start uncommitted in one transaction of the test. */
-  function* writeStart(source: RunSource, lock: typeof lockCommands, begin: () => void) {
-    const sql = yield* SqlClient.SqlClient;
-
-    /** Hold the lock while the start is written and the work arrives. */
-    function* writeAndBegin() {
-      yield* lock;
-
-      yield* Effect.fn(insertExecution)(source);
-
-      yield* recordRunSource(source);
-
-      yield* Effect.fn(insertCommand)(source, {
-        issue: "widgets-a#7",
-      });
-
-      // The work starts outside this fiber, so that it does not share the transaction.
-      yield* Effect.sync(begin);
-
-      yield* waitForWaiters(1);
-    }
-
-    yield* sql.withTransaction(Effect.gen(writeAndBegin));
-  },
-);
+function holdStart(source: RunSource, lock: OneLock, begin: () => void) {
+  return holdUntilWaiting({
+    prepare: writeStart(source, lock),
+    waiters: 1,
+    begin,
+  });
+}
 
 /** Require that exactly one of two competing removals succeeded and the other one conflicted. */
 function expectOneRemoval(results: readonly Result.Result<unknown, unknown>[]) {
@@ -1311,7 +1347,7 @@ postgresSuite(
     );
 
     /** Remove the text of the run `a`, whose start commits once the removal waits for this lock. */
-    async function removeDuringStart(lock: typeof lockCommands) {
+    async function removeDuringStart(lock: OneLock) {
       const pending: ReturnType<typeof remove>[] = [];
 
       /** Ask for the removal. */
@@ -1358,7 +1394,10 @@ postgresSuite(
       },
     );
 
-    /** Skip the journal event, because a neighbor may already hold its ID and sequence. */
+    /**
+     * Store the run, the execution and the source of a neighbor. No journal event is written,
+     * because a neighbor may already hold its ID and sequence.
+     */
     async function storeNeighbor(source: RunSource) {
       const { projectId, runId, executionId } = source;
 
