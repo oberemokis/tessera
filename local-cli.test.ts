@@ -1380,21 +1380,23 @@ const verifySourceDigestForm = Effect.gen(
       },
     );
 
-    const args = [...decision("b".repeat(64), "approve"), "--source-digest"];
+    const approvalWithFlag = [...decision("b".repeat(64), "approve"), "--source-digest"];
+
+    const wellFormed = "a".repeat(64);
 
     for (const value of ["", "abc", "A".repeat(64), "a".repeat(65)]) {
-      yield* invoke(ipc, [...args, value], 2, "invalid");
+      yield* invoke(ipc, [...approvalWithFlag, value], 2, "invalid");
     }
 
-    const rejection = [...decision("b".repeat(64), "reject"), "--source-digest", "a".repeat(64)];
+    const rejection = [...decision("b".repeat(64), "reject"), "--source-digest", wellFormed];
 
     yield* invoke(ipc, rejection, 2, "invalid");
 
     expectRequestCount(requests, 0);
 
-    yield* invoke(ipc, [...args, "a".repeat(64)]);
+    yield* invoke(ipc, [...approvalWithFlag, wellFormed]);
 
-    expectSentDigest(requests, "a".repeat(64));
+    expectSentDigest(requests, wellFormed);
   },
 );
 

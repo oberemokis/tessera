@@ -836,23 +836,18 @@ const currentPolicy = Effect.fn(function* (host: GuidedHost, run: Run) {
   } satisfies CurrentPolicy;
 });
 
-/** Require everything the next step may use, and return the policy it must decide with. */
-const admitStep = Effect.fn(function* (host: GuidedHost, run: Run) {
+/** Require the executor of the run and, unless the run is stopping, the tool of its check. */
+const requireExecutorAndTool = Effect.fn(function* (host: GuidedHost, run: Run) {
   const { definition, progress } = run;
 
   yield* Effect.fromResult(recallExecutor(host, definition));
 
-  // Recheck authority before the tool, so a removed tool cannot keep a revocation from being saved.
-  const current = yield* currentPolicy(host, run);
-
   // A stopping run starts no check, so a removed tool must not keep its session from draining.
   if (stopping(progress)) {
-    return current;
+    return;
   }
 
   yield* Effect.fromResult(recallOperation(host, definition));
-
-  return current;
 });
 
 /** Reject any verdict on a workspace other than the one the check started against. */
@@ -1470,8 +1465,8 @@ function recordRefusedHandoff({ ticket, start }: Run, grant: Work["grant"]) {
 
 /**
  * Require the record that the host was asked about, because it can be replaced, emptied or lost
- * while the host answers. One gap stays open: a removal between this look and the prompt has the
- * effect of a removal right after the prompt.
+ * while the host answers. One gap stays open: a removal or replacement between this look and the
+ * prompt has the effect of one right after the prompt.
  */
 const requireSameSource = Effect.fn(function* (run: Run, digest: string) {
   const current = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
@@ -1512,14 +1507,23 @@ const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Wor
     return yield* uncertain;
   }
 
+  // Only after an allow, because a refusal must be recorded even if the record changed meanwhile.
   yield* requireSameSource(run, stored.digest);
 });
 
 /** Name the expected errors of an admission. */
 type AdmissionError = Effect.Error<ReturnType<typeof admitHandoff>>;
 
-/** End a refused step with its own error, or with that of the policy check if it fails too. */
-const endRefusedStep = Effect.fn(function* (
+/** Tell an end that holds an interruption or a defect, also beside an expected error. */
+function isInterruptedOrBroken(cause: Cause.Cause<AdmissionError>) {
+  return Cause.hasInterrupts(cause) || Cause.hasDies(cause);
+}
+
+/**
+ * End a step that failed with an expected error. It keeps this error, unless the policy check fails
+ * too and replaces it.
+ */
+const endFailedStep = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   cause: Cause.Cause<AdmissionError>,
@@ -1541,44 +1545,48 @@ const endStoppedStep = Effect.fn(function* (
   return yield* Effect.failCause(cause);
 });
 
-/** Ask the current policy once after every end that is no success, then end the step. */
+/**
+ * Ask the current policy once after every end of the admission. A success returns the policy that
+ * the check read, and every other end ends the step.
+ */
 const endAdmission = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   exit: Exit.Exit<unknown, AdmissionError>,
 ) {
   if (exit._tag === "Success") {
-    return;
+    return yield* currentPolicy(host, run);
   }
 
   const { cause } = exit;
 
-  const isRefused = Option.isSome(Cause.findErrorOption(cause));
-  if (isRefused) {
-    return yield* endRefusedStep(host, run, cause);
+  if (isInterruptedOrBroken(cause)) {
+    return yield* endStoppedStep(host, run, cause);
   }
 
-  return yield* endStoppedStep(host, run, cause);
+  return yield* endFailedStep(host, run, cause);
 });
 
 /**
- * Admit the handoff, and save a withdrawal of the approval when that does not succeed. An error of
- * the policy check replaces an error of the admission, but no interruption and no defect.
+ * Admit the handoff, then ask the current policy whatever the issue host answered, and return the
+ * policy that the rest of the step decides with. The check saves a withdrawal of the approval. Its
+ * error replaces an error of the admission, but no interruption and no defect.
  */
 const admitHandoffUnderPolicy = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   grant: Work["grant"],
 ) {
-  /** Decide with the policy how the step ends. */
+  /** Ask the policy after the host, then pass it on or end the step. */
   function end(exit: Exit.Exit<unknown, AdmissionError>) {
     return endAdmission(host, run, exit);
   }
 
-  // Without a success the step ends before its own policy check. A withdrawal that nobody saved by
-  // then would be forgotten once the authority returns, and the old approval would count again.
-  // One gap remains: a process that stops while the host is silent can save nothing.
-  yield* Effect.uninterruptibleMask(
+  // A withdrawal that the step does not save is forgotten once the authority returns, and the old
+  // approval counts again. So the check follows every end, and no interruption reaches it.
+  // Two gaps remain, and both save nothing: a process that stops while the host is silent, and a
+  // policy check that fails itself, for example without a database.
+  return yield* Effect.uninterruptibleMask(
     /** Let an interruption reach the admission, but not the policy check after it. */
     function admitThenCheck(restore) {
       const admission = restore(admitHandoff(host, run, grant));
@@ -1607,11 +1615,12 @@ const advanceCurrentTicket = Effect.fn(function* (host: GuidedHost, run: Run, ti
     return yield* uncertain;
   }
 
-  // Ask before the step is admitted, because the issue host can answer slowly.
-  yield* admitHandoffUnderPolicy(host, run, progress.grant);
+  // The policy check runs before executor and tool are recalled, so neither can keep a withdrawal
+  // from being saved. It follows the issue host, because that host can answer slowly.
+  const current = yield* admitHandoffUnderPolicy(host, run, progress.grant);
 
   // Check before allocation: a run without its executor or tool must not gain a worktree.
-  const current = yield* admitStep(host, run);
+  yield* requireExecutorAndTool(host, run);
 
   const next =
     progress._tag === "ready"

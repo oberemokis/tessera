@@ -1924,7 +1924,10 @@ const auditConflict = Effect.fn(function* (
   cause:
     /** The plan advanced past the submitted version. */
     | "conflict"
-    /** The issue changed, its brief has an open item, or the approval names another record. */
+    /**
+     * The issue changed, its brief has an open item, or the approval names another record than the
+     * stored one or a record for a run without an issue.
+     */
     | "source",
 ) {
   const visible = yield* visibleRun(access, input);
@@ -2166,8 +2169,9 @@ const judgeAction = Effect.fn(function* (
   input: IssueAction,
   stored: JudgedSource,
 ) {
-  // Compare before the issue host is asked. The transaction needs no comparison of its own, because
-  // `requireJudgement` proves under the lock that the stored record is still this one.
+  // Compare before the issue host is asked. A mismatch is already certain, so a silent or refusing
+  // host must not replace the conflict with 503 or 403. The transaction needs no comparison of its
+  // own, because `requireJudgement` proves under the lock that the stored record is still this one.
   if (namesOtherRecord(input, stored)) {
     return yield* blockBySource(access, input);
   }

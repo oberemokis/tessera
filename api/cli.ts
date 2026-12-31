@@ -399,7 +399,7 @@ function noRecord() {
   return {};
 }
 
-/** Approve only the captured record that the caller read. */
+/** Build the part of the payload that names the captured record. */
 function requestedRecord(sourceDigest: string) {
   return {
     sourceDigest,

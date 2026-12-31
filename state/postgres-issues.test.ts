@@ -284,10 +284,10 @@ function secondExecution(): RunSource {
 }
 
 /** Name the run `b` whose execution has the ID of the execution of the run `a`. */
-function sameExecutionId(): RunSource {
+function namesakeExecution(): RunSource {
   return {
     ...sourceFor("b", recordNamed("A requirement of the other run")),
-    executionId: "EXEC-a",
+    executionId: sourceFor("a").executionId,
   };
 }
 
@@ -300,11 +300,30 @@ function removalOfSecondExecution(requestId: string) {
 }
 
 /** Build the removal of the run `b` under a request key. */
-function removalOfSameExecutionId(requestId: string) {
+function removalOfNamesake(requestId: string) {
   return removalOf("b", {
-    executionId: "EXEC-a",
+    executionId: sourceFor("a").executionId,
     requestId,
   });
+}
+
+/** Pair the receipt of a repeated removal with the record that it removed. */
+type RepeatedRemoval = {
+  /** Supply the receipt that the repeat returned. */
+  readonly receipt: unknown;
+
+  /** Supply the record as it was captured. */
+  readonly record: SavedIssue;
+};
+
+/** Require that every repeat named the version and the digest of its own record. */
+function expectOwnReceipts(repeats: readonly RepeatedRemoval[]) {
+  for (const { receipt, record } of repeats) {
+    expect(receipt).toMatchObject({
+      contentVersion: record.contentVersion,
+      sourceDigest: sha256(JSON.stringify(record)),
+    });
+  }
 }
 
 /** Name the facts of the start that a removal leaves readable. */
@@ -1253,7 +1272,7 @@ postgresSuite(
 
       await storeNeighbor(secondExecution());
 
-      await storeNeighbor(sameExecutionId());
+      await storeNeighbor(namesakeExecution());
     }
 
     /** Read every column of one execution, the captured text included. */
@@ -1274,7 +1293,7 @@ postgresSuite(
 
         const second = await wholeRow(secondExecution());
 
-        const namesake = await wholeRow(sameExecutionId());
+        const namesake = await wholeRow(namesakeExecution());
 
         await removed(removalOf("a"));
 
@@ -1282,13 +1301,13 @@ postgresSuite(
 
         expectEqual(await wholeRow(secondExecution()), second);
 
-        expectEqual(await wholeRow(sameExecutionId()), namesake);
+        expectEqual(await wholeRow(namesakeExecution()), namesake);
 
         await removed(removalOfSecondExecution("REQUEST-remove-second"));
 
         expectRefusedSource(await load(secondExecution()), "Removed");
 
-        expectEqual(await wholeRow(sameExecutionId()), namesake);
+        expectEqual(await wholeRow(namesakeExecution()), namesake);
       },
     );
 
@@ -1302,19 +1321,19 @@ postgresSuite(
 
         const second = await wholeRow(secondExecution());
 
-        const namesake = await wholeRow(sameExecutionId());
+        const namesake = await wholeRow(namesakeExecution());
 
         expectConflict(await remove(removalOfSecondExecution("REQUEST-remove-a")));
 
-        expectConflict(await remove(removalOfSameExecutionId("REQUEST-remove-a")));
+        expectConflict(await remove(removalOfNamesake("REQUEST-remove-a")));
 
         expectEqual(await wholeRow(secondExecution()), second);
 
-        expectEqual(await wholeRow(sameExecutionId()), namesake);
+        expectEqual(await wholeRow(namesakeExecution()), namesake);
 
         await removed(removalOfSecondExecution("REQUEST-remove-second"));
 
-        await removed(removalOfSameExecutionId("REQUEST-remove-b"));
+        await removed(removalOfNamesake("REQUEST-remove-b"));
       },
     );
 
@@ -1325,25 +1344,34 @@ postgresSuite(
         await storeNeighbors();
 
         const removals = [
-          removalOf("a"),
-          removalOfSecondExecution("REQUEST-remove-second"),
-          removalOfSameExecutionId("REQUEST-remove-b"),
+          {
+            removal: removalOf("a"),
+            record: sourceFor("a").source,
+          },
+          {
+            removal: removalOfSecondExecution("REQUEST-remove-second"),
+            record: secondExecution().source,
+          },
+          {
+            removal: removalOfNamesake("REQUEST-remove-b"),
+            record: namesakeExecution().source,
+          },
         ];
 
-        const sources = [sourceFor("a"), secondExecution(), sameExecutionId()];
-
-        for (const removal of removals) {
+        for (const { removal } of removals) {
           await removed(removal);
         }
 
-        for (const [index, removal] of removals.entries()) {
-          const record = sources[index]?.source;
+        const repeats: RepeatedRemoval[] = [];
 
-          expect(await removed(removal)).toMatchObject({
-            contentVersion: record?.contentVersion,
-            sourceDigest: sha256(JSON.stringify(record)),
+        for (const { removal, record } of removals) {
+          repeats.push({
+            receipt: await removed(removal),
+            record,
           });
         }
+
+        expectOwnReceipts(repeats);
       },
     );
 

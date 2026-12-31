@@ -677,20 +677,20 @@ const verifySourceDigest = Effect.gen(
       actorId: initial.approverId,
     });
 
-    const named = {
+    const approval = {
       ...decision(ticket),
       sourceDigest: "a".repeat(64),
     };
 
     const rejection = {
-      ...named,
+      ...approval,
       action: "reject",
     };
 
     expectDecisionError(yield* approver.call("decide", rejection), "invalid");
 
     // The run has no issue, so the server has no record with this digest.
-    expectDecisionError(yield* approver.call("decide", named), "source");
+    expectDecisionError(yield* approver.call("decide", approval), "source");
 
     expectNoDecisionReceipt(yield* receipts);
   },

@@ -5286,6 +5286,45 @@ function adapterBinding({
     60000,
   );
 
+  test(
+    "end a cancelled run whose tool was removed",
+    /** Stopping starts no check, so a missing tool must not keep the session from ending. */
+    async function cancelWithoutTool() {
+      await fixture(
+        /** Cancel during observation and settle on a host without operations. */
+        async function settleWithoutTool(service) {
+          const { options } = service;
+
+          const controlled = controlledRuntime();
+
+          const digest = digestPair();
+
+          const { base, host } = await boundHost(options, controlled.executor());
+
+          const operated = withOperations(host, digest.entries, "builtin-digest");
+
+          const first = await start(operated, launch(base, 2, runtimeDefault("controlled")));
+
+          const ready = await approve(options, first.ticket);
+
+          const observe = await advanceUntil(operated, ready.ticket, "observe");
+
+          // The bare host has no operations, so the saved tool is gone.
+          const requested = await act(host, observe, "cancel");
+
+          const done = await settle(host, requested.ticket);
+
+          expectGuidedStage(done.progress._tag, "cancelled");
+
+          expectUnchanged(digest.calls["builtin-digest"], []);
+
+          expectEffects(await countEffects(controlled, service), oneDispatch);
+        },
+      );
+    },
+    60000,
+  );
+
   test.each([
     {
       failure: "authorization is refused",

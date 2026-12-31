@@ -262,8 +262,9 @@ Tessera could not read: `/source` and `approve` return 503.
 Before you approve, read `/source` and send its `sourceDigest` with `approve`. The approval
 then counts only for the record that you read. If the stored record has another digest, or the
 run has no issue, the answer is 409 with reason `source`, and the host of the issue is not
-asked. Without the field the approval binds the record that is stored at that moment, and you
-cannot notice that it was replaced after you read it. A `reject` with the field returns 400.
+asked. Without the field the approval binds the record that is stored at that moment, and the
+answer does not tell you that it was replaced after you read it. A `reject` with the field
+returns 400.
 
 An approval records the content version that it accepts and the digest of the stored
 record. If the stored issue is replaced afterwards, even under the same version, it is
@@ -292,12 +293,15 @@ A step stops with `Denied` or `Uncertain`. Each `Denied` handoff leaves an audit
 row with the action `execution.handoff`, the actor who started the run and the
 granted operation, but no text of the issue. A check without an answer leaves none.
 
-A step that hands work to the agent asks for the issue first. If that fails, Tessera
-also asks the current policy, so it saves a withdrawal of the approval that happened
-meanwhile, and an error of the policy replaces the first one. A step that is interrupted
-while the host does not answer, for example by a timeout, saves the withdrawal as well and
-still ends as interrupted. Only a server that stops while the host is silent saves none: if
-the authority returns before the next step, the old approval counts again.
+A step that hands work to the agent asks for the issue first. Tessera then asks the
+current policy, whatever the host answered, and saves a withdrawal of the approval that
+happened meanwhile. An error of the policy replaces an error of the host check. A step that
+is interrupted meanwhile, for example by a timeout, saves the withdrawal as well and still
+ends as interrupted.
+
+Two cases save no withdrawal: the server stops while the host is silent, or the policy check
+itself fails, for example because the database cannot be reached. If the authority returns
+before the next step, the old approval counts again.
 
 After a conflict with reason `source`, read `/source` again:
 
@@ -316,6 +320,10 @@ Known limits:
   because the host adapter owns the prompt.
 - An edit between the check and the commit of an approval passes.
 - One step can still go out right after access ended.
+- A caller who may decide on the run but lost access to the issue can tell by 409 or 403
+  whether a digest is the stored one.
+- A `resume` that waits for a silent host saves no withdrawal of the approval. The run stays
+  paused.
 - The GitLab reader was checked only against a controlled server. Keep its
   route switched off: register no reader for a GitLab installation.
 
@@ -394,11 +402,11 @@ Limits of a removal:
 - Tessera removes a text only on request. There is no period after which it does so.
 - A removal does not stop an agent that already works. It stops the next handoff, so cancel
   the run if it should not go on.
-- A step that asks the host about its issue looks at the record again after the answer. It
-  stops with `Uncertain` if the record was removed or replaced meanwhile. A removal in the
-  short time between this look and the prompt has the effect of a removal right after the
-  prompt: the handoff happens and the next one stops. No text of the issue reaches the agent
-  through this.
+- A step that asks the host about its issue looks at the record again after the host allowed
+  the handoff. It stops with `Uncertain` if the record was removed or replaced meanwhile. If
+  the host refuses, it still stops with `Denied`. A removal or replacement in the short time
+  between this look and the prompt has the effect of one right after the prompt: the handoff
+  happens and the next one stops. No text of the issue reaches the agent through this.
 - A removal does not check whether the caller may read the issue at its host. The two grants
   decide alone, and the receipt shows the version and the digest.
 - The history of the executor, such as an OpenCode session, is out of reach. So are the

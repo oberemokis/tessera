@@ -131,7 +131,7 @@ type RecordChoice = {
 };
 
 /** Let only an approval name a record, because a rejection accepts none. */
-function namesRecordToApprove({ action, sourceDigest }: RecordChoice) {
+function namesRecordOnlyToApprove({ action, sourceDigest }: RecordChoice) {
   return action === "approve" || sourceDigest === undefined;
 }
 
@@ -139,7 +139,7 @@ function namesRecordToApprove({ action, sourceDigest }: RecordChoice) {
  * Refuse a rejection that names a record, because only an approval relies on one. A form that is
  * built from `Decision.fields` has to apply this filter itself.
  */
-export const recordOnlyWithApproval = S.makeFilter(namesRecordToApprove);
+export const recordOnlyWithApproval = S.makeFilter(namesRecordOnlyToApprove);
 
 /**
  * Answer the pending approval for exactly this plan digest and cursor. A rejection that carries a
@@ -1211,8 +1211,9 @@ export const Conflict = S.TaggedStruct("Conflict", {
     "version",
     /**
      * The issue of the run changed after its capture, or its brief has an open item. The same reason
-     * tells that the approval names another record than the stored one, or that the run has no issue.
-     * The approval needs a new review. Nothing was stored, so the request ID can be used again.
+     * tells that the approval names another record than the stored one, or names a record for a run
+     * without an issue. The approval needs a new review. Nothing was stored, so the request ID can
+     * be used again.
      */
     "source",
     /** The listed inputs are too large together. Nothing was stored. */
