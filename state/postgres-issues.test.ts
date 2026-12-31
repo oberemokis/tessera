@@ -1138,6 +1138,20 @@ postgresSuite(
       );
     }
 
+    /** Require that the audit holds one removal that wrote, and no other removal row. */
+    function expectOneWrite(rows: Awaited<ReturnType<typeof removalAudit>>) {
+      const events = rows.map(eventOf);
+
+      expectEqual(events, ["write"]);
+    }
+
+    /** Require one answer to the removal, and that it succeeded. */
+    function expectSingleSuccess(results: readonly Awaited<ReturnType<typeof remove>>[]) {
+      const successes = results.map(Result.isSuccess);
+
+      expectEqual(successes, [true]);
+    }
+
     /** Start removals while their rows are locked, so that they overlap. */
     async function removeAtOnce(removals: readonly Removal[]) {
       const pending: ReturnType<typeof remove>[] = [];
@@ -1286,7 +1300,7 @@ postgresSuite(
 
         expectOneRemoval(results);
 
-        expectEqual((await removalAudit()).map(eventOf), ["write"]);
+        expectOneWrite(await removalAudit());
       },
     );
 
@@ -1342,7 +1356,7 @@ postgresSuite(
 
         expectOneRemoval(results);
 
-        expectEqual((await removalAudit()).map(eventOf), ["write"]);
+        expectOneWrite(await removalAudit());
       },
     );
 
@@ -1366,7 +1380,7 @@ postgresSuite(
       async function removeCommittedText() {
         const results = await removeDuringStart(lockCommands);
 
-        expectEqual(results.map(Result.isSuccess), [true]);
+        expectSingleSuccess(results);
 
         expectEqual(await removalAudit(), [allowedRemovalRow("write")]);
 
@@ -1390,7 +1404,7 @@ postgresSuite(
 
         await removed(removalOf("a"));
 
-        expectEqual((await removalAudit()).map(eventOf), ["write"]);
+        expectOneWrite(await removalAudit());
       },
     );
 

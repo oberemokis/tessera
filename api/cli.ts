@@ -394,7 +394,7 @@ const follow = Command.make(
   ),
 );
 
-/** Leave the key out, because an absent digest must not change the digest of the request. */
+/** Leave the key out, because `Decision` refuses an explicit `undefined`. */
 function noRecord() {
   return {};
 }

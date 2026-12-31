@@ -1594,10 +1594,12 @@ const endAdmission = Effect.fn(function* (host: GuidedHost, run: Run, exit: Admi
 /**
  * Admit the handoff, then ask the current policy whatever the issue host answered, and return the
  * policy that the rest of the step decides with. The check saves a withdrawal of the approval. Its
- * error replaces an error of the admission, but no interruption and no defect.
+ * error replaces an error of the admission, but no interruption and no defect. After an admission
+ * the step also requires the admitted record again and fails with `Uncertain` if it changed.
  *
- * An interruption that arrives during the policy check waits for it. The step can then end with the
- * refusal of the check, or with the earlier error of the admission, beside the interruption.
+ * An interruption that arrives after the admission waits for the policy check and for this look at
+ * the record. The step can then end with the error of either, or with the earlier error of the
+ * admission, beside the interruption.
  */
 const admitHandoffUnderPolicy = Effect.fn(function* (
   host: GuidedHost,
@@ -1612,7 +1614,7 @@ const admitHandoffUnderPolicy = Effect.fn(function* (
   // If a withdrawal is not saved, the old approval counts again once the authority returns. So the
   // check follows every end of the admission, and no interruption reaches it.
   return yield* Effect.uninterruptibleMask(
-    /** Let an interruption reach the admission, but not the policy check after it. */
+    /** Let an interruption reach the admission, but nothing after it. */
     function admitThenCheck(restore) {
       const admission = restore(admitHandoff(host, run, grant));
 

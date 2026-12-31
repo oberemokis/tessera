@@ -157,7 +157,8 @@ export const Decision = S.Struct({
   ]),
   /**
    * Optionally name the captured record that the approver read, by the `sourceDigest` of the
-   * source. Without it, the approval binds the record that is stored when it is given.
+   * source. A digest of another record is answered with the conflict `source`. Without this field,
+   * the approval binds the record that is stored when it is given.
    */
   sourceDigest: S.optionalKey(digest),
 }).check(recordOnlyWithApproval);

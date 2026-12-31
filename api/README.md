@@ -262,9 +262,10 @@ Tessera could not read: `/source` and `approve` return 503.
 Before you approve, read `/source` and send its `sourceDigest` with `approve`. The approval
 then counts only for the record that you read. If the stored record has another digest, or the
 run has no issue, the answer is 409 with reason `source`, and the host of the issue is not
-asked. Without the field the approval binds the record that is stored at that moment, and the
-answer does not tell you that it was replaced after you read it. A `reject` with the field
-returns 400.
+asked. A repeat of an accepted approval that sent the field gets 503, not 409, while its
+record is replaced or lost. Without the field the approval binds the record that is stored at
+that moment, and the answer does not tell you that it was replaced after you read it. A
+`reject` with the field returns 400.
 
 An approval records the content version that it accepts and the digest of the stored
 record. If the stored issue is replaced afterwards, even under the same version, it is
@@ -298,9 +299,9 @@ current policy, whatever the host answered, and saves a withdrawal of the approv
 happened meanwhile. An error of the policy replaces an error of the host check. A step that
 is interrupted while the host is asked, for example by a timeout, saves the withdrawal as
 well and still ends as interrupted. An interruption that arrives during the policy check
-waits for it. The step can then end with a refusal beside the interruption.
+waits for it. The step can then end with `Denied` or `Uncertain` beside the interruption.
 
-Three cases save no withdrawal:
+A step saves no withdrawal in three cases:
 
 - The server stops while the host is silent. If the authority returns before the next step,
   the old approval counts again.
@@ -327,7 +328,7 @@ Known limits:
   because the host adapter owns the prompt.
 - An edit between the check and the commit of an approval passes.
 - One step can still go out right after access ended.
-- A caller who may decide on the run but lost access to the issue can tell whether a digest
+- A caller who may decide on the run but has no access to the issue can tell whether a digest
   is the stored one, because only a wrong one gets 409. A wrong digest and a refused access
   leave an audit row. A 503 leaves none.
 - A `resume` that waits for a silent host saves no withdrawal of the approval. The run stays
@@ -390,10 +391,12 @@ the execution, unless the database fails. Its event names the outcome:
 | `lost` | 503: the run named an issue, but its record is missing. |
 
 A 403 leaves one row with the result `denied` that names neither the run nor the request ID.
-If the grant ended during the commit, the row of the outcome stays beside it. If the database
-fails, the answer is 503 and there is no row. Only a failure during the commit can leave a
-completed removal with its row. A repeat of the same request then returns the first receipt.
-No row holds the reason.
+If the grant ended during the commit, the row of the outcome stays beside it. No row holds the
+reason.
+
+If the database fails, the answer is 503, nothing is removed and there is no row. The exception
+is a commit that went through and lost only its answer. Then the text is removed and its row
+exists, and a repeat of the same request returns the first receipt.
 
 Afterwards the readers and commands answer like this:
 

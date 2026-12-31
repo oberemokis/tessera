@@ -2193,8 +2193,9 @@ function losesApproval({ action }: IssueAction, { reason }: ExaminedRun) {
 }
 
 /**
- * Check the issue of a run before a decision relies on it. A run without one asks nobody, but it
- * refuses an approval that names a record.
+ * Check the issue of a run before a decision relies on it. A run without one asks nobody, but a new
+ * approval that names a record for it gets the conflict `source`. A repeat of an accepted approval
+ * that named a record fails as unavailable if the record and the start are both lost.
  */
 const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
   const stored = yield* Effect.result(loadRunSource(input));
@@ -2231,11 +2232,13 @@ const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAc
     return false;
   }
 
-  // The approval names a record, and this run never had one.
-  if (withoutIssue) {
+  // The new approval names a record, and this run never had one.
+  const namesMissingRecord = withoutIssue && !outcome;
+  if (namesMissingRecord) {
     return yield* blockBySource(access, input);
   }
 
+  // The first approval had a record, so a repeat that finds none fails here as unavailable.
   const record = yield* Effect.fromResult(stored);
 
   return outcome

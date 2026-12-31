@@ -93,7 +93,10 @@ function removedSource() {
   });
 }
 
-/** Report an execution without a stored source: `Damaged` if its start named an issue. */
+/**
+ * Report an execution without a stored source: `Damaged` if its start named an issue, otherwise
+ * `Absent`.
+ */
 export function missingSource(namedIssue: boolean) {
   // A deleted row must not read as "no issue", or the run goes on without a check of its issue.
   return namedIssue ? damagedSource() : absentSource();
