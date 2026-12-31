@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/oberemokis/tessera",
-  "contract_sha256": "e7edf53a05f048ac8994c252e3a07167727fb3074e75461ed4cc182faa74f594",
+  "contract_sha256": "82304443213c7d560c964b5cdc612396bc0662a748cd84baeffe28dadea8b919",
   "source_revision": "00e0522775e8e25f0d38fc683b7e470f3156af85",
   "source_backlog_sha256": "3437e8ae63523e9249c92a1e20ded93e5a1fbca584f11547f0f5b52006a21ffd",
   "authority": "GitHub owns live issue state and working dependencies. The backlog owns intent, acceptance IDs and revision-specific evidence. The source revision identifies the design inputs.",
@@ -1592,6 +1592,25 @@
       "parent_id": null,
       "acceptance_ids": ["E-14:AC-01", "E-14:AC-02", "E-14:AC-03", "E-14:AC-04"],
       "source_depends_on": ["E-10"]
+    },
+    {
+      "id": "E-15",
+      "title": "Correct the small review findings on restricted stages and approved host writes",
+      "area": "E",
+      "scope": "proposal",
+      "depends_on": ["E-13", "G-25"],
+      "number": 108,
+      "url": "https://github.com/oberemokis/tessera/issues/108",
+      "parent_id": null,
+      "acceptance_ids": [
+        "E-15:AC-01",
+        "E-15:AC-02",
+        "E-15:AC-03",
+        "E-15:AC-04",
+        "E-15:AC-05",
+        "E-15:AC-06"
+      ],
+      "source_depends_on": ["E-13", "G-25"]
     },
     {
       "id": "A-12",
