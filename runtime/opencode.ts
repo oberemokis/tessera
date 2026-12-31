@@ -1866,10 +1866,19 @@ function adapter(
 
     yield* enrollTurn(work, "requestCancellation");
 
-    return yield* withholdFailure(store.cancel(target, provesEnd), target, "requestCancellation");
+    // The store asks for the right again, because it can end during the wait for the record.
+    const cancelling = store.cancel(target, {
+      confirmAccess: confirm(target, "requestCancellation"),
+      hasEnded: provesEnd,
+    });
+
+    return yield* withholdFailure(cancelling, target, "requestCancellation");
   });
 
-  /** Save the cancellation of unfinished work and tell whether the attempt carries it now. */
+  /**
+   * Save the cancellation of unfinished work and tell whether this call may confirm it. The answer
+   * is no for work whose end was saved earlier, also if the attempt carries a cancellation.
+   */
   const cancelUnfinished = Effect.fn(function* (work: Work, end: KnownEnd) {
     if (end !== "unfinished") {
       return false;
@@ -1988,13 +1997,13 @@ function adapter(
     yield* confirm(target, "requestCancellation");
 
     // Saved before any stop request, because the reply to one can be lost.
-    const isCancelled = yield* cancelUnfinished(work, end);
+    const mayConfirm = yield* cancelUnfinished(work, end);
 
     const answer = yield* requestStop(work);
 
     // Every end was saved before this request, by this client or by another one. The attempt keeps
     // its result, so no cancellation may be confirmed.
-    if (!isCancelled) {
+    if (!mayConfirm) {
       return yield* uncertain;
     }
 

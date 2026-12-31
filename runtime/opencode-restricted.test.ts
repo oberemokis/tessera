@@ -3639,7 +3639,12 @@ postgresSuite(
     async function saveCancellation() {
       const sql = await database().runPromise(loadSql);
 
-      await database().runPromise(workStore(sql).cancel(target, provesEnd));
+      const saving = workStore(sql).cancel(target, {
+        confirmAccess: Effect.void,
+        hasEnded: provesEnd,
+      });
+
+      await database().runPromise(saving);
     }
 
     /** Leave the attempt as it is. */

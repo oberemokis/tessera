@@ -1,9 +1,10 @@
 import { Clock, Effect, Schema as S } from "effect";
+import { identifier } from "./identifier.ts";
 import {
   type Answer,
   type ChildList,
   type ChildPage,
-  text,
+  type PageCursor,
   walkChildren,
   type WalkSteps,
 } from "./opencode-children.ts";
@@ -17,8 +18,8 @@ export const stopSessionLimit = 1024;
 export const stopLostPageLimit = 3;
 
 /**
- * Bound the time in which one walk sends requests, in milliseconds. The deadline of the whole stop
- * is longer, so that the interrupts of the placed sessions still go out after a slow walk.
+ * Bound the time in which one walk sends requests, in milliseconds. The interrupts of a pass wait
+ * for its walk, so a slow walk must not hold them back for long.
  */
 export const stopWalkTime = 30_000;
 
@@ -28,7 +29,7 @@ export type UncheckedPage = ChildPage<unknown>;
 /** Read one page of a list. The first page has no cursor. */
 export type ReadSessionPage = (
   list: ChildList,
-  cursor: UncheckedPage["next"],
+  cursor: PageCursor,
 ) => Effect.Effect<UncheckedPage, RuntimeFailure>;
 
 /** The sessions that have a place below a session. */
@@ -43,10 +44,10 @@ export type PlacedBelow = {
 /** Describe the only fields that the place of a session depends on. */
 const sessionEntry = S.Struct({
   /** Identify the session. */
-  id: text,
+  id: identifier,
 
   /** Identify the session directly above it. */
-  parentID: text,
+  parentID: identifier,
 });
 
 /** Receive an entry whose relevant fields are checked. */
@@ -142,7 +143,7 @@ function placeEntry(walk: Walk, parent: string, entry: unknown) {
 function sendRequest(
   walk: Walk,
   list: ChildList,
-  cursor: UncheckedPage["next"],
+  cursor: PageCursor,
 ): Effect.Effect<Answer<UncheckedPage>, RuntimeFailure> {
   /** Remember that the service answers at all. */
   function countAnswer(page: UncheckedPage): Answer<UncheckedPage> {
@@ -170,11 +171,7 @@ function sendRequest(
 }
 
 /** Request one page, or end the walk without a request once its time has passed. */
-const requestPage = Effect.fn(function* (
-  walk: Walk,
-  list: ChildList,
-  cursor: UncheckedPage["next"],
-) {
+const requestPage = Effect.fn(function* (walk: Walk, list: ChildList, cursor: PageCursor) {
   const now = yield* Clock.currentTimeMillis;
 
   // Checked only when a page is wanted, so a walk that has asked everything stays complete.
@@ -192,7 +189,7 @@ const requestPage = Effect.fn(function* (
 /** Let a walk note whatever it cannot read or place, and go on with all the rest. */
 function stepsOf(walk: Walk): WalkSteps<unknown> {
   /** Request one page for this walk. */
-  function readPage(list: ChildList, cursor: UncheckedPage["next"]) {
+  function readPage(list: ChildList, cursor: PageCursor) {
     return requestPage(walk, list, cursor);
   }
 

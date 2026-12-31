@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { OpenCode } from "@opencode/client";
-import { Effect, Schema as S } from "effect";
+import { Deferred, Effect, Fiber, Schedule, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import { expect, test } from "vitest";
 import { migrate } from "../state/migrations.ts";
@@ -38,7 +38,7 @@ import {
   textReply,
   toolReply,
 } from "./service-fixture.ts";
-import { inventedSession, shownTree } from "./transport-fixture.ts";
+import { inventedSession, type ListQuery, shownTree } from "./transport-fixture.ts";
 
 const target = S.decodeUnknownSync(Target)({
   projectId: "PROJECT-a",
@@ -1345,7 +1345,7 @@ function holdActivity(): ReplyGate {
 }
 
 /** Let a second client cancel, and act while it still holds its read of unfinished work. */
-async function cancelAcross<A>(scene: Scene, session: string, meanwhile: () => Promise<A>) {
+async function cancelWithStaleRead<A>(scene: Scene, session: string, meanwhile: () => Promise<A>) {
   const gate = holdActivity();
 
   const second = scene.access.connect(gate.send);
@@ -1428,6 +1428,134 @@ function refusingOnly(options: Options, refused: string): Options {
   };
 }
 
+/** Answer as the given options do, but refuse to cancel once that right has ended. */
+function cancellingWhile(
+  options: Options,
+  right: {
+    /** Tell whether the caller may still cancel. */
+    held: boolean;
+  },
+): Options {
+  /** Judge one action at the time of the question. */
+  function allow(...[subject, action]: Parameters<Options["allow"]>) {
+    const hasEnded = action === "requestCancellation" && !right.held;
+
+    return !hasEnded && options.allow(subject, action);
+  }
+
+  return {
+    ...options,
+    allow,
+  };
+}
+
+/** Take the lock of the attempt as a write of the store does. */
+function lockAttempt(sql: SqlClient.SqlClient) {
+  const key = JSON.stringify([
+    "tessera_work",
+    target.projectId,
+    target.runId,
+    target.executionId,
+    target.attemptId,
+  ]);
+
+  return sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
+}
+
+/** The writes of this database that wait for a lock of an attempt. */
+type LockQueue = {
+  /** Count them. */
+  readonly waiting: number;
+};
+
+/** Wait until exactly this many writes queue for the lock of an attempt. */
+function queuedWriters(writers: number) {
+  return Effect.gen(
+    /** Poll the locks of this database for a bounded time. */
+    function* pollQueue() {
+      const sql = yield* SqlClient.SqlClient;
+
+      /** Tell whether the queue has not reached its length yet. */
+      function isShort([queue]: readonly LockQueue[]) {
+        return queue?.waiting !== writers;
+      }
+
+      const [queue] = yield* sql<LockQueue>`select count(*)::int as waiting from pg_locks
+        where locktype='advisory' and not granted
+        and database=(select oid from pg_database where datname=current_database())`.pipe(
+        Effect.repeat({
+          while: isShort,
+          schedule: Schedule.spaced(50),
+          times: 200,
+        }),
+      );
+
+      expectReported(queue?.waiting, writers);
+    },
+  );
+}
+
+/**
+ * Start a call that writes twice to the attempt, and act while its second write waits. A second
+ * holder queues behind the first write, so it has the lock again before the second one.
+ */
+function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => void) {
+  return Effect.gen(
+    /** Hold the lock twice, with the first write of the call in between. */
+    function* stepThroughWrites() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const queueAgain = yield* Deferred.make<void>();
+
+      const holdingAgain = Effect.gen(
+        /** Act once the second write of the call waits. */
+        function* holdSecondWrite() {
+          yield* lockAttempt(sql);
+
+          yield* queuedWriters(1);
+
+          act();
+        },
+      );
+
+      const second = yield* Deferred.await(queueAgain).pipe(
+        Effect.andThen(sql.withTransaction(holdingAgain)),
+        Effect.forkChild,
+      );
+
+      const holding = Effect.gen(
+        /** Start the call, and queue the second holder behind its first write. */
+        function* holdFirstWrite() {
+          yield* lockAttempt(sql);
+
+          const answering = call();
+
+          yield* queuedWriters(1);
+
+          yield* Deferred.succeed(queueAgain, undefined);
+
+          yield* queuedWriters(2);
+
+          return {
+            answering,
+          };
+        },
+      );
+
+      const { answering } = yield* sql.withTransaction(holding);
+
+      yield* Fiber.join(second);
+
+      /** Receive the answer of the call. */
+      function receive() {
+        return answering;
+      }
+
+      return yield* Effect.promise(receive);
+    },
+  );
+}
+
 /** Let another client create a session without a prompt, below another one if it names one. */
 async function createStray(
   { access, directory, view }: Scene,
@@ -1468,13 +1596,22 @@ async function workAsStranger(scene: Scene, session: string) {
   await eventually(scene.view.activeSessions, isAtWork);
 }
 
-/** Cancel the work and wait until every end is saved. */
-async function cancelledState(scene: Scene, session: string) {
-  expectReported(await scene.run(cancellation(session)), "requested");
+/** The stop was requested, and the work ended as cancelled. */
+function expectConfirmedCancellation(answer: unknown, final: unknown) {
+  expectReported(answer, "requested");
 
-  expectReported(await finalState(scene, session), {
+  expectReported(final, {
     state: "cancelled",
   });
+}
+
+/** Cancel the work and wait until every end is saved. */
+async function saveCancelledEnd(scene: Scene, session: string) {
+  const answer = await scene.run(cancellation(session));
+
+  const final = await finalState(scene, session);
+
+  expectConfirmedCancellation(answer, final);
 }
 
 /** Let another client create a session below the attempt and prompt it once. */
@@ -1546,6 +1683,23 @@ async function startStrayCommand(scene: Scene, session: string, reply: HeldReply
   return startedPid(scene);
 }
 
+/** Let the child and then the parent end their work, and save every end with one observation. */
+async function completeWorkWithChild(scene: Scene, childReply: HeldReply) {
+  const session = await startWork(scene);
+
+  await requested(childReply);
+
+  await rested(scene, session);
+
+  childReply.send(childUsage);
+
+  await rested(scene, session, 2);
+
+  await completedState(scene, session);
+
+  return session;
+}
+
 /** Require the result of the attempt, no mark and one cancelled job after the process ended. */
 function expectKeptResult(observed: unknown) {
   expectReported(observed, {
@@ -1556,8 +1710,8 @@ function expectKeptResult(observed: unknown) {
   });
 }
 
-/** Leave a prompted session as it is, because it waits for its own command. */
-function keepWaiting() {
+/** Take no further step: the sessions stay as they are, whatever they are doing. */
+function leaveAsIs() {
   return Promise.resolve();
 }
 
@@ -1587,13 +1741,13 @@ const laterWork: readonly LaterWork[] = [
   {
     title: "confirm no second cancellation of a cancelled turn although later work was stopped",
     parent: [backgroundCommand(`${untilReleased}; exit 0`)],
-    settle: cancelledState,
+    settle: saveCancelledEnd,
     answer: "UnknownOutcome",
   },
   {
     title: "confirm a cancellation of a turn without a saved end when later work was stopped",
     parent: [],
-    settle: keepWaiting,
+    settle: leaveAsIs,
     answer: "requested",
   },
 ];
@@ -1617,7 +1771,7 @@ const foregroundWaits: readonly ForegroundWait[] = [
     script: {
       parent: [foregroundCommand(stubbornCommand)],
     },
-    settle: keepWaiting,
+    settle: leaveAsIs,
   },
   {
     title: "report an interrupted command of a child as cancelled only after its process ends",
@@ -2224,23 +2378,20 @@ type InventedTree = {
   /** Write the entries listed below the prompted session. Each works, whatever its parent. */
   readonly children: readonly ChildEntry[];
 
-  /** Write an extra entry that never works. It is listed first. */
-  readonly strange?: unknown;
+  /** Write an extra entry without an ID, which never works. It is listed first. */
+  readonly idleEntry?: unknown;
 };
 
-/** Ask for one page of a list of children, as the shared fake asks a case. */
-type ShownQuery = Parameters<Parameters<typeof shownTree>[1]["answerList"]>[0];
-
 /** Connect an adapter that sees these entries below a session, and record every interrupt. */
-function inventedSessions(
+function connectShownChildren(
   { access }: Scene,
   session: string,
-  { standIn, children, strange }: InventedTree,
+  { standIn, children, idleEntry }: InventedTree,
 ) {
-  const entries = strange === undefined ? children : [strange, ...children];
+  const entries = idleEntry === undefined ? children : [idleEntry, ...children];
 
   /** Answer one page of a list. Only the present list of the session has entries. */
-  function answerList({ parentID, archived, cursor }: ShownQuery) {
+  function answerList({ parentID, archived, cursor }: ListQuery) {
     const isOtherList = parentID !== session || archived;
 
     if (isOtherList) {
@@ -2286,7 +2437,7 @@ function targetsBelow(session: string, interrupted: readonly string[]) {
 
 /** Cancel below a list that does not prove all sessions, and read what the stop did. */
 async function stopBelowIncompleteList(scene: Scene, session: string, tree: InventedTree) {
-  const { options, interrupted } = inventedSessions(scene, session, tree);
+  const { options, interrupted } = connectShownChildren(scene, session, tree);
 
   const answer = await scene.runWith(options, stopAnswer(session));
 
@@ -2355,7 +2506,7 @@ async function stopShownTree(scene: Scene, { count, suffix }: StoppedTree) {
 
   const children = inventedChildren(count, session, `${scene.directory}${suffix}`);
 
-  const { options, interrupted } = inventedSessions(scene, session, {
+  const { options, interrupted } = connectShownChildren(scene, session, {
     standIn: await createStray(scene, {}),
     children,
   });
@@ -2941,6 +3092,56 @@ postgresSuite(
     }
 
     test(
+      "save no cancellation when it stops a turn of a child that began after the end",
+      /** No call explains the later turn, so the attempt no longer counts as completed either. */
+      async function stopPlainLaterTurn() {
+        const childReply = heldReply();
+
+        const laterReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+            stray: [laterReply],
+          },
+          /** Save every end, let another client prompt the child and cancel its turn. */
+          async function playPlainLaterTurn(scene) {
+            const session = await completeWorkWithChild(scene, childReply);
+
+            const child = await onlyChild(scene, session);
+
+            await promptAsStranger(scene, child);
+
+            await requested(laterReply);
+
+            const answer = await scene.run(stopAnswer(session));
+
+            await rested(scene, child, 2);
+
+            const { state } = await scene.run(observation(session));
+
+            expectSent(scene.access.count("interrupt session"));
+
+            expectReported(
+              {
+                answer,
+                marked: await database().runPromise(markedUnits()),
+                state,
+              },
+              {
+                answer: "UnknownOutcome",
+                marked: [],
+                state: "unknown",
+              },
+            );
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
       "keep a completed turn when access ends during its cancellation",
       /** A refusal saves nothing and sends nothing, also after the end was proven. */
       async function refuseProvenEnd() {
@@ -3000,7 +3201,7 @@ postgresSuite(
               second,
               seen: completed,
               answer,
-            } = await cancelAcross(scene, session, endAndSave);
+            } = await cancelWithStaleRead(scene, session, endAndSave);
 
             expectReported(answer, "UnknownOutcome");
 
@@ -3039,7 +3240,7 @@ postgresSuite(
               await workAsStranger(scene, session);
             }
 
-            const { answer } = await cancelAcross(scene, session, saveAndGoOn);
+            const { answer } = await cancelWithStaleRead(scene, session, saveAndGoOn);
 
             expectReported(answer, "UnknownOutcome");
 
@@ -3066,7 +3267,7 @@ postgresSuite(
 
             await requested(reply);
 
-            const { second, answer } = await cancelAcross(scene, session, keepWaiting);
+            const { second, answer } = await cancelWithStaleRead(scene, session, leaveAsIs);
 
             expectReported(answer, "requested");
 
@@ -3172,6 +3373,59 @@ postgresSuite(
         60000,
       );
     }
+
+    test(
+      "save and send nothing when the right to cancel ends while the cancellation waits",
+      /** The right is judged again under the lock of the attempt, which another writer held. */
+      async function endRightUnderLock() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Withdraw the right while the write that would mark the attempt waits. */
+          async function playEndedRight(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            const right = {
+              held: true,
+            };
+
+            // Without a history nothing is observed, so only the turn and the mark are written.
+            const failing = scene.access.connect(replaceReply(fetch, "read history", {}));
+
+            const limited = cancellingWhile(failing, right);
+
+            /** Send the cancellation under the right that can end. */
+            function cancel() {
+              return scene.runWith(limited, stopAnswer(session));
+            }
+
+            /** End the right to cancel and nothing else. */
+            function endRight() {
+              right.held = false;
+            }
+
+            const answer = await database().runPromise(actBeforeSecondWrite(cancel, endRight));
+
+            expectReported(
+              {
+                answer,
+                marked: await database().runPromise(markedUnits()),
+                interrupts: scene.access.count("interrupt session"),
+              },
+              {
+                answer: "Denied",
+                marked: [],
+                interrupts: 0,
+              },
+            );
+          },
+        );
+      },
+      60000,
+    );
 
     test(
       "follow the command of a session of another client and keep the attempt blocked",
@@ -3480,7 +3734,11 @@ postgresSuite(
 
             expectReported(scene.access.count("interrupt session"), 0);
 
-            await cancelledState(scene, session);
+            const answer = await scene.run(cancellation(session));
+
+            const final = await finalState(scene, session);
+
+            expectConfirmedCancellation(answer, final);
           },
         );
       },
@@ -3999,17 +4257,7 @@ postgresSuite(
           },
           /** Save every end, then let another client start a session below the attempt. */
           async function playLateStray(scene) {
-            const session = await startWork(scene);
-
-            await requested(childReply);
-
-            await rested(scene, session);
-
-            childReply.send(childUsage);
-
-            await rested(scene, session, 2);
-
-            await completedState(scene, session);
+            const session = await completeWorkWithChild(scene, childReply);
 
             const stray = await startStray(scene, session);
 
@@ -4036,7 +4284,7 @@ postgresSuite(
     );
 
     /** Follow the work to its end and read what the later command has changed. */
-    async function keptResult(scene: Scene, session: string, pid: number) {
+    async function readAfterLaterCommand(scene: Scene, session: string, pid: number) {
       const { state } = await finalState(scene, session);
 
       return {
@@ -4075,7 +4323,7 @@ postgresSuite(
 
               expectReported(await scene.runWith(second, stopAnswer(session)), "UnknownOutcome");
 
-              expectKeptResult(await keptResult(scene, session, pid));
+              expectKeptResult(await readAfterLaterCommand(scene, session, pid));
             } finally {
               // A failed test must not leave the command behind.
               releaseCommands(scene);
@@ -4103,21 +4351,11 @@ postgresSuite(
           /** Save every end of work with a child, then start the other command. */
           async function playLaterCommandAtLimit(scene) {
             try {
-              const session = await startWork(scene);
-
-              await requested(childReply);
-
-              await rested(scene, session);
-
-              childReply.send(childUsage);
-
-              await rested(scene, session, 2);
-
-              await completedState(scene, session);
+              const session = await completeWorkWithChild(scene, childReply);
 
               const pid = await startStrayCommand(scene, session, strayReply);
 
-              expectKeptResult(await keptResult(scene, session, pid));
+              expectKeptResult(await readAfterLaterCommand(scene, session, pid));
 
               expectSent(scene.access.count("interrupt session"));
             } finally {
@@ -4518,7 +4756,7 @@ postgresSuite(
             const stopped = await stopBelowIncompleteList(scene, session, {
               standIn: await createStray(scene, {}),
               children: inventedChildren(1, session, scene.directory),
-              strange: {
+              idleEntry: {
                 parentID: session,
               },
             });

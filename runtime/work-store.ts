@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { Effect, Result, Schema as S } from "effect";
+import { Data, Effect, Result, Schema as S } from "effect";
 import type { SqlClient, Statement } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { ExecutionKey } from "./adapters.ts";
@@ -36,6 +36,15 @@ export type SavedWork = {
   readonly native: ReadonlyMap<string, NativeIdentity>;
 };
 
+/** What the caller of a cancellation decides while the lock of the attempt is held. */
+export type CancellationRules = {
+  /** Confirm that the caller may still cancel, because the right can end during the wait. */
+  readonly confirmAccess: Effect.Effect<void, RuntimeFailure>;
+
+  /** Judge from everything that is saved about the attempt whether it has ended already. */
+  readonly hasEnded: (saved: SavedWork) => boolean;
+};
+
 /** Keep the native work of stage attempts. Each write commits before its caller goes on. */
 export type WorkStore = {
   /**
@@ -67,16 +76,19 @@ export type WorkStore = {
   >;
 
   /**
-   * Record that the attempt is to be cancelled. This is never undone. The caller judges with
-   * `hasEnded` whether the attempt has ended already. The judgement runs under the lock of the
-   * attempt and sees everything that is saved about it at that moment, in the form of `read`. The
-   * write follows under the same lock, so no other client can save an end between the two. An
-   * attempt that is cancelled already is not judged again. An attempt without a unit fails, unless
-   * the judgement says that it has ended.
+   * Record that the attempt is to be cancelled. This is never undone. Both rules of the caller run
+   * under the lock of the attempt. `confirmAccess` runs first, directly after the lock is held. If
+   * it fails, nothing is read or written, and its failure reaches the caller unchanged. Every other
+   * failure is an unknown outcome.
+   *
+   * `hasEnded` then sees everything that is saved about the attempt at that moment, in the form of
+   * `read`. The write follows under the same lock, so no other client can save an end between the
+   * two. An attempt that is cancelled already is not judged again. An attempt without a unit fails,
+   * unless the judgement says that it has ended.
    */
   readonly cancel: (
     target: Target,
-    hasEnded: (saved: SavedWork) => boolean,
+    rules: CancellationRules,
   ) => Effect.Effect<
     /** The cancellation is saved, by this call or by an earlier one. */
     | "cancelled"
@@ -364,8 +376,13 @@ function recordOf(units: readonly SavedUnit[]): WorkRecord {
   };
 }
 
-/** The ID of one attempt beside its units, which are in the order of their enrollment. */
-type AttemptUnits = readonly [attemptId: Target["attemptId"], units: readonly SavedUnit[]];
+/** One attempt beside its units, as grouping pairs them. */
+type AttemptUnits = readonly [
+  /** Identify the attempt. */
+  attemptId: Target["attemptId"],
+  /** List its units in the order of their enrollment. */
+  units: readonly SavedUnit[],
+];
 
 /** Describe everything that is saved about one attempt. */
 function describeAttempt([attemptId, units]: AttemptUnits): SavedWork {
@@ -456,6 +473,24 @@ function workStatements(sql: SqlClient.SqlClient) {
   };
 }
 
+/** Carry the failure of an access check past the rule that hides why a write failed. */
+class AccessRefused extends Data.TaggedError("AccessRefused")<{
+  /** Supply the failure that the caller receives. */
+  readonly failure: RuntimeFailure;
+}> {}
+
+/** Mark a failure as the answer of an access check. */
+function refuseAccess(failure: RuntimeFailure) {
+  return new AccessRefused({
+    failure,
+  });
+}
+
+/** Hand on why access was refused. Any other failure leaves the outcome of the write unknown. */
+function failureOfWrite(failure: unknown): RuntimeFailure {
+  return failure instanceof AccessRefused ? failure.failure : unknownOperationOutcome();
+}
+
 /** Require that a statement changed a row. Otherwise nothing proves that the write counts. */
 const requireChange = Effect.fn(function* (statement: Effect.Effect<readonly unknown[], SqlError>) {
   const rows = yield* statement;
@@ -476,7 +511,10 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
     return yield* decodeSavedUnits(arrangeRows(rows));
   });
 
-  /** Commit one write under the lock of its attempt. Every failure leaves its outcome unknown. */
+  /**
+   * Commit one write under the lock of its attempt. A refused access keeps its own failure. Every
+   * other failure leaves the outcome unknown.
+   */
   function commitWrite<Answer, Failure>(
     target: Target,
     write: Effect.Effect<Answer, Failure>,
@@ -484,7 +522,7 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
     const locked = Effect.andThen(statements.lock(target), write);
 
     return Effect.andThen(ensureCommitted(sql), sql.withTransaction(locked)).pipe(
-      Effect.mapError(unknownOperationOutcome),
+      Effect.mapError(failureOfWrite),
     );
   }
 
@@ -533,8 +571,11 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
   /** Mark the units of an attempt, unless it is cancelled already or the caller sees its end. */
   const cancelLocked = Effect.fn(function* (
     target: Target,
-    hasEnded: (saved: SavedWork) => boolean,
+    { confirmAccess, hasEnded }: CancellationRules,
   ) {
+    // The wait for the lock has no bound, so an earlier answer about the right can be outdated.
+    yield* confirmAccess.pipe(Effect.mapError(refuseAccess));
+
     const units = yield* load(statements.ofAttempt(target));
 
     const saved = describeAttempt([target.attemptId, units]);
@@ -565,11 +606,11 @@ export function workStore(sql: SqlClient.SqlClient): WorkStore {
   }
 
   /**
-   * Commit the cancellation of an attempt, unless every end is saved. It fails without a unit that
-   * could carry the mark.
+   * Commit the cancellation of an attempt, unless the caller's judgement says that the attempt has
+   * ended. It fails without a unit that could carry the mark.
    */
-  function cancel(target: Target, hasEnded: (saved: SavedWork) => boolean) {
-    return commitWrite(target, cancelLocked(target, hasEnded));
+  function cancel(target: Target, rules: CancellationRules) {
+    return commitWrite(target, cancelLocked(target, rules));
   }
 
   /** Read with one statement and no transaction, so that a caller can read inside its own. */

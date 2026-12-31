@@ -1,11 +1,8 @@
-import { Effect, Schema as S } from "effect";
+import { Effect } from "effect";
 import type { RuntimeFailure } from "./runtime.ts";
 
 /** Bound the pages of both lists of one session, because a service could always name a next one. */
 export const childPageLimit = 64;
-
-/** Require text with at least one character other than whitespace. */
-export const text = S.String.check(S.isPattern(/\S/u));
 
 /** Choose one of the two lists that together hold every child of a session. */
 export type ChildList = {
@@ -31,13 +28,20 @@ export function archivedChildren(parentID: string): ChildList {
   };
 }
 
+/** Where a list of children goes on. */
+export type PageCursor =
+  /** Name the next page as the service names it. */
+  | string
+  /** Name nothing. A request then asks for the first page, and after a page the list ends. */
+  | undefined;
+
 /** One page of a list of children. */
 export type ChildPage<Entry> = {
   /** Hold the entries in their order. */
   readonly entries: readonly Entry[];
 
   /** Name the next page, or nothing at the end of the list. */
-  readonly next: string | undefined;
+  readonly next: PageCursor;
 };
 
 /** The answer to a request, or the fact that there is none. */
@@ -52,7 +56,7 @@ export type WalkSteps<Entry> = {
   /** Read one page of a list. The first page has no cursor. A lost page ends its list. */
   readonly readPage: (
     list: ChildList,
-    cursor: ChildPage<Entry>["next"],
+    cursor: PageCursor,
   ) => Effect.Effect<Answer<ChildPage<Entry>>, RuntimeFailure>;
 
   /** Judge the entries of one page and add the accepted sessions to `found`. */
@@ -76,6 +80,7 @@ export type WalkSteps<Entry> = {
  * list of a session comes before its archived one, and the two share one page limit.
  * @param root The session at which the walk begins.
  * @param steps Reads the pages, judges their entries and decides what a gap means.
+ * @returns Nothing, because `steps.found` holds the sessions. It fails only if a step fails.
  */
 export function walkChildren<Entry>(
   root: string,
@@ -90,7 +95,7 @@ export function walkChildren<Entry>(
 
   /** Read the pages of one list and return how many its session has left. */
   const readList = Effect.fn(function* (list: ChildList, pages: number) {
-    let cursor: ChildPage<Entry>["next"];
+    let cursor: PageCursor;
 
     for (let left = pages; left > 0; left -= 1) {
       const page: Answer<ChildPage<Entry>> = yield* readPage(list, cursor);

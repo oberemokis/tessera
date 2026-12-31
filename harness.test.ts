@@ -76,6 +76,7 @@ import { awaitingSessionOutcome, fixture, type Scenario } from "./runtime/servic
 import {
   interceptedOptions,
   inventedSession,
+  type ListQuery,
   listsMessages,
   listsSessions,
   readsSession,
@@ -2152,9 +2153,6 @@ function listedChild(id: string, parentID: string, directory: string) {
   };
 }
 
-/** Ask for one page of a list of children, as the shared fake asks a case. */
-type ChildQuery = Parameters<Parameters<typeof shownTree>[1]["answerList"]>[0];
-
 /**
  * Replace the lists of children of some sessions. The archived part of each one is empty.
  * @param lists - Children of each session whose list the case replaces.
@@ -2162,7 +2160,7 @@ type ChildQuery = Parameters<Parameters<typeof shownTree>[1]["answerList"]>[0];
  */
 function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof listedChild>[]>) {
   /** Answer one page of a replaced list. */
-  function answerList({ parentID, archived }: ChildQuery) {
+  function answerList({ parentID, archived }: ListQuery) {
     const children = lists.get(parentID);
 
     if (!children) {
@@ -2178,6 +2176,42 @@ function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof lis
   }
 
   return answerList;
+}
+
+/** Show a working child of the session in another directory, so that its work cannot be read. */
+function showChildElsewhere(options: Options, session: string) {
+  const childSession = inventedSession(1);
+
+  const elsewhere = `${options.directory}/elsewhere`;
+
+  const tree = shownTree(options, {
+    standIn: session,
+    answerList: replacedLists(
+      new Map([
+        [session, [listedChild(childSession, session, elsewhere)]],
+        [childSession, []],
+      ]),
+    ),
+    working: [childSession],
+  });
+
+  return {
+    childSession,
+    tree,
+  };
+}
+
+/** Answer as the options do, but grant no right to request a cancellation. */
+function withoutCancellationRight(options: Options): Options {
+  /** Judge every other action as the options do. */
+  function allow(...[subject, action]: Parameters<Options["allow"]>) {
+    return action !== "requestCancellation" && options.allow(subject, action);
+  }
+
+  return {
+    ...options,
+    allow,
+  };
 }
 
 /** Require one interrupt for each of these sessions and none for any other. */
@@ -2309,16 +2343,21 @@ async function loseInterrupt(
   };
 }
 
-/** The client learned nothing about its interrupt, and the cancellation is under way. */
-function expectInterruptLost(observed: Awaited<ReturnType<typeof loseInterrupt>>, reason: string) {
-  expectStepEnds(observed.outcomes, [failedFor(reason)]);
-
-  expectHarnessState(observed.pending, {
+/** A step saved the interruption as under way before it asked the runtime for it. */
+function expectInterruptionUnderWay(observed: Snapshot) {
+  expectHarnessState(observed, {
     status: "stopping",
     pending: {
       _tag: "cancelling",
     },
   });
+}
+
+/** The client learned nothing about its interrupt, and the cancellation is under way. */
+function expectInterruptLost(observed: Awaited<ReturnType<typeof loseInterrupt>>, reason: string) {
+  expectStepEnds(observed.outcomes, [failedFor(reason)]);
+
+  expectInterruptionUnderWay(observed.pending);
 }
 
 /**
@@ -2745,6 +2784,52 @@ function unknownStateInterrupts(context: HarnessContext) {
   );
 
   test(
+    "send nothing for a caller without the right to cancel while the state is unknown",
+
+    /** The refused step leaves the interruption under way, and a new request sends it. */
+    async function refuseUnknownCancellation() {
+      await fixture(
+        /** Step without the right to cancel, then request and step again with every right. */
+        async function stepWithoutCancellationRight(service) {
+          const full = client(service.options);
+
+          const { host, interrupts } = countingClient(withoutCancellationRight(service.options));
+
+          await start(plan(route), full);
+
+          const { active, handle, observed } = await reachUnknownAgent(full, service);
+
+          expectRuntimeState(observed, "unknown");
+
+          const requested = await cancel(active.ticket, full);
+
+          await expectHarnessRejection(step(requested, host), {
+            reason: "Denied",
+          });
+
+          const refused = await read(full);
+
+          expectInterruptionUnderWay(refused);
+
+          expectInterruptCount(interrupts(), 0);
+
+          expectCancelledAttempts(
+            await database().runPromise(cancelledAttempts(handle.target)),
+            [],
+          );
+
+          const repeated = await cancel(refused.ticket, full);
+
+          const passed = await passInterruptionOn(context, repeated, full, handle.target);
+
+          expectPassedOn(passed, [handle.target.attemptId]);
+        },
+      );
+    },
+    120000,
+  );
+
+  test(
     "send no second interruption while a cancellation is under way",
 
     /** A lost reply leaves the cancellation under way, also while the state is unknown. */
@@ -2800,6 +2885,19 @@ function unknownStateInterrupts(context: HarnessContext) {
     });
   }
 
+  /** Write the call of the tool that starts one child in the background. */
+  function backgroundChildCall() {
+    return {
+      name: "subagent",
+      arguments: JSON.stringify({
+        agent: "general",
+        description: "first",
+        prompt: "work",
+        background: true,
+      }),
+    };
+  }
+
   /** Start one child in the background with the first reply and finish every later turn. */
   function oneBackgroundChild(): Scenario {
     let asked = 0;
@@ -2808,17 +2906,7 @@ function unknownStateInterrupts(context: HarnessContext) {
     function respond() {
       asked += 1;
 
-      return asked === 1
-        ? {
-            name: "subagent",
-            arguments: JSON.stringify({
-              agent: "general",
-              description: "first",
-              prompt: "work",
-              background: true,
-            }),
-          }
-        : undefined;
+      return asked === 1 ? backgroundChildCall() : undefined;
     }
 
     return {
@@ -2945,7 +3033,9 @@ function unknownStateInterrupts(context: HarnessContext) {
 
   /**
    * Reach an agent whose child has answered, without a reconciliation. Such a read would save the
-   * ends of the tree, and a saved end wins over a later cancellation.
+   * ends of the tree, and a saved end wins over a later cancellation. Leaving the read out does not
+   * weaken a case: some cases add a nested call only after the answer, while a service shows such a
+   * call before the child rests, and then no observation proves the end of that child.
    * @param options - Service connection for this run.
    * @returns The last observation, the name of the attempt, its child and the options of the run.
    */
@@ -3058,6 +3148,9 @@ function unknownStateInterrupts(context: HarnessContext) {
 
           const grandchild = inventedSession(1);
 
+          // The listed grandchild lies two levels down and so breaks the depth limit, which
+          // `judgeChildren` checks first. The fake keeps both children working whatever is sent,
+          // so each further pass of the stop interrupts again. Only the set of sessions counts.
           const tree = shownTree(boundedOptions, {
             standIn: childSession,
             answerList: replacedLists(
@@ -3094,12 +3187,7 @@ function unknownStateInterrupts(context: HarnessContext) {
             reason: "UnknownOutcome",
           });
 
-          expectHarnessState(await read(nestedHost), {
-            status: "stopping",
-            pending: {
-              _tag: "cancelling",
-            },
-          });
+          expectInterruptionUnderWay(await read(nestedHost));
 
           expectNoFurtherInterrupt(tree.interrupted, sentByLimits);
         },
@@ -3139,20 +3227,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
             "running",
           );
 
-          const childSession = inventedSession(1);
-
-          const elsewhere = `${service.options.directory}/elsewhere`;
-
-          const tree = shownTree(service.options, {
-            standIn: handle.session,
-            answerList: replacedLists(
-              new Map([
-                [handle.session, [listedChild(childSession, handle.session, elsewhere)]],
-                [childSession, []],
-              ]),
-            ),
-            working: [childSession],
-          });
+          const { childSession, tree } = showChildElsewhere(service.options, handle.session);
 
           const treeHost = client(tree.options);
 
@@ -3182,13 +3257,58 @@ function unreadableWorkInterrupts(context: HarnessContext) {
     120000,
   );
 
+  test(
+    "send nothing for a caller without the right to cancel while the work cannot be read",
+
+    /** The unreadable work does not turn the missing right into an unknown outcome. */
+    async function refuseUnreadableCancellation() {
+      await fixture(
+        /** Request the cancellation with every right, then step without the one to cancel. */
+        async function stepWithoutCancellationRight(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(context, host, service);
+
+          const { tree } = showChildElsewhere(service.options, handle.session);
+
+          const limited = client(withoutCancellationRight(tree.options));
+
+          await expectRuntimeRejection(
+            database().runPromise(reconciledState(tree.options, handle)),
+            {
+              reason: "UnknownOutcome",
+            },
+          );
+
+          const requested = await cancel(active.ticket, host);
+
+          await expectHarnessRejection(step(requested, limited), {
+            reason: "Denied",
+          });
+
+          expectInterruptionUnderWay(await read(host));
+
+          expectInterrupted(tree.interrupted, []);
+
+          expectCancelledAttempts(
+            await database().runPromise(cancelledAttempts(handle.target)),
+            [],
+          );
+        },
+      );
+    },
+    120000,
+  );
+
   /**
    * Step a client whose reads fail, then send the same interruption through one that works.
    * @param requested - Ticket of the pending interruption.
    * @param blocked - Client whose reads fail.
    * @param options - Service connection that works.
    * @param target - Attempt that the interruption is for.
-   * @returns What the refused step left behind and what the working client did next.
+   * @returns What the failed step left behind and what the working client did next.
    */
   async function keepPendingUntilReadable(
     requested: HarnessTicket,
@@ -3198,7 +3318,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
   ) {
     const before = await read();
 
-    const refused = await Promise.allSettled([step(requested, blocked)]);
+    const failed = await Promise.allSettled([step(requested, blocked)]);
 
     const after = await read();
 
@@ -3210,7 +3330,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
     return {
       before,
-      refused,
+      failed,
       after,
       cancelled,
       passed,
@@ -3218,13 +3338,13 @@ function unreadableWorkInterrupts(context: HarnessContext) {
     };
   }
 
-  /** The refused step failed as described, kept the interruption pending and saved as much. */
+  /** The step failed as described, kept the interruption pending and saved as much. */
   function expectStillPending(
     observed: Awaited<ReturnType<typeof keepPendingUntilReadable>>,
     reason: string,
     cancelled: readonly string[],
   ) {
-    expectStepEnds(observed.refused, [failedFor(reason)]);
+    expectStepEnds(observed.failed, [failedFor(reason)]);
 
     expectUnchangedSnapshot(observed.after, observed.before);
 
@@ -3238,8 +3358,8 @@ function unreadableWorkInterrupts(context: HarnessContext) {
   }
 
   /** Fail a request before it reaches the service. */
-  function refuseConnection(): Promise<Response> {
-    return Promise.reject(Error("Connection refused"));
+  function dropConnection(): Promise<Response> {
+    return Promise.reject(Error("Connection lost"));
   }
 
   test(
@@ -3258,7 +3378,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
           const requested = await cancel(active.ticket, host);
 
-          const unreachable = client(interceptedOptions(service.options, refuseConnection));
+          const unreachable = client(interceptedOptions(service.options, dropConnection));
 
           const kept = await keepPendingUntilReadable(
             requested,
@@ -3278,13 +3398,13 @@ function unreadableWorkInterrupts(context: HarnessContext) {
     120000,
   );
 
-  /** Refuse the list of children, and every read of a session once that list was asked for. */
+  /** Lose the list of children, and every read of a session once that list was asked for. */
   function loseAgentAfterList() {
     let listed = false;
 
     let interrupts = 0;
 
-    let refusedReads = 0;
+    let lostReads = 0;
 
     /** Answer the list with a page that holds no list and lose the session from then on. */
     async function loseReads(request: Request, send: () => Promise<Response>) {
@@ -3299,7 +3419,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
       const isLostRead = listed && readsSession(request);
 
       if (isLostRead) {
-        refusedReads++;
+        lostReads++;
 
         throw Error("Lost the session");
       }
@@ -3316,20 +3436,20 @@ function unreadableWorkInterrupts(context: HarnessContext) {
       return interrupts;
     }
 
-    /** Read how often the session was refused after the list was asked for. */
-    function refused() {
-      return refusedReads;
+    /** Read how often a read of the session was lost after the list was asked for. */
+    function lost() {
+      return lostReads;
     }
 
     return {
       loseReads,
       sent,
-      refused,
+      lost,
     };
   }
 
-  /** The lookup of the session was tried and refused, so the step did not just stop early. */
-  function expectRefusedReads(observed: number) {
+  /** The lookup of the session was tried and lost, so the step did not just stop early. */
+  function expectLostReads(observed: number) {
     expect(observed).toBeGreaterThan(0);
   }
 
@@ -3349,7 +3469,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
           const requested = await cancel(active.ticket, host);
 
-          const { loseReads, sent, refused } = loseAgentAfterList();
+          const { loseReads, sent, lost } = loseAgentAfterList();
 
           const blocked = client(interceptedOptions(service.options, loseReads));
 
@@ -3366,7 +3486,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
           expectInterruptCount(kept.interrupts, 1);
 
-          expectRefusedReads(refused());
+          expectLostReads(lost());
 
           expectInterruptCount(sent(), 0);
         },

@@ -7,7 +7,7 @@ import { type DatabaseFixture, postgresSuite } from "../state/postgres-fixture.t
 import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
 import { migrateOperations, openCodeStore } from "./operations.ts";
-import { type RuntimeFailure, Target } from "./runtime.ts";
+import { RuntimeFailure, Target } from "./runtime.ts";
 import { type NewWork, type SavedWork, type WorkStore, workStore } from "./work-store.ts";
 import { decideWork, type WorkObservation } from "./work.ts";
 
@@ -672,7 +672,7 @@ postgresSuite(
             return Effect.all([
               store.enroll(target, child, 4),
               store.enroll(secondTarget, sibling, 4),
-              store.cancel(target, letsAdvance),
+              store.cancel(target, keptRight(letsAdvance)),
               store.record(target, succeededReport),
               store.enroll(target, command, 4),
             ]);
@@ -708,6 +708,14 @@ postgresSuite(
       return decideWork(saved.record).decision === "advance";
     }
 
+    /** Write the rules of a caller whose right to cancel lasts, with its judgement of the end. */
+    function keptRight(hasEnded: (saved: SavedWork) => boolean) {
+      return {
+        confirmAccess: Effect.void,
+        hasEnded,
+      };
+    }
+
     /** Enroll the turn and its child, and save the end of the turn only. */
     function enrollAndEndTurn(store: WorkStore) {
       return Effect.all([
@@ -735,7 +743,7 @@ postgresSuite(
         const answer = await withStore(
           /** Cancel the finished attempt through a new store. */
           function cancelFinished(store) {
-            return store.cancel(target, letsAdvance);
+            return store.cancel(target, keptRight(letsAdvance));
           },
         );
 
@@ -782,7 +790,7 @@ postgresSuite(
 
             return enrollAndEndTurn(store).pipe(
               Effect.andThen(Effect.forEach(reports, saveReport)),
-              Effect.andThen(store.cancel(target, letsAdvance)),
+              Effect.andThen(store.cancel(target, keptRight(letsAdvance))),
             );
           },
         );
@@ -814,9 +822,9 @@ postgresSuite(
           function cancelAroundEnd(store) {
             return Effect.all([
               store.enroll(target, child, 4),
-              store.cancel(target, letsAdvance),
+              store.cancel(target, keptRight(letsAdvance)),
               store.record(target, succeededReport),
-              store.cancel(target, letsAdvance),
+              store.cancel(target, keptRight(letsAdvance)),
             ]);
           },
         );
@@ -848,8 +856,8 @@ postgresSuite(
           function cancelBoth(store) {
             return Effect.all([
               answerOf(store.enroll(target, child, 4)),
-              answerOf(store.cancel(secondTarget, letsAdvance)),
-              answerOf(store.cancel(target, letsAdvance)),
+              answerOf(store.cancel(secondTarget, keptRight(letsAdvance))),
+              answerOf(store.cancel(target, keptRight(letsAdvance))),
             ]);
           },
         );
@@ -886,8 +894,8 @@ postgresSuite(
               enrollAndEndTurn(store),
               store.record(target, succeededReport),
               store.enroll(secondTarget, sibling, 4),
-              store.cancel(target, judgeAs(false, finishedShown)),
-              store.cancel(secondTarget, judgeAs(true, openShown)),
+              store.cancel(target, keptRight(judgeAs(false, finishedShown))),
+              store.cancel(secondTarget, keptRight(judgeAs(true, openShown))),
             ]);
           },
         );
@@ -967,11 +975,15 @@ postgresSuite(
       return sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
     }
 
-    /** Save the end of the child once another write waits for the lock of the attempt. */
-    function saveChildEndUnderLock(sql: SqlClient.SqlClient, held: Deferred.Deferred<void>) {
-      const write = Effect.gen(
-        /** Hold the lock until the competitor is blocked, then save with plain SQL. */
-        function* writeBehindLock() {
+    /** Hold the lock of the attempt until another write waits for it, then act under it. */
+    function actBehindLock<Failure, Services>(
+      sql: SqlClient.SqlClient,
+      held: Deferred.Deferred<void>,
+      act: Effect.Effect<unknown, Failure, Services>,
+    ) {
+      const holding = Effect.gen(
+        /** Hold the lock until the competitor is blocked. */
+        function* holdUntilBlocked() {
           yield* lockAttempt(sql);
 
           yield* Deferred.succeed(held, undefined);
@@ -979,14 +991,43 @@ postgresSuite(
           // The wait is bounded, and its failure ends the transaction.
           yield* waitForQuery("blocked").pipe(Effect.provideService(SqlClient.SqlClient, sql));
 
-          const report = JSON.stringify(succeededReport);
-
-          yield* sql`update tessera_work set report=${report}::jsonb where key=${child.key}`;
+          yield* act;
         },
       );
 
-      // A writer that fails before it holds the lock must not leave the competitor waiting.
-      return sql.withTransaction(write).pipe(Effect.ensuring(Deferred.succeed(held, undefined)));
+      // A holder that fails before it has the lock must not leave the competitor waiting.
+      return sql.withTransaction(holding).pipe(Effect.ensuring(Deferred.succeed(held, undefined)));
+    }
+
+    /** Run a write of the store that has to wait for another connection to act under the lock. */
+    function writeBehind<Answer, Failure, Services>(
+      sql: SqlClient.SqlClient,
+      act: Effect.Effect<unknown, Failure, Services>,
+      write: Effect.Effect<Answer, RuntimeFailure>,
+    ) {
+      return Effect.gen(
+        /** Start the write only after the other connection holds the lock. */
+        function* raceHolder() {
+          const held = yield* Deferred.make<void>();
+
+          const holder = yield* actBehindLock(sql, held, act).pipe(Effect.forkChild);
+
+          yield* Deferred.await(held);
+
+          const answer = yield* answerOf(write);
+
+          yield* Fiber.join(holder);
+
+          return answer;
+        },
+      );
+    }
+
+    /** Save the end of the child with plain SQL, past the store and its lock. */
+    function saveChildEnd(sql: SqlClient.SqlClient) {
+      const report = JSON.stringify(succeededReport);
+
+      return sql`update tessera_work set report=${report}::jsonb where key=${child.key}`;
     }
 
     test(
@@ -998,23 +1039,12 @@ postgresSuite(
         await withStore(enrollAndEndTurn);
 
         const answer = await withStore(
-          /** Cancel while another connection holds the lock of the attempt. */
+          /** Cancel while another connection holds the lock and saves the last end. */
           function cancelBehindWriter(store, sql) {
-            return Effect.gen(
-              /** Start the cancellation only after the writer holds the lock. */
-              function* raceLastEnd() {
-                const held = yield* Deferred.make<void>();
-
-                const writer = yield* saveChildEndUnderLock(sql, held).pipe(Effect.forkChild);
-
-                yield* Deferred.await(held);
-
-                const cancellation = yield* answerOf(store.cancel(target, letsAdvance));
-
-                yield* Fiber.join(writer);
-
-                return cancellation;
-              },
+            return writeBehind(
+              sql,
+              saveChildEnd(sql),
+              store.cancel(target, keptRight(letsAdvance)),
             );
           },
         );
@@ -1037,12 +1067,93 @@ postgresSuite(
       60000,
     );
 
+    /** A right to cancel that a case can take away during the wait. */
+    type ChangingRight = {
+      /** Tell whether the caller may cancel at this moment. */
+      held: boolean;
+    };
+
+    /** Allow a cancellation only while the right is held, as an adapter does. */
+    function confirmHeld(right: ChangingRight) {
+      return Effect.suspend(
+        /** Look at the right at the time of the question. */
+        function judgeRight() {
+          const denied = new RuntimeFailure({
+            reason: "Denied",
+          });
+
+          return right.held ? Effect.void : Effect.fail(denied);
+        },
+      );
+    }
+
+    test.each([
+      {
+        change: "ends",
+        keeps: false,
+        answer: "Denied",
+        marked: false,
+      },
+      {
+        change: "stays",
+        keeps: true,
+        answer: "cancelled",
+        marked: true,
+      },
+    ])(
+      "judge a right to cancel that $change while the cancellation waits for the lock",
+      /** Only a right that still holds under the lock lets the cancellation be saved. */
+      async function judgeRightUnderLock({ keeps, answer, marked }) {
+        await prepare();
+
+        await withStore(enrollAndEndTurn);
+
+        const right = {
+          held: true,
+        };
+
+        /** Change the right while the cancellation is blocked. */
+        const changeRight = Effect.sync(
+          /** Keep or withdraw the right. */
+          function setRight() {
+            right.held = keeps;
+          },
+        );
+
+        const observed = await withStore(
+          /** Cancel while another connection holds the lock and the right changes. */
+          function cancelBehindHolder(store, sql) {
+            const rules = {
+              confirmAccess: confirmHeld(right),
+              hasEnded: letsAdvance,
+            };
+
+            return writeBehind(sql, changeRight, store.cancel(target, rules));
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            answer: observed,
+            marked: entryOf(saved, target)?.record.cancelled,
+          },
+          {
+            answer,
+            marked,
+          },
+        );
+      },
+      60000,
+    );
+
     /** Make one write of each kind and collect the answers. */
     function writeEachKind(store: WorkStore) {
       return Effect.all({
         enroll: answerOf(store.enroll(target, command, 4)),
         record: answerOf(store.record(target, succeededReport)),
-        cancel: answerOf(store.cancel(target, letsAdvance)),
+        cancel: answerOf(store.cancel(target, keptRight(letsAdvance))),
       });
     }
 

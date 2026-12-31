@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import type { Answer } from "./opencode-children.ts";
 import type { PlacedBelow } from "./opencode-placement.ts";
 import type { RunningJob, WorkReader } from "./opencode-work.ts";
@@ -11,8 +11,18 @@ export const stopPasses = 5;
 /** Give OpenCode time to deliver results before the next pass, in milliseconds. */
 export const stopPause = 250;
 
-/** Bound all passes together, because a walk through many sessions can take many requests. */
-export const stopDeadline = "2 minutes";
+/** Bound the requests of one phase that are under way at once. */
+export const stopConcurrency = 16;
+
+/** Begin no further request of a phase after this time, in milliseconds. */
+export const stopRequestTime = 15_000;
+
+/**
+ * Begin no further pass after this time, in milliseconds. A begun pass runs to its end, which takes
+ * at most two and a half minutes: 15 seconds for the jobs, 45 for the search, 15 for the activity,
+ * 30 for each of the first two phases and 15 for the prompted session.
+ */
+export const stopDeadline = 120_000;
 
 /** Read what still runs and ask OpenCode to stop it. Every request needs access. */
 export type WorkStopper = Pick<
@@ -53,20 +63,22 @@ type Progress = {
   readonly lostInterrupts: ReadonlySet<string>;
 };
 
-/** What became of one request to stop something. */
+/** What became of one target of a pass. A lost request may still have stopped it. */
 type Reply = Answer<
   /** OpenCode stops the work. */
   | "accepted"
   /** OpenCode found nothing to stop. */
   | "idle"
+  /** The time of the phase had passed, so no request was sent. A later pass may send it. */
+  | "not asked"
 >;
 
-/** What became of the requests of one pass. */
+/** What became of the targets of one pass. */
 type Replies = {
-  /** Hold the reply to each cancellation by the ID of its job. */
+  /** Hold the reply for each job by its ID. */
   readonly cancellations: ReadonlyMap<string, Reply>;
 
-  /** Hold the reply to each interrupt by the ID of its session. */
+  /** Hold the reply for each session by its ID. */
   readonly interrupts: ReadonlyMap<string, Reply>;
 };
 
@@ -265,40 +277,101 @@ function jobsToCancel(activity: Activity) {
   return withoutLost(cancellableJobs(activity).map(jobId), activity.lostCancellations);
 }
 
-/** Name the sessions that this pass interrupts, in their order. */
-function sessionsToInterrupt(activity: Activity) {
-  // The other requests can wake a parent that was idle, so it comes last, even if it rests.
-  return withoutLost([...workingDescendants(activity), activity.parent], activity.lostInterrupts);
+/** Name the descendants that this pass interrupts, in their order. */
+function descendantsToInterrupt(activity: Activity) {
+  return withoutLost(workingDescendants(activity), activity.lostInterrupts);
 }
 
-/** Ask once for the end of everything that runs and keep each reply under the ID of its target. */
+/** Tell whether a time in milliseconds has passed since a moment. */
+const hasPassed = Effect.fn(function* (since: number, time: number) {
+  const now = yield* Clock.currentTimeMillis;
+
+  return now - since >= time;
+});
+
+/**
+ * Carry out one phase: ask for the end of each target in the given order, a bounded number at once.
+ * It ends after every request that it began, and keeps what became of each target under its ID.
+ */
+const askTargets = Effect.fn(function* (
+  targets: ReadonlySet<string>,
+  request: (target: string) => Effect.Effect<Reply, RuntimeFailure>,
+) {
+  const begin = yield* Clock.currentTimeMillis;
+
+  /** Ask for the end of one target, unless the time of the phase has passed. */
+  const askInTime = Effect.fn(function* (target: string) {
+    // Requests that hang must not keep the phases after this one waiting without a bound.
+    const isOver = yield* hasPassed(begin, stopRequestTime);
+
+    const reply: Reply = isOver ? "not asked" : yield* request(target);
+
+    const entry: readonly [string, Reply] = [target, reply];
+
+    return entry;
+  });
+
+  const entries = yield* Effect.forEach(targets, askInTime, {
+    concurrency: stopConcurrency,
+  });
+
+  return new Map(entries);
+});
+
+/** Interrupt the prompted session, however long the phases before it took. */
+const interruptParent = Effect.fn(function* (
+  stopper: WorkStopper,
+  { parent, lostInterrupts }: Activity,
+) {
+  const replies = new Map<string, Reply>();
+
+  if (!lostInterrupts.has(parent)) {
+    replies.set(parent, yield* interruptSession(stopper, parent));
+  }
+
+  return replies;
+});
+
+/** Ask in three phases for the end of everything that runs. Each one waits for the one before. */
 const requestStop = Effect.fn(function* (stopper: WorkStopper, activity: Activity) {
-  const cancellations = new Map<string, Reply>();
-
-  for (const job of jobsToCancel(activity)) {
-    cancellations.set(job, yield* cancelJob(stopper, job));
+  /** Cancel one job through the service of this call. */
+  function cancelTarget(job: string) {
+    return cancelJob(stopper, job);
   }
 
-  const interrupts = new Map<string, Reply>();
-
-  for (const session of sessionsToInterrupt(activity)) {
-    interrupts.set(session, yield* interruptSession(stopper, session));
+  /** Interrupt one descendant through the service of this call. */
+  function interruptTarget(session: string) {
+    return interruptSession(stopper, session);
   }
+
+  const cancellations = yield* askTargets(jobsToCancel(activity), cancelTarget);
+
+  const descendants = yield* askTargets(descendantsToInterrupt(activity), interruptTarget);
+
+  // The other requests can wake a parent that was idle, so it comes last, even if it rests.
+  const parent = yield* interruptParent(stopper, activity);
 
   return {
     cancellations,
-    interrupts,
+    interrupts: new Map([...descendants, ...parent]),
   };
 });
 
-/** List the replies to all requests of a pass. */
+/** List what became of all targets of a pass. */
 function repliesOf({ cancellations, interrupts }: Replies): readonly Reply[] {
   return [...cancellations.values(), ...interrupts.values()];
 }
 
-/** Tell whether OpenCode answered nothing during a pass, neither a read nor a request. */
+/** Tell whether a request was sent for a target. */
+function wasAsked(reply: Reply) {
+  return reply !== "not asked";
+}
+
+/** Tell whether OpenCode answered nothing during a pass, neither a read nor a sent request. */
 function isSilent(activity: Activity, replies: Replies) {
-  return [...readsOf(activity), ...repliesOf(replies)].every(isLost);
+  const sent = repliesOf(replies).filter(wasAsked);
+
+  return [...readsOf(activity), ...sent].every(isLost);
 }
 
 /** Add the targets whose request lost its answer in this pass to those of the earlier passes. */
@@ -333,28 +406,31 @@ function concludeStop({ accepted }: Progress): Effect.Effect<"requested", Runtim
   return accepted ? Effect.succeed("requested") : Effect.fail(uncertain);
 }
 
-/** Leave the outcome open, because a request sent before the deadline can still take effect. */
-function endAtDeadline() {
-  return Effect.fail(uncertain);
-}
-
 /**
  * Ask OpenCode to stop a session together with all of its background work. A request whose answer
  * was lost is not sent again during this call. An answered one is, if a later read shows the work.
  * Only the session itself and the sessions that OpenCode places below it get requests, also those
- * in another directory. A job of any other session gets none, and it keeps the call from confirming
- * the stop. So does a session below that cannot be placed: it gets no request, while all placed
- * ones still get theirs.
+ * in another directory. A job of any other session gets none, and no pass that finds one confirms
+ * the stop. The same holds for a session below that cannot be placed: it gets no request, while all
+ * placed ones still get theirs.
  *
- * All passes share one deadline. Each pass places the sessions before it sends a request, and that
- * walk has a shorter time of its own. A walk that runs out of time leaves the places incomplete, so
- * the placed sessions still get their requests, but the call cannot confirm the stop.
+ * Each pass sends its requests in three phases: the jobs, the working sessions below, and the
+ * session itself. A phase begins after every request of the one before has ended. In each of the
+ * first two at most `stopConcurrency` requests, which is 16, are under way at once. After
+ * `stopRequestTime`, which is 15 seconds, such a phase begins no further request, and a later pass
+ * goes on with the rest. The session itself gets its request in every pass, unless an earlier one
+ * lost its answer.
+ *
+ * A begun pass runs to its end, however long it takes. No further pass begins after `stopDeadline`
+ * has passed since the begin of the call. Each pass places the sessions before it sends a request,
+ * and that walk has a time of its own. A walk that leaves something out keeps its own pass from
+ * confirming the stop. A later pass whose walk is complete can still confirm it.
  * @param stopper Reads what still runs and sends the requests.
  * @param session The session that Tessera prompted.
  * @returns The confirmation that a request was accepted and nothing is active any more. It does
- * not prove the end of a process. Work that goes on after the last pass is an unknown outcome,
- * and so are a pass without any answer and a call over its deadline. A denial ends the call at once
- * and stays as it is.
+ * not prove the end of a process. The outcome is unknown if a pass gets no answer at all, if the
+ * work goes on after the last pass, or if the time for a further pass is over. A denial ends the
+ * call at once, gives up the requests under way and stays as it is.
  */
 export function stopWork(
   stopper: WorkStopper,
@@ -363,6 +439,8 @@ export function stopWork(
   return Effect.gen(
     /** Look again after each pass, because a late result can wake a stopped session. */
     function* stopInPasses() {
+      const begin = yield* Clock.currentTimeMillis;
+
       let progress = firstProgress(session);
 
       for (let pass = 1; pass <= stopPasses; pass += 1) {
@@ -385,14 +463,14 @@ export function stopWork(
         if (pass < stopPasses) {
           yield* Effect.sleep(stopPause);
         }
+
+        // Only the begin of a pass is bounded, so that no pass ends before the prompted session.
+        if (yield* hasPassed(begin, stopDeadline)) {
+          return yield* uncertain;
+        }
       }
 
       return yield* uncertain;
     },
-  ).pipe(
-    Effect.timeoutOrElse({
-      duration: stopDeadline,
-      orElse: endAtDeadline,
-    }),
   );
 }

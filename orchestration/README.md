@@ -120,9 +120,15 @@ unknown, or cannot be read but the service still names its session. If the read
 of the work fails, the lookup of the session also needs the grant `loadSession`.
 Without it the interrupt is refused and nothing is sent. If the service cannot
 be reached while the state is read, the interrupt stays pending and a later step
-can send it. After that read it is saved as under way, and no later step sends
-it again. Only an explicit cancellation can re-arm an unacknowledged interrupt.
+can send it. Once the state has been read, the step saves the interrupt as
+under way before it sends it, and no later step sends it again, also if the
+runtime refuses it. A new `cancel` asks for another interrupt.
 The deadline bounds admission and result acceptance, not remote termination.
+
+A restricted stage whose service or settings no longer pass their check refuses
+the read with `Denied`. The interrupt stays pending until the check passes
+again. Stop such a stage with `requestCancellation` of the runtime, which needs
+no proof of the settings but the approved process.
 
 ## Private run settings
 

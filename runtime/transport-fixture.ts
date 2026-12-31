@@ -158,7 +158,7 @@ function interruptTarget({ url }: Request) {
 }
 
 /** The page of a list of children that one request asks for. */
-type ListQuery = {
+export type ListQuery = {
   /** Identify the session above the children. */
   readonly parentID: string;
 
@@ -219,6 +219,11 @@ function reportWorking(name: string, value: unknown) {
   return name === "interrupted" ? true : value;
 }
 
+/** Copy the reply to an interrupt as that of a target that was working. */
+async function workingReply(reply: Response) {
+  return Response.json(JSON.parse(await reply.text(), reportWorking));
+}
+
 /**
  * Show a tree of sessions that only the transport of a test knows. Every ID in `working` is active
  * until its interrupt, whatever its parent and whether or not a list names it.
@@ -255,7 +260,7 @@ export function shownTree(options: Options, { standIn, answerList, working }: Sh
 
     // The stand-in rests, so its reply says that nothing was interrupted. The product reads from
     // this reply whether the target was working, so it has to say so for a working one.
-    return wasWorking ? Response.json(JSON.parse(await reply.text(), reportWorking)) : reply;
+    return wasWorking ? workingReply(reply) : reply;
   }
 
   /** Answer for the shown sessions and send every other request to the service. */

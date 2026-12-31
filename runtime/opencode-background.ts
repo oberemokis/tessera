@@ -1,7 +1,13 @@
 import { isShellNotFoundError } from "@opencode/client";
 import { Effect, Schema as S } from "effect";
 import type { ChildUse } from "./child-limits.ts";
-import { type ChildList, type ChildPage, text, walkChildren } from "./opencode-children.ts";
+import { identifier } from "./identifier.ts";
+import {
+  type ChildList,
+  type ChildPage,
+  type PageCursor,
+  walkChildren,
+} from "./opencode-children.ts";
 import { placeBelow, type UncheckedPage } from "./opencode-placement.ts";
 import type { WorkStopper } from "./opencode-stop.ts";
 import { amount, usageFields } from "./opencode-usage.ts";
@@ -48,7 +54,7 @@ const commandReply = S.Struct({
   /** Hold the command itself. */
   data: S.Struct({
     /** Identify the shell. */
-    id: text,
+    id: identifier,
 
     /** Report the state of its process. */
     status: S.Literals([
@@ -70,16 +76,16 @@ const commandReply = S.Struct({
 /** Describe one running job with the IDs that tell its kind. */
 const listedJob = S.Struct({
   /** Identify the job. */
-  id: text,
+  id: identifier,
 
   /** Identify the session that started it. */
-  sessionID: text,
+  sessionID: identifier,
 
   /** Identify the shell. Only the job of a command has one. */
-  shellID: S.optionalKey(text),
+  shellID: S.optionalKey(identifier),
 
   /** Identify the child session. Only the job of a child has one. */
-  childSessionID: S.optionalKey(text),
+  childSessionID: S.optionalKey(identifier),
 });
 
 /** Receive a job whose relevant fields are checked. */
@@ -88,10 +94,10 @@ type ListedJob = typeof listedJob.Type;
 /** Describe one child session with the fields that tell its place. */
 const listedSession = S.Struct({
   /** Identify the session. */
-  id: text,
+  id: identifier,
 
   /** Identify the session directly above it. */
-  parentID: text,
+  parentID: identifier,
 
   /** Say where the session works. */
   location: S.Struct({
@@ -273,7 +279,7 @@ function readJobs(reply: unknown) {
 }
 
 /** Describe the request for one page. The first page of a list has no cursor. */
-function childQuery(list: ChildList, cursor: UncheckedPage["next"]) {
+function childQuery(list: ChildList, cursor: PageCursor) {
   const firstPage = {
     ...list,
     limit: childPageSize,
@@ -522,11 +528,7 @@ export function bindBackgroundWork(transport: Transport) {
   }
 
   /** Request one page of a list of children. The caller decodes the reply. */
-  function requestChildren(
-    whileAllowed: WhileAllowed,
-    list: ChildList,
-    cursor: UncheckedPage["next"],
-  ) {
+  function requestChildren(whileAllowed: WhileAllowed, list: ChildList, cursor: PageCursor) {
     /** Request the page. */
     function requestPage(signal: AbortSignal) {
       return client.session.list(childQuery(list, cursor), {
@@ -611,7 +613,7 @@ export function bindBackgroundWork(transport: Transport) {
     }
 
     /** Read one page of a list of children. */
-    function childPage(list: ChildList, cursor: UncheckedPage["next"]) {
+    function childPage(list: ChildList, cursor: PageCursor) {
       /** Check the reply against the parent that this request named. */
       function readReply(reply: unknown) {
         return readChildPage(list.parentID, directory, reply);
@@ -669,7 +671,7 @@ export function bindBackgroundWork(transport: Transport) {
     const whileAllowed = guard(target, "observe");
 
     /** Read one page of a list without a check of its entries. */
-    function readPage(list: ChildList, cursor: UncheckedPage["next"]) {
+    function readPage(list: ChildList, cursor: PageCursor) {
       return requestChildren(whileAllowed, list, cursor).pipe(Effect.flatMap(readEntryPage));
     }
 

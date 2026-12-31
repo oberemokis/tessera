@@ -449,25 +449,28 @@ it.effect(
   ),
 );
 
+/** Write the entries of the given number of children of the root. */
+function childrenOfRoot(count: number) {
+  /** Write the entry of one child. */
+  function childAt(_: unknown, index: number) {
+    return childOfRoot(index);
+  }
+
+  return Array.from(
+    {
+      length: count,
+    },
+    childAt,
+  );
+}
+
 /** Walk a root with the given number of children in one page. */
-function walkChildren(count: number) {
+function walkRootWithChildren(count: number) {
   return Effect.gen(
     /** Keep only the size of the outcome, because the places are numerous. */
     function* countPlaces() {
-      /** Write the entry of one child. */
-      function childAt(_: unknown, index: number) {
-        return childOfRoot(index);
-      }
-
-      const children = Array.from(
-        {
-          length: count,
-        },
-        childAt,
-      );
-
       const observed = yield* walkScripted({
-        lists: new Map<string, Pages>([["ses_root", [children]]]),
+        lists: new Map<string, Pages>([["ses_root", [childrenOfRoot(count)]]]),
       });
 
       return {
@@ -483,9 +486,9 @@ it.effect(
   Effect.fn(
     /** At the limit every placed session is still asked about. */
     function* boundSessions() {
-      const atLimit = yield* walkChildren(1024);
+      const atLimit = yield* walkRootWithChildren(1024);
 
-      const overLimit = yield* walkChildren(1025);
+      const overLimit = yield* walkRootWithChildren(1025);
 
       const walks = {
         atLimit,

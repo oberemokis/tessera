@@ -177,7 +177,7 @@ function controlledService({
 
   /** List the sessions below a session. */
   function listPlaces(session: string) {
-    return accept(`descendants ${session}`, currentPlaces);
+    return accept(`placed ${session}`, currentPlaces);
   }
 
   /** Cancel one job. */
@@ -267,7 +267,7 @@ const silenceAfterParent: Change = {
   active: [],
 };
 
-const reads = ["jobs ses_parent", "descendants ses_parent", "active"];
+const reads = ["jobs ses_parent", "placed ses_parent", "active"];
 
 const commandAndParent = [...reads, "cancel sh_a", "interrupt ses_parent"];
 
@@ -689,9 +689,9 @@ it.effect.each<DenialRow>([
     calls: ["jobs ses_parent"],
   },
   {
-    at: "descendants ses_parent",
+    at: "placed ses_parent",
     occurrence: 1,
-    calls: ["jobs ses_parent", "descendants ses_parent"],
+    calls: ["jobs ses_parent", "placed ses_parent"],
   },
   {
     at: "active",
@@ -719,9 +719,9 @@ it.effect.each<DenialRow>([
     calls: [...full, "jobs ses_parent"],
   },
   {
-    at: "descendants ses_parent",
+    at: "placed ses_parent",
     occurrence: 2,
-    calls: [...full, "jobs ses_parent", "descendants ses_parent"],
+    calls: [...full, "jobs ses_parent", "placed ses_parent"],
   },
   {
     at: "active",
@@ -787,13 +787,13 @@ it.effect.each<LostRow>([
     calls: [...full, ...withoutCancel, ...reads],
   },
   {
-    at: "descendants ses_parent",
+    at: "placed ses_parent",
     occurrence: 1,
     reason: "UnknownOutcome",
     calls: [...commandAndParent, ...full, ...reads],
   },
   {
-    at: "descendants ses_parent",
+    at: "placed ses_parent",
     occurrence: 2,
     reason: "UnknownOutcome",
     calls: undisturbed,
@@ -847,7 +847,7 @@ it.effect.each<LostRow>([
     calls: [...full, ...full, ...parentOnly, ...reads],
   },
   {
-    at: "descendants ses_parent",
+    at: "placed ses_parent",
     occurrence: 3,
     reason: "UnknownOutcome",
     calls: [...full, ...full, ...parentOnly, ...reads],
@@ -906,7 +906,7 @@ const lostCancellation: Script = {
 
 const silentReads = [
   faultAt("jobs ses_parent", 1),
-  faultAt("descendants ses_parent", 1),
+  faultAt("placed ses_parent", 1),
   faultAt("active", 1),
 ];
 
@@ -1009,7 +1009,7 @@ it.effect.each<AnswerRow>([
     situation: "a second pass without any answer ends an accepted call",
     script: lastingScript([
       faultAt("jobs ses_parent", 2),
-      faultAt("descendants ses_parent", 2),
+      faultAt("placed ses_parent", 2),
       faultAt("active", 2),
       faultAt("interrupt ses_b", 1),
       faultAt("interrupt ses_a", 2),
@@ -1058,7 +1058,7 @@ it.effect.each<AnswerRow>([
       faults: [
         faultAt("interrupt ses_parent", 1),
         faultAt("jobs ses_parent", 2),
-        faultAt("descendants ses_parent", 2),
+        faultAt("placed ses_parent", 2),
         faultAt("active", 2),
       ],
     },
@@ -1175,7 +1175,7 @@ const laterPlace: Script = {
   ],
 };
 
-/** Script a command of the parent and one of its child, with one lost list of descendants. */
+/** Script a command of the parent and one of its child, with one lost read of the places. */
 function lostPlacesScript(occurrence: number): Script {
   return {
     jobs: [commandJob("sh_a"), commandJob("sh_b", "ses_a")],
@@ -1187,7 +1187,7 @@ function lostPlacesScript(occurrence: number): Script {
       },
       silenceAfterParent,
     ],
-    faults: [faultAt("descendants ses_parent", occurrence)],
+    faults: [faultAt("placed ses_parent", occurrence)],
   };
 }
 
@@ -1249,13 +1249,13 @@ it.effect.each<AnswerRow>([
     ],
   },
   {
-    situation: "a first lost list of descendants leaves only the parent and its own job",
+    situation: "a first lost read of the places leaves only the parent and its own job",
     script: lostPlacesScript(1),
     answer: "requested",
     calls: [...commandAndParent, ...bothCommands, ...reads],
   },
   {
-    situation: "a later lost list of descendants keeps the earlier places",
+    situation: "a later lost read of the places keeps the earlier places",
     script: lostPlacesScript(2),
     answer: "requested",
     calls: [...bothCommands, ...bothCommands, ...reads],
@@ -1342,11 +1342,11 @@ function stopWithPlaced(
   );
 }
 
-/** Stop the work of a service whose list of descendants takes the given milliseconds. */
+/** Stop the work of a service whose read of the places takes the given milliseconds. */
 function stopSlowly(script: Script, delay: number) {
   const service = controlledService(script);
 
-  /** Answer the list of descendants only after the delay. */
+  /** Answer with the places only after the delay. */
   function listLate(session: string) {
     return Effect.delay(service.stopper.placed(session), delay);
   }
@@ -1369,6 +1369,14 @@ function parentPage(cursor: string | undefined): UncheckedPage {
   };
 }
 
+/** Write a page that names no session and has no next one. */
+function emptyPage(): UncheckedPage {
+  return {
+    entries: [],
+    next: undefined,
+  };
+}
+
 /** Stop the work with the real search for sessions, whose pages take the given milliseconds. */
 function stopThroughPages(script: Script, pageTime: number) {
   const service = controlledService(script);
@@ -1377,12 +1385,7 @@ function stopThroughPages(script: Script, pageTime: number) {
   const readPage: ReadSessionPage = function readSlowPage({ parentID, archived }, cursor) {
     const isPresentParent = parentID === "ses_parent" && archived === undefined;
 
-    const page: UncheckedPage = isPresentParent
-      ? parentPage(cursor)
-      : {
-          entries: [],
-          next: undefined,
-        };
+    const page = isPresentParent ? parentPage(cursor) : emptyPage();
 
     return Effect.delay(Effect.succeed(page), pageTime);
   };
@@ -1398,7 +1401,10 @@ function stopThroughPages(script: Script, pageTime: number) {
 it.effect(
   "interrupt every placed session when a whole walk would outlast the deadline",
   Effect.fn(
-    /** Seven pages of 20 seconds outlast the call. The control has pages without delay. */
+    /**
+     * Each walk of pages of 20 seconds is cut after 40 seconds. The third pass begins before the
+     * two minutes are over and runs to its end. The control has pages without delay.
+     */
     function* stopBeforeDeadline() {
       const working: Script = {
         jobs: [],
@@ -1432,6 +1438,8 @@ it.effect(
               "active",
               "interrupt ses_parent",
               "jobs ses_parent",
+              "active",
+              "interrupt ses_parent",
             ],
           },
           fast: {
@@ -1447,7 +1455,10 @@ it.effect(
 it.effect(
   "end a call over its deadline as an unknown outcome",
   Effect.fn(
-    /** A list of three minutes outlasts the call, and one of a second does not. */
+    /**
+     * Places that take three minutes leave room for the first pass only, and places that take a
+     * second leave room for another one.
+     */
     function* boundSlowList() {
       const slow = yield* stopSlowly(workingParent, 180_000);
 
@@ -1461,7 +1472,7 @@ it.effect(
         {
           slow: {
             answer: "UnknownOutcome",
-            calls: ["jobs ses_parent"],
+            calls: parentOnly,
           },
           fast: {
             answer: "requested",
@@ -1476,7 +1487,7 @@ it.effect(
 it.effect(
   "count one deadline over all passes of a call",
   Effect.fn(
-    /** Lists of 50 seconds fit two passes. A third pass would end after two minutes. */
+    /** Places that take 50 seconds let three passes begin, and the third one runs to its end. */
     function* boundAllPasses() {
       const lasting = yield* stopSlowly(
         {
@@ -1496,12 +1507,485 @@ it.effect(
         {
           lasting: {
             answer: "UnknownOutcome",
-            calls: [...parentOnly, ...parentOnly, "jobs ses_parent"],
+            calls: [...parentOnly, ...parentOnly, ...parentOnly],
           },
           resting: {
             answer: "requested",
             calls: [...parentOnly, ...reads],
           },
+        },
+      );
+    },
+  ),
+);
+
+/** The adapter gives one request this long before its answer is lost, in milliseconds. */
+const requestTimeout = 15_000;
+
+/** Tell how long a request to stop something takes, in milliseconds. */
+type TimeOf = (request: string) => number;
+
+/** Let every request to stop end after its time, and log when it begins and when it ends. */
+function pacedService(script: Script, timeOf: TimeOf) {
+  const service = controlledService(script);
+
+  const events: string[] = [];
+
+  /** Ask the service at once and hand on its answer after the time of the request. */
+  function pace<Answer>(request: string, answer: Effect.Effect<Answer, RuntimeFailure>) {
+    return Effect.gen(
+      /** A request that is given up never logs its end. */
+      function* answerLate() {
+        events.push(`begin ${request}`);
+
+        const reply = yield* Effect.exit(answer);
+
+        const time = timeOf(request);
+
+        // An answer without a time arrives without a step of the test clock.
+        if (time > 0) {
+          yield* Effect.sleep(time);
+        }
+
+        events.push(`end ${request}`);
+
+        return yield* reply;
+      },
+    );
+  }
+
+  /** Cancel one job at its pace. */
+  function cancelJob(job: string) {
+    return pace(cancelOf(job), service.stopper.cancelJob(job));
+  }
+
+  /** Interrupt one session at its pace. */
+  function interrupt(session: string) {
+    return pace(interruptOf(session), service.stopper.interrupt(session));
+  }
+
+  const stopper: WorkStopper = {
+    ...service.stopper,
+    // The read takes a second, so that no request ends at the very end of the two minutes.
+    active: Effect.delay(service.stopper.active, 1_000),
+    cancelJob,
+    interrupt,
+  };
+
+  return {
+    ...service,
+    stopper,
+    events,
+  };
+}
+
+/** Give the listed requests the first time and every other one the second. */
+function timeFor(listed: readonly string[], listedTime: number, otherTime = 0): TimeOf {
+  /** Look the request up in the list. */
+  function timeOf(request: string) {
+    return listed.includes(request) ? listedTime : otherTime;
+  }
+
+  return timeOf;
+}
+
+/** Write the request that interrupts a session. */
+function interruptOf(session: string) {
+  return `interrupt ${session}`;
+}
+
+/** Write the request that cancels a job. */
+function cancelOf(job: string) {
+  return `cancel ${job}`;
+}
+
+/** Write numbered IDs, from the first to the last. */
+function numbered(prefix: string, count: number): readonly string[] {
+  /** Write the ID at one position. */
+  function idAt(_: unknown, index: number) {
+    return `${prefix}_${index + 1}`;
+  }
+
+  return Array.from(
+    {
+      length: count,
+    },
+    idAt,
+  );
+}
+
+/** Lose the answer of the first request of each name. */
+function lostAnswers(requests: readonly string[]): readonly Fault[] {
+  /** Write the loss of one request. */
+  function lossOf(request: string) {
+    return faultAt(request, 1);
+  }
+
+  return requests.map(lossOf);
+}
+
+/** Write a command which the prompted session started. */
+function parentCommand(shell: string) {
+  return commandJob(shell);
+}
+
+/** Write the count of a number of requests that were each sent once. */
+function onceEach(count: number): readonly number[] {
+  /** Count one request. */
+  function once() {
+    return 1;
+  }
+
+  return Array.from(
+    {
+      length: count,
+    },
+    once,
+  );
+}
+
+/** Work whose first requests lose their answer, and the sessions that must be interrupted. */
+type HeldRow = {
+  /** Name what loses its answer, as the end of the title. */
+  readonly situation: string;
+
+  /** List the running jobs. */
+  readonly jobs: readonly RunningJob[];
+
+  /** List the working descendants in the order of their interrupts. */
+  readonly sessions: readonly string[];
+
+  /** List the requests that lose their answer after the time of a request. */
+  readonly lost: readonly string[];
+};
+
+it.effect.each<HeldRow>([
+  {
+    situation: "eight interrupts before the ninth lose their answer",
+    jobs: [],
+    sessions: numbered("ses_w", 9),
+    lost: numbered("ses_w", 8).map(interruptOf),
+  },
+  {
+    situation: "eight job cancellations lose their answer",
+    jobs: numbered("sh", 8).map(parentCommand),
+    sessions: ["ses_a", "ses_b"],
+    lost: numbered("sh", 8).map(cancelOf),
+  },
+])(
+  "interrupt every working session and the prompted one although $situation",
+  Effect.fn(
+    /** Requests that are not answered must not use up the call. */
+    function* reachPastLosses({ jobs, sessions, lost }: HeldRow) {
+      const service = pacedService(
+        {
+          jobs,
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions.toReversed()),
+          changes: [silenceAfterParent],
+          faults: lostAnswers(lost),
+        },
+        timeFor(lost, requestTimeout),
+      );
+
+      const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
+
+      const interrupts = [...sessions, "ses_parent"].map(interruptOf).map(service.countOf);
+
+      expectStop(
+        {
+          answer,
+          interrupts,
+        },
+        {
+          answer: "requested",
+          interrupts: onceEach(sessions.length + 1),
+        },
+      );
+    },
+  ),
+);
+
+it.effect(
+  "interrupt 257 descendants and the prompted session in the first pass",
+  Effect.fn(
+    /** One request after the other would need more than the two minutes of a call. */
+    function* reachManyDescendants() {
+      const sessions = numbered("ses", 257);
+
+      const service = pacedService(
+        {
+          jobs: [],
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions),
+          changes: [silenceAfterParent],
+        },
+        timeFor([], 0, 500),
+      );
+
+      const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
+
+      const interrupts = [...sessions, "ses_parent"].map(interruptOf).map(service.countOf);
+
+      // The second read of the jobs finds everything at rest, so there was one pass.
+      const reads = service.countOf("jobs ses_parent");
+
+      expectStop(
+        {
+          answer,
+          interrupts,
+          reads,
+        },
+        {
+          answer: "requested",
+          interrupts: onceEach(258),
+          reads: 2,
+        },
+      );
+    },
+  ),
+);
+
+it.effect(
+  "reach the descendant behind forty hanging ones without asking one of them again",
+  Effect.fn(
+    /** Everything rests only once the last descendant in the order got its interrupt. */
+    function* reachBehindHanging() {
+      const hanging = numbered("ses_h", 40);
+
+      const sessions = [...hanging, "ses_last"];
+
+      const lost = hanging.map(interruptOf);
+
+      const service = pacedService(
+        {
+          jobs: [],
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions.toReversed()),
+          changes: [
+            {
+              after: "interrupt ses_last",
+              active: [],
+            },
+          ],
+          faults: lostAnswers(lost),
+        },
+        timeFor(lost, requestTimeout),
+      );
+
+      const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
+
+      const interrupts = sessions.map(interruptOf).map(service.countOf);
+
+      expectStop(
+        {
+          answer,
+          interrupts,
+        },
+        {
+          answer: "requested",
+          interrupts: onceEach(41),
+        },
+      );
+    },
+  ),
+);
+
+/** Find the most requests of one kind that were under way at once. */
+function peakOf(events: readonly string[], kind: "cancel" | "interrupt") {
+  let open = 0;
+
+  let peak = 0;
+
+  for (const event of events) {
+    const begins = event.startsWith(`begin ${kind}`);
+
+    const ends = event.startsWith(`end ${kind}`);
+
+    open += Number(begins) - Number(ends);
+
+    peak = Math.max(peak, open);
+  }
+
+  return peak;
+}
+
+it.effect(
+  "keep sixteen requests of each of the first two phases under way at once",
+  Effect.fn(
+    /** Forty jobs and forty descendants are more than one phase may ask at once. */
+    function* boundRequestsUnderWay() {
+      const shells = numbered("sh", 40);
+
+      const sessions = numbered("ses", 40);
+
+      const service = pacedService(
+        {
+          jobs: shells.map(parentCommand),
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions),
+          changes: [silenceAfterParent],
+        },
+        timeFor([], 0, 500),
+      );
+
+      yield* stopWithPlaced(service, service.stopper.placed);
+
+      // The product names this limit stopConcurrency.
+      expectStop(
+        {
+          cancellations: peakOf(service.events, "cancel"),
+          interrupts: peakOf(service.events, "interrupt"),
+        },
+        {
+          cancellations: 16,
+          interrupts: 16,
+        },
+      );
+    },
+  ),
+);
+
+it.effect(
+  "begin each phase only after every request of the one before it has ended",
+  Effect.fn(
+    /** The first request of each of the first two phases ends last. */
+    function* orderPhases() {
+      const service = pacedService(
+        {
+          jobs: [commandJob("sh_a"), commandJob("sh_b")],
+          active: ["ses_parent", "ses_a", "ses_b"],
+          below: childrenOfParent("ses_a", "ses_b"),
+          changes: [silenceAfterParent],
+        },
+        timeFor(["cancel sh_a", "interrupt ses_b"], 2_000, 1_000),
+      );
+
+      yield* stopWithPlaced(service, service.stopper.placed);
+
+      expectStop(service.events, [
+        "begin cancel sh_a",
+        "begin cancel sh_b",
+        "end cancel sh_b",
+        "end cancel sh_a",
+        "begin interrupt ses_b",
+        "begin interrupt ses_a",
+        "end interrupt ses_a",
+        "end interrupt ses_b",
+        "begin interrupt ses_parent",
+        "end interrupt ses_parent",
+      ]);
+    },
+  ),
+);
+
+it.effect(
+  "send every request of a pass that began in time and begin no further pass",
+  Effect.fn(
+    /**
+     * The places take 111 seconds, so the two minutes pass while the requests are under way.
+     * Another pass would find everything at rest and confirm the stop.
+     */
+    function* finishBegunPass() {
+      const service = pacedService(
+        {
+          jobs: [commandJob("sh_a")],
+          active: ["ses_parent", "ses_a"],
+          below: childrenOfParent("ses_a"),
+          changes: [silenceAfterParent],
+        },
+        timeFor([], 0, 10_000),
+      );
+
+      /** Answer with the places only shortly before the two minutes are over. */
+      function placeLate(session: string) {
+        return Effect.delay(service.stopper.placed(session), 111_000);
+      }
+
+      const observed = yield* stopWithPlaced(service, placeLate);
+
+      expectStop(observed, {
+        answer: "UnknownOutcome",
+        calls: [...reads, "cancel sh_a", "interrupt ses_a", "interrupt ses_parent"],
+      });
+    },
+  ),
+);
+
+/** One denied request of a phase beside requests which are still under way. */
+type PhaseDenialRow = {
+  /** Name the phase of the denied request. */
+  readonly phase: string;
+
+  /** List the running jobs. */
+  readonly jobs: readonly RunningJob[];
+
+  /** List the working descendants in the order of their interrupts. */
+  readonly sessions: readonly string[];
+
+  /** List the requests which would lose their answer after the time of a request. */
+  readonly pending: readonly string[];
+
+  /** Name the denied request, which is the last one of its phase. */
+  readonly denied: string;
+};
+
+/** Tell whether an event is the end of a request. */
+function isEnd(event: string) {
+  return event.startsWith("end ");
+}
+
+it.effect.each<PhaseDenialRow>([
+  {
+    phase: "job cancellations",
+    jobs: numbered("sh", 9).map(parentCommand),
+    sessions: ["ses_a"],
+    pending: numbered("sh", 8).map(cancelOf),
+    denied: "cancel sh_9",
+  },
+  {
+    phase: "interrupts of the descendants",
+    jobs: [],
+    sessions: numbered("ses_w", 9),
+    pending: numbered("ses_w", 8).map(interruptOf),
+    denied: "interrupt ses_w_9",
+  },
+])(
+  "end at once at a denial among the $phase",
+  Effect.fn(
+    /** The requests under way are given up, and the prompted session gets nothing. */
+    function* endPhaseAtDenial({ jobs, sessions, pending, denied }: PhaseDenialRow) {
+      const service = pacedService(
+        {
+          jobs,
+          active: ["ses_parent", ...sessions],
+          below: childrenOfParent(...sessions.toReversed()),
+          faults: [...lostAnswers(pending), faultAt(denied, 1, "Denied")],
+        },
+        timeFor(pending, requestTimeout),
+      );
+
+      const fiber = yield* Effect.forkChild(answerOf(stopWork(service.stopper, "ses_parent")));
+
+      // Only the second of the reads passes before the requests go out.
+      yield* TestClock.adjust("1 second");
+
+      const endedAtOnce = fiber.pollUnsafe() !== undefined;
+
+      yield* TestClock.adjust("10 minutes");
+
+      expectStop(
+        {
+          endedAtOnce,
+          answer: yield* Fiber.join(fiber),
+          prompted: service.countOf("interrupt ses_parent"),
+          ended: service.events.filter(isEnd),
+        },
+        {
+          endedAtOnce: true,
+          answer: "Denied",
+          prompted: 0,
+          ended: [`end ${denied}`],
         },
       );
     },

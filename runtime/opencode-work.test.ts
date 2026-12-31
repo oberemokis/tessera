@@ -7,6 +7,7 @@ import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
 import {
   type CommandReport,
+  hasSavedEnd,
   type ObservedAttempt,
   observeWork,
   provesEnd,
@@ -222,6 +223,7 @@ function snapshot(differences: Partial<WorkSnapshot>): WorkSnapshot {
     ended: new Set<string>(),
     below: directlyBelow,
     strays: new Map(),
+    latestStrays: new Map(),
     ...differences,
   };
 }
@@ -1818,6 +1820,17 @@ const savedChildCommand: NewWork = {
   },
 };
 
+/** A command of a session that only a child of the prompted session started. */
+const savedGrandchildCommand: NewWork = {
+  key: "msg_b2/call_1",
+  kind: "command",
+  needs: "check",
+  native: {
+    shell: "sh_d",
+    session: "ses_b",
+  },
+};
+
 /** Report a saved unit whose work still runs. */
 function savedRunning({ key }: NewWork): WorkObservation {
   return {
@@ -1898,6 +1911,12 @@ test.each<SavedEndRow>([
     record: "an unproven command of another session",
     units: [...ownUnits, strayUnit],
     observations: [...ownEnds, savedUnproven(strayUnit)],
+    ended: true,
+  },
+  {
+    record: "a running command of a grandchild",
+    units: [...ownUnits, savedGrandchildCommand],
+    observations: [...ownEnds, savedRunning(savedGrandchildCommand)],
     ended: true,
   },
   {
@@ -2341,6 +2360,43 @@ function readSavedKeys() {
       const sql = yield* SqlClient.SqlClient;
 
       return savedKeys(yield* workStore(sql).read(target));
+    },
+  );
+}
+
+/** List the saved reports of one entry. */
+function reportsOf(entry: SavedWork) {
+  return entry.record.observations;
+}
+
+/** Tell whether a report proves an end. */
+function provesExit({ process }: WorkObservation) {
+  return process === "exited";
+}
+
+/** Name the unit of a report. */
+function reportKey({ key }: WorkObservation) {
+  return key;
+}
+
+/** Read which starts of the parent have a saved end, and what the store says about the attempt. */
+function readProof() {
+  return Effect.gen(
+    /** Read through a store that has written nothing. */
+    function* readSavedProof() {
+      const sql = yield* SqlClient.SqlClient;
+
+      const store = workStore(sql);
+
+      const saved = yield* store.read(target);
+
+      const proven = saved.flatMap(reportsOf).filter(provesExit).map(reportKey);
+
+      return {
+        child: proven.includes(childStart.key),
+        command: proven.includes(commandStart.key),
+        ended: yield* hasSavedEnd(store, target),
+      };
     },
   );
 }
@@ -2821,6 +2877,82 @@ function damageStray(reader: WorkReader): WorkReader {
   };
 }
 
+/** What one read of a history answers. */
+type HistoryRead = ReturnType<WorkReader["history"]>;
+
+/** What the reads of the history of the session without a start answer. */
+type ChangingReads = {
+  /** Answer the first read. */
+  readonly first: HistoryRead;
+
+  /** Answer every later read. */
+  readonly later: HistoryRead;
+};
+
+/** Let the history of the session without a start change after its first read. */
+function changeStray(reader: WorkReader, { first, later }: ChangingReads): WorkReader {
+  let next = first;
+
+  /** Take the answer of this read and move on to the later one. */
+  function takeAnswer() {
+    const answer = next;
+
+    next = later;
+
+    return answer;
+  }
+
+  /** Answer for this session in turn and for every other one as before. */
+  function history(session: string) {
+    return session === "ses_c" ? Effect.suspend(takeAnswer) : reader.history(session);
+  }
+
+  return {
+    ...reader,
+    history,
+  };
+}
+
+/** The messages of a session without a start which came to rest and began nothing. */
+const restedStray = [task("msg_c1"), reply("msg_c2"), rest("msg_c3")];
+
+/** A session without a start whose history grows between two reads. */
+type GrowingStrayRow = {
+  /** Name what the second read adds. */
+  readonly added: string;
+
+  /** Write the entries of the first read. */
+  readonly first: readonly object[];
+
+  /** Write the entries of every later read. */
+  readonly later: readonly object[];
+
+  /** Write the decision of the next observation, whose reads agree. */
+  readonly next: object;
+};
+
+/** The histories that change while the other parts of an observation are read. */
+const growingStrays: readonly GrowingStrayRow[] = [
+  {
+    added: "a prompt with a call that still runs",
+    first: restedStray,
+    later: [...restedStray, task("msg_c4"), reply("msg_c5", openCall("call_1"))],
+    next: unconfirmed("ses_c"),
+  },
+  {
+    added: "its first entries with a call that still runs",
+    first: [],
+    later: [task("msg_c1"), reply("msg_c2", openCall("call_1"))],
+    next: unconfirmed("ses_c"),
+  },
+  {
+    added: "a round that has already ended",
+    first: restedStray,
+    later: [...restedStray, task("msg_c4"), reply("msg_c5"), rest("msg_c6")],
+    next: passedAdvance,
+  },
+];
+
 /** Save a cancellation of the attempt. */
 function cancelAttempt() {
   return Effect.gen(
@@ -2828,7 +2960,10 @@ function cancelAttempt() {
     function* saveCancellation() {
       const sql = yield* SqlClient.SqlClient;
 
-      return yield* workStore(sql).cancel(target, provesEnd);
+      return yield* workStore(sql).cancel(target, {
+        confirmAccess: Effect.void,
+        hasEnded: provesEnd,
+      });
     },
   );
 }
@@ -3711,6 +3846,7 @@ postgresSuite(
               "command sh_c",
               "jobs ses_parent",
               "active",
+              "history ses_c",
             ],
           },
         );
@@ -3794,6 +3930,43 @@ postgresSuite(
     );
 
     test(
+      "save no proven end of a child whose own child still works",
+      /** The child has answered. The end of the command shows that ends are saved. */
+      async function holdChildOfGrandchild() {
+        await prepare();
+
+        const scene: Scene = {
+          ...finishedScene(cleanExit, 0),
+          child: [
+            task("msg_a1"),
+            reply(
+              "msg_a2",
+              toolCall("call_1", "subagent", {
+                status: "running",
+                sessionID: "ses_b",
+              }),
+            ),
+            rest("msg_a3"),
+          ],
+          below: new Map([...directlyBelow, ["ses_b", "ses_a"]]),
+          further: new Map([["ses_b", [task("msg_b1"), reply("msg_b2")]]]),
+          active: new Set(["ses_b"]),
+        };
+
+        await observe(fakeService(scene), scene);
+
+        const proof = await database().runPromise(readProof());
+
+        expectFacts(proof, {
+          child: false,
+          command: true,
+          ended: false,
+        });
+      },
+      60000,
+    );
+
+    test(
       "save nothing on an unreadable history of a session without a start",
       /** The control reads the same history without the damage. */
       async function refuseUnreadableStray() {
@@ -3855,6 +4028,7 @@ postgresSuite(
               "command sh_a",
               "jobs ses_parent",
               "active",
+              "history ses_c",
             ],
           },
         );
@@ -3920,6 +4094,144 @@ postgresSuite(
             rested: passedAdvance,
           },
         );
+      },
+      60000,
+    );
+
+    test.each<GrowingStrayRow>(growingStrays)(
+      "hold once when the second read of a session without a start adds $added",
+      /** The next observation of the same scene reads one history twice. */
+      async function holdGrownStray({ first, later, next }) {
+        await prepare();
+
+        const scene = strayScene(first);
+
+        const growing = changeStray(fakeService(scene).reader, {
+          first: Effect.succeed(first),
+          later: Effect.succeed(later),
+        });
+
+        const held = await database().runPromise(observeWith(growing, scene.parent));
+
+        const after = await database().runPromise(observeWith(growing, scene.parent));
+
+        expectFacts(
+          {
+            held,
+            released: releasesLease(held),
+            after,
+          },
+          {
+            held: unconfirmed("ses_c"),
+            released: false,
+            after: next,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "read the sessions without a start again after the activity and advance on equal reads",
+      /** One of them rests and the other has no entry. */
+      async function readStraysTwice() {
+        await prepare();
+
+        const scene: Scene = {
+          ...strayScene(restedStray),
+          below: new Map([...besideChild, ["ses_d", "ses_parent"]]),
+        };
+
+        const service = fakeService(scene);
+
+        const decision = await observe(service, scene);
+
+        expectFacts(
+          {
+            decision,
+            calls: service.calls,
+          },
+          {
+            decision: passedAdvance,
+            calls: [
+              "descendants ses_parent",
+              "history ses_a",
+              "history ses_c",
+              "history ses_d",
+              "command sh_a",
+              "jobs ses_parent",
+              "active",
+              "history ses_c",
+              "history ses_d",
+            ],
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
+        end: "is lost",
+        later: failRead(),
+        answer: "UnknownOutcome",
+      },
+      {
+        end: "is denied",
+        later: failDenied(),
+        answer: "Denied",
+      },
+    ])(
+      "answer $answer when the second read of a session without a start $end",
+      /** The control reads the same history twice without a failure. */
+      async function failSecondStrayRead({ later, answer }) {
+        await prepare();
+
+        const scene = strayScene(restedStray);
+
+        const { reader } = fakeService(scene);
+
+        const failing = changeStray(reader, {
+          first: Effect.succeed(restedStray),
+          later,
+        });
+
+        const spoiled = await database().runPromise(answerOf(observeWith(failing, scene.parent)));
+
+        const whole = await database().runPromise(answerOf(observeWith(reader, scene.parent)));
+
+        expectFacts(
+          {
+            spoiled,
+            whole,
+          },
+          {
+            spoiled: answer,
+            whole: passedAdvance,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "fail with an unknown outcome when a session without a start holds only a moved location",
+      /** Such a history does not begin with a prompt, so it cannot be read. */
+      async function refuseMovedStray() {
+        await prepare();
+
+        const moved = strayScene([
+          {
+            id: "msg_c1",
+            type: "location-switched",
+          },
+        ]);
+
+        const answer = await database().runPromise(
+          answerOf(observeWith(fakeService(moved).reader, moved.parent)),
+        );
+
+        expectFacts(answer, "UnknownOutcome");
       },
       60000,
     );
@@ -4048,8 +4360,8 @@ postgresSuite(
 
     /** A command which starts after every end of the attempt is saved. */
     type LaterCommandRow = {
-      /** Name the client whose session starts the command. */
-      readonly client: string;
+      /** Name the session which starts the command. */
+      readonly origin: string;
 
       /** Show the service while the command runs. */
       readonly running: Scene;
@@ -4079,7 +4391,7 @@ postgresSuite(
 
     test.each<LaterCommandRow>([
       {
-        client: "a session of another client",
+        origin: "a session of another client",
         running: strayScene(strayMessages, stillRunning),
         stopped: strayScene(strayReturned(0), cleanExit),
         key: strayKey,
@@ -4088,7 +4400,7 @@ postgresSuite(
         last: passedAdvance,
       },
       {
-        client: "the prompted session",
+        origin: "the prompted session",
         running: {
           ...finishedScene(cleanExit, 0),
           parent: resumedParent,
@@ -4120,7 +4432,7 @@ postgresSuite(
         },
       },
     ])(
-      "answer $answer when $client runs a command after the end",
+      "answer $answer when $origin runs a command after the end",
       /** The command holds the attempt back in both cases, until its end is saved. */
       async function cancelBesideLaterCommand({ running, stopped, key, answer, cancelled, last }) {
         await prepare();

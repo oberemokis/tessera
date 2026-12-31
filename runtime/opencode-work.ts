@@ -96,8 +96,14 @@ export type WorkSnapshot = {
   /** Hold every session below the prompted one, each with the session directly above it. */
   readonly below: ReadonlyMap<string, string>;
 
-  /** Hold the IDs of the active sessions, read last. */
+  /** Hold the IDs of the active sessions, read after everything above. */
   readonly active: ReadonlySet<string>;
+
+  /**
+   * Hold the histories of the same sessions as `strays`, read again after the activity. Only the
+   * hold on an attempt that could advance is judged from them.
+   */
+  readonly latestStrays: ReadonlyMap<string, WorkHistory>;
 
   /** Hold the keys of the units whose end was saved earlier. */
   readonly ended: ReadonlySet<string>;
@@ -992,7 +998,7 @@ function incompleteRead(failure: RuntimeFailure) {
   return failure.reason === "Denied" ? failure : uncertain;
 }
 
-/** Read the session and its background work once. */
+/** Read the session and its background work once, and the sessions without a start twice. */
 function readSnapshot(
   reader: WorkReader,
   work: ObservedWork,
@@ -1012,8 +1018,12 @@ function readSnapshot(
 
       const jobs = yield* reader.jobs(work.session);
 
-      // Read last, so that work that begins during the earlier reads cannot look quiet.
+      // Read after the work, so that work that begins during the earlier reads cannot look quiet.
       const active = yield* reader.active;
+
+      // Read after the activity, because an interrupt can end a session between the reads above. It
+      // is no longer active then, and its first history misses what it did in the meantime.
+      const latestStrays = yield* readStrays(reader, below, histories);
 
       return {
         session: work.session,
@@ -1023,6 +1033,7 @@ function readSnapshot(
         jobs,
         below,
         active,
+        latestStrays,
         ended,
       };
     },
@@ -1206,23 +1217,33 @@ function unconfirmedSession(work: ObservedWork) {
   return hasConfirmedRest(work) ? undefined : work.session;
 }
 
-/** Tell whether the last call of a session has no proven end. One without any entry has no call. */
+/** Tell whether a session has a round and the last one has no proven end. */
 function lacksEnd(history: WorkHistory) {
-  // A session without any history entry has begun nothing yet, so nothing in it could end.
-  return history.ids.length > 0 && endsPending(history);
+  // Only a prompt makes a session work, so one without a round has nothing that could end.
+  return history.rounds.length > 0 && endsPending(history);
 }
 
-/** Name the first session without a start whose last call has no proven end. */
-function unendedStray({ strays }: WorkSnapshot) {
-  /** Tell whether the end of one of these sessions is missing. */
+/** Return the ID of the last entry of a history, or nothing if it has no entry. */
+function lastEntry({ ids }: WorkHistory) {
+  return ids.at(-1);
+}
+
+/** Name the first session without a start that did something during the read or has no end. */
+function unendedStray({ strays, latestStrays }: WorkSnapshot) {
+  /** Tell whether a session went on between its two reads or its last round has no end. */
   function isUnended(session: string) {
-    const history = strays.get(session);
+    const earlier = strays.get(session) ?? emptyHistory;
+
+    const latest = latestStrays.get(session) ?? emptyHistory;
+
+    // The units come from the first read, so a command that began after it is not accounted for.
+    const wentOn = lastEntry(earlier) !== lastEntry(latest);
 
     // An interrupted session leaves the active ones a moment before its history shows the rest.
-    return history !== undefined && lacksEnd(history);
+    return wentOn || lacksEnd(latest);
   }
 
-  return [...strays.keys()].find(isUnended);
+  return [...latestStrays.keys()].find(isUnended);
 }
 
 /** Name what can still go on although every saved end is proven. The first rule counts. */
