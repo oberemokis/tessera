@@ -1902,12 +1902,25 @@ function linkedCheckout() {
   };
 }
 
+/** Hold the decisions about one loaded copy with and without a supplied one. */
+type LoadedCopyDecisions = {
+  /** The decision while the submission holds a copy too. */
+  readonly refused: ReturnType<typeof judge>;
+
+  /** The decision while the submission holds no copy. */
+  readonly accepted: ReturnType<typeof judge>;
+};
+
+/** Judge one loaded root instruction beside one supplied copy and beside none. */
+function judgeWithAndWithoutCopy(part: ContextPart, directory: string): LoadedCopyDecisions {
+  return {
+    refused: judgeLoadedRoot(part, 1, directory),
+    accepted: judgeLoadedRoot(part, 0, directory),
+  };
+}
+
 /** The loaded part is one copy, so it passes only without a supplied one. */
-function expectOneLoadedCopy(part: ContextPart, directory: string) {
-  const refused = judgeLoadedRoot(part, 1, directory);
-
-  const accepted = judgeLoadedRoot(part, 0, directory);
-
+function expectOneLoadedCopy({ refused, accepted }: LoadedCopyDecisions) {
   expectDecision(refused, refusal(finding("instructions", "Differs", "context")));
 
   expectDecision(accepted, admission(lenientRoute()));
@@ -1924,7 +1937,9 @@ it(
       title: join(link, "AGENTS.md"),
     };
 
-    expectOneLoadedCopy(part, directory);
+    const decisions = judgeWithAndWithoutCopy(part, directory);
+
+    expectOneLoadedCopy(decisions);
   },
 );
 
@@ -1934,7 +1949,9 @@ it(
   function refuseCopyInLinkedCheckout() {
     const { link } = linkedCheckout();
 
-    expectOneLoadedCopy(instructionPart(), link);
+    const decisions = judgeWithAndWithoutCopy(instructionPart(), link);
+
+    expectOneLoadedCopy(decisions);
   },
 );
 

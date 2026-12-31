@@ -388,28 +388,37 @@ function linkThrough(
   return join(first, below);
 }
 
+/** Separate a linux search path of this entry and an ordinary one. */
+function separateBeside({ checkout, moreTools }: Layout, entry: string) {
+  return separatedEnvironment(
+    {
+      PATH: [entry, moreTools].join(":"),
+    },
+    checkout,
+    "linux",
+  );
+}
+
+/** Hold what the separation made of a way through the checkout and of one around it. */
+type Separations = {
+  /** The environment of the search path with the entry that passes the checkout. */
+  readonly through: NodeJS.ProcessEnv;
+
+  /** The environment of the search path with the entry that never enters it. */
+  readonly around: NodeJS.ProcessEnv;
+};
+
 /**
  * Expect a search path without the way through the checkout but with the same way around it.
- * @param through Entry that passes the checkout.
- * @param around Entry of the same form that never enters it.
+ * @param observed What the separation made of the two ways.
+ * @param around Entry of the same form that never enters the checkout.
  */
-function expectOnlyWayAround({ checkout, moreTools }: Layout, through: string, around: string) {
-  /** Separate a search path of this entry and an ordinary one. */
-  function separateWith(entry: string) {
-    return separatedEnvironment(
-      {
-        PATH: [entry, moreTools].join(":"),
-      },
-      checkout,
-      "linux",
-    );
-  }
-
-  expectEnvironment(separateWith(through), {
+function expectOnlyWayAround({ moreTools }: Layout, observed: Separations, around: string) {
+  expectEnvironment(observed.through, {
     PATH: moreTools,
   });
 
-  expectEnvironment(separateWith(around), {
+  expectEnvironment(observed.around, {
     PATH: `${around}:${moreTools}`,
   });
 }
@@ -449,7 +458,12 @@ it.skipIf(isWindowsMachine).each<Chain>([
 
     const around = linkThrough(layout, chain, base, "outside");
 
-    expectOnlyWayAround(layout, through, around);
+    const observed = {
+      through: separateBeside(layout, through),
+      around: separateBeside(layout, around),
+    };
+
+    expectOnlyWayAround(layout, observed, around);
   },
 );
 
@@ -508,7 +522,88 @@ it.skipIf(isWindowsMachine).each([
 
     const around = leadThrough(layout, base, "outside");
 
-    expectOnlyWayAround(layout, through, around);
+    const observed = {
+      through: separateBeside(layout, through),
+      around: separateBeside(layout, around),
+    };
+
+    expectOnlyWayAround(layout, observed, around);
+  },
+);
+
+/**
+ * Lead a first link through a second one to a directory of the holder, then up and through a link
+ * in the holder. A link of the same name beside the second one never enters the holder, so a reader
+ * that drops `..` together with the name before it finds a way too.
+ * @returns The entry for a search path. Only the text of its link names `..`.
+ */
+function linkUpIntoHolder({ base, tools }: Layout, holder: string, name: string) {
+  const beside = join(base, `${name}-beside`);
+
+  const area = join(holder, `${name}-area`);
+
+  const areaLink = join(beside, "area");
+
+  const last = `${name}-last`;
+
+  const first = join(base, `${name}-first`);
+
+  mkdirSync(beside);
+
+  mkdirSync(area);
+
+  symlinkSync(tools, join(holder, last));
+
+  symlinkSync(tools, join(beside, last));
+
+  symlinkSync(area, areaLink);
+
+  // `join` would drop `..` together with the link before it.
+  symlinkSync(`${areaLink}/../${last}`, first);
+
+  return first;
+}
+
+it.skipIf(isWindowsMachine)(
+  "drop a linux PATH entry whose link target goes up from a link into the checkout",
+  /** E-13:AC-04: `..` leaves the place that the link before it leads to, not the link itself. */
+  function dropWayUpFromLink() {
+    const layout = createLayout();
+
+    const { base, checkout } = layout;
+
+    const through = linkUpIntoHolder(layout, checkout, "inside");
+
+    const around = linkUpIntoHolder(layout, base, "outside");
+
+    const observed = {
+      through: separateBeside(layout, through),
+      around: separateBeside(layout, around),
+    };
+
+    expectOnlyWayAround(layout, observed, around);
+  },
+);
+
+it.skipIf(isWindowsMachine)(
+  "drop the linux PATH entries in a checkout that the caller names through a link",
+  /** E-13:AC-04: the checkout is one place, however the caller and an entry spell it. */
+  function dropEntriesOfLinkedCheckout() {
+    const { base, checkout, tools } = createLayout();
+
+    const link = join(base, "checkout-link");
+
+    symlinkSync(checkout, link);
+
+    const given = {
+      PATH: [join(checkout, "tools"), join(link, "tools"), tools].join(":"),
+    };
+
+    const separated = separatedEnvironment(given, link, "linux");
+
+    expectEnvironment(separated, {
+      PATH: tools,
+    });
   },
 );
 

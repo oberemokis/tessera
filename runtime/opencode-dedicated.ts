@@ -352,8 +352,10 @@ const requireSameSettings = Effect.fn(function* ({ settings }: DedicatedPlan, di
 });
 
 /**
- * Create the private directory for the temporary files of the service. One that exists keeps its
- * content, because Tessera cannot tell whether anybody still needs it.
+ * Create the directory for the temporary files of the service. Only a new one is private to the
+ * current user, except on Windows. One that exists keeps its access rights. It also keeps its
+ * content, because Tessera cannot tell whether anybody still needs it. An existing link is
+ * followed unless it leads into the checkout.
  */
 function prepareTemporary({ data, checkout }: DedicatedPlan) {
   return Effect.try({

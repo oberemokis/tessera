@@ -527,7 +527,10 @@ function research(
  * @param options Service, project and access rule of the operation. Research cannot enforce the
  * approved route of a restricted stage, so its key must be absent.
  * @param profile Reviewed read profile, which is fixed when the layer is built.
- * @param approval Tessera approval of the read. Pass `noReadApproval` for a read that needs none.
+ * @param approval Tessera approval of the read. The terms of `readApproval` are fixed when the
+ * layer is built, so its `grant` serves only the operation that they name. Another operation or a
+ * new expiry needs a new layer. Pass `noReadApproval` for a read that needs none. It has no such
+ * limit.
  * @param permit Guard that runs inside the submission transaction. Without it every claim passes.
  * @returns A layer that provides `Research` and fails for an unsafe profile or a restricted route.
  */

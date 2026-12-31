@@ -159,6 +159,17 @@ function linkedCheckout() {
   return linked;
 }
 
+/** Create a checkout whose instructions are a link to its own file with the approved text. */
+function inwardLinkedCheckout() {
+  const linked = checkoutWith({
+    "rules.md": rules,
+  });
+
+  symlinkSync(join(linked, "rules.md"), join(linked, "AGENTS.md"));
+
+  return linked;
+}
+
 it.each([
   {
     problem: "a file that differs from its approval",
@@ -173,6 +184,11 @@ it.each([
   {
     problem: "a link to a file in another place",
     createRefused: linkedCheckout,
+    copy: rules,
+  },
+  {
+    problem: "a link to another file of the same checkout",
+    createRefused: inwardLinkedCheckout,
     copy: rules,
   },
 ])(

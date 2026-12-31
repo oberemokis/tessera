@@ -835,10 +835,15 @@ Tessera also sets `NoDefaultCurrentDirectoryInExePath` on Windows, so that an MC
 server that is named without a path is not taken from the checkout.
 
 Temporary files of the service go to `tmp` in the data directory. The start creates
-this directory and fails as `Unavailable` if it cannot, or if the path may lead into
-the checkout. On macOS and Linux only the current user has access to it. On Windows
-it inherits the access of its parent directory. Tessera never empties the directory,
-so remove old files yourself while no service uses it.
+this directory if it is missing. It fails as `Unavailable` if it cannot, or if the
+path may lead into the checkout. On macOS and Linux only the current user has access
+to a directory that the start creates. On Windows a new directory inherits the
+access of its parent directory.
+
+An existing `tmp` keeps its access rights. If it is a link, the start follows it
+unless it leads into the checkout. Give the service a data directory that only the
+current user can use. Tessera never empties `tmp`, so remove old files yourself
+while no service uses it.
 
 The service gets a free port on `127.0.0.1` and a new password. The start is
 recorded in `tessera-service.json` in the data directory: the process ID, the
@@ -1093,6 +1098,10 @@ observed with OpenCode 2.5.1 on macOS.
   answer is recorded. A slow database delays it.
 - Two approved root instructions are always refused if one contains the text of the
   other, because the shorter text then counts twice.
+- An approved root instruction that is a symbolic link is refused at the
+  `submission` under the rule `Differs`. This also holds for a link to a file of
+  the same checkout. Put a regular file there, and approve it again if its digest
+  has changed. For this rule the checkout itself may lie behind a link.
 - An MCP server can outlive a service that had to be killed. Tessera does not look
   for it.
 - The password of the service reaches neither the `shell` tool nor an MCP server.
@@ -1358,11 +1367,22 @@ receives these three terms. Let it compare them with the saved approval and
 refuse any other one, so that one consumed approval serves one read. It runs in
 the transaction that records the grant.
 
-A refused approval leaves the native request pending, so the same `grant` works
-after a valid one. If access ends after that transaction, the approval is spent
-without a read. A new operation then needs a new approval. After a lost reply use
-`observe` with the original profile and target. Never replay a fenced operation.
-A crash can leave an unknown outcome.
+The terms are fixed when the layer is built. The `grant` of a layer built with
+`readApproval` therefore serves only the operation that the terms name. `submit`
+and `observe` do not ask for the approval. A layer built with `noReadApproval` has
+no such limit.
+
+A refused approval leaves the native request pending. In the same layer a later
+`grant` works only before the expiry and only if `consume` then accepts the
+approval, for example once it has been granted. Another operation or a new expiry
+needs a layer built with a new `readApproval`. A pending request does not depend on
+the layer. The `grant` of a new layer with the same options and profile can still
+answer it.
+
+If access ends after the grant is recorded, the approval is spent without a read.
+A new operation then needs a new approval. After a lost reply use `observe` with
+the original profile and target. Never replay a fenced operation. A crash can
+leave an unknown outcome.
 
 Losing access while `submit` prepares the session leaves the operation blocked,
 even after access returns. If access ends once the research prompt is sent,

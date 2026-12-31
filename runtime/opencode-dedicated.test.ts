@@ -968,7 +968,31 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        part: "a command behind a link in the checkout",
+        part: "a command in a checkout that the plan names through a link",
+        /** E-13:AC-04: the program lies in the real checkout, which the plan spells otherwise. */
+        change: function launchBelowLinkedCheckout(layout) {
+          const command = join(layout.checkout, "program");
+
+          const checkout = join(layout.base, "checkout-link");
+
+          writeProgram(
+            {
+              ...layout,
+              command,
+            },
+            servingProgram(),
+          );
+
+          symlinkSync(layout.checkout, checkout);
+
+          return {
+            checkout,
+            command,
+          };
+        },
+      },
+      {
+        part: "a command whose links pass through the checkout",
         /** E-13:AC-04: neither the name of the program nor its last place lies in the checkout. */
         change: function launchAroundCheckout({ base, checkout, command }) {
           const inside = join(checkout, "program-link");
@@ -985,7 +1009,7 @@ describe.skipIf(process.platform === "win32")(
         },
       },
       {
-        part: "a command behind a link in the checkout",
+        part: "a command named by a link in the checkout",
         /** Name the program by a link that work on the project can point elsewhere. */
         change: function launchThroughCheckout({ checkout, command }) {
           const link = join(checkout, "program-link");
@@ -1064,6 +1088,23 @@ describe.skipIf(process.platform === "win32")(
           const home = join(base, "user-home-link");
 
           symlinkSync(userHome, home);
+
+          return {
+            home,
+          };
+        },
+      },
+      {
+        part: "the home that a link names as that of the current user",
+        /** E-13:AC-04: the system can call the home by a link, and the plan by its real path. */
+        change: function liveInLinkedUserHome({ base }) {
+          const home = createBelow(base, "user-home");
+
+          const userHome = join(base, "user-home-link");
+
+          symlinkSync(home, userHome);
+
+          vi.mocked(homedir).mockReturnValue(userHome);
 
           return {
             home,
