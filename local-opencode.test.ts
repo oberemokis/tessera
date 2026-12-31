@@ -648,6 +648,54 @@ const verifyApproval = Effect.gen(function* () {
   expectNoExposureAfterApproval(yield* approver.exposed, false);
 });
 
+/** The plugin gave exactly this stable error name. */
+function expectDecisionError(observed: unknown, expected: string) {
+  expect(observed).toEqual({
+    error: expected,
+  });
+}
+
+/** Only the start of the operator left a receipt, so no decision was recorded. */
+function expectNoDecisionReceipt(observed: readonly SqlConnection.Row[]) {
+  expect(observed).toEqual([ownerCommand()]);
+}
+
+/** Name a source digest with a rejection, then with an approval. */
+const verifySourceDigest = Effect.gen(
+  /** The plugin refuses the first input itself, and the server judges the second one. */
+  function* nameDigestWithBothActions() {
+    const api = yield* listen(yield* setup);
+
+    const lead = yield* listen(yield* approverSession());
+
+    const { ticket } = yield* api.start({
+      payload: start,
+    });
+
+    const approver = yield* openCode(lead.server, {
+      ...owner,
+      actorId: initial.approverId,
+    });
+
+    const named = {
+      ...decision(ticket),
+      sourceDigest: "a".repeat(64),
+    };
+
+    const rejection = {
+      ...named,
+      action: "reject",
+    };
+
+    expectDecisionError(yield* approver.call("decide", rejection), "invalid");
+
+    // The run has no issue, so the server has no record with this digest.
+    expectDecisionError(yield* approver.call("decide", named), "source");
+
+    expectNoDecisionReceipt(yield* receipts);
+  },
+);
+
 /** An attached file is refused, and the reason names the way to supply it. */
 function expectRefusedAttachment(observed: unknown) {
   expect(observed).toEqual({
@@ -862,6 +910,16 @@ postgresSuite(
       /** Approval binds the approver's decision to the frozen plan and current ticket version. */
       function bindApprovalToCurrentTicket() {
         return check(verifyApproval);
+      },
+      45000,
+    );
+
+    test(
+      "take a source digest with an approval alone",
+
+      /** A rejection that names a record is an invalid input and never a lost service. */
+      function takeDigestWithApproval() {
+        return check(verifySourceDigest);
       },
       45000,
     );

@@ -266,6 +266,47 @@ function removalOf(run: string, changes: Partial<Removal> = {}): Removal {
   };
 }
 
+/** Build a captured record with a quote and a content version of its own. */
+function recordNamed(name: string): SavedIssue {
+  return {
+    ...quoting(name),
+    contentVersion: sha256(name),
+  };
+}
+
+/** Name the second execution of the run `a`, with a record of its own. */
+function secondExecution(): RunSource {
+  return {
+    ...sourceFor("a", recordNamed("A requirement of the second execution")),
+    executionId: "EXEC-second",
+    requestId: "REQUEST-second",
+  };
+}
+
+/** Name the run `b` whose execution has the ID of the execution of the run `a`. */
+function sameExecutionId(): RunSource {
+  return {
+    ...sourceFor("b", recordNamed("A requirement of the other run")),
+    executionId: "EXEC-a",
+  };
+}
+
+/** Build the removal of the second execution of the run `a` under a request key. */
+function removalOfSecondExecution(requestId: string) {
+  return removalOf("a", {
+    executionId: "EXEC-second",
+    requestId,
+  });
+}
+
+/** Build the removal of the run `b` under a request key. */
+function removalOfSameExecutionId(requestId: string) {
+  return removalOf("b", {
+    executionId: "EXEC-a",
+    requestId,
+  });
+}
+
 /** Name the facts of the start that a removal leaves readable. */
 function removalFreeStart(run: string) {
   return {
@@ -1185,6 +1226,124 @@ postgresSuite(
         expectOneRemoval(results);
 
         expectEqual((await removalAudit()).map(eventOf), ["write"]);
+      },
+    );
+
+    /** Store a source without a journal event, whose ID and sequence its neighbor may hold. */
+    async function storeNeighbor(source: RunSource) {
+      const { projectId, runId, executionId } = source;
+
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      await database().runPromise(
+        sql`insert into tessera_runs values(${projectId},${runId},1) on conflict do nothing`,
+      );
+
+      await database().runPromise(
+        sql`insert into tessera_executions
+          values(${projectId},${runId},${executionId},'running')`,
+      );
+
+      await database().runPromise(recordRunSource(source));
+    }
+
+    /** Store the run `a`, its second execution and the run that shares its execution ID. */
+    async function storeNeighbors() {
+      await store(sourceFor("a"));
+
+      await storeNeighbor(secondExecution());
+
+      await storeNeighbor(sameExecutionId());
+    }
+
+    /** Read every column of one execution, the captured text included. */
+    async function wholeRow({ projectId, runId, executionId }: ExecutionKey) {
+      const sql = await database().runPromise(SqlClient.SqlClient);
+
+      return database().runPromise(
+        sql`select * from tessera_run_sources
+          where project_id=${projectId} and run_id=${runId} and execution_id=${executionId}`,
+      );
+    }
+
+    test(
+      "empty one execution and keep every column of its neighbors",
+      /** A neighbor shares the run or the execution ID, and each is emptied only when asked. */
+      async function removeBesideNeighbors() {
+        await storeNeighbors();
+
+        const second = await wholeRow(secondExecution());
+
+        const namesake = await wholeRow(sameExecutionId());
+
+        await removed(removalOf("a"));
+
+        expectRefusedSource(await load(keyFor("a")), "Removed");
+
+        expectEqual(await wholeRow(secondExecution()), second);
+
+        expectEqual(await wholeRow(sameExecutionId()), namesake);
+
+        await removed(removalOfSecondExecution("REQUEST-remove-second"));
+
+        expectRefusedSource(await load(secondExecution()), "Removed");
+
+        expectEqual(await wholeRow(sameExecutionId()), namesake);
+      },
+    );
+
+    test(
+      "refuse the key of a removal for a neighbor of the removed execution",
+      /** Both neighbors keep their rows, and a key of their own removes each of them. */
+      async function reuseKeyForNeighbor() {
+        await storeNeighbors();
+
+        await removed(removalOf("a"));
+
+        const second = await wholeRow(secondExecution());
+
+        const namesake = await wholeRow(sameExecutionId());
+
+        expectConflict(await remove(removalOfSecondExecution("REQUEST-remove-a")));
+
+        expectConflict(await remove(removalOfSameExecutionId("REQUEST-remove-a")));
+
+        expectEqual(await wholeRow(secondExecution()), second);
+
+        expectEqual(await wholeRow(sameExecutionId()), namesake);
+
+        await removed(removalOfSecondExecution("REQUEST-remove-second"));
+
+        await removed(removalOfSameExecutionId("REQUEST-remove-b"));
+      },
+    );
+
+    test(
+      "repeat a removal and receive the receipt of its own record",
+      /** Three records differ, and their executions share a run or an execution ID. */
+      async function repeatBesideNeighbors() {
+        await storeNeighbors();
+
+        const removals = [
+          removalOf("a"),
+          removalOfSecondExecution("REQUEST-remove-second"),
+          removalOfSameExecutionId("REQUEST-remove-b"),
+        ];
+
+        const sources = [sourceFor("a"), secondExecution(), sameExecutionId()];
+
+        for (const removal of removals) {
+          await removed(removal);
+        }
+
+        for (const [index, removal] of removals.entries()) {
+          const record = sources[index]?.source;
+
+          expect(await removed(removal)).toMatchObject({
+            contentVersion: record?.contentVersion,
+            sourceDigest: sha256(JSON.stringify(record)),
+          });
+        }
       },
     );
 

@@ -798,6 +798,34 @@ const cancelled = {
   },
 };
 
+/** A digest of no stored record is refused, and the same approval without it passes. */
+const verifySourceDigestOption = Effect.gen(
+  /** Name a digest for a run without an issue, then approve without one. */
+  function* approveWithAndWithoutDigest() {
+    const api = yield* listen(yield* setup);
+
+    const lead = yield* listen(yield* approverSession());
+
+    const { ticket } = yield* api.start({
+      payload: start,
+    });
+
+    const args = decision(ticket.digest, "approve");
+
+    yield* invoke(lead.server, [...args, "--source-digest", "a".repeat(64)], 5, "source");
+
+    const accepted = yield* invoke(lead.server, args);
+
+    expectPrinted(accepted, {
+      requestId: "REQUEST-decision",
+      ticket: {
+        ...ticket,
+        cursor: 2,
+      },
+    });
+  },
+);
+
 /** Verify watch reconnects once, supports explicit resumption, and stops when credentials rotate. */
 const verifyWatch = Effect.gen(function* () {
   const api = yield* listen(yield* setup);
@@ -1331,6 +1359,54 @@ test(
   30000,
 );
 
+/** The body of the one request carries the digest exactly as the flag gave it. */
+function expectSentDigest(observed: readonly string[], sourceDigest: string) {
+  expectRequestCount(observed, 1);
+
+  expect(JSON.parse(observed[0] ?? "null")).toMatchObject({
+    action: "approve",
+    sourceDigest,
+  });
+}
+
+/** Refuse other texts and a rejection before any request, and send a well formed digest. */
+const verifySourceDigestForm = Effect.gen(
+  /** Count the requests that the server received after each command. */
+  function* judgeDigestTexts() {
+    const { requests, ipc } = yield* serveReceipt(
+      /** Send the declared receipt in full. */
+      function sendWhole(wire) {
+        return wire;
+      },
+    );
+
+    const args = [...decision("b".repeat(64), "approve"), "--source-digest"];
+
+    for (const value of ["", "abc", "A".repeat(64), "a".repeat(65)]) {
+      yield* invoke(ipc, [...args, value], 2, "invalid");
+    }
+
+    const rejection = [...decision("b".repeat(64), "reject"), "--source-digest", "a".repeat(64)];
+
+    yield* invoke(ipc, rejection, 2, "invalid");
+
+    expectRequestCount(requests, 0);
+
+    yield* invoke(ipc, [...args, "a".repeat(64)]);
+
+    expectSentDigest(requests, "a".repeat(64));
+  },
+);
+
+test(
+  "send a well formed source digest and refuse any other text before a request",
+  /** The CLI judges the form of the digest and the action that names it. */
+  function judgeSourceDigestForm() {
+    return Effect.runPromise(Effect.scoped(verifySourceDigestForm));
+  },
+  30000,
+);
+
 test(
   "accept a whole IPC receipt after one request and never fall back to TCP",
   /** The CLI finishes on a whole receipt even though the Windows relay then disconnects. */
@@ -1425,6 +1501,16 @@ postgresSuite(
         return check(verifyRejection);
       },
       15000,
+    );
+
+    test(
+      "send the source digest of an approval to the server",
+
+      /** The server answers a digest of no record with a source conflict. */
+      function sendSourceDigest() {
+        return check(verifySourceDigestOption);
+      },
+      20000,
     );
 
     test(

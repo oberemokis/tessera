@@ -1,7 +1,7 @@
 import { continueWith, type NextStep, runWorkflow } from "./workflow.ts";
 import { jsonDigest, sha256 } from "./digest.ts";
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import { Effect, Option, Result, Schema as S } from "effect";
+import { Cause, Effect, type Exit, Option, Result, Schema as S } from "effect";
 import { SqlClient } from "effect/sql";
 import {
   agentBinding,
@@ -1468,7 +1468,23 @@ function recordRefusedHandoff({ ticket, start }: Run, grant: Work["grant"]) {
   }).pipe(Effect.mapError(reportUncertainOutcome));
 }
 
-/** Withhold the work once the actor who started the run may not read its issue any more. */
+/**
+ * Require the record that the host was asked about, because it can be replaced, emptied or lost
+ * while the host answers. One gap stays open: a removal between this look and the prompt has the
+ * effect of a removal right after the prompt.
+ */
+const requireSameSource = Effect.fn(function* (run: Run, digest: string) {
+  const current = yield* findRunSource(run.ticket).pipe(Effect.mapError(reportUncertainOutcome));
+
+  if (current?.digest !== digest) {
+    return yield* uncertain;
+  }
+});
+
+/**
+ * Withhold the work once the actor who started the run may not read its issue any more, or once the
+ * record of the issue changed while its host was asked.
+ */
 const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Work["grant"]) {
   if (!handsOffWork(run)) {
     return;
@@ -1495,26 +1511,82 @@ const admitHandoff = Effect.fn(function* (host: GuidedHost, run: Run, grant: Wor
   if (verdict !== "allow") {
     return yield* uncertain;
   }
+
+  yield* requireSameSource(run, stored.digest);
+});
+
+/** Name the expected errors of an admission. */
+type AdmissionError = Effect.Error<ReturnType<typeof admitHandoff>>;
+
+/** End a refused step with its own error, or with that of the policy check if it fails too. */
+const endRefusedStep = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  cause: Cause.Cause<AdmissionError>,
+) {
+  yield* currentPolicy(host, run);
+
+  return yield* Effect.failCause(cause);
+});
+
+/** End an interrupted or broken step as it ended, whatever the policy check answers. */
+const endStoppedStep = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  cause: Cause.Cause<AdmissionError>,
+) {
+  // Only what the check saves matters here. Its failure must not replace the end of the step.
+  yield* Effect.exit(currentPolicy(host, run));
+
+  return yield* Effect.failCause(cause);
+});
+
+/** Ask the current policy once after every end that is no success, then end the step. */
+const endAdmission = Effect.fn(function* (
+  host: GuidedHost,
+  run: Run,
+  exit: Exit.Exit<unknown, AdmissionError>,
+) {
+  if (exit._tag === "Success") {
+    return;
+  }
+
+  const { cause } = exit;
+
+  const isRefused = Option.isSome(Cause.findErrorOption(cause));
+  if (isRefused) {
+    return yield* endRefusedStep(host, run, cause);
+  }
+
+  return yield* endStoppedStep(host, run, cause);
 });
 
 /**
- * Admit the handoff, and ask the current policy when that fails. An error of the policy check
- * replaces the first one.
+ * Admit the handoff, and save a withdrawal of the approval when that does not succeed. An error of
+ * the policy check replaces an error of the admission, but no interruption and no defect.
  */
 const admitHandoffUnderPolicy = Effect.fn(function* (
   host: GuidedHost,
   run: Run,
   grant: Work["grant"],
 ) {
-  /** Save a withdrawal that happened while the issue could not be confirmed. */
-  function saveWithdrawal() {
-    return currentPolicy(host, run);
+  /** Decide with the policy how the step ends. */
+  function end(exit: Exit.Exit<unknown, AdmissionError>) {
+    return endAdmission(host, run, exit);
   }
 
-  // The failure ends the step before its own policy check. A withdrawal that nobody saved by then
-  // would be forgotten as soon as the authority returns, and the old approval would count again.
-  // One gap remains: an interruption, for example by a timeout, is no failure, so it saves nothing.
-  yield* admitHandoff(host, run, grant).pipe(Effect.tapError(saveWithdrawal));
+  // Without a success the step ends before its own policy check. A withdrawal that nobody saved by
+  // then would be forgotten once the authority returns, and the old approval would count again.
+  // One gap remains: a process that stops while the host is silent can save nothing.
+  yield* Effect.uninterruptibleMask(
+    /** Let an interruption reach the admission, but not the policy check after it. */
+    function admitThenCheck(restore) {
+      const admission = restore(admitHandoff(host, run, grant));
+
+      // A finalizer would combine a failure of the check with the end of the admission.
+      return Effect.flatMap(Effect.exit(admission), end);
+    },
+  );
 });
 
 /** Retire committed work or advance one authorized step at the current cursor. */

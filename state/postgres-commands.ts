@@ -315,7 +315,9 @@ type RemovalEvent =
   /** Another request removed the text, or the request key removed the text of another execution. */
   | "conflict"
   /** The run does not exist, or it started without an issue. */
-  | "absent";
+  | "absent"
+  /** The start named an issue, and its record is missing. */
+  | "lost";
 
 /**
  * Record how a permitted removal ended. The entry of a receipt belongs to the transaction that

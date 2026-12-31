@@ -394,6 +394,23 @@ const follow = Command.make(
   ),
 );
 
+/** Leave the key out, because an absent digest must not change the digest of the request. */
+function noRecord() {
+  return {};
+}
+
+/** Approve only the captured record that the caller read. */
+function requestedRecord(sourceDigest: string) {
+  return {
+    sourceDigest,
+  };
+}
+
+/** Return the digest of the captured record, or an empty object when the flag is absent. */
+function namedRecord(sourceDigest: Option.Option<string>) {
+  return Option.isSome(sourceDigest) ? requestedRecord(sourceDigest.value) : noRecord();
+}
+
 /** Record a decision on the plan the caller inspected. */
 const decide = Command.make(
   "decide",
@@ -402,13 +419,20 @@ const decide = Command.make(
     ...ticket,
     /** Choose approval or rejection of this plan. */
     action: Flag.Literals("action", ["approve", "reject"]),
+    /** Bind an approval to the captured record that `source` showed. */
+    sourceDigest: Flag.optional(
+      Flag.String("source-digest").pipe(
+        Flag.withDescription("The sourceDigest that source showed. Only for an approval."),
+      ),
+    ),
   },
   Effect.fn(
     /** Submit a validated approval or rejection for the exact plan ticket. */
-    function* submitTicketDecision(args) {
+    function* submitTicketDecision({ sourceDigest, ...args }) {
       const payload = yield* input(Decision, {
         schemaVersion: 1,
         ...args,
+        ...namedRecord(sourceDigest),
       });
 
       const api = yield* client;

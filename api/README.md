@@ -178,9 +178,10 @@ Under `/v1/projects/{projectId}` the following `GET` routes expose:
   `inputEvidence` is an optional reference. Reading the plan does not
   grant access to the bytes. For a run from an issue, `issue` names the
   installation, repository ID and number, the captured `version` and `ready`.
-  It holds no text of the issue. The server asks the host of the issue to
-  confirm the caller's access on every read. If the access is refused or cannot
-  be confirmed, `issue` is `"withheld"` and the rest of the plan is still shown.
+  It holds no text of the issue and does not show the `sourceDigest` of `/source`.
+  The server asks the host of the issue to confirm the caller's access on every
+  read. If the access is refused or cannot be confirmed, `issue` is `"withheld"`
+  and the rest of the plan is still shown.
   `ready` is `true` once a trusted review settles every captured statement.
   `ready: false` alone does not [block an approval](#runs-from-an-issue).
   Both views show the [files of the run](#what-the-plan-and-the-status-show) in `inputs`.
@@ -195,9 +196,10 @@ Under `/v1/projects/{projectId}` the following `GET` routes expose:
   exists.
 - `/runs/{runId}/executions/{executionId}/source`: the captured issue of an
   execution with the start that named it, its version, the time of the capture
-  and the brief with its quotes. `current` tells whether the host still holds
-  the captured content. An execution without an issue returns 404, and so does one
-  whose text was [removed](#remove-the-captured-text).
+  and the brief with its quotes. `sourceDigest` is the digest of the stored record,
+  which [an approval can name](#runs-from-an-issue). `current` tells whether the
+  host still holds the captured content. An execution without an issue returns
+  404, and so does one whose text was [removed](#remove-the-captured-text).
 
 Both issue routes check the caller's access to the repository on every call, and
 again after the audit row is written. If the access ended by then, the server
@@ -225,8 +227,8 @@ has reason `request` for key reuse with changed input, for another removal of a
 text that is already removed or for the request ID of another removal, `version` for a
 stale ticket, wrong digest or invalid transition, `inputs` for a start whose
 [files](#images-and-documents) are too large together, or `source` for an approval
-that the [issue of the run](#runs-from-an-issue) blocks. A reply to a pending
-decision has [reasons of its own](#send-a-reply). The server checks the
+that the [issue of the run or the record that it names](#runs-from-an-issue)
+blocks. A reply to a pending decision has [reasons of its own](#send-a-reply). The server checks the
 current role before reporting a stale ticket or a blocked approval, and before
 it asks the host of an issue. A decision or control with no verifiable execution
 returns 403, just like a role denial. Refresh status before a new action. Command
@@ -256,6 +258,12 @@ approved, resumed or handed to an agent, but it can be cancelled. An internal no
 is found only when the comments are read, so it blocks `/source` and `approve`, but
 not `resume` or a handoff. The same holds for comments that GitLab may hide and
 Tessera could not read: `/source` and `approve` return 503.
+
+Before you approve, read `/source` and send its `sourceDigest` with `approve`. The approval
+then counts only for the record that you read. If the stored record has another digest, or the
+run has no issue, the answer is 409 with reason `source`, and the host of the issue is not
+asked. Without the field the approval binds the record that is stored at that moment, and you
+cannot notice that it was replaced after you read it. A `reject` with the field returns 400.
 
 An approval records the content version that it accepts and the digest of the stored
 record. If the stored issue is replaced afterwards, even under the same version, it is
@@ -287,14 +295,19 @@ granted operation, but no text of the issue. A check without an answer leaves no
 A step that hands work to the agent asks for the issue first. If that fails, Tessera
 also asks the current policy, so it saves a withdrawal of the approval that happened
 meanwhile, and an error of the policy replaces the first one. A step that is interrupted
-while the host does not answer, for example by a timeout, saves no withdrawal: if the
-authority returns before the next step, the old approval counts again.
+while the host does not answer, for example by a timeout, saves the withdrawal as well and
+still ends as interrupted. Only a server that stops while the host is silent saves none: if
+the authority returns before the next step, the old approval counts again.
 
-After a conflict with reason `source`, read `/source`:
+After a conflict with reason `source`, read `/source` again:
 
-1. If `brief` lists `conflicts` or `questions`, or counts `unreviewedComments`,
+1. If it returns 404, there is no record to name: the run has no issue, or its text was
+   removed since.
+2. If `sourceDigest` is not the one that you sent, review the record that is shown now
+   before you approve with its digest.
+3. If `brief` lists `conflicts` or `questions`, or counts `unreviewedComments`,
    have the brief reviewed on the trusted host and approve again.
-2. If `current` is `false`, reject the run and start a new one. The captured
+4. If `current` is `false`, reject the run and start a new one. The captured
    issue never changes, so a review cannot bring the run up to date.
 
 Known limits:
@@ -349,7 +362,7 @@ remove it. The receipt then holds the stored version and digest, which the text 
 to match.
 
 Each permitted request leaves one audit row with the action `write.removeSource`, the run and
-the execution, except after a 503. Its event names the outcome:
+the execution, unless the database fails. Its event names the outcome:
 
 | Event | Outcome |
 | --- | --- |
@@ -357,11 +370,11 @@ the execution, except after a 503. Its event names the outcome:
 | `replay` | The same request had removed it before and got the first receipt. |
 | `conflict` | 409: another request removed the text, or the request ID belongs to another removal. |
 | `absent` | 404: the run is unknown or has no issue. |
+| `lost` | 503: the run named an issue, but its record is missing. |
 
 A 403 leaves one row with the result `denied` that names neither the run nor the request ID.
-If the grant ended during the commit, the row of the outcome stays beside it. If the record
-of a run that named an issue is missing, or the database fails, the answer is 503 and there
-is no row. No row holds the reason.
+If the grant ended during the commit, the row of the outcome stays beside it. If the database
+fails, the answer is 503 and there is no row. No row holds the reason.
 
 Afterwards the readers and commands answer like this:
 
@@ -381,9 +394,11 @@ Limits of a removal:
 - Tessera removes a text only on request. There is no period after which it does so.
 - A removal does not stop an agent that already works. It stops the next handoff, so cancel
   the run if it should not go on.
-- A step that already asks the host about its issue can still hand off its work, even if the
-  text is removed or replaced meanwhile. No text of the issue reaches the agent through
-  this, and the handoff after it stops.
+- A step that asks the host about its issue looks at the record again after the answer. It
+  stops with `Uncertain` if the record was removed or replaced meanwhile. A removal in the
+  short time between this look and the prompt has the effect of a removal right after the
+  prompt: the handoff happens and the next one stops. No text of the issue reaches the agent
+  through this.
 - A removal does not check whether the caller may read the issue at its host. The two grants
   decide alone, and the receipt shows the version and the digest.
 - The history of the executor, such as an OpenCode session, is out of reach. So are the
@@ -751,7 +766,10 @@ execution IDs to inspect the phase and frozen plan. For
 `decide --action approve`, `decide --action reject`, `pause`, `resume` or
 `cancel`, supply those IDs, the
 ticket's `--digest` and `--cursor`, the authenticated `--actor` and a new
-`--request`. On a lost response the [client](cli-client.ts) retries once
+`--request`. For a run from an issue, `decide --action approve` also takes the optional
+`--source-digest` with the `sourceDigest` that `source` printed, to
+[approve only that record](#runs-from-an-issue). With `--action reject` the flag
+is `invalid`. On a lost response the [client](cli-client.ts) retries once
 with the same identity. If the result is still uncertain, repeat the exact
 command. `evidence` takes `--project`, `--owner` and `--digest` from the
 project and evidence reference and returns `{ ownerId, digest, base64 }`.
@@ -940,7 +958,10 @@ agent mentions or skills. For example:
 - `plan` takes `runId` and `executionId`. In the assigned approver's service,
   inspect the frozen plan before `/tessera-decide`. Send its ticket's `runId`,
   `executionId`, `digest` and `cursor` (as `expectedVersion`), a new `requestId`
-  and `action` (`approve` or `reject`).
+  and `action` (`approve` or `reject`). For a run
+  [from an issue](#runs-from-an-issue), `approve` also takes the optional
+  `sourceDigest`. No plugin command shows it, so read it with the `source`
+  command of the [terminal client](#terminal-client).
 - `pending` lists the [pending decisions](#pending-decisions) of an execution, and
   `answer` replies to one. Neither approves a plan.
 

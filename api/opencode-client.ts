@@ -14,7 +14,15 @@ import {
   invalidInput,
   progressHeaders,
 } from "./client.ts";
-import { Answer, Artifact, Decision, Selection, Start, Target } from "./operations.ts";
+import {
+  Answer,
+  Artifact,
+  Decision,
+  recordOnlyWithApproval,
+  Selection,
+  Start,
+  Target,
+} from "./operations.ts";
 
 const strict = {
   onExcessProperty: "error",
@@ -42,8 +50,14 @@ const attachment = S.Struct({
   after: S.optionalKey(S.NonEmptyString),
 });
 
-/** Supply decision details without actor ID, project ID, or schema version. */
-const decision = S.Struct(Struct.omit(Decision.fields, ["actorId", "projectId", "schemaVersion"]));
+/**
+ * Supply decision details without actor ID, project ID, or schema version. The fields of `Decision`
+ * come without its filter. If the filter were missing here, the API client would refuse the input
+ * only later, and that failure reads as `unavailable`.
+ */
+const decision = S.Struct(
+  Struct.omit(Decision.fields, ["actorId", "projectId", "schemaVersion"]),
+).check(recordOnlyWithApproval);
 
 /** Supply a reply to a native request without project ID or schema version. */
 const answer = S.Struct(Struct.omit(Answer.fields, ["projectId", "schemaVersion"]));

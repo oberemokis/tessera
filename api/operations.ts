@@ -117,7 +117,34 @@ export const Control = S.Struct({
   ]),
 });
 
-/** Answer the pending approval for exactly this plan digest and cursor. */
+/** The part of a decision that tells whether it may name a captured record. */
+type RecordChoice = {
+  /** The answer to the pending plan. */
+  readonly action:
+    /** An approval relies on the captured record. */
+    | "approve"
+    /** A rejection relies on no record. */
+    | "reject";
+
+  /** The digest of the record that the approver read. */
+  readonly sourceDigest?: string;
+};
+
+/** Let only an approval name a record, because a rejection accepts none. */
+function namesRecordToApprove({ action, sourceDigest }: RecordChoice) {
+  return action === "approve" || sourceDigest === undefined;
+}
+
+/**
+ * Refuse a rejection that names a record, because only an approval relies on one. A form that is
+ * built from `Decision.fields` has to apply this filter itself.
+ */
+export const recordOnlyWithApproval = S.makeFilter(namesRecordToApprove);
+
+/**
+ * Answer the pending approval for exactly this plan digest and cursor. A rejection that carries a
+ * `sourceDigest` is invalid.
+ */
 export const Decision = S.Struct({
   /** Specify the execution, schema version, actor, request, plan digest, and expected cursor for approval. */
   ...change,
@@ -128,7 +155,12 @@ export const Decision = S.Struct({
     /** Reject the plan matching the specified digest and cursor. */
     "reject",
   ]),
-});
+  /**
+   * Optionally name the captured record that the approver read, by the `sourceDigest` of the
+   * source. Without it, the approval binds the record that is stored when it is given.
+   */
+  sourceDigest: S.optionalKey(digest),
+}).check(recordOnlyWithApproval);
 
 /** A receipt always identifies the original committed version, even after later commands. */
 export const Receipt = S.Struct({
@@ -542,6 +574,9 @@ export const RunSource = S.Struct({
 
   /** Receive the version of the captured content. */
   version: captured.contentVersion,
+
+  /** Receive the digest of the stored record, which an approval of the run can name. */
+  sourceDigest: digest,
 
   /** Receive the time of the capture in milliseconds since the Unix epoch. */
   observedAt: captured.observedAt,
@@ -1175,8 +1210,9 @@ export const Conflict = S.TaggedStruct("Conflict", {
     /** The command conflicts with run state, for example a stale start version, an existing execution, or a mismatched cursor or plan digest. */
     "version",
     /**
-     * The issue of the run changed after its capture, or its brief has an open item. The approval
-     * needs a new review. Nothing was stored, so the same request can be sent again.
+     * The issue of the run changed after its capture, or its brief has an open item. The same reason
+     * tells that the approval names another record than the stored one, or that the run has no issue.
+     * The approval needs a new review. Nothing was stored, so the request ID can be used again.
      */
     "source",
     /** The listed inputs are too large together. Nothing was stored. */

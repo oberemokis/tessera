@@ -1093,6 +1093,88 @@ postgresSuite(
       },
     );
 
+    /** Store another run whose execution has the ID of the execution of the run `a`. */
+    function* insertNamesakeExecution(source: ReturnType<typeof savedIssue>) {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`insert into tessera_runs values(${start.projectId},'RUN-b',1)`;
+
+      yield* sql`insert into tessera_executions
+        values(${start.projectId},'RUN-b','EXEC-a','running')`;
+
+      yield* recordRunSource({
+        projectId: start.projectId,
+        runId: "RUN-b",
+        executionId: "EXEC-a",
+        actorId: start.actorId,
+        requestId: "REQUEST-b",
+        profile: "default",
+        source,
+      });
+    }
+
+    test(
+      "give two runs that share an execution ID the digest of their own record",
+      /** Both records have the approved version, so only the run tells them apart. */
+      async function backfillNamesakeDigests() {
+        await database().runPromise(beforeSourceBindings);
+
+        const captured = savedIssue();
+
+        const shorter = savedIssue({
+          statements: captured.statements.slice(0, 2),
+        });
+
+        await database().runPromise(insertSourceExecution("a", captured));
+
+        await database().runPromise(Effect.fn(insertNamesakeExecution)(shorter));
+
+        const approval = {
+          version: captured.contentVersion,
+          denied: false,
+          execution: "EXEC-a",
+        };
+
+        const answers: readonly StoredAnswer[] = [
+          {
+            ...approval,
+            run: "a",
+            request: "REQUEST-approve-a",
+          },
+          {
+            ...approval,
+            run: "b",
+            request: "REQUEST-approve-b",
+          },
+        ];
+
+        for (const answer of answers) {
+          await database().runPromise(Effect.fn(insertEarlierAnswer)(answer));
+        }
+
+        await database().runPromise(migrate);
+
+        const sql = await database().runPromise(SqlClient.SqlClient);
+
+        expectBackfilledDigests(
+          await database().runPromise(
+            sql`select request_id,source_digest from tessera_client_commands
+              order by request_id collate "C"`,
+          ),
+          [
+            {
+              request_id: "REQUEST-approve-a",
+              source_digest: sha256(JSON.stringify(captured)),
+            },
+            {
+              request_id: "REQUEST-approve-b",
+              source_digest: sha256(JSON.stringify(shorter)),
+            },
+          ],
+        );
+      },
+    );
+
     test(
       "only one writer advances a run at the expected version",
       /** Only one competing start advances the run from version 1 to version 2. */

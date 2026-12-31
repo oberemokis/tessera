@@ -680,11 +680,11 @@ function briefView({ statements }: SavedIssue, brief: IssueBrief): SourceView["b
 type StoredSource = Effect.Success<ReturnType<typeof loadRunSource>>;
 
 /**
- * Leave out the saved binding, which only a later read of the same target needs, and the digest of
- * the stored record, which the client does not need.
+ * Leave out the saved binding, which only a later read of the same target needs. An approver can
+ * send the digest back, so that the approval counts only for the record shown here.
  */
 function sourceView(
-  { source, actorId, requestId, profile }: StoredSource,
+  { source, digest, actorId, requestId, profile }: StoredSource,
   current: boolean,
   brief: IssueBrief,
 ): SourceView {
@@ -704,6 +704,7 @@ function sourceView(
       ...issue,
     },
     version: contentVersion,
+    sourceDigest: digest,
     observedAt,
     current,
     brief: briefView(source, brief),
@@ -891,9 +892,16 @@ function refusalEvent(error: Effect.Error<ReturnType<typeof removeRunSource>>) {
     return "conflict";
   }
 
-  const isAbsent = error._tag === "RunSourceRefused" && error.reason === "Absent";
+  if (error._tag !== "RunSourceRefused") {
+    return undefined;
+  }
 
-  return isAbsent ? "absent" : undefined;
+  // A removal accepts a damaged text, so it is refused as damaged only if the record is missing.
+  if (error.reason === "Damaged") {
+    return "lost";
+  }
+
+  return error.reason === "Absent" ? "absent" : undefined;
 }
 
 /**
@@ -1157,7 +1165,10 @@ function namesIssue(input: Command): input is IssueStart {
   return "issue" in input && input.issue !== undefined;
 }
 
-/** The issue of the run changed after its capture, or its brief has an open item. */
+/**
+ * The issue of the run changed after its capture, its brief has an open item, or the approval names
+ * a record that the run does not hold.
+ */
 const sourceConflict = {
   conflict: "source",
 } as const;
@@ -1913,7 +1924,7 @@ const auditConflict = Effect.fn(function* (
   cause:
     /** The plan advanced past the submitted version. */
     | "conflict"
-    /** The issue of the run changed, or its brief has an open item. */
+    /** The issue changed, its brief has an open item, or the approval names another record. */
     | "source",
 ) {
   const visible = yield* visibleRun(access, input);
@@ -2104,6 +2115,17 @@ function inspectSource(
   return action === "approve" ? compareSource(issues, source) : confirmStanding(issues, source);
 }
 
+/** End a command by its issue. Only a caller who may see the run learns about the conflict. */
+const blockBySource = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
+  const audited = yield* auditConflict(access, input, "source");
+
+  return (
+    audited && {
+      blocked: sourceConflict,
+    }
+  );
+});
+
 /** Turn the decision about the issue into a preparation. Only `allow` reaches the transaction. */
 const applyVerdict = Effect.fn(function* (
   access: SessionAccess,
@@ -2121,17 +2143,22 @@ const applyVerdict = Effect.fn(function* (
     case "unavailable":
       return yield* Effect.fail(unavailable);
     case "changed":
-    case "unclear": {
-      const audited = yield* auditConflict(access, input, "source");
-
-      return (
-        audited && {
-          blocked: sourceConflict,
-        }
-      );
-    }
+    case "unclear":
+      return yield* blockBySource(access, input);
   }
 });
+
+/** Read the digest of the record that an approval names. A resumption has no such field. */
+function namedDigest(input: IssueAction) {
+  return "sourceDigest" in input ? input.sourceDigest : undefined;
+}
+
+/** The approver read another record than the stored one. Without a digest nobody can tell. */
+function namesOtherRecord(input: IssueAction, { digest }: JudgedSource) {
+  const named = namedDigest(input);
+
+  return named !== undefined && named !== digest;
+}
 
 /** Judge a new approval or resumption by the stored issue of its run. */
 const judgeAction = Effect.fn(function* (
@@ -2139,6 +2166,12 @@ const judgeAction = Effect.fn(function* (
   input: IssueAction,
   stored: JudgedSource,
 ) {
+  // Compare before the issue host is asked. The transaction needs no comparison of its own, because
+  // `requireJudgement` proves under the lock that the stored record is still this one.
+  if (namesOtherRecord(input, stored)) {
+    return yield* blockBySource(access, input);
+  }
+
   const issues = yield* openIssues(access.session);
 
   const standing = yield* inspectSource(input, issues, stored.source);
@@ -2156,10 +2189,17 @@ function losesApproval({ action }: IssueAction, { reason }: ExaminedRun) {
   return action === "resume" && reason !== undefined;
 }
 
-/** Check the issue of a run before a decision relies on it. A run without one asks nobody. */
+/**
+ * Check the issue of a run before a decision relies on it. A run without one asks nobody, but it
+ * refuses an approval that names a record.
+ */
 const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAction) {
   const stored = yield* Effect.result(loadRunSource(input));
-  if (startedWithoutIssue(stored)) {
+
+  const withoutIssue = startedWithoutIssue(stored);
+
+  const reliesOnNothing = withoutIssue && namedDigest(input) === undefined;
+  if (reliesOnNothing) {
     return nothingPrepared;
   }
 
@@ -2186,6 +2226,11 @@ const prepareAction = Effect.fn(function* (access: SessionAccess, input: IssueAc
   const visible = yield* requireVisible(access, input, examined);
   if (!visible) {
     return false;
+  }
+
+  // The approval names a record, and this run never had one.
+  if (withoutIssue) {
+    return yield* blockBySource(access, input);
   }
 
   const record = yield* Effect.fromResult(stored);
@@ -2379,7 +2424,7 @@ function conflictFailure(
     | "request"
     /** The execution has advanced since the submitted version. */
     | "version"
-    /** The issue of the run needs a new review before the approval. */
+    /** The approver has to read the issue of the run again before the approval. */
     | "source"
     /** The listed inputs are too large together. */
     | "inputs",
