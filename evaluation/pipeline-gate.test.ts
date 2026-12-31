@@ -6,8 +6,12 @@ import {
   type Citation,
   type Conclusion,
   type Coverage,
+  type Pipeline,
+  type PipelineJob,
+  type PipelineLink,
   type Progress,
   type Section,
+  type TriggerJob,
 } from "../runtime/change-inspection.ts";
 import {
   changeIdentities,
@@ -23,18 +27,7 @@ import {
   type GateResult,
   type RequiredCheck,
 } from "./change-gate.ts";
-
-/** Receive one pipeline of an inspection. */
-type Pipeline = NonNullable<ChangeInspection["pipelines"]>["items"][number];
-
-/** Receive one job of a pipeline. */
-type PipelineJob = Pipeline["jobs"]["items"][number];
-
-/** Receive one job that starts another pipeline. */
-type TriggerJob = Pipeline["triggers"]["items"][number];
-
-/** Receive the address of a started pipeline. */
-type PipelineLink = NonNullable<TriggerJob["downstream"]>;
+import type { RequiredJob } from "./pipeline-gate.ts";
 
 /** Describe the progress and the end of a job or a pipeline. */
 type State = {
@@ -46,13 +39,7 @@ type State = {
 };
 
 /** Name one trigger job on the way to the required job. */
-type Step = {
-  /** Supply the name of the trigger job. */
-  readonly job: string;
-
-  /** Optionally name the project of the started pipeline. */
-  readonly projectId?: string;
-};
+type Step = NonNullable<RequiredJob["through"]>[number];
 
 /** Describe the parts of a finding that the contract fixes. */
 type Finding = {
@@ -134,6 +121,24 @@ const grandchildStep: Step = {
 
 const childPolicy = policyOf(throughJob(childStep));
 
+/** Lead to a child pipeline of the other project. */
+const toolingStep: Step = {
+  job: "child",
+  projectId: toolingId,
+};
+
+/** Describe a pipeline of the other project, which has commits of its own. */
+const elsewhere = {
+  projectId: toolingId,
+  sha: syntheticCommit("9a"),
+};
+
+/** Lead to the other project and from there back to the target. */
+const detourJob = throughJob(toolingStep, {
+  job: "grandchild",
+  projectId: targetId,
+});
+
 /** Point to one item of the sample. */
 function citationOf(kind: Citation["kind"], id: string, revision: string): Citation {
   return {
@@ -145,6 +150,12 @@ function citationOf(kind: Citation["kind"], id: string, revision: string): Citat
     digest: "0".repeat(64),
   };
 }
+
+/** Point to the trigger job of the first pipeline that starts the child. */
+const childTrigger = citationOf("triggerJob", "7001", commits.head);
+
+/** Point to the trigger job of the child that starts the grandchild. */
+const grandchildTrigger = citationOf("triggerJob", "7002", commits.head);
 
 /** Hold items that were read completely. */
 function complete<T>(items: readonly T[]): Section<T> {
@@ -266,7 +277,7 @@ function inspectionOf(
   };
 }
 
-/** Build a parent pipeline whose trigger job started the given one. */
+/** Build an inspection of a parent pipeline and the given one, which its trigger job started. */
 function familyOf(child: Pipeline, changes: Partial<TriggerJob> = {}): ChangeInspection {
   return inspectionOf([parentOf([triggerOf("7001", linkTo(child), changes)]), child]);
 }
@@ -284,15 +295,8 @@ function onJob(
   };
 }
 
-/** Reduce a reason. Incomplete coverage fixes no citation. */
-function findingOf({ code, check, citation }: GateReason): Finding {
-  if (code === "incompleteCoverage") {
-    return {
-      code,
-      check,
-    };
-  }
-
+/** Reduce a reason to all parts of a finding. */
+function citedFinding({ code, check, citation }: GateReason): Finding {
   return {
     code,
     check,
@@ -300,20 +304,36 @@ function findingOf({ code, check, citation }: GateReason): Finding {
   };
 }
 
-/** Read the category of a finding whose citation the contract leaves open. */
-function codeOf({ code }: GateReason) {
-  return code;
+/** Reduce a reason to a finding without its source. */
+function uncitedFinding({ code, check }: GateReason): Finding {
+  return {
+    code,
+    check,
+  };
 }
 
-/** Require the status and the findings of a judgement in the order of the policy. */
+/** Reduce a reason. Incomplete coverage fixes no citation. */
+function findingOf(reason: GateReason): Finding {
+  return reason.code === "incompleteCoverage" ? uncitedFinding(reason) : citedFinding(reason);
+}
+
+/**
+ * Require the status and the findings of a judgement in the order of the policy, and its limits if
+ * they are given.
+ */
 function expectJudgement(
   result: GateResult,
   status: GateResult["status"],
   reasons: readonly Finding[],
+  caveats?: GateResult["caveats"],
 ) {
   expect(result.status).toBe(status);
 
   expect(result.reasons.map(findingOf)).toEqual(reasons);
+
+  if (caveats) {
+    expect(result.caveats).toEqual(caveats);
+  }
 }
 
 /** Require a pass of the head with the given limits of its evidence. */
@@ -324,13 +344,6 @@ function expectPassed(result: GateResult, caveats: GateResult["caveats"] = ["wor
     reasons: [],
     caveats,
   });
-}
-
-/** Require an inconclusive result with one category, whatever it cites. */
-function expectCode(result: GateResult, code: GateReason["code"]) {
-  expect(result.status).toBe("inconclusive");
-
-  expect(result.reasons.map(codeOf)).toEqual([code]);
 }
 
 it(
@@ -365,7 +378,10 @@ it(
 
 it(
   "pass the job that succeeded in the newest pipeline of the head",
-  /** The CI file of a job is not compared, so this limit stays. */
+  /**
+   * The caveat `workflowUnverified` stays, because included files and project settings can change a
+   * job, and nothing compares them.
+   */
   function passNewestPipeline() {
     const inspection = inspectionOf([pipelineOf("901")]);
 
@@ -499,9 +515,7 @@ it.each<[string, State, GateReason["code"]]>([
 
     expectPassed(alone);
 
-    expectJudgement(result, "inconclusive", [onJob(code, newer.citation)]);
-
-    expect(result.caveats).toEqual([]);
+    expectJudgement(result, "inconclusive", [onJob(code, newer.citation)], []);
   },
 );
 
@@ -618,6 +632,30 @@ it(
 );
 
 it(
+  "explain a miss with the newest pipeline of its kind in any order of the list",
+  /** The host does not promise an order, and the newest run is the one to look at. */
+  function citeNewestNearMiss() {
+    const push = {
+      source: "push",
+    };
+
+    const older = pipelineOf("901", push);
+
+    const newer = pipelineOf("902", push);
+
+    const oldestFirst = judgeChange(inspectionOf([older, newer]), jobPolicy);
+
+    const newestFirst = judgeChange(inspectionOf([newer, older]), jobPolicy);
+
+    const expected = [onJob("wrongWorkflow", newer.citation)];
+
+    expectJudgement(oldestFirst, "inconclusive", expected);
+
+    expectJudgement(newestFirst, "inconclusive", expected);
+  },
+);
+
+it(
   "pass a pipeline of the fork only when the requirement names the fork",
   /** Without the name the target repository is meant. */
   function acceptNamedFork() {
@@ -628,19 +666,128 @@ it(
       projectId: forkId,
     };
 
-    const inspection = inspectionOf([
-      pipelineOf("901", {
-        projectId: forkId,
-      }),
-    ]);
+    const pipeline = pipelineOf("901", {
+      projectId: forkId,
+    });
+
+    const inspection = inspectionOf([pipeline]);
 
     const named = judgeChange(inspection, policyOf(forkJob));
 
     const unnamed = judgeChange(inspection, jobPolicy);
 
-    expectJudgement(named, "passed", []);
+    expectPassed(named);
 
-    expectCode(unnamed, "wrongProducer");
+    expectJudgement(unnamed, "inconclusive", [onJob("wrongProducer", pipeline.citation)]);
+  },
+);
+
+/** Require the job "test" of a pipeline that only another pipeline can start. */
+const startedSourceJob: RequiredCheck = {
+  kind: "job",
+  name: "test",
+  source: "parent_pipeline",
+};
+
+/** Start the green child of the head. */
+const startingParent = parentOf([triggerOf("7001", linkTo(downstreamOf("902")))]);
+
+it.each<[string, RequiredCheck, readonly Pipeline[], Finding]>([
+  [
+    "its source is required beside its parent",
+    startedSourceJob,
+    [startingParent, downstreamOf("902")],
+    onJob("wrongWorkflow", startingParent.citation, startedSourceJob),
+  ],
+  [
+    "its source is required and it is listed alone",
+    startedSourceJob,
+    [downstreamOf("902")],
+    onJob("missing", undefined, startedSourceJob),
+  ],
+  [
+    "the source of the change is required and it is listed alone",
+    testJob,
+    [downstreamOf("902")],
+    onJob("missing"),
+  ],
+])(
+  "never take a started pipeline as the first one when %s",
+  /** The same child passes behind its trigger job. */
+  function refuseStartedFirst(_name, required, pipelines, finding) {
+    const control = judgeChange(familyOf(downstreamOf("902")), childPolicy);
+
+    const result = judgeChange(inspectionOf(pipelines), policyOf(required));
+
+    expectPassed(control);
+
+    expectJudgement(result, "inconclusive", [finding]);
+  },
+);
+
+it(
+  "compare the names of jobs and trigger jobs exactly",
+  /** A newer green item whose name only begins like the required one does not count. */
+  function compareWholeNames() {
+    const failure = jobOf("5001", failed);
+
+    const pipeline = pipelineOf("901", {
+      jobs: complete([
+        failure,
+        jobOf("5002", {
+          name: "test-lint",
+        }),
+      ]),
+    });
+
+    const childFailure = jobOf("5003", failed);
+
+    const red = downstreamOf("903", {
+      jobs: complete([childFailure]),
+    });
+
+    const green = downstreamOf("902");
+
+    const parent = parentOf([
+      triggerOf("7001", linkTo(red)),
+      triggerOf("7002", linkTo(green), {
+        name: "child-docs",
+      }),
+    ]);
+
+    const direct = judgeChange(inspectionOf([pipeline]), jobPolicy);
+
+    const followed = judgeChange(inspectionOf([parent, red, green]), childPolicy);
+
+    expectJudgement(direct, "failed", [onJob("failed", failure.citation)]);
+
+    expectJudgement(followed, "failed", [
+      onJob("failed", childFailure.citation, throughJob(childStep)),
+    ]);
+  },
+);
+
+it.each<[string, State]>([
+  ["failed", failed],
+  ["is running", running],
+])(
+  "pass the green job of a pipeline that %s beside a failed job",
+  /** The state of the pipeline proves nothing about the required job. */
+  function ignorePipelineState(_name, state) {
+    const pipeline = pipelineOf("901", {
+      ...state,
+      jobs: complete([
+        jobOf("5001"),
+        jobOf("5002", {
+          ...failed,
+          name: "deploy",
+        }),
+      ]),
+    });
+
+    const result = judgeChange(inspectionOf([pipeline]), jobPolicy);
+
+    expectPassed(result);
   },
 );
 
@@ -665,9 +812,7 @@ it(
 
     expectJudgement(empty, "inconclusive", [onJob("missing")]);
 
-    expectJudgement(red, "failed", [onJob("failed", failure.citation)]);
-
-    expect(red.caveats).toEqual(["workflowUnverified"]);
+    expectJudgement(red, "failed", [onJob("failed", failure.citation)], ["workflowUnverified"]);
 
     expect(empty).not.toEqual(red);
   },
@@ -760,9 +905,9 @@ describe.each(incompleteCoverages)(
 
         expectPassed(control);
 
-        expectJudgement(result, "inconclusive", [onJob("incompleteCoverage", undefined, required)]);
+        const incomplete = onJob("incompleteCoverage", undefined, required);
 
-        expect(result.caveats).toEqual([]);
+        expectJudgement(result, "inconclusive", [incomplete], []);
       },
     );
   },
@@ -952,17 +1097,30 @@ it.each(jobStates)(
 
     expectPassed(control);
 
-    expectJudgement(result, status, [onJob(code, job.citation)]);
-
-    expect(result.caveats).toEqual(["workflowUnverified"]);
+    expectJudgement(result, status, [onJob(code, job.citation)], ["workflowUnverified"]);
   },
 );
 
 it(
   "pass the job of a child pipeline of the same commit",
-  /** The tested commit is known to be the head, so only the CI file stays unverified. */
+  /**
+   * The tested commit is known to be the head. The caveat `workflowUnverified` stays, because
+   * included files and project settings can change a job, and nothing compares them.
+   */
   function passChildJob() {
     const inspection = familyOf(downstreamOf("902"));
+
+    const result = judgeChange(inspection, childPolicy);
+
+    expectPassed(result);
+  },
+);
+
+it(
+  "pass the job of a child although its trigger job failed",
+  /** Once a pipeline started, only its required job counts. */
+  function ignoreTriggerState() {
+    const inspection = familyOf(downstreamOf("902"), failed);
 
     const result = judgeChange(inspection, childPolicy);
 
@@ -1058,7 +1216,7 @@ const unstartedTriggers: {
 ];
 
 it.each(unstartedTriggers)(
-  "judge a trigger job without a child pipeline that $name",
+  "judge a trigger job that $name and started no pipeline",
   /** With a child pipeline the job of the child passes. */
   function judgeUnstartedTrigger({ changes, status, code }) {
     const trigger = triggerOf("7001", null, changes);
@@ -1087,7 +1245,9 @@ it(
 
     expectPassed(control);
 
-    expectCode(result, "wrongRevision");
+    expectJudgement(result, "inconclusive", [
+      onJob("wrongRevision", childTrigger, throughJob(childStep)),
+    ]);
   },
 );
 
@@ -1125,7 +1285,7 @@ it.each<[string, Partial<Pipeline>]>([
     },
   ],
 ])(
-  "take no record under the ID of the started pipeline that is of %s",
+  "take no record of %s under the ID of the started pipeline",
   /** The trigger job is right, so only the record of the pipeline differs from its link. */
   function requireWholeAddress(_name, changes) {
     const child = downstreamOf("902");
@@ -1179,15 +1339,7 @@ it.each(numberings)(
 
 it.each<[string, Step, string, string]>([
   ["no project", childStep, toolingId, targetId],
-  [
-    "another project",
-    {
-      job: "child",
-      projectId: toolingId,
-    },
-    targetId,
-    toolingId,
-  ],
+  ["another project", toolingStep, targetId, toolingId],
 ])(
   "refuse a child of the wrong project when the step names %s",
   /** The child of the expected project passes the same step. */
@@ -1208,7 +1360,9 @@ it.each<[string, Step, string, string]>([
 
     expectJudgement(control, "passed", []);
 
-    expectCode(result, "wrongProducer");
+    expectJudgement(result, "inconclusive", [
+      onJob("wrongProducer", childTrigger, throughJob(step)),
+    ]);
   },
 );
 
@@ -1216,23 +1370,18 @@ it(
   "pass a child of a named other project with both limits of its evidence",
   /** The commit of another project differs from the head and does not show what was tested. */
   function passNamedProject() {
-    const child = downstreamOf("902", {
-      projectId: toolingId,
-      sha: syntheticCommit("9a"),
-    });
+    const child = downstreamOf("902", elsewhere);
 
-    const step: Step = {
-      job: "child",
-      projectId: toolingId,
-    };
-
-    const result = judgeChange(familyOf(child), policyOf(throughJob(step)));
+    const result = judgeChange(familyOf(child), policyOf(throughJob(toolingStep)));
 
     expectPassed(result, ["testedCommitUnknown", "workflowUnverified"]);
   },
 );
 
-/** Build a pipeline, its child and its grandchild, which holds the given jobs. */
+/**
+ * Build an inspection of a pipeline, its child and its grandchild, which holds the given jobs.
+ * `changes` applies to the child and, without `lastChanges`, also to the grandchild.
+ */
 function threeLevels(
   jobs: readonly PipelineJob[],
   changes: Partial<Pipeline> = {},
@@ -1270,7 +1419,11 @@ it(
 
     expectPassed(green);
 
-    expectCode(lacking, "missing");
+    const grandchild = citationOf("pipeline", "903", commits.head);
+
+    expectJudgement(lacking, "inconclusive", [
+      onJob("missing", grandchild, throughJob(childStep, grandchildStep)),
+    ]);
   },
 );
 
@@ -1278,19 +1431,28 @@ it(
   "keep the project of the step before for a second step that names none",
   /** The grandchild of the other project stays there, so it passes. */
   function inheritStepProject() {
-    const first: Step = {
-      job: "child",
-      projectId: toolingId,
-    };
+    const inspection = threeLevels([jobOf("5002")], elsewhere);
 
-    const inspection = threeLevels([jobOf("5002")], {
-      projectId: toolingId,
-      sha: syntheticCommit("9a"),
-    });
-
-    const result = judgeChange(inspection, policyOf(throughJob(first, grandchildStep)));
+    const result = judgeChange(inspection, policyOf(throughJob(toolingStep, grandchildStep)));
 
     expectPassed(result, ["testedCommitUnknown", "workflowUnverified"]);
+  },
+);
+
+it(
+  "refuse another commit in a later pipeline of the other project",
+  /** Within one project a started pipeline must repeat the commit of the one before. */
+  function refuseLaterCommit() {
+    const required = throughJob(toolingStep, grandchildStep);
+
+    const inspection = threeLevels([jobOf("5002")], elsewhere, {
+      projectId: toolingId,
+      sha: commits.previousHead,
+    });
+
+    const result = judgeChange(inspection, policyOf(required));
+
+    expectJudgement(result, "inconclusive", [onJob("wrongRevision", grandchildTrigger, required)]);
   },
 );
 
@@ -1298,26 +1460,25 @@ it(
   "keep both limits for a way that leaves the project and returns to it",
   /** The job is green in the target, but another project started the pipeline that holds it. */
   function rememberDetour() {
-    const out: Step = {
-      job: "child",
-      projectId: toolingId,
-    };
-
-    const back: Step = {
-      job: "grandchild",
-      projectId: targetId,
-    };
-
-    const elsewhere = {
-      projectId: toolingId,
-      sha: syntheticCommit("9a"),
-    };
-
     const inspection = threeLevels([jobOf("5002")], elsewhere, {});
 
-    const result = judgeChange(inspection, policyOf(throughJob(out, back)));
+    const result = judgeChange(inspection, policyOf(detourJob));
 
     expectPassed(result, ["testedCommitUnknown", "workflowUnverified"]);
+  },
+);
+
+it(
+  "refuse another commit of the target behind a way through another project",
+  /** The way returns to the project of the change, so its pipeline must run for the head. */
+  function refuseStaleReturn() {
+    const inspection = threeLevels([jobOf("5002")], elsewhere, {
+      sha: commits.previousHead,
+    });
+
+    const result = judgeChange(inspection, policyOf(detourJob));
+
+    expectJudgement(result, "inconclusive", [onJob("wrongRevision", grandchildTrigger, detourJob)]);
   },
 );
 
@@ -1342,9 +1503,9 @@ it.each<[string, ChangedFile]>([
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [onJob("workflowChanged", file.citation)]);
+    const changed = onJob("workflowChanged", file.citation);
 
-    expect(result.caveats).toEqual(["workflowUnverified"]);
+    expectJudgement(result, "inconclusive", [changed], ["workflowUnverified"]);
   },
 );
 
@@ -1500,7 +1661,7 @@ it.each<[string, readonly Pipeline[], RequiredCheck]>([
   },
 );
 
-it.each<[string, readonly Pipeline[]]>([
+it.each<[string, readonly Pipeline[], GatePolicy]>([
   [
     "pipeline",
     [
@@ -1509,6 +1670,7 @@ it.each<[string, readonly Pipeline[]]>([
         jobs: complete([jobOf("5001", failed)]),
       }),
     ],
+    jobPolicy,
   ],
   [
     "job",
@@ -1517,18 +1679,32 @@ it.each<[string, readonly Pipeline[]]>([
         jobs: complete([jobOf("5001"), jobOf("5001", failed)]),
       }),
     ],
+    jobPolicy,
+  ],
+  [
+    "started pipeline",
+    [
+      startingParent,
+      downstreamOf("902"),
+      downstreamOf("902", {
+        jobs: complete([jobOf("5002", failed)]),
+      }),
+    ],
+    childPolicy,
   ],
 ])(
   "report incomplete coverage for two states under the same ID of a %s",
   /** Nobody can tell which of both is the later state, whatever their order in the list. */
-  function refuseRepeatedId(_name, pipelines) {
-    const listed = judgeChange(inspectionOf(pipelines), policyOf(testJob));
+  function refuseRepeatedId(_name, pipelines, policy) {
+    const listed = judgeChange(inspectionOf(pipelines), policy);
 
-    const turned = judgeChange(inspectionOf(reversed(pipelines)), policyOf(testJob));
+    const turned = judgeChange(inspectionOf(reversed(pipelines)), policy);
 
-    expectJudgement(listed, "inconclusive", [onJob("incompleteCoverage")]);
+    const incomplete = onJob("incompleteCoverage", undefined, policy.checks[0]);
 
-    expectJudgement(turned, "inconclusive", [onJob("incompleteCoverage")]);
+    expectJudgement(listed, "inconclusive", [incomplete]);
+
+    expectJudgement(turned, "inconclusive", [incomplete]);
   },
 );
 
@@ -1631,6 +1807,24 @@ it.each<[string, object]>([
       name: "",
     },
   ],
+  [
+    "an empty path of the CI file",
+    {
+      configPath: "",
+    },
+  ],
+  [
+    "an empty source",
+    {
+      source: "",
+    },
+  ],
+  [
+    "an empty project",
+    {
+      projectId: "",
+    },
+  ],
 ])(
   "refuse a job requirement with %s",
   /** The same requirement with one valid step decodes. */
@@ -1717,15 +1911,23 @@ it(
 
     const unreported = judgeChange(inspectionOf([pipelineOf("901")]), policy);
 
+    const failingPipeline = pipelineOf("901", {
+      jobs: complete([failure]),
+    });
+
+    const both = judgeChange(inspectionOf([failingPipeline]), policy);
+
+    const unreportedStatus: Finding = {
+      code: "missing",
+      check: previewStatus,
+    };
+
     expectPassed(green, ["workflowUnverified", "producerUnproven"]);
 
     expectJudgement(red, "failed", [onJob("failed", failure.citation)]);
 
-    expectJudgement(unreported, "inconclusive", [
-      {
-        code: "missing",
-        check: previewStatus,
-      },
-    ]);
+    expectJudgement(unreported, "inconclusive", [unreportedStatus]);
+
+    expectJudgement(both, "failed", [unreportedStatus, onJob("failed", failure.citation)]);
   },
 );

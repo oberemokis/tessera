@@ -518,6 +518,11 @@ it.each<[string, readonly string[], string]>([
     [prefixed("01O ", "required check"), prefixed("01E+", "orphan rest")],
     "required check\norphan rest",
   ],
+  [
+    "a line that imitates a prefix behind a carriage return",
+    [prefixed("01O ", `required check\r${prefixed("01O+", " imitated")}`)],
+    `required check\n${prefixed("01O+", " imitated")}`,
+  ],
 ])(
   "remove the GitLab prefix of %s",
   /** Only the text of the job stays. */
@@ -533,7 +538,7 @@ it.each<[string, readonly string[], string]>([
 it.each<[string, string]>([
   ["a time and a number without a stream", "2026-12-31T10:49:03.542551Z 01 required check"],
   ["a time and another stream letter", "2026-12-31T10:49:03.542551Z 01X required check"],
-  ["a time of a GitHub log", "2026-12-31T10:49:03.5425510Z required check"],
+  ["a time of a GitHub log", "2026-12-31T10:49:03.5425510Z 01O required check"],
 ])(
   "keep every character of %s",
   /** Only the prefix of GitLab is removed. */
@@ -542,21 +547,22 @@ it.each<[string, string]>([
   },
 );
 
-it.each<[string, readonly string[], readonly string[]]>([
-  ["directly", [], []],
-  ["past the other stream", [prefixed("01E ", "warning")], ["warning"]],
+it.each<[string, string, readonly string[], readonly string[]]>([
+  ["directly", "01O", [], []],
+  ["past the other stream", "01O", [prefixed("01E ", "warning")], ["warning"]],
+  ["on a stream with a hexadecimal number", "0aO", [], []],
 ])(
   "redact a token that a GitLab log continues %s",
   /** The parts are joined before the token is looked for. */
-  async function redactContinued(_name, between, keptBetween) {
+  async function redactContinued(_name, stream, between, keptBetween) {
     const head = ["ghp", "A".repeat(10)].join("_");
 
     const tail = "B".repeat(26);
 
     const text = [
-      prefixed("01O ", `with ${head}`),
+      prefixed(`${stream} `, `with ${head}`),
       ...between,
-      prefixed("01O+", `${tail} now`),
+      prefixed(`${stream}+`, `${tail} now`),
     ].join("\n");
 
     const form: Form = {
@@ -642,13 +648,93 @@ it.each<[string, readonly string[], readonly string[]]>([
 
     const text = [received, prefixed("01O+", "B".repeat(26)), "\n"].join("");
 
+    // The cut falls inside the continued line, behind its prefix and a part of its text.
+    const receivedOfContinuation = 40;
+
     const excerpt = await excerptOfText(text, {
-      scanBytes: encoded(received).byteLength + 40,
+      scanBytes: encoded(received).byteLength + receivedOfContinuation,
     });
 
     expectAbsent(excerpt, head);
 
     expectCut(excerpt, kept);
+  },
+);
+
+/** Hold the first sentence of GitLab Runner when a log reaches the limit of the runner. */
+const limitReached = "Job's log exceeded limit of 4194304 bytes.";
+
+/** Hold the second sentence, which the runner writes on a line of its own. */
+const outputDropped = "Job execution will continue but no more output will be collected.";
+
+/**
+ * Write the notice of the runner as it follows the cut line, without a time or a stream. A real
+ * installation writes it in color.
+ */
+function limitNotice(color = `${escape}[33;1m`, reset = `${escape}[0;m`) {
+  return `\n${color}${limitReached}\n${outputDropped}${reset}\n`;
+}
+
+/** Start a token whose rest the runner did not write. */
+const tokenStart = ["ghp", "A".repeat(10)].join("_");
+
+it.each<[string, readonly string[], string, readonly string[]]>([
+  [
+    "the cut line directly follows its stream",
+    [prefixed("01O ", "one"), prefixed("01O ", "two"), prefixed("01O ", `with ${tokenStart}`)],
+    limitNotice(),
+    ["one", "two"],
+  ],
+  [
+    "a line of the other stream stands before the cut line",
+    [
+      prefixed("01O ", "one"),
+      prefixed("01E ", "two"),
+      prefixed("01E ", "three"),
+      prefixed("01O ", `with ${tokenStart}`),
+    ],
+    limitNotice(),
+    ["one", "two"],
+  ],
+  [
+    "the log has no GitLab prefixes",
+    ["one", "two", `with ${tokenStart}`],
+    limitNotice(),
+    ["one", "two"],
+  ],
+  [
+    "the notice has no color",
+    [prefixed("01O ", "one"), prefixed("01E ", "two"), prefixed("01O ", `with ${tokenStart}`)],
+    limitNotice("", ""),
+    ["one"],
+  ],
+  [
+    "the notice has no line feed at its end",
+    [prefixed("01O ", "one"), prefixed("01O ", "two"), prefixed("01O ", `with ${tokenStart}`)],
+    limitNotice().trimEnd(),
+    ["one", "two"],
+  ],
+])(
+  "leave out the open lines of a log that the runner cut when %s",
+  /** The rest of a token can be missing, and the notice is not a part of the output. */
+  async function dropNoticedCut(_name, lines, notice, kept) {
+    const excerpt = await excerptOfText(`${lines.join("\n")}${notice}`);
+
+    expectAbsent(excerpt, tokenStart);
+
+    expectCut(excerpt, kept);
+  },
+);
+
+it(
+  "keep every line when the sentences of the notice stand inside a log",
+  /** Only a notice at the end says that the runner cut the log. */
+  async function keepInnerNotice() {
+    const text = [prefixed("01O ", "one"), limitNotice(), prefixed("01O ", "two")].join("");
+
+    const excerpt = await excerptOfText(text);
+
+    expectLines(excerpt, ["one", limitReached, outputDropped, "two"]);
   },
 );
 

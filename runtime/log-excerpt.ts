@@ -315,11 +315,14 @@ function readStreamLine(line: string): StreamLine | undefined {
 
 /** Hold the lines of a log while their continuations are collected. */
 type OpenLines = {
-  /** Hold the parts of every line in the order of the log. */
-  readonly lines: string[][];
+  /**
+   * Hold every line in the order of the log. Each one is a string and not an array of its parts,
+   * because a log that holds only line feeds would then take several times the memory.
+   */
+  readonly lines: string[];
 
-  /** Hold the parts of the last line of each stream. */
-  readonly lastOfStream: Map<string, string[]>;
+  /** Hold the index of the last line of each stream. */
+  readonly lastOfStream: Map<string, number>;
 };
 
 /** Add one written line. It extends the last line of its stream or begins another one. */
@@ -327,7 +330,7 @@ function addLine({ lines, lastOfStream }: OpenLines, line: string) {
   const streamLine = readStreamLine(line);
 
   if (!streamLine) {
-    lines.push([line]);
+    lines.push(line);
 
     return;
   }
@@ -336,22 +339,15 @@ function addLine({ lines, lastOfStream }: OpenLines, line: string) {
 
   const continued = isContinuation ? lastOfStream.get(stream) : undefined;
 
-  if (continued) {
-    continued.push(text);
+  if (continued !== undefined) {
+    lines[continued] = (lines[continued] ?? "") + text;
 
     return;
   }
 
-  const begun = [text];
+  lastOfStream.set(stream, lines.length);
 
-  lines.push(begun);
-
-  lastOfStream.set(stream, begun);
-}
-
-/** Join the parts of one line. */
-function joinParts(parts: readonly string[]) {
-  return parts.join("");
+  lines.push(text);
 }
 
 /**
@@ -373,8 +369,8 @@ function joinStreams(text: string) {
 }
 
 /** Clean collected lines and replace the credentials in them. */
-function redactLines(lines: readonly (readonly string[])[]) {
-  const joined = lines.map(joinParts).join("\n");
+function redactLines(lines: readonly string[]) {
+  const joined = lines.join("\n");
 
   return redactCredentials(applyRules(joined, cleaningRules));
 }
@@ -430,33 +426,89 @@ function findLastEnd(text: string) {
   return Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
 }
 
-/** Decode the received bytes and drop a line whose end was not received. */
-function decodeStart({ bytes, isWhole }: LogStart) {
+/**
+ * Match the notice of GitLab Runner at the end of a log that reached the limit of the runner. It
+ * has no time and no stream, and a real installation writes it in color.
+ */
+const runnerNotice = new RegExp(
+  [
+    String.raw`\n(?:${escape}\[33;1m)?Job's log exceeded limit of \d+ bytes\.`,
+    String.raw`\nJob execution will continue but no more output will be collected\.`,
+    String.raw`(?:${escape}\[0;m)?\n?$`,
+  ].join(""),
+  "u",
+);
+
+/** Hold the decoded text of a log. */
+type LogText = {
+  /** Hold the text without the notice of the runner. */
+  readonly text: string;
+
+  /** State whether nothing is missing. Either this read or the runner can cut a log. */
+  readonly isWhole: boolean;
+};
+
+/** Drop a cut last line without a GitLab prefix. One with a prefix goes with its stream later. */
+function dropCutLine(text: string) {
+  const start = text.lastIndexOf("\n") + 1;
+
+  return readStreamLine(text.slice(start)) ? text : text.slice(0, start);
+}
+
+/** Look for a cut of the runner in a log that was received completely. */
+function inspectWhole(text: string): LogText {
+  // A job can print the same words, so the notice counts only at the very end. A job that ends with
+  // them merely loses its last lines, which is safe.
+  const output = text.replace(runnerNotice, "");
+
+  if (output === text) {
+    return {
+      text,
+      isWhole: true,
+    };
+  }
+
+  return {
+    text: dropCutLine(output),
+    isWhole: false,
+  };
+}
+
+/** Decode the received bytes and find out whether anything is missing behind them. */
+function decodeStart({ bytes, isWhole }: LogStart): LogText {
   const text = new TextDecoder().decode(bytes);
 
-  // The dropped line can contain the beginning of a credential that no rule recognizes.
-  return isWhole ? text : text.slice(0, findLastEnd(text));
+  if (isWhole) {
+    return inspectWhole(text);
+  }
+
+  return {
+    // The dropped line can contain the beginning of a credential that no rule recognizes.
+    text: text.slice(0, findLastEnd(text)),
+    isWhole: false,
+  };
+}
+
+/** Drop the last line of every stream, because a missing line could continue it. */
+function dropLastOfStreams({ lines, lastOfStream }: OpenLines): readonly string[] {
+  const lastIndexes = new Set(lastOfStream.values());
+
+  /** Keep a line that no later one can continue. */
+  function isClosed(_line: string, index: number) {
+    return !lastIndexes.has(index);
+  }
+
+  return lines.filter(isClosed);
 }
 
 /**
- * Redact the received beginning of a log. A cut log also loses the last line of every GitLab stream,
- * because a line that was not received can continue it and hold the rest of a credential.
+ * Redact the decoded text of a log. A cut log also loses the last line of every GitLab stream,
+ * because a line that is missing can continue it and hold the rest of a credential.
  */
-function redactStart(start: LogStart) {
-  const { lines, lastOfStream } = joinStreams(decodeStart(start));
+function redactText({ text, isWhole }: LogText) {
+  const open = joinStreams(text);
 
-  if (start.isWhole) {
-    return redactLines(lines);
-  }
-
-  const open = new Set(lastOfStream.values());
-
-  /** Keep a line that no later one can continue. */
-  function isClosed(line: string[]) {
-    return !open.has(line);
-  }
-
-  return redactLines(lines.filter(isClosed));
+  return redactLines(isWhole ? open.lines : dropLastOfStreams(open));
 }
 
 /** Limit the UTF-16 units of one line. */
@@ -531,16 +583,18 @@ function openChoice(lines: readonly string[], limits: ExcerptLimits) {
     return chosen.has(index);
   }
 
-  /** Count the chosen lines directly before and after a line. */
-  function countChosenNeighbors(index: number) {
-    return [index - 1, index + 1].filter(isChosen).length;
+  /** List the chosen lines directly before and after a line. */
+  function listChosenNeighbors(index: number) {
+    return [index - 1, index + 1].filter(isChosen);
   }
 
   /** Calculate the size with one more line, which can extend a part or join two of them. */
   function sizeWith(index: number, line: string): ChoiceSize {
+    const neighbors = listChosenNeighbors(index);
+
     return {
       lines: size.lines + 1,
-      parts: size.parts + 1 - countChosenNeighbors(index),
+      parts: size.parts + 1 - neighbors.length,
       bytes: size.bytes + Buffer.byteLength(line),
     };
   }
@@ -623,11 +677,18 @@ const linesBefore = 20;
 /** Limit the lines after a marked one. */
 const linesAfter = 5;
 
+/** List the marked lines that were chosen so far. */
+function listChosenErrors({ isChosen }: Choice, marked: readonly number[]) {
+  return marked.filter(isChosen);
+}
+
 /** Choose as many marked lines as fit, then the lines around each of them. */
 function chooseErrors(choice: Choice, marked: readonly number[]) {
   chooseInOrder(choice, marked);
 
-  for (const index of marked.filter(choice.isChosen)) {
+  const errors = listChosenErrors(choice, marked);
+
+  for (const index of errors) {
     chooseInOrder(choice, countFrom(index - 1, linesBefore, -1));
 
     chooseInOrder(choice, countFrom(index + 1, linesAfter, 1));
@@ -654,11 +715,16 @@ function compareIndexes(left: number, right: number) {
   return left - right;
 }
 
+/** List the chosen lines in the order of the log. */
+function sortChosen(chosen: ReadonlySet<number>) {
+  return [...chosen].toSorted(compareIndexes);
+}
+
 /** Write the chosen lines in the order of the log with a mark between separated parts. */
 function writeLines(lines: readonly string[], chosen: ReadonlySet<number>) {
   const written: string[] = [];
 
-  for (const index of [...chosen].toSorted(compareIndexes)) {
+  for (const index of sortChosen(chosen)) {
     const startsLaterPart = written.length > 0 && !chosen.has(index - 1);
 
     if (startsLaterPart) {
@@ -674,9 +740,10 @@ function writeLines(lines: readonly string[], chosen: ReadonlySet<number>) {
 /**
  * Keep the lines around the marked errors of a log, or its end when no line is marked. It reads the
  * stream up to the limit and redacts the text before it is cut, so that no cut can split a secret.
- * A longer log is `truncated` with the reason `limit`. It also loses the last line of each GitLab
- * stream, because its rest may not have been received. A stream that fails rejects the promise with
- * the error of the stream alone. It sends no request, and the caller supplies the open stream.
+ * A longer log is `truncated` with the reason `limit`, and so is one that GitLab Runner cut at its
+ * own limit. The notice of the runner is left out. Both also lose the last line of each GitLab
+ * stream, because its rest may be missing. A stream that fails rejects the promise with the error
+ * of the stream alone. It sends no request, and the caller supplies the open stream.
  * @param stream Unread bytes of one log.
  * @param limits Marker and limits of the excerpt.
  * @returns The redacted lines with the coverage of the log.
@@ -685,13 +752,13 @@ export async function excerptOf(
   stream: ReadableStream<Uint8Array>,
   limits: ExcerptLimits,
 ): Promise<Excerpt> {
-  const start = await readStart(stream, limits.scanBytes);
+  const log = decodeStart(await readStart(stream, limits.scanBytes));
 
-  const lines = splitLines(redactStart(start));
+  const lines = splitLines(redactText(log));
 
   const text = writeLines(lines, chooseLines(lines, limits));
 
-  if (start.isWhole) {
+  if (log.isWhole) {
     return {
       coverage: "complete",
       text,

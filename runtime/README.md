@@ -192,6 +192,9 @@ const reading = yield* inspectPipelines(host, gitlabPipelines(instance), request
 });
 ```
 
+`projects` is trusted configuration, like `host`. Never take it from a request, because
+Tessera checks the access of a caller for the target alone.
+
 [gitlabPipelines](gitlab-pipelines.ts) translates the wire format of GitLab. The lowest
 supported release is GitLab 19.2, because the collection needs the list `trigger_jobs`.
 The adapter is `controlled`, so no route with GitLab is enabled. All requests are reads.
@@ -206,9 +209,10 @@ The adapter is `controlled`, so no route with GitLab is enabled. All requests ar
   target project, the source project and the projects that you list in `projects`.
 - The logs of failed jobs, each as a redacted excerpt.
 
-Before it reads the logs, it looks at everything except the files again. If something
-moved, it discards the whole attempt and collects once more, provided that at most 40
-seconds passed and no rate limit is known. It never joins items of two attempts.
+Before it reads the logs, it looks at everything except the files again, also at each
+started pipeline. If something moved, it discards the whole attempt and collects once
+more, provided that at most 40 seconds passed and no rate limit is known. A list that
+now has another coverage moved too. Items of two attempts are never joined.
 
 `superseded` marks an attempt that a later one of the same name replaced. The highest ID
 is the latest attempt, whatever the order of the list. If the list is incomplete,
@@ -218,10 +222,13 @@ is the latest attempt, whatever the order of the list. If the list is incomplete
 
 - `checks`, `statuses`, `runs` and the top-level `jobs` are `unavailable`. The jobs of
   GitLab stand below their pipeline. Reviews, threads and comments are absent.
-- A pipeline of another commit is listed, but its `jobs` and `triggers` are
-  `unavailable`.
+- If the list of the merge request names a pipeline of another commit, its `jobs` and
+  `triggers` are `unavailable`. A started pipeline is read whatever its commit is, and
+  `sha` names that commit.
 - A started pipeline in a project that you did not permit is not asked for. It stays
   visible in `downstream` of its trigger job.
+- GitLab may leave out pipelines that the account cannot see, without a refusal. The
+  collection could not notice that. This was not observed.
 - `mergeSha` is always `null`.
 
 ### Limits of a collection
@@ -235,25 +242,37 @@ is the latest attempt, whatever the order of the list. If the list is incomplete
 | Jobs of one pipeline | 5 pages, 100 requested on each |
 | Trigger jobs of one pipeline | 2 pages, 100 requested on each |
 | Logs | 5 jobs, those that count before superseded ones. No log is started later than 50 seconds after the start. |
-| One log | The first 10 MiB are searched |
+| One log | The first 10 MiB are searched. The excerpt holds at most 200 lines and 16 KiB. |
+
+A sixth failed job has no excerpt. A cut excerpt can still be `complete`, because the log
+was searched to its end. A log that GitLab Runner cut at its own limit is `truncated`.
 
 ### Why a part is incomplete
 
 A list that was read completely is `complete`, even if it is empty. Any other part names
-its reason. If a later page fails, the part is `truncated` and keeps the items before it.
+its reason, where it has one. If a later page fails, the part is `truncated` and keeps
+the items before it.
 
 | Reason | Meaning |
 | --- | --- |
-| `refused` | GitLab refused the request. Without any item the part is `forbidden`. |
+| `refused` | GitLab refused the request. Without any item the part is `forbidden`. A refusal in the second look gives `truncated`, also without items. |
 | `rateLimited` | GitLab limits the requests. Nothing more is sent after that. |
 | `changed` | The part moved, and a second attempt was not possible or moved too. Its items are dropped. |
-| `invalid` | An answer has another form, names another pipeline or has an unknown state. |
-| `limit` | A limit above left something out, also a permitted pipeline below the second level, or GitLab cut its own list of files. |
+| `invalid` | An answer has another form, names another pipeline, has an unknown state or does not say whether another page follows. |
+| `limit` | A limit above or the call budget left something out, also a permitted pipeline below the second level. It also stands for a list of files that GitLab cut and a log that GitLab Runner cut. |
 | `count` | An item came twice, or the number of items differs from the count of GitLab. |
-| No reason | The request failed in another way, the part was not asked for, or GitLab gave no count of the files. |
+| No reason | The request failed in another way, the part was not asked for, GitLab gave no count of the files, or a log was not started within 50 seconds. |
 
-The whole call fails if the merge request cannot be read, if access ends during the
-collection or if another project stands behind the target or the source.
+The whole call fails in these cases:
+
+- The first read of the merge request fails, in either attempt.
+- Tessera withdraws the access.
+- GitLab refuses the second read of the merge request.
+- The time of the work ends.
+- The connection is unsafe.
+- Another project stands behind the target or the source.
+
+Any later refusal of GitLab makes only its part incomplete.
 
 ### Collect again before a merge
 

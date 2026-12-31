@@ -9,9 +9,8 @@ import type {
   Section,
   TriggerJob,
 } from "../runtime/change-inspection.ts";
-
-/** Supply text containing at least one character other than whitespace. */
-export const text = S.String.check(S.isPattern(/\S/u));
+import { compareNewest } from "../runtime/item-order.ts";
+import { filesAt, isComplete, text, workProblem } from "./inspection-parts.ts";
 
 /** Name one trigger job on the way from the first pipeline to the required job. */
 const RequiredStep = S.Struct({
@@ -33,7 +32,11 @@ export const RequiredJob = S.Struct({
   /** Supply the exact name of the job. */
   name: text,
 
-  /** Name what must have started the first pipeline, in the words of the host. */
+  /**
+   * Name what must have started the first pipeline, in the words of the host. A pipeline that a
+   * trigger job started is never the first one, whatever its source is. A job of such a pipeline
+   * needs its trigger jobs in `through`.
+   */
   source: text,
 
   /**
@@ -126,57 +129,6 @@ function citedFinding(code: JobProblem, { citation }: Cited): JobFinding {
   };
 }
 
-/** Detect a part whose items were all read. */
-export function isComplete({ coverage }: Section<unknown>) {
-  return coverage === "complete";
-}
-
-/** Detect a file that is now or was before at the path. */
-function touchesPath({ path, previousPath }: ChangedFile, required: string) {
-  return path === required || previousPath === required;
-}
-
-/** List the changed files that are now or were before at the path. A revision has none. */
-export function filesAt({ files }: ChangeInspection, required: string): readonly ChangedFile[] {
-  if (!files) {
-    return [];
-  }
-
-  /** Compare one file with the path. */
-  function isAtPath(file: ChangedFile) {
-    return touchesPath(file, required);
-  }
-
-  return files.items.filter(isAtPath);
-}
-
-/** Receive the progress and the end of a check or a job. */
-type Work = Pick<
-  PipelineJob,
-  /** Receive the progress. */
-  | "status"
-  /** Receive the conclusion, or null before the end. */
-  | "conclusion"
->;
-
-/** Detect a conclusion that proves a problem. The others only fail to prove a success. */
-function provesProblem(conclusion: Work["conclusion"]) {
-  return conclusion === "failure" || conclusion === "timedOut";
-}
-
-/** Classify a counted check or job, or return nothing for a success. */
-export function workProblem({ status, conclusion }: Work) {
-  if (status !== "completed") {
-    return "pending";
-  }
-
-  if (conclusion === "success") {
-    return undefined;
-  }
-
-  return provesProblem(conclusion) ? "failed" : "notSucceeded";
-}
-
 /** Match an identifier that can be compared as a number. */
 const wholeNumber = /^\d+$/u;
 
@@ -188,16 +140,26 @@ function rankOf({ citation }: Cited) {
   return wholeNumber.test(citation.id) ? BigInt(citation.id) : unranked;
 }
 
-/** Order the highest identifier first. An order as text would put 999 before 1000. */
+/** Order the newest item first and an item without a rank last. */
 function compareRanks(left: Cited, right: Cited) {
-  return Number(rankOf(right) - rankOf(left));
+  return compareNewest(rankOf(left), rankOf(right));
+}
+
+/** Rank every item in the order of the list. */
+function ranksOf(items: readonly Cited[]): readonly bigint[] {
+  return items.map(rankOf);
 }
 
 /** Detect items of which one is certainly the newest. A repeated identifier has no order either. */
 function hasClearOrder(items: readonly Cited[]) {
-  const ranks = items.map(rankOf);
+  const ranks = ranksOf(items);
 
   return !ranks.includes(unranked) && new Set(ranks).size === ranks.length;
+}
+
+/** Order the items by their rank, the newest first. */
+function newestFirst<T extends Cited>(items: readonly T[]): readonly T[] {
+  return items.toSorted(compareRanks);
 }
 
 /** Select the newest item. Without an item or a clear order the evidence is incomplete. */
@@ -206,7 +168,7 @@ function selectNewest<T extends Cited>(items: readonly T[]): Result.Result<T, Jo
     return Result.fail(incompleteFinding);
   }
 
-  const [newest] = items.toSorted(compareRanks);
+  const [newest] = newestFirst(items);
 
   return newest ? Result.succeed(newest) : Result.fail(incompleteFinding);
 }
@@ -232,8 +194,29 @@ type NearMiss = {
 };
 
 /**
- * Explain why no pipeline matches, starting with the closest kind. Each kind drops a property from
- * the comparison, and that property must differ, because nothing matched.
+ * Detect a pipeline that can be the first one. Only a step of `through` looks at the completeness
+ * of the trigger jobs before a started pipeline, so such a pipeline is reached in no other way.
+ */
+function canBeFirst({ kind }: Pipeline) {
+  return kind !== "downstream";
+}
+
+/** List the pipelines that can be the first one. */
+function listFirstPipelines(pipelines: readonly Pipeline[]): readonly Pipeline[] {
+  return pipelines.filter(canBeFirst);
+}
+
+/** List the pipelines that explain a miss, the newest first. */
+function listExplaining(
+  pipelines: readonly Pipeline[],
+  { explains }: NearMiss,
+): readonly Pipeline[] {
+  return pipelines.filter(explains).toSorted(compareRanks);
+}
+
+/**
+ * Explain why no first pipeline matches, starting with the closest kind. Each kind drops a property
+ * from the comparison, and that property must differ, because nothing matched.
  */
 function explainMissingPipeline(
   pipelines: readonly Pipeline[],
@@ -269,11 +252,11 @@ function explainMissingPipeline(
     },
   ];
 
-  for (const { code, explains } of misses) {
-    const [newest] = pipelines.filter(explains).toSorted(compareRanks);
+  for (const miss of misses) {
+    const [newest] = listExplaining(pipelines, miss);
 
     if (newest) {
-      return citedFinding(code, newest);
+      return citedFinding(miss.code, newest);
     }
   }
 
@@ -282,28 +265,49 @@ function explainMissingPipeline(
   };
 }
 
-/** Find the newest pipeline that the requirement accepts. An older one never replaces it. */
-function findPipeline(
-  pipelines: readonly Pipeline[],
-  wanted: WantedPipeline,
-): Result.Result<Pipeline, JobFinding> {
+/** List the pipelines that match the requirement. */
+function listWanted(pipelines: readonly Pipeline[], wanted: WantedPipeline): readonly Pipeline[] {
   /** Compare the commit, the project and the source exactly. */
   function isWanted({ sha, projectId, source }: Pipeline) {
     return sha === wanted.sha && projectId === wanted.projectId && source === wanted.source;
   }
 
-  const matching = pipelines.filter(isWanted);
+  return pipelines.filter(isWanted);
+}
+
+/** Find the newest first pipeline that the requirement accepts. An older one never replaces it. */
+function findPipeline(
+  pipelines: readonly Pipeline[],
+  wanted: WantedPipeline,
+): Result.Result<Pipeline, JobFinding> {
+  const candidates = listFirstPipelines(pipelines);
+
+  const matching = listWanted(candidates, wanted);
 
   if (matching.length === 0) {
-    return Result.fail(explainMissingPipeline(pipelines, wanted));
+    return Result.fail(explainMissingPipeline(candidates, wanted));
   }
 
   return selectNewest(matching);
 }
 
+/** List every attempt with the required name. */
+function listAttempts<T extends PipelineJob | TriggerJob>(
+  jobs: readonly T[],
+  required: string,
+): readonly T[] {
+  /** Compare the name exactly. */
+  function hasName({ name }: T) {
+    return name === required;
+  }
+
+  return jobs.filter(hasName);
+}
+
 /**
- * Find the newest attempt of a job in one part of a pipeline. The host marks a superseded attempt,
- * but only the identifiers decide, because the mark can be unknown.
+ * Find the newest attempt of a job in one part of a pipeline. The collection marks a replaced
+ * attempt, not the host. The counted attempt is derived from the identifiers here, so a wrong or
+ * unknown mark cannot make a job pass.
  */
 function findNamed<T extends PipelineJob | TriggerJob>(
   pipeline: Pipeline,
@@ -314,12 +318,7 @@ function findNamed<T extends PipelineJob | TriggerJob>(
     return Result.fail(incompleteFinding);
   }
 
-  /** Compare the name exactly. */
-  function hasName({ name }: T) {
-    return name === required;
-  }
-
-  const attempts = section.items.filter(hasName);
+  const attempts = listAttempts(section.items, required);
 
   if (attempts.length === 0) {
     // A pipeline that has not completed can still add the job.
@@ -331,22 +330,57 @@ function findNamed<T extends PipelineJob | TriggerJob>(
   return selectNewest(attempts);
 }
 
+/** Hold the way to the required job as far as it was followed. */
+type Way = {
+  /** Hold the pipeline that the way has reached. */
+  readonly pipeline: Pipeline;
+
+  /** Remember the commit of every visited project by the identifier of the project. */
+  readonly commits: ReadonlyMap<string, string>;
+};
+
+/** Begin a way at the first pipeline, whose project is the first visited one. */
+function beginWay(pipeline: Pipeline): Way {
+  return {
+    pipeline,
+    commits: new Map([[pipeline.projectId, pipeline.sha]]),
+  };
+}
+
+/** Extend a way by a started pipeline and remember the commit of its project. */
+function extendWay({ commits }: Way, pipeline: Pipeline): Way {
+  return {
+    pipeline,
+    commits: new Map([...commits, [pipeline.projectId, pipeline.sha]]),
+  };
+}
+
 /** Compare a started pipeline with the step that names it, or return nothing for the right one. */
 function linkProblem(
   { projectId, sha }: PipelineLink,
-  parent: Pipeline,
+  { pipeline, commits }: Way,
   { projectId: named }: RequiredStep,
 ) {
-  const expected = named ?? parent.projectId;
+  const expected = named ?? pipeline.projectId;
 
   if (projectId !== expected) {
     return "wrongProducer";
   }
 
-  // Another project has commits of its own, so only the same project must repeat the commit.
-  const hasOtherCommit = projectId === parent.projectId && sha !== parent.sha;
+  // A project has commits of its own, so only one that was visited before must repeat its commit.
+  const visitedCommit = commits.get(projectId) ?? sha;
 
-  return hasOtherCommit ? "wrongRevision" : undefined;
+  return sha === visitedCommit ? undefined : "wrongRevision";
+}
+
+/** List the records of a started pipeline. */
+function listStarted(pipelines: readonly Pipeline[], link: PipelineLink): readonly Pipeline[] {
+  /** Compare the whole address, because a record of another commit describes another pipeline. */
+  function isStarted({ citation, projectId, sha }: Pipeline) {
+    return citation.id === link.pipelineId && projectId === link.projectId && sha === link.sha;
+  }
+
+  return pipelines.filter(isStarted);
 }
 
 /** Find a started pipeline among the ones that were read. An unread one leaves a gap. */
@@ -354,21 +388,16 @@ function findStarted(
   pipelines: readonly Pipeline[],
   link: PipelineLink,
 ): Result.Result<Pipeline, JobFinding> {
-  /** Compare the whole address, because a record of another commit describes another pipeline. */
-  function isStarted({ citation, projectId, sha }: Pipeline) {
-    return citation.id === link.pipelineId && projectId === link.projectId && sha === link.sha;
-  }
-
-  return selectNewest(pipelines.filter(isStarted));
+  return selectNewest(listStarted(pipelines, link));
 }
 
 /** Follow one trigger job to the pipeline that its newest attempt started. */
 function followStep(
   pipelines: readonly Pipeline[],
-  parent: Pipeline,
+  way: Way,
   step: RequiredStep,
 ): Result.Result<Pipeline, JobFinding> {
-  const found = findNamed(parent, parent.triggers, step.job);
+  const found = findNamed(way.pipeline, way.pipeline.triggers, step.job);
 
   if (Result.isFailure(found)) {
     return Result.fail(found.failure);
@@ -383,7 +412,7 @@ function followStep(
     return Result.fail(citedFinding(workProblem(trigger) ?? "missing", trigger));
   }
 
-  const problem = linkProblem(downstream, parent, step);
+  const problem = linkProblem(downstream, way, step);
 
   if (problem) {
     return Result.fail(citedFinding(problem, trigger));
@@ -410,25 +439,23 @@ function followSteps(
   first: Pipeline,
   steps: readonly RequiredStep[],
 ): Result.Result<Destination, JobFinding> {
-  let pipeline = first;
-
-  let leavesProject = false;
+  let way = beginWay(first);
 
   for (const step of steps) {
-    const started = followStep(pipelines, pipeline, step);
+    const started = followStep(pipelines, way, step);
 
     if (Result.isFailure(started)) {
       return Result.fail(started.failure);
     }
 
-    pipeline = started.success;
-
-    leavesProject ||= pipeline.projectId !== first.projectId;
+    way = extendWay(way, started.success);
   }
 
   return Result.succeed({
-    pipeline,
-    leavesProject,
+    pipeline: way.pipeline,
+
+    // The first project is always remembered, so a second one means that the way left it.
+    leavesProject: way.commits.size > 1,
   });
 }
 
@@ -512,12 +539,37 @@ function listJobCaveats({ leavesProject }: CountedJob): readonly JobCaveat[] {
   return leavesProject ? ["testedCommitUnknown", "workflowUnverified"] : ["workflowUnverified"];
 }
 
+/** Judge a job whose evidence has a gap. */
+function judgeUncovered(): JobJudgement {
+  return {
+    findings: [incompleteFinding],
+    caveats: [],
+  };
+}
+
+/** Judge a requirement for which no job counts. */
+function judgeUncounted(finding: JobFinding, edits: readonly JobFinding[]): JobJudgement {
+  return {
+    findings: [finding, ...edits],
+    caveats: [],
+  };
+}
+
+/** Judge the counted job. */
+function judgeCounted(counted: CountedJob, edits: readonly JobFinding[]): JobJudgement {
+  return {
+    findings: [...reportJob(counted), ...edits],
+    caveats: listJobCaveats(counted),
+  };
+}
+
 /**
  * Judge one required job for the commit, without any request of its own. Only the newest pipeline
  * of the commit, the project and the source counts, and in it only the newest attempt of the job.
- * An older success therefore never hides a later result. Each trigger job on the way must lead to a
- * pipeline that was read, in the declared project and, within one project, for the same commit. The
- * state of the pipeline itself proves nothing, because the host can pass it without the job.
+ * An older success therefore never hides a later result. A started pipeline is never the first one.
+ * Each trigger job on the way must lead to a pipeline that was read, in the declared project. In a
+ * project that the way visited before, it must also run for the same commit as there. The state of
+ * the pipeline itself proves nothing, because the host can pass it without the job.
  *
  * A change of the file that defines the pipeline is a finding beside any result of the job.
  */
@@ -529,10 +581,7 @@ export function judgeJob(
   const pipelines = coveredPipelines(inspection);
 
   if (!pipelines) {
-    return {
-      findings: [incompleteFinding],
-      caveats: [],
-    };
+    return judgeUncovered();
   }
 
   const wanted: WantedPipeline = {
@@ -545,15 +594,7 @@ export function judgeJob(
 
   const edits = reportConfigEdits(inspection, required);
 
-  if (Result.isFailure(counted)) {
-    return {
-      findings: [counted.failure, ...edits],
-      caveats: [],
-    };
-  }
-
-  return {
-    findings: [...reportJob(counted.success), ...edits],
-    caveats: listJobCaveats(counted.success),
-  };
+  return Result.isFailure(counted)
+    ? judgeUncounted(counted.failure, edits)
+    : judgeCounted(counted.success, edits);
 }

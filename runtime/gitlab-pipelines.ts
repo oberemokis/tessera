@@ -281,22 +281,42 @@ function cite({ instance, projectId }: Asked, { kind, id, revision, entry }: Cit
   };
 }
 
+/** Detect a page of the installation whose address carries no user name and no password. */
+function isOwnPage({ origin, username, password }: URL, { webOrigin }: RepositoryInstance) {
+  const hasUser = username !== "" || password !== "";
+
+  return origin === webOrigin && !hasUser;
+}
+
+/** Receive the link of an item, or no field without a usable address. */
+type ItemLink = Pick<ListedPipeline, "link">;
+
+/** Leave the link of an item out. */
+function withoutLink(): ItemLink {
+  return {};
+}
+
+/** Link an item to its page by the resolved address, so that the text shows where it leads. */
+function linkTo({ href }: URL): ItemLink {
+  return {
+    link: href,
+  };
+}
+
 /**
- * Keep the address of a page only if it belongs to the installation. A malformed address is left out
- * like a foreign one, because a link proves nothing.
+ * Keep the address of a page only if it belongs to the installation and names no user. A malformed
+ * address is left out like a foreign one, because a link proves nothing.
  */
-function linkFrom({ instance }: Asked, reported: Reported<string>): Pick<ListedPipeline, "link"> {
+function linkFrom({ instance }: Asked, reported: Reported<string>): ItemLink {
   const address = reported ?? "";
 
-  const isOwn = URL.canParse(address) && new URL(address).origin === instance.webOrigin;
-
-  if (!isOwn) {
-    return {};
+  if (!URL.canParse(address)) {
+    return withoutLink();
   }
 
-  return {
-    link: address,
-  };
+  const page = new URL(address);
+
+  return isOwnPage(page, instance) ? linkTo(page) : withoutLink();
 }
 
 /** Translate a count of files. GitLab puts a plus sign behind the count of a list that it cut. */
@@ -334,32 +354,48 @@ function toVersion(entry: typeof VersionEntry.Type): ChangeVersion {
   };
 }
 
-/** Count the lines with a sign. The list has no file header, so `+++` is an added `++`. */
-function countLines(diff: string, sign: string) {
+/** List the lines with a sign. The diff has no file header, so `+++` is an added `++`. */
+function linesWithSign(diff: string, sign: string) {
   /** Detect a line with the sign. */
   function hasSign(line: string) {
     return line.startsWith(sign);
   }
 
-  return diff.split("\n").filter(hasSign).length;
+  return diff.split("\n").filter(hasSign);
 }
 
-/** Count the changed lines. A withheld diff has no counts, which differs from zero lines. */
-function lineCountsOf({
-  collapsed,
-  too_large: isTooLarge,
-  diff,
-}: typeof FileEntry.Type): Pick<ChangedFile, "additions" | "deletions"> {
-  const isWithheld = collapsed || isTooLarge;
+/** Count the lines with a sign. */
+function countLines(diff: string, sign: string) {
+  const lines = linesWithSign(diff, sign);
 
-  if (isWithheld) {
-    return {};
-  }
+  return lines.length;
+}
 
+/** Receive the counts of the changed lines, or no field for a withheld diff. */
+type LineCounts = Pick<ChangedFile, "additions" | "deletions">;
+
+/** Leave the counts of a withheld diff out, because unknown lines differ from zero lines. */
+function withoutCounts(): LineCounts {
+  return {};
+}
+
+/** Count the added and the removed lines of a diff. */
+function countChanges(diff: string): LineCounts {
   return {
     additions: countLines(diff, "+"),
     deletions: countLines(diff, "-"),
   };
+}
+
+/** Count the changed lines unless GitLab withheld the diff. */
+function lineCountsOf({
+  collapsed,
+  too_large: isTooLarge,
+  diff,
+}: typeof FileEntry.Type): LineCounts {
+  const isWithheld = collapsed || isTooLarge;
+
+  return isWithheld ? withoutCounts() : countChanges(diff);
 }
 
 /** Name what happened to a file. */
@@ -443,6 +479,8 @@ const outcomes: Readonly<Record<typeof HostState.Type, Outcome>> = {
   failed: completed("failure"),
   canceled: completed("cancelled"),
   skipped: completed("skipped"),
+
+  // This work counts as completed, because GitLab does not go on by itself.
   manual: completed("actionRequired"),
 };
 
@@ -491,14 +529,21 @@ function pipelineKindOf({ source, ref }: typeof PipelineEntry.Type): Pipeline["k
 function toPipeline(asked: Asked, entry: typeof PipelineEntry.Type): ListedPipeline {
   const { id, project_id: projectId, sha, ref, source, status, web_url: address } = entry;
 
+  // The list of a merge request also names pipelines of other projects, and each project keeps its
+  // own ones.
+  const producer: Asked = {
+    ...asked,
+    projectId: String(projectId),
+  };
+
   return {
-    citation: cite(asked, {
+    citation: cite(producer, {
       kind: "pipeline",
       id: String(id),
       revision: sha,
       entry,
     }),
-    projectId: String(projectId),
+    projectId: producer.projectId,
     sha,
     ref,
     source,
@@ -573,7 +618,7 @@ type Question<A> = {
   /** List the path segments below the API root. */
   readonly segments: readonly string[];
 
-  /** Optionally supply the query. */
+  /** Optionally ask for one page of a list. Leave it out for a single resource. */
   readonly query?: RepositoryQuery;
 
   /** Decode the used fields of the body. The error can quote the body and is never passed on. */
@@ -601,9 +646,17 @@ type ReadAnswer = <A>(
   question: Question<A>,
 ) => Effect.Effect<HostAnswer<A>, ReadRefusal>;
 
-/** Look for the number of a further page, which is empty on the last one. */
+/** Name the header with the number of a further page. GitLab sends it empty on the last one. */
+const nextPageHeader = "x-next-page";
+
+/** Look for the number of a further page. A single resource has none. */
 function announcesNext(header: RepositoryReply["header"]) {
-  return Boolean(header("x-next-page"));
+  return Boolean(header(nextPageHeader));
+}
+
+/** Detect a page of a list without the header, which could hide that another page follows. */
+function hidesNext(query: Question<unknown>["query"], header: RepositoryReply["header"]) {
+  return query !== undefined && header(nextPageHeader) === null;
 }
 
 /** Read the count of a list. GitLab leaves it out for a very long one. */
@@ -841,9 +894,11 @@ function readJobLog(source: VerifiedRead, { projectId, jobId }: JobAddress) {
  * with its newest version, its changed files and its pipelines, the tip of a branch, and the jobs
  * and trigger jobs of a pipeline in every attempt. Of a job log it returns only a redacted excerpt.
  * An answer that is missing, has another form, has an unknown state or concerns another pipeline
- * fails with a typed refusal, which the collection records as missing evidence. A link is kept only
- * if it leads to the installation. It never sends a request that changes something.
- * @param instance Installation that a failure names and that every kept link belongs to.
+ * fails with a typed refusal, which the collection records as missing evidence. So does a page of a
+ * list that does not say whether another one follows. A link is kept only if it leads to the
+ * installation and names no user. It never sends a request that changes something.
+ * @param instance Installation that every citation and every failure names and that every kept link
+ * belongs to. Nothing compares it with the target, so it must be the verified one.
  * @returns The translation of GitLab for a collection of pipelines.
  */
 export function gitlabPipelines(instance: RepositoryInstance): PipelineReader {
@@ -866,7 +921,9 @@ export function gitlabPipelines(instance: RepositoryInstance): PipelineReader {
 
         const isAccepted = accepts?.(content) ?? true;
 
-        if (!isAccepted) {
+        const isUsable = isAccepted && !hidesNext(query, header);
+
+        if (!isUsable) {
           return yield* Effect.fail(invalidReport());
         }
 

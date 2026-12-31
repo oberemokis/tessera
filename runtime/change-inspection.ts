@@ -118,8 +118,8 @@ export const Citation = S.Struct({
 
   /**
    * Identify the repository that was asked. For a fork this is still the target. For a pipeline, its
-   * jobs and its trigger jobs it names the project that was asked, because GitLab keeps them in the
-   * project that ran them.
+   * jobs and its trigger jobs it names the project that ran them, because GitLab keeps them there.
+   * That is also true of a pipeline that the list of a merge request in another project names.
    */
   repositoryId: text,
 
@@ -657,7 +657,7 @@ export const Pipeline = S.Struct({
 
   /** Name what the pipeline tested. */
   kind: S.Literals([
-    /** The pipeline ran for a branch, whether or not a change exists for it. */
+    /** A push started the pipeline, with or without a change. A scheduled one is `other`. */
     "branch",
     /** The pipeline ran for the head of a change. */
     "mergeRequest",
@@ -1784,9 +1784,9 @@ type Movement =
   | "merge"
   /** Someone wrote, edited or decided something. */
   | "discussion"
-  /** A check or a run is new or has another state. */
+  /** A check or a run is new or has another state, or one of their lists has another coverage. */
   | "work"
-  /** A status is new. */
+  /** A status is new, or the list of the statuses has another coverage. */
   | "statuses";
 
 /** Receive the result of a later look, which is compared with the first one. */
@@ -1865,13 +1865,21 @@ function signaturesOf({ items }: Section<Evidence>) {
   return items.map(signatureOf).toSorted();
 }
 
+/** Select what two reads of a part must have in common. Equal items can have another coverage. */
+function comparableOf(section: Section<Evidence>) {
+  const { coverage, reason } = section;
+
+  return [coverage, reason, signaturesOf(section)];
+}
+
 /**
  * Read lists again and compare them. A list that failed before has nothing to compare, so it is not
- * read. The order of the items never counts as a difference.
+ * read. Another coverage or reason counts as a difference, but the order of the items never does.
  * @param source Target with its API.
  * @param list Same description as for the first read.
  * @param first Result of the first read.
- * @returns Whether an item is new, gone or in another state, and the failure of the second read.
+ * @returns Whether an item is new, gone or in another state or the coverage differs, and the
+ * failure of the second read. A read that failed never counts as a difference.
  */
 export const compareLists = Effect.fn(function* <Subject, T extends Evidence>(
   source: VerifiedRead,
@@ -1887,7 +1895,7 @@ export const compareLists = Effect.fn(function* <Subject, T extends Evidence>(
 
   const { section, failure } = yield* readLists(source, list);
 
-  const isEqual = isDeepStrictEqual(signaturesOf(section), signaturesOf(first.section));
+  const isEqual = isDeepStrictEqual(comparableOf(section), comparableOf(first.section));
 
   return {
     moved: failure === null && !isEqual,
@@ -2436,8 +2444,8 @@ export const logLimit = 5;
 
 /**
  * Start no log later than this many milliseconds after the start of the collection. A log takes two
- * requests of at most 30 seconds each, so the last one ends before the deadline of the whole work,
- * which would discard the lists that are already read.
+ * requests at GitHub and one at GitLab, each of at most 30 seconds. The last one therefore ends
+ * before the deadline of the whole work, which would discard the lists that are already read.
  */
 export const logStartLimit = 50_000;
 
@@ -2486,7 +2494,7 @@ function unreadExcerpt(extent: Extent): Excerpt {
  * @param latestStart Latest start of a log in milliseconds since the Unix epoch.
  * @returns The excerpt, whose coverage states why its text is empty or cut.
  */
-export const readLog = Effect.fn(function* (
+const readLog = Effect.fn(function* (
   read: Effect.Effect<Excerpt, ReadRefusal>,
   latestStart: number,
 ) {
@@ -2501,10 +2509,46 @@ export const readLog = Effect.fn(function* (
   return Result.isSuccess(answer) ? answer.success : unreadExcerpt(failedExtent(answer.failure));
 });
 
-/** Add the excerpts to their jobs. Every other job stays without one. */
-function attachExcerpts(jobs: Section<Job>, excerpts: ReadonlyMap<string, Excerpt>): Section<Job> {
+/** Receive a job of a workflow run or of a pipeline, as far as its log concerns it. */
+type LoggedJob = Pick<
+  Job,
+  /** Receive the source of the job, which identifies its log. */
+  | "citation"
+  /** Receive the quoted part of its log. It is absent for a job whose log was not selected. */
+  | "excerpt"
+>;
+
+/**
+ * Read the logs of selected jobs one after another.
+ * @param jobs Selected jobs in the order of the reads.
+ * @param read Read of one log by the citation of its job. It sends nothing before it runs.
+ * @param latestStart Latest start of a log in milliseconds since the Unix epoch.
+ * @returns One excerpt for every selected job by the identifier of the job. The coverage of an
+ * excerpt states why its text is empty or cut.
+ */
+export const readExcerpts = Effect.fn(function* (
+  jobs: readonly LoggedJob[],
+  read: (citation: Citation) => Effect.Effect<Excerpt, ReadRefusal>,
+  latestStart: number,
+) {
+  const excerpts = new Map<string, Excerpt>();
+
+  for (const { citation } of jobs) {
+    const excerpt = yield* readLog(read(citation), latestStart);
+
+    excerpts.set(citation.id, excerpt);
+  }
+
+  return excerpts;
+});
+
+/** Add the excerpts to a list of jobs. */
+function withExcerpts<T extends LoggedJob>(
+  jobs: readonly T[],
+  excerpts: ReadonlyMap<string, Excerpt>,
+): readonly T[] {
   /** Add the excerpt of one job, if its log was selected. */
-  function attach(job: Job): Job {
+  function attach(job: T): T {
     const excerpt = excerpts.get(job.citation.id);
 
     if (!excerpt) {
@@ -2517,7 +2561,20 @@ function attachExcerpts(jobs: Section<Job>, excerpts: ReadonlyMap<string, Excerp
     };
   }
 
-  return replaceItems(jobs, jobs.items.map(attach));
+  return jobs.map(attach);
+}
+
+/**
+ * Add the excerpts to their jobs.
+ * @param jobs Part with the jobs, whose coverage stays.
+ * @param excerpts Excerpts by the identifier of the job.
+ * @returns The same part, in which every job without an excerpt stays as it is.
+ */
+export function attachExcerpts<T extends LoggedJob>(
+  jobs: Section<T>,
+  excerpts: ReadonlyMap<string, Excerpt>,
+): Section<T> {
+  return replaceItems(jobs, withExcerpts(jobs.items, excerpts));
 }
 
 /** Quote the logs of the newest failed jobs one after another. The coverage of the jobs stays. */
@@ -2525,13 +2582,14 @@ const quoteFailures = Effect.fn(function* (
   { source, reader, latestStart }: LogSource,
   jobs: Section<Job>,
 ) {
-  const excerpts = new Map<string, Excerpt>();
-
-  for (const { citation } of selectFailedJobs(jobs.items)) {
-    const excerpt = yield* readLog(reader.excerpt(source, citation.id), latestStart);
-
-    excerpts.set(citation.id, excerpt);
+  /** Read the log of one job. */
+  function readJobLog({ id }: Citation) {
+    return reader.excerpt(source, id);
   }
+
+  const failed = selectFailedJobs(jobs.items);
+
+  const excerpts = yield* readExcerpts(failed, readJobLog, latestStart);
 
   return attachExcerpts(jobs, excerpts);
 });

@@ -244,6 +244,15 @@ function stepFields({ job, projectId }: RequiredStep) {
   };
 }
 
+/** Write the steps to a required job in their order, or null if none is declared. */
+function throughFields(through: RequiredJob["through"]) {
+  if (through === undefined) {
+    return null;
+  }
+
+  return through.map(stepFields);
+}
+
 /**
  * Write a required job in the fixed order of its keys. A field that is not declared is null, so the
  * approved bytes say that a default applies.
@@ -254,7 +263,7 @@ function jobFields({ kind, name, source, projectId, through, configPath }: Requi
     name,
     source,
     projectId: projectId ?? null,
-    through: through?.map(stepFields) ?? null,
+    through: throughFields(through),
     configPath: configPath ?? null,
   };
 }

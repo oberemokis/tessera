@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Clock, Effect, Result } from "effect";
 import { ReferenceRejected, type RepositoryChange } from "../core/repository.ts";
 import {
+  attachExcerpts,
   compareLists,
   discarded,
   doubt,
@@ -10,13 +11,15 @@ import {
   logStartLimit,
   miscounted,
   namesChange,
+  readExcerpts,
   readLists,
-  readLog,
   stopAfterRateLimit,
   type Candidate,
   type ChangedFile,
   type ChangeInspection,
+  type Citation,
   type Excerpt,
+  type Page,
   type Pipeline,
   type PipelineJob,
   type PipelineLink,
@@ -33,8 +36,10 @@ import {
   recordFailure,
   replaceItems,
   unanswered,
+  whole,
   type Extent,
 } from "./coverage.ts";
+import { compareNewest } from "./item-order.ts";
 import {
   readWithLookup,
   RepositoryFailure,
@@ -162,7 +167,9 @@ export type PipelineReader = {
 export type PipelineOptions = {
   /**
    * Optionally list the identifiers of further projects whose downstream pipelines may be read. The
-   * target and the source of the change are always permitted.
+   * target and the source of the change are always permitted. This is trusted configuration like
+   * the host and never comes from a request, because the access of a caller is checked for the
+   * target alone.
    */
   readonly projects?: readonly string[];
 };
@@ -257,7 +264,10 @@ const readCandidate = Effect.fn(function* (scope: Scope) {
   return state;
 });
 
-/** Detect a version that contradicts the merge request. An unknown one contradicts nothing. */
+/**
+ * Detect a merge request that its newest version does not contradict. An unread version contradicts
+ * nothing.
+ */
 function hasOwnVersion({ change, version }: CandidateState) {
   return Result.isFailure(version) || version.success.head === change.head;
 }
@@ -365,9 +375,9 @@ const readLevel = Effect.fn(function* (scope: Scope, pipelines: readonly ListedP
   return level;
 });
 
-/** Order the highest identifier first. As text, 999 would come before 1001. */
-function compareNewest(left: ListedPipeline, right: ListedPipeline) {
-  return Number(BigInt(right.citation.id) - BigInt(left.citation.id));
+/** Order two pipelines, the newest first. */
+function comparePipelines(left: ListedPipeline, right: ListedPipeline) {
+  return compareNewest(BigInt(left.citation.id), BigInt(right.citation.id));
 }
 
 /** Select the pipelines of the head in the permitted projects, the newest first. */
@@ -377,7 +387,7 @@ function selectHeads({ projects }: Scope, listed: readonly ListedPipeline[], hea
     return sha === head && projects.has(projectId);
   }
 
-  return listed.filter(isFollowed).toSorted(compareNewest);
+  return listed.filter(isFollowed).toSorted(comparePipelines);
 }
 
 /** Read the identifier of a pipeline. */
@@ -385,9 +395,25 @@ function idOf({ citation }: ListedPipeline) {
   return citation.id;
 }
 
+/** Collect the identifiers of several pipelines. */
+function idsOf(pipelines: readonly ListedPipeline[]) {
+  const ids = new Set<string>();
+
+  for (const pipeline of pipelines) {
+    ids.add(idOf(pipeline));
+  }
+
+  return ids;
+}
+
 /** List the trigger jobs of a pipeline. */
 function triggersOf({ triggers }: FollowedPipeline) {
   return triggers.section.items;
+}
+
+/** List the trigger jobs of several pipelines in the order of the reads. */
+function listTriggers(pipelines: readonly FollowedPipeline[]): readonly ListedTrigger[] {
+  return pipelines.flatMap(triggersOf);
 }
 
 /** List each started pipeline once, if its project may be asked and nothing reached it before. */
@@ -398,7 +424,7 @@ function linksFrom(
 ): readonly PipelineLink[] {
   const links = new Map<string, PipelineLink>();
 
-  for (const { downstream } of parents.flatMap(triggersOf)) {
+  for (const { downstream } of listTriggers(parents)) {
     if (!downstream) {
       continue;
     }
@@ -441,14 +467,15 @@ const openLinks = Effect.fn(function* (
 
 /**
  * Read the jobs of the head pipelines, then follow their trigger jobs breadth first. Every permitted
- * pipeline that is left out adds a gap, also one below the last level.
+ * pipeline that is left out adds a gap, also one below the last level. An incomplete list of
+ * trigger jobs adds none. It says so itself in `triggers`, and the gate looks at it for each step.
  */
 const followPipelines = Effect.fn(function* (scope: Scope, heads: readonly ListedPipeline[]) {
   const opened = heads.slice(0, headLimit);
 
   const gaps: Extent[] = heads.length > headLimit ? [limited] : [];
 
-  const known = new Set(opened.map(idOf));
+  const known = idsOf(opened);
 
   let parents: readonly FollowedPipeline[] = yield* readLevel(scope, opened);
 
@@ -529,7 +556,10 @@ const confirmed: Look = {
 
 /** Receive the result of the second look. */
 type SecondLook = {
-  /** Compare the head, the version and the count of files. */
+  /**
+   * Compare the head, the version, the comparison base and the file count. Any difference ends the
+   * look.
+   */
   readonly change: Look;
 
   /** Compare the target branch and its tip. */
@@ -543,6 +573,9 @@ type SecondLook = {
 
   /** Compare the jobs and the trigger jobs of each followed pipeline by its identifier. */
   readonly jobs: ReadonlyMap<string, Look>;
+
+  /** Compare each started pipeline that the list of pipelines lacks. */
+  readonly started: readonly Look[];
 };
 
 /** Describe a look that found nothing. */
@@ -552,28 +585,36 @@ const unmoved: SecondLook = {
   hasOtherBranch: false,
   list: confirmed,
   jobs: new Map(),
+  started: [],
 };
+
+/** Describe a part that a failure left unconfirmed. */
+function unconfirmed(failure: RepositoryFailure): Look {
+  return {
+    moved: false,
+    failure,
+  };
+}
+
+/** Compare two received values. */
+function compareValues<A>(first: A, second: A): Look {
+  return {
+    moved: !isDeepStrictEqual(first, second),
+    failure: null,
+  };
+}
 
 /** Compare two answers. A missing one confirms nothing. */
 function compareAnswers<A>(first: Answer<A>, second: Answer<A>): Look {
   if (Result.isFailure(first)) {
-    return {
-      moved: false,
-      failure: first.failure,
-    };
+    return unconfirmed(first.failure);
   }
 
   if (Result.isFailure(second)) {
-    return {
-      moved: false,
-      failure: second.failure,
-    };
+    return unconfirmed(second.failure);
   }
 
-  return {
-    moved: !isDeepStrictEqual(first.success, second.success),
-    failure: null,
-  };
+  return compareValues(first.success, second.success);
 }
 
 /** Select the fields of a merge request that move with its commits. */
@@ -621,10 +662,7 @@ function lookWithoutChange(
 
   return Effect.succeed({
     ...unmoved,
-    change: {
-      moved: false,
-      failure,
-    },
+    change: unconfirmed(failure),
   });
 }
 
@@ -646,11 +684,80 @@ const compareJobs = Effect.fn(function* (scope: Scope, followed: readonly Follow
   return looks;
 });
 
-/** Look once more at everything that can move. Another head ends the look, as it spoils all parts. */
+/** Take a followed pipeline without its lists. */
+function pipelineIn({ pipeline }: FollowedPipeline) {
+  return pipeline;
+}
+
+/** Take several followed pipelines without their lists. */
+function pipelinesIn(followed: readonly FollowedPipeline[]): readonly ListedPipeline[] {
+  return followed.map(pipelineIn);
+}
+
+/** Select the followed pipelines that only a trigger job names. The list confirms the others. */
+function selectStarted({ list, followed }: PipelineReadings): readonly ListedPipeline[] {
+  const listedIds = idsOf(list.section.items);
+
+  /** Detect a pipeline that the list lacks. */
+  function isUnlisted(pipeline: ListedPipeline) {
+    return !listedIds.has(idOf(pipeline));
+  }
+
+  return pipelinesIn(followed).filter(isUnlisted);
+}
+
+/** Build the only page of a list that consists of one pipeline. */
+function toOnlyPage(pipeline: ListedPipeline): Page<ListedPipeline> {
+  return {
+    items: [pipeline],
+    more: false,
+    total: null,
+  };
+}
+
+/** Describe a started pipeline as a list of one, so that it is compared like a listed one. */
+function startedList({ reader }: Scope, pipeline: ListedPipeline) {
+  /** Read the pipeline as the only page. */
+  function readPage(source: VerifiedRead, link: PipelineLink) {
+    return reader.pipeline(source, link).pipe(Effect.map(toOnlyPage));
+  }
+
+  return {
+    read: readPage,
+    pages: 1,
+    subjects: [addressOf(pipeline)],
+  };
+}
+
+/** Take the first read of a started pipeline as a complete list of one. */
+function startedReading(pipeline: ListedPipeline): Reading<ListedPipeline> {
+  return {
+    section: replaceItems(whole, [pipeline]),
+    failure: null,
+  };
+}
+
+/** Read every started pipeline again that the list of pipelines does not confirm. */
+const compareStarted = Effect.fn(function* (scope: Scope, readings: PipelineReadings) {
+  const looks: Look[] = [];
+
+  for (const pipeline of selectStarted(readings)) {
+    const list = startedList(scope, pipeline);
+
+    looks.push(yield* compareLists(scope.source, list, startedReading(pipeline)));
+  }
+
+  return looks;
+});
+
+/**
+ * Look once more at everything except the files. Another head, version, comparison base or file
+ * count ends the look, because it spoils all parts.
+ */
 const lookAgain = Effect.fn(function* (
   scope: Scope,
   first: CandidateState,
-  { list, followed }: PipelineReadings,
+  readings: PipelineReadings,
 ) {
   const answer = yield* recordFailure(readCandidate(scope));
 
@@ -671,8 +778,9 @@ const lookAgain = Effect.fn(function* (
 
   const look: SecondLook = {
     ...candidateLook,
-    list: yield* compareLists(scope.source, pipelineList(scope), list),
-    jobs: yield* compareJobs(scope, followed),
+    list: yield* compareLists(scope.source, pipelineList(scope), readings.list),
+    jobs: yield* compareJobs(scope, readings.followed),
+    started: yield* compareStarted(scope, readings),
   };
 
   return look;
@@ -756,8 +864,8 @@ function isMoved({ moved }: Look) {
 }
 
 /** Detect a look in which any part moved. */
-function hasMoved({ change, target, list, jobs }: SecondLook) {
-  return [change, target, list, ...jobs.values()].some(isMoved);
+function hasMoved({ change, target, list, jobs, started }: SecondLook) {
+  return [change, target, list, ...jobs.values(), ...started].some(isMoved);
 }
 
 /** Empty a part that moved. Keep the items of an unconfirmed one, but do not call it complete. */
@@ -802,7 +910,7 @@ function newestAttempts(attempts: readonly JobAttempt[]) {
   for (const { citation, name } of attempts) {
     const known = newest.get(name);
 
-    const isNewer = known === undefined || BigInt(citation.id) > BigInt(known);
+    const isNewer = known === undefined || compareNewest(BigInt(citation.id), BigInt(known)) < 0;
 
     if (isNewer) {
       newest.set(name, citation.id);
@@ -812,11 +920,9 @@ function newestAttempts(attempts: readonly JobAttempt[]) {
   return newest;
 }
 
-/** Mark every attempt that a later one replaced. An incomplete list can lack the later one. */
-function markSuperseded<T extends JobAttempt>(section: Section<T>) {
-  const newest = newestAttempts(section.items);
-
-  const isOrdered = !isIncomplete(section);
+/** Mark the attempts of a list, or leave every mark open if the list can lack a later attempt. */
+function markAttempts<T extends JobAttempt>(attempts: readonly T[], isOrdered: boolean) {
+  const newest = newestAttempts(attempts);
 
   /** Compare one attempt with the newest one of its name. */
   function mark(attempt: T) {
@@ -828,7 +934,14 @@ function markSuperseded<T extends JobAttempt>(section: Section<T>) {
     };
   }
 
-  return replaceItems(section, section.items.map(mark));
+  return attempts.map(mark);
+}
+
+/** Mark every attempt that a later one replaced. An incomplete list can lack the later one. */
+function markSuperseded<T extends JobAttempt>(section: Section<T>) {
+  const isOrdered = !isIncomplete(section);
+
+  return replaceItems(section, markAttempts(section.items, isOrdered));
 }
 
 /** Describe a part that was never asked for. */
@@ -845,6 +958,7 @@ function withoutJobs(pipeline: ListedPipeline): Pipeline {
 
 /** Record a followed pipeline. Its jobs and its trigger jobs are confirmed or dropped together. */
 function withJobs({ pipeline, jobs, triggers }: FollowedPipeline, look: SecondLook): Pipeline {
+  // This default is safe, because `look.change` covers a pipeline that the look did not reach.
   const looks = [look.change, look.jobs.get(idOf(pipeline)) ?? confirmed];
 
   return {
@@ -859,31 +973,48 @@ function emptyPart(extent: Extent): Section<Pipeline> {
   return replaceItems(extent, []);
 }
 
-/** Join the followed pipelines with the others of the list. Each pipeline appears once. */
-function settlePipelines(
-  { list, followed, gaps }: PipelineReadings,
+/** Describe every pipeline that was left out as a part of its own. */
+function emptyParts(gaps: readonly Extent[]): readonly Section<Pipeline>[] {
+  return gaps.map(emptyPart);
+}
+
+/** Record every followed pipeline in the order of the reads. */
+function recordFollowed(
+  followed: readonly FollowedPipeline[],
   look: SecondLook,
-): Section<Pipeline> {
-  const followedIds = new Set<string>();
-
-  const items: Pipeline[] = [];
-
-  for (const entry of followed) {
-    followedIds.add(idOf(entry.pipeline));
-
-    items.push(withJobs(entry, look));
+): readonly Pipeline[] {
+  /** Record one pipeline with its jobs. */
+  function recordOne(entry: FollowedPipeline) {
+    return withJobs(entry, look);
   }
+
+  return followed.map(recordOne);
+}
+
+/** Record the pipelines of the list that were not followed. */
+function recordOthers({ list, followed }: PipelineReadings): readonly Pipeline[] {
+  const followedIds = idsOf(pipelinesIn(followed));
 
   /** Detect a pipeline that is only listed. */
   function isOnlyListed(pipeline: ListedPipeline) {
     return !followedIds.has(idOf(pipeline));
   }
 
-  items.push(...list.section.items.filter(isOnlyListed).map(withoutJobs));
+  return list.section.items.filter(isOnlyListed).map(withoutJobs);
+}
 
-  const joined = joinSections([replaceItems(list.section, items), ...gaps.map(emptyPart)]);
+/**
+ * Join the followed pipelines with the others of the list. Each pipeline appears once. A started
+ * one that moved or was not confirmed spoils the part like a listed one.
+ */
+function settlePipelines(readings: PipelineReadings, look: SecondLook): Section<Pipeline> {
+  const { list, followed, gaps } = readings;
 
-  return settle(joined, [look.change, look.list]);
+  const items = [...recordFollowed(followed, look), ...recordOthers(readings)];
+
+  const joined = joinSections([replaceItems(list.section, items), ...emptyParts(gaps)]);
+
+  return settle(joined, [look.change, look.list, ...look.started]);
 }
 
 /** List the jobs of a pipeline. */
@@ -892,48 +1023,38 @@ function jobsOf({ jobs }: Pipeline) {
 }
 
 /** Rank a job that counts before an attempt that a later one replaced. */
-function rankOf({ superseded }: PipelineJob) {
+function supersededRank({ superseded }: PipelineJob) {
   return superseded === true ? 1 : 0;
 }
 
 /** Order the jobs that count first. Jobs of the same rank keep the order of the reads. */
-function compareRanks(left: PipelineJob, right: PipelineJob) {
-  return rankOf(left) - rankOf(right);
+function compareSupersededMarks(left: PipelineJob, right: PipelineJob) {
+  return supersededRank(left) - supersededRank(right);
 }
 
 /** Select the failed jobs whose logs are read, up to the limit of logs. */
 function selectFailedJobs(pipelines: readonly Pipeline[]) {
-  return pipelines.flatMap(jobsOf).filter(hasFailed).toSorted(compareRanks).slice(0, logLimit);
+  return pipelines
+    .flatMap(jobsOf)
+    .filter(hasFailed)
+    .toSorted(compareSupersededMarks)
+    .slice(0, logLimit);
 }
 
-/** Add the excerpts to their jobs. Every other job stays without one. */
-function attachExcerpts(
-  pipelines: Section<Pipeline>,
+/** Add the excerpts to the jobs of every pipeline. */
+function withExcerpts(
+  pipelines: readonly Pipeline[],
   excerpts: ReadonlyMap<string, Excerpt>,
-): Section<Pipeline> {
-  /** Add the excerpt of one job, if its log was selected. */
-  function attachToJob(job: PipelineJob): PipelineJob {
-    const excerpt = excerpts.get(job.citation.id);
-
-    if (!excerpt) {
-      return job;
-    }
-
-    return {
-      ...job,
-      excerpt,
-    };
-  }
-
+): readonly Pipeline[] {
   /** Add the excerpts of one pipeline. */
   function attachToPipeline(pipeline: Pipeline): Pipeline {
     return {
       ...pipeline,
-      jobs: replaceItems(pipeline.jobs, pipeline.jobs.items.map(attachToJob)),
+      jobs: attachExcerpts(pipeline.jobs, excerpts),
     };
   }
 
-  return replaceItems(pipelines, pipelines.items.map(attachToPipeline));
+  return pipelines.map(attachToPipeline);
 }
 
 /** Quote the logs of the failed jobs one after another. The coverage of the jobs stays. */
@@ -942,21 +1063,20 @@ const quoteFailures = Effect.fn(function* (
   pipelines: Section<Pipeline>,
   latestStart: number,
 ) {
-  const excerpts = new Map<string, Excerpt>();
-
-  for (const { citation } of selectFailedJobs(pipelines.items)) {
+  /** Read the log of one job. */
+  function readJobLog({ repositoryId, id }: Citation) {
     // The jobs were asked of the project that ran them, and it keeps their logs too.
-    const address: JobAddress = {
-      projectId: citation.repositoryId,
-      jobId: citation.id,
-    };
-
-    const excerpt = yield* readLog(reader.excerpt(source, address), latestStart);
-
-    excerpts.set(citation.id, excerpt);
+    return reader.excerpt(source, {
+      projectId: repositoryId,
+      jobId: id,
+    });
   }
 
-  return attachExcerpts(pipelines, excerpts);
+  const failed = selectFailedJobs(pipelines.items);
+
+  const excerpts = yield* readExcerpts(failed, readJobLog, latestStart);
+
+  return replaceItems(pipelines, withExcerpts(pipelines.items, excerpts));
 });
 
 /** Read the change that the lookup verified. */
@@ -1032,22 +1152,30 @@ const collectPipelines = Effect.fn(function* (
  * Collect the evidence about the pipelines of one merge request. It reads the merge request with its
  * newest version and the tip of its target branch, the changed files, and the pipelines. For the
  * pipelines of the head it also reads the jobs and trigger jobs of every attempt and follows the
- * started pipelines two levels deep. It then looks at everything except the files again. If
- * something moved, it discards the whole attempt and collects once more, provided that at most 40
- * seconds passed. A part that moves again is `unavailable` with the reason `changed`. Last it quotes
- * the logs of at most five failed or timed out jobs, redacted.
+ * started pipelines two levels deep. It then looks at everything except the files again, also at
+ * the started pipelines. If something moved, it discards the whole attempt and collects once more,
+ * provided that at most 40 seconds passed. A part that moves again is `unavailable` with the reason
+ * `changed`. Last it quotes the logs of at most five failed or timed out jobs, redacted.
  *
- * Missing evidence is recorded as the coverage of its part. A pipeline of another commit is listed
- * without its jobs. A started pipeline of a project that nobody permitted stays visible at its
- * trigger job and is not asked for. The record has no reviews, discussions, checks or statuses. A
- * rejected request, a refused target, an unreadable merge request, an access that ends or an unsafe
- * connection fails the whole call. So does another project behind the target or the source, with the
- * reason `Changed`. It never sends a request that changes something, and nothing after a rate limit.
- * A job that is retried after the second look can still be missing, so ask again before a merge.
+ * Missing evidence is recorded as the coverage of its part. A pipeline of another commit in the
+ * list of the merge request stays without its jobs. A started pipeline is read whatever its commit
+ * is, and `sha` names that commit. In a project that nobody permitted it stays visible at its trigger
+ * job and is not asked for. The record has no reviews, discussions, checks or statuses.
+ *
+ * A rejected request or a refused target fails the whole call. So does a failed first read of the
+ * merge request in either attempt, an access that Tessera withdraws, a refusal of GitLab at the
+ * second read of the merge request, the end of the time for the work, an unsafe connection, and
+ * another project behind the target or the source, with the reason `Changed`. Any later refusal of
+ * GitLab makes only its part incomplete.
+ *
+ * It never sends a request that changes something, and nothing after a rate limit. A job that is
+ * retried after the second look can still be missing, so ask again before a merge.
  * @param host Trusted configuration of the lookup.
  * @param reader Translation of the provider that serves the target.
  * @param request Caller and reference, which must name a merge request.
- * @param options Further projects whose downstream pipelines may be read.
+ * @param options Further projects whose downstream pipelines may be read. They are trusted
+ * configuration like the host and never come from a request, because the access of the caller is
+ * checked for the target alone.
  * @returns The verified identities and the evidence about them.
  */
 export function inspectPipelines(

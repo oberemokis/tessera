@@ -2576,6 +2576,55 @@ it.live.each<[string, unknown[]]>([
   },
 );
 
+/** Require the scan of the head alone. */
+const headScanPolicy: GatePolicy = {
+  candidate: {
+    kind: "head",
+  },
+  checks: [
+    {
+      kind: "check",
+      appId: String(apps.scanner.id),
+      name: "scan",
+    },
+  ],
+};
+
+it.live(
+  "discard checks, runs and jobs when the second read of the checks is miscounted",
+  onServers(
+    Effect.fn(
+      /** The items stay the same, and only the count of the host differs. */
+      function* miscountChecks(servers) {
+        const route = changeRoutes.checks(commits.head);
+
+        serveItems(servers, route, [scanBody()], "check_runs");
+
+        /** Report one check more than the list holds. */
+        function miscount() {
+          servers.api.answer(
+            route,
+            success({
+              total_count: 2,
+              check_runs: [scanBody()],
+            }),
+          );
+        }
+
+        servers.api.runStepAt(changeRoutes.jobs(2), 1, miscount);
+
+        const record = yield* inspected(servers);
+
+        expectEqual(partsOf(record), movedCheckParts());
+
+        expectFields(judgeChange(record, headScanPolicy), {
+          status: "inconclusive",
+        });
+      },
+    ),
+  ),
+);
+
 it.live(
   "discard the statuses alone after a new status",
   onServers(

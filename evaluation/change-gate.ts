@@ -9,16 +9,8 @@ import type {
   Run,
 } from "../runtime/change-inspection.ts";
 import type { CheckStatus } from "./evidence.ts";
-import {
-  filesAt,
-  isComplete,
-  judgeJob,
-  RequiredJob,
-  text,
-  workProblem,
-  type Cited,
-  type JobFinding,
-} from "./pipeline-gate.ts";
+import { filesAt, isComplete, text, workProblem } from "./inspection-parts.ts";
+import { judgeJob, RequiredJob, type Cited, type JobFinding } from "./pipeline-gate.ts";
 import { judgeRunOrigin, type OriginProblem } from "./run-origin.ts";
 import { compareWorkflowFile } from "./workflow-identity.ts";
 
@@ -1074,14 +1066,11 @@ function judgeStatus(
   };
 }
 
-/** Judge one required job of a pipeline for the commit. */
-function judgePipelineJob(
-  inspection: ChangeInspection,
-  sha: string,
+/** Report every finding against a required job together with the requirement. */
+function reportFindings(
   required: RequiredJob,
-): Judgement {
-  const { findings, caveats } = judgeJob(inspection, sha, required);
-
+  findings: readonly JobFinding[],
+): readonly GateReason[] {
   /** Add the required check to one finding. */
   function toReason(finding: JobFinding): GateReason {
     return {
@@ -1090,8 +1079,19 @@ function judgePipelineJob(
     };
   }
 
+  return findings.map(toReason);
+}
+
+/** Judge one required job of a pipeline for the commit. */
+function judgePipelineJob(
+  inspection: ChangeInspection,
+  sha: string,
+  required: RequiredJob,
+): Judgement {
+  const { findings, caveats } = judgeJob(inspection, sha, required);
+
   return {
-    reasons: findings.map(toReason),
+    reasons: reportFindings(required, findings),
     caveats,
   };
 }
@@ -1246,11 +1246,11 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
  * run of unknown origin is never ignored. Such a check always carries `testedCommitUnknown`.
  *
  * A required job needs complete pipelines and, unless the inspection has none, complete files. Only
- * the newest pipeline of the declared project and source counts, and in it only the newest attempt
- * of the job. The requirement can lead through trigger jobs to a started pipeline, which then must
- * contain the job. A change of the file that defines the pipeline is a finding. A counted job always
- * carries `workflowUnverified`, and also `testedCommitUnknown` once a trigger job led to another
- * project.
+ * the newest pipeline of the judged commit, the declared project and source counts, and in it only
+ * the newest attempt of the job. The requirement can lead through trigger jobs to a started
+ * pipeline, which then must contain the job. A change of the file that defines the pipeline is a
+ * finding. A counted job always carries `workflowUnverified`, and also `testedCommitUnknown` once a
+ * trigger job led to another project.
  *
  * A counted status carries `producerUnproven` unless the policy promises an exclusive account and
  * the host does not show that producers share it. No caveat changes the status.

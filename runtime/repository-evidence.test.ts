@@ -1054,6 +1054,18 @@ function streamText({ api }: VerifiedRead) {
   return api.stream(["evidence"], textOf);
 }
 
+/** Require the four requests that verify the target, one for the text and none to the storage. */
+function expectOnlyEvidenceRequest(
+  sent: ReturnType<typeof recorded>["sent"],
+  { api, storage }: ChangeServers,
+) {
+  expectEqual(sent.length, 5);
+
+  expectEqual(sent.at(-1)?.[0], `${api.root}/evidence`);
+
+  expectEqual(storage.requests().length, 0);
+}
+
 it.live(
   "stream the body of one authorized GET to the reader",
   onServers(
@@ -1068,14 +1080,9 @@ it.live(
 
         expectEqual(reading.value, streamedText);
 
-        // Four requests verify the target, and one asks for the resource.
-        expectEqual(sent.length, 5);
-
-        expectEqual(sent.at(-1)?.[0], `${servers.api.root}/evidence`);
+        expectOnlyEvidenceRequest(sent, servers);
 
         expect(servers.api.requests().at(-1)?.headerNames).toContain("authorization");
-
-        expectEqual(servers.storage.requests().length, 0);
 
         expectReadOnly(servers);
       },
@@ -1123,11 +1130,7 @@ it.live(
           reason: "Redirected",
         });
 
-        expectEqual(sent.length, 5);
-
-        expectEqual(sent.at(-1)?.[0], `${servers.api.root}/evidence`);
-
-        expectEqual(servers.storage.requests().length, 0);
+        expectOnlyEvidenceRequest(sent, servers);
       },
     ),
   ),

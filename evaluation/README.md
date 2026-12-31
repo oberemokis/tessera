@@ -63,10 +63,12 @@ This requirement accepts the job `test` in the pipeline that the trigger job
 
 - `source` names what must have started the first pipeline. `projectId`
   names its project, which is the target repository by default. Name the
-  fork there if its pipelines count.
+  fork there if its pipelines count. A pipeline that a trigger job started
+  is never the first one, so a job in it needs its trigger jobs in `through`.
 - `through` lists one or two trigger jobs. Each started pipeline must run in
   the project of the one before unless the step names another `projectId`.
-  Within one project it must also run for the same commit. Without `through`
+  In a project that the way visited before, beginning with that of the first
+  pipeline, it must also run for the same commit as there. Without `through`
   the first pipeline must contain the job itself.
 - `configPath` names the file that defines the pipeline, `.gitlab-ci.yml` by
   default. A change that touches this file is reported even beside a green
