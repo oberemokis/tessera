@@ -3510,6 +3510,20 @@ function interruptRecovery({
       pending: "interrupt",
     },
     {
+      title: "give the caller the lost read when the lookup is unavailable",
+      answers: {
+        read: lostReply,
+        lookup: Effect.fail(
+          new RuntimeFailure({
+            reason: "Unavailable",
+          }),
+        ),
+      },
+      ended: failedFor("UnknownOutcome"),
+      requests: ["read", "lookup"],
+      pending: "interrupt",
+    },
+    {
       title: "give the caller the denial of the lookup and send nothing",
       answers: {
         read: lostReply,

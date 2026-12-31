@@ -1460,6 +1460,22 @@ function isAtWork(sessions: readonly string[]) {
   return sessions.length > 0;
 }
 
+/** Prompt a resting session as another client can and wait until it works. */
+async function workAsStranger(scene: Scene, session: string) {
+  await promptAsStranger(scene, session);
+
+  await eventually(scene.view.activeSessions, isAtWork);
+}
+
+/** Cancel the work and wait until every end is saved. */
+async function cancelledState(scene: Scene, session: string) {
+  expectReported(await scene.run(cancellation(session)), "requested");
+
+  expectReported(await finalState(scene, session), {
+    state: "cancelled",
+  });
+}
+
 /** Let another client create a session below the attempt and prompt it once. */
 async function startStray(scene: Scene, parentID: string) {
   const id = await createStray(scene, {
@@ -1511,6 +1527,43 @@ function savedCommandReports() {
 function keepWaiting() {
   return Promise.resolve();
 }
+
+/** An attempt at rest which another client prompts again before somebody cancels it. */
+type LaterWork = {
+  /** State the behavior that the case proves. */
+  readonly title: string;
+
+  /** Let the prompted session work before it rests. */
+  readonly parent: Script["parent"];
+
+  /** Bring the saved record into the state that the cancellation finds. */
+  readonly settle: (scene: Scene, session: string) => Promise<unknown>;
+
+  /** Name what the cancellation answers. */
+  readonly answer: string;
+};
+
+/** The saved records that a cancellation can find when nobody can read the history. */
+const laterWork: readonly LaterWork[] = [
+  {
+    title: "confirm no cancellation of a completed turn although later work was stopped",
+    parent: [],
+    settle: completedState,
+    answer: "UnknownOutcome",
+  },
+  {
+    title: "confirm no second cancellation of a cancelled turn although later work was stopped",
+    parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+    settle: cancelledState,
+    answer: "UnknownOutcome",
+  },
+  {
+    title: "confirm a cancellation of a turn without a saved end when later work was stopped",
+    parent: [],
+    settle: keepWaiting,
+    answer: "requested",
+  },
+];
 
 /** A session that waits for a command which an interrupt does not end at once. */
 type ForegroundWait = {
@@ -2132,11 +2185,16 @@ type InventedTree = {
 
   /** Write the entries listed below the prompted session. Each works until it is interrupted. */
   readonly children: readonly ChildEntry[];
+
+  /** Write an entry which is no child of the prompted session. It is listed first. */
+  readonly strange?: unknown;
 };
 
 /** Show these entries below a session and record every interrupt of another session. */
-function inventedSessions(session: string, { standIn, children }: InventedTree) {
+function inventedSessions(session: string, { standIn, children, strange }: InventedTree) {
   const interrupted: string[] = [];
+
+  const entries = strange === undefined ? children : [strange, ...children];
 
   const working = new Set(children.map(idOfEntry));
 
@@ -2152,7 +2210,7 @@ function inventedSessions(session: string, { standIn, children }: InventedTree) 
 
     const end = first + 100;
 
-    return childPage(children.slice(first, end), end < children.length ? String(end) : null);
+    return childPage(entries.slice(first, end), end < entries.length ? String(end) : null);
   }
 
   /** Record an interrupt below the session and let its target rest from then on. */
@@ -2216,6 +2274,24 @@ function inventedSessions(session: string, { standIn, children }: InventedTree) 
     send,
     interrupted,
   };
+}
+
+/** Cancel below an incomplete list and require an interrupt of the only child, but no success. */
+async function expectIncompleteStop(scene: Scene, session: string, tree: InventedTree) {
+  const { send, interrupted } = inventedSessions(session, tree);
+
+  const answer = await scene.runWith(scene.access.connect(send), stopAnswer(session));
+
+  expectReported(
+    {
+      answer,
+      interrupted,
+    },
+    {
+      answer: "UnknownOutcome",
+      interrupted: ["ses_invented_0"],
+    },
+  );
 }
 
 /** One tree below the prompted session and whether an observation can read it. */
@@ -2763,25 +2839,14 @@ postgresSuite(
       );
     }
 
-    for (const { title, isSaved, answer } of [
-      {
-        title: "confirm no cancellation of a completed turn although later work was stopped",
-        isSaved: true,
-        answer: "UnknownOutcome",
-      },
-      {
-        title: "confirm a cancellation of a turn without a saved end when later work was stopped",
-        isSaved: false,
-        answer: "requested",
-      },
-    ]) {
+    for (const { title, parent, settle, answer } of laterWork) {
       test(
         title,
         /** Nothing is cancelled for an ended attempt, so an accepted request confirms nothing. */
         async function stopLaterWork() {
           await withScene(
             {
-              parent: [],
+              parent,
               stray: [foregroundCommand(untilReleased)],
             },
             /** Let another client prompt the resting session, then cancel without its history. */
@@ -2790,19 +2855,17 @@ postgresSuite(
 
               await rested(scene, session);
 
-              if (isSaved) {
-                await completedState(scene, session);
-              }
+              await settle(scene, session);
 
-              await promptAsStranger(scene, session);
+              await workAsStranger(scene, session);
 
-              await eventually(scene.view.activeSessions, isAtWork);
+              const earlier = scene.access.count("interrupt session");
 
               const failing = scene.access.connect(replaceReply(fetch, "read history", {}));
 
               expectReported(await scene.runWith(failing, stopAnswer(session)), answer);
 
-              expectSent(scene.access.count("interrupt session"));
+              expectSent(scene.access.count("interrupt session") - earlier);
             },
           );
         },
@@ -2873,6 +2936,43 @@ postgresSuite(
             expectReported(await scene.run(observation(session)), seen);
 
             expectReported(await scene.runWith(second, observation(session)), seen);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "confirm no late cancellation although its request stopped later work",
+      /** The saved ends decide, because the accepted request reached other work. */
+      async function refuseLateConfirmation() {
+        const reply = heldReply();
+
+        await withScene(
+          {
+            parent: [reply],
+            stray: [foregroundCommand(untilReleased)],
+          },
+          /** Save every end and prompt the session again while the second client holds its read. */
+          async function playLateConfirmation(scene) {
+            const session = await startWork(scene);
+
+            await requested(reply);
+
+            /** Let the first client save the end before another client goes on. */
+            async function saveAndGoOn() {
+              reply.send();
+
+              await completedState(scene, session);
+
+              await workAsStranger(scene, session);
+            }
+
+            const { answer } = await cancelAcross(scene, session, saveAndGoOn);
+
+            expectReported(answer, "UnknownOutcome");
+
+            expectSent(scene.access.count("interrupt session"));
           },
         );
       },
@@ -3280,6 +3380,41 @@ postgresSuite(
         60000,
       );
     }
+
+    test(
+      "send no stop request when access ends while the stop places the sessions",
+      /** The cancellation is saved already, so a repeated call with access finishes it. */
+      async function loseAccessWhilePlacing() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Lose access with the first list of the stop, then cancel again with access. */
+          async function playLostPlacing(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            // The read of the work ends with the activity, so the next list belongs to the stop.
+            const boundary: Boundary = {
+              on: "list children",
+              after: "list activity",
+            };
+
+            const crossing = await scene.run(scene.access.cross(boundary, cancellation(session)));
+
+            expectCrossing(boundary, crossing);
+
+            expectReported(scene.access.count("cancel job"), 0);
+
+            expectReported(scene.access.count("interrupt session"), 0);
+
+            await cancelledState(scene, session);
+          },
+        );
+      },
+      60000,
+    );
 
     test(
       "save and send nothing when access ends before the stop",
@@ -4196,26 +4331,42 @@ postgresSuite(
 
             await rested(scene, session);
 
-            const tree = inventedSessions(session, {
+            await expectIncompleteStop(scene, session, {
               standIn: await createStray(scene, {}),
               children: [
                 childEntry("ses_strange", "ses_other", scene.directory),
                 ...inventedChildren(1, session, scene.directory),
               ],
             });
+          },
+          fetch,
+          {},
+        );
+      },
+      60000,
+    );
 
-            const changed = scene.access.connect(tree.send);
+    test(
+      "interrupt the child beside an entry without an ID and leave the stop unconfirmed",
+      /** The unclear entry can hide work, but it must not hold back the stop of the others. */
+      async function skipUnclearEntry() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Cancel while the list holds one child behind an entry that names no session. */
+          async function playUnclearEntry(scene) {
+            const session = await startWork(scene);
 
-            expectReported(
-              {
-                answer: await scene.runWith(changed, stopAnswer(session)),
-                interrupted: tree.interrupted,
+            await rested(scene, session);
+
+            await expectIncompleteStop(scene, session, {
+              standIn: await createStray(scene, {}),
+              children: inventedChildren(1, session, scene.directory),
+              strange: {
+                parentID: session,
               },
-              {
-                answer: "UnknownOutcome",
-                interrupted: ["ses_invented_0"],
-              },
-            );
+            });
           },
           fetch,
           {},

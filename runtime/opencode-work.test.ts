@@ -2582,6 +2582,18 @@ function strayScene(messages: readonly object[], answer: CommandReport = forgott
   };
 }
 
+/** Add two sessions without a start, of which the first was interrupted and rests. */
+function twoStrays(second: readonly object[]): Scene {
+  return {
+    ...strayScene([]),
+    below: new Map([...besideChild, ["ses_d", "ses_parent"]]),
+    further: new Map([
+      ["ses_c", [task("msg_c1"), endedRest("msg_c2", "interrupted")]],
+      ["ses_d", second],
+    ]),
+  };
+}
+
 /** One history of a session without a start that lacks its end. */
 type UnendedRow = {
   /** Name the last entry of the history. */
@@ -3730,6 +3742,36 @@ postgresSuite(
             held: unconfirmed("ses_c"),
             released: false,
             rested: passedAdvance,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "wait for the second session without a start when only the first one has its rest",
+      /** The control differs only in the rest of the second session. */
+      async function awaitSecondStray() {
+        await prepare();
+
+        const open = twoStrays([task("msg_d1")]);
+
+        const closed = twoStrays([task("msg_d1"), endedRest("msg_d2", "interrupted")]);
+
+        const service = fakeService(open);
+
+        const held = await observe(service, open);
+
+        const released = await observe(service, closed);
+
+        expectFacts(
+          {
+            held,
+            released,
+          },
+          {
+            held: unconfirmed("ses_d"),
+            released: passedAdvance,
           },
         );
       },
