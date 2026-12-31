@@ -967,6 +967,35 @@ function waitingListOptions(service: RestrictedService, action: () => Promise<vo
   return interceptedOptions(restrictedOptions(service), actBehindList);
 }
 
+/**
+ * Run an action once, after the first history behind the list of waiting requests arrives. This is
+ * the last read of the service before a reply.
+ */
+function lastHistoryOptions(service: RestrictedService, action: () => Promise<void>): Options {
+  let listed = false;
+
+  let done = false;
+
+  /** Send every request, and finish the action before this one history is handed on. */
+  async function actBehindHistory(request: Request, send: () => Promise<Response>) {
+    listed ||= listsWaiting(request);
+
+    const isDue = listed && !done && listsMessages(request);
+
+    const reply = await send();
+
+    if (isDue) {
+      done = true;
+
+      await action();
+    }
+
+    return reply;
+  }
+
+  return interceptedOptions(restrictedOptions(service), actBehindHistory);
+}
+
 /** The path, or the request line that ends with it, answers a waiting permission request. */
 function isReplyPath(path: string) {
   return /\/permission\/[^/]+\/reply$/u.test(path);
@@ -3617,25 +3646,41 @@ postgresSuite(
 
     test.each([
       {
-        outcome: "send no reply when a cancellation is saved during the observation",
+        outcome: "send no reply",
+        event: "a cancellation is saved",
+        moment: "during the observation",
+        optionsAt: waitingListOptions,
         meanwhile: saveCancellation,
         state: "UnknownOutcome",
         waiting: 1,
         replies: 0,
       },
       {
-        outcome: "answer the read when nothing is saved during the observation",
+        outcome: "send no reply",
+        event: "a cancellation is saved",
+        moment: "while the last history is read",
+        optionsAt: lastHistoryOptions,
+        meanwhile: saveCancellation,
+        state: "UnknownOutcome",
+        waiting: 1,
+        replies: 0,
+      },
+      {
+        outcome: "answer the read",
+        event: "nothing is saved",
+        moment: "during the observation",
+        optionsAt: waitingListOptions,
         meanwhile: saveNothing,
         state: "running",
         waiting: 0,
         replies: 1,
       },
     ])(
-      "$outcome",
+      "$outcome when $event $moment",
       /** A cancellation of another client stops the next reply. */
-      async function judgeSavedMeanwhile({ meanwhile, state, waiting, replies }) {
+      async function judgeSavedMeanwhile({ optionsAt, meanwhile, state, waiting, replies }) {
         await scenario(
-          /** Observe a waiting read while the list of requests is on its way. */
+          /** Observe a waiting read and act while the reply of the row is on its way. */
           async function observeMeanwhile(service) {
             const options = restrictedOptions(service);
 
@@ -3645,7 +3690,7 @@ postgresSuite(
 
             await awaitRequests(service, session, 1, 1);
 
-            const later = waitingListOptions(service, meanwhile);
+            const later = optionsAt(service, meanwhile);
 
             const { observe } = workCalls(later, session);
 
@@ -5527,24 +5572,31 @@ postgresSuite(
     test.each([
       {
         outcome: "send no further reply",
-        client: "another client",
+        event: "another client permits its last read",
         meanwhile: permitLastRead,
         state: "UnknownOutcome",
         answered: 1,
       },
       {
+        outcome: "send no further reply",
+        event: "a cancellation is saved",
+        meanwhile: saveCancellation,
+        state: "UnknownOutcome",
+        answered: 1,
+      },
+      {
         outcome: "answer every read",
-        client: "nobody else",
+        event: "nobody else permits its last read",
         meanwhile: leaveLastRead,
         state: "completed",
         answered: 3,
       },
     ])(
-      "$outcome of a batch when $client permits its last read behind the first reply",
-      /** E-13:AC-06: the history can be out of date before each further answer too. */
+      "$outcome of a batch when $event behind the first reply",
+      /** E-13:AC-06: the history and the cancellation can change before each further answer too. */
       async function judgeBeforeEachAnswer({ meanwhile, state, answered }) {
         await scenario(
-          /** Change the history right after the first reply of the adapter. */
+          /** Act for the row right after the first reply of the adapter. */
           async function observeBatch(service) {
             service.scriptTogether(readCall("a.txt"), readCall("b.txt"), readCall("c.txt"));
 
@@ -7161,6 +7213,27 @@ postgresSuite(
       expectValue(restored, expected);
     }
 
+    /** Observe, and end access while a request on the answers waits for this lock. */
+    async function observeAcrossLock(
+      { observe }: ReturnType<typeof workCalls>,
+      { withdraw }: ReturnType<typeof withdrawableAccess>,
+      takeLock: typeof lockAnswerReads,
+    ) {
+      const release = await takeLock();
+
+      const observing = database().runPromise(ending(observe));
+
+      try {
+        await waitUntil(isAnswerRequestBlocked);
+
+        withdraw();
+      } finally {
+        await release();
+      }
+
+      return observing;
+    }
+
     test.each([
       {
         client: "the adapter",
@@ -7174,7 +7247,7 @@ postgresSuite(
       },
     ])(
       "give no result when access ends while the answers are read after $client permitted a read",
-      /** E-13:AC-09: the read of the answers follows the last read of the service. */
+      /** E-13:AC-09: a wait for the database outlasts the access that the earlier requests had. */
       async function requireAccessAfterAnswers({ permit, expected }) {
         await scenario(
           /** End access while the observation waits for the answers, then restore it. */
@@ -7198,27 +7271,50 @@ postgresSuite(
               sessionID: session,
             });
 
-            const { observe } = workCalls(options, session);
+            const calls = workCalls(options, session);
 
-            const release = await lockAnswerReads();
-
-            const observing = database().runPromise(ending(observe));
-
-            try {
-              await waitUntil(isAnswerRequestBlocked);
-
-              access.withdraw();
-            } finally {
-              await release();
-            }
-
-            const refused = await observing;
+            const refused = await observeAcrossLock(calls, access, lockAnswerReads);
 
             access.restore();
 
-            const restored = await database().runPromise(stateName(observe));
+            const restored = await database().runPromise(stateName(calls.observe));
 
             expectResultOnlyWithAccess(refused, restored, expected);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "give no state of a running stage when access ends while its answer is saved",
+      /** E-13:AC-09: no request to the service follows the record, so nothing else asks again. */
+      async function requireAccessAfterRecord() {
+        await scenario(
+          /** End access while the record of the only answer waits, then restore it. */
+          async function endAccessAtRecord(service) {
+            const access = withdrawableAccess();
+
+            const options: Options = {
+              ...restrictedOptions(service),
+              allow: access.allow,
+            };
+
+            service.script(readCall("a.txt"));
+
+            const session = await submitted(options, service.route);
+
+            await awaitRequests(service, session, 1, 1);
+
+            const calls = workCalls(options, session);
+
+            const refused = await observeAcrossLock(calls, access, lockAnswerWrites);
+
+            access.restore();
+
+            const restored = await database().runPromise(stateName(settled(calls.observe)));
+
+            expectResultOnlyWithAccess(refused, restored, "completed");
           },
         );
       },

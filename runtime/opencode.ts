@@ -1576,7 +1576,7 @@ function adapter(
       yield* withholdFailure(confirming, target, "observe");
     }
 
-    // Both use the saved answers after their last guarded read, and access can end meanwhile.
+    // `resume` saves its last answer behind every guarded request, and access can end meanwhile.
     yield* confirm(target, "observe");
   });
 

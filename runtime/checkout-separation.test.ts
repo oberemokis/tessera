@@ -388,6 +388,32 @@ function linkThrough(
   return join(first, below);
 }
 
+/**
+ * Expect a search path without the way through the checkout but with the same way around it.
+ * @param through Entry that passes the checkout.
+ * @param around Entry of the same form that never enters it.
+ */
+function expectOnlyWayAround({ checkout, moreTools }: Layout, through: string, around: string) {
+  /** Separate a search path of this entry and an ordinary one. */
+  function separateWith(entry: string) {
+    return separatedEnvironment(
+      {
+        PATH: [entry, moreTools].join(":"),
+      },
+      checkout,
+      "linux",
+    );
+  }
+
+  expectEnvironment(separateWith(through), {
+    PATH: moreTools,
+  });
+
+  expectEnvironment(separateWith(around), {
+    PATH: `${around}:${moreTools}`,
+  });
+}
+
 it.skipIf(isWindowsMachine).each<Chain>([
   {
     form: "an absolute first target",
@@ -404,13 +430,18 @@ it.skipIf(isWindowsMachine).each<Chain>([
     targetOf: absoluteTarget,
     below: "bin",
   },
+  {
+    form: "a separator at the end of the entry",
+    targetOf: absoluteTarget,
+    below: "/",
+  },
 ])(
   "drop a linux PATH entry that passes a link in the checkout, with $form",
   /** E-13:AC-04: work on the project can point that link elsewhere. */
   function dropLinkedWay(chain) {
     const layout = createLayout();
 
-    const { base, checkout, tools, moreTools } = layout;
+    const { base, checkout, tools } = layout;
 
     mkdirSync(join(tools, "bin"));
 
@@ -418,29 +449,66 @@ it.skipIf(isWindowsMachine).each<Chain>([
 
     const around = linkThrough(layout, chain, base, "outside");
 
-    const separated = separatedEnvironment(
-      {
-        PATH: [through, moreTools].join(":"),
-      },
-      checkout,
-      "linux",
-    );
+    expectOnlyWayAround(layout, through, around);
+  },
+);
 
-    const kept = separatedEnvironment(
-      {
-        PATH: [around, moreTools].join(":"),
-      },
-      checkout,
-      "linux",
-    );
+/** Open a directory of the holder with the first link, and leave it with one below. */
+function linkOutOfHolder({ base, tools }: Layout, holder: string, name: string) {
+  const area = join(holder, `${name}-area`);
 
-    expectEnvironment(separated, {
-      PATH: moreTools,
-    });
+  const first = join(base, `${name}-first`);
 
-    expectEnvironment(kept, {
-      PATH: `${around}:${moreTools}`,
-    });
+  mkdirSync(area);
+
+  symlinkSync(tools, join(area, "second"));
+
+  symlinkSync(area, first);
+
+  return join(first, "second");
+}
+
+/** Open a directory beside the checkout with the first link, and enter the holder with one below. */
+function linkIntoHolder({ base, tools }: Layout, holder: string, name: string) {
+  const area = join(base, `${name}-area`);
+
+  const first = join(base, `${name}-first`);
+
+  const last = join(holder, `${name}-last`);
+
+  mkdirSync(area);
+
+  symlinkSync(tools, last);
+
+  symlinkSync(last, join(area, "second"));
+
+  symlinkSync(area, first);
+
+  return join(first, "second");
+}
+
+it.skipIf(isWindowsMachine).each([
+  {
+    link: "first",
+    leadThrough: linkOutOfHolder,
+  },
+  {
+    link: "second",
+    leadThrough: linkIntoHolder,
+  },
+])(
+  "drop a linux PATH entry with a link below a link when only the $link one enters the checkout",
+  /** E-13:AC-04: each link on the way counts, and what follows it is judged behind it. */
+  function dropNestedLinks({ leadThrough }) {
+    const layout = createLayout();
+
+    const { base, checkout } = layout;
+
+    const through = leadThrough(layout, checkout, "inside");
+
+    const around = leadThrough(layout, base, "outside");
+
+    expectOnlyWayAround(layout, through, around);
   },
 );
 
