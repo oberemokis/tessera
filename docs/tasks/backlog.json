@@ -11261,16 +11261,22 @@
       "goal": "Save a withdrawal also when a step does not end, let an approver name the exact record that was read, and prove that a removal empties one execution only.",
       "rationale": "No production host registers issues yet, so no finding has an effect on real text today. Each of them would count from the first registered host on.",
       "outputs": [
+        "api/README.md",
+        "api/cli.ts",
+        "api/opencode-client.ts",
+        "api/operations.ts",
+        "docs/reports.json#/G-26",
+        "guided.test.ts",
         "guided.ts",
         "local-api.ts",
-        "api/contract.ts",
-        "api/operations.ts",
-        "api/README.md",
-        "state/postgres-source-removal.ts",
+        "local-cli.test.ts",
         "local-issues.test.ts",
+        "local-opencode.test.ts",
+        "state/postgres-commands.ts",
         "state/postgres-issues.test.ts",
-        "state/postgres.test.ts",
-        "docs/reports.json#/G-26"
+        "state/postgres-issues.ts",
+        "state/postgres-source-removal.ts",
+        "state/postgres.test.ts"
       ],
       "acceptance": [
         "Withdraw the authority of an approver while the issue host is silent and interrupt the step before the host answers. Restore the authority and the host. Refuse the next step, exactly like a step that ended. Keep the approval of a run whose authority did not change.",
@@ -11318,7 +11324,45 @@
         "docs/specs/security.json#/verification/1",
         "docs/specs/mcp.json#/verification/2"
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "G-26:AC-01",
+          "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+          "result": "pass",
+          "check": "Withdraw the authority of an approver while the controlled issue host is silent, end the step by an interruption and by a defect, restore both and step again; repeat without a withdrawal.",
+          "artifact": "docs/reports.json#/G-26/01"
+        },
+        {
+          "acceptance_id": "G-26:AC-02",
+          "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+          "result": "pass",
+          "check": "Read the digest with the source, replace the record under the same version, approve with the old digest and with the stored one; repeat for a run without an issue, with a reused request key, with a rejection, through the command line and through the plugin.",
+          "artifact": "docs/reports.json#/G-26/01"
+        },
+        {
+          "acceptance_id": "G-26:AC-03",
+          "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+          "result": "pass",
+          "check": "Hold the confirmation of the issue host, replace, remove or delete the record, release the host and count the prompts; repeat with an unchanged record and with a refused access.",
+          "artifact": "docs/reports.json#/G-26/01"
+        },
+        {
+          "acceptance_id": "G-26:AC-04",
+          "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+          "result": "pass",
+          "check": "Remove one of three records that share a run or an execution ID and compare every column of the others; repeat the request key for a neighbor; upgrade two runs that share an execution ID.",
+          "artifact": "docs/reports.json#/G-26/01"
+        },
+        {
+          "acceptance_id": "G-26:AC-05",
+          "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+          "result": "pass",
+          "check": "Remove a text while the issue host is silent and after the access ended; remove a lost record and read the audit entries.",
+          "artifact": "docs/reports.json#/G-26/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/G-26/01",
+      "verified_revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
       "scope": "proposal",
       "area": "G"
     },

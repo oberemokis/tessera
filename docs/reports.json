@@ -2684,5 +2684,34 @@
         }
       }
     }
+  },
+  "G-26": {
+    "01": {
+      "title": "Correct the remaining review findings on runs from issues before a production host registers them",
+      "revision": "edd2e058c31f867c6f016f74ddac883d46f1fb9c",
+      "context": "Checked on 2027-01-01 on macOS arm64 with Bun 1.5.0, OpenCode 2.5.1 and PostgreSQL 18.7 in disposable containers. bun run check with PostgreSQL passed on the revision: 8743 cases passed, none failed and 79 were skipped, because they need Windows, the macOS sandbox, a container image, or installed or live external programs. An earlier complete run of the same change on its former base failed once in runtime/claude.test.ts, in a case about another session during reconcile that this change does not touch; the two complete runs after it passed. 56 rules of the product were broken one at a time on the same change before it was moved to its present base (8d5ebe83). At least one case failed for 55 of them. The other one changes no answer: the visibility of a run is checked again before a client learns of a conflict. The issue hosts are controlled servers in the formats of GitHub and GitLab, the executor of the guided runs is scripted, and accounts, texts and credentials are synthetic. Five independent reviews of the revision gave four approvals, for correctness, security, the product code with its documentation and the sensitivity of the tests, and one warning about the code quality of the tests. None blocks, and none found a defect in the behavior of the product. The open findings go into E-15 (#108): the page omits that a step which is interrupted before it begins to check the issue, for example while the run is loaded, saves no withdrawal either, that the digest of a source does not cover the brief, and that a refused removal whose commit answer is lost has removed nothing. The advice of the page for a run whose record and start are both lost leads to an approval without a digest, although such a run should be rejected. No case lets the policy check end with a defect after an interrupted step, and one helper of the tests deletes more than its name says. Not observed: a process that is killed while the issue host is silent, which saves no withdrawal, and a real issue host. By design a removal or replacement between the last look at the record and the prompt does not stop this prompt, which no case observes. A withdrawal that is taken back before the policy check is not noticed.",
+      "criteria": {
+        "G-26:AC-01": {
+          "result": "pass",
+          "observations": "The authority of an approver was withdrawn while the check of the access to the issue was left unanswered, and the step was interrupted, or ended with a defect, before an answer came. After the authority and the host were restored the next step was refused, with the same outcome and the same saved phase as a run without an issue whose step had ended during the withdrawal. A run whose authority did not change kept its approval after such a step and continued. A withdrawal was also kept when it met a handoff that the host had allowed: when the step was interrupted during its policy check, when the record was replaced at the same time, and when the executor of the run was missing. After an interrupted policy check and after a missing executor, the next step continued when nothing had been withdrawn. The cases ran with GitHub and with GitLab, except those about the replaced record and the missing executor, which ran with one of them."
+        },
+        "G-26:AC-02": {
+          "result": "pass",
+          "observations": "The answer with the source returned the digest of the captured record, and an approval with this digest was accepted and stored it. After the record was replaced under the same version label, the approval with the old digest was refused as a source conflict, and no command was stored. An approval that names a digest for a run without an issue was refused in the same way. The plugin of OpenCode sent the digest that the source had shown, and the approval stored it. A repeated request key with another digest was a request conflict. An equal repeat got its first receipt, but no receipt while the record of the run was replaced, and it was answered as unavailable once the record and the start of the run were both lost. An approval without a digest was stored under the digest of its own fields. A rejection with a digest was refused as invalid by the server, the command line and the plugin of OpenCode."
+        },
+        "G-26:AC-03": {
+          "result": "pass",
+          "observations": "The record was replaced, removed or deleted while the answer of the controlled host to a handoff was held back from the step. The step ended as uncertain, no prompt was sent and the run kept its phase. The same held for a record that was removed while the policy check of the step was held. After a held confirmation or a held policy check of an unchanged record one prompt was sent. When the host refused the access and the record was replaced at the same time, the step was denied, and the refusal of the handoff was saved. The cases with a held or refused confirmation ran with GitHub alone, those with a held policy check with both hosts."
+        },
+        "G-26:AC-04": {
+          "result": "pass",
+          "observations": "Three records were stored: one execution, a second execution of the same run, and another run whose execution has the same ID. The removal of the first one left every column of both neighbors as it was, and so did the removal of the second one for the third. The request key of the removal was refused as a conflict for each neighbor, and a key of its own then removed each of them. A repeated removal returned the version and the digest of its own record. The upgrade of two runs that share an execution ID gave each approval the digest of its own record."
+        },
+        "G-26:AC-05": {
+          "result": "pass",
+          "observations": "A text was removed while the controlled host answered requests about the issue with 503, and after the access to the issue had ended. Both removals returned the receipt, on both hosts, and sent the host no request. The permitted removal of a run whose record is missing answered unavailable and left one audit entry with the event lost. A repeat left another one. This case ran with GitHub alone."
+        }
+      }
+    }
   }
 }
