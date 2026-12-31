@@ -1623,6 +1623,9 @@ type Requirements = {
   /** Name the only acceptable provider. Omit it when nothing reads its wire format. */
   readonly provider?: string;
 
+  /** Identify the only acceptable installation. Omit it when the work fits every one. */
+  readonly instance?: string;
+
   /** List the host name suffixes that a download may be redirected to. */
   readonly downloadHosts: readonly string[];
 
@@ -1661,6 +1664,23 @@ function requireReadableProvider(
   }
 
   if (provider !== name) {
+    return Result.fail(repositoryFailure(instance, "Misconfigured"));
+  }
+
+  return Result.succeed(undefined);
+}
+
+/** Refuse work that would name another installation than the one of the target as its source. */
+function requireIntendedInstance(
+  { instance: intended }: Requirements,
+  instance: RepositoryInstance,
+): Result.Result<void, RepositoryFailure> {
+  // Work without an installation takes its source from the verified target.
+  if (intended === undefined) {
+    return Result.succeed(undefined);
+  }
+
+  if (intended !== instance.id) {
     return Result.fail(repositoryFailure(instance, "Misconfigured"));
   }
 
@@ -1800,6 +1820,8 @@ const runWithTarget = Effect.fn(function* <A, E>(
   const { implementation: provider } = registration;
 
   yield* Effect.fromResult(requireReadableProvider(requirements, provider, instance));
+
+  yield* Effect.fromResult(requireIntendedInstance(requirements, instance));
 
   yield* Effect.fromResult(requireMeasurableBudget(caller));
 
@@ -2072,6 +2094,12 @@ export type VerifiedRead = {
 export type RepositoryRead<A> = {
   /** Name the provider whose wire format the work reads. Another provider is `Misconfigured`. */
   readonly provider: string;
+
+  /**
+   * Optionally identify the installation that the work was built for. A target of another one is
+   * `Misconfigured`. Omit it for work that takes the installation from the verified target.
+   */
+  readonly instance?: string;
 
   /**
    * List the host name suffixes that a download may be redirected to, each with its leading dot.

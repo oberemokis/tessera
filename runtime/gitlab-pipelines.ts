@@ -245,8 +245,8 @@ type Reported<T> =
   /** GitLab omits the field. */
   | undefined;
 
-/** Name the project that one request asks. */
-type Asked = {
+/** Name the project that a citation points to. */
+type CitedProject = {
   /** Supply the installation. */
   readonly instance: RepositoryInstance;
 
@@ -270,7 +270,10 @@ type CitedEntry = {
 };
 
 /** Point to one item. Only used fields enter the digest, so an unused field changes nothing. */
-function cite({ instance, projectId }: Asked, { kind, id, revision, entry }: CitedEntry): Citation {
+function cite(
+  { instance, projectId }: CitedProject,
+  { kind, id, revision, entry }: CitedEntry,
+): Citation {
   return {
     instance: instance.id,
     repositoryId: projectId,
@@ -281,11 +284,12 @@ function cite({ instance, projectId }: Asked, { kind, id, revision, entry }: Cit
   };
 }
 
-/** Detect a page of the installation whose address carries no user name and no password. */
-function isOwnPage({ origin, username, password }: URL, { webOrigin }: RepositoryInstance) {
-  const hasUser = username !== "" || password !== "";
-
-  return origin === webOrigin && !hasUser;
+/**
+ * Detect a page of the installation. The slash ends the web origin. Without it the comparison would
+ * also accept another port, a user before another host, and a host whose name only begins alike.
+ */
+function isOwnPage({ href }: URL, { webOrigin }: RepositoryInstance) {
+  return href.startsWith(`${webOrigin}/`);
 }
 
 /** Receive the link of an item, or no field without a usable address. */
@@ -307,7 +311,7 @@ function linkTo({ href }: URL): ItemLink {
  * Keep the address of a page only if it belongs to the installation and names no user. A malformed
  * address is left out like a foreign one, because a link proves nothing.
  */
-function linkFrom({ instance }: Asked, reported: Reported<string>): ItemLink {
+function linkFrom({ instance }: CitedProject, reported: Reported<string>): ItemLink {
   const address = reported ?? "";
 
   if (!URL.canParse(address)) {
@@ -319,17 +323,18 @@ function linkFrom({ instance }: Asked, reported: Reported<string>): ItemLink {
   return isOwnPage(page, instance) ? linkTo(page) : withoutLink();
 }
 
+/** Read a count that GitLab sends as text. Anything except a decimal number names no count. */
+function decimalCount(reported: Reported<string>) {
+  const digits = reported ?? "";
+
+  return /^[0-9]+$/u.test(digits) ? Number(digits) : null;
+}
+
 /** Translate a count of files. GitLab puts a plus sign behind the count of a list that it cut. */
 function fileCountOf(reported: Reported<string>): FileCount {
-  if (!reported) {
-    return null;
-  }
+  const isCut = reported?.endsWith("+") ?? false;
 
-  if (reported.endsWith("+")) {
-    return "cut";
-  }
-
-  return /^[0-9]+$/u.test(reported) ? Number(reported) : null;
+  return isCut ? "cut" : decimalCount(reported);
 }
 
 /** Translate a merge request. */
@@ -419,7 +424,7 @@ function fileChangeOf({
  * Translate one changed file. Its path is its identifier, and the list names no commit. The digest
  * leaves the changed lines out, because they can contain a credential.
  */
-function toFile(asked: Asked, entry: typeof FileEntry.Type): ChangedFile {
+function toFile(project: CitedProject, entry: typeof FileEntry.Type): ChangedFile {
   const { old_path: oldPath, new_path: path } = entry;
 
   const change = fileChangeOf(entry);
@@ -432,7 +437,7 @@ function toFile(asked: Asked, entry: typeof FileEntry.Type): ChangedFile {
   };
 
   return {
-    citation: cite(asked, {
+    citation: cite(project, {
       kind: "file",
       id: path,
       revision: null,
@@ -526,13 +531,13 @@ function pipelineKindOf({ source, ref }: typeof PipelineEntry.Type): Pipeline["k
 }
 
 /** Translate one pipeline without its jobs. */
-function toPipeline(asked: Asked, entry: typeof PipelineEntry.Type): ListedPipeline {
+function toPipeline(project: CitedProject, entry: typeof PipelineEntry.Type): ListedPipeline {
   const { id, project_id: projectId, sha, ref, source, status, web_url: address } = entry;
 
   // The list of a merge request also names pipelines of other projects, and each project keeps its
   // own ones.
-  const producer: Asked = {
-    ...asked,
+  const producer: CitedProject = {
+    ...project,
     projectId: String(projectId),
   };
 
@@ -549,7 +554,7 @@ function toPipeline(asked: Asked, entry: typeof PipelineEntry.Type): ListedPipel
     source,
     kind: pipelineKindOf(entry),
     ...outcomes[status],
-    ...linkFrom(asked, address),
+    ...linkFrom(producer, address),
   };
 }
 
@@ -566,8 +571,27 @@ function toPipelineLink({
   };
 }
 
+/** Receive the reason of a failure, or no field for a job without one. */
+type FailureReason = Pick<ListedJob, "failureReason">;
+
+/** Leave the reason of a failure out. */
+function withoutReason(): FailureReason {
+  return {};
+}
+
+/** Name the reason of a failure. */
+function failedFor(failureReason: string): FailureReason {
+  return {
+    failureReason,
+  };
+}
+
 /** Translate the fields that an ordinary job shares with a trigger job. */
-function describeJob(asked: Asked, kind: Citation["kind"], entry: typeof JobEntry.Type): ListedJob {
+function describeJob(
+  project: CitedProject,
+  kind: Citation["kind"],
+  entry: typeof JobEntry.Type,
+): ListedJob {
   const {
     id,
     name,
@@ -579,7 +603,7 @@ function describeJob(asked: Asked, kind: Citation["kind"], entry: typeof JobEntr
   } = entry;
 
   return {
-    citation: cite(asked, {
+    citation: cite(project, {
       kind,
       id: String(id),
       revision: pipeline.sha,
@@ -589,26 +613,22 @@ function describeJob(asked: Asked, kind: Citation["kind"], entry: typeof JobEntr
     stage,
     ...jobOutcomeOf(entry),
     allowFailure,
-    ...(failureReason
-      ? {
-          failureReason,
-        }
-      : {}),
-    ...linkFrom(asked, address),
+    ...(failureReason ? failedFor(failureReason) : withoutReason()),
+    ...linkFrom(project, address),
   };
 }
 
 /** Translate one job without its log. */
-function toJob(asked: Asked, entry: typeof JobEntry.Type): ListedJob {
-  return describeJob(asked, "job", entry);
+function toJob(project: CitedProject, entry: typeof JobEntry.Type): ListedJob {
+  return describeJob(project, "job", entry);
 }
 
 /** Translate one trigger job together with the address of the pipeline that it started. */
-function toTrigger(asked: Asked, entry: typeof TriggerEntry.Type): ListedTrigger {
+function toTrigger(project: CitedProject, entry: typeof TriggerEntry.Type): ListedTrigger {
   const { downstream_pipeline: started } = entry;
 
   return {
-    ...describeJob(asked, "triggerJob", entry),
+    ...describeJob(project, "triggerJob", entry),
     downstream: started ? toPipelineLink(started) : null,
   };
 }
@@ -661,9 +681,7 @@ function hidesNext(query: Question<unknown>["query"], header: RepositoryReply["h
 
 /** Read the count of a list. GitLab leaves it out for a very long one. */
 function totalOf(header: RepositoryReply["header"]) {
-  const total = header("x-total") ?? "";
-
-  return /^[0-9]+$/u.test(total) ? Number(total) : null;
+  return decimalCount(header("x-total"));
 }
 
 /** Ask for this many files on each page, because every file brings its changed lines along. */
@@ -703,15 +721,15 @@ function pipelineAddress(source: VerifiedRead, { projectId, pipelineId }: Pipeli
   return [...projectAddress(source, projectId), "pipelines", pipelineId];
 }
 
-/** Translate every entry of a page with the project that was asked. */
+/** Translate every entry of a page with the project that its citations name. */
 function translatePage<A, T>(
-  asked: Asked,
+  project: CitedProject,
   { content, more, total }: HostAnswer<readonly A[]>,
-  translate: (asked: Asked, entry: A) => T,
+  translate: (project: CitedProject, entry: A) => T,
 ): Page<T> {
   /** Translate one entry. */
   function translated(entry: A) {
-    return translate(asked, entry);
+    return translate(project, entry);
   }
 
   return {
@@ -723,8 +741,8 @@ function translatePage<A, T>(
 
 /** Read what belongs to the merge request itself. All of it is asked of the target. */
 function changeReads(read: ReadAnswer, instance: RepositoryInstance) {
-  /** Name the target as the project that was asked. */
-  function askedTarget({ binding }: VerifiedRead): Asked {
+  /** Name the target as the project that the citations point to. */
+  function citedTarget({ binding }: VerifiedRead): CitedProject {
     return {
       instance,
       projectId: binding.repositoryId,
@@ -770,7 +788,7 @@ function changeReads(read: ReadAnswer, instance: RepositoryInstance) {
       decode: decodeFiles,
     });
 
-    return translatePage(askedTarget(source), answer, toFile);
+    return translatePage(citedTarget(source), answer, toFile);
   });
 
   /** Read one page of the pipelines of any commit. */
@@ -781,7 +799,7 @@ function changeReads(read: ReadAnswer, instance: RepositoryInstance) {
       decode: decodePipelines,
     });
 
-    return translatePage(askedTarget(source), answer, toPipeline);
+    return translatePage(citedTarget(source), answer, toPipeline);
   });
 
   return {
@@ -818,8 +836,8 @@ function holdsOnly(link: PipelineLink) {
 
 /** Read one pipeline and its jobs in the project that ran it. */
 function pipelineReads(read: ReadAnswer, instance: RepositoryInstance) {
-  /** Name the project that ran the pipeline as the one that was asked. */
-  function askedProject({ projectId }: PipelineLink): Asked {
+  /** Name the project that ran the pipeline as the one that the citations point to. */
+  function citedProducer({ projectId }: PipelineLink): CitedProject {
     return {
       instance,
       projectId,
@@ -834,7 +852,7 @@ function pipelineReads(read: ReadAnswer, instance: RepositoryInstance) {
       accepts: identifies(link),
     });
 
-    return toPipeline(askedProject(link), content);
+    return toPipeline(citedProducer(link), content);
   });
 
   /** Read one page of jobs with every attempt. */
@@ -846,7 +864,7 @@ function pipelineReads(read: ReadAnswer, instance: RepositoryInstance) {
       accepts: holdsOnly(link),
     });
 
-    return translatePage(askedProject(link), answer, toJob);
+    return translatePage(citedProducer(link), answer, toJob);
   });
 
   /** Read one page of trigger jobs with every attempt. */
@@ -858,7 +876,7 @@ function pipelineReads(read: ReadAnswer, instance: RepositoryInstance) {
       accepts: holdsOnly(link),
     });
 
-    return translatePage(askedProject(link), answer, toTrigger);
+    return translatePage(citedProducer(link), answer, toTrigger);
   });
 
   return {
@@ -898,7 +916,7 @@ function readJobLog(source: VerifiedRead, { projectId, jobId }: JobAddress) {
  * list that does not say whether another one follows. A link is kept only if it leads to the
  * installation and names no user. It never sends a request that changes something.
  * @param instance Installation that every citation and every failure names and that every kept link
- * belongs to. Nothing compares it with the target, so it must be the verified one.
+ * belongs to. The collection refuses a target of another installation.
  * @returns The translation of GitLab for a collection of pipelines.
  */
 export function gitlabPipelines(instance: RepositoryInstance): PipelineReader {
@@ -938,6 +956,7 @@ export function gitlabPipelines(instance: RepositoryInstance): PipelineReader {
 
   return {
     provider: "gitlab",
+    instance: instance.id,
     ...changeReads(read, instance),
     ...pipelineReads(read, instance),
     excerpt: readJobLog,

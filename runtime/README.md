@@ -195,6 +195,12 @@ const reading = yield* inspectPipelines(host, gitlabPipelines(instance), request
 `projects` is trusted configuration, like `host`. Never take it from a request, because
 Tessera checks the access of a caller for the target alone.
 
+The collection also reads the source project of the merge request, although no
+configuration names it. The author of the merge request chooses this project, and nobody
+checks whether the caller may see it. Its pipelines, jobs and log excerpts still reach the
+caller. This stays so only because no route with GitLab is enabled. Whoever enables one
+must decide about this first.
+
 [gitlabPipelines](gitlab-pipelines.ts) translates the wire format of GitLab. The lowest
 supported release is GitLab 19.2, because the collection needs the list `trigger_jobs`.
 The adapter is `controlled`, so no route with GitLab is enabled. All requests are reads.
@@ -202,7 +208,9 @@ The adapter is `controlled`, so no route with GitLab is enabled. All requests ar
 ### What a collection reads
 
 - The merge request, its newest version and the tip of its target branch.
-- The changed files. A file whose changed lines GitLab withholds has no line counts.
+- The changed files. A file whose changed lines GitLab withholds has no line counts. A
+  file whose type changed, such as a symbolic link that became a file, has two entries
+  with one path: `removed` and `added`.
 - The pipelines of the merge request. For those of the newest commit it also reads the
   jobs and the trigger jobs, each with every attempt.
 - The pipelines that these trigger jobs started, up to two levels deep. It asks only the
@@ -249,9 +257,10 @@ was searched to its end. A log that GitLab Runner cut at its own limit is `trunc
 
 ### Why a part is incomplete
 
-A list that was read completely is `complete`, even if it is empty. Any other part names
-its reason, where it has one. If a later page fails, the part is `truncated` and keeps
-the items before it.
+A list is `complete` only if it was read to its end and the second look confirmed it. The
+files also need the same number in the count of GitLab. An empty list can be `complete`
+too. Any other part names its reason, where it has one. If a later page fails, the part is
+`truncated` and keeps the items before it.
 
 | Reason | Meaning |
 | --- | --- |
@@ -265,6 +274,11 @@ the items before it.
 
 The whole call fails in these cases:
 
+- The reference names no merge request.
+- The reader was built for another installation or provider than that of the target. The
+  reason is `Misconfigured`, and no token is read.
+- The verification of the target fails, for example with `Refused` for a project that the
+  account cannot see.
 - The first read of the merge request fails, in either attempt.
 - Tessera withdraws the access.
 - GitLab refuses the second read of the merge request.

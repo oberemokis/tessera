@@ -70,6 +70,11 @@ This requirement accepts the job `test` in the pipeline that the trigger job
   In a project that the way visited before, beginning with that of the first
   pipeline, it must also run for the same commit as there. Without `through`
   the first pipeline must contain the job itself.
+- Every `projectId` must be the target, the source of the merge request or one
+  of the `projects` of the collection. No job of another project was read. The
+  result is `incompleteCoverage` if a trigger job leads to the named project,
+  or if the merge request lists a first pipeline of it that fits. Without such
+  a first pipeline the reasons for a miss below apply.
 - `configPath` names the file that defines the pipeline, `.gitlab-ci.yml` by
   default. A change that touches this file is reported even beside a green
   job, because the job then judges its own definition.
@@ -81,8 +86,17 @@ failure. A required job must succeed even if it sets `allow_failure`.
 
 A job that does not exist is reported as `missing`, or as `pending` while its
 pipeline still runs. Evidence that was not read completely, or whose newest
-item is unclear, is reported as `incompleteCoverage`. A pipeline of another
-commit, project or source has a reason of its own. None of them passes.
+item is unclear, is reported as `incompleteCoverage`.
+
+If no first pipeline fits, the first of these reasons that applies is reported:
+
+1. `wrongWorkflow`: a pipeline differs only in its source.
+2. `wrongProducer`: another project ran a pipeline for the judged commit. Its
+   source can differ too.
+3. `wrongRevision`: a pipeline differs only in its commit.
+
+Any other pipeline explains nothing, so the result is `missing`. None of these
+results passes.
 
 Two caveats can accompany a pass:
 

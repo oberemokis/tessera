@@ -117,9 +117,9 @@ export const Citation = S.Struct({
   instance: text,
 
   /**
-   * Identify the repository that was asked. For a fork this is still the target. For a pipeline, its
-   * jobs and its trigger jobs it names the project that ran them, because GitLab keeps them there.
-   * That is also true of a pipeline that the list of a merge request in another project names.
+   * Identify the repository that keeps the item. This is usually the target, also for a change from a
+   * fork. For a pipeline, its jobs and its trigger jobs it is the project that ran them, even if a
+   * merge request of another project lists the pipeline.
    */
   repositoryId: text,
 
@@ -1208,7 +1208,18 @@ type HostList<Subject, T> = {
 
   /** Optionally supply a count that the host reports outside the list. */
   readonly expected?: number;
+
+  /**
+   * Optionally name an item within its list. Two items with one name count as a repetition. Without
+   * it the identifier in the citation is the name.
+   */
+  readonly nameOf?: (item: T) => string;
 };
+
+/** Name an item within its list by the identifier that its citation carries. */
+function citedIdentifier({ citation }: Evidence) {
+  return citation.id;
+}
 
 /** Receive the result of reading one part. */
 export type Reading<T> = {
@@ -1225,7 +1236,7 @@ export type Reading<T> = {
 
 /** Hold what the pages of one list supplied so far. */
 type Collected<T> = {
-  /** Hold each item once under its identifier. */
+  /** Hold each item once under its name within the list. */
   readonly items: Map<string, T>;
 
   /** Count the received items, including repeated ones. */
@@ -1236,12 +1247,12 @@ type Collected<T> = {
 };
 
 /** Add one page. An item that moved to a later page meanwhile keeps its first form. */
-function addPage<T extends Evidence>(collected: Collected<T>, page: Page<T>) {
+function addPage<T>(collected: Collected<T>, page: Page<T>, nameOf: (item: T) => string) {
   for (const item of page.items) {
-    const { id } = item.citation;
+    const name = nameOf(item);
 
-    if (!collected.items.has(id)) {
-      collected.items.set(id, item);
+    if (!collected.items.has(name)) {
+      collected.items.set(name, item);
     }
   }
 
@@ -1272,7 +1283,7 @@ function sectionFrom<T>(extent: Extent, { items }: Collected<T>): Section<T> {
 /** Read the list of one subject page by page, up to its limit. */
 const readList = Effect.fn(function* <Subject, T extends Evidence>(
   source: VerifiedRead,
-  { read, pages, expected }: HostList<Subject, T>,
+  { read, pages, expected, nameOf = citedIdentifier }: HostList<Subject, T>,
   subject: Subject,
 ) {
   const collected: Collected<T> = {
@@ -1298,7 +1309,7 @@ const readList = Effect.fn(function* <Subject, T extends Evidence>(
       return finish(page === 1 ? extent : truncate(extent), answer.failure);
     }
 
-    addPage(collected, answer.success);
+    addPage(collected, answer.success, nameOf);
 
     if (!answer.success.more) {
       return finish(countedExtent(collected));

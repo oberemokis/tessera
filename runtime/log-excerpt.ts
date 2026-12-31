@@ -76,6 +76,9 @@ const secretWords = [
   "signature",
   "(?:api|access|account|private|signing|encryption)[_-]?key",
 
+  // The cookie of a signed-in user. The word `session` alone also names harmless values.
+  "_gitlab_session",
+
   // A short word counts only behind a separator, so `PWD=/work` and `PASS: 12` stay.
   "(?<=[_-])(?:pass|pwd)",
 ];
@@ -180,13 +183,38 @@ const optionValue = new RegExp(
   "giu",
 );
 
+/** List the beginnings of the tokens that GitLab issues, each without its hyphen. */
+const gitlabTokenNames = [
+  "glpat",
+  "gloas",
+  "gldt",
+  "glrt",
+  "glrtr",
+  "glcbt",
+  "gljsrt",
+  "glptt",
+  "glft",
+  "glimt",
+  "glagent",
+  "glwt",
+  "glsoat",
+  "glffct",
+  "glhcat",
+];
+
+/**
+ * Match a token of GitLab. It takes only the listed names, because an ordinary word such as
+ * `glossary-` begins with the same two letters.
+ */
+const gitlabToken = new RegExp(String.raw`(?:${gitlabTokenNames.join("|")})-[\w.-]{16,}`, "gu");
+
 /**
  * List the tokens that their beginning identifies. Each has a least length, so that an ordinary word
  * stays, and no limit, because nothing that is required follows.
  */
 const knownTokens: readonly RegExp[] = [
   /(?:gh[pousr]|github_pat)_\w{16,}/gu,
-  /glpat-[\w.-]{16,}/gu,
+  gitlabToken,
   /(?:xox[a-z]|xapp)-[\w-]{10,}/gu,
   /npm_[A-Za-z0-9]{30,}/gu,
   /(?:AKIA|ASIA)[A-Z0-9]{16,}/gu,

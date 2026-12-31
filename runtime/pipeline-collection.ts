@@ -123,6 +123,9 @@ export type PipelineReader = {
   /** Name the provider, which must be the one that verified the target. */
   readonly provider: string;
 
+  /** Identify the installation that the reader was built for, which must be that of the target. */
+  readonly instance: string;
+
   /**
    * Read the present state of a merge request by its number. The number and both projects come from
    * the answer of the host, so that the collection can compare them.
@@ -170,6 +173,10 @@ export type PipelineOptions = {
    * target and the source of the change are always permitted. This is trusted configuration like
    * the host and never comes from a request, because the access of a caller is checked for the
    * target alone.
+   *
+   * The source is permitted although no configuration names it. The author of the change chooses it,
+   * and its pipelines, jobs and log excerpts reach a caller whose access to it nobody checked. No
+   * route with GitLab is enabled yet. Whoever enables one must decide about this first.
    */
   readonly projects?: readonly string[];
 };
@@ -297,12 +304,21 @@ function judgeFiles(files: Section<ChangedFile>, expected: FileCount): Section<C
   return expected === files.items.length ? files : doubt(files, miscounted);
 }
 
+/**
+ * Name a file within its list by its path and by what happened to it. GitLab lists a file whose type
+ * changed, such as a link that became a file, twice under one path and counts both entries.
+ */
+function nameFile({ path, change }: ChangedFile) {
+  return `${change}:${path}`;
+}
+
 /** Read every page of the changed files. */
 const readFiles = Effect.fn(function* ({ source, reader, change }: Scope, state: CandidateState) {
   const { section } = yield* readLists(source, {
     read: reader.files,
     pages: pageLimits.files,
     subjects: [change.number],
+    nameOf: nameFile,
   });
 
   return judgeFiles(section, expectedFiles(state));
@@ -380,11 +396,16 @@ function comparePipelines(left: ListedPipeline, right: ListedPipeline) {
   return compareNewest(BigInt(left.citation.id), BigInt(right.citation.id));
 }
 
+/** Detect a project that this collection may ask. */
+function mayAsk({ projects }: Scope, projectId: string) {
+  return projects.has(projectId);
+}
+
 /** Select the pipelines of the head in the permitted projects, the newest first. */
-function selectHeads({ projects }: Scope, listed: readonly ListedPipeline[], head: string) {
+function selectHeads(scope: Scope, listed: readonly ListedPipeline[], head: string) {
   /** Detect a pipeline whose jobs may be read. */
   function isFollowed({ sha, projectId }: ListedPipeline) {
-    return sha === head && projects.has(projectId);
+    return sha === head && mayAsk(scope, projectId);
   }
 
   return listed.filter(isFollowed).toSorted(comparePipelines);
@@ -418,7 +439,7 @@ function listTriggers(pipelines: readonly FollowedPipeline[]): readonly ListedTr
 
 /** List each started pipeline once, if its project may be asked and nothing reached it before. */
 function linksFrom(
-  { projects }: Scope,
+  scope: Scope,
   parents: readonly FollowedPipeline[],
   known: ReadonlySet<string>,
 ): readonly PipelineLink[] {
@@ -429,7 +450,7 @@ function linksFrom(
       continue;
     }
 
-    const isNew = projects.has(downstream.projectId) && !known.has(downstream.pipelineId);
+    const isNew = mayAsk(scope, downstream.projectId) && !known.has(downstream.pipelineId);
 
     if (isNew) {
       links.set(downstream.pipelineId, downstream);
@@ -863,14 +884,19 @@ function isMoved({ moved }: Look) {
   return moved;
 }
 
+/** Detect that at least one of several parts moved. */
+function anyMoved(looks: readonly Look[]) {
+  return looks.some(isMoved);
+}
+
 /** Detect a look in which any part moved. */
 function hasMoved({ change, target, list, jobs, started }: SecondLook) {
-  return [change, target, list, ...jobs.values(), ...started].some(isMoved);
+  return anyMoved([change, target, list, ...jobs.values(), ...started]);
 }
 
 /** Empty a part that moved. Keep the items of an unconfirmed one, but do not call it complete. */
 function settle<T>(section: Section<T>, looks: readonly Look[]): Section<T> {
-  if (looks.some(isMoved)) {
+  if (anyMoved(looks)) {
     return discarded;
   }
 
@@ -1162,16 +1188,21 @@ const collectPipelines = Effect.fn(function* (
  * is, and `sha` names that commit. In a project that nobody permitted it stays visible at its trigger
  * job and is not asked for. The record has no reviews, discussions, checks or statuses.
  *
+ * The pipelines, jobs and log excerpts of the source project reach the caller too. The author of the
+ * merge request chooses that project, and Tessera checks the access of the caller for the target
+ * alone. No route with GitLab is enabled yet. Whoever enables one must decide about this first.
+ *
  * A rejected request or a refused target fails the whole call. So does a failed first read of the
  * merge request in either attempt, an access that Tessera withdraws, a refusal of GitLab at the
  * second read of the merge request, the end of the time for the work, an unsafe connection, and
- * another project behind the target or the source, with the reason `Changed`. Any later refusal of
- * GitLab makes only its part incomplete.
+ * another project behind the target or the source, with the reason `Changed`. A reader that was built
+ * for another installation or provider fails it as `Misconfigured` before the token is read. Any
+ * later refusal of GitLab makes only its part incomplete.
  *
  * It never sends a request that changes something, and nothing after a rate limit. A job that is
  * retried after the second look can still be missing, so ask again before a merge.
  * @param host Trusted configuration of the lookup.
- * @param reader Translation of the provider that serves the target.
+ * @param reader Translation of the provider, built for the installation of the target.
  * @param request Caller and reference, which must name a merge request.
  * @param options Further projects whose downstream pipelines may be read. They are trusted
  * configuration like the host and never come from a request, because the access of the caller is
@@ -1202,6 +1233,7 @@ export function inspectPipelines(
 
       return yield* readWithLookup(host, request, {
         provider: reader.provider,
+        instance: reader.instance,
 
         // GitLab sends its logs itself, so no other host may receive a request.
         downloadHosts: [],

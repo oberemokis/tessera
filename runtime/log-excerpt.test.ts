@@ -62,6 +62,12 @@ const keyBegin = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
 
 const keyEnd = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
 
+/** Start a token that a test splits or cuts, so that only its parts are in the source. */
+const tokenStart = ["ghp", "A".repeat(10)].join("_");
+
+/** Hold the rest of that token. */
+const tokenRest = "B".repeat(26);
+
 /** Build a value that no scanner takes for a credential in the source. */
 function value(letter: string) {
   return letter.repeat(24);
@@ -87,6 +93,11 @@ function githubForm(prefix: string) {
 /** Describe a token of Slack. */
 function slackForm(prefix: string) {
   return tokenForm(`a ${prefix} token`, [prefix, "1".repeat(12), "2".repeat(12), value("E")], "-");
+}
+
+/** Describe a token of GitLab. */
+function gitlabForm(prefix: string) {
+  return tokenForm(`a ${prefix} token`, [prefix, "D".repeat(20)], "-");
 }
 
 /** Describe a header whose rest of the line is secret. */
@@ -213,6 +224,23 @@ function forms(): readonly Form[] {
     ...["ghp", "gho", "ghu", "ghs", "ghr"].map(githubForm),
     tokenForm("a fine grained token", ["github", "pat", "B".repeat(22), "C".repeat(59)], "_"),
     tokenForm("a GitLab token", ["glpat", "D".repeat(20)], "-"),
+    ...[
+      "gloas",
+      "gldt",
+      "glrt",
+      "glrtr",
+      "glcbt",
+      "gljsrt",
+      "glptt",
+      "glft",
+      "glimt",
+      "glagent",
+      "glwt",
+      "glsoat",
+      "glffct",
+      "glhcat",
+    ].map(gitlabForm),
+    assignmentForm("_gitlab_session="),
     ...["xoxb", "xoxp", "xoxa", "xoxr", "xoxs"].map(slackForm),
     tokenForm("an npm token", ["npm", "F".repeat(36)], "_"),
     tokenForm("an AWS key", ["AKIA", "G".repeat(16)], ""),
@@ -323,6 +351,7 @@ it.each<[string, string]>([
   ["a count of passed tests", "PASS: 12 tests"],
   ["a push with an upstream", "git push -u origin main"],
   ["a unique sort", "sort -u names.txt"],
+  ["a word that begins like a GitLab token", "glossary-of-the-whole-project"],
 ])(
   "keep %s",
   /** Ordinary text stays exactly the same. */
@@ -350,14 +379,10 @@ it.each<[string, string]>([
   "redact a token that %s splits",
   /** The split is removed before the token is looked for. */
   function redactSplit(_name, split) {
-    const head = ["ghp", "A".repeat(10)].join("_");
-
-    const tail = "B".repeat(26);
-
-    expectRedacted(redactLog(`with ${head}${split}${tail}`), {
+    expectRedacted(redactLog(`with ${tokenStart}${split}${tokenRest}`), {
       name: "a split token",
       text: "",
-      secrets: [head, tail],
+      secrets: [tokenStart, tokenRest],
       kept: ["with"],
     });
   },
@@ -487,8 +512,8 @@ function expectLines(excerpt: Excerpt, lines: readonly string[]) {
  * Write one line of a GitLab job log behind its time and its stream. The stream ends with a space,
  * or with a plus sign if the line continues the last one of the same stream.
  */
-function prefixed(stream: string, text: string) {
-  return `2026-12-31T10:49:03.542551Z ${stream}${text}`;
+function prefixed(streamAndMark: string, text: string) {
+  return `2026-12-31T10:49:03.542551Z ${streamAndMark}${text}`;
 }
 
 it.each<[string, readonly string[], string]>([
@@ -555,21 +580,46 @@ it.each<[string, string, readonly string[], readonly string[]]>([
   "redact a token that a GitLab log continues %s",
   /** The parts are joined before the token is looked for. */
   async function redactContinued(_name, stream, between, keptBetween) {
-    const head = ["ghp", "A".repeat(10)].join("_");
-
-    const tail = "B".repeat(26);
-
     const text = [
-      prefixed(`${stream} `, `with ${head}`),
+      prefixed(`${stream} `, `with ${tokenStart}`),
       ...between,
-      prefixed(`${stream}+`, `${tail} now`),
+      prefixed(`${stream}+`, `${tokenRest} now`),
     ].join("\n");
 
     const form: Form = {
       name: "a continued token",
       text,
-      secrets: [head, tail],
+      secrets: [tokenStart, tokenRest],
       kept: ["with", "now", ...keptBetween],
+    };
+
+    const excerpt = await excerptOfText(text);
+
+    expectRedacted(redactLog(text), form);
+
+    expectRedacted(excerpt.text, form);
+  },
+);
+
+it(
+  "redact a token that a GitLab log splits over three lines",
+  /** A second continuation still belongs to the first line of its stream. */
+  async function redactTwiceContinued() {
+    const middle = tokenRest.slice(0, 13);
+
+    const end = tokenRest.slice(13);
+
+    const text = [
+      prefixed("01O ", `with ${tokenStart}`),
+      prefixed("01O+", middle),
+      prefixed("01O+", `${end} now`),
+    ].join("\n");
+
+    const form: Form = {
+      name: "a token over three lines",
+      text,
+      secrets: [tokenStart, middle, end],
+      kept: ["with", "now"],
     };
 
     const excerpt = await excerptOfText(text);
@@ -635,18 +685,16 @@ it.each<[string, readonly string[], readonly string[]]>([
   "leave out the last line of each stream if a GitLab log is cut before a line continues %s",
   /** The rest of a token can stand in a line that was not received, so its beginning goes too. */
   async function dropOpenLines(_name, between, kept) {
-    const head = ["ghp", "A".repeat(10)].join("_");
-
     const received = [
       prefixed("01O ", "one"),
       prefixed("01E ", "two"),
       prefixed("01E ", "three"),
-      prefixed("01O ", `with ${head}`),
+      prefixed("01O ", `with ${tokenStart}`),
       ...between,
       "",
     ].join("\n");
 
-    const text = [received, prefixed("01O+", "B".repeat(26)), "\n"].join("");
+    const text = [received, prefixed("01O+", tokenRest), "\n"].join("");
 
     // The cut falls inside the continued line, behind its prefix and a part of its text.
     const receivedOfContinuation = 40;
@@ -655,7 +703,7 @@ it.each<[string, readonly string[], readonly string[]]>([
       scanBytes: encoded(received).byteLength + receivedOfContinuation,
     });
 
-    expectAbsent(excerpt, head);
+    expectAbsent(excerpt, tokenStart);
 
     expectCut(excerpt, kept);
   },
@@ -674,9 +722,6 @@ const outputDropped = "Job execution will continue but no more output will be co
 function limitNotice(color = `${escape}[33;1m`, reset = `${escape}[0;m`) {
   return `\n${color}${limitReached}\n${outputDropped}${reset}\n`;
 }
-
-/** Start a token whose rest the runner did not write. */
-const tokenStart = ["ghp", "A".repeat(10)].join("_");
 
 it.each<[string, readonly string[], string, readonly string[]]>([
   [
@@ -723,6 +768,41 @@ it.each<[string, readonly string[], string, readonly string[]]>([
     expectAbsent(excerpt, tokenStart);
 
     expectCut(excerpt, kept);
+  },
+);
+
+/** Hold a log that stops inside a private key, before its end line. */
+const openKeyLog = [
+  prefixed("01O ", "one"),
+  prefixed("01O ", "two"),
+  prefixed("01O ", keyBegin),
+  prefixed("01O ", value("Y")),
+  prefixed("01O ", value("Z")),
+].join("\n");
+
+/** Count the bytes of that log and of a part of the line behind it. */
+const cutInsideNextLine = encoded(`${openKeyLog}\n`).byteLength + 40;
+
+it.each<[string, string, Partial<ExcerptLimits>]>([
+  [
+    "the limit of the scan",
+    `${openKeyLog}\n${prefixed("01O ", value("V"))}\n`,
+    {
+      scanBytes: cutInsideNextLine,
+    },
+  ],
+  ["the limit of the runner", `${openKeyLog}${limitNotice()}`, {}],
+])(
+  "hide a private key whose end was cut off by %s",
+  /** Without an end line every line behind the beginning can belong to the key. */
+  async function hideOpenKey(_name, text, changes) {
+    const excerpt = await excerptOfText(text, changes);
+
+    for (const part of [keyBegin, value("Y"), value("Z")]) {
+      expectAbsent(excerpt, part);
+    }
+
+    expectCut(excerpt, ["one", "two", "[redacted]"]);
   },
 );
 

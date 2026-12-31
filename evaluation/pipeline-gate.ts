@@ -10,7 +10,7 @@ import type {
   TriggerJob,
 } from "../runtime/change-inspection.ts";
 import { compareNewest } from "../runtime/item-order.ts";
-import { filesAt, isComplete, text, workProblem } from "./inspection-parts.ts";
+import { filesAt, isComplete, text, workProblem, type Cited } from "./inspection-parts.ts";
 
 /** Name one trigger job on the way from the first pipeline to the required job. */
 const RequiredStep = S.Struct({
@@ -19,7 +19,9 @@ const RequiredStep = S.Struct({
 
   /**
    * Optionally identify the project that must run the started pipeline. Without it this is the
-   * project of the pipeline that holds the trigger job.
+   * project of the pipeline that holds the trigger job. It must be the target, the source of the
+   * change or one of the `projects` of the collection. Nothing was read from any other project, so a
+   * trigger job that leads there gives `incompleteCoverage`.
    */
   projectId: S.optionalKey(text),
 });
@@ -41,7 +43,10 @@ export const RequiredJob = S.Struct({
 
   /**
    * Optionally identify the project that must have run the first pipeline, such as a fork. Without
-   * it this is the repository that would receive the change.
+   * it this is the repository that would receive the change. It must be the target, the source of
+   * the change or one of the `projects` of the collection. No job of any other project was read, so
+   * a pipeline that the change lists from there gives `incompleteCoverage`. If the change lists none
+   * from there, the first pipeline does not exist and the finding explains the miss.
    */
   projectId: S.optionalKey(text),
 
@@ -63,12 +68,6 @@ export type RequiredJob = typeof RequiredJob.Type;
 
 /** Receive one trigger job on the way to the required job. */
 type RequiredStep = typeof RequiredStep.Type;
-
-/** Receive any item that names its source. */
-export type Cited = {
-  /** Receive the source of the item. */
-  readonly citation: Citation;
-};
 
 /** Name why a required job does not count as a success. */
 type JobProblem =
@@ -539,14 +538,6 @@ function listJobCaveats({ leavesProject }: CountedJob): readonly JobCaveat[] {
   return leavesProject ? ["testedCommitUnknown", "workflowUnverified"] : ["workflowUnverified"];
 }
 
-/** Judge a job whose evidence has a gap. */
-function judgeUncovered(): JobJudgement {
-  return {
-    findings: [incompleteFinding],
-    caveats: [],
-  };
-}
-
 /** Judge a requirement for which no job counts. */
 function judgeUncounted(finding: JobFinding, edits: readonly JobFinding[]): JobJudgement {
   return {
@@ -578,10 +569,12 @@ export function judgeJob(
   sha: string,
   required: RequiredJob,
 ): JobJudgement {
+  const edits = reportConfigEdits(inspection, required);
+
   const pipelines = coveredPipelines(inspection);
 
   if (!pipelines) {
-    return judgeUncovered();
+    return judgeUncounted(incompleteFinding, edits);
   }
 
   const wanted: WantedPipeline = {
@@ -591,8 +584,6 @@ export function judgeJob(
   };
 
   const counted = findJob(pipelines, wanted, required);
-
-  const edits = reportConfigEdits(inspection, required);
 
   return Result.isFailure(counted)
     ? judgeUncounted(counted.failure, edits)

@@ -2,12 +2,19 @@ import { Schema as S } from "effect";
 import type {
   ChangedFile,
   ChangeInspection,
+  Citation,
   PipelineJob,
   Section,
 } from "../runtime/change-inspection.ts";
 
 /** Supply text containing at least one character other than whitespace. */
 export const text = S.String.check(S.isPattern(/\S/u));
+
+/** Receive any item that names its source. */
+export type Cited = {
+  /** Receive the source of the item. */
+  readonly citation: Citation;
+};
 
 /**
  * Detect a part whose items were all read.

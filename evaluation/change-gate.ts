@@ -9,8 +9,8 @@ import type {
   Run,
 } from "../runtime/change-inspection.ts";
 import type { CheckStatus } from "./evidence.ts";
-import { filesAt, isComplete, text, workProblem } from "./inspection-parts.ts";
-import { judgeJob, RequiredJob, type Cited, type JobFinding } from "./pipeline-gate.ts";
+import { filesAt, isComplete, text, workProblem, type Cited } from "./inspection-parts.ts";
+import { judgeJob, RequiredJob, type JobFinding } from "./pipeline-gate.ts";
 import { judgeRunOrigin, type OriginProblem } from "./run-origin.ts";
 import { compareWorkflowFile } from "./workflow-identity.ts";
 

@@ -119,7 +119,9 @@ const grandchildStep: Step = {
   job: "grandchild",
 };
 
-const childPolicy = policyOf(throughJob(childStep));
+const childJob = throughJob(childStep);
+
+const childPolicy = policyOf(childJob);
 
 /** Lead to a child pipeline of the other project. */
 const toolingStep: Step = {
@@ -317,6 +319,11 @@ function findingOf(reason: GateReason): Finding {
   return reason.code === "incompleteCoverage" ? uncitedFinding(reason) : citedFinding(reason);
 }
 
+/** Reduce every reason of a judgement in its order. */
+function findingsOf(result: GateResult): readonly Finding[] {
+  return result.reasons.map(findingOf);
+}
+
 /**
  * Require the status and the findings of a judgement in the order of the policy, and its limits if
  * they are given.
@@ -329,20 +336,38 @@ function expectJudgement(
 ) {
   expect(result.status).toBe(status);
 
-  expect(result.reasons.map(findingOf)).toEqual(reasons);
+  expect(findingsOf(result)).toEqual(reasons);
 
   if (caveats) {
     expect(result.caveats).toEqual(caveats);
   }
 }
 
-/** Require a pass of the head with the given limits of its evidence. */
-function expectPassed(result: GateResult, caveats: GateResult["caveats"] = ["workflowUnverified"]) {
+/** Require a pass of the judged commit, by default the head, with the given limits. */
+function expectPassed(
+  result: GateResult,
+  caveats: GateResult["caveats"] = ["workflowUnverified"],
+  sha: string = commits.head,
+) {
   expect(result).toEqual({
     status: "passed",
-    sha: commits.head,
+    sha,
     reasons: [],
     caveats,
+  });
+}
+
+/** Require that no commit could be named, so nothing was judged. */
+function expectUnresolved(result: GateResult) {
+  expect(result).toEqual({
+    status: "inconclusive",
+    sha: null,
+    reasons: [
+      {
+        code: "candidateUnresolved",
+      },
+    ],
+    caveats: [],
   });
 }
 
@@ -656,6 +681,32 @@ it(
 );
 
 it(
+  "name no older commit for a miss when its pipelines differ in more than the commit",
+  /** Such a pipeline says nothing about an earlier run of the required one. */
+  function ignoreUnrelatedCommit() {
+    const otherSource = pipelineOf("901", {
+      sha: commits.previousHead,
+      source: "push",
+    });
+
+    const otherProject = pipelineOf("902", {
+      sha: commits.previousHead,
+      projectId: forkId,
+    });
+
+    const misses = [otherSource, otherProject];
+
+    const control = judgeChange(inspectionOf([...misses, pipelineOf("900")]), jobPolicy);
+
+    const result = judgeChange(inspectionOf(misses), jobPolicy);
+
+    expectPassed(control);
+
+    expectJudgement(result, "inconclusive", [onJob("missing")]);
+  },
+);
+
+it(
   "pass a pipeline of the fork only when the requirement names the fork",
   /** Without the name the target repository is meant. */
   function acceptNamedFork() {
@@ -689,7 +740,7 @@ const startedSourceJob: RequiredCheck = {
   source: "parent_pipeline",
 };
 
-/** Start the green child of the head. */
+/** Hold the parent whose trigger job started the green child. */
 const startingParent = parentOf([triggerOf("7001", linkTo(downstreamOf("902")))]);
 
 it.each<[string, RequiredCheck, readonly Pipeline[], Finding]>([
@@ -709,6 +760,16 @@ it.each<[string, RequiredCheck, readonly Pipeline[], Finding]>([
     "the source of the change is required and it is listed alone",
     testJob,
     [downstreamOf("902")],
+    onJob("missing"),
+  ],
+  [
+    "it has the required source and is listed alone",
+    testJob,
+    [
+      downstreamOf("902", {
+        source: requestSource,
+      }),
+    ],
     onJob("missing"),
   ],
 ])(
@@ -761,9 +822,7 @@ it(
 
     expectJudgement(direct, "failed", [onJob("failed", failure.citation)]);
 
-    expectJudgement(followed, "failed", [
-      onJob("failed", childFailure.citation, throughJob(childStep)),
-    ]);
+    expectJudgement(followed, "failed", [onJob("failed", childFailure.citation, childJob)]);
   },
 );
 
@@ -882,7 +941,7 @@ const neededParts = [
   {
     part: "triggers",
     build: withTriggers,
-    required: throughJob(childStep),
+    required: childJob,
   },
   {
     part: "files",
@@ -890,6 +949,39 @@ const neededParts = [
     required: testJob,
   },
 ];
+
+/** Leave out the parts that a collection from GitLab reports as unavailable. */
+function asFromGitLab(inspection: ChangeInspection): ChangeInspection {
+  const unread: Section<never> = {
+    coverage: "unavailable",
+    items: [],
+  };
+
+  return {
+    ...inspection,
+    checks: unread,
+    statuses: unread,
+    runs: unread,
+    jobs: unread,
+  };
+}
+
+/** Require a pass of the first inspection and incomplete coverage of the second one. */
+function expectIncompleteAfter(
+  whole: ChangeInspection,
+  lowered: ChangeInspection,
+  required: RequiredCheck,
+) {
+  const control = judgeChange(whole, policyOf(required));
+
+  const result = judgeChange(lowered, policyOf(required));
+
+  expectPassed(control);
+
+  const incomplete = onJob("incompleteCoverage", undefined, required);
+
+  expectJudgement(result, "inconclusive", [incomplete], []);
+}
 
 describe.each(incompleteCoverages)(
   "with %s evidence",
@@ -899,15 +991,19 @@ describe.each(incompleteCoverages)(
       "report incomplete coverage of $part although a green job is listed",
       /** The same evidence passes when the part is complete. */
       function requireCompletePart({ build, required }) {
-        const control = judgeChange(build("complete"), policyOf(required));
+        expectIncompleteAfter(build("complete"), build(coverage), required);
+      },
+    );
 
-        const result = judgeChange(build(coverage), policyOf(required));
+    it.each(neededParts)(
+      "report incomplete coverage of $part in a collection from GitLab",
+      /** The unavailable parts of GitHub alone leave the green job passing. */
+      function requirePartFromGitLab({ build, required }) {
+        const whole = asFromGitLab(build("complete"));
 
-        expectPassed(control);
+        const lowered = asFromGitLab(build(coverage));
 
-        const incomplete = onJob("incompleteCoverage", undefined, required);
-
-        expectJudgement(result, "inconclusive", [incomplete], []);
+        expectIncompleteAfter(whole, lowered, required);
       },
     );
   },
@@ -1150,7 +1246,7 @@ it.each<[string, State, GateReason["code"]]>([
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [onJob(code, child.citation, throughJob(childStep))]);
+    expectJudgement(result, "inconclusive", [onJob(code, child.citation, childJob)]);
   },
 );
 
@@ -1169,7 +1265,7 @@ it.each<[string, State, GateReason["code"]]>([
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [onJob(code, parent.citation, throughJob(childStep))]);
+    expectJudgement(result, "inconclusive", [onJob(code, parent.citation, childJob)]);
   },
 );
 
@@ -1227,7 +1323,7 @@ it.each(unstartedTriggers)(
 
     expectPassed(control);
 
-    expectJudgement(result, status, [onJob(code, trigger.citation, throughJob(childStep))]);
+    expectJudgement(result, status, [onJob(code, trigger.citation, childJob)]);
   },
 );
 
@@ -1245,9 +1341,7 @@ it(
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [
-      onJob("wrongRevision", childTrigger, throughJob(childStep)),
-    ]);
+    expectJudgement(result, "inconclusive", [onJob("wrongRevision", childTrigger, childJob)]);
   },
 );
 
@@ -1265,9 +1359,7 @@ it(
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [
-      onJob("incompleteCoverage", undefined, throughJob(childStep)),
-    ]);
+    expectJudgement(result, "inconclusive", [onJob("incompleteCoverage", undefined, childJob)]);
   },
 );
 
@@ -1300,9 +1392,7 @@ it.each<[string, Partial<Pipeline>]>([
 
     expectPassed(control);
 
-    expectJudgement(result, "inconclusive", [
-      onJob("incompleteCoverage", undefined, throughJob(childStep)),
-    ]);
+    expectJudgement(result, "inconclusive", [onJob("incompleteCoverage", undefined, childJob)]);
   },
 );
 
@@ -1331,19 +1421,25 @@ it.each(numberings)(
 
     const accepted = judgeChange(inspectionOf([recovered, green, red]), childPolicy);
 
-    expectJudgement(refused, "failed", [onJob("failed", failure.citation, throughJob(childStep))]);
+    expectJudgement(refused, "failed", [onJob("failed", failure.citation, childJob)]);
 
     expectPassed(accepted);
   },
 );
 
-it.each<[string, Step, string, string]>([
-  ["no project", childStep, toolingId, targetId],
-  ["another project", toolingStep, targetId, toolingId],
+it.each<[string, Step, string, string, GateResult["caveats"]]>([
+  ["no project", childStep, toolingId, targetId, ["workflowUnverified"]],
+  [
+    "another project",
+    toolingStep,
+    targetId,
+    toolingId,
+    ["testedCommitUnknown", "workflowUnverified"],
+  ],
 ])(
   "refuse a child of the wrong project when the step names %s",
   /** The child of the expected project passes the same step. */
-  function refuseChildProject(_name, step, wrongId, expectedId) {
+  function refuseChildProject(_name, step, wrongId, expectedId, caveats) {
     const expected = downstreamOf("902", {
       projectId: expectedId,
     });
@@ -1358,7 +1454,7 @@ it.each<[string, Step, string, string]>([
 
     const result = judgeChange(familyOf(wrong), policy);
 
-    expectJudgement(control, "passed", []);
+    expectPassed(control, caveats);
 
     expectJudgement(result, "inconclusive", [
       onJob("wrongProducer", childTrigger, throughJob(step)),
@@ -1380,15 +1476,15 @@ it(
 
 /**
  * Build an inspection of a pipeline, its child and its grandchild, which holds the given jobs.
- * `changes` applies to the child and, without `lastChanges`, also to the grandchild.
+ * `childChanges` applies to the child and, without `grandchildChanges`, also to the grandchild.
  */
 function threeLevels(
   jobs: readonly PipelineJob[],
-  changes: Partial<Pipeline> = {},
-  lastChanges: Partial<Pipeline> = changes,
+  childChanges: Partial<Pipeline> = {},
+  grandchildChanges: Partial<Pipeline> = childChanges,
 ): ChangeInspection {
   const grandchild = downstreamOf("903", {
-    ...lastChanges,
+    ...grandchildChanges,
     jobs: complete(jobs),
   });
 
@@ -1397,7 +1493,7 @@ function threeLevels(
   });
 
   const child = downstreamOf("902", {
-    ...changes,
+    ...childChanges,
     jobs: complete([]),
     triggers: complete([trigger]),
   });
@@ -1419,10 +1515,10 @@ it(
 
     expectPassed(green);
 
-    const grandchild = citationOf("pipeline", "903", commits.head);
+    const grandchildCitation = citationOf("pipeline", "903", commits.head);
 
     expectJudgement(lacking, "inconclusive", [
-      onJob("missing", grandchild, throughJob(childStep, grandchildStep)),
+      onJob("missing", grandchildCitation, throughJob(childStep, grandchildStep)),
     ]);
   },
 );
@@ -1529,6 +1625,53 @@ it(
       onJob("missing", pipeline.citation),
       onJob("workflowChanged", file.citation),
     ]);
+  },
+);
+
+it(
+  "report the edit of the CI file beside a required job that failed",
+  /** The edit can explain the failure, so both reach the reader. */
+  function reportEditBesideFailure() {
+    const file = changedFile(".gitlab-ci.yml");
+
+    const failure = jobOf("5001", failed);
+
+    const pipeline = pipelineOf("901", {
+      jobs: complete([failure]),
+    });
+
+    const inspection = inspectionOf([pipeline], {
+      files: complete([file]),
+    });
+
+    const result = judgeChange(inspection, jobPolicy);
+
+    expectJudgement(result, "failed", [
+      onJob("failed", failure.citation),
+      onJob("workflowChanged", file.citation),
+    ]);
+  },
+);
+
+it(
+  "report the edit of the CI file beside incomplete coverage of the pipelines",
+  /** The list of files shows the edit, whatever is missing from the pipelines. */
+  function reportEditBesideGap() {
+    const file = changedFile(".gitlab-ci.yml");
+
+    const inspection: ChangeInspection = {
+      ...withPipelines("truncated"),
+      files: complete([file]),
+    };
+
+    const result = judgeChange(inspection, jobPolicy);
+
+    expectJudgement(
+      result,
+      "inconclusive",
+      [onJob("incompleteCoverage"), onJob("workflowChanged", file.citation)],
+      [],
+    );
   },
 );
 
@@ -1649,7 +1792,7 @@ it.each<[string, readonly Pipeline[], RequiredCheck]>([
       ]),
       downstreamOf("902"),
     ],
-    throughJob(childStep),
+    childJob,
   ],
 ])(
   "report incomplete coverage for a matching %s whose ID is no whole number",
@@ -1738,23 +1881,9 @@ it(
 
     const result = judgeChange(unprepared, policy);
 
-    expect(control).toEqual({
-      status: "passed",
-      sha: commits.merge,
-      reasons: [],
-      caveats: ["workflowUnverified"],
-    });
+    expectPassed(control, ["workflowUnverified"], commits.merge);
 
-    expect(result).toEqual({
-      status: "inconclusive",
-      sha: null,
-      reasons: [
-        {
-          code: "candidateUnresolved",
-        },
-      ],
-      caveats: [],
-    });
+    expectUnresolved(result);
   },
 );
 
@@ -1874,7 +2003,7 @@ const previewStatus: RequiredCheck = {
   creatorId: "5003",
 };
 
-/** Build a green pipeline beside the successful preview status. */
+/** Build a successful pipeline that holds the given job, beside the successful preview status. */
 function withPreview(job: PipelineJob): ChangeInspection {
   return inspectionOf(
     [
@@ -1911,11 +2040,11 @@ it(
 
     const unreported = judgeChange(inspectionOf([pipelineOf("901")]), policy);
 
-    const failingPipeline = pipelineOf("901", {
+    const pipelineWithFailedJob = pipelineOf("901", {
       jobs: complete([failure]),
     });
 
-    const both = judgeChange(inspectionOf([failingPipeline]), policy);
+    const both = judgeChange(inspectionOf([pipelineWithFailedJob]), policy);
 
     const unreportedStatus: Finding = {
       code: "missing",
