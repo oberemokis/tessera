@@ -609,6 +609,16 @@ function allNodesSettled(snapshot: Snapshot) {
   return snapshot.nodes.every(isNodeSettled);
 }
 
+/** The node of the agent stage is not settled, so the run still holds it for the attempt. */
+function expectAgentNodeHeld(observed: Snapshot) {
+  expect(observed.nodes).toContainEqual(
+    expect.objectContaining({
+      id: agent.id,
+      settled: false,
+    }),
+  );
+}
+
 /**
  * Compare the observed settlement result with the expected result.
  * @param observed - Whether all nodes have settled.
@@ -2187,17 +2197,46 @@ function showChildElsewhere(options: Options, session: string) {
   };
 }
 
-/** Answer as the options do, but grant no right to request a cancellation. */
-function withoutCancellationRight(options: Options): Options {
+/** Show a resting child of the session with a working child of its own. */
+function showWorkingGrandchild(options: Options, session: string) {
+  const childSession = inventedSession(1);
+
+  const grandchild = inventedSession(2);
+
+  const tree = shownTree(options, {
+    standIn: session,
+    answerList: replacedLists(
+      new Map([
+        [session, [childEntry(childSession, session, options.directory)]],
+        [childSession, [childEntry(grandchild, childSession, options.directory)]],
+        [grandchild, []],
+      ]),
+    ),
+    working: [grandchild],
+  });
+
+  return {
+    grandchild,
+    tree,
+  };
+}
+
+/** Answer as the options do, but refuse this one action. */
+function withoutRight(options: Options, refused: string): Options {
   /** Judge every other action as the options do. */
   function allow(...[subject, action]: Parameters<Options["allow"]>) {
-    return action !== "requestCancellation" && options.allow(subject, action);
+    return action !== refused && options.allow(subject, action);
   }
 
   return {
     ...options,
     allow,
   };
+}
+
+/** Answer as the options do, but grant no right to request a cancellation. */
+function withoutCancellationRight(options: Options): Options {
+  return withoutRight(options, "requestCancellation");
 }
 
 /** Require one interrupt for each of these sessions and none for any other. */
@@ -2777,23 +2816,25 @@ function unknownStateInterrupts(context: HarnessContext) {
       await fixture(
         /** Step without the right to cancel, then request and step again with every right. */
         async function stepWithoutCancellationRight(service) {
-          const full = client(service.options);
+          const host = client(service.options);
 
-          const { host, interrupts } = countingClient(withoutCancellationRight(service.options));
+          const { host: limited, interrupts } = countingClient(
+            withoutCancellationRight(service.options),
+          );
 
-          await start(plan(route), full);
+          await start(plan(route), host);
 
-          const { active, handle, observed } = await reachUnknownAgent(full, service);
+          const { active, handle, observed } = await reachUnknownAgent(host, service);
 
           expectRuntimeState(observed, "unknown");
 
-          const requested = await cancel(active.ticket, full);
+          const requested = await cancel(active.ticket, host);
 
-          await expectHarnessRejection(step(requested, host), {
+          await expectHarnessRejection(step(requested, limited), {
             reason: "Denied",
           });
 
-          const refused = await read(full);
+          const refused = await read(host);
 
           expectInterruptionUnderWay(refused);
 
@@ -2804,9 +2845,9 @@ function unknownStateInterrupts(context: HarnessContext) {
             [],
           );
 
-          const repeated = await cancel(refused.ticket, full);
+          const repeated = await cancel(refused.ticket, host);
 
-          const passed = await passInterruptionOn(context, repeated, full, handle.target);
+          const passed = await passInterruptionOn(context, repeated, host, handle.target);
 
           expectPassedOn(passed, [handle.target.attemptId]);
         },
@@ -3183,6 +3224,38 @@ function nestedChildInterrupts(context: HarnessContext) {
     },
     120000,
   );
+
+  test(
+    "interrupt a working child of a child once without limits for children",
+
+    /** No limit stops the tree, so the interruption of the harness alone has to reach its work. */
+    async function interruptUnlimitedTree() {
+      await fixture(
+        /** Show a resting child with a working child of its own, then request the interruption. */
+        async function interruptTree(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(context, host, service);
+
+          const { grandchild, tree } = showWorkingGrandchild(service.options, handle.session);
+
+          const treeHost = client(tree.options);
+
+          const requested = await cancel(active.ticket, treeHost);
+
+          const passed = await passInterruptionOn(context, requested, treeHost, handle.target);
+
+          expectPassedOn(passed, [handle.target.attemptId]);
+
+          // The child between them rests, so nothing asks it to stop.
+          expectInterrupted(tree.interrupted, [handle.session, grandchild]);
+        },
+      );
+    },
+    120000,
+  );
 }
 
 /** Keep or pass on an interruption while the work of the attempt cannot be read. */
@@ -3231,6 +3304,19 @@ function unreadableWorkInterrupts(context: HarnessContext) {
           const passed = await passInterruptionOn(context, requested, treeHost, handle.target);
 
           expectPassedOn(passed, [handle.target.attemptId]);
+
+          expectInterrupted(tree.interrupted, [handle.session, childSession]);
+
+          // The stop requests were sent, but nobody can see the tree at rest.
+          await expectHarnessRejection(step(passed.stopping, treeHost), {
+            reason: "UnknownOutcome",
+          });
+
+          const drained = await read(treeHost);
+
+          expectUnchangedSnapshot(drained, passed.run);
+
+          expectAgentNodeHeld(drained);
 
           expectInterrupted(tree.interrupted, [handle.session, childSession]);
         },
@@ -3469,6 +3555,51 @@ function unreadableWorkInterrupts(context: HarnessContext) {
     },
     120000,
   );
+
+  test(
+    "keep the interruption pending when the host refuses to look up the agent",
+
+    /** The lookup after the lost read is refused, so the step is denied and not unknown. */
+    async function interruptWithoutLookupRight() {
+      await fixture(
+        /** Step through a client that may not load the session, then through one that may. */
+        async function interruptAfterRefusal(service) {
+          const host = client(service.options);
+
+          await start(plan(route), host);
+
+          const { active, handle } = await reachWorkingAgent(context, host, service);
+
+          const { tree } = showChildElsewhere(service.options, handle.session);
+
+          const refusing = withoutRight(tree.options, "loadSession");
+
+          // Watching is still allowed, so only the unreadable work fails this read.
+          await expectHarnessRejection(database().runPromise(reconciledState(refusing, handle)), {
+            reason: "UnknownOutcome",
+          });
+
+          const requested = await cancel(active.ticket, host);
+
+          const kept = await keepPendingUntilReadable(
+            requested,
+            client(refusing),
+            service.options,
+            handle.target,
+          );
+
+          expectStillPending(kept, "Denied", []);
+
+          expectInterrupted(tree.interrupted, []);
+
+          expectPassedOn(kept.passed, [handle.target.attemptId]);
+
+          expectInterruptCount(kept.interrupts, 1);
+        },
+      );
+    },
+    120000,
+  );
 }
 
 /** Decide what a step does with an interruption from scripted answers of a runtime. */
@@ -3498,7 +3629,7 @@ function scriptedInterrupts({ start, read, step, cancel, until }: HarnessContext
   };
 
   /** Replace the read, the lookup and the cancellation of a runtime, and keep every request. */
-  function scriptingReads(registration: Registration<Executor>, answers: ScriptedAnswers) {
+  function scriptingRuntime(registration: Registration<Executor>, answers: ScriptedAnswers) {
     const { bind } = registration.implementation;
 
     const requests: string[] = [];
@@ -3626,7 +3757,7 @@ function scriptedInterrupts({ start, read, step, cancel, until }: HarnessContext
   async function stepCancellation(run: ControlledRun, answers: ScriptedAnswers) {
     const requested = await cancel(run.ticket, run.host);
 
-    const scripted = scriptingReads(run.registration, answers);
+    const scripted = scriptingRuntime(run.registration, answers);
 
     const outcomes = await Promise.allSettled([
       step(requested, controlledOnly(scripted.registration)),
@@ -3858,7 +3989,7 @@ function scriptedInterrupts({ start, read, step, cancel, until }: HarnessContext
         },
       });
 
-      const scripted = scriptingReads(run.registration, {
+      const scripted = scriptingRuntime(run.registration, {
         read: lostReply,
       });
 
@@ -3886,7 +4017,7 @@ function scriptedInterrupts({ start, read, step, cancel, until }: HarnessContext
 
       const before = await read(run.host);
 
-      const scripted = scriptingReads(run.registration, {
+      const scripted = scriptingRuntime(run.registration, {
         read: Effect.succeed({
           state: "unknown",
         }),

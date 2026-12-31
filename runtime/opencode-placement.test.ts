@@ -531,22 +531,27 @@ type LostRow = {
   readonly requests: readonly string[];
 };
 
-/** Script two children of the root, one on each page, the second with a child of its own. */
-function faultyScript(
-  lost: readonly string[],
-  reason: RuntimeFailure["reason"] = "UnknownOutcome",
-): Script {
-  /** Fail this request with the given reason. */
+/** Fail each of these requests with the given reason. */
+function faultsOf(lost: readonly string[], reason: RuntimeFailure["reason"]) {
+  /** Fail this request with the reason. */
   function faultOf(request: string): [string, RuntimeFailure["reason"]] {
     return [request, reason];
   }
 
+  return new Map(lost.map(faultOf));
+}
+
+/** Script two children of the root, one on each page, the second with a child of its own. */
+function twoChildren(
+  lost: readonly string[] = [],
+  reason: RuntimeFailure["reason"] = "UnknownOutcome",
+): Script {
   return {
     lists: new Map<string, Pages>([
       ["ses_root", [[entryOf("ses_a", "ses_root")], [entryOf("ses_b", "ses_root")]]],
       ["ses_b", [[entryOf("ses_d", "ses_b")]]],
     ]),
-    faults: new Map(lost.map(faultOf)),
+    faults: faultsOf(lost, reason),
   };
 }
 
@@ -588,7 +593,7 @@ it.effect.each<LostRow>([
   Effect.fn(
     /** Every lost page leaves the places incomplete. */
     function* walkPastLoss({ lost, sessions, requests }: LostRow) {
-      const observed = yield* walkScripted(faultyScript(lost));
+      const observed = yield* walkScripted(twoChildren(lost));
 
       expectWalk(observed, {
         answer: {
@@ -607,7 +612,7 @@ it.effect(
     /** The row above with one answered list is the control. */
     function* refuseSilentService() {
       const observed = yield* walkScripted(
-        faultyScript(["ses_root", "ses_root archived"], "Unavailable"),
+        twoChildren(["ses_root", "ses_root archived"], "Unavailable"),
       );
 
       expectWalk(observed, {
@@ -620,11 +625,6 @@ it.effect(
 
 /** Script three children of the root, the last one with a child of its own. */
 function threeChildren(lost: readonly string[]): Script {
-  /** Lose the answer of this request. */
-  function faultOf(request: string): [string, RuntimeFailure["reason"]] {
-    return [request, "UnknownOutcome"];
-  }
-
   return {
     lists: new Map<string, Pages>([
       [
@@ -636,7 +636,7 @@ function threeChildren(lost: readonly string[]): Script {
       ],
       ["ses_c", [[entryOf("ses_d", "ses_c")]]],
     ]),
-    faults: new Map(lost.map(faultOf)),
+    faults: faultsOf(lost, "UnknownOutcome"),
   };
 }
 
@@ -738,15 +738,10 @@ type SlowRow = {
   readonly complete: boolean;
 };
 
-/** Script the two children of the root without any lost request. */
-function faultlessScript(): Script {
-  return faultyScript([]);
-}
-
 it.effect.each<SlowRow>([
   {
     outcome: "place the whole tree when its pages take no time",
-    script: faultlessScript(),
+    script: twoChildren(),
     share: 0,
     sessions: wholeTree,
     requests: [
@@ -759,7 +754,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask for no further page of a list once the time has passed",
-    script: faultlessScript(),
+    script: twoChildren(),
     share: 1.1,
     sessions: [["ses_a", "ses_root"]],
     requests: ["ses_root"],
@@ -767,7 +762,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask for no archived list once the time has passed",
-    script: faultlessScript(),
+    script: twoChildren(),
     share: 0.6,
     sessions: bothChildren,
     requests: ["ses_root", "ses_root after 1"],
@@ -775,7 +770,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask about no further session once the time has passed",
-    script: faultlessScript(),
+    script: twoChildren(),
     share: 0.4,
     sessions: bothChildren,
     requests: rootRequests,
@@ -856,7 +851,7 @@ it.effect.each<DenialRow>([
   Effect.fn(
     /** Places that were answered before are not given out after a denial. */
     function* endAtDenial({ at, requests }: DenialRow) {
-      const observed = yield* walkScripted(faultyScript([at], "Denied"));
+      const observed = yield* walkScripted(twoChildren([at], "Denied"));
 
       expectWalk(observed, {
         answer: "Denied",

@@ -44,12 +44,14 @@ import {
   hasSavedEnd,
   observeWork,
   provesEnd,
+  recordedSessions,
   requireUncancelled,
   turnUnit,
   workLimit,
 } from "./opencode-work.ts";
 import {
   isSubmittedTo,
+  keepDenial,
   openCodeStore,
   operations,
   otherProcess,
@@ -1904,9 +1906,28 @@ function adapter(
     return answer === "cancelled";
   });
 
-  /** Ask OpenCode to stop the work. The caller has saved the cancellation if there is one to save. */
+  /**
+   * Name the sessions that the attempt has recorded, or none if the record cannot be read. A stop
+   * goes on without them, because OpenCode can still place the sessions. A denial stays one.
+   */
+  const recallSessions = Effect.fn(function* (target: Target) {
+    const reading = recordedSessions(store, target);
+
+    const guarded = withholdFailure(reading, target, "requestCancellation");
+
+    const answer = yield* guarded.pipe(Effect.catch(keepDenial));
+
+    return answer === "lost" ? [] : answer;
+  });
+
+  /**
+   * Ask OpenCode to stop the work, also in the recorded children that OpenCode does not place. The
+   * caller has saved the cancellation if there is one to save.
+   */
   const requestStop = Effect.fn(function* ({ target, session }: Work) {
-    const stopping = stopWork(workStopper(target, workReader(target)), session);
+    const recorded = yield* recallSessions(target);
+
+    const stopping = stopWork(workStopper(target, workReader(target)), session, recorded);
 
     const answer = yield* withholdFailure(stopping, target, "requestCancellation");
 

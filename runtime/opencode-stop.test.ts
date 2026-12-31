@@ -310,14 +310,19 @@ function answerOf(call: Effect.Effect<"requested", RuntimeFailure>) {
   });
 }
 
+/** Stop the work of the prompted session, whose attempt record names the saved child sessions. */
+function stopParent(stopper: WorkStopper, saved: readonly string[] = []) {
+  return answerOf(stopWork(stopper, "ses_parent", saved));
+}
+
 /** Stop the work of a scripted service and let every pause pass. */
-function stopScripted(script: Script) {
+function stopScripted(script: Script, saved: readonly string[] = []) {
   return Effect.gen(
     /** Fork the call, because it waits for the test clock between its passes. */
     function* stopAndWait() {
       const service = controlledService(script);
 
-      const fiber = yield* Effect.forkChild(answerOf(stopWork(service.stopper, "ses_parent")));
+      const fiber = yield* Effect.forkChild(stopParent(service.stopper, saved));
 
       yield* TestClock.adjust("1 minute");
 
@@ -584,7 +589,7 @@ it.effect(
         active: ["ses_parent"],
       });
 
-      const fiber = yield* Effect.forkChild(answerOf(stopWork(service.stopper, "ses_parent")));
+      const fiber = yield* Effect.forkChild(stopParent(service.stopper));
 
       const interrupts: number[] = [];
 
@@ -1106,7 +1111,7 @@ function stopOnce(stopper: WorkStopper) {
   return Effect.gen(
     /** Fork the call, because it waits for the test clock between its passes. */
     function* stopAndWait() {
-      const fiber = yield* Effect.forkChild(answerOf(stopWork(stopper, "ses_parent")));
+      const fiber = yield* Effect.forkChild(stopParent(stopper));
 
       yield* TestClock.adjust("1 minute");
 
@@ -1407,6 +1412,100 @@ it.effect(
   ),
 );
 
+/** Lose the answer of the walk below the prompted session in each pass of a call. */
+const everyWalkLost: readonly Fault[] = [
+  faultAt("placed ses_parent", 1),
+  faultAt("placed ses_parent", 2),
+  faultAt("placed ses_parent", 3),
+  faultAt("placed ses_parent", 4),
+  faultAt("placed ses_parent", 5),
+];
+
+it.effect(
+  "stop a saved child and its job although every walk is lost",
+  Effect.fn(
+    /** The attempt record places the child. No walk is complete, so nothing is confirmed. */
+    function* stopSavedChild() {
+      const observed = yield* stopScripted(
+        {
+          jobs: [commandJob("sh_b", "ses_child")],
+          active: ["ses_parent", "ses_child"],
+          changes: [silenceAfterParent],
+          faults: everyWalkLost,
+        },
+        ["ses_child"],
+      );
+
+      expectStop(observed, {
+        answer: "UnknownOutcome",
+        calls: [
+          ...reads,
+          "cancel sh_b",
+          "interrupt ses_child",
+          "interrupt ses_parent",
+          ...parentOnly,
+          ...parentOnly,
+          ...parentOnly,
+          ...parentOnly,
+        ],
+      });
+    },
+  ),
+);
+
+it.effect(
+  "confirm the stop of a saved child once a later walk is complete and quiet",
+  Effect.fn(
+    /** The record also names the prompted session, which keeps its one interrupt at the end. */
+    function* confirmSavedChild() {
+      const observed = yield* stopScripted(
+        {
+          jobs: [],
+          active: ["ses_parent", "ses_child"],
+          below: childrenOfParent("ses_child"),
+          changes: [silenceAfterParent],
+          faults: [faultAt("placed ses_parent", 1)],
+        },
+        ["ses_parent", "ses_child"],
+      );
+
+      expectStop(observed, {
+        answer: "requested",
+        calls: [...reads, "interrupt ses_child", "interrupt ses_parent", ...reads],
+      });
+    },
+  ),
+);
+
+it.effect(
+  "interrupt a saved child after the children that only the walk placed",
+  Effect.fn(
+    /** Saved children come first among the descendants, and the last of them is asked first. */
+    function* orderSavedChild() {
+      const observed = yield* stopScripted(
+        {
+          jobs: [],
+          active: ["ses_parent", "ses_child", "ses_a"],
+          below: childrenOfParent("ses_a"),
+          changes: [silenceAfterParent],
+        },
+        ["ses_child"],
+      );
+
+      expectStop(observed, {
+        answer: "requested",
+        calls: [
+          ...reads,
+          "interrupt ses_a",
+          "interrupt ses_child",
+          "interrupt ses_parent",
+          ...reads,
+        ],
+      });
+    },
+  ),
+);
+
 /** Stop the work of a scripted service with another way to place the sessions below. */
 function stopWithPlaced(
   service: ReturnType<typeof controlledService>,
@@ -1420,7 +1519,7 @@ function stopWithPlaced(
         placed,
       };
 
-      const fiber = yield* Effect.forkChild(answerOf(stopWork(stopper, "ses_parent")));
+      const fiber = yield* Effect.forkChild(stopParent(stopper));
 
       yield* TestClock.adjust("10 minutes");
 
@@ -1689,7 +1788,17 @@ function interruptCounts(
   service: ReturnType<typeof controlledService>,
   sessions: readonly string[],
 ): readonly number[] {
-  return sessions.map(interruptOf).map(service.countOf);
+  return interruptsOf(sessions).map(service.countOf);
+}
+
+/** Write the requests that interrupt the sessions, in their order. */
+function interruptsOf(sessions: readonly string[]): readonly string[] {
+  return sessions.map(interruptOf);
+}
+
+/** Write the requests that cancel the jobs, in their order. */
+function cancellationsOf(jobs: readonly string[]): readonly string[] {
+  return jobs.map(cancelOf);
 }
 
 /** Give every request to stop the same time. */
@@ -1767,13 +1876,13 @@ it.effect.each<HeldRow>([
     situation: "eight interrupts before the ninth lose their answer",
     jobs: [],
     sessions: numbered("ses_w", 9),
-    lost: numbered("ses_w", 8).map(interruptOf),
+    lost: interruptsOf(numbered("ses_w", 8)),
   },
   {
     situation: "eight job cancellations lose their answer",
     jobs: numbered("sh", 8).map(parentCommand),
     sessions: ["ses_a", "ses_b"],
-    lost: numbered("sh", 8).map(cancelOf),
+    lost: cancellationsOf(numbered("sh", 8)),
   },
 ])(
   "interrupt every working session and the prompted one although $situation",
@@ -1858,7 +1967,7 @@ it.effect(
 
       const sessions = [...hanging, "ses_last"];
 
-      const lost = hanging.map(interruptOf);
+      const lost = interruptsOf(hanging);
 
       const service = pacedService(
         {
@@ -1907,7 +2016,7 @@ it.effect(
     function* endAtSilentPass() {
       const sessions = numbered("ses", 17);
 
-      const interrupts = sessions.map(interruptOf);
+      const interrupts = interruptsOf(sessions);
 
       /** Lose the answer of the second request of one name, which the second pass sends. */
       function loseSecond(request: string) {
@@ -1938,6 +2047,49 @@ it.effect(
           last: [0],
         },
       );
+    },
+  ),
+);
+
+it.effect(
+  "cancel the job behind sixteen hanging cancellations once, in a later pass",
+  Effect.fn(
+    /** The first sixteen take the time of their phase. Only the seventeenth ends the work. */
+    function* reachLastJob() {
+      const hanging = numbered("sh", 16);
+
+      const lost = cancellationsOf(hanging);
+
+      const service = pacedService(
+        {
+          jobs: numbered("sh", 17).map(parentCommand),
+          active: ["ses_parent"],
+          changes: [
+            {
+              after: "cancel sh_17",
+              jobs: [],
+              active: [],
+            },
+          ],
+          faults: lostAnswers(lost),
+        },
+        timeFor(lost, requestTimeout),
+      );
+
+      const observed = yield* stopWithPlaced(service, service.stopper.placed);
+
+      expectStop(observed, {
+        answer: "requested",
+        calls: [
+          ...reads,
+          ...lost,
+          "interrupt ses_parent",
+          ...reads,
+          "cancel sh_17",
+          "interrupt ses_parent",
+          ...reads,
+        ],
+      });
     },
   ),
 );
@@ -2091,14 +2243,14 @@ it.effect.each<PhaseDenialRow>([
     phase: "job cancellations",
     jobs: numbered("sh", 9).map(parentCommand),
     sessions: ["ses_a"],
-    pending: numbered("sh", 8).map(cancelOf),
+    pending: cancellationsOf(numbered("sh", 8)),
     denied: "cancel sh_9",
   },
   {
     phase: "interrupts of the descendants",
     jobs: [],
     sessions: numbered("ses_w", 9),
-    pending: numbered("ses_w", 8).map(interruptOf),
+    pending: interruptsOf(numbered("ses_w", 8)),
     denied: "interrupt ses_w_9",
   },
 ])(
@@ -2116,7 +2268,7 @@ it.effect.each<PhaseDenialRow>([
         timeFor(pending, requestTimeout),
       );
 
-      const fiber = yield* Effect.forkChild(answerOf(stopWork(service.stopper, "ses_parent")));
+      const fiber = yield* Effect.forkChild(stopParent(service.stopper));
 
       // Only the one second of the activity read passes before the requests go out.
       yield* TestClock.adjust("1 second");

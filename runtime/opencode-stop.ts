@@ -57,8 +57,9 @@ type Progress = {
   readonly parent: string;
 
   /**
-   * Hold the IDs of all sessions that OpenCode placed below the parent during this call, in the
-   * order in which they became known. No other session belongs to the attempt for certain.
+   * Hold the IDs of the recorded children of the attempt and of all sessions that OpenCode placed
+   * below the parent during this call, in the order in which they became known. No other session
+   * belongs to the attempt for certain.
    */
   readonly descendants: ReadonlySet<string>;
 
@@ -120,11 +121,11 @@ function descendantsOf(parent: string, sessions: readonly string[]): ReadonlySet
   return descendants;
 }
 
-/** Begin without a known descendant and without an accepted or a lost request. */
-function firstProgress(parent: string): Progress {
+/** Begin with the recorded children and without an accepted or a lost request. */
+function firstProgress(parent: string, saved: readonly string[]): Progress {
   return {
     parent,
-    descendants: new Set(),
+    descendants: descendantsOf(parent, saved),
     accepted: false,
     lostCancellations: new Set(),
     lostInterrupts: new Set(),
@@ -234,7 +235,7 @@ function isCancellable({ kind }: RunningJob) {
   return kind !== "child";
 }
 
-/** Tell whether a job belongs to the parent or to a session with a place below it. */
+/** Tell whether a job belongs to the parent, to a recorded child or to a session placed below. */
 function isPlacedJob({ parent, descendants }: Activity, { session }: RunningJob) {
   return session === parent || descendants.has(session);
 }
@@ -432,10 +433,11 @@ function concludeStop({ accepted }: Progress): Effect.Effect<"requested", Runtim
 /**
  * Ask OpenCode to stop a session together with all of its background work. A request whose answer
  * was lost is not sent again during this call. An answered one is, if a later read shows the work.
- * Only the session itself and the sessions that OpenCode places below it get requests, also those
- * in another directory. A job of any other session gets none, and no pass that finds one confirms
- * the stop. The same holds for a job that cannot be read and for a session below that cannot be
- * placed: it gets no request, while all others still get theirs.
+ * Only the session itself, the recorded children of its attempt and the sessions that OpenCode
+ * places below it get requests, also those in another directory. A job of any other session gets
+ * none, and no pass that finds one confirms the stop. The same holds for a job that cannot be read
+ * and for a session below that is neither placed nor recorded: it gets no request, while all others
+ * still get theirs.
  *
  * Each pass sends its requests in three phases: the jobs, the working sessions below, and the
  * session itself. A phase begins after every request of the one before has ended. In each of the
@@ -449,6 +451,8 @@ function concludeStop({ accepted }: Progress): Effect.Effect<"requested", Runtim
  * confirming the stop. A later pass whose walk is complete can still confirm it.
  * @param stopper Reads what still runs and sends the requests.
  * @param session The session that Tessera prompted.
+ * @param saved The sessions that the attempt has recorded. They count as placed from the first
+ * pass, even if no walk names them. The prompted session may be among them and still comes last.
  * @returns The confirmation that a request was accepted and nothing is active any more. It does
  * not prove the end of a process. The outcome is unknown if OpenCode accepted no request before
  * everything was at rest, if a pass gets no answer at all, if the last pass still does not confirm
@@ -458,13 +462,14 @@ function concludeStop({ accepted }: Progress): Effect.Effect<"requested", Runtim
 export function stopWork(
   stopper: WorkStopper,
   session: string,
+  saved: readonly string[],
 ): Effect.Effect<"requested", RuntimeFailure> {
   return Effect.gen(
     /** Look again after each pass, because a late result can wake a stopped session. */
     function* stopInPasses() {
       const begin = yield* Clock.currentTimeMillis;
 
-      let progress = firstProgress(session);
+      let progress = firstProgress(session, saved);
 
       for (let pass = 1; pass <= stopPasses; pass += 1) {
         const activity: Activity = yield* readActivity(stopper, progress);

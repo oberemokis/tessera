@@ -74,7 +74,7 @@ export function unknownOperationOutcome() {
 
 /** The answer to a request, or the fact that there is none. */
 export type Answer<Value> =
-  /** OpenCode answered with this value. */
+  /** The request was answered with this value. */
   | Value
   /** No answer arrived. A request that was sent may have had its effect all the same. */
   | "lost";

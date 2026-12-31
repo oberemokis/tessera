@@ -1937,6 +1937,12 @@ test.each<SavedEndRow>([
     ended: false,
   },
   {
+    record: "a command of the prompted session without any report",
+    units: [turnUnit("ses_parent"), savedCommand],
+    observations: [succeededTurn],
+    ended: false,
+  },
+  {
     record: "no unit",
     units: [],
     observations: [],
@@ -2013,10 +2019,10 @@ function toolCall(id: string, name: string, metadata: object) {
   };
 }
 
-/** Write a call which started a round of the child. */
-function childCall(id: string) {
+/** Write a call which started a round of a child. */
+function childCall(id: string, child = "ses_a") {
   return toolCall(id, "subagent", {
-    sessionID: "ses_a",
+    sessionID: child,
     status: "running",
   });
 }
@@ -2068,15 +2074,15 @@ function rest(id: string) {
   };
 }
 
-/** Write the result of one round of the child. */
-function childReturn(id: string) {
+/** Write the result of one round of a child. */
+function childReturn(id: string, child = "ses_a") {
   return {
     id,
     type: "synthetic",
     text: "<background-result>",
     metadata: {
       source: "subagent",
-      childID: "ses_a",
+      childID: child,
       agent: "General",
       state: "completed",
     },
@@ -2949,6 +2955,44 @@ function changeSession(
   };
 }
 
+/** Change the history of one session after its first read. */
+function changingSession(changed: string, reads: ChangingReads) {
+  /** Put the change in front of the given reader. */
+  return function changeHistory(reader: WorkReader) {
+    return changeSession(reader, changed, reads);
+  };
+}
+
+/** What the reader answers to one read of the sessions below the parent. */
+type TreeRead = ReturnType<WorkReader["descendants"]>;
+
+/** Answer the reads of the sessions below the parent as given after the first one. */
+function changeTree(reader: WorkReader, later: TreeRead): WorkReader {
+  let reads = 0;
+
+  /** Pass every read on to the reader, so that it records them all. */
+  function descendants(session: string) {
+    reads += 1;
+
+    const recorded = reader.descendants(session);
+
+    return reads === 1 ? recorded : Effect.andThen(recorded, later);
+  }
+
+  return {
+    ...reader,
+    descendants,
+  };
+}
+
+/** Change the sessions below the parent after their first read. */
+function changingTree(later: TreeRead) {
+  /** Put the change in front of the given reader. */
+  return function changeDescendants(reader: WorkReader) {
+    return changeTree(reader, later);
+  };
+}
+
 /** The messages of a session without a start which came to rest and began nothing. */
 const restedStray = [task("msg_c1"), reply("msg_c2"), rest("msg_c3")];
 
@@ -3578,6 +3622,7 @@ postgresSuite(
               "command sh_b",
               "jobs ses_parent",
               "active",
+              "descendants ses_parent",
               "history ses_parent",
               "history ses_a",
             ],
@@ -3954,7 +3999,7 @@ postgresSuite(
     );
 
     /** The reads that only an attempt which could advance adds behind the activity. */
-    const secondReads = ["history ses_parent", "history ses_a"];
+    const secondReads = ["descendants ses_parent", "history ses_parent", "history ses_a"];
 
     test.each([
       {
@@ -4048,6 +4093,7 @@ postgresSuite(
               "command sh_c",
               "jobs ses_parent",
               "active",
+              "descendants ses_parent",
               "history ses_parent",
               "history ses_a",
               "history ses_c",
@@ -4232,6 +4278,7 @@ postgresSuite(
               "command sh_a",
               "jobs ses_parent",
               "active",
+              "descendants ses_parent",
               "history ses_parent",
               "history ses_a",
               "history ses_c",
@@ -4376,14 +4423,102 @@ postgresSuite(
     );
 
     test(
+      "hold for a session that only the second read of the tree names",
+      /** Another client creates two sessions after the first read. The next read starts with them. */
+      async function holdForNewSession() {
+        await prepare();
+
+        const scene: Scene = {
+          ...finishedScene(cleanExit, 0),
+          further: new Map([
+            ["ses_e", restedStray],
+            ["ses_f", restedStray],
+          ]),
+        };
+
+        const service = fakeService(scene);
+
+        const grown = changeTree(
+          service.reader,
+          Effect.succeed(
+            new Map([...directlyBelow, ["ses_e", "ses_parent"], ["ses_f", "ses_parent"]]),
+          ),
+        );
+
+        const held = await database().runPromise(observeWith(grown, scene.parent));
+
+        const calls = [...service.calls];
+
+        const proof = await database().runPromise(readProof());
+
+        const after = await database().runPromise(observeWith(grown, scene.parent));
+
+        expectFacts(
+          {
+            held,
+            released: releasesLease(held),
+            calls,
+            proof,
+            after,
+          },
+          {
+            held: unconfirmed("ses_e"),
+            released: false,
+            calls: [
+              "descendants ses_parent",
+              "history ses_a",
+              "command sh_a",
+              "jobs ses_parent",
+              "active",
+              "descendants ses_parent",
+            ],
+            proof: {
+              child: true,
+              command: true,
+              ended: true,
+            },
+            after: passedAdvance,
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "read the sessions below the parent once while work still runs",
+      /** An attempt that cannot advance needs no second read. */
+      async function readTreeOnce() {
+        await prepare();
+
+        const service = fakeService(startedScene);
+
+        await observe(service, startedScene);
+
+        expectFacts(service.calls, [
+          "descendants ses_parent",
+          "history ses_a",
+          "command sh_a",
+          "jobs ses_parent",
+          "active",
+        ]);
+      },
+      60000,
+    );
+
+    test(
       "read every history again after the activity and advance on equal reads",
       /** One of them rests and the other has no entry. */
       async function readStraysTwice() {
         await prepare();
 
+        // Of the two sessions without a start, `ses_c` rests and `ses_d` has no entry.
         const scene: Scene = {
           ...strayScene(restedStray),
           below: new Map([...besideChild, ["ses_d", "ses_parent"]]),
+          further: new Map<string, readonly object[]>([
+            ["ses_c", restedStray],
+            ["ses_d", []],
+          ]),
         };
 
         const service = fakeService(scene);
@@ -4405,6 +4540,7 @@ postgresSuite(
               "command sh_a",
               "jobs ses_parent",
               "active",
+              "descendants ses_parent",
               "history ses_parent",
               "history ses_a",
               "history ses_c",
@@ -4419,75 +4555,81 @@ postgresSuite(
     test.each([
       {
         session: "a session without a start",
-        id: "ses_c",
-        end: "is lost",
-        reads: {
+        fate: "is lost",
+        spoil: changingSession("ses_c", {
           first: Effect.succeed(restedStray),
           later: failRead(),
-        },
+        }),
         answer: "UnknownOutcome",
       },
       {
         session: "a session without a start",
-        id: "ses_c",
-        end: "is denied",
-        reads: {
+        fate: "is denied",
+        spoil: changingSession("ses_c", {
           first: Effect.succeed(restedStray),
           later: failDenied(),
-        },
+        }),
         answer: "Denied",
       },
       {
         session: "the prompted session",
-        id: "ses_parent",
-        end: "is lost",
-        reads: {
+        fate: "is lost",
+        spoil: changingSession("ses_parent", {
           first: failRead(),
           later: failRead(),
-        },
+        }),
         answer: "UnknownOutcome",
       },
       {
         session: "the prompted session",
-        id: "ses_parent",
-        end: "is denied",
-        reads: {
+        fate: "is denied",
+        spoil: changingSession("ses_parent", {
           first: failDenied(),
           later: failDenied(),
-        },
+        }),
         answer: "Denied",
       },
       {
         session: "a recorded child",
-        id: "ses_a",
-        end: "is lost",
-        reads: {
+        fate: "is lost",
+        spoil: changingSession("ses_a", {
           first: Effect.succeed(childRested),
           later: failRead(),
-        },
+        }),
         answer: "UnknownOutcome",
       },
       {
         session: "a recorded child",
-        id: "ses_a",
-        end: "is denied",
-        reads: {
+        fate: "is denied",
+        spoil: changingSession("ses_a", {
           first: Effect.succeed(childRested),
           later: failDenied(),
-        },
+        }),
+        answer: "Denied",
+      },
+      {
+        session: "the sessions below the parent",
+        fate: "is lost",
+        spoil: changingTree(failRead()),
+        answer: "UnknownOutcome",
+      },
+      {
+        session: "the sessions below the parent",
+        fate: "is denied",
+        spoil: changingTree(failDenied()),
         answer: "Denied",
       },
     ])(
-      "answer $answer when the second read of $session $end",
+      "answer $answer when the second read of $session $fate",
       /** The ends that were saved before stay, and the control reads without a failure. */
-      async function failSecondRead({ id, reads, answer }) {
+      async function failSecondRead({ spoil, answer }) {
         await prepare();
 
         const scene = strayScene(restedStray);
 
         const { reader } = fakeService(scene);
 
-        const failing = changeSession(reader, id, reads);
+        const failing = spoil(reader);
 
         const spoiled = await database().runPromise(answerOf(observeWith(failing, scene.parent)));
 
@@ -4659,18 +4801,21 @@ postgresSuite(
       60000,
     );
 
-    /** A command which starts after every end of the attempt is saved. */
-    type LaterCommandRow = {
-      /** Name the session which starts the command. */
+    /** Work which starts after every end of the attempt is saved. */
+    type WorkAfterEndRow = {
+      /** Name the session which starts the work. */
       readonly origin: string;
 
-      /** Show the service while the command runs. */
+      /** Name what the session does. */
+      readonly work: string;
+
+      /** Show the service while the work runs. */
       readonly running: Scene;
 
-      /** Show the service after the command ended. */
+      /** Show the service after the work ended. */
       readonly stopped: Scene;
 
-      /** Name the unit of the command. */
+      /** Name the unit of the work. */
       readonly key: string;
 
       /** Write the answer to the cancellation. */
@@ -4679,8 +4824,21 @@ postgresSuite(
       /** Tell whether the attempt is cancelled then. */
       readonly cancelled: boolean;
 
-      /** Write the decision after the command ended. */
+      /** Write the decision after the work ended. */
       readonly last: object;
+    };
+
+    /** The parent of the finished scene, which starts one more child after its end. */
+    const parentWithLaterChild = [
+      ...finishedScene(cleanExit, 0).parent,
+      reply("msg_10", childCall("call_9", "ses_e")),
+      rest("msg_11"),
+    ];
+
+    /** The finished scene with one more session directly below the parent. */
+    const besideLaterChild: Scene = {
+      ...finishedScene(cleanExit, 0),
+      below: new Map([...directlyBelow, ["ses_e", "ses_parent"]]),
     };
 
     /** The parent of the finished scene, which starts one more command after its end. */
@@ -4690,9 +4848,10 @@ postgresSuite(
       rest("msg_11"),
     ];
 
-    test.each<LaterCommandRow>([
+    test.each<WorkAfterEndRow>([
       {
         origin: "a session of another client",
+        work: "runs a command",
         running: strayScene(strayMessages, stillRunning),
         stopped: strayScene(strayReturned(0), cleanExit),
         key: strayKey,
@@ -4702,6 +4861,7 @@ postgresSuite(
       },
       {
         origin: "the prompted session",
+        work: "runs a command",
         running: {
           ...finishedScene(cleanExit, 0),
           parent: resumedParent,
@@ -4732,10 +4892,38 @@ postgresSuite(
           check: "passed",
         },
       },
+      {
+        origin: "the prompted session",
+        work: "starts a child",
+        running: {
+          ...besideLaterChild,
+          parent: parentWithLaterChild,
+          further: new Map([["ses_e", [task("msg_e1"), reply("msg_e2")]]]),
+          active: new Set(["ses_e"]),
+        },
+        stopped: {
+          ...besideLaterChild,
+          parent: [
+            ...parentWithLaterChild,
+            childReturn("msg_12", "ses_e"),
+            reply("msg_13"),
+            rest("msg_14"),
+          ],
+          further: new Map([["ses_e", [task("msg_e1"), reply("msg_e2"), rest("msg_e3")]]]),
+        },
+        key: "msg_10/call_9",
+        answer: "cancelled",
+        cancelled: true,
+        last: {
+          decision: "advance",
+          result: "cancelled",
+          check: "passed",
+        },
+      },
     ])(
-      "answer $answer when $origin runs a command after the end",
-      /** The command holds the attempt back in both cases, until its end is saved. */
-      async function cancelBesideLaterCommand({ running, stopped, key, answer, cancelled, last }) {
+      "answer $answer when $origin $work after the end",
+      /** The work holds the attempt back in every case, until its end is saved. */
+      async function cancelBesideLaterWork({ running, stopped, key, answer, cancelled, last }) {
         await prepare();
 
         const finished = finishedScene(cleanExit, 0);

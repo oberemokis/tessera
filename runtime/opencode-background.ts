@@ -289,10 +289,15 @@ function isReadableJob(entry: unknown): entry is ListedJob {
   return isListedJob(entry);
 }
 
+/** List the entries that a stop can read, in their order. */
+function keepReadableJobs(entries: readonly unknown[]): readonly ListedJob[] {
+  // Each entry is judged alone, so that an unreadable one cannot hide the others.
+  return entries.filter(isReadableJob);
+}
+
 /** Keep each job that can be read and tell whether that leaves nothing out. */
 function readableJobs(entries: readonly unknown[]): ReadableJobs {
-  // Each entry is judged alone, so that an unreadable one cannot hide the others.
-  const readable = entries.filter(isReadableJob);
+  const readable = keepReadableJobs(entries);
 
   return {
     jobs: runningJobs(readable),

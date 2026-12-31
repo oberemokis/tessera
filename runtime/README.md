@@ -512,17 +512,19 @@ These rules hold for OpenCode 2.5.1:
   explains that result. A session with entries but without any prompt cannot be
   read, so the attempt stays `UnknownOutcome`. A session without any entry still
   holds nothing back.
-- Before the attempt advances, the adapter reads the history of the prompted
-  session and of each session below it once more. If one of them did anything in
-  the meantime, or if its last call has no proven end, the attempt waits for the
-  next observation.
-- No read covers a prompt that another client sends after this second read, or a
-  session that it creates after the sessions were listed. If this observation
-  completes the attempt, no later one looks again. Do not write to these sessions
-  yourself.
+- Before the attempt advances, the adapter lists the sessions below the prompted
+  one once more. If a session appeared, the attempt waits for the next
+  observation. Otherwise the adapter reads the history of the prompted session
+  and of each session below it once more. If one of them did anything in the
+  meantime, or if its last call has no proven end, the attempt waits too.
+- No read covers a prompt that the history does not show at the second read, or a
+  session that another client creates after the second list. If this observation
+  completes the attempt, nothing makes a caller observe it again, so such work
+  can go unnoticed. Do not write to these sessions yourself.
 - A session that OpenCode does not place below the prompted one is never read.
-  Neither it nor its jobs get a stop request. While such a job is listed, a
-  cancellation does not return `requested`.
+  Neither it nor its jobs get a stop request, unless the attempt recorded it as a
+  child earlier. While such a job is listed, a cancellation does not return
+  `requested`.
 - If a result of background work wakes a session, and it then continues a session
   whose earlier call had failed, the attempt stays `UnknownOutcome`. A person has
   to resolve it.
@@ -544,21 +546,26 @@ These rules hold for OpenCode 2.5.1:
 `requestCancellation` sends nothing and returns `UnknownOutcome` if it reads that
 the attempt has already ended. Otherwise it saves the cancellation, unless every
 end was saved before. The right to cancel is asked again after the wait for the
-record. If it has ended, the call saves no cancellation, sends nothing and
-returns `Denied`.
+record. If the right has ended, the call saves no cancellation, sends nothing
+and returns `Denied`.
 
 The call then stops the work in at most five passes 250 ms apart. It does so
-even when the work cannot be read completely. A pass that does not find
-everything at rest sends its requests in this order:
+even when the work cannot be read completely. The requests are for the prompted
+session, the sessions that OpenCode places below it and the children that the
+attempt has recorded. The recorded children get theirs even if the list of
+children is lost. A lost list keeps the pass from confirming the stop.
 
-1. It cancels the jobs, except those of child sessions.
+A pass that does not find everything at rest sends its requests in three phases:
+
+1. It cancels the jobs of these sessions, except a job that runs a child session.
+   That child gets an interrupt instead.
 2. It interrupts the working sessions below the prompted one.
 3. It interrupts the prompted session.
 
-At most 16 requests of the first two kinds are under way at once. Each of these
-two kinds begins no further request 15 seconds after it started in this pass,
-and the next pass goes on with the rest. The prompted session gets its request in
-every such pass, unless its earlier request lost its answer.
+At most 16 requests of the first two phases are under way at once. Each of these
+two phases begins no further request after 15 seconds, and the next pass goes on
+with the rest. The prompted session gets its request in every such pass, unless
+its earlier request lost its answer.
 
 A job that cannot be read gets no request and keeps the pass from confirming the
 stop. The readable jobs are still cancelled.
@@ -584,7 +591,7 @@ below the session. It can return `requested`, also when every end is saved.
 A command that a session of another client starts after the end never makes the
 stage cancellable, but it holds the next step back until it ends. Only a new
 command of the prompted session or of one of its children, or a new child of the
-prompted session, makes the stage unfinished again. A cancellation is then
+prompted session, makes the stage cancellable again. A cancellation is then
 saved. A new command or child of the prompted session counts only if it came
 without a new prompt there. After such a prompt the history of this session
 proves nothing.
@@ -599,11 +606,14 @@ A stop reaches more sessions than an observation can read:
 
 - It reaches the prompted session and every session that OpenCode places below
   it, also archived ones and those in another directory.
-- A session that cannot be placed gets no request, and a pass that leaves one out
-  does not confirm the stop. The causes are an unreadable entry, another parent,
-  a second place, a lost page or a limit: 1024 sessions, 64 pages for one session
-  or the time of the search. A session with a second place still gets the request
-  for its first one.
+- A session that cannot be placed gets no request, unless the attempt recorded it
+  as a child. A pass whose search leaves one out does not confirm the stop. The
+  causes are an unreadable entry, another parent, a second place, a lost page or
+  a limit: 1024 sessions, 64 pages for one session or the time of the search. A
+  session with a second place still gets the request for its first one.
+- A child that another client restores from the archive while the two lists of
+  children, the present and the archived ones, are read can be missing from both,
+  and the stop then does not see it unless the attempt recorded it.
 - No pass begins once two minutes have passed since the first one began. A begun
   pass runs to its end, so that the prompted session still gets its request. The
   read and the save before the passes are not part of this limit.

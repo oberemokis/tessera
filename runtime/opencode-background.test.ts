@@ -67,6 +67,9 @@ const stubbornCommand = `trap "" TERM; echo $$ > pid; ${untilReleased}`;
 // OpenCode puts this line into every model request of a child session.
 const childMarker = "You are a subagent spawned by another session.";
 
+// The adapter gives up a request of its own after this time, in milliseconds.
+const requestTimeLimit = 15_000;
+
 // Only the history of the session of another client holds this prompt.
 const strayPrompt = "Run the command of the stray session.";
 
@@ -1361,7 +1364,12 @@ async function actOnStaleRead<Answer, Failure, Seen>(
   try {
     await eventually(gate.holds, Boolean);
 
+    const heldSince = performance.now();
+
     const seen = await meanwhile();
+
+    // A request that ran out of time fails by itself, so the case would prove nothing.
+    assert(performance.now() - heldSince < requestTimeLimit, "The held request ran out of time");
 
     gate.release();
 
@@ -1393,11 +1401,6 @@ function stateAnswer(session: string) {
       onSuccess: ({ state }) => state,
     }),
   );
-}
-
-/** The observation proved no end: it reports an unknown state or fails as unknown. */
-function expectNoProvenEnd(answer: string) {
-  expect(["unknown", "UnknownOutcome"]).toContain(answer);
 }
 
 /** Wait until the command of the workspace has written its process ID. */
@@ -1432,6 +1435,22 @@ function forgottenWork() {
       const sql = yield* SqlClient.SqlClient;
 
       yield* sql`delete from tessera_work`;
+    },
+  );
+}
+
+/** Damage the record of an attempt in the same write that saves its cancellation. */
+function spoiledCancellation() {
+  return Effect.gen(
+    /** Install a database trigger, because no read follows this write before the stop begins. */
+    function* installTrigger() {
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`create function spoil_record() returns trigger language plpgsql as $$
+        begin new.native='{"session":1}'::jsonb; return new; end $$`;
+
+      yield* sql`create trigger spoil_record before update on tessera_work
+        for each row when (new.cancelled) execute function spoil_record()`;
     },
   );
 }
@@ -1546,6 +1565,8 @@ function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => vo
 
           const answering = call();
 
+          // The first write queues before the second holder, which would otherwise get the lock
+          // ahead of it.
           yield* queuedWriters(1);
 
           yield* Deferred.succeed(queueAgain, undefined);
@@ -1936,6 +1957,29 @@ function dropInterrupts(send: typeof fetch) {
   };
 
   return transport;
+}
+
+/** Send every request and remember each session that is asked to be interrupted. */
+function recordInterrupts(send: typeof fetch) {
+  const sessions: string[] = [];
+
+  /** Take the session from the path of an interrupt. */
+  async function sendAndRecord(...args: Parameters<typeof fetch>) {
+    const { pathname } = new URL(new Request(...args).url);
+
+    const [, session] = pathname.match(/\/session\/([^/]+)\/interrupt$/u) ?? [];
+
+    if (session !== undefined) {
+      sessions.push(session);
+    }
+
+    return send(...args);
+  }
+
+  return {
+    send: sendAndRecord,
+    sessions,
+  };
 }
 
 /** Keep every option of an adapter except the limits for children. */
@@ -3234,6 +3278,44 @@ postgresSuite(
     );
 
     test(
+      "keep a completed command when another client cancels after its end was saved",
+      /** The old read shows a running command, whose end is saved in the meantime. */
+      async function refuseCancellationAfterCommand() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Let the command end and be saved while the second client holds its old read. */
+          async function playLateCommandCancellation(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            /** End the command and let the first client save every end. */
+            function releaseAndSave() {
+              releaseCommands(scene);
+
+              return completedState(scene, session);
+            }
+
+            const {
+              second,
+              seen: completed,
+              answer,
+            } = await cancelWithStaleRead(scene, session, releaseAndSave);
+
+            expectReported(answer, "UnknownOutcome");
+
+            expectReported(await scene.run(observation(session)), completed);
+
+            expectReported(await scene.runWith(second, observation(session)), completed);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
       "confirm no late cancellation although its request stopped later work",
       /** The saved ends decide, because the accepted request reached other work. */
       async function refuseLateConfirmation() {
@@ -3306,7 +3388,8 @@ postgresSuite(
               promptAndInterrupt,
             );
 
-            expectNoProvenEnd(answer);
+            // The history of the session holds a second prompt now, which proves nothing.
+            expectReported(answer, "UnknownOutcome");
           },
         );
       },
@@ -3339,7 +3422,123 @@ postgresSuite(
 
             const { answer } = await actOnStaleRead(scene, stateAnswer(session), promptChild);
 
-            expectNoProvenEnd(answer);
+            expectReported(answer, "unknown");
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report no completion when another client adds a working session during an observation",
+      /** The tree was read before the session existed, and the activity before it worked. */
+      async function missNewSession() {
+        const laterReply = heldReply();
+
+        await withScene(
+          {
+            parent: [],
+            stray: [laterReply],
+          },
+          /** Save the end, then start a session below the attempt while a second client reads. */
+          async function playNewSession(scene) {
+            const session = await startWork(scene);
+
+            await completedState(scene, session);
+
+            /** Let another client create a session below the attempt and keep it at work. */
+            async function startSession() {
+              await startStray(scene, session);
+
+              await requested(laterReply);
+            }
+
+            const { answer } = await actOnStaleRead(scene, stateAnswer(session), startSession);
+
+            expectReported(answer, "unknown");
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "stop the work although its record cannot be read after the cancellation was saved",
+      /** OpenCode still places the work, so the stop goes on without the recorded sessions. */
+      async function stopWithoutRecord() {
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+          },
+          /** Cancel while the database damages the record. */
+          async function playSpoiledRecord(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            await database().runPromise(spoiledCancellation());
+
+            expectReported(await scene.run(stopAnswer(session)), "requested");
+
+            expectReported(scene.access.count("cancel job"), 1);
+
+            // The damage is real: nothing can read the record any more.
+            expectReported(await scene.run(nameOutcome(observation(session))), "UnknownOutcome");
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "interrupt a recorded child although every list of children is lost",
+      /** The saved record places the child, which the cancelling client cannot find itself. */
+      async function stopRecordedChild() {
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+          },
+          /** Record the working child, then cancel through a client that lists no children. */
+          async function playRecordedChild(scene) {
+            const session = await startWork(scene);
+
+            await requested(childReply);
+
+            await rested(scene, session);
+
+            // This observation saves the child that the attempt started.
+            expectReported(await scene.run(observation(session)), {
+              state: "running",
+            });
+
+            const child = await onlyChild(scene, session);
+
+            const recorder = recordInterrupts(replaceReply(fetch, "list children", {}));
+
+            const answer = await scene.runWith(
+              scene.access.connect(recorder.send),
+              stopAnswer(session),
+            );
+
+            expectReported(
+              {
+                answer,
+                below: [...new Set(targetsBelow(session, recorder.sessions))],
+              },
+              {
+                answer: "UnknownOutcome",
+                below: [child],
+              },
+            );
+
+            await rested(scene, child);
           },
         );
       },

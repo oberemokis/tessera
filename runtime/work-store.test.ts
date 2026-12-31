@@ -937,13 +937,21 @@ postgresSuite(
 
         const openShown: SavedWork[] = [];
 
-        const answers = await withStore(
-          /** Judge the finished attempt as unfinished and the open one as finished. */
-          function cancelAgainstSavedEnds(store) {
+        await withStore(
+          /** Save every end of the first attempt and one open unit of the second. */
+          function saveBothAttempts(store) {
             return Effect.all([
               enrollAndEndTurn(store),
               store.record(target, succeededReport),
               store.enroll(secondTarget, sibling, 4),
+            ]);
+          },
+        );
+
+        const cancellations = await withStore(
+          /** Judge the finished attempt as unfinished and the open one as finished. */
+          function cancelAgainstSavedEnds(store) {
+            return Effect.all([
               store.cancel(target, keptRight(judgeAs(false, finishedShown))),
               store.cancel(secondTarget, keptRight(judgeAs(true, openShown))),
             ]);
@@ -954,7 +962,7 @@ postgresSuite(
 
         expectFacts(
           {
-            cancellations: answers.slice(3),
+            cancellations,
             finished: entryOf(saved, target)?.record.cancelled,
             open: entryOf(saved, secondTarget)?.record.cancelled,
             finishedShown,

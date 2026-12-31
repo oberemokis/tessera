@@ -810,7 +810,10 @@ type ObservedWork = {
   /** Supply the messages behind this history. */
   readonly messages: readonly unknown[];
 
-  /** Read the history of the session once more. */
+  /**
+   * Read the history of the session again, filtered as `history` was, because their last entries
+   * are compared.
+   */
   readonly latestHistory: Effect.Effect<WorkHistory, RuntimeFailure>;
 
   /** Hold the outcome that the service reports for the whole session. */
@@ -911,16 +914,36 @@ const emptyHistory: WorkHistory = {
   results: [],
 };
 
-/** Read the history of a session without a start, which can also lack its first prompt. */
-const readStray = Effect.fn(function* (reader: WorkReader, session: string) {
+/** Check the messages of a session and return the history that they prove. */
+type HistoryCheck = (messages: readonly unknown[]) => Effect.Effect<WorkHistory, RuntimeFailure>;
+
+/**
+ * Read the history of a session that can lack its first prompt. A session without any entry has an
+ * empty history, and the given check decides about every other one.
+ */
+const readCheckedHistory = Effect.fn(function* (
+  reader: WorkReader,
+  session: string,
+  check: HistoryCheck,
+) {
   const messages = yield* reader.history(session);
 
   if (messages.length === 0) {
     return emptyHistory;
   }
 
-  return yield* proveHistory(reader, session, messages);
+  return yield* check(messages);
 });
+
+/** Read the history of a session without a start, together with the results in its inbox. */
+function readStray(reader: WorkReader, session: string) {
+  /** Check the messages and add the results that wait in the inbox of this session. */
+  function proveMessages(messages: readonly unknown[]) {
+    return proveHistory(reader, session, messages);
+  }
+
+  return readCheckedHistory(reader, session, proveMessages);
+}
 
 /** Name each child of a session once, in the order of the first starts. */
 function childSessions({ started }: WorkHistory): ReadonlySet<string> {
@@ -1145,6 +1168,29 @@ export const hasSavedEnd = Effect.fn(function* (store: WorkStore, target: Target
   return saved !== undefined && provesEnd(saved);
 });
 
+/** Tell whether a saved unit names its session. */
+function isNamed(session: string | undefined): session is string {
+  return session !== undefined;
+}
+
+/** List the prompted session and its children in the order of their first saved units. */
+function namedSessions(saved: SavedWork): readonly string[] {
+  return [...ownSessions(saved)].filter(isNamed);
+}
+
+/**
+ * Name the sessions that an attempt has recorded as its own. This reads nothing from OpenCode.
+ * @param store Holds the saved work.
+ * @param target Identifies the attempt.
+ * @returns The prompted session and each child with a saved unit, each one once and in the order of
+ * the units. The list is empty if nothing is saved.
+ */
+export const recordedSessions = Effect.fn(function* (store: WorkStore, target: Target) {
+  const saved = yield* readAttempt(store, target);
+
+  return saved === undefined ? [] : namedSessions(saved);
+});
+
 /** Fail with an unknown outcome once the cancellation of an attempt is saved. */
 export const requireUncancelled = Effect.fn(function* (store: WorkStore, target: Target) {
   const saved = yield* readAttempt(store, target);
@@ -1263,16 +1309,9 @@ function isUnended(first: WorkHistory, latest: WorkHistory) {
  * Read the history of a session below the prompted one once more. Only its entries and its rounds
  * are compared, and no inbox changes them, so this reads none.
  */
-const rereadHistory = Effect.fn(function* (reader: WorkReader, session: string) {
-  const messages = yield* reader.history(session);
-
-  // A session without a start can still lack its first prompt.
-  if (messages.length === 0) {
-    return emptyHistory;
-  }
-
-  return yield* checkMessages(messages);
-});
+function rereadHistory(reader: WorkReader, session: string) {
+  return readCheckedHistory(reader, session, checkMessages);
+}
 
 /** List every session below the prompted one with its first history, those with a start first. */
 function firstReadsBelow({ session, histories, strays }: WorkSnapshot) {
@@ -1323,7 +1362,42 @@ function openWork(work: ObservedWork, snapshot: WorkSnapshot) {
   return listedJob(snapshot) ?? workingSession(snapshot) ?? unconfirmedSession(work);
 }
 
-/** Name what keeps an attempt from advancing. The second reads happen only if nothing else does. */
+/** Name the first session, in the order of the latest read, that the first read did not place. */
+function findNewSession({ below }: WorkSnapshot, latest: ReadonlyMap<string, string>) {
+  /** Tell whether only the latest read names a session. */
+  function isNew(session: string) {
+    return !below.has(session);
+  }
+
+  return [...latest.keys()].find(isNew);
+}
+
+/**
+ * Read the sessions below the prompted one once more, and then every history. Name the first new
+ * session, or else the first unended one. A new session ends the reads.
+ */
+const findLaterWork = Effect.fn(function* (
+  reader: WorkReader,
+  work: ObservedWork,
+  snapshot: WorkSnapshot,
+) {
+  const latest = yield* reader.descendants(work.session);
+
+  const newSession = findNewSession(snapshot, latest);
+
+  // This observation has read nothing of a new session, so only the next one can account for it.
+  if (newSession !== undefined) {
+    return newSession;
+  }
+
+  return yield* unendedSession(reader, work, snapshot);
+});
+
+/**
+ * Name what keeps an attempt from advancing. The second reads, first of the sessions below and then
+ * of the histories, happen only if nothing else does. A lost one leaves the outcome unknown, and a
+ * denial stays one.
+ */
 const findOpenWork = Effect.fn(function* (
   reader: WorkReader,
   work: ObservedWork,
@@ -1335,7 +1409,7 @@ const findOpenWork = Effect.fn(function* (
     return known;
   }
 
-  return yield* unendedSession(reader, work, snapshot).pipe(Effect.mapError(incompleteRead));
+  return yield* findLaterWork(reader, work, snapshot).pipe(Effect.mapError(incompleteRead));
 });
 
 /** Block an attempt until the end of this work is confirmed. */

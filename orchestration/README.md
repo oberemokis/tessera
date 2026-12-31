@@ -118,18 +118,18 @@ Reconcile the original operation before continuing with the latest ticket.
 A newly requested interrupt is also sent while the state of the agent is
 unknown, or cannot be read but the service still names its session. If the read
 of the work fails, the lookup of the session also needs the grant `loadSession`.
-Without it the interrupt is refused and nothing is sent. If the service cannot
-be reached while the state is read, the interrupt stays pending and a later step
-can send it. Once the state shows the agent running or unknown, the step saves
-the interrupt as under way before it sends it. No later step sends it again,
-also if the runtime refuses it. An agent that was read as ended gets none. A new
-`cancel` asks for another interrupt.
+Without it the interrupt is refused and nothing is sent. If the lookup fails
+too, or names no session or another one, the interrupt stays pending and a later
+step can send it. Once the state shows the agent running or unknown, the step
+saves the interrupt as under way before it sends it. No later step sends it
+again, also if the runtime refuses it. An agent that was read as ended gets
+none. A new `cancel` asks for another interrupt.
 The deadline bounds admission and result acceptance, not remote termination.
 
 A restricted stage whose service or settings no longer pass their check refuses
 the read with `Denied`. The interrupt stays pending until the check passes
-again. Stop such a stage with `requestCancellation` of the runtime, which needs
-no proof of the settings but the approved process.
+again. Stop such a stage with `requestCancellation` of the runtime. It needs no
+proof of the settings. It still needs the approved process.
 
 ## Private run settings
 
