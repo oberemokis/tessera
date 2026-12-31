@@ -423,6 +423,55 @@ postgresSuite(
 
     test.each([
       {
+        form: "an empty",
+        session: "",
+      },
+      {
+        form: "a blank",
+        session: " ",
+      },
+    ])(
+      "save no unit with $form native identity",
+      /** Nothing could find such work again after a restart. */
+      async function refuseBlankIdentity({ session }) {
+        await prepare();
+
+        const answer = await withStore(
+          /** Enroll the child without a usable session. */
+          function enrollWithoutSession(store) {
+            return answerOf(
+              store.enroll(
+                target,
+                {
+                  ...child,
+                  native: {
+                    session,
+                  },
+                },
+                4,
+              ),
+            );
+          },
+        );
+
+        const saved = await readSaved();
+
+        expectFacts(
+          {
+            answer,
+            saved,
+          },
+          {
+            answer: "UnknownOutcome",
+            saved: [],
+          },
+        );
+      },
+      60000,
+    );
+
+    test.each([
+      {
         limit: 1,
         answers: ["enrolled", "refused"],
         units: 1,
