@@ -2561,5 +2561,54 @@
         }
       }
     }
+  },
+  "E-13": {
+    "01": {
+      "title": "Refuse a restricted stage whose adapter, instructions, approval, environment or service differ",
+      "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+      "context": "Checked on 2026-12-31 on macOS arm64 with Bun 1.5.0, OpenCode 2.5.1, PostgreSQL 18.7 in disposable containers, a synthetic model on a loopback address and synthetic local MCP servers. bun run check with PostgreSQL passed on the revision: 7979 cases passed, none failed and 79 were skipped, because they need Windows or installed or live external programs. The live case for Orca ran alone and passed. 142 rules of the product were broken one at a time, some on earlier revisions whose product code differs from this one in comments only, and a case failed for 140 of them; of the other two, one removes a signal without a visible difference, because the start ends at once anyway, and one matters only for a file system entry that changes between two looks at it. All credentials, instructions and checkouts are synthetic. The answer without a password, the other model variant, the failed write, the unknown message field and the foreign directory and metadata of a session were produced by rewriting replies of the real service. Seven independent reviews of the revision gave two approvals, for correctness and security, and five warnings, for the code quality with the documentation and for the sensitivity and the code quality of the tests. None blocks, and no confirmed finding of medium or higher severity concerns the behavior of the product. Two medium findings name missing test cases: a proxy exception that only contains the address of the service, and the order of the second look at the process and the judgement of the session. A third one, about a path in another letter case on macOS, was disproved with a probe under Bun 1.5.0 and Node 24.22.2. These low findings about the product stay open: a checkout link that changes during the start can put another directory into the record than the judged one; links at the cache and state directories are not judged; outside of Windows an absent PATH stays absent, and a system shell then also searches its working directory; neither the record nor the digest shows the value of PATH; a declined call without a name counts as harmless; a foreign prompt between two answers does not stop the next answer. By decision of the owner on 2026-12-31 all open findings go into one separate task. No production route uses a restricted stage yet. The variables that OpenCode 2.5.1 needs were observed on 2026-12-26 with a probe on macOS, Linux (ubuntu-24.04) and Windows (windows-2025). On 2026-12-31 a second probe on windows-2025 showed that an MCP server named without a path starts from the checkout before PATH, and that NoDefaultCurrentDirectoryInExePath, which the start function now sets, prevents it; the start function itself ran on macOS, and its environment for Linux and Windows was compared in unit cases. Limits: the process ID is what the service reports about itself; between its last answer and the next request another process could take the address. Another client can answer a waiting read first, and the adapter then stops its own answers and withholds the result, but cannot undo the read. A named variable counts as visible to the shell tool and to each MCP server. A session with reads that an earlier version answered never completes. Two approved root instructions of which one contains the other are always refused. A short window remains between the last read of the history and an answer. Tessera never empties the temporary directory of a service. An MCP server can outlive a killed service, and another process of the same user can find the service password. Not observed: a corporate proxy, and the start function on a real Windows or Linux machine.",
+      "criteria": {
+        "E-13:AC-01": {
+          "result": "pass",
+          "observations": "A stage was offered adapters built for another restriction: with one more optional control, for another stage and without a named restriction. Each offer was refused during negotiation, and the difference names the stage or the control without a path or a digest. The comparison also names one control less. The adapter with the same restriction was admitted, and the result names the gate activation."
+        },
+        "E-13:AC-02": {
+          "result": "pass",
+          "observations": "A dedicated OpenCode 2.5.1 did not load the approved root instructions. A submission without their text and one with two copies were refused with a blocker for the instructions, and no prompt was sent. With exactly one copy in the payload the prompt was sent once. The packet sends a required part once, or charges it without sending it when the host loads it, and its manifest lists each part on that side only."
+        },
+        "E-13:AC-03": {
+          "result": "pass",
+          "observations": "A read approval was built through the one constructor, which binds the operation, the digest of the input and the expiry. Another operation, another input and an expired approval permitted nothing and did not consume the approval. The exact read was permitted. The adapter has no default any more, so a caller passes the constant that says that no approval is needed."
+        },
+        "E-13:AC-04": {
+          "result": "pass",
+          "observations": "A dedicated service was started through one function with an environment that held synthetic credentials of other tools. The approved MCP server of the real service, which inherits its environment, did not have them, nor did a synthetic program that the same function started; the variable that the route names arrived. The function uses a working directory outside of the checkout, cache, state and temporary directories below its own data directory, and a record with the process, the real checkout, the settings directory, the home, the digest of the compiled settings and the variable names. The service of one checkout was refused for another one, and also after its checkout was gone. Settings that changed during the start gave an unknown outcome and no record, and settings, data or home inside the checkout, the home of the current user, a command or working directory that a link leads into the checkout, a named variable without a value and a PATH without a safe entry were refused before the start. A missing, damaged, linked or foreign record was refused, a foreign one also with the four startup controls optional, and so was an address that is no loopback IP literal, localhost included. The exact environments for macOS, Linux and Windows were compared in unit cases, while the function itself ran on macOS only, and a named variable changes the digest of the route."
+        },
+        "E-13:AC-05": {
+          "result": "pass",
+          "observations": "A simulated answer without a password was refused before any request that opens a project. When an account appeared in the data directory during that anonymous request, the stage was refused; when the access ended during it, the caller learned no gap. The same installation with its password was admitted. Two starts got two different passwords, and a password of the parent process was not passed on."
+        },
+        "E-13:AC-06": {
+          "result": "pass",
+          "observations": "Another client permitted a call of an approved tool with an effect, and in another case a read of an environment file, while the session ran. The write completed, and the history that the adapter read showed it as failed. The adapter answered no further read, and the session did not complete. The history was read again before each answer, so a call that was permitted during the judgement or behind an earlier answer also stopped the next one. A part of a reply with an unknown type counts as forbidden in the decision. After a failed read the next read was answered. Failed calls of tools that were not offered and refusals in the recognized form count as harmless in the decision; OpenCode itself ends the session at a refusal."
+        },
+        "E-13:AC-07": {
+          "result": "pass",
+          "observations": "A session reported with another model variant than the route approves was refused, and one with the approved variant was admitted. Context parts of an unknown kind or source, a part without a source and an instruction message with an unknown field were reported as unprovable, while each listed harmless part passed. Approved skills without an offered skill tool were reported as missing. With all four startup controls optional, one changed byte of the compiled settings refused the stage, and so did another process than the named one. The caller received the gaps of every passed gate in their order, and a gap without a receiver ended the call with an unknown outcome."
+        },
+        "E-13:AC-08": {
+          "result": "pass",
+          "observations": "A cancel for a session of another operation, directory or metadata sent no request that opens a project and no interruption. The names production.env and .env-prod, also in other letter cases, and .envrc count as protected, and environment.ts does not; the decision about a read uses the same rule for each part of its path. Reads of .env, .env.local and .envrc were refused. A checkout directory below the root of its repository was refused before the project opened, and so was one whose .git directory is no repository. A checkout whose Git settings name another working tree ended with an unknown outcome and no session once OpenCode had reported the directory of the project. The root with a repository or a .git file was admitted."
+        },
+        "E-13:AC-09": {
+          "result": "pass",
+          "observations": "A second client answered a waiting read with once, first while the access rule of Tessera refused the read and then while it permitted it. The session did not complete in either case, also when a newly built adapter judged it, and it stayed unknown after a restart when the database held no answer of Tessera. The same read answered by Tessera completed, also after a restart with a new database connection and also when the access ended after the answer."
+        },
+        "E-13:AC-10": {
+          "result": "pass",
+          "observations": "A prompt of another client was added to a running session, and in another case a nested AGENTS.md changed between the check and the read. Each cancel sent an interruption, decided from the saved session and its activity. A cancel for the session of another operation sent none. A settings file with only providers and one with only compaction were named as conflicts with their place."
+        }
+      }
+    }
   }
 }

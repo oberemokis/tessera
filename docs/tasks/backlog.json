@@ -11077,22 +11077,43 @@
       "goal": "Make a restricted stage fail closed when its adapter, instructions, approval, environment or service differ from what the stage and its approval name, and when a call or an instruction part has an unknown form.",
       "rationale": "Restricted routes exist only in tests today. Closing these gaps before the first production route avoids a change of stored approvals later.",
       "outputs": [
-        "runtime/negotiation.ts",
-        "runtime/restrictions.ts",
-        "runtime/restrictions.test.ts",
-        "runtime/opencode.ts",
-        "runtime/opencode-settings.ts",
-        "runtime/opencode-settings.test.ts",
-        "runtime/opencode-restrictions.ts",
-        "runtime/opencode-restrictions.test.ts",
-        "runtime/opencode-restricted.test.ts",
-        "runtime/runtime.test.ts",
-        "runtime/research.ts",
-        "runtime/research.test.ts",
-        "memory/packet.ts",
+        "docs/reports.json#/E-13",
+        "harness.test.ts",
+        "local-orca.test.ts",
         "memory/packet.test.ts",
+        "memory/packet.ts",
         "runtime/README.md",
-        "docs/reports.json#/E-13"
+        "runtime/checkout-separation.test.ts",
+        "runtime/checkout-separation.ts",
+        "runtime/controlled-fixture.ts",
+        "runtime/history.ts",
+        "runtime/local-transport.ts",
+        "runtime/negotiation.ts",
+        "runtime/opencode-answers.ts",
+        "runtime/opencode-authentication.test.ts",
+        "runtime/opencode-authentication.ts",
+        "runtime/opencode-dedicated.test.ts",
+        "runtime/opencode-dedicated.ts",
+        "runtime/opencode-instructions.test.ts",
+        "runtime/opencode-instructions.ts",
+        "runtime/opencode-restricted-cancel.ts",
+        "runtime/opencode-restricted-session.ts",
+        "runtime/opencode-restricted.test.ts",
+        "runtime/opencode-restrictions.test.ts",
+        "runtime/opencode-restrictions.ts",
+        "runtime/opencode-settings.test.ts",
+        "runtime/opencode-settings.ts",
+        "runtime/opencode.ts",
+        "runtime/operations.ts",
+        "runtime/research.test.ts",
+        "runtime/research.ts",
+        "runtime/restricted-fixture.ts",
+        "runtime/restrictions.test.ts",
+        "runtime/restrictions.ts",
+        "runtime/route-fixture.ts",
+        "runtime/runtime.test.ts",
+        "runtime/runtime.ts",
+        "runtime/transport-fixture.ts"
       ],
       "acceptance": [
         "Offer a runtime whose adapter was built for another restriction than the stage names, for example with one more optional control. Refuse it during negotiation and name the difference without a path or a digest. An adapter with the same restriction is admitted, and its result names the gate that was judged.",
@@ -11219,7 +11240,80 @@
       ],
       "review_focus": "Look for a difference between the approved stage and the running service that no gate reports, and for a credential that reaches a process without being named.",
       "verification_refs": ["docs/specs/security.json#/verification/5"],
-      "evidence": [],
+      "evidence": [
+        {
+          "acceptance_id": "E-13:AC-01",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Offer a restricted stage an adapter with another optional control, another stage and no restriction, then one with the same restriction; compare the refused and the admitted result.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-02",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Submit to a dedicated service with no copy, two copies and one copy of the approved root instructions, count the prompts, and compare the payload and the manifest of the packet.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-03",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Ask one read approval for its own operation and input, for another operation, another input and after its expiry, and count how often it was consumed.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-04",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Start a dedicated service with synthetic credentials of other tools, read the environment of its approved MCP server and of a synthetic program, then damage the record and use other addresses; compare the environments for macOS, Linux and Windows.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-05",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Simulate an answer without a password and look at its requests, then start it twice with a password and compare both passwords.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-06",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Let another client permit a call with an effect and a read of an environment file while the stage runs, and observe the next waiting read; repeat it with a failed read, and judge calls of tools that were not offered and refusals in the history.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-07",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Give the session another variant, unknown context parts, unknown message fields and no skill tool, change one byte of the settings with every startup control optional, and record the gaps that the caller receives.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-08",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Cancel with targets that do not belong to the session, read protected and ordinary names in several letter cases, and use a checkout below the root of its repository.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-09",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Let a second client and then Tessera answer the same read, with the access rule refusing and permitting it, judge it with a newly built adapter, and restart with and without the saved answer.",
+          "artifact": "docs/reports.json#/E-13/01"
+        },
+        {
+          "acceptance_id": "E-13:AC-10",
+          "revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
+          "result": "pass",
+          "check": "Add a foreign prompt to a running session, change its nested instructions, then cancel and look for the interruption; diagnose settings files with only providers and only compaction.",
+          "artifact": "docs/reports.json#/E-13/01"
+        }
+      ],
+      "completion_report": "docs/reports.json#/E-13/01",
+      "verified_revision": "8272f61d84d14c8db28c67c7582d17bcbc6ffd09",
       "scope": "proposal",
       "area": "E"
     },
