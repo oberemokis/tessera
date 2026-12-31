@@ -358,6 +358,7 @@ it.each<[string, string]>([
   ["a push with an upstream", "git push -u origin main"],
   ["a unique sort", "sort -u names.txt"],
   ["a word that begins like a GitLab token", "glossary-of-the-whole-project"],
+  ["a word that begins like a registration token", "the prefix GR1348941-short is no token"],
 ])(
   "keep %s",
   /** Ordinary text stays exactly the same. */

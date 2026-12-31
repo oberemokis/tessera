@@ -1224,6 +1224,19 @@ function logsAsked({ arrivals }: World) {
   return logIds.map(logRead).filter(hasArrived).toSorted();
 }
 
+/** List the reads of logs in the order of their first arrival. */
+function logsInOrder({ arrivals }: World) {
+  const logResources = new Set(logIds.map(logRead));
+
+  /** Detect the read of a log. */
+  function isLogRead(resource: string) {
+    return logResources.has(resource);
+  }
+
+  // A map keeps its keys in the order in which they were added.
+  return [...arrivals.keys()].filter(isLogRead);
+}
+
 /** Require the job of the first pipeline that started for the merge request. */
 const requiredJob: RequiredCheck = {
   kind: "job",
@@ -5224,6 +5237,194 @@ it.effect(
   "asks the logs of an older pipeline before those of replaced attempts",
   onWorld(quotesReplacedAttemptsLast),
 );
+
+/** Give a pipeline exactly one job, which failed. */
+function failOnce(world: World, holder: WirePipeline, id: number) {
+  world.jobs.set(holder.id, [failedJob(holder, id, "unit")]);
+}
+
+/** Describe failed jobs across pipelines and the order of their logs. */
+type LogOrder = {
+  /** Title of the test. */
+  readonly title: string;
+  /** Put the pipelines and their failed jobs into the world. */
+  readonly arrange: (world: World) => void;
+  /** Failed jobs in the order in which their logs are read. */
+  readonly expected: readonly number[];
+};
+
+/** List two pipelines of one source and an older one of another source. */
+function arrangeTwoSources(world: World) {
+  const older = pipeline(world.origin, 1000);
+
+  const pushed = pipeline(world.origin, 999, {
+    source: "push",
+  });
+
+  failOnce(world, firstListed(world), 5023);
+
+  failOnce(world, older, 5022);
+
+  failOnce(world, pushed, 5021);
+
+  world.listed = [...world.listed, older, pushed];
+}
+
+/** List two pipelines of one project and an older one of the source project. */
+function arrangeTwoProjects(world: World) {
+  const older = pipeline(world.origin, 1000);
+
+  const forked = pipeline(world.origin, 999, {
+    project_id: 202,
+  });
+
+  // Only the target and the source project may be asked.
+  world.sourceProjectId = 202;
+
+  failOnce(world, firstListed(world), 5023);
+
+  failOnce(world, older, 5022);
+
+  failOnce(world, forked, 5021);
+
+  world.listed = [...world.listed, older, forked];
+}
+
+/** Let the child of the newest pipeline start a grandchild, and list an older pipeline. */
+function arrangeGrandchild(world: World) {
+  const older = pipeline(world.origin, 1000);
+
+  const child = firstStarted(world);
+
+  const grandchild = childPipeline(world.origin, 1003);
+
+  failOnce(world, firstListed(world), 5023);
+
+  failOnce(world, older, 5022);
+
+  failOnce(world, child, 5024);
+
+  failOnce(world, grandchild, 5025);
+
+  world.listed = [...world.listed, older];
+
+  world.started = [child, grandchild];
+
+  world.triggers.set(child.id, [trigger(child, 5011, grandchild)]);
+}
+
+/** Start a second child by a later attempt of the trigger job of the first one. */
+function arrangeReplacedTrigger(world: World) {
+  const parent = firstListed(world);
+
+  const older = firstStarted(world);
+
+  const newer = childPipeline(world.origin, 1003);
+
+  failOnce(world, parent, 5023);
+
+  failOnce(world, older, 5024);
+
+  failOnce(world, newer, 5025);
+
+  world.started = [older, newer];
+
+  world.triggers.set(parent.id, [trigger(parent, 5003, older), trigger(parent, 5011, newer)]);
+}
+
+/** Move the child below an older pipeline of the head. */
+function arrangeChildOfOlder(world: World) {
+  const parent = firstListed(world);
+
+  const older = pipeline(world.origin, 1000);
+
+  const child = firstStarted(world);
+
+  failOnce(world, parent, 5023);
+
+  failOnce(world, older, 5022);
+
+  failOnce(world, child, 5024);
+
+  world.listed = [...world.listed, older];
+
+  world.triggers.set(parent.id, []);
+
+  world.triggers.set(older.id, [trigger(older, 5003, child)]);
+}
+
+/** Give the newest pipeline more jobs than are read, so that its marks stay open. */
+function arrangeOpenMark(world: World) {
+  const parent = firstListed(world);
+
+  const older = pipeline(world.origin, 1000);
+
+  // The failed job comes first, so the cut list still holds it.
+  world.jobs.set(parent.id, [failedJob(parent, 5023, "unit"), ...manyJobs(parent, 500)]);
+
+  failOnce(world, older, 5022);
+
+  world.listed = [...world.listed, older];
+}
+
+/** List the parts of the rule that reads the logs of current pipelines first. */
+const logOrders: readonly LogOrder[] = [
+  {
+    title: "reads the newest pipeline of each source before an older one",
+    arrange: arrangeTwoSources,
+    expected: [5023, 5021, 5022],
+  },
+  {
+    title: "reads the newest pipeline of each project before an older one",
+    arrange: arrangeTwoProjects,
+    expected: [5023, 5021, 5022],
+  },
+  {
+    title: "reads a grandchild of the current pipeline before an older one",
+    arrange: arrangeGrandchild,
+    expected: [5023, 5024, 5025, 5022],
+  },
+  {
+    title: "reads the child of a replaced trigger job after the newer child",
+    arrange: arrangeReplacedTrigger,
+    expected: [5023, 5025, 5024],
+  },
+  {
+    title: "reads the child of an older pipeline after that pipeline",
+    arrange: arrangeChildOfOlder,
+    expected: [5023, 5022, 5024],
+  },
+  {
+    title: "reads an attempt with an open mark before an older pipeline",
+    arrange: arrangeOpenMark,
+    expected: [5023, 5022],
+  },
+];
+
+/** Require the logs of exactly these jobs, read in this order. */
+function expectLogOrder(reads: readonly string[], expected: readonly number[]) {
+  const expectedReads = expected.map(logRead);
+
+  expect(reads).toEqual(expectedReads);
+}
+
+/** Build the scenario of one order of logs. */
+function readsLogsInOrder({ arrange, expected }: LogOrder) {
+  /** Collect and compare the order of the reads. */
+  return Effect.fn(function* orderedLogs(setting: Setting) {
+    const { world } = setting;
+
+    arrange(world);
+
+    yield* collect(setting);
+
+    expectLogOrder(logsInOrder(world), expected);
+  });
+}
+
+for (const row of logOrders) {
+  it.effect(row.title, onWorld(readsLogsInOrder(row)));
+}
 
 /** Require the reads of the five jobs that count and the quote of the first child job. */
 function expectChildLogs(record: ChangeInspection, reads: readonly string[]) {
