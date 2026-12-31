@@ -3644,7 +3644,9 @@ postgresSuite(
         hasEnded: provesEnd,
       });
 
-      await database().runPromise(saving);
+      const saved = await database().runPromise(saving);
+
+      expectValue(saved, "cancelled");
     }
 
     /** Leave the attempt as it is. */

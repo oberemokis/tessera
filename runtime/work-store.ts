@@ -3,6 +3,7 @@ import { Data, Effect, Result, Schema as S } from "effect";
 import type { SqlClient, Statement } from "effect/sql";
 import type { SqlError } from "effect/sql/SqlError";
 import type { ExecutionKey } from "./adapters.ts";
+import { identifier } from "./identifier.ts";
 import { ensureCommitted, uncertain, unknownOperationOutcome } from "./operations.ts";
 import { type RuntimeFailure, Target } from "./runtime.ts";
 import { mergeObservation, WorkObservation, type WorkRecord, WorkUnit } from "./work.ts";
@@ -119,7 +120,7 @@ const Enrollment = S.Struct({
   unit: WorkUnit,
 
   /** Supply the identities at the host. A blank one could not find the work again. */
-  native: S.Record(S.String, S.String.check(S.isPattern(/\S/u))),
+  native: S.Record(S.String, identifier),
 });
 
 /** Receive an enrollment whose fields are checked. */

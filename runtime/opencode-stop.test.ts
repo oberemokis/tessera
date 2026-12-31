@@ -19,6 +19,12 @@ type Change = {
 
   /** Replace the sessions below the prompted one. An absent key keeps them. */
   readonly below?: ReadonlyMap<string, string>;
+
+  /** Replace whether some session below has no place. An absent key keeps it. */
+  readonly unplaced?: boolean;
+
+  /** Replace whether the job list leaves an unreadable entry out. An absent key keeps it. */
+  readonly unreadable?: boolean;
 };
 
 /** One request that fails. */
@@ -48,7 +54,10 @@ type Script = {
   readonly below?: ReadonlyMap<string, string>;
 
   /** Say that some session below has no place. An absent key means that each one has a place. */
-  readonly unplaced?: true;
+  readonly unplaced?: boolean;
+
+  /** Say that the job list leaves out an entry that cannot be read. An absent key means none. */
+  readonly unreadable?: boolean;
 
   /** List the changes. Equal requests take them in their order. */
   readonly changes?: readonly Change[];
@@ -65,7 +74,8 @@ function controlledService({
   jobs: first,
   active: busy,
   below: places = new Map<string, string>(),
-  unplaced,
+  unplaced: someUnplaced = false,
+  unreadable: someUnreadable = false,
   changes = [],
   idle = [],
   faults = [],
@@ -75,6 +85,10 @@ function controlledService({
   let active = busy;
 
   let below = places;
+
+  let unplaced = someUnplaced;
+
+  let unreadable = someUnreadable;
 
   const pending = [...changes];
 
@@ -105,6 +119,10 @@ function controlledService({
     active = change.active ?? active;
 
     below = change.below ?? below;
+
+    unplaced = change.unplaced ?? unplaced;
+
+    unreadable = change.unreadable ?? unreadable;
   }
 
   /** Count the equal requests so far. */
@@ -152,9 +170,12 @@ function controlledService({
     );
   }
 
-  /** Return the running jobs. */
+  /** Return the readable jobs and tell whether the list names every running one. */
   function currentJobs() {
-    return jobs;
+    return {
+      jobs,
+      complete: !unreadable,
+    };
   }
 
   /** Return the active sessions. */
@@ -166,7 +187,7 @@ function controlledService({
   function currentPlaces() {
     return {
       sessions: below,
-      complete: unplaced === undefined,
+      complete: !unplaced,
     };
   }
 
@@ -1317,6 +1338,75 @@ it.effect(
   ),
 );
 
+/** The parent and its child each run a command, and the job list leaves one more entry out. */
+const unreadableJobs: Script = {
+  ...workingChild,
+  jobs: [commandJob("sh_a"), commandJob("sh_b", "ses_a")],
+  unreadable: true,
+};
+
+it.effect.each<AnswerRow>([
+  {
+    situation: "stays incomplete never confirms the stop",
+    script: unreadableJobs,
+    answer: "UnknownOutcome",
+    calls: [...bothCommands, ...parentOnly, ...parentOnly, ...parentOnly, ...parentOnly],
+  },
+  {
+    situation: "becomes complete lets a later pass confirm the stop",
+    script: {
+      ...unreadableJobs,
+      changes: [
+        silenceAfterParent,
+        {
+          after: "interrupt ses_parent",
+          unreadable: false,
+        },
+      ],
+    },
+    answer: "requested",
+    calls: [...bothCommands, ...parentOnly, ...reads],
+  },
+])(
+  "cancel the readable jobs, and a job list that $situation",
+  Effect.fn(
+    /** Everything rests after the first pass, so only the unread entry can hold the stop back. */
+    function* holdAtUnreadableJob({ script, answer, calls }: AnswerRow) {
+      const observed = yield* stopScripted(script);
+
+      expectStop(observed, {
+        answer,
+        calls,
+      });
+    },
+  ),
+);
+
+it.effect(
+  "confirm the stop once a later walk places every session",
+  Effect.fn(
+    /** Only the walk of the first pass leaves a session without a place. */
+    function* forgetEarlierIncompleteWalk() {
+      const observed = yield* stopScripted({
+        ...workingChild,
+        unplaced: true,
+        changes: [
+          {
+            after: "interrupt ses_a",
+            unplaced: false,
+          },
+          silenceAfterParent,
+        ],
+      });
+
+      expectStop(observed, {
+        answer: "requested",
+        calls: [...reads, "interrupt ses_a", "interrupt ses_parent", ...reads],
+      });
+    },
+  ),
+);
+
 /** Stop the work of a scripted service with another way to place the sessions below. */
 function stopWithPlaced(
   service: ReturnType<typeof controlledService>,
@@ -1594,6 +1684,19 @@ function interruptOf(session: string) {
   return `interrupt ${session}`;
 }
 
+/** Count the interrupts that each session got, in the given order. */
+function interruptCounts(
+  service: ReturnType<typeof controlledService>,
+  sessions: readonly string[],
+): readonly number[] {
+  return sessions.map(interruptOf).map(service.countOf);
+}
+
+/** Give every request to stop the same time. */
+function everyRequestTakes(time: number): TimeOf {
+  return timeFor([], 0, time);
+}
+
 /** Write the request that cancels a job. */
 function cancelOf(job: string) {
   return `cancel ${job}`;
@@ -1690,7 +1793,7 @@ it.effect.each<HeldRow>([
 
       const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
 
-      const interrupts = [...sessions, "ses_parent"].map(interruptOf).map(service.countOf);
+      const interrupts = interruptCounts(service, [...sessions, "ses_parent"]);
 
       expectStop(
         {
@@ -1720,26 +1823,26 @@ it.effect(
           below: childrenOfParent(...sessions),
           changes: [silenceAfterParent],
         },
-        timeFor([], 0, 500),
+        everyRequestTakes(500),
       );
 
       const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
 
-      const interrupts = [...sessions, "ses_parent"].map(interruptOf).map(service.countOf);
+      const interrupts = interruptCounts(service, [...sessions, "ses_parent"]);
 
       // The second read of the jobs finds everything at rest, so there was one pass.
-      const reads = service.countOf("jobs ses_parent");
+      const looks = service.countOf("jobs ses_parent");
 
       expectStop(
         {
           answer,
           interrupts,
-          reads,
+          looks,
         },
         {
           answer: "requested",
           interrupts: onceEach(258),
-          reads: 2,
+          looks: 2,
         },
       );
     },
@@ -1775,7 +1878,7 @@ it.effect(
 
       const { answer } = yield* stopWithPlaced(service, service.stopper.placed);
 
-      const interrupts = sessions.map(interruptOf).map(service.countOf);
+      const interrupts = interruptCounts(service, sessions);
 
       // The time of a phase ends with its first sixteen losses, so this takes three passes. The
       // fourth read of the jobs finds everything at rest.
@@ -1827,12 +1930,12 @@ it.effect(
         {
           answer,
           looks: service.countOf("jobs ses_parent"),
-          last: service.countOf("interrupt ses_17"),
+          last: interruptCounts(service, ["ses_17"]),
         },
         {
           answer: "UnknownOutcome",
           looks: 2,
-          last: 0,
+          last: [0],
         },
       );
     },
@@ -1874,7 +1977,7 @@ it.effect(
           below: childrenOfParent(...sessions),
           changes: [silenceAfterParent],
         },
-        timeFor([], 0, 500),
+        everyRequestTakes(500),
       );
 
       yield* stopWithPlaced(service, service.stopper.placed);
@@ -1942,7 +2045,7 @@ it.effect(
           below: childrenOfParent("ses_a"),
           changes: [silenceAfterParent],
         },
-        timeFor([], 0, 10_000),
+        everyRequestTakes(10_000),
       );
 
       /** Answer with the places only shortly before the two minutes are over. */
@@ -2015,7 +2118,7 @@ it.effect.each<PhaseDenialRow>([
 
       const fiber = yield* Effect.forkChild(answerOf(stopWork(service.stopper, "ses_parent")));
 
-      // Only the second of the reads passes before the requests go out.
+      // Only the one second of the activity read passes before the requests go out.
       yield* TestClock.adjust("1 second");
 
       const endedAtOnce = fiber.pollUnsafe() !== undefined;

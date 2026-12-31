@@ -190,7 +190,8 @@ const unreadState: ObservationResult = {
 
 /**
  * Take a lost read for an unknown state if the runtime still names the bound session. Otherwise
- * the read keeps its failure, because the stop could not reach the session either.
+ * the read keeps its failure, because the stop could not reach the session either. Only a denied
+ * lookup replaces the failure of the read.
  */
 const confirmSession = Effect.fn(function* (handle: SessionHandle, failure: RuntimeFailure) {
   if (failure.reason !== "UnknownOutcome") {

@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import type { Answer } from "./operations.ts";
 import type { RuntimeFailure } from "./runtime.ts";
 
 /** Bound the pages of both lists of one session, because a service could always name a next one. */
@@ -43,13 +44,6 @@ export type ChildPage<Entry> = {
   /** Name the next page, or nothing at the end of the list. */
   readonly next: PageCursor;
 };
-
-/** The answer to a request, or the fact that there is none. */
-export type Answer<Value> =
-  /** OpenCode answered with this value. */
-  | Value
-  /** No answer arrived. A request that was sent may have had its effect all the same. */
-  | "lost";
 
 /** What a walk does with the pages it reads. A step that fails ends the walk with its failure. */
 export type WalkSteps<Entry> = {

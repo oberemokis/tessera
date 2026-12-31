@@ -183,7 +183,6 @@ function snapshot(history: WorkHistory, differences: Partial<WorkSnapshot> = {})
     active: new Set<string>(),
     ended: new Set<string>(),
     strays: new Map(),
-    latestStrays: new Map(),
     ...differences,
   };
 }

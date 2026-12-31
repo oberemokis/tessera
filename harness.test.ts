@@ -74,6 +74,8 @@ import { harnessTarget } from "./orchestration/harness.ts";
 import { expectServiceCount } from "./runtime/service-assertions.ts";
 import { awaitingSessionOutcome, fixture, type Scenario } from "./runtime/service-fixture.ts";
 import {
+  childEntry,
+  childPage,
   interceptedOptions,
   inventedSession,
   type ListQuery,
@@ -638,12 +640,12 @@ function expectHarnessTicket(observed: HarnessTicket, expected: HarnessTicket) {
 }
 
 /**
- * Check the failure of a harness operation that would return a ticket.
- * @param observed - Pending ticket operation.
+ * Check the failure of an operation of the harness or of its runtime.
+ * @param observed - Pending operation, which would return a ticket or a state.
  * @param expected - Required failure fields.
  * @returns Resolves only if the rejection matches the expected failure.
  */
-async function expectHarnessRejection(observed: Promise<HarnessTicket>, expected: object) {
+async function expectHarnessRejection(observed: Promise<unknown>, expected: object) {
   await expect(observed).rejects.toMatchObject(expected);
 }
 
@@ -2094,19 +2096,39 @@ function interruptClient(options: Options, sendInterrupt: typeof fetch) {
   };
 }
 
+/** Count the interrupts among the requests that a test transport is about to send. */
+function interruptCounter() {
+  let attempts = 0;
+
+  /** Count an interrupt before dispatch, so an immediate failure cannot hide it. */
+  function count(request: Parameters<typeof fetch>[0]) {
+    if (targetsCommand(request, "/interrupt")) {
+      attempts++;
+    }
+  }
+
+  /** Read how many interrupts were counted. */
+  function interrupts() {
+    return attempts;
+  }
+
+  return {
+    count,
+    interrupts,
+  };
+}
+
 /**
  * Count the interrupts of one client and leave every reply as it is.
  * @param options - Service connection for this run.
  * @returns A client and its live interrupt counter.
  */
 function countingClient(options: Options) {
-  let attempts = 0;
+  const { count, interrupts } = interruptCounter();
 
-  /** Count an interrupt before dispatch, so an immediate failure cannot hide it. */
+  /** Count the request, then send it on unchanged. */
   async function countInterrupt(request: Parameters<typeof fetch>[0], init?: RequestInit) {
-    if (targetsCommand(request, "/interrupt")) {
-      attempts++;
-    }
+    count(request);
 
     return fetch(request, init);
   }
@@ -2116,40 +2138,9 @@ function countingClient(options: Options) {
     fetch: countInterrupt,
   });
 
-  /** Read how many interrupts this client has sent. */
-  function interrupts() {
-    return attempts;
-  }
-
   return {
     host,
     interrupts,
-  };
-}
-
-/** Write the entry of one listed session, which rested at once and used nothing. */
-function listedChild(id: string, parentID: string, directory: string) {
-  return {
-    id,
-    parentID,
-    location: {
-      directory,
-    },
-    cost: 0,
-    tokens: {
-      input: 0,
-      output: 0,
-      reasoning: 0,
-      cache: {
-        read: 0,
-        write: 0,
-      },
-    },
-    time: {
-      created: 1,
-      updated: 1,
-      idle: 1,
-    },
   };
 }
 
@@ -2158,7 +2149,7 @@ function listedChild(id: string, parentID: string, directory: string) {
  * @param lists - Children of each session whose list the case replaces.
  * @returns An answer for the replaced lists, which leaves every other list to the service.
  */
-function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof listedChild>[]>) {
+function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof childEntry>[]>) {
   /** Answer one page of a replaced list. */
   function answerList({ parentID, archived }: ListQuery) {
     const children = lists.get(parentID);
@@ -2167,12 +2158,7 @@ function replacedLists(lists: ReadonlyMap<string, readonly ReturnType<typeof lis
       return undefined;
     }
 
-    return Response.json({
-      data: archived ? [] : children,
-      cursor: {
-        next: null,
-      },
-    });
+    return Response.json(childPage(archived ? [] : children));
   }
 
   return answerList;
@@ -2188,7 +2174,7 @@ function showChildElsewhere(options: Options, session: string) {
     standIn: session,
     answerList: replacedLists(
       new Map([
-        [session, [listedChild(childSession, session, elsewhere)]],
+        [session, [childEntry(childSession, session, elsewhere)]],
         [childSession, []],
       ]),
     ),
@@ -2408,7 +2394,7 @@ async function passInterruptionOn(
 
   return {
     stopping,
-    state: await read(host),
+    run: await read(host),
     cancelled: await database().runPromise(cancelledAttempts(target)),
   };
 }
@@ -2418,7 +2404,7 @@ function expectPassedOn(
   observed: Awaited<ReturnType<typeof passInterruptionOn>>,
   cancelled: readonly string[],
 ) {
-  expectHarnessState(observed.state, {
+  expectHarnessState(observed.run, {
     ticket: observed.stopping,
     status: "stopping",
     pending: {
@@ -2680,7 +2666,7 @@ function interruptRecovery(context: HarnessContext) {
 
 /** Pass an interruption on, or hold it back, while the state of the attempt is unknown. */
 function unknownStateInterrupts(context: HarnessContext) {
-  const { database, start, read, step, cancel, until } = context;
+  const { database, start, read, step, cancel } = context;
 
   /**
    * Reach a running agent and give its attempt a unit that the runtime cannot decide about.
@@ -2740,7 +2726,7 @@ function unknownStateInterrupts(context: HarnessContext) {
   );
 
   test(
-    "send nothing for a caller without the right while the state is unknown",
+    "send nothing for a caller without the right to advance while the state is unknown",
 
     /** A pending interrupt gives a caller no right that the host refuses. */
     async function refuseUnknownInterrupt() {
@@ -2870,166 +2856,176 @@ function unknownStateInterrupts(context: HarnessContext) {
     },
     120000,
   );
+}
 
-  /** Configure the fixture model and let the agent use every tool. */
-  function allowEveryTool(home: string, directory: string, model: object) {
-    return configureModel(home, directory, {
-      ...model,
-      permissions: [
-        {
-          action: "*",
-          resource: "*",
-          effect: "allow",
-        },
-      ],
-    });
-  }
+/** Configure the fixture model and let the agent use every tool. */
+function allowEveryTool(home: string, directory: string, model: object) {
+  return configureModel(home, directory, {
+    ...model,
+    permissions: [
+      {
+        action: "*",
+        resource: "*",
+        effect: "allow",
+      },
+    ],
+  });
+}
 
-  /** Write the call of the tool that starts one child in the background. */
-  function backgroundChildCall() {
-    return {
-      name: "subagent",
-      arguments: JSON.stringify({
-        agent: "general",
-        description: "first",
-        prompt: "work",
-        background: true,
-      }),
-    };
-  }
-
-  /** Start one child in the background with the first reply and finish every later turn. */
-  function oneBackgroundChild(): Scenario {
-    let asked = 0;
-
-    /** Call the tool for the first request, which is the prompt of the harness. */
-    function respond() {
-      asked += 1;
-
-      return asked === 1 ? backgroundChildCall() : undefined;
-    }
-
-    return {
-      setup: allowEveryTool,
-      respond,
-    };
-  }
-
-  /** Read the ID of the first child that the service lists below a session. */
-  async function firstChildOf({ baseUrl, headers }: Options, parent: string) {
-    const reply = await fetch(new URL(`/api/session?parentID=${parent}`, baseUrl), {
-      headers,
-    });
-
-    /** Describe a list of sessions that holds at least one. */
-    const listed = S.Struct({
-      /** Hold the listed sessions. */
-      data: S.NonEmptyArray(
-        S.Struct({
-          /** Identify the session. */
-          id: S.String,
-        }),
-      ),
-    });
-
-    const { data } = S.decodeUnknownSync(listed)(await reply.json());
-
-    return data[0].id;
-  }
-
-  /** Read the type of the newest entry that the first child of a session has at the service. */
-  async function newestEntryOfFirstChild(options: Options, parent: string) {
-    const childSession = await firstChildOf(options, parent);
-
-    const path = `/api/session/${childSession}/message?order=desc`;
-
-    const reply = await fetch(new URL(path, options.baseUrl), {
-      headers: options.headers,
-    });
-
-    /** Describe a history that holds at least one entry. */
-    const history = S.Struct({
-      /** Hold the entries, newest first. */
-      data: S.NonEmptyArray(
-        S.Struct({
-          /** Name the kind of the entry. */
-          type: S.String,
-        }),
-      ),
-    });
-
-    const { data } = S.decodeUnknownSync(history)(await reply.json());
-
-    return data[0].type;
-  }
-
-  /** Answer the history of an invented session as empty and leave the rest to the given answer. */
-  function showEmptyHistory(
-    session: string,
-    answer: (request: Request, send: () => Promise<Response>) => Promise<Response>,
-  ) {
-    /** Answer for the invented session, which the service does not know. */
-    async function answerHistories(request: Request, send: () => Promise<Response>) {
-      const { pathname } = new URL(request.url);
-
-      if (pathname === `/api/session/${session}/message`) {
-        return Response.json({
-          data: [],
-          cursor: {
-            next: null,
-          },
-        });
-      }
-
-      return answer(request, send);
-    }
-
-    return answerHistories;
-  }
-
-  /** Show in the history of a child a running call that started a further session. */
-  function showNestedCall(childSession: string, grandchild: string) {
-    /** Accept the reads of the history of the child. */
-    function readsChildHistory(request: Request) {
-      return listsMessages(request) && request.url.includes(childSession);
-    }
-
-    /** Put the call behind the parts of the reply of the child. */
-    function addCall(name: string, value: unknown) {
-      const holdsParts = name === "content" && Array.isArray(value);
-
-      if (!holdsParts) {
-        return value;
-      }
-
-      return [
-        ...value,
-        {
-          type: "tool",
-          id: "call_nested",
-          name: "subagent",
-          state: {
-            status: "completed",
-            metadata: {
-              status: "running",
-              sessionID: grandchild,
-            },
-          },
-        },
-      ];
-    }
-
-    return showEmptyHistory(grandchild, rewritingReplies(readsChildHistory, addCall));
-  }
-
-  // No case comes near these limits by accident: one hour and a million tokens.
-  const generousLimits: ChildLimits = {
-    elapsedMs: 3_600_000,
-    cost: {
-      unit: "tokens",
-      atMost: 1_000_000,
-    },
+/** Write the call of the tool that starts one child in the background. */
+function backgroundChildCall() {
+  return {
+    name: "subagent",
+    arguments: JSON.stringify({
+      agent: "general",
+      description: "first",
+      prompt: "work",
+      background: true,
+    }),
   };
+}
+
+/** Start one child in the background with the first reply and finish every later turn. */
+function oneBackgroundChild(): Scenario {
+  let asked = 0;
+
+  /** Call the tool for the first request, which is the prompt of the harness. */
+  function respond() {
+    asked += 1;
+
+    return asked === 1 ? backgroundChildCall() : undefined;
+  }
+
+  return {
+    setup: allowEveryTool,
+    respond,
+  };
+}
+
+/** Read the ID of the first child that the service lists below a session. */
+async function firstChildOf({ baseUrl, headers }: Options, parent: string) {
+  const reply = await fetch(new URL(`/api/session?parentID=${parent}`, baseUrl), {
+    headers,
+  });
+
+  /** Describe a list of sessions that holds at least one. */
+  const listed = S.Struct({
+    /** Hold the listed sessions. */
+    data: S.NonEmptyArray(
+      S.Struct({
+        /** Identify the session. */
+        id: S.String,
+      }),
+    ),
+  });
+
+  const { data } = S.decodeUnknownSync(listed)(await reply.json());
+
+  return data[0].id;
+}
+
+/** Read the type of the newest entry that the first child of a session has at the service. */
+async function newestEntryOfFirstChild(options: Options, parent: string) {
+  const childSession = await firstChildOf(options, parent);
+
+  const path = `/api/session/${childSession}/message?order=desc`;
+
+  const reply = await fetch(new URL(path, options.baseUrl), {
+    headers: options.headers,
+  });
+
+  /** Describe a history that holds at least one entry. */
+  const history = S.Struct({
+    /** Hold the entries, newest first. */
+    data: S.NonEmptyArray(
+      S.Struct({
+        /** Name the kind of the entry. */
+        type: S.String,
+      }),
+    ),
+  });
+
+  const { data } = S.decodeUnknownSync(history)(await reply.json());
+
+  return data[0].type;
+}
+
+/** Answer the history of an invented session as empty and leave the rest to the given answer. */
+function showEmptyHistory(
+  session: string,
+  answer: (request: Request, send: () => Promise<Response>) => Promise<Response>,
+) {
+  /** Answer for the invented session, which the service does not know. */
+  async function answerHistories(request: Request, send: () => Promise<Response>) {
+    const { pathname } = new URL(request.url);
+
+    if (pathname === `/api/session/${session}/message`) {
+      return Response.json({
+        data: [],
+        cursor: {
+          next: null,
+        },
+      });
+    }
+
+    return answer(request, send);
+  }
+
+  return answerHistories;
+}
+
+/** Show in the history of a child a call that started a further session, which still runs. */
+function showNestedCall(childSession: string, grandchild: string) {
+  /** Accept the reads of the history of the child. */
+  function readsChildHistory(request: Request) {
+    return listsMessages(request) && request.url.includes(childSession);
+  }
+
+  /** Put the call behind the parts of the reply of the child. */
+  function addCall(name: string, value: unknown) {
+    const holdsParts = name === "content" && Array.isArray(value);
+
+    if (!holdsParts) {
+      return value;
+    }
+
+    return [
+      ...value,
+      {
+        type: "tool",
+        id: "call_nested",
+        name: "subagent",
+        state: {
+          status: "completed",
+          metadata: {
+            status: "running",
+            sessionID: grandchild,
+          },
+        },
+      },
+    ];
+  }
+
+  return showEmptyHistory(grandchild, rewritingReplies(readsChildHistory, addCall));
+}
+
+// No case comes near these limits by accident: one hour and a million tokens.
+const generousLimits: ChildLimits = {
+  elapsedMs: 3_600_000,
+  cost: {
+    unit: "tokens",
+    atMost: 1_000_000,
+  },
+};
+
+/** No session was interrupted after the earlier interrupts. */
+function expectNoFurtherInterrupt(observed: readonly string[], earlier: readonly string[]) {
+  expect(observed).toEqual(earlier);
+}
+
+/** Pass an interruption on, or leave it unconfirmed, while a child of a child is at work. */
+function nestedChildInterrupts(context: HarnessContext) {
+  const { database, start, read, step, cancel, until } = context;
 
   /**
    * Reach an agent whose child has answered, without a reconciliation. Such a read would save the
@@ -3071,11 +3067,6 @@ function unknownStateInterrupts(context: HarnessContext) {
       boundedOptions,
       childSession: await firstChildOf(boundedOptions, handle.session),
     };
-  }
-
-  /** No session was interrupted after the earlier interrupts. */
-  function expectNoFurtherInterrupt(observed: readonly string[], earlier: readonly string[]) {
-    expect(observed).toEqual(earlier);
   }
 
   test(
@@ -3149,13 +3140,12 @@ function unknownStateInterrupts(context: HarnessContext) {
           const grandchild = inventedSession(1);
 
           // The listed grandchild lies two levels down and so breaks the depth limit, which
-          // `judgeChildren` checks first. The fake keeps both children working whatever is sent,
-          // so each further pass of the stop interrupts again. Only the set of sessions counts.
+          // `judgeChildren` checks first.
           const tree = shownTree(boundedOptions, {
             standIn: childSession,
             answerList: replacedLists(
               new Map([
-                [childSession, [listedChild(grandchild, childSession, boundedOptions.directory)]],
+                [childSession, [childEntry(grandchild, childSession, boundedOptions.directory)]],
                 [grandchild, []],
               ]),
             ),
@@ -3170,10 +3160,7 @@ function unknownStateInterrupts(context: HarnessContext) {
             reason: "Uncertain",
           });
 
-          expectInterrupted(
-            [...new Set(tree.interrupted)],
-            [handle.session, childSession, grandchild],
-          );
+          expectInterrupted(tree.interrupted, [handle.session, childSession, grandchild]);
 
           expectCancelledAttempts(await database().runPromise(cancelledAttempts(handle.target)), [
             handle.target.attemptId,
@@ -3202,11 +3189,6 @@ function unknownStateInterrupts(context: HarnessContext) {
 function unreadableWorkInterrupts(context: HarnessContext) {
   const { database, start, read, step, cancel } = context;
 
-  /** The runtime gives no state for the attempt and fails as described. */
-  async function expectRuntimeRejection(observed: Promise<unknown>, expected: object) {
-    await expect(observed).rejects.toMatchObject(expected);
-  }
-
   test(
     "pass an interruption on while nobody can read the children of the agent",
 
@@ -3231,7 +3213,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
           const treeHost = client(tree.options);
 
-          await expectRuntimeRejection(
+          await expectHarnessRejection(
             database().runPromise(reconciledState(tree.options, handle)),
             {
               reason: "UnknownOutcome",
@@ -3275,7 +3257,7 @@ function unreadableWorkInterrupts(context: HarnessContext) {
 
           const limited = client(withoutCancellationRight(tree.options));
 
-          await expectRuntimeRejection(
+          await expectHarnessRejection(
             database().runPromise(reconciledState(tree.options, handle)),
             {
               reason: "UnknownOutcome",
@@ -3402,9 +3384,9 @@ function unreadableWorkInterrupts(context: HarnessContext) {
   function loseAgentAfterList() {
     let listed = false;
 
-    let interrupts = 0;
-
     let lostReads = 0;
+
+    const { count, interrupts: sent } = interruptCounter();
 
     /** Answer the list with a page that holds no list and lose the session from then on. */
     async function loseReads(request: Request, send: () => Promise<Response>) {
@@ -3424,16 +3406,9 @@ function unreadableWorkInterrupts(context: HarnessContext) {
         throw Error("Lost the session");
       }
 
-      if (targetsCommand(request, "/interrupt")) {
-        interrupts++;
-      }
+      count(request);
 
       return send();
-    }
-
-    /** Read how many interrupts passed this transport. */
-    function sent() {
-      return interrupts;
     }
 
     /** Read how often a read of the session was lost after the list was asked for. */
@@ -4358,6 +4333,8 @@ function composeHarnessStages(fixture: DatabaseFixture) {
   interruptRecovery(context);
 
   unknownStateInterrupts(context);
+
+  nestedChildInterrupts(context);
 
   unreadableWorkInterrupts(context);
 

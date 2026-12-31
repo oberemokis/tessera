@@ -72,6 +72,22 @@ export function unknownOperationOutcome() {
   return uncertain;
 }
 
+/** The answer to a request, or the fact that there is none. */
+export type Answer<Value> =
+  /** OpenCode answered with this value. */
+  | Value
+  /** No answer arrived. A request that was sent may have had its effect all the same. */
+  | "lost";
+
+/**
+ * Go on without the answer of a failed request, unless the failure is a denial.
+ * @param failure Failure of one request.
+ * @returns The lost answer. A denial stays a failure, because it ends the whole call.
+ */
+export function keepDenial(failure: RuntimeFailure): Effect.Effect<"lost", RuntimeFailure> {
+  return failure.reason === "Denied" ? Effect.fail(failure) : Effect.succeed("lost");
+}
+
 /** Hold what ties the only prompt of an operation to its session. */
 type SavedSubmission = {
   /** Identify the session that is attached to the operation. */

@@ -8,6 +8,7 @@ import { startExecution } from "../state/postgres.ts";
 import { allowTestStart } from "../state/start-fixture.ts";
 import { migrateOperations, openCodeStore } from "./operations.ts";
 import { RuntimeFailure, Target } from "./runtime.ts";
+import { lockAttempt } from "./work-fixture.ts";
 import { type NewWork, type SavedWork, type WorkStore, workStore } from "./work-store.ts";
 import { decideWork, type WorkObservation } from "./work.ts";
 
@@ -962,19 +963,6 @@ postgresSuite(
       60000,
     );
 
-    /** Take the lock of the first attempt as a write of the store does. */
-    function lockAttempt(sql: SqlClient.SqlClient) {
-      const key = JSON.stringify([
-        "tessera_work",
-        target.projectId,
-        target.runId,
-        target.executionId,
-        target.attemptId,
-      ]);
-
-      return sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
-    }
-
     /** Hold the lock of the attempt until another write waits for it, then act under it. */
     function actBehindLock<Failure, Services>(
       sql: SqlClient.SqlClient,
@@ -984,7 +972,7 @@ postgresSuite(
       const holding = Effect.gen(
         /** Hold the lock until the competitor is blocked. */
         function* holdUntilBlocked() {
-          yield* lockAttempt(sql);
+          yield* lockAttempt(sql, target);
 
           yield* Deferred.succeed(held, undefined);
 

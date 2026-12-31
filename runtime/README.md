@@ -506,13 +506,20 @@ These rules hold for OpenCode 2.5.1:
   reports the end.
 - A session below the prompted one that has no recorded start blocks the stage
   while it works, while its last call has no proven end or while it lacks a
-  result of its own work. It also holds the next step back if it did anything
-  while the work was read. Its commands hold the stage until they end, but their
+  result of its own work. Its commands hold the stage until they end, but their
   exit codes do not count. OpenCode also gives each answer of such a session to
   the session above it. The stage then stays blocked, because no recorded start
   explains that result. A session with entries but without any prompt cannot be
   read, so the attempt stays `UnknownOutcome`. A session without any entry still
   holds nothing back.
+- Before the attempt advances, the adapter reads the history of the prompted
+  session and of each session below it once more. If one of them did anything in
+  the meantime, or if its last call has no proven end, the attempt waits for the
+  next observation.
+- No read covers a prompt that another client sends after this second read, or a
+  session that it creates after the sessions were listed. If this observation
+  completes the attempt, no later one looks again. Do not write to these sessions
+  yourself.
 - A session that OpenCode does not place below the prompted one is never read.
   Neither it nor its jobs get a stop request. While such a job is listed, a
   cancellation does not return `requested`.
@@ -548,36 +555,45 @@ everything at rest sends its requests in this order:
 2. It interrupts the working sessions below the prompted one.
 3. It interrupts the prompted session.
 
-At most 16 requests of the first two kinds are under way at once. After 15
-seconds no further one of a kind begins in this pass, and the next pass goes on
-with the rest. The prompted session gets its request in every such pass, unless
-its earlier request lost its answer.
+At most 16 requests of the first two kinds are under way at once. Each of these
+two kinds begins no further request 15 seconds after it started in this pass,
+and the next pass goes on with the rest. The prompted session gets its request in
+every such pass, unless its earlier request lost its answer.
+
+A job that cannot be read gets no request and keeps the pass from confirming the
+stop. The readable jobs are still cancelled.
 
 A request whose answer was lost is not sent again in the same call, but the
 other requests still go out. The work behind it can therefore go on until you
 request the cancellation again. If the call has not seen everything at rest by
 the last pass, it also returns `UnknownOutcome`.
 
-A saved end wins over a later cancellation. If every end was saved before, the
-attempt keeps its result. The call saves no cancellation and returns
-`UnknownOutcome`. It still sends the stop requests in three cases:
+In an attempt without a saved cancellation, a saved end wins over a later
+cancellation. If every end was saved before, the attempt keeps its result. The
+call saves no cancellation and returns `UnknownOutcome`. It still sends the stop
+requests in three cases:
 
 - The work cannot be read.
 - Something else still holds the observed end back, such as a working session of
   another client.
 - Another client saved the last end after this call had read the work.
 
+If the cancellation was saved before, a repeated call stops what still works
+below the session. It can return `requested`, also when every end is saved.
+
 A command that a session of another client starts after the end never makes the
 stage cancellable, but it holds the next step back until it ends. Only a new
 command of the prompted session or of one of its children, or a new child of the
 prompted session, makes the stage unfinished again. A cancellation is then
-saved.
+saved. A new command or child of the prompted session counts only if it came
+without a new prompt there. After such a prompt the history of this session
+proves nothing.
 
-A cancellation stops any other new round that another client starts there, but
-it saves nothing. The stage then needs a person, because no later read proves
-its end again. After a new prompt in the prompted session every observation
-answers `UnknownOutcome`. After one in a child the state stays `unknown`. Both
-also hold without a cancellation.
+A cancellation stops any other new round that another client starts in the
+prompted session or in one of its children, but it saves nothing. The stage then
+needs a person, because no later read proves its end again. After a new prompt
+in the prompted session every observation answers `UnknownOutcome`. After one in
+a child the state stays `unknown`. Both also hold without a cancellation.
 
 A stop reaches more sessions than an observation can read:
 
@@ -588,13 +604,13 @@ A stop reaches more sessions than an observation can read:
   a second place, a lost page or a limit: 1024 sessions, 64 pages for one session
   or the time of the search. A session with a second place still gets the request
   for its first one.
-- Each pass stops looking after three lost pages. The sessions that it found by
-  then still get their requests.
 - No pass begins once two minutes have passed since the first one began. A begun
   pass runs to its end, so that the prompted session still gets its request. The
   read and the save before the passes are not part of this limit.
-- If more sessions hang than the passes can reach, the rest get no request until
-  you request the cancellation again.
+- If more sessions hang than the passes can reach, the rest get no request. A
+  repeated call starts over in the same order. If it does not reach all of them,
+  interrupt the sessions that remain in OpenCode directly. Then request the
+  cancellation again.
 - In each pass the search for sessions gets at most 30 seconds, and a request
   that is under way then may still finish. What the search did not reach keeps
   this pass from confirming the stop. A later pass that finds everything can

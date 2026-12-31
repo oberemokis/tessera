@@ -186,6 +186,53 @@ function listQuery(request: Request): ListQuery | undefined {
   };
 }
 
+/**
+ * Write the entry of one listed session, which rested at once and used nothing.
+ * @param id Identifies the session.
+ * @param parentID Identifies the session directly above it.
+ * @param directory Names the directory in which the session works.
+ * @returns The entry as OpenCode lists it, with every field that the adapter reads.
+ */
+export function childEntry(id: string, parentID: string, directory: string) {
+  return {
+    id,
+    parentID,
+    location: {
+      directory,
+    },
+    cost: 0,
+    tokens: {
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: {
+        read: 0,
+        write: 0,
+      },
+    },
+    time: {
+      created: 1,
+      updated: 1,
+      idle: 1,
+    },
+  };
+}
+
+/**
+ * Write one page of a list of children.
+ * @param data Entries of the page. A test can pass anything else to show an unreadable page.
+ * @param next Cursor of the next page. Null ends the list.
+ * @returns The body of the reply.
+ */
+export function childPage(data: unknown, next: unknown = null) {
+  return {
+    data,
+    cursor: {
+      next,
+    },
+  };
+}
+
 /** The sessions that a test shows beside those of the service. */
 type ShownTree = {
   /** Identify a resting session that exists. It answers whatever is asked of an invented one. */

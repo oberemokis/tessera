@@ -1,25 +1,22 @@
 import { Clock, Effect, Schema as S } from "effect";
 import { identifier } from "./identifier.ts";
 import {
-  type Answer,
   type ChildList,
   type ChildPage,
   type PageCursor,
   walkChildren,
   type WalkSteps,
 } from "./opencode-children.ts";
-import { uncertain } from "./operations.ts";
+import { type Answer, keepDenial, uncertain } from "./operations.ts";
 import type { RuntimeFailure } from "./runtime.ts";
 
 /** Bound the sessions that one walk places, far beyond what an attempt has room for. */
 export const stopSessionLimit = 1024;
 
-/** End a walk at this many lost pages, because each can take the whole time of a request. */
-export const stopLostPageLimit = 3;
-
 /**
  * Bound the time in which one walk sends requests, in milliseconds. The interrupts of a pass wait
- * for its walk, so a slow walk must not hold them back for long.
+ * for its walk, so a slow walk must not hold them back for long. This time alone bounds a walk
+ * whose pages are lost.
  */
 export const stopWalkTime = 30_000;
 
@@ -81,9 +78,6 @@ type Walk = {
 
   /** Tell whether a page was still wanted after the deadline. */
   isLate: boolean;
-
-  /** Count the pages whose request failed. */
-  lostPages: number;
 };
 
 /** Begin a walk that has asked nothing yet. */
@@ -97,13 +91,12 @@ function beginWalk(root: string, readPage: ReadSessionPage, now: number): Walk {
     isAnswered: false,
     isFull: false,
     isLate: false,
-    lostPages: 0,
   };
 }
 
 /** Tell whether the walk has to end before it has asked about every session. */
-function hasReachedLimit({ isFull, isLate, lostPages }: Walk) {
-  return isFull || isLate || lostPages >= stopLostPageLimit;
+function hasReachedLimit({ isFull, isLate }: Walk) {
+  return isFull || isLate;
 }
 
 /** Tell whether an entry belongs below this parent and has no place yet. */
@@ -139,36 +132,27 @@ function placeEntry(walk: Walk, parent: string, entry: unknown) {
   walk.sessions.set(entry.id, parent);
 }
 
-/** Send the request for one page and count its answer or its loss. Only a denial stays a failure. */
-function sendRequest(
-  walk: Walk,
-  list: ChildList,
-  cursor: PageCursor,
-): Effect.Effect<Answer<UncheckedPage>, RuntimeFailure> {
-  /** Remember that the service answers at all. */
-  function countAnswer(page: UncheckedPage): Answer<UncheckedPage> {
-    walk.isAnswered = true;
-
-    return page;
-  }
-
-  /** Go on without this page, unless access has ended. */
-  function countLoss(
-    failure: RuntimeFailure,
-  ): Effect.Effect<Answer<UncheckedPage>, RuntimeFailure> {
-    if (failure.reason === "Denied") {
-      return Effect.fail(failure);
-    }
-
+/** Note whether the service answered with a page. A lost page leaves a gap in the walk. */
+function noteAnswer(walk: Walk, page: Answer<UncheckedPage>) {
+  if (page === "lost") {
     walk.complete = false;
 
-    walk.lostPages += 1;
-
-    return Effect.succeed("lost");
+    return;
   }
 
-  return walk.readPage(list, cursor).pipe(Effect.map(countAnswer), Effect.catch(countLoss));
+  walk.isAnswered = true;
 }
+
+/** Send the request for one page and go on without it if it is lost. A denial ends the walk. */
+const sendRequest = Effect.fn(function* (walk: Walk, list: ChildList, cursor: PageCursor) {
+  const page: Answer<UncheckedPage> = yield* walk
+    .readPage(list, cursor)
+    .pipe(Effect.catch(keepDenial));
+
+  noteAnswer(walk, page);
+
+  return page;
+});
 
 /** Request one page, or end the walk without a request once its time has passed. */
 const requestPage = Effect.fn(function* (walk: Walk, list: ChildList, cursor: PageCursor) {

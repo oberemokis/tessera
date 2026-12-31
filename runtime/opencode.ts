@@ -1490,11 +1490,8 @@ function adapter(
   /** Receive a submitted session that was found and checked. */
   type LocatedWork = Effect.Success<ReturnType<typeof locateWork>>;
 
-  /** Read the history of the located session; reject an invalid one. */
-  const readWork = Effect.fn(function* (
-    { target, session, inputs = [] }: Work,
-    saved: LocatedWork,
-  ) {
+  /** Read the messages of the prompted session and their history; reject an invalid one. */
+  const readPrompted = Effect.fn(function* ({ target, session, inputs = [] }: Work) {
     const messages = yield* readHistory(session, guard(target, "observe"));
 
     const stageMessages = stage ? yield* stage.ownMessages(messages) : messages;
@@ -1507,10 +1504,24 @@ function adapter(
     }
 
     return {
-      saved,
       messages,
       ownMessages,
       history,
+    };
+  });
+
+  /** Return the history that one read of the prompted session proves. */
+  function promptedHistory({ history }: Effect.Success<ReturnType<typeof readPrompted>>) {
+    return history;
+  }
+
+  /** Read the located session and keep it beside what it proves. */
+  const readWork = Effect.fn(function* (work: Work, saved: LocatedWork) {
+    const prompted = yield* readPrompted(work);
+
+    return {
+      saved,
+      ...prompted,
     };
   });
 
@@ -1525,6 +1536,7 @@ function adapter(
       session,
       history: current.history,
       messages: current.ownMessages,
+      latestHistory: readPrompted(work).pipe(Effect.map(promptedHistory)),
       outcome: current.saved.outcome,
     });
 
@@ -1877,7 +1889,10 @@ function adapter(
 
   /**
    * Save the cancellation of unfinished work and tell whether this call may confirm it. The answer
-   * is no for work whose end was saved earlier, also if the attempt carries a cancellation.
+   * is no for work that nobody can read now and whose every end was saved earlier, also if the
+   * attempt carries a cancellation. For other work the store decides. It judges the saved ends only
+   * without a saved cancellation, so a repeated call may confirm the stop although every end is
+   * saved.
    */
   const cancelUnfinished = Effect.fn(function* (work: Work, end: KnownEnd) {
     if (end !== "unfinished") {

@@ -9,7 +9,7 @@ import {
   walkChildren,
 } from "./opencode-children.ts";
 import { placeBelow, type UncheckedPage } from "./opencode-placement.ts";
-import type { WorkStopper } from "./opencode-stop.ts";
+import type { ReadableJobs, WorkStopper } from "./opencode-stop.ts";
 import { amount, usageFields } from "./opencode-usage.ts";
 import type { CommandReport, ObservedAttempt, RunningJob, WorkReader } from "./opencode-work.ts";
 import type { assignment, bindSessionTransport, remote } from "./opencode.ts";
@@ -90,6 +90,9 @@ const listedJob = S.Struct({
 
 /** Receive a job whose relevant fields are checked. */
 type ListedJob = typeof listedJob.Type;
+
+/** Recognize a job whose relevant fields are readable. Other keys may stand beside them. */
+const isListedJob = S.is(listedJob);
 
 /** Describe one child session with the fields that tell its place. */
 const listedSession = S.Struct({
@@ -173,13 +176,16 @@ const interruptReply = S.Struct({
   interrupted: S.Boolean,
 });
 
-/** Refuse an inbox that is no list. The entries are checked where they are used. */
-const decodeInbox = S.decodeUnknownEffect(S.Array(S.Unknown));
+/** Refuse a reply that is no list. The entries are checked where they are used. */
+const decodeList = S.decodeUnknownEffect(S.Array(S.Unknown));
 
 /** Refuse a reply that does not describe a command. */
 const decodeCommand = S.decodeUnknownEffect(commandReply);
 
-/** Refuse the whole list if one job is unclear, because leaving it out would hide work. */
+/**
+ * Refuse the whole list if one job is unclear, because leaving it out would hide work. Only the
+ * observation reads the list this way. A stop judges each job alone.
+ */
 const decodeJobs = S.decodeUnknownEffect(S.Array(listedJob));
 
 /** Refuse the whole page if one session is unclear, because leaving it out would hide work. */
@@ -210,7 +216,7 @@ function reportMissing(error: unknown) {
 
 /** Read the entries of an inbox. */
 function readInbox(reply: unknown) {
-  return decodeInbox(reply).pipe(Effect.mapError(unknownOperationOutcome));
+  return decodeList(reply).pipe(Effect.mapError(unknownOperationOutcome));
 }
 
 /** Read the report about the requested command. A reply about another one proves nothing. */
@@ -276,6 +282,27 @@ function runningJobs(jobs: readonly ListedJob[]): readonly RunningJob[] {
 /** Read the running jobs of a list. */
 function readJobs(reply: unknown) {
   return decodeJobs(reply).pipe(Effect.map(runningJobs), Effect.mapError(unknownOperationOutcome));
+}
+
+/** Tell whether a stop can read an entry of the job list. */
+function isReadableJob(entry: unknown): entry is ListedJob {
+  return isListedJob(entry);
+}
+
+/** Keep each job that can be read and tell whether that leaves nothing out. */
+function readableJobs(entries: readonly unknown[]): ReadableJobs {
+  // Each entry is judged alone, so that an unreadable one cannot hide the others.
+  const readable = entries.filter(isReadableJob);
+
+  return {
+    jobs: runningJobs(readable),
+    complete: readable.length === entries.length,
+  };
+}
+
+/** Read the running jobs for a stop. Only a reply that is no list fails. */
+function readStoppableJobs(reply: unknown) {
+  return decodeList(reply).pipe(Effect.map(readableJobs), Effect.mapError(unknownOperationOutcome));
 }
 
 /** Describe the request for one page. The first page of a list has no cursor. */
@@ -539,6 +566,25 @@ export function bindBackgroundWork(transport: Transport) {
     return sendRead(whileAllowed, requestPage);
   }
 
+  /** Request the running jobs of a session and below it. The caller decodes the reply. */
+  function requestJobs(whileAllowed: WhileAllowed, session: string) {
+    /** Request the list. */
+    function requestList(signal: AbortSignal) {
+      return client.experimental.job.list(
+        {
+          sessionID: session,
+          status: "running",
+          descendants: true,
+        },
+        {
+          signal,
+        },
+      );
+    }
+
+    return sendRead(whileAllowed, requestList);
+  }
+
   /** Bind every read to the access of one target. */
   function workReader(target: Target): BackgroundReader {
     const whileAllowed = guard(target, "observe");
@@ -595,21 +641,7 @@ export function bindBackgroundWork(transport: Transport) {
 
     /** List the running jobs of a session and of all sessions below it. */
     function jobs(session: string) {
-      /** Request the running jobs. */
-      function requestJobs(signal: AbortSignal) {
-        return client.experimental.job.list(
-          {
-            sessionID: session,
-            status: "running",
-            descendants: true,
-          },
-          {
-            signal,
-          },
-        );
-      }
-
-      return sendRead(whileAllowed, requestJobs).pipe(Effect.flatMap(readJobs));
+      return requestJobs(whileAllowed, session).pipe(Effect.flatMap(readJobs));
     }
 
     /** Read one page of a list of children. */
@@ -666,9 +698,17 @@ export function bindBackgroundWork(transport: Transport) {
     };
   }
 
-  /** Bind every stop request to the access of one target. The reader tells what still runs. */
-  function workStopper(target: Target, { jobs, active }: WorkReader): WorkStopper {
+  /** Bind every stop request to the access of one target. The reader names the active sessions. */
+  function workStopper(target: Target, { active }: WorkReader): WorkStopper {
     const whileAllowed = guard(target, "observe");
+
+    /**
+     * List the running jobs of a session and of all sessions below it. Unlike the reader, it also
+     * names the jobs beside an unreadable one.
+     */
+    function jobs(session: string) {
+      return requestJobs(whileAllowed, session).pipe(Effect.flatMap(readStoppableJobs));
+    }
 
     /** Read one page of a list without a check of its entries. */
     function readPage(list: ChildList, cursor: PageCursor) {

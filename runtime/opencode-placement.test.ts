@@ -394,6 +394,16 @@ function onePagePerChild(count: number) {
   );
 }
 
+/** Count the requests for a page of the root. */
+function countRootRequests(requests: readonly string[]) {
+  /** Tell whether a request asked for a page of the root. */
+  function asksRoot(request: string) {
+    return request.startsWith("ses_root");
+  }
+
+  return requests.filter(asksRoot).length;
+}
+
 /** Walk a root whose present list has the given pages and whose archived list has one child. */
 function walkPages(count: number) {
   return Effect.gen(
@@ -406,13 +416,8 @@ function walkPages(count: number) {
         ]),
       });
 
-      /** Tell whether a request asked for a page of the root. */
-      function asksRoot(request: string) {
-        return request.startsWith("ses_root");
-      }
-
       return {
-        rootPages: observed.requests.filter(asksRoot).length,
+        rootPages: countRootRequests(observed.requests),
         ...summaryOf(observed.answer),
       };
     },
@@ -573,12 +578,6 @@ it.effect.each<LostRow>([
     ],
   },
   {
-    outcome: "end the walk at the third lost page and keep the places",
-    lost: ["ses_a", "ses_a archived", "ses_b"],
-    sessions: bothChildren,
-    requests: [...rootRequests, ...bothLists("ses_a"), "ses_b"],
-  },
-  {
     outcome: "keep walking when only one list of the prompted session is lost",
     lost: ["ses_root"],
     sessions: [],
@@ -619,24 +618,92 @@ it.effect(
   ),
 );
 
+/** Script three children of the root, the last one with a child of its own. */
+function threeChildren(lost: readonly string[]): Script {
+  /** Lose the answer of this request. */
+  function faultOf(request: string): [string, RuntimeFailure["reason"]] {
+    return [request, "UnknownOutcome"];
+  }
+
+  return {
+    lists: new Map<string, Pages>([
+      [
+        "ses_root",
+        [
+          [entryOf("ses_a", "ses_root"), entryOf("ses_b", "ses_root")],
+          [entryOf("ses_c", "ses_root")],
+        ],
+      ],
+      ["ses_c", [[entryOf("ses_d", "ses_c")]]],
+    ]),
+    faults: new Map(lost.map(faultOf)),
+  };
+}
+
+const threePlaces = [
+  ["ses_a", "ses_root"],
+  ["ses_b", "ses_root"],
+  ["ses_c", "ses_root"],
+] as const;
+
+it.effect(
+  "walk on past four lost pages and place what only a later session names",
+  Effect.fn(
+    /** The losses come at once, so the time of the walk stays far from over. */
+    function* walkPastManyLosses() {
+      const lost = [...bothLists("ses_a"), ...bothLists("ses_b")];
+
+      const observed = yield* walkScripted(threeChildren(lost));
+
+      expectWalk(observed, {
+        answer: {
+          sessions: new Map([...threePlaces, ["ses_d", "ses_c"]]),
+          complete: false,
+        },
+        requests: [...rootRequests, ...lost, ...bothLists("ses_c"), ...bothLists("ses_d")],
+      });
+    },
+  ),
+);
+
+/** Change how long the requests of a reader take. */
+type Pace = (readPage: ReadSessionPage) => ReadSessionPage;
+
 /** Let every page of a list arrive only after the given time. */
-function slowed(readPage: ReadSessionPage, pageTime: number): ReadSessionPage {
-  /** Answer as the other reader does, only later. */
-  return function readSlowly(list, cursor) {
-    return Effect.delay(readPage(list, cursor), pageTime);
+function everyPageTakes(pageTime: number): Pace {
+  /** Slow down every request of this reader. */
+  return function slowed(readPage) {
+    /** Answer as the other reader does, only later. */
+    return function readSlowly(list, cursor) {
+      return Effect.delay(readPage(list, cursor), pageTime);
+    };
+  };
+}
+
+/** Let a request that fails take the given time, and answer every other one at once. */
+function everyLossTakes(lossTime: number): Pace {
+  /** Slow down the failures of this reader. */
+  return function slowed(readPage) {
+    /** Hand on a failure only after its time. */
+    return function readWithSlowLoss(list, cursor) {
+      /** Fail as the other reader did, only later. */
+      function failLate(failure: RuntimeFailure) {
+        return Effect.delay(Effect.fail(failure), lossTime);
+      }
+
+      return readPage(list, cursor).pipe(Effect.catch(failLate));
+    };
   };
 }
 
 /** Walk below the root with slow pages and give the walk far more time than it needs. */
-function walkSlowly(script: Script, pageTime: number) {
+function walkSlowly(script: Script, pace: Pace) {
   return Effect.gen(
-    /** Run the walk beside the clock, because each page waits for it. */
+    /** Run the walk beside the clock, because slow pages wait for it. */
     function* walkAgainstClock() {
       const service = controlledLists(script);
 
-      const walk = yield* placeBelow("ses_root", slowed(service.readPage, pageTime)).pipe(
-        Effect.forkChild,
-      );
+      const walk = yield* placeBelow("ses_root", pace(service.readPage)).pipe(Effect.forkChild);
 
       yield* TestClock.adjust(stopWalkTime * 10);
 
@@ -671,10 +738,15 @@ type SlowRow = {
   readonly complete: boolean;
 };
 
+/** Script the two children of the root without any lost request. */
+function faultlessScript(): Script {
+  return faultyScript([]);
+}
+
 it.effect.each<SlowRow>([
   {
     outcome: "place the whole tree when its pages take no time",
-    script: faultyScript([]),
+    script: faultlessScript(),
     share: 0,
     sessions: wholeTree,
     requests: [
@@ -687,7 +759,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask for no further page of a list once the time has passed",
-    script: faultyScript([]),
+    script: faultlessScript(),
     share: 1.1,
     sessions: [["ses_a", "ses_root"]],
     requests: ["ses_root"],
@@ -695,7 +767,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask for no archived list once the time has passed",
-    script: faultyScript([]),
+    script: faultlessScript(),
     share: 0.6,
     sessions: bothChildren,
     requests: ["ses_root", "ses_root after 1"],
@@ -703,7 +775,7 @@ it.effect.each<SlowRow>([
   },
   {
     outcome: "ask about no further session once the time has passed",
-    script: faultyScript([]),
+    script: faultlessScript(),
     share: 0.4,
     sessions: bothChildren,
     requests: rootRequests,
@@ -724,7 +796,7 @@ it.effect.each<SlowRow>([
   Effect.fn(
     /** A request that is under way finishes, so its entries are placed. */
     function* boundWalkTime({ script, share, sessions, requests, complete }: SlowRow) {
-      const observed = yield* walkSlowly(script, stopWalkTime * share);
+      const observed = yield* walkSlowly(script, everyPageTakes(stopWalkTime * share));
 
       expectWalk(observed, {
         answer: {
@@ -732,6 +804,26 @@ it.effect.each<SlowRow>([
           complete,
         },
         requests,
+      });
+    },
+  ),
+);
+
+it.effect(
+  "end a walk by its time after two lost pages that each took a whole request",
+  Effect.fn(
+    /** Each loss takes half of the time of the walk, so no third session is asked about. */
+    function* boundSlowLosses() {
+      const lost = [...bothLists("ses_a"), ...bothLists("ses_b")];
+
+      const observed = yield* walkSlowly(threeChildren(lost), everyLossTakes(stopWalkTime / 2));
+
+      expectWalk(observed, {
+        answer: {
+          sessions: new Map(threePlaces),
+          complete: false,
+        },
+        requests: [...rootRequests, ...bothLists("ses_a")],
       });
     },
   ),

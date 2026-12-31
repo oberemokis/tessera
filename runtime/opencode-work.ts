@@ -99,12 +99,6 @@ export type WorkSnapshot = {
   /** Hold the IDs of the active sessions, read after everything above. */
   readonly active: ReadonlySet<string>;
 
-  /**
-   * Hold the histories of the same sessions as `strays`, read again after the activity. Only the
-   * hold on an attempt that could advance is judged from them.
-   */
-  readonly latestStrays: ReadonlyMap<string, WorkHistory>;
-
   /** Hold the keys of the units whose end was saved earlier. */
   readonly ended: ReadonlySet<string>;
 };
@@ -816,6 +810,9 @@ type ObservedWork = {
   /** Supply the messages behind this history. */
   readonly messages: readonly unknown[];
 
+  /** Read the history of the session once more. */
+  readonly latestHistory: Effect.Effect<WorkHistory, RuntimeFailure>;
+
   /** Hold the outcome that the service reports for the whole session. */
   readonly outcome: unknown;
 };
@@ -837,6 +834,8 @@ type ReadSession = Omit<
   ObservedWork,
   /** A child belongs to the same attempt, so its history needs no target. */
   | "target"
+  /** One read of a session needs no way to the next one. */
+  | "latestHistory"
   /** Only the end of the prompted session is compared with its reported outcome. */
   | "outcome"
 >;
@@ -871,16 +870,23 @@ const completeHistory = Effect.fn(function* (
 });
 
 /** Check the messages of a session. Work in an unreadable history could go unnoticed. */
-const proveHistory = Effect.fn(function* (
-  reader: WorkReader,
-  session: string,
-  messages: readonly unknown[],
-) {
+const checkMessages = Effect.fn(function* (messages: readonly unknown[]) {
   const history = workHistory(messages);
 
   if (history === undefined) {
     return yield* uncertain;
   }
+
+  return history;
+});
+
+/** Check the messages of a session and add the results that wait in its inbox. */
+const proveHistory = Effect.fn(function* (
+  reader: WorkReader,
+  session: string,
+  messages: readonly unknown[],
+) {
+  const history = yield* checkMessages(messages);
 
   return yield* completeHistory(reader, {
     session,
@@ -998,7 +1004,7 @@ function incompleteRead(failure: RuntimeFailure) {
   return failure.reason === "Denied" ? failure : uncertain;
 }
 
-/** Read the session and its background work once, and the sessions without a start twice. */
+/** Read the session and its background work once. The activity comes last. */
 function readSnapshot(
   reader: WorkReader,
   work: ObservedWork,
@@ -1021,10 +1027,6 @@ function readSnapshot(
       // Read after the work, so that work that begins during the earlier reads cannot look quiet.
       const active = yield* reader.active;
 
-      // Read after the activity, because an interrupt can end a session between the reads above. It
-      // is no longer active then, and its first history misses what it did in the meantime.
-      const latestStrays = yield* readStrays(reader, below, histories);
-
       return {
         session: work.session,
         histories,
@@ -1033,7 +1035,6 @@ function readSnapshot(
         jobs,
         below,
         active,
-        latestStrays,
         ended,
       };
     },
@@ -1074,21 +1075,55 @@ function unitKey({ key }: WorkUnit) {
   return key;
 }
 
-/** Collect the keys of the saved commands that a session without a start began. */
-function strayCommandKeys({ record, native }: SavedWork): ReadonlySet<string> {
-  /** Name the session that a unit stands for, or the one that started the command. */
-  function sessionOf({ key }: WorkUnit) {
-    return native.get(key)?.session;
+/** Name the session that a saved unit stands for, or the one that started the command. */
+function unitSession({ native }: SavedWork, { key }: WorkUnit) {
+  return native.get(key)?.session;
+}
+
+/** Collect the prompted session and each of its children that has a saved unit. */
+function ownSessions(saved: SavedWork) {
+  /** Name the session of one saved unit. */
+  function sessionOf(unit: WorkUnit) {
+    return unitSession(saved, unit);
   }
 
-  const ownSessions = new Set(record.units.filter(isSessionUnit).map(sessionOf));
+  return new Set(saved.record.units.filter(isSessionUnit).map(sessionOf));
+}
+
+/** Collect the keys of the saved commands that a session without a start began. */
+function strayCommandKeys(saved: SavedWork): ReadonlySet<string> {
+  const sessions = ownSessions(saved);
 
   /** Tell whether neither the prompted session nor one of its children started a command. */
   function isStrayCommand(unit: WorkUnit) {
-    return isCommandUnit(unit) && !ownSessions.has(sessionOf(unit));
+    return isCommandUnit(unit) && !sessions.has(unitSession(saved, unit));
   }
 
-  return new Set(record.units.filter(isStrayCommand).map(unitKey));
+  return new Set(saved.record.units.filter(isStrayCommand).map(unitKey));
+}
+
+/** Keep of a saved record only the units and the reports about work that the attempt started. */
+function ownRecord(saved: SavedWork) {
+  const { units, observations, cancelled } = saved.record;
+
+  const strayKeys = strayCommandKeys(saved);
+
+  /** Tell whether the attempt itself started the work behind an entry. */
+  function isOwn({
+    key,
+  }:
+    /** The saved work. */
+    | WorkUnit
+    /** What is known about it. */
+    | WorkObservation) {
+    return !strayKeys.has(key);
+  }
+
+  return {
+    units: units.filter(isOwn),
+    observations: observations.filter(isOwn),
+    cancelled,
+  };
 }
 
 /**
@@ -1098,20 +1133,7 @@ function strayCommandKeys({ record, native }: SavedWork): ReadonlySet<string> {
  * holds back the next step. An attempt without a unit has no proven end.
  */
 export function provesEnd(saved: SavedWork): boolean {
-  const strayKeys = strayCommandKeys(saved);
-
-  /** Tell whether a unit or a report is about work that the attempt itself started. */
-  function isOwn({ key }: Pick<WorkUnit, /** The name of the work at its host. */ "key">) {
-    return !strayKeys.has(key);
-  }
-
-  const { units, observations, cancelled } = saved.record;
-
-  const { decision } = decideWork({
-    units: units.filter(isOwn),
-    observations: observations.filter(isOwn),
-    cancelled,
-  });
+  const { decision } = decideWork(ownRecord(saved));
 
   return decision === "advance";
 }
@@ -1228,50 +1250,96 @@ function lastEntry({ ids }: WorkHistory) {
   return ids.at(-1);
 }
 
-/** Name the first session without a start that did something during the read or has no end. */
-function unendedStray({ strays, latestStrays }: WorkSnapshot) {
-  /** Tell whether a session went on between its two reads or its last round has no end. */
-  function isUnended(session: string) {
-    const earlier = strays.get(session) ?? emptyHistory;
+/** Tell whether a session went on between its two reads or its last round has no proven end. */
+function isUnended(first: WorkHistory, latest: WorkHistory) {
+  // The units come from the first read, so a command that began after it is not accounted for.
+  const wentOn = lastEntry(first) !== lastEntry(latest);
 
-    const latest = latestStrays.get(session) ?? emptyHistory;
+  // An interrupted session leaves the active ones a moment before its history shows the rest.
+  return wentOn || lacksEnd(latest);
+}
 
-    // The units come from the first read, so a command that began after it is not accounted for.
-    const wentOn = lastEntry(earlier) !== lastEntry(latest);
+/**
+ * Read the history of a session below the prompted one once more. Only its entries and its rounds
+ * are compared, and no inbox changes them, so this reads none.
+ */
+const rereadHistory = Effect.fn(function* (reader: WorkReader, session: string) {
+  const messages = yield* reader.history(session);
 
-    // An interrupted session leaves the active ones a moment before its history shows the rest.
-    return wentOn || lacksEnd(latest);
+  // A session without a start can still lack its first prompt.
+  if (messages.length === 0) {
+    return emptyHistory;
   }
 
-  return [...latestStrays.keys()].find(isUnended);
+  return yield* checkMessages(messages);
+});
+
+/** List every session below the prompted one with its first history, those with a start first. */
+function firstReadsBelow({ session, histories, strays }: WorkSnapshot) {
+  const firstReads = new Map([...histories, ...strays]);
+
+  // The caller supplies the way to read the prompted session again.
+  firstReads.delete(session);
+
+  return firstReads;
 }
+
+/** Read these sessions once more and name the first one that is unended. */
+const findUnended = Effect.fn(function* (
+  reader: WorkReader,
+  firstReads: ReadonlyMap<string, WorkHistory>,
+) {
+  for (const [session, first] of firstReads) {
+    const latest = yield* rereadHistory(reader, session);
+
+    if (isUnended(first, latest)) {
+      return session;
+    }
+  }
+
+  return undefined;
+});
+
+/** Read the prompted session and those below it once more and name the first unended one. */
+const unendedSession = Effect.fn(function* (
+  reader: WorkReader,
+  work: ObservedWork,
+  snapshot: WorkSnapshot,
+) {
+  // These reads stand after the activity, because an interrupt can end a session between its first
+  // read and the activity. It is no longer active then, and its first history misses what it did in
+  // the meantime.
+  const latest = yield* work.latestHistory;
+
+  if (isUnended(work.history, latest)) {
+    return work.session;
+  }
+
+  return yield* findUnended(reader, firstReadsBelow(snapshot));
+});
 
 /** Name what can still go on although every saved end is proven. The first rule counts. */
 function openWork(work: ObservedWork, snapshot: WorkSnapshot) {
-  return (
-    listedJob(snapshot) ??
-    workingSession(snapshot) ??
-    unendedStray(snapshot) ??
-    unconfirmedSession(work)
-  );
+  return listedJob(snapshot) ?? workingSession(snapshot) ?? unconfirmedSession(work);
 }
 
-/** Hold an attempt that could advance while this read still shows work. */
-function holdAdvance(
-  decision: WorkDecision,
+/** Name what keeps an attempt from advancing. The second reads happen only if nothing else does. */
+const findOpenWork = Effect.fn(function* (
+  reader: WorkReader,
   work: ObservedWork,
   snapshot: WorkSnapshot,
-): WorkDecision {
-  if (decision.decision !== "advance") {
-    return decision;
+) {
+  const known = openWork(work, snapshot);
+
+  if (known !== undefined) {
+    return known;
   }
 
-  const key = openWork(work, snapshot);
+  return yield* unendedSession(reader, work, snapshot).pipe(Effect.mapError(incompleteRead));
+});
 
-  if (key === undefined) {
-    return decision;
-  }
-
+/** Block an attempt until the end of this work is confirmed. */
+function blockOn(key: string): WorkDecision {
   return {
     decision: "block",
     key,
@@ -1279,6 +1347,22 @@ function holdAdvance(
     next: "confirm-exit",
   };
 }
+
+/** Hold an attempt that could advance while this observation still shows work. */
+const holdAdvance = Effect.fn(function* (
+  reader: WorkReader,
+  decision: WorkDecision,
+  work: ObservedWork,
+  snapshot: WorkSnapshot,
+) {
+  if (decision.decision !== "advance") {
+    return decision;
+  }
+
+  const key = yield* findOpenWork(reader, work, snapshot);
+
+  return key === undefined ? decision : blockOn(key);
+});
 
 /** Observe the background work of one attempt, save what is known and decide what may happen. */
 export function observeWork(
@@ -1301,9 +1385,11 @@ export function observeWork(
 
       const { decision, cancelled } = yield* decideSavedWork(store, target, unassociated);
 
+      // A saved end is never undone, so only this observation can show that work goes on after it.
+      const heldDecision = yield* holdAdvance(reader, decision, work, snapshot);
+
       return {
-        // A saved end is never undone, so only this read can show that work goes on after it.
-        decision: holdAdvance(decision, work, snapshot),
+        decision: heldDecision,
         cancelled,
         snapshot,
       };

@@ -38,7 +38,14 @@ import {
   textReply,
   toolReply,
 } from "./service-fixture.ts";
-import { inventedSession, type ListQuery, shownTree } from "./transport-fixture.ts";
+import {
+  childEntry,
+  childPage,
+  inventedSession,
+  type ListQuery,
+  shownTree,
+} from "./transport-fixture.ts";
+import { lockAttempt } from "./work-fixture.ts";
 
 const target = S.decodeUnknownSync(Target)({
   projectId: "PROJECT-a",
@@ -248,6 +255,26 @@ const listImageJob: typeof fetch = async (...args) => {
   });
 };
 
+/** Answer each job list with its real jobs behind one entry that has no ID. */
+async function listJobWithoutId(...args: Parameters<typeof fetch>) {
+  const response = await fetch(...args);
+
+  const { pathname, searchParams } = new URL(response.url);
+
+  if (pathname !== "/api/experimental/job") {
+    return response;
+  }
+
+  const unnamed = {
+    sessionID: searchParams.get("sessionID"),
+    shellID: "sh_other",
+  };
+
+  return Response.json({
+    data: [unnamed, ...listed(await response.json())],
+  });
+}
+
 /** A changed reply from which nothing about the work follows. */
 type UnprovingReply = {
   /** State the behavior that the case proves. */
@@ -358,42 +385,6 @@ function answerChildLists(pageOf: (query: ChildQuery) => unknown) {
   };
 
   return transport;
-}
-
-/** Write one page of a list of children. */
-function childPage(data: unknown, next: unknown = null) {
-  return {
-    data,
-    cursor: {
-      next,
-    },
-  };
-}
-
-/** Write the entry of one listed session, which rested at once and used nothing. */
-function childEntry(id: string, parentID: string, directory: string) {
-  return {
-    id,
-    parentID,
-    location: {
-      directory,
-    },
-    cost: 0,
-    tokens: {
-      input: 0,
-      output: 0,
-      reasoning: 0,
-      cache: {
-        read: 0,
-        write: 0,
-      },
-    },
-    time: {
-      created: 1,
-      updated: 1,
-      idle: 1,
-    },
-  };
 }
 
 /** List an entry that has no ID. */
@@ -615,6 +606,14 @@ const incompleteReads: readonly IncompleteRead[] = [
     answer: "requested",
     unread: "the status of a command",
     plainTurn: false,
+  },
+  // The unnamed entry can hide work, so no pass is quiet, but the named job still gets its request.
+  {
+    title: "cancel the command although one listed job has no ID",
+    send: listJobWithoutId,
+    answer: "UnknownOutcome",
+    unread: "one entry of the job list",
+    plainTurn: true,
   },
   // Without the sessions below no pass is quiet, so the call cannot confirm the stop.
   {
@@ -1302,7 +1301,10 @@ type ReplyGate = {
   readonly release: () => void;
 };
 
-/** Hold the first list of active sessions, which is the last request of one observation. */
+/**
+ * Hold the first list of active sessions. It is the last request only of an observation that cannot
+ * advance.
+ */
 function holdActivity(): ReplyGate {
   const gate = new EventEmitter();
 
@@ -1344,13 +1346,17 @@ function holdActivity(): ReplyGate {
   };
 }
 
-/** Let a second client cancel, and act while it still holds its read of unfinished work. */
-async function cancelWithStaleRead<A>(scene: Scene, session: string, meanwhile: () => Promise<A>) {
+/** Let a second client make a call, and act while its first list of active sessions waits. */
+async function actOnStaleRead<Answer, Failure, Seen>(
+  scene: Scene,
+  call: Effect.Effect<Answer, Failure, Adapter>,
+  meanwhile: () => Promise<Seen>,
+) {
   const gate = holdActivity();
 
   const second = scene.access.connect(gate.send);
 
-  const answering = scene.runWith(second, stopAnswer(session));
+  const answering = scene.runWith(second, call);
 
   try {
     await eventually(gate.holds, Boolean);
@@ -1369,6 +1375,29 @@ async function cancelWithStaleRead<A>(scene: Scene, session: string, meanwhile: 
 
     await answering;
   }
+}
+
+/** Let a second client cancel, and act while it still holds its read of unfinished work. */
+function cancelWithStaleRead<A>(scene: Scene, session: string, meanwhile: () => Promise<A>) {
+  return actOnStaleRead(scene, stopAnswer(session), meanwhile);
+}
+
+/** Read the state once and give its name or the reason of the failure. */
+function stateAnswer(session: string) {
+  return observation(session).pipe(
+    Effect.match({
+      /** Name the failure by its stable reason. */
+      onFailure: ({ reason }) => reason,
+
+      /** Keep the reported state. */
+      onSuccess: ({ state }) => state,
+    }),
+  );
+}
+
+/** The observation proved no end: it reports an unknown state or fails as unknown. */
+function expectNoProvenEnd(answer: string) {
+  expect(["unknown", "UnknownOutcome"]).toContain(answer);
 }
 
 /** Wait until the command of the workspace has written its process ID. */
@@ -1438,28 +1467,15 @@ function cancellingWhile(
 ): Options {
   /** Judge one action at the time of the question. */
   function allow(...[subject, action]: Parameters<Options["allow"]>) {
-    const hasEnded = action === "requestCancellation" && !right.held;
+    const isWithdrawn = action === "requestCancellation" && !right.held;
 
-    return !hasEnded && options.allow(subject, action);
+    return !isWithdrawn && options.allow(subject, action);
   }
 
   return {
     ...options,
     allow,
   };
-}
-
-/** Take the lock of the attempt as a write of the store does. */
-function lockAttempt(sql: SqlClient.SqlClient) {
-  const key = JSON.stringify([
-    "tessera_work",
-    target.projectId,
-    target.runId,
-    target.executionId,
-    target.attemptId,
-  ]);
-
-  return sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
 }
 
 /** The writes of this database that wait for a lock of an attempt. */
@@ -1510,7 +1526,7 @@ function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => vo
       const holdingAgain = Effect.gen(
         /** Act once the second write of the call waits. */
         function* holdSecondWrite() {
-          yield* lockAttempt(sql);
+          yield* lockAttempt(sql, target);
 
           yield* queuedWriters(1);
 
@@ -1518,7 +1534,7 @@ function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => vo
         },
       );
 
-      const second = yield* Deferred.await(queueAgain).pipe(
+      const secondHolder = yield* Deferred.await(queueAgain).pipe(
         Effect.andThen(sql.withTransaction(holdingAgain)),
         Effect.forkChild,
       );
@@ -1526,7 +1542,7 @@ function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => vo
       const holding = Effect.gen(
         /** Start the call, and queue the second holder behind its first write. */
         function* holdFirstWrite() {
-          yield* lockAttempt(sql);
+          yield* lockAttempt(sql, target);
 
           const answering = call();
 
@@ -1544,7 +1560,7 @@ function actBeforeSecondWrite<Answer>(call: () => Promise<Answer>, act: () => vo
 
       const { answering } = yield* sql.withTransaction(holding);
 
-      yield* Fiber.join(second);
+      yield* Fiber.join(secondHolder);
 
       /** Receive the answer of the call. */
       function receive() {
@@ -2379,16 +2395,16 @@ type InventedTree = {
   readonly children: readonly ChildEntry[];
 
   /** Write an extra entry without an ID, which never works. It is listed first. */
-  readonly idleEntry?: unknown;
+  readonly unclearEntry?: unknown;
 };
 
 /** Connect an adapter that sees these entries below a session, and record every interrupt. */
 function connectShownChildren(
   { access }: Scene,
   session: string,
-  { standIn, children, idleEntry }: InventedTree,
+  { standIn, children, unclearEntry }: InventedTree,
 ) {
-  const entries = idleEntry === undefined ? children : [idleEntry, ...children];
+  const entries = unclearEntry === undefined ? children : [unclearEntry, ...children];
 
   /** Answer one page of a list. Only the present list of the session has entries. */
   function answerList({ parentID, archived, cursor }: ListQuery) {
@@ -2466,7 +2482,10 @@ type StoppedTree = {
   /** Count the children of the prompted session. */
   readonly count: number;
 
-  /** Extend the project directory by this text, so that the children work elsewhere. */
+  /**
+   * Extend the project directory by this text, so that the children work elsewhere. Empty text
+   * keeps them in the project's directory.
+   */
   readonly suffix: string;
 };
 
@@ -3252,6 +3271,116 @@ postgresSuite(
     );
 
     test(
+      "report no completion when another client prompts the session during an observation",
+      /** The history was read before the new turn, and the activity before it began. */
+      async function missPromptedTurn() {
+        const laterReply = heldReply();
+
+        await withScene(
+          {
+            parent: [],
+            stray: [laterReply],
+          },
+          /** Save the end, then prompt and interrupt the session while a second client reads. */
+          async function playPromptedTurn(scene) {
+            const session = await startWork(scene);
+
+            await completedState(scene, session);
+
+            /** Let the session work for another client and end that turn without a reply. */
+            async function promptAndInterrupt() {
+              await promptAsStranger(scene, session);
+
+              await requested(laterReply);
+
+              await scene.view.client.session.interrupt({
+                sessionID: session,
+              });
+
+              await rested(scene, session, 2);
+            }
+
+            const { answer } = await actOnStaleRead(
+              scene,
+              stateAnswer(session),
+              promptAndInterrupt,
+            );
+
+            expectNoProvenEnd(answer);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "report no completion when another client prompts a child during an observation",
+      /** The child answers and rests again before the activity is known to the observation. */
+      async function missPromptedChild() {
+        const childReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundChild()],
+            child: [childReply],
+          },
+          /** Save every end, then prompt the child while a second client reads. */
+          async function playPromptedChild(scene) {
+            const session = await completeWorkWithChild(scene, childReply);
+
+            const child = await onlyChild(scene, session);
+
+            /** Let the child work for another client until it rests. */
+            async function promptChild() {
+              await promptAsStranger(scene, child);
+
+              await rested(scene, child, 2);
+            }
+
+            const { answer } = await actOnStaleRead(scene, stateAnswer(session), promptChild);
+
+            expectNoProvenEnd(answer);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
+      "confirm a repeated cancellation that stops a later session of another client",
+      /** The cancellation is saved with every end, and the stop of later work is confirmed. */
+      async function confirmRepeatedCancellation() {
+        const strayReply = heldReply();
+
+        await withScene(
+          {
+            parent: [backgroundCommand(`${untilReleased}; exit 0`)],
+            stray: [strayReply],
+          },
+          /** Save every end, let another client work below the attempt and cancel again. */
+          async function playRepeatedCancellation(scene) {
+            const session = await startWork(scene);
+
+            await rested(scene, session);
+
+            await saveCancelledEnd(scene, session);
+
+            const stray = await startStray(scene, session);
+
+            await requested(strayReply);
+
+            expectReported(await scene.view.activeSessions(), [stray]);
+
+            expectReported(await scene.run(stopAnswer(session)), "requested");
+
+            expectReported(await scene.view.activeSessions(), []);
+          },
+        );
+      },
+      60000,
+    );
+
+    test(
       "cancel the running attempt when a late cancellation finds no saved end",
       /** The same held read without a saved end still cancels the work. */
       async function cancelAfterHeldRead() {
@@ -3720,7 +3849,8 @@ postgresSuite(
 
             await rested(scene, session);
 
-            // The read of the work ends with the activity, so the next list belongs to the stop.
+            // This observation cannot advance, so its read ends with the activity and the next list
+            // belongs to the stop.
             const boundary: Boundary = {
               on: "list children",
               after: "list activity",
@@ -4756,7 +4886,7 @@ postgresSuite(
             const stopped = await stopBelowIncompleteList(scene, session, {
               standIn: await createStray(scene, {}),
               children: inventedChildren(1, session, scene.directory),
-              idleEntry: {
+              unclearEntry: {
                 parentID: session,
               },
             });
