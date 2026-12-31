@@ -303,7 +303,16 @@ The whole call fails in these cases:
 - The connection is unsafe.
 - Another project stands behind the target or the source.
 
-Any later refusal of GitLab makes only its part incomplete.
+Any later refusal of GitLab makes only its part incomplete, except in the cases below. A part
+that stays unconfirmed is never `complete`.
+
+- A failed read of the newest version, at first or in the second look, leaves the files, the
+  pipelines and every list of jobs and trigger jobs unconfirmed. So does a second read of the
+  merge request that fails but does not end the call.
+- A failed read of the target branch, at first or in the second look, leaves the files
+  unconfirmed.
+- The second look confirms the jobs and the trigger jobs of one pipeline together. If it
+  cannot read one of the two lists, both stay unconfirmed.
 
 ### Collect again before a merge
 

@@ -27,10 +27,10 @@ export type Evidence = {
   /** Receive the source of the item. */
   readonly citation: Citation;
 
-  /** Receive the progress of a check or a run. */
+  /** Receive the progress of a check, a run, a pipeline or a job. */
   readonly status?: Progress;
 
-  /** Receive the conclusion of a check or a run. */
+  /** Receive the conclusion of a check, a run, a pipeline or a job. */
   readonly conclusion?: Check["conclusion"];
 
   /** Receive the newest attempt of a run. */

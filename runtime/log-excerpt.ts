@@ -166,13 +166,37 @@ const userValue = new RegExp(
 );
 
 /**
- * Match the end of a secret name with its separator. The first limit covers the end of a real name
- * and keeps a repeated word from reading a long text again. The others cover aligned columns.
+ * Match what separates a name, which can be quoted, from its value. The limits cover aligned
+ * columns.
  */
-const nameEnd = String.raw`[\w-]{0,64}\\?["']?[ \t]{0,64}[:=]{1,2}>?[ \t]{0,64}`;
+const separator = String.raw`\\?["']?[ \t]{0,64}[:=]{1,2}>?[ \t]{0,64}`;
+
+/**
+ * Match the end of a secret name with its separator. The limit covers the end of a real name and
+ * keeps a repeated word from reading a long text again.
+ */
+const nameEnd = String.raw`[\w-]{0,64}${separator}`;
 
 /** Match an assigned passphrase, which usually has several words even without quotes. */
 const passphraseValue = new RegExp(`(passphrase${nameEnd})${notRedacted}${phraseValue}`, "giu");
+
+/**
+ * Match the credential of a registry in a configuration of Docker. Only a quoted value behind the
+ * quoted key `auth` counts, because `auth: ok` and `"auth": true` hold no credential.
+ */
+const dockerCredential = new RegExp(
+  String.raw`(\\?["']auth\\?["'][ \t]{0,64}:[ \t]{0,64})(?:${quotedValue})`,
+  "giu",
+);
+
+/**
+ * Match the credential of a registry in a configuration of npm. A letter or a digit directly before
+ * `_auth` means another name, such as `use_auth`.
+ */
+const npmCredential = new RegExp(
+  `((?<![A-Za-z0-9])_auth${separator})${notRedacted}${secretValue}`,
+  "giu",
+);
 
 /** Match a value that is assigned to a secret name. The search starts at the word in the name. */
 const assignedValue = new RegExp(`(${secretWord}${nameEnd})${notRedacted}${secretValue}`, "giu");
@@ -286,6 +310,14 @@ function listCredentialRules(): readonly LogRule[] {
       replacement: `$1${redacted}`,
     },
     {
+      pattern: dockerCredential,
+      replacement: `$1${redacted}`,
+    },
+    {
+      pattern: npmCredential,
+      replacement: `$1${redacted}`,
+    },
+    {
       pattern: assignedValue,
       replacement: `$1${redacted}`,
     },
@@ -310,10 +342,10 @@ function applyRules(text: string, rules: readonly LogRule[]) {
 
 /**
  * Replace known forms of credentials in a text that someone wrote. It covers tokens, authorization
- * headers, addresses with a password or a signature, user options with a password, assigned secrets
- * and private keys. Every other character stays, also a hidden one, so that a later reader can mark
- * it. A credential that a hidden character splits is therefore not recognized. An unknown form can
- * remain too, so the result is still private. It sends no request.
+ * headers, addresses with a password or a signature, user options with a password, the credential of
+ * a registry, assigned secrets and private keys. Every other character stays, also a hidden one, so
+ * that a later reader can mark it. A credential that a hidden character splits is therefore not
+ * recognized. An unknown form can remain too, so the result is still private. It sends no request.
  * @param text Complete text, because a form that was cut is not recognized.
  * @returns The text with every recognized credential replaced.
  */
@@ -532,6 +564,39 @@ function lacksEnd(text: string, { marker, endsWithMarker = false }: ExcerptLimit
   return mustEndWithMarker && !endsWithMarkedLine(text, marker);
 }
 
+/** Describe a log that the runner cut at its own limit, from its text without the notice. */
+function cutByRunner(output: string): LogText {
+  return {
+    text: dropCutLine(output),
+    missing: "limit",
+  };
+}
+
+/** Describe a log that lacks its end without a known reason. */
+function withoutEnd(text: string): LogText {
+  return {
+    text: dropCutLine(text),
+    missing: "end",
+  };
+}
+
+/** Describe a log that lacks nothing. */
+function wholeLog(text: string): LogText {
+  return {
+    text,
+    missing: "nothing",
+  };
+}
+
+/** Describe a log that this read cut at the limit of bytes. */
+function cutByRead(text: string): LogText {
+  return {
+    // The dropped line can contain the beginning of a credential that no rule recognizes.
+    text: text.slice(0, findLastEnd(text)),
+    missing: "limit",
+  };
+}
+
 /** Look for a cut in a log that was received completely. */
 function inspectWhole(text: string, limits: ExcerptLimits): LogText {
   // A job can print the same words, so the notice counts only at the very end. A job that ends with
@@ -539,38 +604,17 @@ function inspectWhole(text: string, limits: ExcerptLimits): LogText {
   const output = text.replace(runnerNotice, "");
 
   if (output !== text) {
-    return {
-      text: dropCutLine(output),
-      missing: "limit",
-    };
+    return cutByRunner(output);
   }
 
-  if (lacksEnd(text, limits)) {
-    return {
-      text: dropCutLine(text),
-      missing: "end",
-    };
-  }
-
-  return {
-    text,
-    missing: "nothing",
-  };
+  return lacksEnd(text, limits) ? withoutEnd(text) : wholeLog(text);
 }
 
 /** Decode the received bytes and find out whether anything is missing behind them. */
 function decodeStart({ bytes, isWhole }: LogStart, limits: ExcerptLimits): LogText {
   const text = new TextDecoder().decode(bytes);
 
-  if (isWhole) {
-    return inspectWhole(text, limits);
-  }
-
-  return {
-    // The dropped line can contain the beginning of a credential that no rule recognizes.
-    text: text.slice(0, findLastEnd(text)),
-    missing: "limit",
-  };
+  return isWhole ? inspectWhole(text, limits) : cutByRead(text);
 }
 
 /** Drop the last line of every stream, because a missing line could continue it. */

@@ -382,7 +382,7 @@ function childPipeline(origin: string, id: number, changes: Partial<WirePipeline
 }
 
 /** Build a successful pipeline of the merge request for the commit before the head. */
-function olderPipeline(origin: string, id: number) {
+function previousHeadPipeline(origin: string, id: number) {
   return pipeline(origin, id, {
     sha: commits.previousHead,
   });
@@ -583,18 +583,23 @@ function attemptsOf(world: World) {
   return world.arrivals.get(filesRead(1));
 }
 
+/** List the changes that wait for this read of a resource. */
+function dueChanges({ planned }: World, resource: string, arrival: number) {
+  /** Select the changes of this read. */
+  function isDue(change: Planned) {
+    return change.resource === resource && change.arrival === arrival;
+  }
+
+  return planned.filter(isDue);
+}
+
 /** Count one read and apply the changes that wait for it. */
 function arrive(world: World, resource: string) {
   const arrival = (world.arrivals.get(resource) ?? 0) + 1;
 
   world.arrivals.set(resource, arrival);
 
-  /** Select the changes of this read. */
-  function isDue(planned: Planned) {
-    return planned.resource === resource && planned.arrival === arrival;
-  }
-
-  const due = world.planned.filter(isDue);
+  const due = dueChanges(world, resource, arrival);
 
   for (const { change } of due) {
     change();
@@ -1214,6 +1219,11 @@ function collectDelayed(setting: Setting, delay: Delay) {
   );
 }
 
+/** Name the reads of the logs of these jobs, in the given order. */
+function logReadsOf(ids: readonly number[]) {
+  return ids.map(logRead);
+}
+
 /** List the reads of logs in a stable order. */
 function logsAsked({ arrivals }: World) {
   /** Detect a read that arrived. */
@@ -1221,20 +1231,25 @@ function logsAsked({ arrivals }: World) {
     return arrivals.has(resource);
   }
 
-  return logIds.map(logRead).filter(hasArrived).toSorted();
+  return logReadsOf(logIds).filter(hasArrived).toSorted();
+}
+
+/** List the reads of the resources in the order of their first arrival. */
+function arrivedReads({ arrivals }: World) {
+  // A map keeps its keys in the order in which they were added.
+  return [...arrivals.keys()];
 }
 
 /** List the reads of logs in the order of their first arrival. */
-function logsInOrder({ arrivals }: World) {
-  const logResources = new Set(logIds.map(logRead));
+function logsInOrder(world: World) {
+  const logResources = new Set(logReadsOf(logIds));
 
   /** Detect the read of a log. */
   function isLogRead(resource: string) {
     return logResources.has(resource);
   }
 
-  // A map keeps its keys in the order in which they were added.
-  return [...arrivals.keys()].filter(isLogRead);
+  return arrivedReads(world).filter(isLogRead);
 }
 
 /** Require the job of the first pipeline that started for the merge request. */
@@ -1324,7 +1339,7 @@ function jobOf(record: ChangeInspection, pipelineId: string, id: string): Pipeli
 }
 
 /** Describe any part of the record, or its absence. */
-type Section =
+type RecordedPart =
   /** A part of the record. */
   | {
       /** How much was read. */
@@ -1338,7 +1353,7 @@ type Section =
   | undefined;
 
 /** Reduce any part to its coverage, its reason and the number of its items. */
-function extentOf(section: Section) {
+function extentOf(section: RecordedPart) {
   return section && [section.coverage, section.reason, section.items.length];
 }
 
@@ -1944,7 +1959,7 @@ const quotesRedactedLog = Effect.fn(function* (setting: Setting) {
       "The required check reports one broken expectation.",
       // Joined from parts, so that no scanner takes this source for a credential.
       ["export API_TOKEN", logSecretMarker].join("="),
-      "ERROR: Job failed: exit code 1",
+      failureEnd,
     ]),
   );
 
@@ -1986,10 +2001,7 @@ const keepsAllowedFailure = Effect.fn(function* (setting: Setting) {
 
   world.logs.set(
     5001,
-    logAnswer([
-      "The required check reports one broken expectation.",
-      "ERROR: Job failed: exit code 1",
-    ]),
+    logAnswer(["The required check reports one broken expectation.", failureEnd]),
   );
 
   const record = yield* collect(setting);
@@ -2415,6 +2427,11 @@ function inServerOrder(attempts: readonly WireJob[], newestFirst: boolean) {
   return newestFirst ? attempts.toReversed() : attempts;
 }
 
+/** Write identifiers as the record names them, in a stable order. */
+function sortedIdTexts(ids: readonly number[]) {
+  return ids.map(String).toSorted();
+}
+
 /** Require both attempts, the earlier one as replaced, and the expected judgement. */
 function expectBothAttempts(
   record: ChangeInspection,
@@ -2423,9 +2440,7 @@ function expectBothAttempts(
 ) {
   const [earlierId, laterId] = ids;
 
-  const expectedIds = ids.map(String).toSorted();
-
-  expect(idsOf(pipelineOf(record, "1001").jobs.items)).toEqual(expectedIds);
+  expect(idsOf(pipelineOf(record, "1001").jobs.items)).toEqual(sortedIdTexts(ids));
 
   expect(jobOf(record, "1001", String(earlierId)).superseded).toBe(true);
 
@@ -2500,7 +2515,7 @@ function ignoresOlderSuccess({ hasSkippedPipeline, judgement }: Push) {
   return Effect.fn(function* judgeAfterPush(setting: Setting) {
     const { world } = setting;
 
-    const older = olderPipeline(world.origin, 1000);
+    const older = previousHeadPipeline(world.origin, 1000);
 
     const current = pipeline(world.origin, 1001, {
       status: "skipped",
@@ -2727,7 +2742,8 @@ function passedChildJobs(child: WirePipeline) {
 }
 
 /**
- * Move the child pipeline of the sound world into another project.
+ * Move the child pipeline of the sound world into another project. The moved child also runs for
+ * another commit.
  *
  * @param world World to change.
  * @param projectId Project that runs the child, the unrelated one by default.
@@ -2919,6 +2935,16 @@ function expectListsDiscarded(record: ChangeInspection) {
   expect(extentOf(record.pipelines)).toEqual(["unavailable", "changed", 0]);
 }
 
+/** Require the discarded parts that the caller names and a judgement that does not pass. */
+function expectStoppedDiscard(
+  record: ChangeInspection,
+  expectDiscarded: (discarded: ChangeInspection) => void,
+) {
+  expectDiscarded(record);
+
+  expect(verdict(record).status).not.toBe("passed");
+}
+
 /** Require only the pushed commit and a passed gate for it. */
 function expectPassedPushedCommit(record: ChangeInspection, world: World) {
   expectOnlyPushedCommit(record, world);
@@ -2995,12 +3021,7 @@ function expectShownRetry(record: ChangeInspection, attempts: number | undefined
 const showsRetryBetweenLooks = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
 
-  /** Add a later attempt that failed. */
-  function retryAndFail() {
-    addFailedRetry(world);
-  }
-
-  beforeSecondLook(world, jobsRead(1001, 1), retryAndFail);
+  beforeSecondLook(world, jobsRead(1001, 1), boundTo(world, addFailedRetry));
 
   const record = yield* collect(setting);
 
@@ -3146,12 +3167,7 @@ function seesMovedField({ arrange, resource, arrival, move, expectRecord }: Move
 
     arrange?.(world);
 
-    /** Move the field. */
-    function moveNow() {
-      move(world);
-    }
-
-    changeBeforeRead(world, resource, arrival, moveNow);
+    changeBeforeRead(world, resource, arrival, boundTo(world, move));
 
     const record = yield* collect(setting);
 
@@ -3185,7 +3201,7 @@ function expectReorderedCollection(record: ChangeInspection, world: World) {
 const ignoresOrder = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
 
-  const older = olderPipeline(world.origin, 999);
+  const older = previousHeadPipeline(world.origin, 999);
 
   world.listed = [...world.listed, older];
 
@@ -3296,9 +3312,11 @@ const restlessParts: readonly Restless[] = [
     move: function moveTarget(world, attempt) {
       world.targetTip = attempt === 1 ? commits.movedTip : thirdCommit;
     },
-    /** Require an unknown tip. */
+    /** Require an unknown tip and an unknown comparison base. */
     expectDiscarded: function unknownTip(record) {
       expect(record.candidate.targetTip).toBeNull();
+
+      expect(record.candidate.comparisonBase).toBeNull();
 
       expect(extentOf(record.files)).toEqual(["unavailable", "changed", 0]);
     },
@@ -3306,9 +3324,9 @@ const restlessParts: readonly Restless[] = [
   {
     title: "drops the pipelines when their list keeps moving",
     resource: pipelinesRead(1),
-    /** Add an older pipeline. */
+    /** Add a pipeline of the previous head. */
     move: function addPipeline(world, attempt) {
-      const added = olderPipeline(world.origin, 1002 + attempt);
+      const added = previousHeadPipeline(world.origin, 1002 + attempt);
 
       world.listed = [...world.listed, added];
     },
@@ -3346,16 +3364,6 @@ const restlessParts: readonly Restless[] = [
     expectDiscarded: expectPipelinesDiscarded,
   },
 ];
-
-/** Require the discarded parts that the row names and a judgement that does not pass. */
-function expectStoppedDiscard(
-  record: ChangeInspection,
-  expectDiscarded: Restless["expectDiscarded"],
-) {
-  expectDiscarded(record);
-
-  expect(verdict(record).status).not.toBe("passed");
-}
 
 /** Build the scenario of one restless part. */
 function discardsRestlessPart({ resource, move, expectDiscarded }: Restless) {
@@ -3436,12 +3444,7 @@ function failsCall({ lose, reason }: Loss) {
   return Effect.fn(function* loss(setting: Setting) {
     const { world } = setting;
 
-    /** Apply the loss. */
-    function loseNow() {
-      lose(world);
-    }
-
-    changeBeforeRead(world, jobsRead(1001, 1), 1, loseNow);
+    changeBeforeRead(world, jobsRead(1001, 1), 1, boundTo(world, lose));
 
     const observed = yield* Effect.result(collect(setting));
 
@@ -3505,6 +3508,7 @@ const failsSecondAttempt = Effect.fn(function* (setting: Setting) {
 
   changeBeforeRead(world, jobsRead(1001, 1), 1, pushOnce);
 
+  // The fourth read of the merge request is the first read of the second attempt.
   changeBeforeRead(world, changeRead(), 4, failChange);
 
   const observed = yield* Effect.result(collect(setting));
@@ -3647,7 +3651,7 @@ for (const row of withdrawals) {
   it.effect(row.title, onWorld(failsWithdrawnCall(row)));
 }
 
-/** Require that the limited read was the last request and that both lists say why they stayed. */
+/** Require that nothing follows the limited read and that both lists say why they stayed unread. */
 function expectStopAtRateLimit(
   record: ChangeInspection,
   requests: ReturnType<LoopbackServer["requests"]>,
@@ -3720,10 +3724,10 @@ const limitsJobPages = Effect.fn(function* (setting: Setting) {
 it.effect("marks a job list beyond five pages as truncated", onWorld(limitsJobPages));
 
 /** Build as many pipelines of an older commit as asked. */
-function olderPipelines(origin: string, length: number) {
+function previousHeadPipelines(origin: string, length: number) {
   /** Build one older pipeline. */
   function olderAt(id: number) {
-    return olderPipeline(origin, id);
+    return previousHeadPipeline(origin, id);
   }
 
   return idsFrom(100, length).map(olderAt);
@@ -3750,7 +3754,7 @@ function expectCutAfterThreePages(record: ChangeInspection, { arrivals }: World)
 const limitsPipelinePages = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
 
-  world.listed = [...world.listed, ...olderPipelines(world.origin, 300)];
+  world.listed = [...world.listed, ...previousHeadPipelines(world.origin, 300)];
 
   const record = yield* collect(setting);
 
@@ -3774,7 +3778,7 @@ const judgesSecondPage = Effect.fn(function* (setting: Setting) {
     status: "failed",
   });
 
-  world.listed = [...olderPipelines(world.origin, 100), deciding];
+  world.listed = [...previousHeadPipelines(world.origin, 100), deciding];
 
   world.jobs.set(1001, [failedJob(deciding, 5001, "required")]);
 
@@ -4125,13 +4129,21 @@ function allJobsOf({ jobs, triggers }: Pipeline) {
   return [...jobs.items, ...triggers.items];
 }
 
-/** List the citations of the files, the pipelines and their jobs in the order of the record. */
-function citationsOf({ files, pipelines }: ChangeInspection) {
+/** List the jobs and the trigger jobs of all these pipelines. */
+function jobsOfEvery(pipelines: readonly Pipeline[]) {
+  return pipelines.flatMap(allJobsOf);
+}
+
+/** List the files, the pipelines and their jobs in the order of the record. */
+function citedItemsOf({ files, pipelines }: ChangeInspection) {
   const listed = present(pipelines, "pipelines").items;
 
-  const items = [...present(files, "files").items, ...listed, ...listed.flatMap(allJobsOf)];
+  return [...present(files, "files").items, ...listed, ...jobsOfEvery(listed)];
+}
 
-  return items.map(citationOf);
+/** List the citations of the files, the pipelines and their jobs in the order of the record. */
+function citationsOf(record: ChangeInspection) {
+  return citedItemsOf(record).map(citationOf);
 }
 
 /** Require eight cited items and the same citations from the later collection. */
@@ -4208,9 +4220,9 @@ const digestsFileChange = Effect.fn(function* (setting: Setting) {
 
 it.effect("gives another digest to a file with another change", onWorld(digestsFileChange));
 
-/** Require that the job list is not called complete. */
-function expectDoubtfulJobs(record: ChangeInspection) {
-  expect(pipelineOf(record, "1001").jobs.coverage).not.toBe("complete");
+/** Require the doubt of a miscounted job list with each job once. */
+function expectRepeatedJob(record: ChangeInspection) {
+  expect(extentOf(pipelineOf(record, "1001").jobs)).toEqual(["truncated", "count", 100]);
 }
 
 /** Doubt a list in which a job appears on two pages. */
@@ -4223,9 +4235,12 @@ const doubtsRepeatedJob = Effect.fn(function* (setting: Setting) {
 
   world.jobs.set(1001, [...jobs, ...jobs.slice(-1)]);
 
+  // A total of 101 would differ from the 100 jobs. Without one only the repetition shows the doubt.
+  world.hidesTotals = true;
+
   const record = yield* collect(setting);
 
-  expectDoubtfulJobs(record);
+  expectRepeatedJob(record);
 });
 
 it.effect("does not call a list with a repeated job complete", onWorld(doubtsRepeatedJob));
@@ -4494,8 +4509,26 @@ function expectOnlyTargetRequests(requests: readonly string[], target: string) {
   expect(outsideOf(requests, target)).toEqual([]);
 }
 
+/** Detect the address of the log of job 5001. */
+function isRequiredLogAddress(address: string) {
+  return address.endsWith("/jobs/5001/trace");
+}
+
+/** Say whether one of the addresses is that of the log of job 5001. */
+function hasRequiredLogAddress(addresses: readonly string[]) {
+  return addresses.some(isRequiredLogAddress);
+}
+
+/** Require the request of the log of job 5001 among the addresses. */
+function expectLogRequest(requests: readonly string[]) {
+  expect(hasRequiredLogAddress(requests)).toBe(true);
+}
+
 /** Address the target by its path, and never by its number. */
 const addressesTargetByPath = Effect.fn(function* (setting: Setting) {
+  // A failed job makes the collection ask its log, so its address is checked too.
+  failRequiredJob(setting.world);
+
   yield* collect(setting);
 
   const target = `${projectsRoot(setting)}/${targetPath}`;
@@ -4503,6 +4536,8 @@ const addressesTargetByPath = Effect.fn(function* (setting: Setting) {
   const requests = projectRequests(setting);
 
   expectOnlyTargetRequests(requests, target);
+
+  expectLogRequest(requests);
 });
 
 it.effect("addresses the target by its encoded path only", onWorld(addressesTargetByPath));
@@ -4781,7 +4816,7 @@ const comparesCutReason = Effect.fn(function* (setting: Setting) {
 it.effect("collects again for a list that is cut for another reason", onWorld(comparesCutReason));
 
 /** List the given pipelines of the head, each with a successful required job. */
-function crowdWorld(world: World, ids: readonly number[]) {
+function listCrowd(world: World, ids: readonly number[]) {
   /** Build one pipeline of the head. */
   function headPipeline(id: number) {
     return pipeline(world.origin, id);
@@ -4799,7 +4834,7 @@ function crowdWorld(world: World, ids: readonly number[]) {
 }
 
 /** Count the served pipelines whose first page of jobs was asked for. */
-function pipelinesAsked({ arrivals }: World) {
+function countPipelinesAsked({ arrivals }: World) {
   /** Detect a pipeline whose first page of jobs was read. */
   function hasReadFirstJobPage(id: number) {
     return arrivals.has(jobsRead(id, 1));
@@ -4849,7 +4884,7 @@ function expectLimitedHeads(
 ) {
   expect(extentOf(record.pipelines)).toEqual(expected);
 
-  expect(pipelinesAsked(world)).toBe(10);
+  expect(countPipelinesAsked(world)).toBe(10);
 
   expect(world.arrivals.get(jobsRead(lowest, 1))).toBe(lowestReads);
 
@@ -4865,7 +4900,7 @@ function limitsHeads({ length, expected, lowestReads, judgement }: Crowd) {
     // The highest identifiers stay the same, so only the lowest one is added for the limit.
     const ids = crowdHeadIds.slice(-length);
 
-    crowdWorld(world, ids);
+    listCrowd(world, ids);
 
     const record = yield* collect(setting);
 
@@ -4921,7 +4956,7 @@ function startChildrenBehind(world: World, holder: WirePipeline, ids: readonly n
 
 /** Let each of ten head pipelines start the given number of child pipelines. */
 function startChildren(world: World, perHead: number) {
-  crowdWorld(world, crowdHeadIds.slice(0, 10));
+  listCrowd(world, crowdHeadIds.slice(0, 10));
 
   const unused = [...crowdChildIds];
 
@@ -4988,7 +5023,7 @@ function expectFamily(
 ) {
   expect(extentOf(record.pipelines)).toEqual(expected);
 
-  expect(pipelinesAsked(world)).toBe(20);
+  expect(countPipelinesAsked(world)).toBe(20);
 
   expect(outcome(verdict(record))).toEqual(judgement);
 }
@@ -5088,15 +5123,18 @@ const logSelections: readonly LogSelection[] = [
   },
 ];
 
-/** Require the logs of the jobs that count and no complete excerpt for the others. */
+/** Require the logs of exactly these jobs, read in this order. */
+function expectLogOrder(reads: readonly string[], expected: readonly number[]) {
+  expect(reads).toEqual(logReadsOf(expected));
+}
+
+/** Require the logs that the row names and no complete excerpt for the others. */
 function expectSelectedLogs(
   record: ChangeInspection,
   reads: readonly string[],
   { asked, unasked }: Pick<LogSelection, "asked" | "unasked">,
 ) {
-  const expectedReads = asked.map(logRead);
-
-  expect(reads).toEqual(expectedReads);
+  expectLogOrder(reads, asked);
 
   for (const id of asked) {
     expect(jobOf(record, "1001", String(id)).excerpt?.coverage).toBe("complete");
@@ -5119,7 +5157,7 @@ function failedAttempts(holder: WirePipeline, attempts: readonly FailedAttempt[]
 
 /** Build the scenario of one set of failed jobs. */
 function selectsLogs({ attempts, asked, unasked }: LogSelection) {
-  /** Compare the logs that were read with the jobs that count. */
+  /** Compare the logs that were read with the logs that the row names. */
   return Effect.fn(function* selection(setting: Setting) {
     const { world } = setting;
 
@@ -5141,6 +5179,33 @@ function selectsLogs({ attempts, asked, unasked }: LogSelection) {
 for (const row of logSelections) {
   it.effect(row.title, onWorld(selectsLogs(row)));
 }
+
+/** Require the log of the failed job alone, not of the failed trigger job. */
+function expectOnlyJobLog(reads: readonly string[]) {
+  expect(reads).toEqual([logRead(5001)]);
+}
+
+/** Ask no log of a trigger job, which has none, even if it failed. */
+const asksNoTriggerLog = Effect.fn(function* (setting: Setting) {
+  const { world } = setting;
+
+  const parent = firstListed(world);
+
+  const failedTrigger: WireTrigger = {
+    ...failedJob(parent, 5003, "child"),
+    downstream_pipeline: null,
+  };
+
+  failRequiredJob(world);
+
+  world.triggers.set(1001, [failedTrigger]);
+
+  yield* collect(setting);
+
+  expectOnlyJobLog(logsAsked(world));
+});
+
+it.effect("asks no log of a failed trigger job", onWorld(asksNoTriggerLog));
 
 /** Require five reads of logs, one of them for the child job, and the quote of that job. */
 function expectCurrentFailureQuoted(record: ChangeInspection, reads: readonly string[]) {
@@ -5194,13 +5259,6 @@ it.effect(
   onWorld(quotesCurrentFailureFirst),
 );
 
-/** Require the logs of every job that counts, and none of a replaced attempt. */
-function expectCountedLogs(reads: readonly string[]) {
-  const countedReads = [5007, 5011, 5012, 5013, 5014].map(logRead);
-
-  expect(reads).toEqual(countedReads);
-}
-
 /** Read the logs of an older pipeline before those of attempts that a later one replaced. */
 const quotesReplacedAttemptsLast = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
@@ -5230,7 +5288,8 @@ const quotesReplacedAttemptsLast = Effect.fn(function* (setting: Setting) {
 
   yield* collect(setting);
 
-  expectCountedLogs(logsAsked(world));
+  // Every job that counts, and no replaced attempt.
+  expectLogOrder(logsAsked(world), [5007, 5011, 5012, 5013, 5014]);
 });
 
 it.effect(
@@ -5401,13 +5460,6 @@ const logOrders: readonly LogOrder[] = [
   },
 ];
 
-/** Require the logs of exactly these jobs, read in this order. */
-function expectLogOrder(reads: readonly string[], expected: readonly number[]) {
-  const expectedReads = expected.map(logRead);
-
-  expect(reads).toEqual(expectedReads);
-}
-
 /** Build the scenario of one order of logs. */
 function readsLogsInOrder({ arrange, expected }: LogOrder) {
   /** Collect and compare the order of the reads. */
@@ -5426,13 +5478,14 @@ for (const row of logOrders) {
   it.effect(row.title, onWorld(readsLogsInOrder(row)));
 }
 
-/** Require the reads of the five jobs that count and the quote of the first child job. */
+/**
+ * Require the reads of the first five of the six jobs that count and the quote of the first child
+ * job.
+ */
 function expectChildLogs(record: ChangeInspection, reads: readonly string[]) {
   const excerpt = present(jobOf(record, "1002", "5010").excerpt, "excerpt");
 
-  const countedReads = [5007, 5008, 5009, 5010, 5011].map(logRead);
-
-  expect(reads).toEqual(countedReads);
+  expectLogOrder(reads, [5007, 5008, 5009, 5010, 5011]);
 
   expect(excerpt.coverage).toBe("complete");
 
@@ -5813,21 +5866,21 @@ const lostReads: readonly LostRead[] = [
     title: "does not confirm anything when the second read of the merge request fails",
     resource: changeRead(),
     fault: serverError,
-    parts: [filesPart, pipelinesPart],
+    parts: [filesPart, pipelinesPart, jobsPart, triggersPart],
     reason: undefined,
   },
   {
     title: "does not confirm anything when the second read of the version is refused",
     resource: versionsRead(),
     fault: forbidden,
-    parts: [filesPart, pipelinesPart],
+    parts: [filesPart, pipelinesPart, jobsPart, triggersPart],
     reason: "refused",
   },
   {
     title: "does not confirm anything when the second read of the version fails",
     resource: versionsRead(),
     fault: serverError,
-    parts: [filesPart, pipelinesPart],
+    parts: [filesPart, pipelinesPart, jobsPart, triggersPart],
     reason: undefined,
   },
   {
@@ -6302,13 +6355,16 @@ function changeKindOf({
   return change;
 }
 
+/** List what happened to each changed file. */
+function changeKindsOf(record: ChangeInspection) {
+  return present(record.files, "files").items.map(changeKindOf);
+}
+
 /** Require both sides of a file with another type as complete and accepted. */
 function expectBothSides(record: ChangeInspection) {
   expect(extentOf(record.files)).toEqual(["complete", undefined, 2]);
 
-  const changeKinds = present(record.files, "files").items.map(changeKindOf);
-
-  expect(changeKinds).toEqual(["removed", "added"]);
+  expect(changeKindsOf(record)).toEqual(["removed", "added"]);
 
   expect(outcome(verdict(record))).toEqual(passed);
 }
@@ -6324,18 +6380,25 @@ const keepsChangedType = Effect.fn(function* (setting: Setting) {
 
 it.effect("lists a file with another type as removed and added", onWorld(keepsChangedType));
 
-/** Require that the file list is not called complete. */
-function expectDoubtfulFiles(record: ChangeInspection) {
-  expect(present(record.files, "files").coverage).not.toBe("complete");
+/** Require the doubt of a miscounted file list with each file once. */
+function expectRepeatedFile(record: ChangeInspection) {
+  expect(extentOf(record.files)).toEqual(["truncated", "count", 1]);
 }
 
 /** Do not call a list complete that names one path twice with the same kind of change. */
 const doubtsRepeatedFile = Effect.fn(function* (setting: Setting) {
-  setting.world.files = [addedFile("notes/one.txt"), addedFile("notes/one.txt")];
+  const { world } = setting;
+
+  world.files = [addedFile("notes/one.txt"), addedFile("notes/one.txt")];
+
+  // The host would count two files. It names one and no total, so only the repetition shows it.
+  world.changesCount = "1";
+
+  world.hidesTotals = true;
 
   const record = yield* collect(setting);
 
-  expectDoubtfulFiles(record);
+  expectRepeatedFile(record);
 });
 
 it.effect("does not call a list with a repeated file complete", onWorld(doubtsRepeatedFile));
@@ -6677,7 +6740,10 @@ type StrayJob = {
   readonly check: RequiredCheck;
 };
 
-/** List a stray job and a stray trigger job. */
+/**
+ * List a stray job and a stray trigger job of another pipeline, a job of another project and a job
+ * of another commit.
+ */
 const strayJobs: readonly StrayJob[] = [
   {
     title: "takes no job list that holds a job of another pipeline",
@@ -6716,7 +6782,7 @@ const strayJobs: readonly StrayJob[] = [
     title: "takes no job list that holds a job of another commit",
     /** List a job whose pipeline differs in its commit alone. */
     plant: function plantOtherCommit(world) {
-      const earlier = olderPipeline(world.origin, 1001);
+      const earlier = previousHeadPipeline(world.origin, 1001);
 
       world.jobs.set(1001, [job(earlier, 5001, "required")]);
     },
@@ -6914,6 +6980,7 @@ const takesSoundVersion = Effect.fn(function* (setting: Setting) {
     world.versionHead = null;
   }
 
+  // The torn first attempt reads the version once, so read 2 is the first look of the second one.
   changeBeforeRead(world, versionsRead(), 2, catchUp);
 
   const record = yield* collect(setting);
@@ -7004,7 +7071,7 @@ function expectUnreadJobs(record: ChangeInspection, { arrivals }: World) {
 const leavesOlderJobsUnread = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
 
-  const older = olderPipeline(world.origin, 1000);
+  const older = previousHeadPipeline(world.origin, 1000);
 
   world.listed = [...world.listed, older];
 
@@ -7123,9 +7190,7 @@ function expectStoppedLogs(record: ChangeInspection, reads: readonly string[]) {
 const stopsLogsAtRateLimit = Effect.fn(function* (setting: Setting) {
   const { world } = setting;
 
-  const parent = firstListed(world);
-
-  world.jobs.set(1001, [failedJob(parent, 5001, "required"), failedJob(parent, 5002, "optional")]);
+  failBothJobs(world);
 
   world.logs.set(5001, throttled());
 
@@ -7288,10 +7353,18 @@ const dropsRestlessBranch = Effect.fn(function* (setting: Setting) {
 it.effect("names no target branch that keeps changing", onWorld(dropsRestlessBranch));
 
 /** Require the time of comparison between the looks and the time of observation behind both. */
-function expectLookTimes({ comparedAt, observedAt }: ChangeInspection) {
-  expect(comparedAt).toBe(2_000);
+function expectLookTimes(
+  { comparedAt, observedAt }: ChangeInspection,
+  expected: {
+    /** Time at which the second look starts, in milliseconds. */
+    readonly comparedAt: number;
+    /** Time at which the second look ends, in milliseconds. */
+    readonly observedAt: number;
+  },
+) {
+  expect(comparedAt).toBe(expected.comparedAt);
 
-  expect(observedAt).toBe(11_000);
+  expect(observedAt).toBe(expected.observedAt);
 }
 
 /** Name a time of comparison that lies before the second look. */
@@ -7302,14 +7375,18 @@ const timesComparisonFirst = Effect.fn(function* (setting: Setting) {
     millis: 0,
   };
 
+  const firstLookMillis = 1_000;
+
+  const secondLookMillis = 10_000;
+
   /** Let the time pass while the first look runs. */
   function passFirstLook() {
-    delay.millis = 1_000;
+    delay.millis = firstLookMillis;
   }
 
   /** Let more time pass while the second look runs. */
   function passSecondLook() {
-    delay.millis = 10_000;
+    delay.millis = secondLookMillis;
   }
 
   changeBeforeRead(world, jobsRead(1001, 1), 1, passFirstLook);
@@ -7318,7 +7395,10 @@ const timesComparisonFirst = Effect.fn(function* (setting: Setting) {
 
   const record = yield* collectDelayed(setting, delay);
 
-  expectLookTimes(record);
+  expectLookTimes(record, {
+    comparedAt: clockBase + firstLookMillis,
+    observedAt: clockBase + secondLookMillis,
+  });
 });
 
 it.effect("takes the time of comparison before the second look", onWorld(timesComparisonFirst));

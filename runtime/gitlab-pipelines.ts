@@ -313,6 +313,9 @@ function linkTo({ href }: URL): ItemLink {
 /**
  * Keep the address of a page only if it belongs to the installation and names no user. A malformed
  * address is left out like a foreign one, because a link proves nothing.
+ * @param project Project of the item, whose installation must hold the page.
+ * @param reported Address in the answer of GitLab.
+ * @returns The resolved address as the link, or no field without a usable address.
  */
 function linkFrom({ instance }: CitedProject, reported: Reported<string>): ItemLink {
   const address = reported ?? "";
@@ -326,14 +329,22 @@ function linkFrom({ instance }: CitedProject, reported: Reported<string>): ItemL
   return isOwnPage(page, instance) ? linkTo(page) : withoutLink();
 }
 
-/** Read a count that GitLab sends as text. Anything except a decimal number names no count. */
+/**
+ * Read a count that GitLab sends as text.
+ * @param reported Text in the answer of GitLab, which can be absent.
+ * @returns The count, or null for anything except a decimal number.
+ */
 function decimalCount(reported: Reported<string>) {
   const digits = reported ?? "";
 
   return /^[0-9]+$/u.test(digits) ? Number(digits) : null;
 }
 
-/** Translate a count of files. GitLab puts a plus sign behind the count of a list that it cut. */
+/**
+ * Translate a count of files. GitLab puts a plus sign behind the count of a list that it cut.
+ * @param reported Count in the answer of GitLab, which can be absent.
+ * @returns The count, `cut` for a cut list, or null without a usable count.
+ */
 function fileCountOf(reported: Reported<string>): FileCount {
   const isCut = reported?.endsWith("+") ?? false;
 
@@ -372,7 +383,12 @@ function linesWithSign(diff: string, sign: string) {
   return diff.split("\n").filter(hasSign);
 }
 
-/** Count the lines with a sign. */
+/**
+ * Count the lines with a sign.
+ * @param diff Changed lines in unified form, without a file header.
+ * @param sign Sign at the start of a counted line, such as `+`.
+ * @returns The number of lines that start with the sign.
+ */
 function countLines(diff: string, sign: string) {
   const lines = linesWithSign(diff, sign);
 

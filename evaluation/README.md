@@ -63,7 +63,9 @@ This requirement accepts the job `test` in the pipeline that the trigger job
 
 - `source` names what must have started the first pipeline. `projectId`
   names its project, which is the target repository by default. Name the
-  fork there if its pipelines count. A pipeline that a trigger job started
+  fork there if its pipelines count. The owner of the fork controls its
+  variables, its runners and the path of its CI file, so this evidence is
+  only as trustworthy as that owner. A pipeline that a trigger job started
   is never the first one, so a job in it needs its trigger jobs in `through`.
 - `through` lists one or two trigger jobs. Each started pipeline must run in
   the project of the one before unless the step names another `projectId`.
@@ -86,14 +88,16 @@ counts, and in it only the newest attempt of the job. A green pipeline does
 not replace a missing job, and an older success does not hide a later
 failure. A required job must succeed even if it sets `allow_failure`.
 
-A pipeline for a merged result or a merge train runs for another commit than
-the newest one of the merge request. It neither satisfies nor blocks a
-requirement for that commit, even if it is newer and failed. If no first
-pipeline fits, it can only explain the miss as `wrongRevision`.
+A pipeline for a merged result or a merge train counts only if it ran for the
+judged commit itself. It usually runs for another commit. It then neither
+satisfies nor blocks the requirement, even if it is newer and failed. If no
+first pipeline fits, it can only explain the miss as `wrongRevision`.
 
 A job that does not exist is reported as `missing`, or as `pending` while its
 pipeline still runs. Evidence that was not read completely, or whose newest
-item is unclear, is reported as `incompleteCoverage`.
+item is unclear, is reported as `incompleteCoverage`. A record without
+`pipelines`, such as one from `inspectChange`, always gives
+`incompleteCoverage` for this requirement.
 
 The state of a trigger job counts only if it started no pipeline. It is then
 reported as `failed`, `pending` or `notSucceeded`, and as `missing` if it
@@ -106,13 +110,18 @@ If no first pipeline fits, the first of these reasons that applies is reported:
    source can differ too.
 3. `wrongRevision`: a pipeline differs only in its commit.
 
-Any other pipeline explains nothing, so the result is `missing`. None of these
-results passes.
+Any other pipeline explains nothing, so the result is `missing`. A pipeline
+that a trigger job started explains no miss either. None of these results
+passes.
 
 Two caveats can accompany a pass:
 
-- `workflowUnverified` accompanies every judged job. A variable or an
-  included file can change what the job does without a finding.
+- `workflowUnverified` accompanies every judged job. A variable, an included
+  file or a project setting can change what the job does without a finding.
+  So can an older copy of the pipeline file. GitLab runs the file as the
+  branch has it, but the changed files are compared with the common ancestor.
+  If the branch began before the target changed the file, the older copy runs
+  and nothing reports it.
 - `testedCommitUnknown` is added when a trigger job led to another project.
   The commit of that project does not show which change was tested.
 

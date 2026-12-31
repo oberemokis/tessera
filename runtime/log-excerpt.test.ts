@@ -85,6 +85,17 @@ function tokenForm(name: string, parts: readonly string[], separator: string): F
   };
 }
 
+/**
+ * Describe a token whose body holds other characters than letters and digits. The exact line shows
+ * that no part of it stays.
+ */
+function mixedTokenForm(name: string, parts: readonly string[], separator: string): Form {
+  return {
+    ...tokenForm(name, parts, separator),
+    kept: ["Publishing with [redacted] now"],
+  };
+}
+
 /** Describe a token of GitHub with a short prefix. */
 function githubForm(prefix: string) {
   return tokenForm(`a ${prefix} token`, [prefix, "A".repeat(36)], "_");
@@ -131,6 +142,23 @@ function assignmentForm(prefix: string, suffix = ""): Form {
     text: `${prefix}${value("Q")}${suffix}`,
     secrets: [value("Q")],
     kept: [prefix.replace(/[\s="':]+$/u, "")],
+  };
+}
+
+/** Escape every quotation mark with a backslash, as inside a JSON string. */
+function escapeQuotes(text: string) {
+  return text.replaceAll('"', String.raw`\"`);
+}
+
+/** Describe the credential of a container registry in a configuration on one line. */
+function registryForm(name: string, write: (text: string) => string): Form {
+  const configuration = `{"auths":{"registry.example":{"auth":"${value("Q")}"}}}`;
+
+  return {
+    name,
+    text: write(configuration),
+    secrets: [value("Q")],
+    kept: [write('"auths"'), write('"registry.example"')],
   };
 }
 
@@ -246,6 +274,18 @@ function forms(): readonly Form[] {
       "gliamac",
     ].map(gitlabForm),
     tokenForm("a registration token of a runner", ["GR1348941", value("D")], ""),
+    mixedTokenForm("a glcbt token with a number before it", ["glcbt", `64_${value("D")}`], "-"),
+    mixedTokenForm(
+      "a glpat token with two dots",
+      ["glpat", `${"D".repeat(20)}.01.${"E".repeat(20)}`],
+      "-",
+    ),
+    mixedTokenForm("a glrt token with a hyphen inside", ["glrt", "DDDDDDDDDD-EEEEEEEEEE"], "-"),
+    mixedTokenForm(
+      "a registration token with a hyphen and an underscore",
+      ["GR1348941", `DDD-EEE_${value("D")}`],
+      "",
+    ),
     assignmentForm("_gitlab_session="),
     ...["xoxb", "xoxp", "xoxa", "xoxr", "xoxs"].map(slackForm),
     tokenForm("an npm token", ["npm", "F".repeat(36)], "_"),
@@ -280,6 +320,11 @@ function forms(): readonly Form[] {
     assignmentForm("PRIVATE_KEY="),
     assignmentForm("Signature="),
     assignmentForm("passphrase: "),
+    assignmentForm('"auth": "', '"'),
+    registryForm("a registry credential on one line", plain),
+    registryForm("a registry credential inside a JSON string", escapeQuotes),
+    assignmentForm("//registry.example/:_auth="),
+    assignmentForm("_auth = "),
     quotedForm("DB_PASSWORD=", '"'),
     quotedForm("secret: ", "'"),
     quotedForm("--token ", '"'),
@@ -359,6 +404,9 @@ it.each<[string, string]>([
   ["a unique sort", "sort -u names.txt"],
   ["a word that begins like a GitLab token", "glossary-of-the-whole-project"],
   ["a word that begins like a registration token", "the prefix GR1348941-short is no token"],
+  ["the author of a package", '"author": "Somebody Ordinary"'],
+  ["a state of authentication", "auth: ok"],
+  ["a flag of authentication", '"auth": true'],
 ])(
   "keep %s",
   /** Ordinary text stays exactly the same. */
@@ -420,6 +468,9 @@ it.each<[string, string]>([
   ["joined user options", "-u="],
   ["passphrase names", "passphrase "],
   ["spaced password names", `password${" ".repeat(64)}`],
+  ["registry names", "_auth="],
+  ["spaced registry names", `_auth${" ".repeat(64)}`],
+  ["quoted registry names", `"auth":${" ".repeat(64)}`],
 ])(
   "redact a mebibyte of %s in linear time",
   /** A hostile log cannot stall the redaction. */

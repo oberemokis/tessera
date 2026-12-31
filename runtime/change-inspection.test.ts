@@ -2620,6 +2620,12 @@ it.live(
 
         expectFields(judgeChange(record, headScanPolicy), {
           status: "inconclusive",
+          reasons: [
+            {
+              code: "incompleteCoverage",
+              check: headScanPolicy.checks[0],
+            },
+          ],
         });
       },
     ),

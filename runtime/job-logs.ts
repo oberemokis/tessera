@@ -14,8 +14,9 @@ export const logLimit = 5;
 export const logStartLimit = 50_000;
 
 /**
- * Detect work whose conclusion proves a problem. The log of such a job can explain the failure.
- * Every other conclusion only fails to prove a success.
+ * Detect work whose conclusion proves a problem. Every other conclusion only fails to prove a
+ * success. It judges the conclusion alone. The selection of the logs and the gate both use it, so a
+ * wider selection of logs needs a condition of its own.
  * @param work Check, or job of a workflow run or of a pipeline.
  * @returns Whether the work failed or used up its time.
  */

@@ -1070,6 +1070,16 @@ function groupOf({ projectId, source }: Pipeline) {
   return JSON.stringify([projectId, source]);
 }
 
+/** List the pipelines of the head that no trigger job started, the newest first. */
+function listHeadPipelines(pipelines: readonly Pipeline[], head: string): readonly Pipeline[] {
+  /** Compare the commit and what started the pipeline. */
+  function isOfHead({ sha, kind }: Pipeline) {
+    return sha === head && kind !== "downstream";
+  }
+
+  return pipelines.filter(isOfHead).toSorted(comparePipelines);
+}
+
 /**
  * Select the newest pipeline of the head for each project and source. A pipeline of another commit
  * belongs to no group, so it never displaces one of the head. A started pipeline has none either,
@@ -1078,12 +1088,7 @@ function groupOf({ projectId, source }: Pipeline) {
 function selectNewestOfHead(pipelines: readonly Pipeline[], head: string): readonly Pipeline[] {
   const newest = new Map<string, Pipeline>();
 
-  /** Detect a pipeline of the head that no trigger job started. */
-  function isOfHead({ sha, kind }: Pipeline) {
-    return sha === head && kind !== "downstream";
-  }
-
-  for (const pipeline of pipelines.filter(isOfHead).toSorted(comparePipelines)) {
+  for (const pipeline of listHeadPipelines(pipelines, head)) {
     const group = groupOf(pipeline);
 
     if (!newest.has(group)) {
@@ -1094,11 +1099,16 @@ function selectNewestOfHead(pipelines: readonly Pipeline[], head: string): reado
   return [...newest.values()];
 }
 
+/** List the trigger jobs of a pipeline that no later attempt replaced. */
+function listCountedTriggers({ triggers }: Pipeline): readonly TriggerJob[] {
+  return triggers.items.filter(isCounted);
+}
+
 /** List the identifiers of the pipelines that the counted trigger jobs of a pipeline started. */
-function startedIds({ triggers }: Pipeline): ReadonlySet<string> {
+function startedIds(parent: Pipeline): ReadonlySet<string> {
   const ids = new Set<string>();
 
-  for (const { downstream } of triggers.items.filter(isCounted)) {
+  for (const { downstream } of listCountedTriggers(parent)) {
     if (downstream) {
       ids.add(downstream.pipelineId);
     }
@@ -1142,6 +1152,29 @@ function selectCurrent(pipelines: readonly Pipeline[], head: string): readonly P
   return pipelines.filter(isCurrent);
 }
 
+/** List the pipelines that are not current, in the order of the reads. */
+function listOlder(
+  pipelines: readonly Pipeline[],
+  current: readonly Pipeline[],
+): readonly Pipeline[] {
+  /** Detect a pipeline that something newer replaced. */
+  function isOlder(pipeline: Pipeline) {
+    return !current.includes(pipeline);
+  }
+
+  return pipelines.filter(isOlder);
+}
+
+/** List the jobs of several pipelines that no later attempt replaced. */
+function listCountedJobs(pipelines: readonly Pipeline[]): readonly PipelineJob[] {
+  return pipelines.flatMap(jobsOf).filter(isCounted);
+}
+
+/** List the jobs of several pipelines that a later attempt replaced. */
+function listReplacedJobs(pipelines: readonly Pipeline[]): readonly PipelineJob[] {
+  return pipelines.flatMap(jobsOf).filter(isReplaced);
+}
+
 /**
  * Select the failed jobs whose logs are read, up to the limit of logs. The attempts that count in a
  * current pipeline come first, then those that count in an older one, and last the replaced ones.
@@ -1150,17 +1183,12 @@ function selectCurrent(pipelines: readonly Pipeline[], head: string): readonly P
 function selectFailedJobs(pipelines: readonly Pipeline[], head: string) {
   const current = selectCurrent(pipelines, head);
 
-  /** Detect a pipeline that something newer replaced. */
-  function isOlder(pipeline: Pipeline) {
-    return !current.includes(pipeline);
-  }
-
-  const older = pipelines.filter(isOlder);
+  const older = listOlder(pipelines, current);
 
   const ranked = [
-    ...current.flatMap(jobsOf).filter(isCounted),
-    ...older.flatMap(jobsOf).filter(isCounted),
-    ...pipelines.flatMap(jobsOf).filter(isReplaced),
+    ...listCountedJobs(current),
+    ...listCountedJobs(older),
+    ...listReplacedJobs(pipelines),
   ];
 
   return ranked.filter(hasFailed).slice(0, logLimit);
@@ -1298,8 +1326,14 @@ const collectPipelines = Effect.fn(function* (
  * merge request in either attempt, an access that Tessera withdraws, a refusal of GitLab at the
  * second read of the merge request, the end of the time for the work, an unsafe connection, and
  * another project behind the target or the source, with the reason `Changed`. A reader that was built
- * for another installation or provider fails it as `Misconfigured` before the token is read. Any
- * later refusal of GitLab makes only its part incomplete.
+ * for another installation or provider fails it as `Misconfigured` before the token is read.
+ *
+ * Any later refusal of GitLab makes only its part incomplete, except in these cases. A failed read of
+ * the newest version, at first or in the second look, leaves the files, the pipelines and every list
+ * of jobs and trigger jobs unconfirmed. So does a second read of the merge request that fails but
+ * does not end the call. A failed read of the target branch, at first or in the second look, leaves
+ * the files unconfirmed. If the second look cannot read the jobs or the trigger jobs of a pipeline,
+ * both lists stay unconfirmed. An unconfirmed part is never `complete`.
  *
  * It never sends a request that changes something, and nothing after a rate limit. A job that is
  * retried after the second look can still be missing, so ask again before a merge.

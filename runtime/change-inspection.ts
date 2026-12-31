@@ -58,7 +58,7 @@ export const Coverage = S.Literals([
   "truncated",
   /** The host refused the read to this account. */
   "forbidden",
-  /** The host gave no usable answer, or the part was discarded. */
+  /** The host gave no usable answer, nobody asked for the part, or the part was discarded. */
   "unavailable",
 ]);
 
@@ -71,7 +71,10 @@ export const CoverageReason = S.Literals([
   "limit",
   /** The items repeat or do not match the count that the host reports. */
   "count",
-  /** The change or its checks moved during the read, so the items could belong to two states. */
+  /**
+   * The change, its checks, its pipelines or their jobs moved during the read, so the items could
+   * belong to two states.
+   */
   "changed",
   /** The host asked for fewer requests. */
   "rateLimited",
@@ -159,7 +162,11 @@ export const Citation = S.Struct({
   /** Record the commit that the item concerns, or null when the host names none. */
   revision: S.NullOr(Revision),
 
-  /** Record the digest of the reported content. Another digest for the same item means an edit. */
+  /**
+   * Record the digest of the reported content. Another digest for the same item means an edit. A file
+   * whose type changed can stand in the list twice, with the same `id` and different digests. The
+   * field `change` tells the two entries apart, so this is no edit.
+   */
   digest,
 });
 

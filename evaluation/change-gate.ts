@@ -193,7 +193,8 @@ export type GateCaveat =
    * workflow file is the same at the head, the target tip and the prepared merge. A file was not
    * read, no commit contains it, the target tip is unknown, or the versions differ, which is a
    * finding too. Every counted job has this limit, because included files and project settings can
-   * change it and are not read.
+   * change it and are not read. A branch that began before the target changed the pipeline file also
+   * runs its older copy, and no finding says so.
    */
   | "workflowUnverified"
   /**
@@ -1251,9 +1252,11 @@ function collectCaveats(judgements: readonly Judgement[]): readonly GateCaveat[]
  * first pipeline is the newest one of the judged commit, the declared project and source. Only this
  * one counts, and in it only the newest attempt of the job. The requirement can lead through trigger
  * jobs to a started pipeline, which then must contain the job. A change of the file that defines the
- * first pipeline is a finding, but the file of a started pipeline is not watched. A counted job
- * always carries `workflowUnverified`, and also `testedCommitUnknown` once a trigger job led to
- * another project.
+ * first pipeline is a finding, but the file of a started pipeline is not watched. The change is seen
+ * only against the common ancestor, never against the present target branch. A branch that began
+ * before the target changed the file can therefore run an older definition without a finding. A
+ * counted job always carries `workflowUnverified`, and also `testedCommitUnknown` once a trigger job
+ * led to another project.
  *
  * A counted status carries `producerUnproven` unless the policy promises an exclusive account and
  * the host does not show that producers share it. No caveat changes the status.

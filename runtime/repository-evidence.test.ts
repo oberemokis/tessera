@@ -1066,6 +1066,13 @@ function expectOnlyEvidenceRequest(
   expectEqual(storage.requests().length, 0);
 }
 
+/** Require that the request carried the credential. */
+function expectCredential(
+  request: ReturnType<ChangeServers["api"]["requests"]>[number] | undefined,
+) {
+  expect(request?.headerNames).toContain("authorization");
+}
+
 it.live(
   "stream the body of one authorized GET to the reader",
   onServers(
@@ -1082,7 +1089,9 @@ it.live(
 
         expectOnlyEvidenceRequest(sent, servers);
 
-        expect(servers.api.requests().at(-1)?.headerNames).toContain("authorization");
+        const textRequest = servers.api.requests().at(-1);
+
+        expectCredential(textRequest);
 
         expectReadOnly(servers);
       },
@@ -1116,7 +1125,7 @@ it.live(
   "send nothing to the address of a redirected stream",
   onServers(
     Effect.fn(
-      /** Only a download follows a redirect, even to a permitted storage. */
+      /** A stream refuses a redirect, even to a storage that a download may follow. */
       function* refuseStreamRedirect(servers) {
         serveText(servers);
 

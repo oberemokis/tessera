@@ -45,9 +45,9 @@ export const RequiredJob = S.Struct({
   /**
    * Optionally identify the project that must have run the first pipeline, such as a fork. Without
    * it this is the repository that would receive the change. It must be the target, the source of
-   * the change or one of the `projects` of the collection. No job of any other project was read, so
-   * a pipeline that the change lists from there gives `incompleteCoverage`. If the change lists none
-   * from there, the first pipeline does not exist and the finding explains the miss.
+   * the change or one of the `projects` of the collection. No job of any other project was read. If
+   * the change lists a first pipeline from there that fits the commit and the source, the result is
+   * therefore `incompleteCoverage`. If none fits, the finding explains the miss.
    */
   projectId: S.optionalKey(text),
 
@@ -104,7 +104,10 @@ export type JobFinding = {
 type JobCaveat =
   /** A started pipeline ran in another project, whose commit does not show what was tested. */
   | "testedCommitUnknown"
-  /** Included files and project settings can change the job, and nobody read them. */
+  /**
+   * Included files and project settings can change the job, and nobody read them. A branch that began
+   * before the target changed the pipeline file also runs its older copy, and no finding says so.
+   */
   | "workflowUnverified";
 
 /** Receive what one required job contributes to the result. */
@@ -135,7 +138,11 @@ const wholeNumber = /^\d+$/u;
 /** Rank an identifier that is no whole number below every other one. */
 const unranked = -1n;
 
-/** Rank an item by its identifier, which the host raises with every new item. */
+/**
+ * Rank an item by its identifier, which the host raises with every new item.
+ * @param item Item whose citation carries the identifier.
+ * @returns The identifier as a number, or a rank below every other one if it is no whole number.
+ */
 function rankOf({ citation }: Cited) {
   return wholeNumber.test(citation.id) ? BigInt(citation.id) : unranked;
 }
@@ -573,8 +580,10 @@ function judgeCounted(counted: CountedJob, edits: readonly JobFinding[]): JobJud
  * same commit as there. The state of the pipeline itself proves nothing, because the host can pass
  * it without the job.
  *
- * A change of the file that defines the first pipeline is a finding beside any result of the job.
- * The file that defines a started pipeline is not watched.
+ * A change of the file that defines the first pipeline is a finding beside any result of the job. It
+ * is seen only against the common ancestor of the change and its target, never against the present
+ * target branch. A branch that began before the target changed the file can therefore run an older
+ * definition without a finding. The file that defines a started pipeline is not watched.
  */
 export function judgeJob(
   inspection: ChangeInspection,

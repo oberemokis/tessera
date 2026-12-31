@@ -371,6 +371,11 @@ function expectUnresolved(result: GateResult) {
   });
 }
 
+/** Require that the decoded record keeps every property of the sample. */
+function expectUnchangedSample(decoded: Result.Result<unknown, unknown>, sample: ChangeInspection) {
+  expect(Result.getOrThrow(decoded)).toEqual(sample);
+}
+
 it(
   "keep every field of a pipeline sample through the inspection schema",
   /** A stripped or refused field would hide the reason of a failing test. */
@@ -397,7 +402,7 @@ it(
 
     const decoded = S.decodeUnknownResult(ChangeInspection)(sample);
 
-    expect(Result.getOrThrow(decoded)).toEqual(sample);
+    expectUnchangedSample(decoded, sample);
   },
 );
 
@@ -884,8 +889,6 @@ it(
     expectJudgement(empty, "inconclusive", [onJob("missing")]);
 
     expectJudgement(red, "failed", [onJob("failed", failure.citation)], ["workflowUnverified"]);
-
-    expect(empty).not.toEqual(red);
   },
 );
 
@@ -1087,7 +1090,7 @@ it(
 );
 
 /** Describe one state of the counted job and the single finding that follows. */
-const jobStates: {
+type JobState = {
   /** Name the state. */
   readonly name: string;
 
@@ -1099,30 +1102,10 @@ const jobStates: {
 
   /** Receive the category of the finding. */
   readonly code: GateReason["code"];
-}[] = [
-  {
-    name: "failed",
-    changes: failed,
-    status: "failed",
-    code: "failed",
-  },
-  {
-    name: "failed although it may fail",
-    changes: {
-      ...failed,
-      allowFailure: true,
-    },
-    status: "failed",
-    code: "failed",
-  },
-  {
-    name: "timed out",
-    changes: {
-      conclusion: "timedOut",
-    },
-    status: "failed",
-    code: "failed",
-  },
+};
+
+/** List the states of a job that has not ended, was skipped or cancelled, or waits for a person. */
+const laterStates: readonly JobState[] = [
   {
     name: "skipped",
     changes: {
@@ -1148,6 +1131,45 @@ const jobStates: {
     code: "notSucceeded",
   },
   {
+    name: "queued",
+    changes: queued,
+    status: "inconclusive",
+    code: "pending",
+  },
+  {
+    name: "running",
+    changes: running,
+    status: "inconclusive",
+    code: "pending",
+  },
+];
+
+/** List every state of the counted job that does not pass. */
+const jobStates: readonly JobState[] = [
+  {
+    name: "failed",
+    changes: failed,
+    status: "failed",
+    code: "failed",
+  },
+  {
+    name: "failed although it may fail",
+    changes: {
+      ...failed,
+      allowFailure: true,
+    },
+    status: "failed",
+    code: "failed",
+  },
+  {
+    name: "timed out",
+    changes: {
+      conclusion: "timedOut",
+    },
+    status: "failed",
+    code: "failed",
+  },
+  {
     name: "neutral",
     changes: {
       conclusion: "neutral",
@@ -1171,18 +1193,7 @@ const jobStates: {
     status: "inconclusive",
     code: "notSucceeded",
   },
-  {
-    name: "queued",
-    changes: queued,
-    status: "inconclusive",
-    code: "pending",
-  },
-  {
-    name: "running",
-    changes: running,
-    status: "inconclusive",
-    code: "pending",
-  },
+  ...laterStates,
 ];
 
 it.each(jobStates)(
@@ -1213,19 +1224,11 @@ it.each(jobStates)(
   },
 );
 
-/** Name the states of a later attempt that neither succeeded nor failed. */
-const unsettledNames = ["running", "queued", "skipped", "cancelled", "waiting for a person"];
-
-/** Detect one of these states. */
-function isUnsettled({ name }: (typeof jobStates)[number]) {
-  return unsettledNames.includes(name);
-}
-
 describe.each(listOrders)(
   "with a later job, $name",
   /** The order of the list does not say which job is newer. */
   function judgeJobOrder({ order }) {
-    it.each(jobStates.filter(isUnsettled))(
+    it.each(laterStates)(
       "let no earlier success hide a later job: $name",
       /** The older job alone passes. */
       function judgeLaterJob({ changes, status, code }) {
@@ -2010,6 +2013,16 @@ function decodeRequirement(changes: object) {
   };
 }
 
+/** Require that the changed requirement is refused, while the sound control decodes. */
+function expectRefusedRequirement(
+  control: ReturnType<typeof decodeRequirement>,
+  decoded: ReturnType<typeof decodeRequirement>["decoded"],
+) {
+  expect(Result.isSuccess(control.decoded)).toBe(true);
+
+  expect(Result.isFailure(decoded)).toBe(true);
+}
+
 it.each<[string, object]>([
   [
     "an empty way",
@@ -2067,11 +2080,14 @@ it.each<[string, object]>([
 
     const { decoded } = decodeRequirement(changes);
 
-    expect(Result.isSuccess(control.decoded)).toBe(true);
-
-    expect(Result.isFailure(decoded)).toBe(true);
+    expectRefusedRequirement(control, decoded);
   },
 );
+
+/** Require that the schema keeps every declared property of the requirement. */
+function expectKeptRequirement({ policy, decoded }: ReturnType<typeof decodeRequirement>) {
+  expect(Result.getOrThrow(decoded)).toEqual(policy);
+}
 
 it.each<[string, Step[]]>([
   ["one step", [childStep]],
@@ -2089,13 +2105,13 @@ it.each<[string, Step[]]>([
   "keep a job requirement with %s through the policy schema",
   /** No declared property is stripped. */
   function acceptRequirement(_name, through) {
-    const { policy, decoded } = decodeRequirement({
+    const requirement = decodeRequirement({
       projectId: targetId,
       configPath: "ci/main.yml",
       through,
     });
 
-    expect(Result.getOrThrow(decoded)).toEqual(policy);
+    expectKeptRequirement(requirement);
   },
 );
 
@@ -2106,7 +2122,7 @@ const previewStatus: RequiredCheck = {
   creatorId: "5003",
 };
 
-/** Build a successful pipeline that holds the given job, beside the successful preview status. */
+/** Build an inspection with the preview status and a successful pipeline that holds the given job. */
 function withPreview(job: PipelineJob): ChangeInspection {
   return inspectionOf(
     [
